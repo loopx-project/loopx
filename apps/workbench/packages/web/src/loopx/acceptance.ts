@@ -128,8 +128,10 @@ export function mergeAcceptanceReadback(
   if (!keepPrevious) return incoming;
   const base = incoming.contract ?? previous?.contract;
   if (!base || !previousTree) return incoming;
+  // The response-local index cannot follow a tree retained from another read.
+  const { outcomeResponsibility: _index, ...rest } = incoming;
   return {
-    ...incoming,
+    ...rest,
     // The preserved tree and its write revision stay one consistent basis. A late older
     // provider revision must not become the expected revision for the next Owner action.
     providerRevision: previous.providerRevision,
@@ -150,7 +152,24 @@ export interface Observation {
   contract: Contract | null;
 }
 
+interface MemberOutcomes {
+  registeredOwnerOf: string[];
+  missingOwnerOf: string[];
+  handoffOriginOf: string[];
+}
+interface OutcomeOwner {
+  agentId: string;
+  registrationMissing: boolean;
+  handoffOrigin: string | null;
+}
+export interface OutcomeResponsibility {
+  byAgent: ReadonlyMap<string, MemberOutcomes>;
+  byOutcome: ReadonlyMap<string, OutcomeOwner>;
+}
+
 export interface Readback {
+  /** Absent means unknown. Registration alone proves neither a claim nor acceptance. */
+  outcomeResponsibility?: OutcomeResponsibility;
   goalId: string;
   providerRevision: string;
   contract: Contract | null;
@@ -339,19 +358,67 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
 
 const ACCEPTANCE = '/api/loopx/api/chat/goal-acceptance';
 
-function parseReadback(goalId: string, raw: Record<string, unknown>): Readback {
+/** Decode both directions from one full Core response. Never repair partial
+ * membership with Todo assignees, declaration history or a cached roster. */
+function parseOutcomeResponsibility(raw: Record<string, unknown>): OutcomeResponsibility | undefined {
+  const declaration = record(record(raw.goal_acceptance_contract).outcome_requirements);
+  if (declaration.current_lifetime !== true || !Array.isArray(declaration.outcomes)
+    || !Array.isArray(raw.outcome_responsibility)) return undefined;
+
+  const byAgent = new Map<string, MemberOutcomes>();
+  const byOutcome = new Map<string, OutcomeOwner>();
+  const ids = (value: unknown): value is string[] => Array.isArray(value) && value.every(v => text(v) !== null);
+  for (const entry of raw.outcome_responsibility) {
+    const { agent_id, registered_owner_of, missing_owner_of, handoff_origin_of } = record(entry);
+    const agentId = text(agent_id);
+    if (!agentId || byAgent.has(agentId) || !ids(registered_owner_of) || !ids(missing_owner_of)
+      || !ids(handoff_origin_of) || !(registered_owner_of.length + missing_owner_of.length + handoff_origin_of.length)) return undefined;
+    byAgent.set(agentId, {
+      registeredOwnerOf: registered_owner_of, missingOwnerOf: missing_owner_of, handoffOriginOf: handoff_origin_of,
+    });
+    for (const registrationMissing of [false, true]) {
+      for (const id of registrationMissing ? missing_owner_of : registered_owner_of) {
+        if (byOutcome.has(id)) return undefined;
+        byOutcome.set(id, { agentId, registrationMissing, handoffOrigin: null });
+      }
+    }
+  }
+  for (const [agentId, member] of byAgent) {
+    for (const id of member.handoffOriginOf) {
+      const owner = byOutcome.get(id);
+      if (!owner || owner.handoffOrigin !== null) return undefined;
+      owner.handoffOrigin = agentId;
+    }
+  }
+
+  const remaining = new Map(byOutcome);
+  for (const value of declaration.outcomes) {
+    const row = record(value), id = text(row.id);
+    const { owner_registration_missing: missing = false, declaration_owner_agent_id: origin = null } = row;
+    if (!id) return undefined;
+    const owner = remaining.get(id);
+    if (!owner || owner.agentId !== row.owner_agent_id || owner.handoffOrigin !== origin
+      || owner.registrationMissing !== missing) return undefined;
+    remaining.delete(id);
+  }
+  return remaining.size === 0 ? { byAgent, byOutcome } : undefined;
+}
+
+export function parseAcceptanceReadback(goalId: string, raw: Record<string, unknown>): Readback {
   if (raw.ok !== true || typeof raw.provider_revision !== 'string' || raw.goal_id !== goalId) throw new ActionError(502, 'acceptance_source_changed', 'Acceptance answered for another Goal');
   const mountedVerifyTree = parseMountedVerifyTree(raw.mounted_verify_tree);
+  const outcomeResponsibility = parseOutcomeResponsibility(raw);
   return {
     goalId,
     providerRevision: raw.provider_revision,
     contract: parseContract(raw.goal_acceptance_contract),
+    ...(outcomeResponsibility ? { outcomeResponsibility } : {}),
     ...(mountedVerifyTree ? { mountedVerifyTree } : {}),
   };
 }
 
 export const readAcceptance = (token: string | undefined, goalId: string, signal?: AbortSignal): Promise<Readback> =>
-  call<Record<string, unknown>>(token, `${ACCEPTANCE}?goal_id=${encodeURIComponent(goalId)}`, { signal }).then(raw => parseReadback(goalId, raw));
+  call<Record<string, unknown>>(token, `${ACCEPTANCE}?goal_id=${encodeURIComponent(goalId)}`, { signal }).then(raw => parseAcceptanceReadback(goalId, raw));
 
 export type AcceptanceOperation = 'verify' | 'clear-checks';
 
@@ -363,7 +430,7 @@ export const operateAcceptance = (token: string | undefined, goalId: string, act
       goal_id: goalId, action, expected_provider_revision: providerRevision,
       ...(action === 'verify' ? {} : { operation_id: `acceptance-ui:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}` }),
     }),
-  }).then(raw => parseReadback(goalId, raw));
+  }).then(raw => parseAcceptanceReadback(goalId, raw));
 
 /** Owner-only adjudication of an Agent's blocked AcceptanceTree relaxation/redefinition request. */
 export const resolveTreeOwnerGate = (
@@ -381,7 +448,7 @@ export const resolveTreeOwnerGate = (
       operation_id: `acceptance-tree-gate:${decision}:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
       document: { decision },
     }),
-  }).then(raw => parseReadback(goalId, raw));
+  }).then(raw => parseAcceptanceReadback(goalId, raw));
 
 /** Owner-only action binding all locally mounted external L2/L3 VerifyTree packs as Tier-3 GateNodes on this Goal's AcceptanceTree. */
 export const bindMountedVerifyTreePacks = (
@@ -397,7 +464,7 @@ export const bindMountedVerifyTreePacks = (
       expected_provider_revision: providerRevision,
       operation_id: `acceptance-bind-packs:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
     }),
-  }).then(raw => parseReadback(goalId, raw));
+  }).then(raw => parseAcceptanceReadback(goalId, raw));
 
 /** Owner or authenticated caller initializes a deterministic zero-regex AcceptanceTree skeleton (or structured nodes). */
 export const bootstrapGoalAcceptanceTree = (
@@ -415,7 +482,7 @@ export const bootstrapGoalAcceptanceTree = (
       operation_id: `acceptance-bootstrap-tree:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
       document,
     }),
-  }).then(raw => parseReadback(goalId, raw));
+  }).then(raw => parseAcceptanceReadback(goalId, raw));
 
 /** Execute the Goal's AcceptanceTree leaves (`check_argv`, `measure_argv` with auto-ABBA escalation, and optional mounted external packs). */
 export const runGoalAcceptanceTree = (
@@ -433,7 +500,7 @@ export const runGoalAcceptanceTree = (
       operation_id: `acceptance-run-tree:${crypto.randomUUID?.() ?? `${Date.now()}-${Math.random()}`}`,
       document: options,
     }),
-  }).then(raw => parseReadback(goalId, raw));
+  }).then(raw => parseAcceptanceReadback(goalId, raw));
 
 /** A check plan an agent prepared: nothing runs until the person applies it. */
 export interface PreparedPlan {
