@@ -3880,6 +3880,8 @@ export const zh = {
   'loopx.goalEvidence.refuted': '已证伪',
   'loopx.goalEvidence.openEvidence': '打开证据',
   'loopx.goalEvidence.recent': '仅展示近期记录',
+  'loopx.goalEvidence.singlePoint': '仅 1 条观测',
+  'loopx.goalEvidence.technicalRef': '证据摘要与技术引用',
   'loopx.goalEvidence.unavailable': '无法加载目标证据。',
   'loopx.overview.todoProgress': (done: number, total: number) => `待办 ${done}/${total}`,
   'loopx.home.tryFirst': (a: string) => `先试「${a}」`,

@@ -3878,6 +3878,8 @@ export const ja: Messages = {
   'loopx.goalEvidence.refuted': '反証済み',
   'loopx.goalEvidence.openEvidence': '証拠を開く',
   'loopx.goalEvidence.recent': '最近の記録のみ表示',
+  'loopx.goalEvidence.singlePoint': '観測 1 件',
+  'loopx.goalEvidence.technicalRef': '根拠ダイジェスト・参照',
   'loopx.goalEvidence.unavailable': '目標の証拠を読み込めませんでした。',
   'loopx.overview.todoProgress': (done: number, total: number) => `タスク ${done}/${total}`,
   'loopx.home.tryFirst': (a: string) => `「${a}」から試す`,

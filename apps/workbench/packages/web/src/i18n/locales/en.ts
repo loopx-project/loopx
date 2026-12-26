@@ -3882,6 +3882,8 @@ export const en: Messages = {
   'loopx.goalEvidence.refuted': 'Refuted',
   'loopx.goalEvidence.openEvidence': 'Open evidence',
   'loopx.goalEvidence.recent': 'Recent records only',
+  'loopx.goalEvidence.singlePoint': 'Single reading',
+  'loopx.goalEvidence.technicalRef': 'Evidence digest & ref',
   'loopx.goalEvidence.unavailable': 'Goal evidence could not be loaded.',
   'loopx.overview.todoProgress': (done: number, total: number) => `Todos ${done}/${total}`,
   'loopx.home.tryFirst': (a: string) => `Try “${a}” first`,
