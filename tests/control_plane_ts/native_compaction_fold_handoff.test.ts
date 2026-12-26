@@ -283,3 +283,130 @@ test("compaction handoff bounds fold count to 4 and total additional_context to 
   assert.equal(String(handoff.additional_context).includes("UNIT_0"), false);
   assert.equal(String(handoff.additional_context).includes("UNIT_2"), true);
 });
+
+test("undelivered compaction handoff merges newly added folds before SessionStart(compact) without resurrecting delivered folds", () => {
+  const f1 = {
+    operator: "FoldToReceipt",
+    todo_id: "todo_1",
+    turn_instance_id: "turn_1",
+    completion_receipt_id: "cqr_1",
+    replacement_text: "Todo 1 already delivered",
+  };
+  const f2 = {
+    operator: "FoldToReceipt",
+    todo_id: "todo_2",
+    turn_instance_id: "turn_2",
+    completion_receipt_id: "cqr_2",
+    replacement_text: "Todo 2 queued at PreCompact",
+  };
+  const f3 = {
+    operator: "FoldToReceipt",
+    todo_id: "todo_3",
+    turn_instance_id: "turn_3",
+    completion_receipt_id: "cqr_3",
+    replacement_text: "Todo 3 added before SessionStart",
+  };
+
+  // Round 1 delivers todo_1.
+  const r1 = updateNativeContextLifecycle({
+    state: {
+      session_id: "sess-undeliv",
+      cwd: "/repo",
+      context_epoch: "ep-1",
+      semantic_unit_folds: {"todo_1:turn_1:cqr_1:ep-1": f1},
+    },
+    event: {session_id: "sess-undeliv", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "ep-unused-1",
+    pages: [],
+  });
+  const h1 = {...(r1.compaction_fold_handoff as Record<string, unknown>), delivered: true};
+
+  // Round 2 PreCompact queues todo_2 (delivered=false).
+  const r2Pre = updateNativeContextLifecycle({
+    state: {
+      ...r1,
+      compaction_fold_handoff: h1,
+      semantic_unit_folds: {
+        "todo_1:turn_1:cqr_1:ep-1": f1,
+        "todo_2:turn_2:cqr_2:ep-1": f2,
+      },
+    },
+    event: {session_id: "sess-undeliv", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "ep-unused-2",
+    pages: [],
+  });
+  assert.deepEqual(
+    ((r2Pre.compaction_fold_handoff as Record<string, unknown>).folds as Record<string, unknown>[]).map(f => f.todo_id),
+    ["todo_2"],
+  );
+
+  // Before SessionStart(compact), todo_3 is also folded into semantic_unit_folds.
+  const r2Start = updateNativeContextLifecycle({
+    state: {
+      ...r2Pre,
+      semantic_unit_folds: {
+        "todo_1:turn_1:cqr_1:ep-1": f1,
+        "todo_2:turn_2:cqr_2:ep-1": f2,
+        "todo_3:turn_3:cqr_3:ep-1": f3,
+      },
+    },
+    event: {session_id: "sess-undeliv", cwd: "/repo", hook_event_name: "SessionStart", source: "compact"},
+    new_epoch: "ep-unused-3",
+    pages: [],
+  });
+  const h2 = r2Start.compaction_fold_handoff as Record<string, unknown>;
+  assert.equal(h2.delivered, false);
+  assert.deepEqual((h2.folds as Record<string, unknown>[]).map(f => f.todo_id), ["todo_2", "todo_3"]);
+  assert.equal(String(h2.additional_context).includes("Todo 2 queued at PreCompact"), true);
+  assert.equal(String(h2.additional_context).includes("Todo 3 added before SessionStart"), true);
+  assert.equal(String(h2.additional_context).includes("Todo 1 already delivered"), false);
+});
+
+test("cross-epoch undelivered compaction handoff preserves source-epoch folds while merging post-rotation folds", () => {
+  const preCompact = updateNativeContextLifecycle({
+    state: {
+      session_id: "sess-cross",
+      cwd: "/repo",
+      context_epoch: "ep-old",
+      candidate: {capture_bytes_verified: true},
+      semantic_unit_folds: {
+        "todo_1:t1:c1:ep-old": {
+          operator: "FoldToReceipt",
+          todo_id: "todo_1",
+          turn_instance_id: "t1",
+          completion_receipt_id: "c1",
+          replacement_text: "Old epoch todo_1 summary",
+        },
+      },
+    },
+    event: {session_id: "sess-cross", cwd: "/repo", hook_event_name: "PreCompact"},
+    new_epoch: "ep-new",
+    pages: [],
+  });
+  assert.equal(preCompact.context_epoch, "ep-new");
+  // Simulate a fold recorded during PreCompact/PostCompact under ep-new before SessionStart(compact).
+  const afterStart = updateNativeContextLifecycle({
+    state: {
+      ...preCompact,
+      semantic_unit_folds: {
+        "todo_2:t2:c2:ep-new": {
+          operator: "FoldToReceipt",
+          todo_id: "todo_2",
+          turn_instance_id: "t2",
+          completion_receipt_id: "c2",
+          replacement_text: "Post-rotation todo_2 summary",
+        },
+      },
+    },
+    event: {session_id: "sess-cross", cwd: "/repo", hook_event_name: "SessionStart", source: "compact"},
+    new_epoch: "ep-unused",
+    pages: [],
+  });
+  const handoff = afterStart.compaction_fold_handoff as Record<string, unknown>;
+  assert.equal(handoff.source_epoch, "ep-old");
+  assert.equal(handoff.target_epoch, "ep-new");
+  assert.equal(handoff.delivered, false);
+  assert.deepEqual((handoff.folds as Record<string, unknown>[]).map(f => f.todo_id), ["todo_1", "todo_2"]);
+  assert.equal(String(handoff.additional_context).includes("Old epoch todo_1 summary"), true);
+  assert.equal(String(handoff.additional_context).includes("Post-rotation todo_2 summary"), true);
+});

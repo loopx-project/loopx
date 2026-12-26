@@ -527,18 +527,20 @@ def run_locked_semantic_unit_hook(
         and updated.get("session_id") == session
         and updated.get("cwd") == event.get("cwd")
     )
+    active_output: dict[str, object] | None = None
     if same_binding and semantic_unit_event_active(event) and hook_name in {
         "PreCompact",
         "PostCompact",
         "SessionStart",
         "PostToolUse",
     }:
-        return apply_codex_context_semantic_unit_hook(
+        active_output = apply_codex_context_semantic_unit_hook(
             hook_name=hook_name,
             state=state,
             updated=updated,
             event=event,
         )
+    handoff_output: dict[str, object] | None = None
     if same_binding and hook_name == "SessionStart" and event.get("source") == "compact":
         handoff = _as_object_dict(updated.get("compaction_fold_handoff"))
         additional_ctx = handoff.get("additional_context")
@@ -550,7 +552,7 @@ def run_locked_semantic_unit_hook(
             and additional_ctx.strip()
         ):
             updated["compaction_fold_handoff"] = {**handoff, "delivered": True}
-            return {
+            handoff_output = {
                 "hookSpecificOutput": {
                     "hookEventName": hook_name,
                     "additionalContext": additional_ctx,
@@ -563,7 +565,9 @@ def run_locked_semantic_unit_hook(
                     },
                 }
             }
-    return None
+    if active_output is not None and handoff_output is not None:
+        return merge_semantic_unit_hook_output(active_output, handoff_output)
+    return active_output if active_output is not None else handoff_output
 
 
 def merge_semantic_unit_hook_output(

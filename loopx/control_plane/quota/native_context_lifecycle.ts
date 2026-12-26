@@ -106,6 +106,61 @@ function buildCompactionFoldHandoff(
   };
 }
 
+function mergeUndeliveredCompactionHandoff(
+  existingHandoff: JsonObject,
+  rawCurrentFolds: unknown,
+  currentEpoch: string,
+): JsonObject | null {
+  const currentFolds = jsonObject(rawCurrentFolds);
+  if (!currentFolds) return null;
+  const alreadyAccounted = collectDeliveredFoldTokens(existingHandoff);
+  const liveFoldTokens = new Set<string>();
+  const unseenFolds: JsonObject = {};
+  for (const [key, rawValue] of Object.entries(currentFolds)) {
+    const fold = jsonObject(rawValue);
+    if (!fold || fold.operator !== "FoldToReceipt") continue;
+    const rawText = typeof fold.replacement_text === "string" ? fold.replacement_text.trim() : "";
+    if (!rawText) continue;
+    const token = foldDeliveryToken(key, fold);
+    liveFoldTokens.add(token);
+    if (!alreadyAccounted.has(token)) unseenFolds[key] = rawValue;
+  }
+  if (Object.keys(unseenFolds).length === 0) return null;
+  const priorDelivered: string[] = [];
+  if (Array.isArray(existingHandoff.prior_delivered_tokens)) {
+    for (const item of existingHandoff.prior_delivered_tokens) {
+      if (typeof item === "string" && item && liveFoldTokens.has(item)) priorDelivered.push(item);
+    }
+  }
+  const mergedFolds: JsonObject = {};
+  if (Array.isArray(existingHandoff.folds)) {
+    for (const rawEntry of existingHandoff.folds) {
+      const entry = jsonObject(rawEntry);
+      if (!entry || typeof entry.replay_key !== "string" || !entry.replay_key) continue;
+      mergedFolds[entry.replay_key] = {operator: "FoldToReceipt", ...entry};
+    }
+  }
+  for (const [key, rawValue] of Object.entries(unseenFolds)) {
+    mergedFolds[key] = rawValue;
+  }
+  const nextHandoff = buildCompactionFoldHandoff(
+    mergedFolds,
+    existingHandoff.source_epoch ?? currentEpoch,
+    currentEpoch,
+    priorDelivered,
+  );
+  if (!nextHandoff) return null;
+  const mergedCovered = new Set<string>();
+  for (const source of [existingHandoff.covered_tokens, nextHandoff.covered_tokens]) {
+    if (!Array.isArray(source)) continue;
+    for (const item of source) {
+      if (typeof item === "string" && item) mergedCovered.add(item);
+    }
+  }
+  nextHandoff.covered_tokens = Array.from(mergedCovered);
+  return nextHandoff;
+}
+
 function mergedRanges(value: unknown, start: number, end: number): number[][] {
   const ranges = Array.isArray(value) ? value.filter((range): range is number[] =>
     Array.isArray(range) && range.length === 2 && range.every(Number.isSafeInteger)) : [];
@@ -206,6 +261,13 @@ export function updateNativeContextLifecycle(request: JsonObject): JsonObject {
             )
           : null;
         if (nextHandoff) state.compaction_fold_handoff = nextHandoff;
+      } else if (existingHandoff) {
+        const mergedHandoff = mergeUndeliveredCompactionHandoff(
+          existingHandoff,
+          state.semantic_unit_folds,
+          state.context_epoch,
+        );
+        if (mergedHandoff) state.compaction_fold_handoff = mergedHandoff;
       }
     } else if (!isCompactionBoundary) {
       delete state.compaction_fold_handoff;
