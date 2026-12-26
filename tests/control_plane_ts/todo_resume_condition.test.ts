@@ -659,3 +659,32 @@ test("disk rollout snapshots certify deep immutability, reuse cached PR merge sc
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("resumeConditionHasKnownPendingTarget folds Python whitespace so self-owned blocked targets are not deferred", () => {
+  const waitingTodo = todo("todo_waiting", "deferred", "advancement_task", {
+    claimed_by: "agent-a",
+    resume_when: "todo_done:todo_target",
+  });
+  const evalCondition = (targetClaimedBy: string) => {
+    const evaluated = evaluateTodoResumeConditions({
+      schema_version: TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION,
+      items: [waitingTodo],
+      source_items: [todo("todo_target", "blocked", "advancement_task", { claimed_by: targetClaimedBy })],
+      available_capabilities: [],
+    });
+    return (evaluated.conditions as Array<{ condition: Record<string, unknown> }>)[0].condition;
+  };
+  for (const spelling of ["Agent  A", "Agent\tA", "Agent\u0085A", "Agent\u001cA", "\u0085 Agent \t A \u001c "]) {
+    assert.equal(
+      resumeConditionHasKnownPendingTarget(evalCondition(spelling), waitingTodo, "agent-a"),
+      false,
+      `self-owned target spelling ${JSON.stringify(spelling)} must not defer supervision`,
+    );
+    assert.equal(
+      resumeConditionHasKnownPendingTarget(evalCondition("Agent\u0085B"), waitingTodo, spelling),
+      true,
+      `peer-owned target must still defer when current agent uses spelling ${JSON.stringify(spelling)}`,
+    );
+  }
+  assert.equal(resumeConditionHasKnownPendingTarget(evalCondition("\ufeffAgent B"), waitingTodo, "agent-a"), false);
+});

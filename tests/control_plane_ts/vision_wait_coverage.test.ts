@@ -237,3 +237,64 @@ test("fresh and cached wait witnesses cannot park another Agent's Vision", () =>
     }
   }
 });
+
+test("current-agent blocker matching folds Python whitespace identically to Todo claim and rejects BOM", () => {
+  const blockerCase = (claimedBy: unknown, excluded: unknown[] = []) => {
+    const blocker = {
+      todo_id: "todo_blocked_1",
+      text: "Blocked work",
+      role: "agent",
+      status: "blocked",
+      task_class: "blocker",
+      claimed_by: claimedBy,
+      excluded_agents: excluded,
+      resume_ready: false,
+    };
+    return projectGoalVisionWaitState({
+      agent_id: "agent-a",
+      selectable_advancement_count: 0,
+      agent_todo_summary: {current_agent_blocker_items: [blocker]},
+      acceptance_gaps: [{kind: "vision_acceptance_gap", vision_todo_ids: ["todo_blocked_1"]}],
+      lineage_source_items: [blocker],
+      wait_basis: {
+        resume_planning: {
+          blocked_wait_items: [blocker],
+          blocked_successor_items: [],
+        },
+      },
+    });
+  };
+  for (const spelling of ["Agent  A", "Agent\tA", "Agent\u0085A", "Agent\u001cA", "\u0085 Agent \t A \u001c "]) {
+    const wait = blockerCase(spelling);
+    assert.ok(wait, `expected Python-whitespace claimed_by ${JSON.stringify(spelling)} to match agent-a`);
+    assert.equal(wait.reason_code, "current_agent_blocker");
+    assert.equal(blockerCase(null, [spelling]), null, `expected excluded_agents ${JSON.stringify(spelling)} to exclude agent-a`);
+  }
+  assert.equal(blockerCase("\ufeffAgent A"), null, "BOM must not match canonical agent-a");
+  assert.equal(
+    projectGoalVisionWaitState({
+      agent_id: "\ufeffagent-a",
+      selectable_advancement_count: 0,
+      agent_todo_summary: {},
+      acceptance_gaps: [{kind: "vision_acceptance_gap", vision_todo_ids: ["todo_blocked_1"]}],
+      lineage_source_items: [],
+      wait_basis: {
+        resume_planning: {
+          blocked_wait_items: [{
+            todo_id: "todo_blocked_1",
+            text: "Blocked work",
+            role: "agent",
+            status: "blocked",
+            task_class: "blocker",
+            claimed_by: "agent-a",
+            excluded_agents: [],
+            resume_ready: false,
+          }],
+          blocked_successor_items: [],
+        },
+      },
+    }),
+    null,
+    "BOM on request.agent_id must not be silently stripped to match agent-a",
+  );
+});

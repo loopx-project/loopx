@@ -9,6 +9,7 @@ import {
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { compactPythonWhitespace } from "../coordination/python_whitespace.ts";
+import { tryNormalizeTodoAgent } from "../coordination/todo_agents.ts";
 import { monitorScopeGeneration, normalizeMonitorChangeScope } from "./monitor_scope.ts";
 import {
   jsonObject,
@@ -164,13 +165,19 @@ function todoItem(value: unknown, label: string): TodoItem {
     "task_class",
     "archive_state",
     "source_section",
-    "claimed_by",
     "task_repository",
     "next_due_at",
     "expires_at",
   ] as const) {
     const normalized = optionalString(raw[field], `${label}.${field}`);
     if (normalized !== undefined) item[field] = normalized;
+  }
+  if (raw.claimed_by !== undefined && raw.claimed_by !== null) {
+    if (typeof raw.claimed_by !== "string") {
+      throw new EffectRuntimeRequestError(`${label}.claimed_by must be a string`);
+    }
+    const claimedBy = tryNormalizeTodoAgent(raw.claimed_by);
+    if (claimedBy !== null) item.claimed_by = claimedBy;
   }
   const resumeWhen = optionalString(raw.resume_when, `${label}.resume_when`);
   // Preserve the RFC3339 `T`/offset spelling until the typed parser has
@@ -780,10 +787,8 @@ export function resumeConditionHasKnownPendingTarget(
   if (!resumeConditionHasRegisteredPendingTarget(condition, waitingTodo)) return false;
   if (condition.kind !== "todo_done" || condition.target_status !== "blocked" ||
       condition.target_task_class !== "advancement_task") return true;
-  const normAgent = (value: unknown) => typeof value === "string"
-    ? value.trim().toLowerCase().replaceAll(" ", "-") || null : null;
-  const owner = normAgent(agentId) ?? normAgent(waitingTodo.claimed_by);
-  const targetClaim = normAgent(condition.target_claimed_by);
+  const owner = tryNormalizeTodoAgent(agentId) ?? tryNormalizeTodoAgent(waitingTodo.claimed_by);
+  const targetClaim = tryNormalizeTodoAgent(condition.target_claimed_by);
   return targetClaim !== null && targetClaim !== owner;
 }
 

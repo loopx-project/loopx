@@ -3122,3 +3122,72 @@ test("shallow-frozen synthetic rolloutSnapshot does not cache stale eventsByTurn
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("settlement readback normalizes Python whitespace agent ids identically to Todo claim and rejects BOM or non-strings", async () => {
+  const root = await fixture({ writeback: true });
+  try {
+    const indexPath = join(root, "goals", goalId, "runs", "index.jsonl");
+    const existingRuns = (await readFile(indexPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    existingRuns[0]!.agent_id = "Codex\u0085Settlement";
+    existingRuns.push({
+      generated_at: "2026-08-25T12:01:00Z",
+      goal_id: goalId,
+      agent_id: true,
+      todo_id: todoId,
+      turn_instance_id: turnId,
+      classification: "turn_completed",
+    });
+    await writeFile(
+      indexPath,
+      `${existingRuns.map((row) => JSON.stringify(row)).join("\n")}\n`,
+      "utf8",
+    );
+
+    const snapshot = await readQuotaSettlementSnapshot(root, goalId);
+    assert.equal(snapshot.runsByTurn.get(`${goalId}\u0000${agentId}\u0000${turnId}`)?.length, 1);
+    assert.equal(snapshot.runsByTurn.get(`${goalId}\u0000true\u0000${turnId}`), undefined);
+
+    const matched = await readQuotaSettlement({
+      schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+      runtime_root: root,
+      goal_id: goalId,
+      agent_id: "Codex\u001cSettlement",
+      turn_instance_id: turnId,
+      todo_id: todoId,
+      replan_obligation_id: null,
+      infer_turn_instance_id: false,
+      allow_unbound_binding: false,
+    });
+    const matchedIdentity = requireJsonObject(
+      requireJsonObject(requireJsonObject(matched.identity, "identity").result, "result").value,
+      "value",
+    );
+    assert.equal(matchedIdentity.agent_id, "codex-settlement");
+    assert.equal(
+      requireJsonObject(requireJsonObject(matched.writeback, "writeback").payload, "payload").ok,
+      true,
+    );
+
+    const bom = await readQuotaSettlement({
+      schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+      runtime_root: root,
+      goal_id: goalId,
+      agent_id: "\ufeffCodex Settlement",
+      turn_instance_id: turnId,
+      todo_id: todoId,
+      replan_obligation_id: null,
+      infer_turn_instance_id: false,
+      allow_unbound_binding: false,
+    });
+    const bomIdentity = requireJsonObject(bom.identity, "bom identity");
+    assert.equal(requireJsonObject(bomIdentity.payload, "bom payload").ok, false);
+    const bomResult = requireJsonObject(bomIdentity.result, "bom result");
+    assert.equal(bomResult.value, null);
+    assert.equal(requireJsonObject(bomResult.failure, "bom failure").kind, "invalid_identity");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

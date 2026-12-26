@@ -2,6 +2,7 @@ import { isAbsolute, join } from "node:path";
 import {isDeepStrictEqual} from "node:util";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
+import {tryNormalizeTodoAgent} from "../coordination/todo_agents.ts";
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 import {SIDE_EFFECT_FREE_TURN_ARCHIVAL_SCHEMA, isSideEffectFreeTurnArchival} from "./side_effect_free_turn_archival_record.ts";
 
@@ -126,7 +127,6 @@ interface OwedPriorTurn extends PriorHostTurnCloseoutCandidate {
 type OwedPriorTurnLookup = (agentId: string, turnInstanceId: string) => OwedPriorTurn | null;
 
 const TURN_INSTANCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const AGENT_ID_PATTERN = /^[a-z][a-z0-9_.:@-]{0,79}$/;
 
 interface ReadbackRequest {
   runtime_root: string;
@@ -238,9 +238,16 @@ function optionalRequestString(value: unknown, label: string): string | null {
   return value.trim() || null;
 }
 
+function optionalRequestAgentId(value: unknown, label: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") {
+    throw new EffectRuntimeRequestError(`${label} must be a string or null`);
+  }
+  return value.length > 0 ? value : null;
+}
+
 function normalizeAgentId(value: unknown): string | null {
-  const candidate = String(value ?? "").trim().toLowerCase().replace(/\s+/g, "-");
-  return candidate && AGENT_ID_PATTERN.test(candidate) ? candidate : null;
+  return tryNormalizeTodoAgent(value);
 }
 
 function decodeRequest(
@@ -333,7 +340,7 @@ function decodeRequest(
   return {
     runtime_root: runtimeRoot,
     goal_id: goalId,
-    agent_id: optionalRequestString(request.agent_id, "agent_id"),
+    agent_id: optionalRequestAgentId(request.agent_id, "agent_id"),
     todo_id: optionalRequestString(request.todo_id, "todo_id"),
     turn_instance_id: optionalRequestString(
       request.turn_instance_id,
