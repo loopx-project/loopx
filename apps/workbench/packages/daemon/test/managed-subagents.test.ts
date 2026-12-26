@@ -946,6 +946,18 @@ test('managed-sessions list() refreshes warm cache for newly attached session an
     assert.equal(miss2.sessionMeta[ghostId], undefined);
     assert.equal(miss3.sessionMeta[newlyAttachedId]?.goalId, 'goal-managed-new');
 
+    // 3b. Alternating missing IDs keep per-ID expiry instead of wiping each other on refresh.
+    const ghostA = 'sess_managed_ghost_aaa1';
+    const ghostB = 'sess_managed_ghost_bbb2';
+    const callsBeforeAlt = calls;
+    await bridge.list([ghostA]);
+    await bridge.list([ghostB]);
+    assert.equal(calls - callsBeforeAlt, 2);
+    await bridge.list([ghostA]);
+    await bridge.list([ghostB]);
+    await bridge.list([ghostA, ghostB]);
+    assert.equal(calls - callsBeforeAlt, 2);
+
     // 4. history() maps Core 503 to 503 with loopx_core_unavailable code (aligned with list()).
     coreStatus = 503;
     await assert.rejects(
@@ -955,6 +967,21 @@ test('managed-sessions list() refreshes warm cache for newly attached session an
         return httpErr?.status === 503 && httpErr.details?.code === 'loopx_core_unavailable';
       },
     );
+
+    // 4b. history() on a cold complete miss does only 1 fetch (no redundant double-fetch).
+    coreStatus = 200;
+    const coldBridge = new ManagedSessionSubagents({
+      core: coreUrl,
+      adapters,
+      cacheTtlMs: 15_000,
+      fallbackCwd: () => workdir,
+    });
+    const callsBeforeColdMiss = calls;
+    await assert.rejects(
+      () => coldBridge.history('sess_unknown_cold_miss', childConvId),
+      (err: unknown) => (err as { status?: number })?.status === 404,
+    );
+    assert.equal(calls - callsBeforeColdMiss, 1);
   } finally {
     await closeServer(coreServer);
     rmSync(root, { recursive: true, force: true });

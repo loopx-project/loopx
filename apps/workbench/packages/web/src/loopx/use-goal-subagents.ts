@@ -192,7 +192,7 @@ export function useManagedSubagentRead(
   useEffect(() => {
     parentRunning.current = running;
     refresh.current?.();
-  }, [scope, running]);
+  }, [scope, running, activePollMs]);
 
   const retry = useCallback(() => {
     refresh.current?.({ resetFailures: true });

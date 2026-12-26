@@ -156,8 +156,8 @@ export class ManagedSessionSubagents {
   private cache: {
     fetchedAt: number;
     sessions: Map<string, ManagedUpstreamSessionMeta>;
-    checkedMissing: Set<string>;
   } | null = null;
+  private readonly checkedMissing = new Map<string, number>();
   private inFlightMeta: Promise<{ sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean }> | null = null;
   private readonly reads = new Map<string, ObservationRead>();
 
@@ -171,6 +171,22 @@ export class ManagedSessionSubagents {
     const status = err instanceof CoreError && err.status === 503 ? 503 : 502;
     const message = err instanceof Error && err.message ? err.message : 'LoopX Core unavailable';
     return new HttpError(status, message, { code: 'loopx_core_unavailable' });
+  }
+
+  private pruneCheckedMissing(now = Date.now()): void {
+    for (const [id, expiresAt] of this.checkedMissing) {
+      if (expiresAt <= now) this.checkedMissing.delete(id);
+    }
+  }
+
+  private isCheckedMissing(id: string, now = Date.now()): boolean {
+    const expiresAt = this.checkedMissing.get(id);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= now) {
+      this.checkedMissing.delete(id);
+      return false;
+    }
+    return true;
   }
 
   private async fetchMetadata(
@@ -187,7 +203,10 @@ export class ManagedSessionSubagents {
           const complete = payload?.managed_upstream_complete !== false && Array.isArray(payload?.managed_upstream_sessions);
           // Never cache incomplete scans as authoritative.
           if (complete) {
-            this.cache = { fetchedAt: Date.now(), sessions: parsed, checkedMissing: new Set() };
+            const completedAt = Date.now();
+            this.cache = { fetchedAt: completedAt, sessions: parsed };
+            for (const id of parsed.keys()) this.checkedMissing.delete(id);
+            this.pruneCheckedMissing(completedAt);
           }
           return { sessions: parsed, complete };
         })
@@ -203,11 +222,17 @@ export class ManagedSessionSubagents {
     fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean; fromCache: boolean },
     ids: readonly string[] | undefined,
   ): void {
-    if (fetched.fromCache || !fetched.complete || !ids || !this.cache || this.cache.sessions !== fetched.sessions) return;
+    if (fetched.fromCache || !fetched.complete || !ids) return;
+    const now = Date.now();
+    this.pruneCheckedMissing(now);
+    const expiresAt = now + this.cacheTtlMs;
     for (const id of ids) {
-      if (!fetched.sessions.has(id) && this.cache.checkedMissing.size < 1024) {
-        this.cache.checkedMissing.add(id);
+      if (fetched.sessions.has(id)) {
+        this.checkedMissing.delete(id);
+        continue;
       }
+      if (!this.checkedMissing.has(id) && this.checkedMissing.size >= 1024) continue;
+      this.checkedMissing.set(id, expiresAt);
     }
   }
 
@@ -286,7 +311,7 @@ export class ManagedSessionSubagents {
       // while genuinely nonexistent IDs recorded in checkedMissing stay negative-cached within TTL.
       const missingFromCache = fetched.fromCache
         && requestedIds !== undefined
-        && requestedIds.some(id => !fetched.sessions.has(id) && !this.cache?.checkedMissing.has(id));
+        && requestedIds.some(id => !fetched.sessions.has(id) && !this.isCheckedMissing(id));
       if (missingFromCache) {
         fetched = await this.fetchMetadata(true);
       }
@@ -386,15 +411,15 @@ export class ManagedSessionSubagents {
     }
 
     let meta = fetched.sessions.get(coreSessionId);
-    if (!meta) {
+    if (!meta && (fetched.fromCache || !fetched.complete)) {
       try {
         fetched = await this.fetchMetadata(true);
-        this.recordCheckedMissing(fetched, [coreSessionId]);
       } catch (err) {
         throw this.mapCoreError(err);
       }
       meta = fetched.sessions.get(coreSessionId);
     }
+    this.recordCheckedMissing(fetched, [coreSessionId]);
     if (!meta) {
       if (!fetched.complete) {
         throw new HttpError(503, 'LoopX Core session scan incomplete');

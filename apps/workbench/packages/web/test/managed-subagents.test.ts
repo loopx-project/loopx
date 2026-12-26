@@ -443,6 +443,25 @@ test('mergeHostSubagentsByGoal deduplicates using conversationId, callId/agentId
       ['thread-empty-1', 'sess-other', null],
     ],
   );
+
+  // Multi-receiver Codex spawns sharing callId with distinct conversationIds MUST both survive.
+  const multiReceiver = mergeHostSubagentsByGoal(
+    new Map([[goalId, [
+      base({ id: 'multi-1', conversationId: childA, agentId: 'call-multi', parentSessionId: 'sess-m' }),
+    ]]]),
+    new Map([[goalId, [
+      base({ id: 'multi-2', conversationId: childB, agentId: 'call-multi', parentSessionId: 'sess-m' }),
+      // conv:-first followed by call:-only-second dedupes cleanly, keeping conv:.
+      base({ id: 'multi-call-only', conversationId: null, agentId: 'call-multi', parentSessionId: 'sess-m' }),
+    ]]]),
+  ).get(goalId) ?? [];
+  assert.deepEqual(
+    multiReceiver.map(row => [row.id, row.conversationId]),
+    [
+      ['multi-1', childA],
+      ['multi-2', childB],
+    ],
+  );
 });
 
 test('useManagedSessionSubagents retries settled sessions with bounded backoff on errors and incomplete scans', async (ctx: TestContext) => {

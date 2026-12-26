@@ -402,8 +402,15 @@ export function mergeHostSubagentsByGoal(
     };
     const insert = (row: DispatchedAgentEntry) => {
       const keys = dedupeKeysOf(row);
+      const byCallIdx = keys.callKey ? byCall.get(keys.callKey) : undefined;
+      // Multi-receiver spawns can share callId with distinct conversationIds; only match via
+      // callKey when at least one side lacks a conversationId.
+      const callMatchIdx = byCallIdx !== undefined
+        && (!keys.convKey || !dedupeKeysOf(next[byCallIdx]!).convKey)
+        ? byCallIdx
+        : undefined;
       const matchIdx = (keys.convKey ? byConv.get(keys.convKey) : undefined)
-        ?? (keys.callKey ? byCall.get(keys.callKey) : undefined)
+        ?? callMatchIdx
         ?? (!keys.convKey && !keys.callKey && keys.idKey ? byId.get(keys.idKey) : undefined);
       if (matchIdx === undefined) {
         const idx = next.length;
