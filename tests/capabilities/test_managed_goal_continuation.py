@@ -2551,3 +2551,160 @@ def test_submit_idle_replan_surfaces_idempotent_notice_on_unknown_effects_materi
     assert resumed == {"turn_id": "t-new"}
     assert len(submitted) == 1
     assert submitted[0]["_material_review_page_ref"] == next_page_ref
+
+
+def test_needs_settlement_journal_includes_zero_spend_validated_progress() -> None:
+    from loopx.capabilities.native_chat.managed_retry import needs_settlement_journal
+
+    assert needs_settlement_journal({"result_kind": "repair_required", "quota_slot_spend_count": 1}) is True
+    assert needs_settlement_journal({"result_kind": "replan_required", "quota_slot_spend_count": 0}) is True
+    assert needs_settlement_journal({"result_kind": "validated_progress", "quota_slot_spend_count": 0}) is True
+    assert needs_settlement_journal({"result_kind": "validated_progress", "quota_slot_spend_count": 1}) is False
+    assert needs_settlement_journal({"result_kind": "validated_completion", "quota_slot_spend_count": 0}) is False
+
+
+def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_mutation(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+    import loopx.cli_commands.quota_context as quota_context_mod
+    import loopx.control_plane.quota.live_decision as live_decision_mod
+    import loopx.status as status_mod
+
+    collect_calls = 0
+    admission_calls = 0
+    observed_status_ids: list[int] = []
+
+    def fake_collect_status(**_kwargs):
+        nonlocal collect_calls
+        collect_calls += 1
+        return {"goals": [{"id": "g1", "runs": []}]}
+
+    def fake_live_admission_inputs(**_kwargs):
+        nonlocal admission_calls
+        admission_calls += 1
+        return {"reuse_fresh_canonical_snapshot": False}
+
+    def fake_build_decision(status, **kwargs):
+        observed_status_ids.append(id(status))
+        # Mutate the passed status dict to ensure callers get an isolated copy.
+        status["goals"][0]["runs"].append(kwargs["requested_action_todo_id"])
+        return {
+            "should_run": True,
+            "requested_action_todo_id": kwargs["requested_action_todo_id"],
+            "turn_instance_id": kwargs["turn_instance_id"],
+            "seen_runs": list(status["goals"][0]["runs"]),
+        }
+
+    # Load the launch caller before patching its imports. Otherwise a cold
+    # worker retains the test doubles for every subsequent real admission.
+    from loopx.cli_commands import turn_decision
+
+    monkeypatch.setattr(status_mod, "collect_status", fake_collect_status)
+    monkeypatch.setattr(quota_context_mod, "live_admission_inputs", fake_live_admission_inputs)
+    monkeypatch.setattr(live_decision_mod, "build_live_quota_should_run_decision", fake_build_decision)
+    monkeypatch.setattr(
+        continuation,
+        "native_goal_source",
+        lambda _ctrl, _goal: (tmp_path / "registry.json", tmp_path),
+    )
+
+    controller = SimpleNamespace(registry_path=tmp_path / "registry.json", coordination_runtime_root=tmp_path)
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    session = {"session_id": "s1", "agent_id": "codex", "adapter_kind": "codex_app_server"}
+    snapshots: continuation._BoundDecisionSnapshotCache = {}
+
+    first = continuation._bound_continuation_decision(
+        controller,
+        actor=actor,
+        session=session,
+        todo_id="todo-1",
+        turn_instance_id="managed-session.t1",
+        allowed_reply_routes=(),
+        snapshot_cache=snapshots,
+    )
+    second = continuation._bound_continuation_decision(
+        controller,
+        actor=actor,
+        session=session,
+        todo_id="todo-2",
+        turn_instance_id="managed-session.t2",
+        allowed_reply_routes=(),
+        snapshot_cache=snapshots,
+    )
+    assert collect_calls == 1
+    assert admission_calls == 1
+    assert first is not None and first["seen_runs"] == ["todo-1"]
+    assert second is not None and second["seen_runs"] == ["todo-2"]
+    assert observed_status_ids[0] != observed_status_ids[1]
+    assert turn_decision.live_admission_inputs is not fake_live_admission_inputs
+
+
+def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    submitted: list[dict[str, object]] = []
+    resolve_calls = 0
+
+    class _Store:
+        def load_session(self, _sid):
+            return {"session_id": "s1", "continue_goal": True}
+
+    class _Service:
+        store = _Store()
+        controller = SimpleNamespace(
+            registry_path=tmp_path / "registry.json",
+            coordination_runtime_root=tmp_path,
+            _managed_continuation_checks={},
+        )
+
+        def submit(self, session_id, **kwargs):
+            submitted.append({"session_id": session_id, **kwargs})
+            return {"turn_id": "t-new"}, True
+
+    guard = {
+        "should_run": True,
+        "effective_action": "normal_run",
+        "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+        "selected_todo": {
+            "todo_id": "todo-1",
+            "task_class": "advancement_task",
+            "claimed_by": "worker",
+        },
+    }
+    monkeypatch.setattr(continuation, "check_continuation", lambda *_a, **_kw: (actor, guard))
+    monkeypatch.setattr(continuation, "cold_writer_busy", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        continuation,
+        "native_agent_todos",
+        lambda *_a, **_kw: [
+            {"todo_id": "todo-1", "task_class": "advancement_task", "status": "open", "claimed_by": "worker"},
+        ],
+    )
+    monkeypatch.setattr(
+        continuation,
+        "_candidates",
+        lambda rows, *_a, **_kw: {row["todo_id"]: row for row in rows},
+    )
+    monkeypatch.setattr(continuation, "recent_automatic_turns", lambda *_a, **_kw: [])
+    monkeypatch.setattr(continuation, "held_choice_ids", lambda *_a, **_kw: set())
+    monkeypatch.setattr(continuation, "settle_displaced_progress", lambda *_a, **_kw: False, raising=False)
+    monkeypatch.setattr(
+        continuation,
+        "_resolve_managed_advancement_operation_id",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not resolve after cancellation")),
+    )
+
+    import loopx.capabilities.native_chat.managed_history as mh
+    import loopx.capabilities.native_chat.managed_progress as mp
+    import loopx.capabilities.native_chat.managed_route as mr
+
+    monkeypatch.setattr(mh, "managed_history", lambda *_a, **_kw: SimpleNamespace(attempt_count=0))
+    monkeypatch.setattr(mp, "settle_displaced_progress", lambda *_a, **_kw: False)
+    monkeypatch.setattr(mr, "persisted_revisions", lambda _s, _c, _a, revs, **_kw: dict(revs))
+
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    result = continuation.advance_idle_session(_Service(), actor, cancelled=lambda: True)
+    assert result is None
+    assert submitted == []
+    assert resolve_calls == 0

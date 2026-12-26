@@ -124,21 +124,6 @@ AGENT_REASONING_CHECKLIST = [
 ]
 
 
-def _orphaned_goal_state_for_diagnosis(
-    status_payload: Mapping[str, object],
-    *,
-    registry_path: Path,
-    goal_id: str,
-) -> dict[str, object] | None:
-    """Detect an orphan only when the status snapshot says the Goal is unregistered."""
-    if goal_id not in _unregistered_goal_ids(status_payload):
-        return None
-    projection = _resolve("orphaned_goal_state_projection")(
-        _resolve("registry_project_root")(registry_path), goal_id
-    )
-    return dict(projection) if projection is not None else None
-
-
 def _quota_for_goal(
     status_payload: dict[str, object],
     goal_id: str,

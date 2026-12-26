@@ -140,6 +140,57 @@ def _original_journal(
     return registry, root, identity, journal
 
 
+def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore) -> bool:
+    session_id = turn.get("session_id")
+    request = turn.get("loopx_request")
+    actor = request.get("actor") if isinstance(request, Mapping) else None
+    if (not isinstance(actor, Mapping) or turn.get("status") != "completed"
+            or not isinstance(session_id, str) or actor.get("session_id") != session_id):
+        return False
+    try:
+        session = store.load_session(session_id)
+        if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
+            ("session_id", "session_id"), ("goal_id", "goal_id"),
+            ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
+        )):
+            return False
+        return True
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def stopped_wait_reason(
+    controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, object], result: Mapping[str, object],
+) -> str | None:
+    """Read the original unspent wait for both presentation and thread recovery."""
+    from ...control_plane.turn_driver.host_candidate import stopped_result_reason
+
+    if (result.get("schema_version") != "loopx_turn_execution_v0" or result.get("ok") is not True
+            or result.get("result_kind") != "wait" or result.get("status") != "stopped"
+            or not same_managed_session(turn, store)):
+        return None
+    receipt, effects = result.get("receipt"), result.get("effects")
+    if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
+            or receipt.get("status") != "stopped"
+            or receipt.get("result_kind") != "wait" or receipt.get("turn_key") != result.get("resume_turn_key")
+            or not isinstance(effects, Mapping) or effects.get("quota_spent") is not False
+            or type(result.get("quota_slot_spend_count")) is not int or result["quota_slot_spend_count"] != 0):
+        return None
+    try:
+        matched = _original_journal(controller, turn, result, kind="wait", status="stopped")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not matched:
+        return None
+    _, _, identity, journal = matched
+    lineage = receipt.get("lineage")
+    if (journal.get("receipt") != receipt or not isinstance(lineage, Mapping)
+            or any(lineage.get(k) != v for k, v in (
+                ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
+        return None
+    return stopped_result_reason(journal, receipt)
+
+
 def _matching_journal(
     controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str = "validated_progress",
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
@@ -173,6 +224,21 @@ def recovered_bound_repair(controller: ChatRuntimeController, turn: Mapping[str,
     return None
 
 
+def _committed_no_spend_accounted(
+    evidence: QuotaSettlementReadback, identity: SettlementIdentity, journal: Mapping[str, Any],
+) -> bool:
+    phases = journal.get("completed_phases")
+    if not isinstance(phases, list) or "typed_blocked_writeback_no_spend" not in phases:
+        return False
+    return (
+        evidence.identity.value == identity
+        and evidence.delivery.failure is None
+        and evidence.writeback.failure is None
+        and isinstance(evidence.writeback_run, Mapping)
+        and evidence.writeback_run.get("settlement_identity") == identity.as_dict()
+    )
+
+
 def _committed_progress(
     controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object],
 ) -> ProgressReadback | None:
@@ -193,7 +259,7 @@ def _committed_progress(
     evidence = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
     )
-    if _settled(evidence, identity):
+    if _settled(evidence, identity) or _committed_no_spend_accounted(evidence, identity, journal):
         return ProgressReadback(result, _original_summary(journal, journal["turn_key"]))
     return None
 
@@ -379,13 +445,12 @@ def _settlement_facts(
 def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry: Path, root: Path) -> dict[str, Any] | None:
     from ...cli_commands.turn import handle_turn_command
     from ...cli_runtime import _build_selected_parser
-    from .steward_turn import StewardTurnHost
+    from ...managed_runtime.task_lease import task_execution_lease, task_lease_proof
 
     req = turn["loopx_request"]
     actor = req["actor"]
     selected = {**req, "todo_id": facts["identity"].get("todo_id")}
     key = facts["journal"]["turn_key"]
-    host = StewardTurnHost(service.controller)
     args = _build_selected_parser("turn").parse_args([
         "turn", "run-once", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
         "--project", actor["workspace_path"], "--host", "generic-cli", "--resume-turn-key", key, "--execute",
@@ -408,7 +473,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
 
     result: dict[str, Any] = {}
     binding = (facts["lease"], facts.get("lease_key", "")) if "lease" in facts else None
-    with (host._task_execution_lease(selected, turn["turn_id"], recovery=True, recovery_binding=binding)
+    with (task_execution_lease(service.controller, selected, turn["turn_id"], recovery=True, recovery_binding=binding)
           if binding else nullcontext(None)) as lease:
         handle_turn_command(
             args, registry_path=registry, runtime_root_arg=str(root),
@@ -419,7 +484,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },
             native_completion_lease_resolver=(lambda: {
-                **host._task_lease_proof(selected, lease), "expected_writeback_source": facts["writeback_source"],
+                **task_lease_proof(service.controller, selected, lease), "expected_writeback_source": facts["writeback_source"],
             }) if lease else None,
         )
     kind = facts["journal"]["host_result_kind"]
@@ -579,6 +644,6 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.
-            from .steward_monitor_pump import wake_managed_continuation
+            from ...managed_runtime.scheduler import wake_managed_continuation
             wake_managed_continuation(controller, sid, turn, recovered=result)
         return True

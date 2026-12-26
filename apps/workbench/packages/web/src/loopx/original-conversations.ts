@@ -480,7 +480,12 @@ export async function readOriginalHistory(
     queuedInput,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
     imagesEnabled, steering: sessionSteering(snapshot.session),
-    messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: imagesEnabled }),
+    messages: parseManagerHistory(snapshot.messages, {
+      goalId: target.goalId,
+      includeImages: imagesEnabled,
+      uploadSessionId: target.sessionId,
+      preserveAttachmentOnly: true,
+    }),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
     activeTurn,
@@ -1194,6 +1199,10 @@ export async function inspectManagedTurn(
     replyRoute: replyRoutes[0] ?? null,
     replyRoutes,
   };
+}
+
+export function canSendManagedInstruction(target: OriginalConversation | null | undefined): boolean {
+  return Boolean(target?.executorId && knownPermission(target.requiredMode) && target.requiredMode !== 'read_only');
 }
 
 /** Plain input goes to the existing managed worker. Only explicit task actions select a Todo. */

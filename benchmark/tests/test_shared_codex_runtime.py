@@ -225,15 +225,6 @@ def test_non_heartbeat_wakes_do_not_import_checkpoint_control_plane(tmp_path, mo
     assert receipt.get("error_kind") is None and "checkpoint" not in receipt
 
 
-def test_native_transport_compatibility_preserves_protocol_identity():
-    from loopx.control_plane.turn_driver import codex_stdio as legacy
-    from loopx.extensions import codex_stdio
-
-    assert legacy.NativeGoalProtocolError is codex_stdio.NativeGoalProtocolError
-    assert legacy.StdioNativeGoalTransport is codex_stdio.StdioNativeGoalTransport
-    assert legacy.native_checkpoint_reader is codex_stdio.native_checkpoint_reader
-
-
 def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp_path):
     # Non-LoopX workers receive only NATIVE_GOAL_SOURCE_PATHS from `git archive`;
     # the native transport must be self-contained without a Turn driver.

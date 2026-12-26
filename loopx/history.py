@@ -50,7 +50,6 @@ from .control_plane.runtime.run_context_retention import (
 from .control_plane.runtime.run_index_duplicates import (
     classify_index_duplicate_records,
     duplicate_repair_decision,
-    index_identity,
 )
 from .control_plane.runtime.json_clone import clone_json_value
 from .control_plane.runtime.run_index_source import (
@@ -157,24 +156,6 @@ def _index_command_payload(
         "ok": True, "registry": str(registry_path), "runtime_root": str(runtime_root),
         "goal_filter": goal_id, "checked_goal_count": checked_goal_count, **extra,
     }
-
-
-def _group_index_lines(
-    lines: Iterable[str],
-) -> tuple[int, dict[tuple[str, str, str], list[tuple[int, dict[str, object]]]]]:
-    raw_count = 0
-    grouped: dict[tuple[str, str, str], list[tuple[int, dict[str, object]]]] = {}
-    for line_number, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        raw_count += 1
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(item, dict):
-            grouped.setdefault(index_identity(item), []).append((line_number, item))
-    return raw_count, grouped
 
 
 def goal_registry_digest(goal: Mapping[str, object]) -> str:
@@ -581,7 +562,6 @@ def load_index_snapshot(
             goal_id=observed_goal,
         )
     return snapshot
-
 
 
 def load_index(

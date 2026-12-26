@@ -56,6 +56,27 @@ def test_model_refusal_names_the_cause_and_the_repair():
         "本轮执行失败。本次调用已调用执行器，未写回任务状态。")
 
 
+def test_quota_exhausted_feedback_distinguishes_unbound_selection_and_bound_task():
+    unbound = {
+        "ok": False,
+        "error_code": "quota_exhausted",
+        "effects": {"host_invoked": True, "state_written": True},
+        "agent_selection": {"host_invoked": True, "todo_id": None},
+    }
+    feedback = incomplete_turn_feedback(unbound)
+    assert feedback == "执行器上游额度已达限制，本轮未完成。未进入任务执行，冷却后将自动重试。"
+    assert "已写回任务状态" not in feedback
+
+    bound = {
+        "ok": False,
+        "error_code": "quota_exhausted",
+        "effects": {"host_invoked": True, "state_written": False},
+        "agent_selection": {"host_invoked": True, "todo_id": "todo_1"},
+    }
+    bound_feedback = incomplete_turn_feedback(bound)
+    assert bound_feedback == "执行器上游额度已达限制，本轮未完成。本次调用已调用执行器，未写回任务状态。冷却后将自动重试。"
+
+
 def test_a_saved_model_refusal_reply_is_shown_as_recorded():
     reply = incomplete_turn_feedback({
         "ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "unsupported_model",
@@ -379,6 +400,24 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
         return project_native_turn_feedback([{**row, "wait_reason": "forged", **changes}], "s",
                                             lambda *_: turn, store=store, controller=object())[0]
 
+    # The runtime must use the same proof as the displayed reason, regardless
+    # of the saved message. A mid-size transcript alone cannot cause a reset.
+    from loopx.chat.oar_chat_adapter import should_rotate_bloated_agy_oar_thread
+
+    monkeypatch.setenv("LOOPX_AGY_BRAIN_ROOT", str(tmp_path))
+    monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
+    log = tmp_path / "thread-agy-001" / ".system_generated" / "logs" / "transcript.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text("x" * 400)
+    store.messages = lambda _: [row]
+    store.load_turn = lambda *_: turn
+
+    def rotates():
+        return should_rotate_bloated_agy_oar_thread(
+            SimpleNamespace(store=store), session=session, selected_agent="agy-cli", native_resume="thread-agy-001",
+        )
+
+    assert rotates() == (reason == "no_typed_host_result")
     view = project()
     assert view["wait_reason"] == ("wait" if phrase == "已暂停" else reason)
     assert phrase in view["text"] and "private" not in str(view)
@@ -389,6 +428,7 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
     assert "wait_reason" not in project(origin="native_loopx")
     assert "wait_reason" not in project(role="user")
     turn["response"]["message"] = "An actual answer"
+    assert rotates() == (reason == "no_typed_host_result")
     assert project(text="An actual answer")["text"] == "An actual answer"
     turn["response"]["message"] = message
     for obj, field, value in [(session, "managed_agent_id", "other"), (actor, "goal_instance_id", "new"),
@@ -399,6 +439,8 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
         obj[field] = value
         path.write_text(json.dumps(journal))
         assert project() == row
+        assert not rotates()
         obj[field] = original
     path.unlink()
+    assert not rotates()
     assert project() == row
