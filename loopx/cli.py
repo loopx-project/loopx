@@ -17,7 +17,6 @@ from .cli_commands.automation_cadence import (
 )
 
 import argparse
-import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
