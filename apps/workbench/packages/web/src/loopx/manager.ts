@@ -31,10 +31,14 @@ export interface ChatUpload {
 
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
+  /** The history endpoint binds these uncharged stops to the original receipt. */
+  waitReason?: 'wait' | 'no_typed_host_result' | 'missing_host_execution_evidence' | 'unsupported_host_result_kind';
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   images?: ChatImage[];
   uploads?: ChatUpload[];
+  /** True when the raw Core user message carried non-empty attachments or uploads, even when omitted from display. */
+  hasAttachments?: boolean;
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
@@ -1153,8 +1157,8 @@ export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[
 }
 
 export function parseManagerHistory(raw: unknown, {
-  goalId, includeImages = false, uploadSessionId,
-}: { goalId?: string; includeImages?: boolean; uploadSessionId?: string } = {}): ManagerMessage[] {
+  goalId, includeImages = false, uploadSessionId, preserveAttachmentOnly = false,
+}: { goalId?: string; includeImages?: boolean; uploadSessionId?: string; preserveAttachmentOnly?: boolean } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -1164,16 +1168,31 @@ export function parseManagerHistory(raw: unknown, {
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
     const uploads = uploadSessionId && role === 'user' ? chatUploads(record.uploads, uploadSessionId) : [];
+    const rawHasAttachments = role === 'user' && (
+      chatImages(record.attachments).length > 0
+      || (Array.isArray(record.attachments) && record.attachments.some(entry => {
+        const mime = objectRow(entry).mime_type;
+        return mime === 'text/plain' || mime === 'text/markdown';
+      }))
+      || (Array.isArray(record.uploads) && record.uploads.length > 0)
+    );
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
-    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length)) continue;
+    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length && !(preserveAttachmentOnly && rawHasAttachments))) continue;
+    const reason = record.wait_reason;
+    const waitReason = role === 'agent' && record.origin == null && typeof record.turn_id === 'string'
+      && record.turn_id && record.message_id === `managed.${record.turn_id}.completed`
+      && (reason === 'wait' || reason === 'no_typed_host_result' || reason === 'missing_host_execution_evidence'
+        || reason === 'unsupported_host_result_kind') ? reason : undefined;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(waitReason && { waitReason }),
       ...(delegations.length ? {delegations} : {}),
       ...(images.length ? { images } : {}),
       ...(uploads.length ? { uploads } : {}),
+      ...(rawHasAttachments ? { hasAttachments: true as const } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,

@@ -15,7 +15,35 @@ test('on another machine, a path of the API goes through the hub to the same pat
 test('relay connection failures explain the node-side recovery', () => {
   assert.match(hostProblem('not_joined'), /接入配置/);
   assert.match(hostProblem('relay_lost'), /自己重连/);
+  assert.match(hostProblem('auth'), /SSH 认证/);
+  assert.match(hostProblem('host_key'), /指纹/);
+  assert.match(hostProblem('unreachable'), /不可达/);
+  assert.match(hostProblem('forward_denied'), /端口转发/);
+  assert.match(hostProblem('no_ssh'), /OpenSSH/);
+  assert.match(hostProblem('ssh_failed', 'exit 255'), /exit 255/);
   assert.match(hostProblem(undefined), /检查节点/);
+});
+
+test('SSH host management calls target the hub machine directly even when viewing a remote host', async () => {
+  const calls: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
+    return new Response(JSON.stringify({ aliases: ['devbox'], ok: true }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const api = new Api('t', '', 'devbox');
+    await api.sshHostAliases();
+    await api.probeSshHost('devbox');
+    await api.addSshHost('devbox', 'Dev Box');
+    assert.deepEqual(calls, [
+      'GET /api/hosts/ssh/aliases',
+      'POST /api/hosts/ssh/probe',
+      'POST /api/hosts/ssh',
+    ]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 test('a machine\'s auto-titles and extension memory are asked on that machine, not this hub', async () => {

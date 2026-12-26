@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.runtime_shadow import (
@@ -22,9 +22,15 @@ GOAL = "read-transport"
 OWN = "todo_owned"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "todo-list-read-transport-runtime"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
 def read_cli(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project = tmp_path / "project with spaces"
     project.mkdir()
@@ -72,11 +78,6 @@ def read_cli(tmp_path, monkeypatch, request):
         return json.loads(result.stdout) if format_name == "json" else result.stdout
 
     yield request.param, run, prefix, state
-    subprocess.run(
-        [sys.executable, "-c", ("from loopx.control_plane.effect_runtime import effect_runtime_result;"
-         "effect_runtime_result('runtime.shutdown', {}, retry_safe=False)")],
-        cwd=REPO, capture_output=True, text=True, timeout=30, check=True,
-    )
 
 
 @pytest.mark.parametrize("read_cli", ["unmigrated"], indirect=True)
@@ -206,3 +207,62 @@ def test_todo_help_does_not_load_mutation_owners():
     result = subprocess.run([sys.executable, "-c", script], cwd=REPO,
                             capture_output=True, text=True, timeout=45, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_list_goal_todos_include_rollout_events_flag_and_staged_reconcile(
+    read_cli, monkeypatch,
+):
+    from loopx.control_plane.todos import goal_todo_projection, list_readback
+    from loopx.control_plane.turn_driver import replan_successor_publication
+
+    _, _, prefix, _ = read_cli
+    registry = Path(prefix[prefix.index("--registry") + 1])
+    runtime = Path(prefix[prefix.index("--runtime-root") + 1])
+    goal_id = "read-transport"
+
+    with pytest.raises(ValueError, match="include_rollout_events must be a boolean"):
+        list_readback.list_goal_todos(
+            registry_path=registry,
+            runtime_root_arg=str(runtime),
+            goal_id=goal_id,
+            include_rollout_events="no",  # type: ignore[arg-type]
+        )
+
+    observed_params: list[dict[str, object]] = []
+    real_project = goal_todo_projection.project_todo_read
+
+    def spy_project(params):
+        observed_params.append(dict(params))
+        return real_project(params)
+
+    monkeypatch.setattr(goal_todo_projection, "project_todo_read", spy_project)
+    list_readback.list_goal_todos(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        status="deferred",
+        include_acceptance=False,
+    )
+    list_readback.list_goal_todos(
+        registry_path=registry,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        role="agent",
+        status="deferred",
+        include_acceptance=False,
+        include_rollout_events=False,
+    )
+    assert "rollout_event_source" in observed_params[0]
+    assert "rollout_event_source" not in observed_params[1]
+
+    observed_params.clear()
+    replan_successor_publication.reconcile_settled_replan_successors(
+        registry_path=registry,
+        runtime_root=runtime,
+        runtime_root_arg=str(runtime),
+        goal_id=goal_id,
+        agent_id="codex-main",
+    )
+    assert len(observed_params) == 1
+    assert "rollout_event_source" not in observed_params[0]

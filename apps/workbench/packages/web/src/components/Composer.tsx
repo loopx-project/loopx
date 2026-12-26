@@ -12,7 +12,7 @@ import { isOptimisticThreadId, UnconfirmedTurnError } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
-import { channelRows, childTaskReportSummary, noteImageKey, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
+import { channelRows, childTaskReportSummary, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
 import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
 import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
@@ -55,12 +55,46 @@ import {
   IconStop,
   IconTarget,
 } from './icons';
+import {
+  GoalOptimizeButton,
+  GoalOptimizeFillUndo,
+  GoalOptimizeNotice,
+  GoalOptimizeStrip,
+  useGoalOptimize,
+  type GoalOptimizeApi,
+} from './GoalOptimizeStrip';
 import { t } from '../i18n';
+import {
+  EMPTY_NOTE_EDIT,
+  addNoteWithImages,
+  applyNoteComment,
+  beginNoteEdit,
+  cancelNoteEditSession,
+  classifyNoteEditKey,
+  commitNoteEditSession,
+  isImeComposing,
+  removeDraftImage,
+  removeDraftNote,
+  resolveDraftNotesForSend,
+  type DraftNote,
+  type NoteEditSession,
+} from './draft-notes';
 
-/** A passage noted for the next message. The id ties it to its highlight in the conversation. */
-export interface DraftNote extends Note {
-  id: string;
-}
+export {
+  EMPTY_NOTE_EDIT,
+  addNoteWithImages,
+  applyNoteComment,
+  beginNoteEdit,
+  cancelNoteEditSession,
+  classifyNoteEditKey,
+  commitNoteEditSession,
+  isImeComposing,
+  removeDraftImage,
+  removeDraftNote,
+  resolveDraftNotesForSend,
+  type DraftNote,
+  type NoteEditSession,
+};
 
 /** What is left unsent in a box: the words, noted passages and pictures. */
 interface Draft {
@@ -79,7 +113,8 @@ interface Draft {
 }
 
 /** A box's content as the one text it is sent as: the notes, numbered, then the words. */
-const asMessage = (text: string, notes: Note[], references: ContextReference[] = []) => withNotes(notes, withReferences(attachedReferences(references, notes), text));
+const asMessage = (text: string, notes: DraftNote[], references: ContextReference[] = [], images: PreparedImage[] = []) =>
+  withNotes(resolveDraftNotesForSend(notes, images), withReferences(attachedReferences(references, notes), text));
 
 /** How long a send may take before the button says it is still going. */
 const SLOW_SEND_MS = 400;
@@ -90,10 +125,6 @@ const SEND_CLICK_SUPPRESS_MS = 500;
 /** Safety timeout if a mobile IME commits silently on blur without firing compositionend. */
 const IME_FALLBACK_MS = 120;
 const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
-
-/** Safari may report composition as ended on the Enter keydown that still belongs to the IME. */
-export const isImeComposing = (event: Pick<KeyboardEvent<HTMLElement>, 'nativeEvent'>): boolean =>
-  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
 
 /**
  * While the thread's own agent is out of plan, bringing one other local instance in with @ hands it
@@ -373,6 +404,8 @@ interface Props {
   left: ReactNode | ((text: string, hasMedia: boolean, busy: boolean) => ReactNode);
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
+  /** Inline ✨ freeform Goal optimization, enabled only on the fresh main loop draft canvas. */
+  goalOptimize?: { api: GoalOptimizeApi; cwd: string | null; agent?: string | null; model?: string | null };
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
   voiceControls?: ReactNode;
@@ -479,6 +512,7 @@ export function Composer({
   takeover,
   left,
   right,
+  goalOptimize,
   composerActions,
   voiceControls,
   commands,
@@ -537,13 +571,19 @@ export function Composer({
   // Waiting messages being taken back into the box, hidden before the thread list catches up.
   const [taking, setTaking] = useState<string[]>([]);
   const queued = useMemo(() => taking.length ? queuedProp.filter(q => !taking.includes(q.id)) : queuedProp, [queuedProp, taking]);
-  // On a phone several waiting rows can take over the space reserved for the conversation. They
-  // start as one summary row; a failed message keeps the list open because its recovery is urgent.
+  // Several waiting rows can take over the space reserved for the conversation on any viewport.
+  // They start as one summary row; a failed message keeps the list open because its recovery is urgent.
   const [queueOpen, setQueueOpen] = useState(false);
   useEffect(() => { setQueueOpen(false); }, [draftKey]);
   useEffect(() => { if (queued.length <= 1) setQueueOpen(false); }, [queued.length]);
   const queueHasError = queued.some(q => q.error);
-  const compactQueue = narrow && queued.length > 1 && !queueHasError;
+  const compactQueue = queued.length > 1 && !queueHasError;
+  const queuedPreview = (q: QueuedMessage) =>
+    q.childTaskReport
+      ? childTaskReportSummary(q.childTaskReport)
+      : q.channel?.parts
+        ? channelRows(q.channel, q.text).map((row, index) => `${index > 0 ? ' · ' : ''}${row.text}`).join('')
+        : referencePreview(q.text) || (q.targets?.length ? t('app.collab') : q.files ? t('uploads.file') : q.videos ? t('videos.video') : t('images.image'));
   useEffect(() => {
     setTaking(current => current.length && current.some(id => !queuedProp.some(q => q.id === id)) ? current.filter(id => queuedProp.some(q => q.id === id)) : current);
   }, [queuedProp]);
@@ -564,6 +604,9 @@ export function Composer({
   const [notePreview, setNotePreview] = useState<{ noteId: string; url: string; name: string } | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingComment, setEditingComment] = useState('');
+  const noteEditRef = useRef<NoteEditSession>(EMPTY_NOTE_EDIT);
+  const noteEditComposingRef = useRef(false);
+  const noteEditInputRef = useRef<HTMLInputElement | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -572,13 +615,17 @@ export function Composer({
   const addRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const isTouch = useIsTouch();
+  // Scope is the draft identity only. goalOptimize cwd/presence must NOT join it: the optimize
+  // hook watches cwd and api through independent effects, while a scope change here would flip
+  // loadedScope and stop the render-time draftRef sync, silently dropping state-only additions
+  // (images/mentions/slash-command fills) that land after a cold-start cwd load or cwd switch.
   const scope = JSON.stringify([draftKey, draftGeneration]);
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const loadedScope = useRef(scope);
   const [unconfirmed, setUnconfirmed] = useState<UnconfirmedDraft[]>();
   const [inspecting, setInspecting] = useState<UnconfirmedDraft>();
   const inFlight = useRef<Sending | null>(null);
-  const unsettled = inFlight.current != null && matchesSendingText(asMessage(text, notes, references), inFlight.current);
+  const unsettled = inFlight.current != null && matchesSendingText(asMessage(text, notes, references, images), inFlight.current);
   const draftRef = useRef<Draft>({ text, notes, references, images, videos });
   // A navigation renders before its layout cleanup. Keep the departing draft, not the arriving key's stale state.
   if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, unconfirmed, ...(unsettled ? { sending: inFlight.current! } : {}) };
@@ -724,9 +771,74 @@ export function Composer({
     updateDraft({ references: (current.references ?? []).map(replace), notes: current.notes.map(note => note.reference?.id === id ? { ...note, reference: replace(note.reference) } : note) });
   }, onError, () => attachedReferences(draftRef.current.references ?? [], draftRef.current.notes));
   const referencePending = () => referencePaste.isPending() || pickerPending.current || attachedReferences(draftRef.current.references ?? [], draftRef.current.notes).some(value => value.pending);
+  const syncNoteEditDomValue = (targetId?: string) => {
+    const input = noteEditInputRef.current;
+    const current = noteEditRef.current;
+    if (input && current.id && (targetId === undefined || current.id === targetId)) {
+      noteEditRef.current = { ...current, comment: input.value };
+    }
+  };
+  const resetNoteEdit = () => {
+    noteEditRef.current = EMPTY_NOTE_EDIT;
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+  };
+  const focusNoteEditEnd = () => {
+    const input = noteEditInputRef.current;
+    if (!input) return;
+    input.focus();
+    const len = input.value.length;
+    try {
+      input.setSelectionRange(len, len);
+    } catch {
+      // Ignore input types that do not support selection ranges.
+    }
+  };
+  const startNoteEdit = (targetId: string) => {
+    syncNoteEditDomValue();
+    const next = beginNoteEdit(draftRef.current.notes, noteEditRef.current, targetId);
+    noteEditRef.current = next.session;
+    noteEditComposingRef.current = false;
+    flushSync(() => {
+      if (next.changed) updateDraft({ notes: next.notes });
+      setEditingNoteId(next.session.id);
+      setEditingComment(next.session.comment);
+    });
+    focusNoteEditEnd();
+  };
+  const changeNoteEdit = (value: string) => {
+    if (noteEditRef.current.id) noteEditRef.current = { ...noteEditRef.current, comment: value };
+    setEditingComment(value);
+  };
+  const commitNoteEdit = (targetId?: string, durable = true) => {
+    syncNoteEditDomValue(targetId);
+    const next = commitNoteEditSession(draftRef.current.notes, noteEditRef.current, targetId);
+    if (next.session === noteEditRef.current) return;
+    noteEditRef.current = next.session;
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+    if (next.changed) updateDraft({ notes: next.notes }, durable);
+  };
+  const cancelNoteEdit = () => {
+    noteEditRef.current = cancelNoteEditSession(noteEditRef.current);
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+    ref.current?.focus();
+  };
+  const blurNoteEdit = (targetId: string) => {
+    if (noteEditRef.current.canceled) {
+      noteEditRef.current = EMPTY_NOTE_EDIT;
+      noteEditComposingRef.current = false;
+      return;
+    }
+    commitNoteEdit(targetId);
+  };
   useLayoutEffect(() => {
     setReferenceSignal(0); setReferenceQuery(''); setPickerPending(false);
-    setEditingNoteId(null); setNotePreview(null);
+    resetNoteEdit(); setNotePreview(null);
     referenceMention.current = null;
   }, [scope]);
   const chooseReference = (reference: ContextReference) => {
@@ -775,10 +887,20 @@ export function Composer({
     if (!note) return;
     const { nonce: _nonce, ...added } = note;
     const current = draftRef.current;
-    const dupImage = added.image && !added.comment.trim()
-      && current.notes.some((existing) => existing.image && !existing.comment.trim() && noteImageKey(existing.image) === noteImageKey(added.image!));
-    if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) onError(t('references.limit', 12));
-    else if (!dupImage && !current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
+    if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) {
+      added.pendingImages?.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      onError(t('references.limit', 12));
+    } else {
+      const merged = addNoteWithImages(current.notes, current.images, added, MAX_IMAGES, preparing);
+      merged.rejectedUrls.forEach((url) => URL.revokeObjectURL(url));
+      if (merged.droppedCount > 0) onError(t('composer.maxImagesDropped', MAX_IMAGES));
+      if (merged.addedNote) {
+        updateDraft({
+          notes: merged.notes,
+          ...(merged.images.length !== current.images.length ? { images: merged.images } : {}),
+        });
+      }
+    }
     onNoteConsumed?.(added.id);
     ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -889,11 +1011,13 @@ export function Composer({
 
   const takeDraft = (): string => {
     if (sendingRef.current) return '';
+    commitNoteEdit(undefined, false);
     const current = draftRef.current;
-    const message = asMessage(current.text, current.notes, current.references);
+    const message = asMessage(current.text, current.notes, current.references, current.images);
     referencePaste.invalidate();
     setReferenceSignal(0);
     // The box may be gone before it renders again; its last word on the draft must be the empty one.
+    resetNoteEdit();
     updateDraft({ text: '', notes: [], references: [] });
     return message;
   };
@@ -951,6 +1075,7 @@ export function Composer({
     setImages([]);
     setText('');
     setNotes([]);
+    resetNoteEdit();
     setReferences([]);
     setMentions([]);
     if (draftKey !== undefined) keepDraft(draftKey, draftRef.current.unconfirmed?.length
@@ -1033,7 +1158,7 @@ export function Composer({
     const ready = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
     const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (failed) onError(failed.reason instanceof Error ? failed.reason.message : t('composer.imageFailed'));
-    if (ready.length) setImages((prev) => [...prev, ...ready]);
+    if (ready.length) updateDraft({ images: [...draftRef.current.images, ...ready] }, false);
     ref.current?.focus();
   };
 
@@ -1092,11 +1217,9 @@ export function Composer({
   };
 
   const removeImage = (id: string) => {
-    setImages((prev) => {
-      const gone = prev.find((img) => img.id === id);
-      if (gone) URL.revokeObjectURL(gone.previewUrl);
-      return prev.filter((img) => img.id !== id);
-    });
+    const next = removeDraftImage(draftRef.current.notes, draftRef.current.images, id);
+    if (next.removed) URL.revokeObjectURL(next.removed.previewUrl);
+    updateDraft({ images: next.images, notes: next.notes });
   };
 
   const choose = (row: Selectable) => {
@@ -1240,6 +1363,10 @@ export function Composer({
   const pendingQueueSend = useSyncExternalStore(subscribeDrafts, () => draftKey !== undefined && queueSends.has(draftKey), () => false);
   const showSending = slow || (pendingQueueSend && !busy);
   const canSend = (hasContent || allowEmptySend) && !busy && !pendingQueueSend && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  // The optimize accept path writes the formatted Goal into the box synchronously before submit,
+  // so its launch gate must NOT depend on the current textarea content (the user may have cleared
+  // the box while the preview was open). Mirrors every send gate except the content check.
+  const canLaunchOptimized = !busy && !pendingQueueSend && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference && !sendingRef.current;
   useEffect(() => {
     if (autoFocus && !isTouch) ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1281,7 +1408,13 @@ export function Composer({
 
   const submit = async (requestedMode?: 'send' | 'queue' | 'steer') => {
     if (referencePending()) { onError(t('references.pending')); return; }
-    if (!canSend || sendingRef.current || pendingImeSend.current) return;
+    // Read the live draft ref: optimize accept synchronously writes the formatted Goal via
+    // updateDraft before calling submit, while this render's `canSend` may still reflect a box the
+    // user cleared while the preview was open. Only the content requirement is read live; every
+    // other gate still applies exactly as in `canSend`.
+    const liveHasContent = hasContent || hasDraftContent(draftRef.current);
+    const liveCanSend = (liveHasContent || allowEmptySend) && !busy && !pendingQueueSend && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+    if (!liveCanSend || sendingRef.current || pendingImeSend.current) return;
     if (composing.current) {
       // Keep this tap: blur asks the native IME to commit, and compositionend (or a short fallback
       // if the keyboard commits silently on blur) resumes the send without deadlocking the button.
@@ -1299,6 +1432,10 @@ export function Composer({
     if (uploadsBlocked && videos.length) return onError(uploadsBlocked);
     if (images.length && attachBlocked) return onError(attachBlocked);
     if (taker && (images.length || videos.length)) return onError(t('composer.takeoverAttachments'));
+    // A real send wins over any stale optimize preview / error / fill-undo chip: cancel the model
+    // call and clear every optimize surface so a late reply can never touch the sent draft.
+    optimize.dismiss();
+    commitNoteEdit(undefined, false);
     const sent: Draft = {
       text: draftRef.current.text,
       notes: [...draftRef.current.notes],
@@ -1309,7 +1446,7 @@ export function Composer({
     };
     const attached = attachedReferences(sent.references ?? [], sent.notes).map(value => value.id);
     if (attached.length > 12) return onError(t('references.limit', 12));
-    const message = asMessage(sent.text, sent.notes, sent.references);
+    const message = asMessage(sent.text, sent.notes, sent.references, sent.images);
     const previous = inFlight.current?.text === message ? inFlight.current.delivery : undefined;
     if (previous && previous.scope !== delivery?.scope) return onError(t('composer.sendScopeChanged'));
     const identity = previous ?? (delivery?.scope ? {
@@ -1342,6 +1479,7 @@ export function Composer({
     }
     setText('');
     setNotes([]);
+    resetNoteEdit();
     setReferences([]);
     setMentions([]);
     setImages([]);
@@ -1440,6 +1578,38 @@ export function Composer({
   };
   const submitRef = useRef(submit);
   submitRef.current = submit;
+
+  // Inline ✨ Goal optimization (fresh main loop draft only). The hook keeps its own abort /
+  // generation state; it only reads the box and writes through the same draft + send path.
+  const optimize = useGoalOptimize({
+    api: goalOptimize?.api,
+    cwd: goalOptimize?.cwd ?? null,
+    agent: goalOptimize?.agent ?? null,
+    model: goalOptimize?.model ?? null,
+    text,
+    scope,
+    acceptEnabled: canLaunchOptimized,
+    replaceText: (value) => updateDraft({ text: value }, false),
+    focusTextarea: () => ref.current?.focus(),
+    launch: (value) => { updateDraft({ text: value }, false); void submit(); },
+  });
+  // Clicking the ✨ button moves focus onto it (outside the textarea), so the textarea's own
+  // onKeyDown never sees Escape. Mirror the addOpen document listener: a document-level Escape
+  // closes/cancels an active optimize surface and returns focus to the box. Higher-priority overlays
+  // keep their own Escape handling; IME composition keeps its native Escape semantics.
+  useEffect(() => {
+    if (!goalOptimize || !optimize.active) return;
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (isImeComposing({ nativeEvent: event })) return;
+      if (addOpen || menuOpen || mentionOpen || editingNoteId) return;
+      event.preventDefault();
+      optimize.dismiss();
+      ref.current?.focus();
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [goalOptimize, optimize.active, optimize.dismiss, addOpen, menuOpen, mentionOpen, editingNoteId]);
   const compositionEnd = () => {
     composing.current = false;
     if (imeFallbackTask.current !== null) {
@@ -1534,6 +1704,13 @@ export function Composer({
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseMention(mentionRows[mentionActive] ?? mentionRows[0]); return; }
     }
     if (menuKeyDown(e)) return;
+    // Escape closes an active optimize preview/notice first (and its in-flight request), before
+    // the host's own Escape collapse behavior. IME composition keeps its own Escape semantics.
+    if (e.key === 'Escape' && !isImeComposing(e) && optimize.active) {
+      e.preventDefault();
+      optimize.dismiss();
+      return;
+    }
     if (e.key === 'Escape' && onEscape && !isImeComposing(e)) {
       e.preventDefault();
       onEscape();
@@ -1749,17 +1926,24 @@ export function Composer({
             document.body,
           )}
           {queued.length > 0 && (
-            <div className={`queue${narrow && queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
+            <div className={`queue${queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
               {compactQueue && (
                 <button type="button" className="queue-summary" aria-expanded={queueOpen} onClick={() => setQueueOpen((open) => !open)}>
-                  <span className="queue-text">{t('composer.queueCount', queued.length)}</span>
+                  <span className="queue-summary-count">{t('composer.queueCount', queued.length)}</span>
+                  {!queueOpen && queued[0] && (
+                    <span className="queue-text queue-summary-preview" title={queuedPreview(queued[0])}>
+                      {queuedPreview(queued[0])}
+                    </span>
+                  )}
                   <IconChevron size={14} open={queueOpen} />
                 </button>
               )}
-              {(!compactQueue || queueOpen) && queued.map((q) => (
+              {(!compactQueue || queueOpen) && queued.map((q) => {
+                const error = q.recovered ? t('composer.queueRecovered') : q.error && t('composer.queueFailed', q.error);
+                return (
                 <div key={q.id} className="queue-entry">
                 <div className="queue-item">
-                  <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.error ? 'composer.notSent' : 'composer.queue')}</span>
+                  <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.recovered ? 'composer.queueReview' : q.error ? 'composer.notSent' : 'composer.queue')}</span>
                   <span className={`queue-text${q.channel?.parts ? ' parts' : ''}`} title={q.childTaskReport ? childTaskReportSummary(q.childTaskReport) : referencePreview(q.text)}>
                     {q.childTaskReport
                       ? <span className="muted">{childTaskReportSummary(q.childTaskReport)}</span>
@@ -1781,9 +1965,10 @@ export function Composer({
                     <IconClose size={13} />
                   </button>
                 </div>
-                {q.error && <div className="queue-error" role="alert" title={t('composer.queueFailed', q.error)}><span className="queue-error-text">{t('composer.queueFailed', q.error)}</span></div>}
+                {error && <div className="queue-error" role="alert" title={error}><span className="queue-error-text">{error}</span></div>}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -1827,15 +2012,15 @@ export function Composer({
               {notes.map((n, i) => {
                 const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
                 const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+                const boundImages = (n.attachedImageIds ?? [])
+                  .map((imgId) => {
+                    const idx = images.findIndex((img) => img.id === imgId);
+                    return idx >= 0 ? { image: images[idx]!, index: idx + 1 } : null;
+                  })
+                  .filter((entry): entry is { image: PreparedImage; index: number } => entry !== null);
                 const editing = editingNoteId === n.id;
-                const commitComment = () => {
-                  const trimmed = editingComment.trim();
-                  setEditingNoteId(null);
-                  if (trimmed === n.comment) return;
-                  updateDraft({ notes: draftRef.current.notes.map((value) => (value.id === n.id ? { ...value, comment: trimmed } : value)) });
-                };
                 return (
-                <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
+                <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}${editing ? ' editing' : ''}`}>
                   <span className="note-num">{i + 1}</span>
                   {n.image && (
                     <NoteImageThumb
@@ -1845,30 +2030,44 @@ export function Composer({
                       onOpen={(url, name) => setNotePreview({ noteId: n.id, url, name })}
                     />
                   )}
-                  <span className="note-body">
+                  <span
+                    className={`note-body${editing ? ' editing' : ''}`}
+                    onMouseDown={(e) => {
+                      if (!editing) e.preventDefault();
+                    }}
+                    onClick={() => {
+                      if (!editing) startNoteEdit(n.id);
+                    }}
+                  >
                     {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
                     <span className="note-quote" title={n.quote || imgLabel}>
                       {n.quote || imgLabel}
                     </span>
                     {editing ? (
                       <input
-                        autoFocus
+                        ref={noteEditInputRef}
                         type="text"
                         className="note-edit-input"
                         value={editingComment}
                         placeholder={t('composer.noteCommentPlaceholder')}
                         aria-label={t('composer.editNoteComment')}
-                        onChange={(e) => setEditingComment(e.target.value)}
-                        onBlur={commitComment}
+                        onChange={(e) => changeNoteEdit(e.target.value)}
+                        onCompositionStart={() => { noteEditComposingRef.current = true; }}
+                        onCompositionEnd={(e) => {
+                          noteEditComposingRef.current = false;
+                          changeNoteEdit(e.currentTarget.value);
+                        }}
+                        onBlur={() => blurNoteEdit(n.id)}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !isImeComposing(e)) {
+                          const action = classifyNoteEditKey(e, noteEditComposingRef.current);
+                          if (action === 'commit') {
                             e.preventDefault();
-                            commitComment();
+                            commitNoteEdit(n.id);
                             ref.current?.focus();
-                          } else if (e.key === 'Escape') {
+                          } else if (action === 'cancel') {
                             e.preventDefault();
-                            setEditingNoteId(null);
-                            ref.current?.focus();
+                            e.stopPropagation();
+                            cancelNoteEdit();
                           }
                         }}
                       />
@@ -1876,7 +2075,24 @@ export function Composer({
                       n.comment && <span className="note-comment">{n.comment}</span>
                     )}
                   </span>
-                  {n.image && (
+                  {boundImages.length > 0 && (
+                    <button
+                      type="button"
+                      className="note-attached-chip with-thumbs"
+                      aria-label={t('composer.noteAttachedLabel', boundImages.length)}
+                      title={t('files.preview')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setPreview(boundImages[0]!.image)}
+                    >
+                      <span className="note-attached-thumbs">
+                        {boundImages.slice(0, 3).map((entry) => (
+                          <img key={entry.image.id} src={entry.image.previewUrl} alt="" draggable={false} />
+                        ))}
+                      </span>
+                      <span>{t('composer.noteAttached', boundImages.length)}</span>
+                    </button>
+                  )}
+                  <span className="note-actions">
                     <button
                       type="button"
                       className="note-edit-btn"
@@ -1885,29 +2101,32 @@ export function Composer({
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         if (editing) {
-                          commitComment();
+                          commitNoteEdit(n.id);
+                          ref.current?.focus();
                         } else {
-                          setEditingNoteId(n.id);
-                          setEditingComment(n.comment);
+                          startNoteEdit(n.id);
                         }
                       }}
                     >
                       <IconEdit size={13} />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="quote-remove"
-                    aria-label={t('composer.removeNote', i + 1)}
-                    title={t('composer.removeNoteTitle')}
-                    onClick={() => {
-                      if (editingNoteId === n.id) setEditingNoteId(null);
-                      if (notePreview?.noteId === n.id) setNotePreview(null);
-                      updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) });
-                    }}
-                  >
-                    <IconClose size={13} />
-                  </button>
+                    <button
+                      type="button"
+                      className="quote-remove"
+                      aria-label={t('composer.removeNote', i + 1)}
+                      title={t('composer.removeNoteTitle')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (noteEditRef.current.id === n.id) resetNoteEdit();
+                        if (notePreview?.noteId === n.id) setNotePreview(null);
+                        const next = removeDraftNote(draftRef.current.notes, draftRef.current.images, n.id);
+                        next.removedImages.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+                        updateDraft({ notes: next.notes, images: next.images });
+                      }}
+                    >
+                      <IconClose size={13} />
+                    </button>
+                  </span>
                 </div>
                 );
               })}
@@ -1928,6 +2147,26 @@ export function Composer({
               ))}
             </div>)}
           </div>}
+          {goalOptimize && optimize.phase === 'ready' && optimize.result && (
+            <GoalOptimizeStrip
+              result={optimize.result}
+              acceptDisabled={!canLaunchOptimized}
+              onAccept={optimize.accept}
+              onFill={optimize.fill}
+              onDismiss={optimize.dismiss}
+            />
+          )}
+          {goalOptimize && optimize.phase === 'error' && optimize.error && (
+            <GoalOptimizeNotice
+              error={optimize.error}
+              retryable={optimize.errorRetryable}
+              onRetry={optimize.retry}
+              onClose={optimize.dismiss}
+            />
+          )}
+          {goalOptimize && optimize.phase === 'idle' && optimize.canUndoFill && (
+            <GoalOptimizeFillUndo onUndo={optimize.undoFill} onDismiss={optimize.dismissFillUndo} />
+          )}
           <textarea
             ref={ref}
             rows={1}
@@ -2055,6 +2294,9 @@ export function Composer({
               <button className="send-btn stop" onClick={onStop} aria-label={t('composer.stop')} title={t('composer.stopTurn')}>
                 <IconStop size={16} />
               </button>
+            )}
+            {goalOptimize && (
+              <GoalOptimizeButton controller={optimize} disabled={disabled || busy || menuBusy} />
             )}
             {runningQueueSteerActive && hasContent && !showSending ? (
               <SplitSendButton key={steeringTurn} {...split} disabled={!canSend} primaryEvents={sendEvents}

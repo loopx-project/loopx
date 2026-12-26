@@ -648,6 +648,55 @@ export function validateTurnStartHookInvocation(input: {
   return { ...result };
 }
 
+/** A missing legacy dispatch has no reported mutation. A damaged one is unknown. */
+export function turnStartHookMutation(result: JsonObject, localOnly = false): boolean | null {
+  if (!Object.hasOwn(result, "turn_start_capability_hook_dispatch")) return false;
+  const dispatch = jsonObject(result.turn_start_capability_hook_dispatch);
+  if (dispatch?.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
+      || dispatch.phase !== "turn_start" || !Array.isArray(dispatch.results)
+      || (dispatch.uncertain_local_effects !== undefined && dispatch.uncertain_local_effects !== false)) return null;
+  let mutated = false;
+  for (const raw of dispatch.results) {
+    const row = jsonObject(raw);
+    if (typeof row?.local_private_state_mutated !== "boolean"
+        || (localOnly && row.external_writes_performed !== false)) return null;
+    mutated ||= row.local_private_state_mutated;
+  }
+  return mutated;
+}
+
+/** A caller with independent proof of no task writes may account for the
+ * aggregate write bit with a complete, purely local observation (or a
+ * host-invoked unbound selection that only reserved local cadence state). */
+export function repeatableTurnStart(
+  result: JsonObject,
+  allowObservation = false,
+  allowCadenceReservation = false,
+): boolean {
+  const mutation = turnStartHookMutation(result, true);
+  const written = jsonObject(result.effects)?.state_written;
+  if (
+    mutation === null
+    || (allowObservation && mutation !== written && !(allowCadenceReservation && mutation === false && written === true))
+  ) {
+    return false;
+  }
+  const dispatch = jsonObject(result.turn_start_capability_hook_dispatch);
+  if (!dispatch) return true;
+  if (!Array.isArray(dispatch.failures) || dispatch.failures.length || !Array.isArray(dispatch.results)
+      || dispatch.invoked_count !== dispatch.results.length || dispatch.registered_count !== dispatch.results.length)
+    return false;
+  if (!mutation) return true;
+  return allowObservation && dispatch.results.every(raw => {
+    const row = jsonObject(raw);
+    if (row?.local_private_state_mutated === false) return true;
+    const readback = jsonObject(row?.readback);
+    return row?.schema_version === TURN_START_HOOK_RESULT_SCHEMA_VERSION && row.phase === "turn_start"
+      && row.status === "observed" && row.error_code == null && row.has_error !== true
+      && readback?.ok === true && readback.state_written === true && readback.todo_write_performed === false;
+  });
+}
+
 /** Transport failed context observations to the executor, not only diagnostics.
  * Missing context never means empty context or a grant to use a stale cache.
  */

@@ -28,7 +28,7 @@ from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import effect_runtime_request_scope
 from ..quota.ledger_readback import _copied_goal_run_file_name
 from ..runtime.time import parse_timestamp
-from ...chat.completed_todos import CompletedTodoPages
+from .history_pages import CompletedTodoPages
 from ...status_server import is_loopback_host
 from .ssh_host_catalog import configured_ssh_host_aliases
 

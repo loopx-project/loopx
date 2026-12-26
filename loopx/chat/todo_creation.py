@@ -4,31 +4,68 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..agent_registry import registered_agent_ids_for_goal
-from ..chat import todo_create_was_duplicate
-from ..control_plane.collaboration.action_store import action_checkpoint_steps, is_todo_create_recovery
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityUnavailable,
-    check_canonical_todo_commit_current,
-)
-from ..control_plane.todos.mutation_api import add_goal_todo
-from ..control_plane.todos.provider_projection import projection_delivery_requires_ack
-from ..file_lock import LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED, lock_holder_liveness, try_exclusive_file_lock
-from .todo_action_contracts import ChatTodoActionHost
-from .todo_action_create import (
-    ReviewedCreateAuthority,
-    create_confirmation_conflict,
-    create_no_write,
-    pending_create_projection,
-    prepared_create_arguments,
-    read_reviewed_create_authority,
-    recover_create_display,
-    save_create_plan,
-)
-from .todo_source import ChatTodoSource, ChatTodoSourceChanged, resolve_chat_todo_source
+if TYPE_CHECKING:
+    from .todo_action_contracts import ChatTodoActionHost
+    from .todo_action_create import ReviewedCreateAuthority
+    from .todo_source import ChatTodoSource
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": ("loopx.agent_registry", "registered_agent_ids_for_goal"),
+    "todo_create_was_duplicate": ("loopx.chat", "todo_create_was_duplicate"),
+    "action_checkpoint_steps": ("loopx.control_plane.collaboration.action_store", "action_checkpoint_steps"),
+    "is_todo_create_recovery": ("loopx.control_plane.collaboration.action_store", "is_todo_create_recovery"),
+    "LocalCoordinationAuthorityUnavailable": (
+        "loopx.control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "check_canonical_todo_commit_current": (
+        "loopx.control_plane.coordination.local_authority",
+        "check_canonical_todo_commit_current",
+    ),
+    "add_goal_todo": ("loopx.control_plane.todos.mutation_api", "add_goal_todo"),
+    "projection_delivery_requires_ack": (
+        "loopx.control_plane.todos.provider_projection",
+        "projection_delivery_requires_ack",
+    ),
+    "LOCK_HOLDER_DEAD": ("loopx.file_lock", "LOCK_HOLDER_DEAD"),
+    "LOCK_HOLDER_RELEASED": ("loopx.file_lock", "LOCK_HOLDER_RELEASED"),
+    "lock_holder_liveness": ("loopx.file_lock", "lock_holder_liveness"),
+    "try_exclusive_file_lock": ("loopx.file_lock", "try_exclusive_file_lock"),
+    "ChatTodoActionHost": ("loopx.chat.todo_action_contracts", "ChatTodoActionHost"),
+    "ReviewedCreateAuthority": ("loopx.chat.todo_action_create", "ReviewedCreateAuthority"),
+    "create_confirmation_conflict": ("loopx.chat.todo_action_create", "create_confirmation_conflict"),
+    "create_no_write": ("loopx.chat.todo_action_create", "create_no_write"),
+    "pending_create_projection": ("loopx.chat.todo_action_create", "pending_create_projection"),
+    "prepared_create_arguments": ("loopx.chat.todo_action_create", "prepared_create_arguments"),
+    "read_reviewed_create_authority": ("loopx.chat.todo_action_create", "read_reviewed_create_authority"),
+    "recover_create_display": ("loopx.chat.todo_action_create", "recover_create_display"),
+    "save_create_plan": ("loopx.chat.todo_action_create", "save_create_plan"),
+    "ChatTodoSource": ("loopx.chat.todo_source", "ChatTodoSource"),
+    "ChatTodoSourceChanged": ("loopx.chat.todo_source", "ChatTodoSourceChanged"),
+    "resolve_chat_todo_source": ("loopx.chat.todo_source", "resolve_chat_todo_source"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 class ChatTodoCreationMixin:
@@ -36,7 +73,7 @@ class ChatTodoCreationMixin:
 
     @staticmethod
     def _create_authority(source: ChatTodoSource, goal_id: str) -> ReviewedCreateAuthority:
-        return read_reviewed_create_authority(source, goal_id)
+        return _resolve("read_reviewed_create_authority")(source, goal_id)
 
     @staticmethod
     def _monitor_create_fingerprint(source: ChatTodoSource, authority: ReviewedCreateAuthority) -> str:
@@ -49,35 +86,6 @@ class ChatTodoCreationMixin:
             "provider_revision": authority["provider_revision"],
         })
 
-    def _save_create_plan(
-        self: ChatTodoActionHost,
-        proposal: dict[str, Any],
-        source: ChatTodoSource,
-        authority: ReviewedCreateAuthority,
-        *,
-        fingerprint: str,
-        **metadata: Any,
-    ) -> dict[str, Any]:
-        return save_create_plan(
-            self.store, proposal, source, authority, fingerprint=fingerprint, metadata=metadata,
-        )
-
-    @staticmethod
-    def _prepared_create_arguments(
-        proposal: dict[str, Any], source: ChatTodoSource,
-    ) -> dict[str, str]:
-        return prepared_create_arguments(proposal, source)
-
-    def _create_no_write(
-        self: ChatTodoActionHost, proposal: dict[str, Any], fingerprint: str,
-    ) -> dict[str, Any]:
-        return create_no_write(self, proposal, fingerprint)
-
-    def _create_confirmation_conflict(
-        self: ChatTodoActionHost, proposal: dict[str, Any], error: LocalCoordinationAuthorityUnavailable,
-    ) -> dict[str, Any]:
-        return create_confirmation_conflict(self, proposal, error)
-
     def _creation_lock_path(self: ChatTodoActionHost, proposal_id: str) -> Path:
         from .actions import _opaque
 
@@ -88,7 +96,7 @@ class ChatTodoCreationMixin:
         return root / "task-starts" / f"{key}.json"
 
     def _creation_lock(self: ChatTodoActionHost, proposal_id: str) -> AbstractContextManager[Path | None]:
-        return try_exclusive_file_lock(
+        return _resolve("try_exclusive_file_lock")(
             ChatTodoCreationMixin._creation_lock_path(self, proposal_id),
             operation="confirm_task_start",
         )
@@ -96,14 +104,14 @@ class ChatTodoCreationMixin:
     def _project_creation_recovery(self: ChatTodoActionHost, proposal: dict[str, Any]) -> dict[str, Any]:
         if proposal.get("status") != "applying" or proposal.get("checkpoint") is not None:
             return proposal
-        if not is_todo_create_recovery(proposal) or (proposal.get("context") or {}).get("binding_id"):
+        if not _resolve("is_todo_create_recovery")(proposal) or (proposal.get("context") or {}).get("binding_id"):
             return proposal
         # Read the holder record without acquiring the lock. Apply still takes
         # the same kernel fence and validates the current reviewed source.
-        liveness, _ = lock_holder_liveness(
+        liveness, _ = _resolve("lock_holder_liveness")(
             ChatTodoCreationMixin._creation_lock_path(self, str(proposal["proposal_id"]))
         )
-        if liveness in {LOCK_HOLDER_DEAD, LOCK_HOLDER_RELEASED}:
+        if liveness in {_resolve("LOCK_HOLDER_DEAD"), _resolve("LOCK_HOLDER_RELEASED")}:
             return {**proposal, "creation_retry_available": True}
         return proposal
 
@@ -137,7 +145,7 @@ class ChatTodoCreationMixin:
         requested_scope = normalize_steward_monitor_scope(_as_dict(signal_scope))
         if requested_scope is None:
             raise ValueError("signal_scope cannot be empty")
-        steps = action_checkpoint_steps(proposal)
+        steps = _resolve("action_checkpoint_steps")(proposal)
         scope_step = steps.get("monitor_scope_written")
         if isinstance(scope_step, dict):
             if scope_step.get("todo_id") != todo_id or scope_step.get("target_key") != target_key:
@@ -146,7 +154,7 @@ class ChatTodoCreationMixin:
             if current_scope == requested_scope:
                 return "applied", current_scope
             return "preserved_current", current_scope
-        if todo_create_was_duplicate(result):
+        if _resolve("todo_create_was_duplicate")(result):
             current_scope = read_steward_monitor_scope(source.runtime_root, goal_id, target_key)
             if current_scope is None:
                 return "not_applied", None
@@ -169,7 +177,7 @@ class ChatTodoCreationMixin:
         def _commit_ownership() -> str:
             if not has_commit_witness:
                 return "unavailable"
-            return check_canonical_todo_commit_current(
+            return _resolve("check_canonical_todo_commit_current")(
                 runtime_root=source.runtime_root,
                 goal_id=goal_id,
                 todo_id=todo_id,
@@ -270,15 +278,16 @@ class ChatTodoCreationMixin:
         from .actions import _monitor_metadata, _monitor_text, _opaque, _receipt_id
 
         goal_id = str(parameters["goal_id"])
-        source = resolve_chat_todo_source(self, goal_id)
-        steps = action_checkpoint_steps(proposal)
+        source = _resolve("resolve_chat_todo_source")(self, goal_id)
+        checkpoint_steps = _resolve("action_checkpoint_steps")
+        steps = checkpoint_steps(proposal)
         if "todo_create_prepared" not in steps:
-            authority = read_reviewed_create_authority(source, goal_id)
+            authority = _resolve("read_reviewed_create_authority")(source, goal_id)
             fingerprint = ChatTodoCreationMixin._monitor_create_fingerprint(source, authority)
             if fingerprint != proposal["expected_state_fingerprint"]:
-                return create_no_write(self, proposal, fingerprint)
+                return _resolve("create_no_write")(self, proposal, fingerprint)
         agent_id = str(parameters["agent_id"])
-        if agent_id not in registered_agent_ids_for_goal(source.goal):
+        if agent_id not in _resolve("registered_agent_ids_for_goal")(source.goal):
             raise ValueError("monitor Agent must be registered for the Goal")
         if "todo_create_prepared" not in steps:
             metadata = _monitor_metadata(parameters)
@@ -286,7 +295,7 @@ class ChatTodoCreationMixin:
             resume_when = stop if stop and not (metadata.get("expires_at") or metadata.get("watch_only")) else None
             if not (metadata.get("expires_at") or resume_when or metadata.get("watch_only")):
                 metadata["watch_only"] = "true"
-            proposal = save_create_plan(
+            proposal = _resolve("save_create_plan")(
                 self.store,
                 proposal,
                 source,
@@ -294,18 +303,18 @@ class ChatTodoCreationMixin:
                 fingerprint=fingerprint,
                 metadata={"resume_when": resume_when, "monitor_metadata": metadata},
             )
-        arguments = prepared_create_arguments(proposal, source)
+        arguments = _resolve("prepared_create_arguments")(proposal, source)
         operation_id = arguments["operation_id"]
-        steps = action_checkpoint_steps(proposal)
+        steps = checkpoint_steps(proposal)
         created = steps.get("todo_created")
         if isinstance(created, dict):
             binding = created.get("source")
             if not isinstance(binding, dict) or binding.get("operation_id") != operation_id:
-                raise ChatTodoSourceChanged("Restore the original Goal source to recover this Monitor confirmation.")
+                raise _resolve("ChatTodoSourceChanged")("Restore the original Goal source to recover this Monitor confirmation.")
             source.require_review(binding)
             todo_id = _opaque(created.get("todo_id"), field="todo_id")
             duplicate = created.get("already_exists") is True
-            delivery, op_result = recover_create_display(
+            delivery, op_result = _resolve("recover_create_display")(
                 source,
                 goal_id=goal_id,
                 todo_id=todo_id,
@@ -349,7 +358,7 @@ class ChatTodoCreationMixin:
             plan_resume_when = raw_plan.get("resume_when")
             plan_monitor_metadata = raw_plan.get("monitor_metadata")
             try:
-                result = add_goal_todo(
+                result = _resolve("add_goal_todo")(
                     registry_path=source.registry_path,
                     runtime_root_arg=str(source.runtime_root),
                     goal_id=goal_id,
@@ -369,10 +378,10 @@ class ChatTodoCreationMixin:
                     expected_registry_sha256=arguments["expected_registry_sha256"],
                     expected_store_identity=arguments["expected_store_identity"],
                 )
-            except LocalCoordinationAuthorityUnavailable as error:
-                return create_confirmation_conflict(self, proposal, error)
+            except _resolve("LocalCoordinationAuthorityUnavailable") as error:
+                return _resolve("create_confirmation_conflict")(self, proposal, error)
             todo_id = _opaque(result.get("todo_id"), field="todo_id")
-            duplicate = todo_create_was_duplicate(result)
+            duplicate = _resolve("todo_create_was_duplicate")(result)
             delivery = str(result["projection_delivery"])
             proposal = self.store.save_checkpoint(
                 proposal_id,
@@ -400,8 +409,8 @@ class ChatTodoCreationMixin:
             parameters=parameters,
             result=result,
         )
-        if not projection_delivery_requires_ack(delivery):
-            return pending_create_projection(self.store, proposal_id, todo_id=todo_id, operation_id=operation_id)
+        if not _resolve("projection_delivery_requires_ack")(delivery):
+            return _resolve("pending_create_projection")(self.store, proposal_id, todo_id=todo_id, operation_id=operation_id)
         if signal_scope_status == "unverified":
             failed = self.store.mark_failed(
                 proposal_id,

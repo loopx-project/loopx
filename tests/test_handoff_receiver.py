@@ -127,7 +127,7 @@ def test_common_context_and_human_display_are_independent(monkeypatch):
 
 
 @pytest.mark.parametrize("placement", ["item", "asset", "item_todos", "asset_todos"])
-@pytest.mark.parametrize("wire", ["v2", "legacy_enabled", "legacy_disabled", "removed"])
+@pytest.mark.parametrize("wire", ["v2", "legacy_enabled", "legacy_disabled", "removed", "tree"])
 def test_handoff_retains_configured_checks_from_each_readback_source(placement, wire):
     source = status_fixture()
     item = source["attention_queue"]["items"][0]
@@ -146,6 +146,9 @@ def test_handoff_retains_configured_checks_from_each_readback_source(placement, 
     document = copy.deepcopy(checks)
     if wire.startswith("legacy_"):
         document["enabled"] = wire == "legacy_enabled"
+    elif wire == "tree":
+        document = {"acceptance_tree": {"schema_version": "loopx_goal_acceptance_tree_v0",
+            "goal_id": "handoff-contract", "revision": 1, "objective": "Check the export"}}
     elif wire == "removed":
         document = {"revision": 4}
     targets = {
@@ -162,7 +165,7 @@ def test_handoff_retains_configured_checks_from_each_readback_source(placement, 
     assert handoff["ok"], handoff
     core = handoff["replan_context"]["core_goal"]
     assert core["acceptance_contract"] == (
-        document if wire in {"v2", "legacy_enabled"} else None
+        document if wire in {"v2", "legacy_enabled", "tree"} else None
     )
     assert core["objective"] is None, "A selected check objective is not the whole Goal"
     assert source == before

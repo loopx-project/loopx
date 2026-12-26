@@ -12,6 +12,13 @@ import pytest
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "collaboration-mcp-runtime"):
+        yield
 
 
 def test_serving_mcp_still_requires_an_explicit_workspace(tmp_path):
@@ -90,13 +97,11 @@ def test_mailbox_lock_timeout_reports_recovery_and_preserves_the_operation_key(t
 
 
 def test_stdio_lost_read_response_preserves_original_page_and_result_receipts(tmp_path, monkeypatch):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.control_plane.collaboration.inbox import _receipt, _root, acknowledge, pending
     from loopx.control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
     from loopx.control_plane.collaboration.peers import request, return_result
     from loopx.control_plane.projects.registry_codec import source_session_registry_transaction
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry = tmp_path / "registry.json"
     ref = {"goal_id": "delivery", "goal_instance_id": "ginst_" + "a" * 32}
     with source_session_registry_transaction(registry, operation="create_inbox_fixture", create=lambda: {
@@ -395,9 +400,8 @@ def test_bound_peer_read_preserves_result_without_resupplying_inbox(tmp_path, mo
     from loopx.control_plane.turn_driver.codex_cli import (
         LOOPX_DELEGATION_CODEX_MCP_SERVER_NAME, collaboration_mcp_turn_environment,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     config["goals"][0]["coordination"]["registered_agents"].append("agent-b")
@@ -483,9 +487,8 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
     from loopx.control_plane.turn_driver.codex_cli import (
         LOOPX_DELEGATION_CODEX_MCP_SERVER_NAME, collaboration_mcp_turn_environment,
     )
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     config["goals"][0]["coordination"]["registered_agents"].append("agent-b")
@@ -640,11 +643,10 @@ def test_bound_peer_return_pages_keep_deferred_results_for_the_next_turn(tmp_pat
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_stdio_receiver_links_existing_work_and_returns_without_duplicate_tasks(tmp_path, monkeypatch, provider):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
     from loopx.control_plane.collaboration.peers import request, read_inbox
     from loopx.control_plane.collaboration.inbox import _root
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text())
     config["goals"][0]["coordination"]["registered_agents"].append("agent-b")

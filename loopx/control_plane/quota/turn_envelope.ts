@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
 } from "../capabilities/explore_context_delivery.ts";
-import { compactRunnableCandidates, compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactRunnableCandidates, compactTodoContextSource, outcomeReadPlan, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -1057,11 +1057,13 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       compactWork.source_count = origSources.length;
       compactWork.source_index = origSources.slice(0, THIN_SOURCE_INDEX_LIMIT).map((entry, index) => {
         const row = object(entry);
+        const address = {pointer: `${pointer}/${index}`};
         return {
           index,
           source: typeof row.source === "string" ? row.source : null,
           ...(typeof row.kind === "string" && row.kind ? {kind: row.kind} : {}),
-          pointer: `${pointer}/${index}`,
+          ...address,
+          ...outcomeReadPlan(decision, row, address),
           bytes: jsonByteLength(entry),
           sha256_16: sectionDigest16(entry),
         };

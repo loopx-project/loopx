@@ -174,28 +174,39 @@ def _submit_progress(service, runtime, sid, actor, task):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("conflicts", [1, 2])
-def test_contended_index_rechecks_only_the_original_delivery(steward, tmp_path, monkeypatch, provider, conflicts):
+@pytest.mark.parametrize("target", ["index", "registry", "maintenance"])
+def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_path, monkeypatch, provider, conflicts, target):
     from loopx import file_lock
+    from loopx.control_plane.quota import execution_preparation
 
     service, sid, actor, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
     store, runtime, *_ = steward
-    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    registry, root = commands.native_goal_source(runtime, actor["goal_id"])
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
     acquire = file_lock.exclusive_mutation_file_lock
+    contested_path, operation = {
+        "index": (index, "refresh-state"),
+        "registry": (registry, "refresh-state-registry"),
+        "maintenance": (execution_preparation.shadow_maintenance_lock_target(root, actor["goal_id"]),
+                        "refresh-state-execution"),
+    }[target]
     attempts = []
 
     @contextmanager
     def compete(path, **kwargs):
-        if path == index and kwargs.get("operation") == "refresh-state":
+        if path == contested_path and kwargs.get("operation") == operation and (
+            target == "index" or kwargs.get("timeout_seconds") == 0
+        ):
             attempts.append(capture.read_bytes())
             if len(attempts) <= conflicts:
-                with acquire(path, operation="peer"), acquire(path, timeout_seconds=0, **kwargs):
+                with acquire(path, operation="peer"), acquire(path, **{**kwargs, "timeout_seconds": 0}):
                     pytest.fail("contended write entered")
         with acquire(path, **kwargs) as lock:
             yield lock
 
     with monkeypatch.context() as patch:
-        patch.setattr(file_lock, "exclusive_mutation_file_lock", compete)
+        owner = execution_preparation if target == "maintenance" else file_lock
+        patch.setattr(owner, "exclusive_mutation_file_lock", compete)
         turn = _submit_progress(service, runtime, sid, actor, task)
     result = turn["response"]["native_loopx"]
     assert attempts == [capture.read_bytes()] * 2

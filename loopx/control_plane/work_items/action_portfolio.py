@@ -1,21 +1,47 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import importlib
 from typing import Any
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from ..goals.goal_vision_policy import DEFAULT_PLANNING_HORIZON_GOAL
 from ..coordination.coordination_state_contract_generated import (
     ACTION_PORTFOLIO_PLANNING_PACKET_REQUEST_SCHEMA,
     ACTION_PORTFOLIO_PLANNING_PACKET_RESULT_SCHEMA,
     ACTION_PORTFOLIO_SELECTION_REQUEST_SCHEMA,
     ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA,
 )
-from ..todos.contract import normalize_todo_id, normalize_todo_task_class
-from .planning_inventory import (
-    build_quota_planning_inventory_request,
-    compact_planning_candidate,
-)
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
+    "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
+    "DEFAULT_PLANNING_HORIZON_GOAL": ("..goals.goal_vision_policy", "DEFAULT_PLANNING_HORIZON_GOAL"),
+    "normalize_todo_id": ("..todos.contract", "normalize_todo_id"),
+    "normalize_todo_task_class": ("..todos.contract", "normalize_todo_task_class"),
+    "build_quota_planning_inventory_request": (
+        ".planning_inventory",
+        "build_quota_planning_inventory_request",
+    ),
+    "compact_planning_candidate": (".planning_inventory", "compact_planning_candidate"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 ACTION_SELECTION_QUALIFICATION_REQUEST_SCHEMA_VERSION = ACTION_PORTFOLIO_SELECTION_REQUEST_SCHEMA
 ACTION_SELECTION_QUALIFICATION_SCHEMA_VERSION = ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA
@@ -30,7 +56,7 @@ RETAINED_ACTION_SELECTION_REENTRY_SCHEMA_VERSION = (
 
 
 def _compact_candidate(value: Mapping[str, Any]) -> dict[str, Any] | None:
-    return compact_planning_candidate(value)
+    return _resolve("compact_planning_candidate")(value)
 
 
 def _frontier_acceptance_gaps(
@@ -56,8 +82,9 @@ def build_quota_planning_packet(
     goal_frontier_projection: Mapping[str, Any] | None,
     replan_selection_context: Mapping[str, Any] | None = None,
     source_status: Mapping[str, Any] | None = None,
-    planning_horizon_goal: bool = DEFAULT_PLANNING_HORIZON_GOAL,
+    planning_horizon_goal: bool = True,
     advancement_choice: Mapping[str, Any] | None = None,
+    automatic_todo_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Project every requested planning lens through one TypeScript request."""
 
@@ -65,7 +92,7 @@ def build_quota_planning_packet(
         raise ValueError("planning_horizon_goal must be a boolean")
     if not projection_enabled and not include_detail and replan_selection_context is None:
         return {}
-    inventory_request = build_quota_planning_inventory_request(
+    inventory_request = _resolve("build_quota_planning_inventory_request")(
         goal_id=goal_id,
         selected=selected,
         agent_id=agent_id,
@@ -83,12 +110,13 @@ def build_quota_planning_packet(
         if planning_horizon_goal and source_status and source_status.get("registry") else None
     )
     try:
-        projected = effect_runtime_result(
+        projected = _resolve("effect_runtime_result")(
             "work_item.action_portfolio.project",
             {
                 "schema_version": QUOTA_PLANNING_PACKET_REQUEST_SCHEMA_VERSION,
                 "planning_inventory_request": inventory_request,
                 "projection_enabled": projection_enabled,
+                **({"automatic_todo_ids": list(automatic_todo_ids)} if automatic_todo_ids else {}),
                 **({"advancement_choice": advancement_choice} if advancement_choice else {}),
                 "include_detail": include_detail,
                 "acceptance_gaps": _frontier_acceptance_gaps(
@@ -99,7 +127,7 @@ def build_quota_planning_packet(
                    if replan_selection_context is not None else {}),
             },
         )
-    except EffectRuntimeRejected as exc:
+    except _resolve("EffectRuntimeRejected") as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(projected, Mapping) or (
         projected.get("schema_version") != QUOTA_PLANNING_PACKET_SCHEMA_VERSION
@@ -136,7 +164,7 @@ def qualify_action_selection(
 
     compact_candidate = _compact_candidate(candidate) if candidate is not None else None
     try:
-        result = effect_runtime_result(
+        result = _resolve("effect_runtime_result")(
             "work_item.action_selection.qualify",
             {
                 "schema_version": ACTION_SELECTION_QUALIFICATION_REQUEST_SCHEMA_VERSION,
@@ -151,7 +179,7 @@ def qualify_action_selection(
                 "goal_health_ok": goal_health_ok,
             },
         )
-    except EffectRuntimeRejected as exc:
+    except _resolve("EffectRuntimeRejected") as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping) or (
         result.get("schema_version") != ACTION_SELECTION_QUALIFICATION_SCHEMA_VERSION
@@ -174,16 +202,17 @@ def qualify_action_selection_from_inventory(
 ) -> dict[str, Any]:
     """Resolve the requested task class before invoking the typed reducer."""
 
+    normalize_id = _resolve("normalize_todo_id")
     requested_item = next(
         (
             item
             for item in source_items
-            if normalize_todo_id(item.get("todo_id")) == requested_todo_id
+            if normalize_id(item.get("todo_id")) == requested_todo_id
         ),
         None,
     )
     requested_task_class = (
-        normalize_todo_task_class(
+        _resolve("normalize_todo_task_class")(
             requested_item.get("task_class"),
             text=str(requested_item.get("text") or ""),
             action_kind=requested_item.get("action_kind"),
@@ -214,7 +243,7 @@ def reconcile_retained_action_selection(
     """Ask the typed owner whether a reentry may bind its new projection."""
 
     try:
-        result = effect_runtime_result(
+        result = _resolve("effect_runtime_result")(
             "work_item.action_selection.reconcile_retained",
             {
                 "schema_version": (
@@ -226,7 +255,7 @@ def reconcile_retained_action_selection(
                 "replan_obligation_id": replan_obligation_id,
             },
         )
-    except EffectRuntimeRejected as exc:
+    except _resolve("EffectRuntimeRejected") as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping) or (
         result.get("schema_version")

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {originalCreationTaskSelection} from "../../loopx/control_plane/goals/task_validation_plan.ts";
 
-import {canonicalNativeTaskSandboxPolicy} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {canonicalNativeTaskSandboxPolicy} from "../../loopx/control_plane/collaboration/managed_session_admission.ts";
 
 const basis = (outcomes: unknown[]) => ({status: "loaded", provider_revision: "current",
   goal_acceptance_contract: {outcome_requirements: {outcomes}}});

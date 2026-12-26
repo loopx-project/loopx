@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import json
 import select
 import socket
 import subprocess
@@ -121,6 +120,27 @@ def _discovery_registry(registry_path: Path) -> dict[str, Any]:
         return load_project_registry(registry_path)
     except FileNotFoundError:
         return {}
+
+
+def _redact_json_value(value: Any, *, protected_paths: list[Path]) -> Any:
+    """Redact local paths per string/key without corrupting JSON escapes."""
+    if isinstance(value, str):
+        return redact_local_paths(value, protected_paths=protected_paths)
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_json_value(item, protected_paths=protected_paths)
+            for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            (
+                redact_local_paths(key, protected_paths=protected_paths)
+                if isinstance(key, str)
+                else key
+            ): _redact_json_value(item, protected_paths=protected_paths)
+            for key, item in value.items()
+        }
+    return value
 
 
 def _discovery_contract(registry_path: Path) -> dict[str, Any]:
@@ -388,15 +408,13 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
                     # Discovery stays metadata-only: redact with the roots this
                     # server knows, without requiring the full runtime wiring.
                     runtime_root = getattr(self.server, "runtime_root", None)
-                    directory = json.loads(
-                        redact_local_paths(
-                            json.dumps(directory, ensure_ascii=False),
-                            protected_paths=[
-                                self.server.registry_path,
-                                *(getattr(self.server, "scan_roots", None) or []),
-                                *([runtime_root] if runtime_root else []),
-                            ],
-                        )
+                    directory = _redact_json_value(
+                        directory,
+                        protected_paths=[
+                            self.server.registry_path,
+                            *(getattr(self.server, "scan_roots", None) or []),
+                            *([runtime_root] if runtime_root else []),
+                        ],
                     )
                     self._send_json(directory)
                     return
@@ -529,11 +547,9 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
                     self.server.runtime_root,
                     *([status_runtime_root] if status_runtime_root else []),
                 ]
-                projection = json.loads(
-                    redact_local_paths(
-                        json.dumps(projection, ensure_ascii=False),
-                        protected_paths=protected_paths,
-                    )
+                projection = _redact_json_value(
+                    projection,
+                    protected_paths=protected_paths,
                 )
                 if delivery_review:
                     # Validate the outbound view, after removing owner-local paths.

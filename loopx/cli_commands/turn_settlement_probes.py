@@ -3,18 +3,48 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import importlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..cli_rollout import turn_rollout_identity_fields
-from ..control_plane.quota.settlement import (
-    QuotaSettlementReadback,
-    SettlementIdentity,
-    SettlementStepKind,
-    read_heartbeat_settlement,
-)
-from ..control_plane.todos.durable_completion import read_durable_completion_evidence
-from ..control_plane.todos.path_resolution import resolve_todo_state_path
+if TYPE_CHECKING:
+    from ..control_plane.quota.settlement import (
+        QuotaSettlementReadback,
+        SettlementIdentity,
+        SettlementStepKind,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "turn_rollout_identity_fields": ("..cli_rollout", "turn_rollout_identity_fields"),
+    "QuotaSettlementReadback": ("..control_plane.quota.settlement", "QuotaSettlementReadback"),
+    "SettlementIdentity": ("..control_plane.quota.settlement", "SettlementIdentity"),
+    "SettlementStepKind": ("..control_plane.quota.settlement", "SettlementStepKind"),
+    "read_heartbeat_settlement": ("..control_plane.quota.settlement", "read_heartbeat_settlement"),
+    "read_durable_completion_evidence": (
+        "..control_plane.todos.durable_completion",
+        "read_durable_completion_evidence",
+    ),
+    "resolve_todo_state_path": ("..control_plane.todos.path_resolution", "resolve_todo_state_path"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 EXACT_SETTLEMENT_READBACK_NOT_FOUND = (
     "exact settlement readback unexpectedly returned not-found"
@@ -28,7 +58,7 @@ def resolve_turn_settlement_identity(
     plan = transaction.get("settlement_plan")
     raw = plan.get("identity") if isinstance(plan, Mapping) else None
     identity = raw if isinstance(raw, Mapping) else {}
-    resolved = SettlementIdentity(
+    resolved = _resolve("SettlementIdentity")(
         goal_id=str(identity.get("goal_id") or goal_id),
         agent_id=str(identity.get("agent_id") or agent_id),
         todo_id=str(identity.get("todo_id") or selected_todo.get("todo_id") or ""),
@@ -99,7 +129,7 @@ def append_turn_settlement_event(
                 else {}
             ),
         },
-        idempotency_fields=turn_rollout_identity_fields(
+        idempotency_fields=_resolve("turn_rollout_identity_fields")(
             goal_ref=goal_ref,
             include_todo=bool(settlement_identity.todo_id),
             include_status=event_kind == "todo_complete",
@@ -143,7 +173,7 @@ def read_original_settlement(
     settlement_identity: SettlementIdentity,
     confirm_spend_ref: str | None = None,
 ) -> QuotaSettlementReadback:
-    readback = read_heartbeat_settlement(
+    readback = _resolve("read_heartbeat_settlement")(
         runtime_root, goal_id=settlement_identity.goal_id, agent_id=settlement_identity.agent_id,
         todo_id=settlement_identity.todo_id, turn_instance_id=settlement_identity.turn_instance_id,
         replan_obligation_id=settlement_identity.replan_obligation_id,
@@ -191,13 +221,13 @@ def build_turn_settlement_resolvers(
         if not todo_id:
             return None
         try:
-            _state_project, state_file = resolve_todo_state_path(
+            _state_project, state_file = _resolve("resolve_todo_state_path")(
                 registry_path=registry_path,
                 goal_id=goal_id,
                 project=None,
                 state_file=None,
             )
-            return read_durable_completion_evidence(
+            return _resolve("read_durable_completion_evidence")(
                 state_file,
                 todo_id=todo_id,
                 registry_path=registry_path,
@@ -213,13 +243,13 @@ def build_turn_settlement_resolvers(
         todo_id = str(selected_todo.get("todo_id") or "")
         if not todo_id:
             raise ValueError("terminal completion requires one selected Todo")
-        _state_project, state_file = resolve_todo_state_path(
+        _state_project, state_file = _resolve("resolve_todo_state_path")(
             registry_path=registry_path,
             goal_id=goal_id,
             project=None,
             state_file=None,
         )
-        readback = read_durable_completion_evidence(
+        readback = _resolve("read_durable_completion_evidence")(
             state_file,
             todo_id=todo_id,
             registry_path=registry_path,
@@ -247,7 +277,7 @@ def build_turn_settlement_resolvers(
         try:
             require_effect_ref(
                 effect_ref,
-                SettlementStepKind.DURABLE_WRITEBACK,
+                _resolve("SettlementStepKind").DURABLE_WRITEBACK,
             )
             readback = original_settlement()
             run = readback.writeback_run
@@ -302,7 +332,7 @@ def build_turn_settlement_resolvers(
 
     def spend_resolver(effect_ref: str) -> dict[str, object]:
         try:
-            require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
+            require_effect_ref(effect_ref, _resolve("SettlementStepKind").QUOTA_SPEND)
             readback = original_settlement(confirm_spend_ref=effect_ref if spend_confirmation_only else None)
             run = readback.spend_run
             event = readback.spend_event
@@ -338,7 +368,7 @@ def build_turn_settlement_resolvers(
         try:
             require_effect_ref(
                 effect_ref,
-                SettlementStepKind.TERMINAL_CLOSEOUT,
+                _resolve("SettlementStepKind").TERMINAL_CLOSEOUT,
             )
             readback = original_settlement()
             event = readback.completion_event
