@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import Any, ClassVar, Self
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ActionConflictError": ("..control_plane.collaboration.action_store", "ActionConflictError"),
