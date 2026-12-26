@@ -121,6 +121,7 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
   const number = item.turnNumber;
   const thread = item.threadId || task?.task.threadId;
   const phase = item.phase;
+  const unconfirmed = !auto && item.status === 'paused' && phase === 'dispatch_unconfirmed';
   const step = phase && steps[phases[phase]];
   const evidence = expanded && <>
     {(restoredWrite || item.evidenceSummary) && <div><dt>{t('turns.evidenceSummary')}</dt>
@@ -150,9 +151,11 @@ function TurnCard({ item, actions, task }: { item: DisplayTurn; actions: TurnAct
             {number > 0 && <span>#{number}</span>}<strong>{item.title}</strong>
             <span className="turn-status">
               {item.status === 'verified' && <IconCheckCircle size={13} />}
-              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}{recovery || t(item.status === 'idle'
-                ? idleLabel : item.status === 'user_intervened'
-                  ? 'mainConv.dock.status.user_intervened' : `turns.${item.status}`)}
+              {item.status === 'needs_user' && <IconAlertTriangle size={13} />}
+              {recovery || t(unconfirmed ? 'mainConv.dock.status.dispatch_unconfirmed'
+                : item.status === 'idle' ? idleLabel
+                : item.status === 'user_intervened' ? 'mainConv.dock.status.user_intervened'
+                : `turns.${item.status}`)}
             </span>
           </span>
           <span className="turn-meta">

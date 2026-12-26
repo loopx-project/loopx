@@ -301,6 +301,10 @@ export type StewardInlineCard =
       id: string;
       kind: 'plan_approval';
       planId: string;
+      detailsDeferred?: string;
+      detailVersion?: string;
+      taskCount?: number;
+      detailScope?: { goalId?: string | null; parentThreadId?: string | null };
       title: string;
       ownerSteps: StewardOwnerStep[];
       tasks: Array<{
@@ -594,6 +598,7 @@ export type StewardTaskPermissionMode = 'read_only' | 'ask' | 'auto_edit' | 'ful
 
 export type StewardTaskStatus =
   | 'awaiting_approval'
+  | 'dispatch_unconfirmed'
   | 'queued_workspace'
   | 'running'
   | 'idle'
@@ -2205,15 +2210,23 @@ export class Api {
     return this.request('GET', `/api/steward/sessions/read?${q}`, undefined, { signal });
   }
   stewardSurface(
-    optsOrSignal?: AbortSignal | { goalId?: string | null; parentThreadId?: string | null; signal?: AbortSignal },
+    optsOrSignal?: AbortSignal | { goalId?: string | null; parentThreadId?: string | null; planDetails?: 'summary'; signal?: AbortSignal },
   ): Promise<StewardSurfaceSnapshot> {
     const isSignal = optsOrSignal instanceof AbortSignal;
     const signal = isSignal ? optsOrSignal : optsOrSignal?.signal;
     const q = new URLSearchParams();
+    if (!isSignal && optsOrSignal?.planDetails) q.set('planDetails', optsOrSignal.planDetails);
     if (!isSignal && optsOrSignal?.goalId) q.set('goalId', optsOrSignal.goalId);
     if (!isSignal && optsOrSignal?.parentThreadId) q.set('parentThreadId', optsOrSignal.parentThreadId);
     const suffix = q.toString();
     return this.request('GET', `/api/steward/surface${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardApprovalPlan(id: string, scope: { goalId?: string | null; parentThreadId?: string | null }, signal?: AbortSignal):
+    Promise<Extract<StewardInlineCard, { kind: 'plan_approval' }>> {
+    const q = new URLSearchParams();
+    if (scope.goalId) q.set('goalId', scope.goalId);
+    if (scope.parentThreadId) q.set('parentThreadId', scope.parentThreadId);
+    return this.request('GET', `/api/steward/plans/${encodeURIComponent(id)}${q.size ? `?${q}` : ''}`, undefined, { signal });
   }
   stewardTasks(
     opts: { status?: string; planId?: string; goalId?: string; parentThreadId?: string; limit?: number } = {},
@@ -2228,11 +2241,11 @@ export class Api {
     const suffix = q.toString();
     return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
-  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  stewardApprovePlan(planId: string, detailVersion?: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, { detailVersion });
   }
-  stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
+  stewardRejectPlan(planId: string, reason?: string, detailVersion?: string): Promise<{ id: string; cancelledCount: number }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, { reason, detailVersion });
   }
   stewardDecideEscalation(
     proposalId: string,

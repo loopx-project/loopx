@@ -673,7 +673,7 @@ export function useStewardSurface(
       if (foreground) setLoading(true);
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
-        const surface = await api.stewardSurface(signal);
+        const surface = await api.stewardSurface({ signal, planDetails: 'summary' });
         signal.throwIfAborted();
         setReading({ api, surface, error: null });
       } catch (err) {

@@ -128,6 +128,7 @@ export function workbenchTurn(task: StewardTaskRecord, manager: ThreadManager, t
   return {
     id: 'co_create:' + task.id, turnNumber: 0, source: 'co_create', title: task.title,
     status: gate || status === 'awaiting_approval' ? 'needs_user' : status === 'queued_workspace' ? 'queued'
+      : status === 'dispatch_unconfirmed' ? 'paused'
       : status,
     phase: status, startedAt, updatedAt: task.updatedAt,
     elapsedMs: task.startedAt ? elapsed(startedAt, task.settledAt ?? new Date().toISOString()) : null,

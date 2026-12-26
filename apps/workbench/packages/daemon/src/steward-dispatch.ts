@@ -46,6 +46,7 @@ export type StewardWorkspacePolicy = (typeof STEWARD_WORKSPACE_POLICIES)[number]
 
 export const STEWARD_TASK_STATUSES = [
   'awaiting_approval',
+  'dispatch_unconfirmed',
   'queued_workspace',
   'running',
   'idle',
@@ -185,6 +186,7 @@ export const STEWARD_PLAN_REMEMBER_SCOPES = ['none', 'thread', 'global'] as cons
 export type StewardPlanRememberScope = (typeof STEWARD_PLAN_REMEMBER_SCOPES)[number];
 
 export interface StewardApprovePlanOptions {
+  detailVersion?: string;
   rememberScope?: StewardPlanRememberScope;
   rememberPresetId?: string | null;
   rememberPresetName?: string | null;
@@ -329,6 +331,8 @@ interface StewardTaskRow {
 }
 
 const MAX_PLAN_TASKS = 8;
+const TASK_HISTORY_LIMIT = 200;
+const LIVE_THREADLESS_APPROVAL = "status = 'awaiting_approval' AND thread_id IS NULL AND supervision_fenced = 0 AND promoted_goal_id IS NULL";
 // Reviewing an old receipt can change updated_at. Only a new handoff transfers a thread.
 const THREAD_HANDOFF_ORDER = 'created_at DESC, rowid DESC';
 // Exclude pending reservations from interruption, interaction and result routing.
@@ -536,10 +540,18 @@ function parsePendingPromotionJson(raw: string | null | undefined): PendingGoalC
   }
 }
 
-function rowToTask(row: StewardTaskRow): StewardTaskRecord {
-  const pendingPromotion = parsePendingPromotionJson(row.pending_promotion_json);
+type RouteColumns = Pick<StewardTaskRow, 'return_route_json' | 'parent_goal_id' | 'parent_thread_id'>;
+type ReceiptOrder = { receiptOrder?: number };
+export type ApprovalHead = Pick<StewardTaskRecord, 'id' | 'planId' | 'title' | 'ownerStep' | 'createdAt' | 'updatedAt'> & ReceiptOrder;
+
+/** Shared by the card and its decision. Use newest-first receipt order, including ties. */
+export function approvalVersion(tasks: readonly Pick<ApprovalHead, 'id' | 'updatedAt'>[]): string {
+  return tasks.map(task => `${task.id}:${task.updatedAt}`).join(',');
+}
+
+function rowReturnRoute(row: RouteColumns): StewardReturnRoute | null {
   const parsedRoute = row.return_route_json ? (JSON.parse(row.return_route_json) as StewardReturnRoute) : null;
-  const returnRoute: StewardReturnRoute | null = parsedRoute
+  return parsedRoute
     ? {
         ...parsedRoute,
         ...(row.parent_goal_id && !parsedRoute.goalId ? { goalId: row.parent_goal_id } : {}),
@@ -551,6 +563,10 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
           ...(row.parent_thread_id ? { parentThreadId: row.parent_thread_id } : {}),
         }
       : null;
+}
+
+function rowToTask(row: StewardTaskRow): StewardTaskRecord {
+  const pendingPromotion = parsePendingPromotionJson(row.pending_promotion_json);
   return {
     id: row.id,
     planId: row.plan_id,
@@ -575,7 +591,7 @@ function rowToTask(row: StewardTaskRow): StewardTaskRecord {
     ...(row.queue_if_thread_busy === 1 ? { queueIfThreadBusy: true } : {}),
     ...(row.status === 'awaiting_approval' && row.approval_deferral ? { approvalDeferred: true } : {}),
     ...(row.has_expected_last_turn_id === 1 ? { expectedLastTurnId: row.expected_last_turn_id } : {}),
-    returnRoute,
+    returnRoute: rowReturnRoute(row),
     ...(row.client_request_id ? { clientRequestId: row.client_request_id } : {}),
     ...(row.result_summary ? { resultSummary: row.result_summary } : {}),
     queueSeq: row.queue_seq,
@@ -606,8 +622,8 @@ interface WorkerInterrupt {
  */
 export class StewardDispatchService {
   private readonly dirMutexes = new Map<string, Promise<void>>();
-  // Admission can await overrides and directory ownership while the durable
-  // task still looks like a pending approval. Plan and task IDs can overlap.
+  // Serialize concurrent overrides and keep a live plan stable during admission.
+  // The authorization of each threadless member is persisted separately below.
   private readonly admittingTasks = new Set<string>();
   /** Tracks tasks whose interrupt was requested while their Turn is still winding down. */
   private readonly pendingInterrupts = new Map<string, WorkerInterrupt>();
@@ -808,6 +824,9 @@ export class StewardDispatchService {
       this.deps.store.db.exec(`ALTER TABLE steward_tasks ADD COLUMN main_woken_at TEXT`);
     }
     this.deps.store.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_steward_tasks_created ON steward_tasks(created_at);
+      CREATE INDEX IF NOT EXISTS idx_steward_tasks_threadless_approval ON steward_tasks(parent_thread_id, created_at)
+        WHERE ${LIVE_THREADLESS_APPROVAL};
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_promoted_goal ON steward_tasks(promoted_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_goal ON steward_tasks(parent_goal_id);
       CREATE INDEX IF NOT EXISTS idx_steward_tasks_parent_thread ON steward_tasks(parent_thread_id);
@@ -1062,7 +1081,6 @@ export class StewardDispatchService {
         task.promotedAt,
         task.supervisionFenced ? 1 : 0,
       );
-    this.deps.loopx?.inlineTurns?.changed(parentGoalId ?? undefined);
   }
 
   // Goal promotion has its own atomic writes. A stale launch snapshot must
@@ -1547,15 +1565,19 @@ export class StewardDispatchService {
     return rows.map(rowToTask).filter((task, index) => {
       if (task.returnRoute?.goalId !== goalId ||
           (task.returnRoute.parentThreadId ?? null) !== rows[index].parent_thread_id) return false;
-      try {
-        if (task.status === 'awaiting_approval' || task.status === 'running') this.assertHandoffBindings(task);
-        else this.assertMainRouteBinding(task.returnRoute);
-        return true;
-      } catch (err) {
-        if (err instanceof HttpError && err.details?.code === 'parent_goal_mismatch') return false;
-        throw err;
-      }
+      return this.hasCurrentTaskBinding(task);
     });
+  }
+
+  private hasCurrentTaskBinding(task: Pick<StewardTaskRecord, 'status' | 'threadId' | 'returnRoute'>): boolean {
+    try {
+      if (task.status === 'awaiting_approval' || task.status === 'running') this.assertHandoffBindings(task);
+      else this.assertMainRouteBinding(task.returnRoute);
+      return true;
+    } catch (err) {
+      if (err instanceof HttpError && err.details?.code === 'parent_goal_mismatch') return false;
+      throw err;
+    }
   }
 
   taskTokens({ threadId, lastTurnId }: StewardTaskRecord): number | null {
@@ -1578,7 +1600,7 @@ export class StewardDispatchService {
     parentThreadId?: string | null;
     limit?: number;
   } = {}): StewardTaskRecord[] {
-    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, TASK_HISTORY_LIMIT));
     const { where, args } = this.taskScopeFilter(opts);
     if (opts.status) {
       where.push('status = ?');
@@ -1590,9 +1612,61 @@ export class StewardDispatchService {
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const rows = this.deps.store.db
-      .prepare(`SELECT * FROM steward_tasks ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .prepare(`SELECT * FROM steward_tasks ${clause} ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT ?`)
       .all(...args, limit) as unknown as StewardTaskRow[];
     return rows.map((row) => this.hydrateTask(rowToTask(row)));
+  }
+
+  /** Defer reads of a changing plan until its current admission finishes. */
+  private ownerDecisionFilter(): { sql: string; args: string[] } {
+    if (!this.admittingTasks.size) return { sql: '1', args: [] };
+    return {
+      sql: `COALESCE(plan_id, id) NOT IN (SELECT COALESCE(plan_id, id) FROM steward_tasks
+        WHERE id IN (SELECT value FROM json_each(?)))`,
+      args: [JSON.stringify([...this.admittingTasks])],
+    };
+  }
+
+  /** The recent receipt window is unchanged. Unstarted approvals have one separate, live index. */
+  recentProjectionTasks(scope: { goalId?: string | null; parentThreadId?: string | null } = {}): Array<StewardTaskRecord & ReceiptOrder> {
+    const { where, args } = this.taskScopeFilter(scope);
+    const decision = this.ownerDecisionFilter();
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.deps.store.db.prepare(`SELECT *, rowid AS receiptOrder FROM steward_tasks WHERE rowid IN (
+      SELECT rowid FROM steward_tasks ${clause} ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT ?
+    ) AND NOT (thread_id IS NULL AND status = 'awaiting_approval')
+      AND (status <> 'awaiting_approval' OR ${decision.sql}) ORDER BY ${THREAD_HANDOFF_ORDER}`)
+      .all(...args, TASK_HISTORY_LIMIT, ...decision.args) as unknown as Array<StewardTaskRow & ReceiptOrder>;
+    return rows.map(row => ({ ...this.hydrateTask(rowToTask(row)), receiptOrder: row.receiptOrder }));
+  }
+
+  /** No objectives or result/criteria JSON on the polling path. Scope and live binding apply at every age. */
+  approvalHeads(scope: { goalId?: string | null; parentThreadId?: string | null } = {}, planId?: string): ApprovalHead[] {
+    const { where, args } = this.taskScopeFilter(scope);
+    const decision = this.ownerDecisionFilter();
+    where.push(LIVE_THREADLESS_APPROVAL, decision.sql); args.push(...decision.args);
+    if (planId) { where.push('(plan_id = ? OR (plan_id IS NULL AND id = ?))'); args.push(planId, planId); }
+    // With skewed parents ANALYZE may otherwise choose the ordinary parent index and scan closed history.
+    // A single plan instead uses the existing plan/id indexes (including standalone legacy task IDs).
+    const index = planId ? '' : 'INDEXED BY idx_steward_tasks_threadless_approval';
+    const rows = this.deps.store.db.prepare(`SELECT id, plan_id AS planId, title, rowid AS receiptOrder, owner_step AS ownerStep,
+      created_at AS createdAt, updated_at AS updatedAt, return_route_json, parent_goal_id, parent_thread_id
+      FROM steward_tasks ${index} WHERE ${where.join(' AND ')} ORDER BY ${THREAD_HANDOFF_ORDER}`)
+      .all(...args) as unknown as Array<ApprovalHead & RouteColumns>;
+    return rows.filter(row => this.hasCurrentTaskBinding({ status: 'awaiting_approval', threadId: null, returnRoute: rowReturnRoute(row) }));
+  }
+
+  /** Hydrate only the requested card/page. A legacy all-details caller may request multiple batches. */
+  approvalDetails(ids: string[]): Map<string, StewardTaskRecord> {
+    const result = new Map<string, StewardTaskRecord>();
+    const decision = this.ownerDecisionFilter();
+    for (let start = 0; start < ids.length; start += TASK_HISTORY_LIMIT) {
+      const batch = ids.slice(start, start + TASK_HISTORY_LIMIT);
+      const rows = this.deps.store.db.prepare(`SELECT * FROM steward_tasks WHERE id IN (${batch.map(() => '?').join(',')})
+        AND ${LIVE_THREADLESS_APPROVAL} AND ${decision.sql}`).all(...batch, ...decision.args) as unknown as StewardTaskRow[];
+      for (const row of rows) result.set(row.id, rowToTask(row));
+    }
+    return result;
   }
 
   // Read the live ownership set once, without the history page limit. A continued
@@ -1660,7 +1734,7 @@ export class StewardDispatchService {
     }
   }
 
-  private assertHandoffBindings(task: StewardTaskRecord): void {
+  private assertHandoffBindings(task: Pick<StewardTaskRecord, 'threadId' | 'returnRoute'>): void {
     this.assertMainRouteBinding(task.returnRoute);
     if (task.threadId) this.assertMainTargetBinding(task.returnRoute, task.threadId);
   }
@@ -2268,6 +2342,33 @@ export class StewardDispatchService {
     return this.withDirMutex(lockKey, run);
   }
 
+  /** Stop at the original launch error; later members of this authorized batch were never attempted. */
+  private async dispatchAuthorizedBatch(tasks: readonly StewardTaskRecord[]): Promise<StewardTaskRecord[]> {
+    const started: StewardTaskRecord[] = [];
+    for (const [i, task] of tasks.entries()) {
+      try {
+        started.push((await this.dispatchPersistedTask(task)).task);
+      } catch (err) {
+        const untouched = tasks.slice(i + 1).map(t => t.id);
+        if (untouched.length) {
+          // These are cancellations, not worker failures: counting them as failed would trip plan stop-loss.
+          // Never touch a queued, separately cancelled, fenced or promoted task. A never-used key may be
+          // submitted again only as a new explicit request; nothing here retries dispatch.
+          const at = new Date().toISOString();
+          const reason = err instanceof Error ? err.message : String(err);
+          const settled = this.deps.store.db.prepare(`UPDATE steward_tasks SET status = 'cancelled',
+            error_message = ?, client_request_id = NULL, settled_at = ?, updated_at = ?
+            WHERE id IN (SELECT value FROM json_each(?)) AND status = 'dispatch_unconfirmed' AND thread_id IS NULL
+              AND started_at IS NULL AND last_turn_id IS NULL AND supervision_fenced = 0 AND promoted_goal_id IS NULL`)
+            .run(`Not started because task ${task.id} failed: ${reason.slice(0, 160)}`, at, at, JSON.stringify(untouched));
+          if (settled.changes) this.deps.loopx?.inlineTurns?.changed(task.returnRoute?.goalId);
+        }
+        throw err;
+      }
+    }
+    return started;
+  }
+
   /** Claim the whole set synchronously, before an override can change the directory lock key. */
   private async admitOnce<T>(tasks: readonly StewardTaskRecord[], run: () => Promise<T>): Promise<T> {
     if (tasks.some(task => this.admittingTasks.has(task.id))) {
@@ -2387,9 +2488,16 @@ export class StewardDispatchService {
         }
       }
     }
-    for (const task of prepared) {
-      this.insertTask(task);
-    }
+    // Only a workspace queue or a bound thread can confirm dispatch. If
+    // interrupted before either receipt, retain the decision and request key
+    // without replaying the launch or inferring a worker failure on startup.
+    this.deps.store.transaction(() => {
+      for (const task of prepared) {
+        if (!requiresApproval) task.status = 'dispatch_unconfirmed';
+        this.insertTask(task);
+      }
+    });
+    this.deps.loopx?.inlineTurns?.changed(returnRoute?.goalId);
 
     if (requiresApproval) {
       return {
@@ -2401,11 +2509,7 @@ export class StewardDispatchService {
       };
     }
 
-    const dispatched = await this.admitOnce(prepared, async () => {
-      const started: StewardTaskRecord[] = [];
-      for (const task of prepared) started.push((await this.dispatchPersistedTask(task)).task);
-      return started;
-    });
+    const dispatched = await this.admitOnce(prepared, () => this.dispatchAuthorizedBatch(prepared));
     const allQueued = dispatched.every((t) => t.status === 'queued_workspace');
     const anyQueued = dispatched.some((t) => t.status === 'queued_workspace');
     return {
@@ -2415,6 +2519,21 @@ export class StewardDispatchService {
       blockedByOwnerSteps: [],
       tasks: dispatched,
     };
+  }
+
+  // Read the actual decision set. The inbox temporarily hides a plan while
+  // this very approval owns the in-process admission guard.
+  private pendingPlanTasks(id: string, detailVersion?: string): StewardTaskRecord[] {
+    const rows = this.deps.store.db.prepare(`SELECT * FROM steward_tasks
+      WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' ORDER BY ${THREAD_HANDOFF_ORDER}`)
+      .all(id, id) as unknown as StewardTaskRow[];
+    const tasks = rows.map(rowToTask);
+    if (detailVersion !== undefined && (!tasks.length || approvalVersion(tasks) !== detailVersion ||
+        tasks.some(task => task.supervisionFenced || task.promotedGoalId !== null || !this.hasCurrentTaskBinding(task)))) {
+      throw new HttpError(409, 'pending_plan_changed');
+    }
+    if (!tasks.length) throw new HttpError(404, 'pending_plan_not_found');
+    return tasks.reverse(); // Preserve original launch order.
   }
 
   /** Approve an `awaiting_approval` plan or single task (with optional preset/workspace overrides and remember policy) and start its work immediately. */
@@ -2429,12 +2548,7 @@ export class StewardDispatchService {
     if (rememberScope !== 'none' && rememberScope !== 'thread' && rememberScope !== 'global') {
       throw new HttpError(400, `invalid_remember_scope:${String(rememberScope)}`);
     }
-    const rows = this.deps.store.db
-      .prepare(`SELECT * FROM steward_tasks WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' ORDER BY created_at ASC, rowid ASC`)
-      .all(id, id) as unknown as StewardTaskRow[];
-    if (rows.length === 0) throw new HttpError(404, 'pending_plan_not_found');
-
-    const tasks = rows.map(rowToTask);
+    const tasks = this.pendingPlanTasks(id, opts?.detailVersion);
     return this.admitOnce(tasks, () => this.startApprovedTasks(id, tasks, rememberScope, overrides, opts));
   }
 
@@ -2511,35 +2625,32 @@ export class StewardDispatchService {
 
     // Resolve all overrides before writing any of them. Selection can await I/O.
     for (const task of prepared) this.assertHandoffBindings(task);
-    for (const updated of prepared) {
-      if (!overrideById.has(updated.id)) continue;
-      this.deps.store.db
-        .prepare(
-          `UPDATE steward_tasks
-           SET readonly = ?, agent = ?, model = ?, effort = ?, permission_mode = ?, workspace_policy = ?, updated_at = ?
-           WHERE id = ? AND status = 'awaiting_approval'`,
-        )
-        .run(
-          updated.readonly ? 1 : 0,
-          updated.agent,
-          updated.model,
-          updated.effort,
-          updated.permissionMode ?? null,
-          updated.workspacePolicy,
-          now,
-          updated.id,
-        );
-    }
-
-    const started: StewardTaskRecord[] = [];
-    const notifyParents = new Set<string>();
-    for (const task of prepared) {
-      const res = await this.dispatchPersistedTask(task);
-      started.push(res.task);
-      const parentId = res.task.returnRoute?.parentThreadId?.trim();
-      if (parentId && parentId !== res.task.threadId) {
-        notifyParents.add(parentId);
+    // Commit overrides and the exact selected members together before any
+    // workspace or thread I/O. Existing-thread continuations have their own
+    // withdrawal and workspace reservation rules.
+    this.deps.store.transaction(() => {
+      // Override selection may have yielded after the initial version check.
+      if (opts?.detailVersion !== undefined) this.pendingPlanTasks(id, opts.detailVersion);
+      const claim = this.deps.store.db.prepare(`UPDATE steward_tasks
+        SET readonly = ?, agent = ?, model = ?, effort = ?, permission_mode = ?, workspace_policy = ?,
+            status = ?, updated_at = ?
+        WHERE id = ? AND thread_id IS ? AND status = 'awaiting_approval'
+          AND supervision_fenced = 0 AND promoted_goal_id IS NULL`);
+      for (const task of prepared) {
+        if (task.threadId === null) task.status = 'dispatch_unconfirmed';
+        else if (!overrideById.has(task.id)) continue;
+        const result = claim.run(task.readonly ? 1 : 0, task.agent, task.model, task.effort,
+          task.permissionMode ?? null, task.workspacePolicy, task.status, now, task.id, task.threadId);
+        if (!result.changes) throw new HttpError(409, 'pending_plan_changed');
       }
+    });
+    this.deps.loopx?.inlineTurns?.changed(prepared[0]?.returnRoute?.goalId);
+
+    const started = await this.dispatchAuthorizedBatch(prepared);
+    const notifyParents = new Set<string>();
+    for (const task of started) {
+      const parentId = task.returnRoute?.parentThreadId?.trim();
+      if (parentId && parentId !== task.threadId) notifyParents.add(parentId);
     }
 
     let dispatchPresets: DispatchPresetSettings | undefined;
@@ -2562,19 +2673,24 @@ export class StewardDispatchService {
   }
 
   /** Reject/cancel an `awaiting_approval` plan or task without starting any thread. */
-  rejectPlan(planOrTaskId: string, reason?: string): { id: string; cancelledCount: number } {
+  rejectPlan(planOrTaskId: string, reason?: string, detailVersion?: string): { id: string; cancelledCount: number } {
     const id = planOrTaskId.trim();
     if (!id) throw new HttpError(400, 'missing_plan_or_task_id');
     const now = new Date().toISOString();
-    const res = this.deps.store.db
-      .prepare(
+    const cancelled = this.deps.store.transaction(() => {
+      if (detailVersion !== undefined) this.pendingPlanTasks(id, detailVersion);
+      const rows = this.deps.store.db.prepare(
         `UPDATE steward_tasks SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?
-         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
-      )
-      .run(reason?.trim() || 'rejected_by_owner', now, now, id, id);
-    const changes = Number(res.changes ?? 0);
-    if (changes === 0) throw new HttpError(404, 'pending_plan_not_found');
-    return { id, cancelledCount: changes };
+         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL
+         RETURNING parent_goal_id`,
+      ).all(reason?.trim() || 'rejected_by_owner', now, now, id, id) as Array<{ parent_goal_id: string | null }>;
+      if (!rows.length) throw new HttpError(404, 'pending_plan_not_found');
+      return rows;
+    });
+    for (const goalId of new Set(cancelled.map(row => row.parent_goal_id))) {
+      if (goalId) this.deps.loopx?.inlineTurns?.changed(goalId);
+    }
+    return { id, cancelledCount: cancelled.length };
   }
 
   /**
@@ -2868,6 +2984,7 @@ export class StewardDispatchService {
         supervisionFenced: false,
       };
       this.insertTask(task);
+      this.deps.loopx?.inlineTurns?.changed(task.returnRoute?.goalId);
 
       if (ownerStep || input.requireApproval === true) {
         return {

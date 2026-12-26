@@ -5450,6 +5450,7 @@ export const zh = {
   'mainConv.dock.status.idle': '已回复',
   'mainConv.dock.status.completed': '已完成',
   'mainConv.dock.status.failed': '失败',
+  'mainConv.dock.status.dispatch_unconfirmed': '启动未确认',
   'mainConv.dock.status.cancelled': '已中断',
   'mainConv.dock.status.user_intervened': '已接管',
   'mainConv.dock.alreadyHandled': '该审核已在其他入口处理，已刷新状态。',

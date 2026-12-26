@@ -380,6 +380,14 @@ test('multiple questions and legacy input open the actual child without posting 
   }
 }));
 
+test('an unconfirmed dispatch has no approval gate or worker result', () => withConversation(async c => {
+  c.data.turns = [turn(1, { source: 'co_create', status: 'paused', phase: 'dispatch_unconfirmed' })];
+  await c.refresh();
+  assert.match(c.text, /启动未确认/);
+  assert.doesNotMatch(c.text, /已暂停|已完成/);
+  assert.equal(c.root.findAllByProps({ className: 'turn-gate' }).length, 0);
+}));
+
 test('cancelled tasks and restricted tool options cannot imply pause or approval', () => withConversation(async c => {
   c.data.turns = [turn(1, { status: 'cancelled', source: 'co_create' }),
     turn(2, { status: 'paused', phase: 'cancelled', source: 'co_create' }), turn(3, { status: 'needs_user',

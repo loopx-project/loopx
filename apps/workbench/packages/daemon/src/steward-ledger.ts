@@ -15,6 +15,7 @@ import type { Store } from './store.js';
 import { StewardEscalationService } from './steward-escalation.js';
 import {
   StewardDispatchService,
+  type ApprovalHead,
   type StewardOwnerStep,
   type StewardReturnRoute,
   type StewardTaskPermissionMode,
@@ -135,6 +136,58 @@ export interface StewardLedgerItem {
     | { kind: 'thread'; threadId: string }
     | { kind: 'local_session'; agent: string; sessionId: string; cwd: string }
     | null;
+}
+
+// Sort/count lightweight entries with other sources; the wire format still contains full items.
+type LedgerEntry = StewardLedgerItem | {
+  kind: 'approval_ref'; id: string; taskId: string; phase: 'needs_user'; governanceTier: 'supervised'; updatedAt: string;
+};
+
+function standaloneLedgerTask(task: StewardTaskRecord): StewardLedgerItem {
+  const phase: StewardLedgerPhase =
+    task.status === 'awaiting_approval'
+      ? 'needs_user'
+      : task.status === 'running' || task.status === 'queued_workspace'
+        ? 'running'
+        : task.status === 'failed' || task.status === 'dispatch_unconfirmed'
+          ? 'blocked'
+          : 'idle_open';
+  return {
+    id: `task:${task.id}`,
+    kind: 'workbench_thread',
+    governanceTier: task.promotedGoalId ? 'goal' : 'supervised',
+    phase,
+    title: task.title,
+    agent: task.agent,
+    cwd: task.resolvedCwd || task.sourceCwd || '',
+    updatedAt: task.updatedAt,
+    goalId: task.promotedGoalId,
+    goalTitle: null,
+    linkedGoalId: task.promotedGoalId,
+    taskId: task.id,
+    taskStatus: task.status,
+    promotedGoalId: task.promotedGoalId,
+    supervisionFenced: task.supervisionFenced,
+    summary: task.objective.slice(0, 120) || null,
+    chainIds: task.threadId ? [task.threadId] : [],
+    task: {
+      taskId: task.id,
+      planId: task.planId,
+      status: task.status,
+      doneWhen: task.doneWhen,
+      ownerStep: task.ownerStep,
+      workspacePolicy: task.workspacePolicy,
+      queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
+      promotedGoalId: task.promotedGoalId,
+      promotedAt: task.promotedAt,
+      supervisionFenced: task.supervisionFenced,
+    },
+    jumpTarget: task.threadId
+      ? { kind: 'thread', threadId: task.threadId }
+      : task.promotedGoalId
+        ? { kind: 'goal', goalId: task.promotedGoalId, threadId: null }
+        : null,
+  };
 }
 
 export interface StewardLedgerSnapshot {
@@ -441,7 +494,7 @@ export class StewardLedgerService {
   private readonly supervisorToken: string;
   private cachedLedger: {
     revision: string;
-    items: StewardLedgerItem[];
+    items: LedgerEntry[];
     counts: Record<StewardLedgerPhase, number>;
     tierCounts: Record<StewardGovernanceTier, number>;
     sourceHealth: StewardLedgerSnapshot['sourceHealth'];
@@ -873,6 +926,7 @@ export class StewardLedgerService {
     tasks: StewardTaskRecord[] = [],
     coreGoals: CoreGoalEntry[] = [],
     coreHealth?: StewardSourceHealthEntry,
+    approvals: ApprovalHead[] = [],
   ): string {
     const h = createHash('sha256');
     h.update(
@@ -890,6 +944,7 @@ export class StewardLedgerService {
     for (const s of externalSessions) {
       h.update(`e:${s.agent}:${s.sessionId}:${s.updatedAt ?? ''}:${s.title}:${s.loopx?.goalId ?? ''}\n`);
     }
+    for (const head of approvals) h.update(`a:${head.id}:${head.updatedAt}\n`);
     for (const task of tasks) {
       h.update(
         `k:${task.id}:${task.threadId ?? ''}:${task.status}:${task.updatedAt}:${task.promotedGoalId ?? ''}:${task.supervisionFenced ? 1 : 0}\n`,
@@ -948,7 +1003,8 @@ export class StewardLedgerService {
       .filter((t) => !this.isInternalThread(t) && (t.archivedAt ?? t.updatedAt) >= doneCutoffIso);
     const allCandidateThreads = [...activeThreads, ...recentArchived];
     const { health: lsHealth, coverage: lsCoverage, externalSessions } = this.computeLocalSessionsHealth(true);
-    const stewardTasks = this.dispatch.listTasks({ limit: 200 });
+    const stewardTasks = this.dispatch.recentProjectionTasks();
+    const approvals = this.dispatch.approvalHeads();
     const revision = this.buildRevisionKey(
       true,
       allCandidateThreads,
@@ -958,9 +1014,10 @@ export class StewardLedgerService {
       stewardTasks,
       coreSource.goals,
       coreSource.health,
+      approvals,
     );
 
-    let allItems: StewardLedgerItem[];
+    let allItems: LedgerEntry[];
     let counts: Record<StewardLedgerPhase, number>;
     let tierCounts: Record<StewardGovernanceTier, number>;
     let sourceHealth: StewardLedgerSnapshot['sourceHealth'];
@@ -1072,50 +1129,7 @@ export class StewardLedgerService {
           boundToCoreGoal.set(task.promotedGoalId, bucket);
           continue;
         }
-        const phase: StewardLedgerPhase =
-          task.status === 'awaiting_approval'
-            ? 'needs_user'
-            : task.status === 'running' || task.status === 'queued_workspace'
-              ? 'running'
-              : task.status === 'failed'
-                ? 'blocked'
-                : 'idle_open';
-        allItems.push({
-          id: `task:${task.id}`,
-          kind: 'workbench_thread',
-          governanceTier: task.promotedGoalId ? 'goal' : 'supervised',
-          phase,
-          title: task.title,
-          agent: task.agent,
-          cwd: task.resolvedCwd || task.sourceCwd || '',
-          updatedAt: task.updatedAt,
-          goalId: task.promotedGoalId,
-          goalTitle: null,
-          linkedGoalId: task.promotedGoalId,
-          taskId: task.id,
-          taskStatus: task.status,
-          promotedGoalId: task.promotedGoalId,
-          supervisionFenced: task.supervisionFenced,
-          summary: task.objective.slice(0, 120) || null,
-          chainIds: task.threadId ? [task.threadId] : [],
-          task: {
-            taskId: task.id,
-            planId: task.planId,
-            status: task.status,
-            doneWhen: task.doneWhen,
-            ownerStep: task.ownerStep,
-            workspacePolicy: task.workspacePolicy,
-            queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
-            promotedGoalId: task.promotedGoalId,
-            promotedAt: task.promotedAt,
-            supervisionFenced: task.supervisionFenced,
-          },
-          jumpTarget: task.threadId
-            ? { kind: 'thread', threadId: task.threadId }
-            : task.promotedGoalId
-              ? { kind: 'goal', goalId: task.promotedGoalId, threadId: null }
-              : null,
-        });
+        allItems.push(standaloneLedgerTask(task));
       }
 
       // Emit Core Goals (merged ONLY with explicitly bound Workbench threads/tasks).
@@ -1222,6 +1236,9 @@ export class StewardLedgerService {
         });
       }
 
+      for (const { id, updatedAt } of approvals) {
+        allItems.push({ kind: 'approval_ref', id: `task:${id}`, taskId: id, updatedAt, phase: 'needs_user', governanceTier: 'supervised' });
+      }
       allItems.sort((a, b) => {
         const pa = PHASE_PRIORITY[a.phase] ?? 99;
         const pb = PHASE_PRIORITY[b.phase] ?? 99;
@@ -1280,9 +1297,15 @@ export class StewardLedgerService {
       start = idx + 1;
     }
 
-    const pageItems = allItems.slice(start, start + limit);
+    const page = allItems.slice(start, start + limit);
+    const details = this.dispatch.approvalDetails(page.flatMap(item => item.kind === 'approval_ref' ? [item.taskId] : []));
+    const pageItems = page.flatMap((item): StewardLedgerItem[] => {
+      if (item.kind !== 'approval_ref') return [item];
+      const task = details.get(item.taskId);
+      return task ? [standaloneLedgerTask(task)] : [];
+    });
     const nextCursor =
-      start + limit < allItems.length && pageItems.length > 0 ? pageItems.at(-1)!.id : null;
+      start + limit < allItems.length && page.length > 0 ? page.at(-1)!.id : null;
 
     return {
       revision,
