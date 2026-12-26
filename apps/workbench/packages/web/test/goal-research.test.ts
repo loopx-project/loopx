@@ -1680,3 +1680,132 @@ for (const higher of [true, false]) test(`recorded comparison reference preserve
     assert.equal(calls.length, 1, 'reference and filters never fetch or write');
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
+
+
+test('GoalResearch hydrates live Core AcceptanceTree by monotonic revision and isolates Goal switches', async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const makeWireTree = (goalId: string, revision: number, bestValue: number, ref: string) => ({
+    ok: true,
+    goal_id: goalId,
+    provider_revision: `sqlite:abc:${revision}`,
+    goal_acceptance_contract: {
+      lifecycle_state: 'active',
+      outcomes: [],
+      checks: null,
+      acceptance_tree: {
+        schema_version: 'loopx_goal_acceptance_tree_v0',
+        goal_id: goalId,
+        revision,
+        objective: 'Lower retrieval P95 <= 150ms',
+        capability_profile: { first_screen_mode: 'climbing_curve', active_tier: 'default_on', paired_abba_active: false, out_of_tree_seal_active: false, l4_stall_branching_active: false },
+        milestone_status: 'ratchet_promoted',
+        gates: [{ id: 'gate.recall', title: 'Zero recall loss', tier: 'default_on', verdict: 'passed', added_by: 'cold_start' }],
+        metrics: [{
+          id: 'metric.p95', title: 'Retrieval P95', metric: 'retrieval_p95_ms', unit: 'ms',
+          higher_is_better: false, primary: true, runner_strategy: 'single_shot',
+          ratchet: { baseline_value: 210, best_value: bestValue, best_candidate_ref: ref, l4_counterfactual_escalated: false },
+          history: [
+            { turn_index: 1, candidate_ref: 'baseline', value: 210, status: 'promoted', runner_strategy: 'single_shot', recorded_at: '2026-12-25T00:00:00Z', failing_gate_ids: [] },
+            { turn_index: 2, candidate_ref: ref, value: bestValue, status: 'promoted', runner_strategy: 'single_shot', recorded_at: '2026-12-25T00:05:00Z', failing_gate_ids: [] },
+          ],
+        }],
+        pending_owner_gate: null,
+      },
+    },
+  });
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/api/chat/goal-acceptance?goal_id=g-res')) {
+      return Response.json(makeWireTree('g-res', 5, 118, 'pr#12374'));
+    }
+    if (url.includes('/api/chat/goal-acceptance?goal_id=g-other')) {
+      return Response.json({ ok: true, goal_id: 'g-other', provider_revision: 'sqlite:abc:1', goal_acceptance_contract: {} });
+    }
+    if (url.includes('explore-results')) {
+      return Response.json({ ok: true, goal_id: url.includes('g-other') ? 'g-other' : 'g-res', items: [], total: 0, next_cursor: null });
+    }
+    return Response.json({ ok: false }, { status: 404 });
+  };
+
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalResearch, {
+        token: 'tok-live',
+        goalId: 'g-res',
+        goal,
+        machineAvailable: true,
+      }));
+      await tick();
+      await tick();
+    });
+    const text1 = JSON.stringify(renderer!.toJSON());
+    assert.ok(text1.includes('118'), 'live AcceptanceTree metric value should render on direct Research mount');
+    assert.ok(text1.includes('pr#12374'), 'live best candidate ref should render in YardstickFidelity');
+
+    const newerPropGoal: LoopxGoal = {
+      ...goal,
+      acceptance: {
+        goalId: 'g-res',
+        coverage: 'partial',
+        missingSources: [],
+        truncated: false,
+        gaps: [],
+        guards: [],
+        nextAction: null,
+        historicalCount: 0,
+        contract: {
+          lifecycleState: 'active',
+          outcomes: [],
+          checks: null,
+          acceptanceTree: {
+            revision: 7,
+            objective: 'Lower retrieval P95 <= 150ms',
+            firstScreenMode: 'climbing_curve',
+            activeTier: 'default_on',
+            pairedAbbaActive: false,
+            outOfTreeSealActive: false,
+            l4BranchingActive: false,
+            milestoneStatus: 'ratchet_promoted',
+            gates: [{ id: 'gate.recall', title: 'Zero recall loss', tier: 'default_on', verdict: 'passed', thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'cold_start' }],
+            metrics: [{
+              id: 'metric.p95', title: 'Retrieval P95', metric: 'retrieval_p95_ms', unit: 'ms',
+              higherIsBetter: false, primary: true, runnerStrategy: 'single_shot', sealedHoldout: false,
+              baselineValue: 210, bestValue: 94, bestCandidateRef: 'pr#12399', l4Escalated: false,
+              history: [{ turnIndex: 3, candidateRef: 'pr#12399', value: 94, status: 'promoted', runnerStrategy: 'single_shot', recordedAt: '2026-12-25T00:10:00Z', failingGateIds: [] }],
+            }],
+            pendingOwnerGate: null,
+          },
+        },
+      },
+    };
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, {
+        token: 'tok-live',
+        goalId: 'g-res',
+        goal: newerPropGoal,
+        machineAvailable: true,
+      }));
+      await tick();
+    });
+    const text2 = JSON.stringify(renderer!.toJSON());
+    assert.ok(text2.includes('94') && text2.includes('pr#12399'), 'newer prop tree rev 7 must win over older live rev 5');
+
+    await act(async () => {
+      renderer!.update(React.createElement(GoalResearch, {
+        token: 'tok-live',
+        goalId: 'g-other',
+        goal: { ...goal, goalId: 'g-other', title: 'Other Goal' },
+        machineAvailable: true,
+      }));
+      await tick();
+      await tick();
+    });
+    const text3 = JSON.stringify(renderer!.toJSON());
+    assert.ok(!text3.includes('118') && !text3.includes('pr#12374') && !text3.includes('pr#12399'), 'Goal A tree must not leak into Goal B');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = saved;
+  }
+});
