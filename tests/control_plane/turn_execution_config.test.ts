@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  EFFECTIVE_LAUNCH_CONFIG_SCHEMA,
   TURN_EXECUTION_CONFIG_SCHEMA,
+  projectEffectiveLaunchConfiguration,
   projectResearchModeContextSlot,
   resolveTurnExecutionConfig,
 } from "../../loopx/control_plane/turn_driver/turn_execution_config.ts";
@@ -213,4 +215,72 @@ test("managed Goal continuation protects active folds and epochs without opting 
   const debug = {...early, debug_allow_early_fold: true};
   assert.deepEqual(resolveTurnExecutionConfig({...managed, epoch_prefetch: debug}).epoch_prefetch,
     {...debug, workload_class: "long_horizon"});
+});
+
+test("projectEffectiveLaunchConfiguration binds startup fingerprint, Fold tier vs KeepRaw, and Git vs non-Git isolation", () => {
+  const fp = "a1b2c3d4".repeat(8);
+  const folded = projectEffectiveLaunchConfiguration({
+    role_launch_fingerprint: fp,
+    host_capabilities: {
+      host_id: "codex-cli",
+      integration_tier: "orchestrated_app",
+      supported_capabilities: ["fold_and_prefetch", "session_fork"],
+    },
+    turn_execution_config: {
+      fold: { enabled: true, mode: "high_watermark", source: "goal_policy", high_watermark_ratio: 0.8, high_watermark_tokens: null },
+    },
+    workspace_is_git_repo: true,
+  });
+  assert.equal(folded.schema_version, EFFECTIVE_LAUNCH_CONFIG_SCHEMA);
+  assert.equal(folded.startup_fingerprint, fp);
+  assert.equal(folded.startup_fingerprint_short, fp.slice(0, 12));
+  assert.deepEqual(folded.fold, {
+    configured_mode: "high_watermark",
+    effective_mode: "high_watermark",
+    source: "goal_policy",
+    host_id: "codex-cli",
+    host_tier: "orchestrated_app",
+    host_supports_fold: true,
+    keep_raw_fallback: false,
+    fallback_reason: null,
+    high_watermark_ratio: 0.8,
+    high_watermark_tokens: null,
+  });
+  assert.deepEqual(folded.workspace_isolation, {
+    mode: "git_worktree",
+    rollback_safe: true,
+    non_git_degraded: false,
+  });
+
+  const unsupported = projectEffectiveLaunchConfiguration({
+    role_launch_fingerprint: fp,
+    host_capabilities: {
+      host_id: "generic-cli",
+      integration_tier: "boundary_cli",
+      supported_capabilities: [],
+    },
+    turn_execution_config: { fold: { enabled: true, mode: "high_watermark", source: "cli" } },
+    workspace_is_git_repo: false,
+  });
+  assert.equal((unsupported.fold as Record<string, unknown>).effective_mode, "keep_raw");
+  assert.equal((unsupported.fold as Record<string, unknown>).keep_raw_fallback, true);
+  assert.equal((unsupported.fold as Record<string, unknown>).fallback_reason, "host_unsupported");
+  assert.deepEqual(unsupported.workspace_isolation, {
+    mode: "non_git_degraded",
+    rollback_safe: false,
+    non_git_degraded: true,
+  });
+
+  const disabled = projectEffectiveLaunchConfiguration({
+    role_launch_fingerprint: null,
+    host_capabilities: { host_id: "codex-cli", integration_tier: "boundary_cli", supported_capabilities: ["fold_and_prefetch"] },
+    turn_execution_config: { fold: { enabled: false, mode: "off", source: "default" } },
+    workspace_is_git_repo: true,
+  });
+  assert.equal(disabled.startup_fingerprint, null);
+  assert.equal(disabled.startup_fingerprint_short, null);
+  assert.equal((disabled.fold as Record<string, unknown>).fallback_reason, "fold_disabled");
+
+  assert.throws(() => projectEffectiveLaunchConfiguration({ role_launch_fingerprint: "short", workspace_is_git_repo: true }));
+  assert.throws(() => projectEffectiveLaunchConfiguration({ role_launch_fingerprint: fp, workspace_is_git_repo: "yes" as unknown as boolean }));
 });

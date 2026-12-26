@@ -936,7 +936,27 @@ def _handle_turn_command_scoped(
                 host_recovery=host_recovery,
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
+                from ..capabilities.turn_execution_config import project_effective_launch_configuration
+                from ..control_plane.agents.workspace_guard import _git_worktree_root
+                from ..hosts.capabilities import get_host_capabilities
+
+                descriptor = get_host_capabilities(args.host)
+                host_caps_payload = (
+                    {
+                        "host_id": descriptor.host_id,
+                        "integration_tier": descriptor.integration_tier,
+                        "supported_capabilities": list(descriptor.supported_capabilities),
+                    }
+                    if descriptor is not None
+                    else None
+                )
                 payload["role_launch_fingerprint"] = role_launch_fingerprint
+                payload["effective_launch_config"] = project_effective_launch_configuration(
+                    role_launch_fingerprint=role_launch_fingerprint,
+                    host_capabilities=host_caps_payload,
+                    turn_execution_config=turn_execution_config,
+                    workspace_is_git_repo=_git_worktree_root(Path(args.project).expanduser().resolve()) is not None,
+                )
             if spend_admission is not None and spend_admission.get("admitted") is True:
                 from .spend_ceiling_turn import finish_turn_spend_ceiling_settlement
 

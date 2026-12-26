@@ -603,12 +603,36 @@ export async function activateGoalAutoContinue(
 export const fetchGoalBar = (token: string | undefined, threadId: string, refresh = false, signal?: AbortSignal) =>
   call<GoalBarRead>(token, `/api/loopx/goal/${encodeURIComponent(threadId)}${refresh ? '?refresh=1' : ''}`, undefined, signal);
 
+export interface ControllerEffectiveLaunchConfig {
+  schemaVersion: 'loopx_effective_launch_config_v0';
+  startupFingerprint: string | null;
+  startupFingerprintShort: string | null;
+  fold: {
+    configuredMode: 'off' | 'high_watermark';
+    effectiveMode: 'keep_raw' | 'high_watermark';
+    source: string;
+    hostId: string | null;
+    hostTier: string | null;
+    hostSupportsFold: boolean;
+    keepRawFallback: boolean;
+    fallbackReason: 'fold_disabled' | 'host_unsupported' | null;
+    highWatermarkRatio: number | null;
+    highWatermarkTokens: number | null;
+  };
+  workspaceIsolation: {
+    mode: 'git_worktree' | 'non_git_degraded';
+    rollbackSafe: boolean;
+    nonGitDegraded: boolean;
+  };
+}
+
 export interface ControllerProfilePreview {
   iterationContext: 'fresh';
   operatorInput: boolean;
   workSelected: boolean;
   launchId?: string;
   workerWorkspace?: string;
+  effectiveLaunchConfig?: ControllerEffectiveLaunchConfig;
 }
 
 export const previewControllerProfile = (token: string | undefined, threadId: string,
