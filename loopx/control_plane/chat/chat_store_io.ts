@@ -545,6 +545,7 @@ export function hasIntegralFloatToken(
 export async function readChatJsonParsed(
   path: string,
   paths: ChatStorePaths,
+  onReadError?: (error: unknown) => void,
 ): Promise<{ value: JsonObject; numbers: SourceNumbers }> {
   await assertContainedNonSymlink(paths, path);
   try {
@@ -564,7 +565,8 @@ export async function readChatJsonParsed(
       return { value: {}, numbers: new WeakMap() };
     }
     return { value: parsed.value, numbers: parsed.numbers };
-  } catch {
+  } catch (error) {
+    onReadError?.(error);
     return { value: {}, numbers: new WeakMap() };
   }
 }
@@ -1521,4 +1523,53 @@ export async function readStrictTurnState(
     throwChatOsError("Queued Turn state is invalid", [path]);
   }
   return parsed;
+}
+
+// Keep discovery, strict queue verification and locked acceptance in the same
+// directory order. Only a session without a turns directory starts empty.
+export async function* scanChatTurns(
+  paths: ChatStorePaths,
+  sessionId: string,
+  mode: "discovery" | "strict" | "acceptance",
+) {
+  const dir = join(sessionDir(paths, sessionId), "turns");
+  await assertContainedNonSymlink(paths, dir);
+  const unavailable = () => throwChatAcceptanceReadError(
+    "Existing Chat Turn state could not be verified; retry the same client_turn_id.",
+  );
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (nodeErrCode(error) === "ENOENT") return;
+    if (mode === "acceptance") unavailable();
+    throwChatOsError("Chat Turn directory is unreadable", [dir]);
+  }
+
+  // Drain a bounded group before releasing the caller's lock. A later error
+  // must not invalidate an earlier conclusive replay.
+  const files = names.filter(name => name.endsWith(".json") && !name.endsWith(".events.json"));
+  const width = 4;
+  for (let i = 0; i < files.length; i += width) {
+    const group = await Promise.allSettled(files.slice(i, i + width).map(name => {
+      const path = join(dir, name);
+      if (mode !== "discovery") {
+        return readStrictTurnState(path, sessionId, name.slice(0, -".json".length), paths);
+      }
+      return readChatJsonParsed(path, paths, error => {
+        // Preserve tolerant decoding and concurrent removal, but never hide
+        // an input on permission errors or file descriptor exhaustion.
+        if (error instanceof Error && "syscall" in error && nodeErrCode(error) !== "ENOENT") {
+          throwChatOsError("Chat Turn file is unreadable", [path]);
+        }
+      });
+    }));
+    for (const result of group) {
+      if (result.status === "rejected") {
+        if (mode === "acceptance") unavailable();
+        throw result.reason;
+      }
+      yield result.value;
+    }
+  }
 }

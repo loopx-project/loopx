@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import {
@@ -31,7 +30,6 @@ import {
   eventPath,
   isRecord,
   jsonDeepEqualWithNumbers,
-  listDirSafe,
   loadSessionFromPath,
   loadSessionParsed,
   loadTurnFromPath,
@@ -41,15 +39,12 @@ import {
   parseHeldLocks,
   parseInstantMs,
   propagateObjectNumberTokens,
-  readChatJsonParsed,
   readJsonlParsed,
-  readStrictTurnState,
   replaceJsonlRows,
   requireMatchingReplay,
-  sessionDir,
+  scanChatTurns,
   sessionPath,
   sha256Digest,
-  throwChatAcceptanceReadError,
   throwChatAttachmentRecoveryError,
   throwChatKeyError,
   throwChatMessageConflictError,
@@ -140,30 +135,16 @@ async function listQueuedTurnRows(
   activeTurnId: string,
   strict: boolean,
 ): Promise<{ rows: JsonObject[]; numbers: SourceNumbers }> {
-  const turnsDir = join(sessionDir(paths, sessionId), "turns");
-  await assertContainedNonSymlink(paths, turnsDir);
-  const names = await listDirSafe(turnsDir);
   const rows: JsonObject[] = [];
   const numbers: SourceNumbers = new WeakMap();
-  for (const name of names) {
-    if (!name.endsWith(".json") || name.endsWith(".events.json")) continue;
-    const stem = name.slice(0, -".json".length);
-    const fullPath = join(turnsDir, name);
-    let payload: JsonObject;
-    if (strict) {
-      const parsed = await readStrictTurnState(fullPath, sessionId, stem, paths);
-      payload = parsed.value;
-      copySourceNumbersForTree(payload, parsed.numbers, numbers);
-    } else {
-      const parsed = await readChatJsonParsed(fullPath, paths);
-      payload = parsed.value;
-      copySourceNumbersForTree(payload, parsed.numbers, numbers);
-    }
+  for await (const parsed of scanChatTurns(paths, sessionId, strict ? "strict" : "discovery")) {
+    const payload = parsed.value;
     if (
       payload.schema_version === CHAT_TURN_SCHEMA_VERSION &&
       payload.status === "queued" &&
       String(payload.turn_id ?? "") !== activeTurnId
     ) {
+      copySourceNumbersForTree(payload, parsed.numbers, numbers);
       rows.push(payload);
     }
   }
@@ -1257,23 +1238,9 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
     paths,
     [paths.runtimeActivationPath, sPath],
     async () => {
-      const turnsDir = join(sessionDir(paths, sessionId), "turns");
-      await assertContainedNonSymlink(paths, turnsDir);
-      const names = await listDirSafe(turnsDir);
       let existingParsed: { value: JsonObject; numbers: SourceNumbers } | null = null;
       const queuedCandidates: JsonObject[] = [];
-      for (const name of names) {
-        if (!name.endsWith(".json") || name.endsWith(".events.json")) continue;
-        const stem = name.slice(0, -".json".length);
-        const fullPath = join(turnsDir, name);
-        let parsed: { value: JsonObject; numbers: SourceNumbers };
-        try {
-          parsed = await readStrictTurnState(fullPath, sessionId, stem, paths);
-        } catch {
-          throwChatAcceptanceReadError(
-            "Existing Chat Turn state could not be verified; retry the same client_turn_id.",
-          );
-        }
+      for await (const parsed of scanChatTurns(paths, sessionId, "acceptance")) {
         const row = parsed.value;
         if (row.client_turn_id === clientId) {
           existingParsed = parsed;
