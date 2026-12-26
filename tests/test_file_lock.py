@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -916,3 +918,234 @@ def test_lock_holder_machine_id_survives_dhcp_hostname_drift(
     )
     assert file_lock.lock_holder_liveness(target)[0] == file_lock.LOCK_HOLDER_FOREIGN_HOST
     file_lock.lock_holder_machine_id.cache_clear()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation requires privileges")
+def test_cross_runtime_lock_rejects_symlink_hardlink_and_directory_marker(
+    tmp_path: Path,
+) -> None:
+    stale = time.time() - 60.0
+
+    # Live symlink pointing to a stale victim file must fail closed immediately.
+    target_live = tmp_path / "live-symlink"
+    marker_live = file_lock._effect_mutation_lock_path(target_live)
+    victim = tmp_path / "victim.json"
+    victim_id = "victim-marker-id"
+    victim_body = json.dumps({"pid": 999_999_999, "token": victim_id})
+    victim.write_text(victim_body, encoding="utf-8")
+    os.utime(victim, (stale, stale))
+    marker_live.symlink_to(victim)
+
+    assert file_lock._read_effect_mutation_owner(marker_live) is None
+    with pytest.raises(OSError) as live_exc:
+        with exclusive_mutation_file_lock(target_live, timeout_seconds=1.0):
+            pytest.fail("symlinked mutation lock was accepted")
+    assert live_exc.value.errno == errno.ELOOP
+    assert marker_live.is_symlink()
+    assert victim.read_text(encoding="utf-8") == victim_body
+    assert (
+        file_lock.release_cross_runtime_mutation_lock(target_live, token=victim_id)
+        is False
+    )
+    assert marker_live.is_symlink()
+
+    # Dangling symlink must fail immediately instead of spinning until timeout.
+    target_dangling = tmp_path / "dangling-symlink"
+    marker_dangling = file_lock._effect_mutation_lock_path(target_dangling)
+    marker_dangling.symlink_to(tmp_path / "missing-target")
+    with pytest.raises(OSError) as dangling_exc:
+        with exclusive_mutation_file_lock(target_dangling, timeout_seconds=1.0):
+            pytest.fail("dangling symlink mutation lock was accepted")
+    assert dangling_exc.value.errno == errno.ELOOP
+    assert marker_dangling.is_symlink()
+
+    # Hard-linked lock file must fail closed without touching the outside file.
+    target_hard = tmp_path / "hard-linked"
+    marker_hard = file_lock._effect_mutation_lock_path(target_hard)
+    outside = tmp_path / "outside-hard.json"
+    outside.write_text(victim_body, encoding="utf-8")
+    os.utime(outside, (stale, stale))
+    os.link(outside, marker_hard)
+    assert file_lock._read_effect_mutation_owner(marker_hard) is None
+    with pytest.raises(OSError) as hard_exc:
+        with exclusive_mutation_file_lock(target_hard, timeout_seconds=1.0):
+            pytest.fail("hard-linked mutation lock was accepted")
+    assert hard_exc.value.errno == errno.EINVAL
+    assert outside.read_text(encoding="utf-8") == victim_body
+    assert os.lstat(marker_hard).st_nlink == 2
+
+    # Directory at lock path must fail closed immediately and stay intact.
+    target_dir = tmp_path / "dir-marker"
+    marker_dir = file_lock._effect_mutation_lock_path(target_dir)
+    marker_dir.mkdir()
+    os.utime(marker_dir, (stale, stale))
+    assert file_lock._read_effect_mutation_owner(marker_dir) is None
+    with pytest.raises(OSError) as dir_exc:
+        with exclusive_mutation_file_lock(target_dir, timeout_seconds=1.0):
+            pytest.fail("directory mutation lock was accepted")
+    assert dir_exc.value.errno == errno.EINVAL
+    assert marker_dir.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation requires privileges")
+def test_cross_runtime_claim_rejects_symlink_and_hardlink_claim_file(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "claim-target"
+    marker = file_lock._effect_mutation_lock_path(target)
+    claim_id = "claim-test-id"
+    claim_path = file_lock._effect_mutation_claim_path(marker, claim_id)
+    victim = tmp_path / "claim-victim.txt"
+    victim.write_text("preserve-me\n", encoding="utf-8")
+
+    claim_path.symlink_to(victim)
+    with pytest.raises(OSError) as sym_exc:
+        file_lock._claim_effect_mutation_lock(marker, claim_id)
+    assert sym_exc.value.errno == errno.ELOOP
+    assert claim_path.is_symlink()
+    assert victim.read_text(encoding="utf-8") == "preserve-me\n"
+    claim_path.unlink()
+
+    os.link(victim, claim_path)
+    with pytest.raises(OSError) as hard_exc:
+        file_lock._claim_effect_mutation_lock(marker, claim_id)
+    assert hard_exc.value.errno == errno.EINVAL
+    assert os.lstat(claim_path).st_nlink == 2
+    assert victim.read_text(encoding="utf-8") == "preserve-me\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation requires privileges")
+def test_cross_runtime_lock_ignores_symlinked_or_hardlinked_abandonment_marker(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "abandon-target"
+    marker = file_lock._effect_mutation_lock_path(target)
+    victim = tmp_path / "abandon-victim.txt"
+    victim.write_text("victim\n", encoding="utf-8")
+
+    with exclusive_mutation_file_lock(target, timeout_seconds=0.5):
+        held = file_lock._read_effect_mutation_owner(marker)
+        assert held is not None
+        token = str(held["token"])
+        abandonment = file_lock._effect_mutation_abandonment_path(marker, token)
+
+        abandonment.symlink_to(victim)
+        with pytest.raises(LockAcquireTimeoutError):
+            with exclusive_mutation_file_lock(target, timeout_seconds=0):
+                pytest.fail("symlinked abandonment marker stole a live lock")
+        assert file_lock._read_effect_mutation_owner(marker) == held
+        assert abandonment.is_symlink()
+        assert victim.read_text(encoding="utf-8") == "victim\n"
+        abandonment.unlink()
+
+        os.link(victim, abandonment)
+        with pytest.raises(LockAcquireTimeoutError):
+            with exclusive_mutation_file_lock(target, timeout_seconds=0):
+                pytest.fail("hard-linked abandonment marker stole a live lock")
+        assert file_lock._read_effect_mutation_owner(marker) == held
+        assert os.lstat(abandonment).st_nlink == 2
+        abandonment.unlink()
+
+        # A genuine exclusive regular abandonment marker still allows reclaim.
+        abandonment.write_bytes(b"")
+        with exclusive_mutation_file_lock(target, timeout_seconds=0):
+            replacement = file_lock._read_effect_mutation_owner(marker)
+            assert replacement is not None
+            assert replacement["token"] != token
+            assert not abandonment.exists()
+
+
+def test_cross_runtime_lock_reclaims_stale_oversized_owner_without_accepting_it(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "oversized-owner"
+    marker = file_lock._effect_mutation_lock_path(target)
+    marker.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "token": "oversized-token",
+                "padding": "x" * (file_lock.EFFECT_MUTATION_OWNER_MAX_BYTES + 128),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert file_lock._read_effect_mutation_owner(marker) is None
+    with pytest.raises(LockAcquireTimeoutError):
+        with exclusive_mutation_file_lock(target, timeout_seconds=0):
+            pytest.fail("fresh oversized marker must preserve publication grace")
+
+    stale = time.time() - 60.0
+    os.utime(marker, (stale, stale))
+    with exclusive_mutation_file_lock(target, timeout_seconds=0):
+        owner = file_lock._read_effect_mutation_owner(marker)
+        assert owner is not None
+        assert owner["pid"] == os.getpid()
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation requires privileges")
+def test_read_latest_holder_record_ignores_symlink_hardlink_and_oversized_files(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "holder-victim.json"
+    victim.write_text(
+        json.dumps(
+            {
+                "schema_version": file_lock.LOCK_HOLDER_SCHEMA_VERSION,
+                "lock_id": "victim-lock",
+                "pid": os.getpid(),
+                "host": file_lock.lock_holder_host_label(),
+                "acquired_at": "2026-12-26T00:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    target_sym = tmp_path / "holder-sym.json"
+    lock_holder_path(target_sym).symlink_to(victim)
+    assert file_lock._read_latest_holder_record(target_sym) == ({}, True)
+
+    target_hard = tmp_path / "holder-hard.json"
+    os.link(victim, lock_holder_path(target_hard))
+    assert file_lock._read_latest_holder_record(target_hard) == ({}, True)
+
+    target_big = tmp_path / "holder-big.json"
+    lock_holder_path(target_big).write_text(
+        json.dumps(
+            {
+                "schema_version": file_lock.LOCK_HOLDER_SCHEMA_VERSION,
+                "lock_id": "big-lock",
+                "pid": os.getpid(),
+                "acquired_at": "2026-12-26T00:00:00Z",
+                "padding": "z" * (file_lock._LOCK_HOLDER_MAX_BYTES + 128),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert file_lock._read_latest_holder_record(target_big) == ({}, True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits and symlinks required")
+def test_write_bytes_atomic_preserve_mode_does_not_follow_symlink(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"victim")
+    os.chmod(victim, 0o644)
+    destination = tmp_path / "state.json"
+    destination.symlink_to(victim)
+
+    file_lock.write_bytes_atomic(
+        destination,
+        b"replaced",
+        mode=0o600,
+        preserve_mode=True,
+    )
+
+    assert not destination.is_symlink()
+    assert destination.read_bytes() == b"replaced"
+    assert stat.S_IMODE(os.lstat(destination).st_mode) == 0o600
+    assert victim.read_bytes() == b"victim"
+    assert stat.S_IMODE(os.lstat(victim).st_mode) == 0o644
