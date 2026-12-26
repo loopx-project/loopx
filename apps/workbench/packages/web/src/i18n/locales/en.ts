@@ -3705,6 +3705,7 @@ export const en: Messages = {
   'loopx.tasks.session.waiting': 'Task conversation · follow-up ready',
   'loopx.tasks.session.completed': 'Task conversation · completed',
   'loopx.tasks.session.failed': 'Task conversation · failed',
+  'loopx.tasks.session.multipleActive': 'Multiple active task conversations',
   'loopx.tasks.session.stale': 'Task status pending update',
   'loopx.tasks.session.paused': 'Task conversation · paused',
   'loopx.tasks.session.unstarted': 'Independent session not started',

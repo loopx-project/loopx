@@ -156,6 +156,8 @@ export interface GoalTaskSession {
   agentId: string | null;
   status: string | null;
   activeTurnId: string | null;
+  /** Absent when the Core session index did not confirm resumability. */
+  resumable?: boolean;
   updatedAt: string | null;
   channelId: string;
   /** The last session read failed; activeTurnId is previous observations only. */
@@ -1476,6 +1478,7 @@ function parseGoalTaskSessionRow(raw: unknown, goalId: string): GoalTaskSession 
     agentId: str(row.managed_agent_id) ?? str(row.executor_endpoint_id) ?? str(row.agent_id),
     status: str(row.status),
     activeTurnId: str(row.active_turn_id),
+    resumable: bool(row.resumable) ?? undefined,
     updatedAt: str(row.updated_at) ?? str(row.last_activity_at),
     channelId,
   };

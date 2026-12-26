@@ -3701,6 +3701,7 @@ export const ja: Messages = {
   'loopx.tasks.session.waiting': '独立会話・フォロー可能',
   'loopx.tasks.session.completed': '独立会話・完了',
   'loopx.tasks.session.failed': '独立会話・失敗',
+  'loopx.tasks.session.multipleActive': '複数の独立会話が実行中',
   'loopx.tasks.session.stale': '会話状態の更新待ち',
   'loopx.tasks.session.paused': '独立会話・一時停止',
   'loopx.tasks.session.unstarted': '独立会話は未開始',
