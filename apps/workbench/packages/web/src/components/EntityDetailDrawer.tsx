@@ -66,6 +66,7 @@ function formatWhen(iso: string | null | undefined): string | null {
 
 type TaskStatusKey =
   | 'waiting'
+  | 'dispatch_unconfirmed'
   | 'running'
   | 'queued_workspace'
   | 'reviewing'

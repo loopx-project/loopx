@@ -137,6 +137,63 @@ export interface StewardLedgerItem {
     | null;
 }
 
+// Sort/count lightweight entries with other sources; the wire format still contains full items.
+type LedgerTaskRef = {
+  kind: 'task_ref'; id: string; taskId: string; phase: 'needs_user' | 'blocked'; governanceTier: 'supervised'; updatedAt: string;
+};
+type LedgerEntry = StewardLedgerItem | LedgerTaskRef;
+
+function ledgerTaskRef({ id, updatedAt }: Pick<StewardTaskRecord, 'id' | 'updatedAt'>, phase: LedgerTaskRef['phase']): LedgerTaskRef {
+  return { kind: 'task_ref', id: `task:${id}`, taskId: id, phase, governanceTier: 'supervised', updatedAt };
+}
+
+function standaloneLedgerTask(task: StewardTaskRecord): StewardLedgerItem {
+  const phase: StewardLedgerPhase =
+    task.status === 'awaiting_approval'
+      ? 'needs_user'
+      : task.status === 'running' || task.status === 'queued_workspace'
+        ? 'running'
+        : task.status === 'failed' || task.status === 'dispatch_unconfirmed'
+          ? 'blocked'
+          : 'idle_open';
+  return {
+    id: `task:${task.id}`,
+    kind: 'workbench_thread',
+    governanceTier: task.promotedGoalId ? 'goal' : 'supervised',
+    phase,
+    title: task.title,
+    agent: task.agent,
+    cwd: task.resolvedCwd || task.sourceCwd || '',
+    updatedAt: task.updatedAt,
+    goalId: task.promotedGoalId,
+    goalTitle: null,
+    linkedGoalId: task.promotedGoalId,
+    taskId: task.id,
+    taskStatus: task.status,
+    promotedGoalId: task.promotedGoalId,
+    supervisionFenced: task.supervisionFenced,
+    summary: task.objective.slice(0, 120) || null,
+    chainIds: task.threadId ? [task.threadId] : [],
+    task: {
+      taskId: task.id,
+      planId: task.planId,
+      status: task.status,
+      doneWhen: task.doneWhen,
+      ownerStep: task.ownerStep,
+      workspacePolicy: task.workspacePolicy,
+      queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
+      promotedGoalId: task.promotedGoalId,
+      promotedAt: task.promotedAt,
+      supervisionFenced: task.supervisionFenced,
+    },
+    jumpTarget: task.threadId
+      ? { kind: 'thread', threadId: task.threadId }
+      : task.promotedGoalId
+        ? { kind: 'goal', goalId: task.promotedGoalId, threadId: null }
+        : null,
+  };
+}
+
 export interface StewardLedgerSnapshot {
   revision: string;
   generatedAt: string;
@@ -441,7 +498,7 @@ export class StewardLedgerService {
   private readonly supervisorToken: string;
   private cachedLedger: {
     revision: string;
-    items: StewardLedgerItem[];
+    items: LedgerEntry[];
     counts: Record<StewardLedgerPhase, number>;
     tierCounts: Record<StewardGovernanceTier, number>;
     sourceHealth: StewardLedgerSnapshot['sourceHealth'];
@@ -873,6 +930,7 @@ export class StewardLedgerService {
     tasks: StewardTaskRecord[] = [],
     coreGoals: CoreGoalEntry[] = [],
     coreHealth?: StewardSourceHealthEntry,
+    taskRefs: LedgerTaskRef[] = [],
   ): string {
     const h = createHash('sha256');
     h.update(
@@ -890,6 +948,7 @@ export class StewardLedgerService {
     for (const s of externalSessions) {
       h.update(`e:${s.agent}:${s.sessionId}:${s.updatedAt ?? ''}:${s.title}:${s.loopx?.goalId ?? ''}\n`);
     }
+    for (const ref of taskRefs) h.update(`r:${ref.taskId}:${ref.phase}:${ref.updatedAt}\n`);
     for (const task of tasks) {
       h.update(
         `k:${task.id}:${task.threadId ?? ''}:${task.status}:${task.updatedAt}:${task.promotedGoalId ?? ''}:${task.supervisionFenced ? 1 : 0}\n`,
@@ -948,7 +1007,14 @@ export class StewardLedgerService {
       .filter((t) => !this.isInternalThread(t) && (t.archivedAt ?? t.updatedAt) >= doneCutoffIso);
     const allCandidateThreads = [...activeThreads, ...recentArchived];
     const { health: lsHealth, coverage: lsCoverage, externalSessions } = this.computeLocalSessionsHealth(true);
-    const stewardTasks = this.dispatch.listTasks({ limit: 200 });
+    const stewardTasks = this.dispatch.recentProjectionTasks();
+    const taskRefs = this.dispatch.approvalHeads().map(head => ledgerTaskRef(head, 'needs_user'));
+    // Recent receipts already include interrupted launches. Keep older ones
+    // discoverable without displacing history or decoding every task on each page.
+    const recentIds = new Set(stewardTasks.map(task => task.id));
+    for (const head of this.dispatch.unconfirmedDispatchHeads()) {
+      if (!recentIds.has(head.id)) taskRefs.push(ledgerTaskRef(head, 'blocked'));
+    }
     const revision = this.buildRevisionKey(
       true,
       allCandidateThreads,
@@ -958,9 +1024,10 @@ export class StewardLedgerService {
       stewardTasks,
       coreSource.goals,
       coreSource.health,
+      taskRefs,
     );
 
-    let allItems: StewardLedgerItem[];
+    let allItems: LedgerEntry[];
     let counts: Record<StewardLedgerPhase, number>;
     let tierCounts: Record<StewardGovernanceTier, number>;
     let sourceHealth: StewardLedgerSnapshot['sourceHealth'];
@@ -1072,50 +1139,7 @@ export class StewardLedgerService {
           boundToCoreGoal.set(task.promotedGoalId, bucket);
           continue;
         }
-        const phase: StewardLedgerPhase =
-          task.status === 'awaiting_approval'
-            ? 'needs_user'
-            : task.status === 'running' || task.status === 'queued_workspace'
-              ? 'running'
-              : task.status === 'failed'
-                ? 'blocked'
-                : 'idle_open';
-        allItems.push({
-          id: `task:${task.id}`,
-          kind: 'workbench_thread',
-          governanceTier: task.promotedGoalId ? 'goal' : 'supervised',
-          phase,
-          title: task.title,
-          agent: task.agent,
-          cwd: task.resolvedCwd || task.sourceCwd || '',
-          updatedAt: task.updatedAt,
-          goalId: task.promotedGoalId,
-          goalTitle: null,
-          linkedGoalId: task.promotedGoalId,
-          taskId: task.id,
-          taskStatus: task.status,
-          promotedGoalId: task.promotedGoalId,
-          supervisionFenced: task.supervisionFenced,
-          summary: task.objective.slice(0, 120) || null,
-          chainIds: task.threadId ? [task.threadId] : [],
-          task: {
-            taskId: task.id,
-            planId: task.planId,
-            status: task.status,
-            doneWhen: task.doneWhen,
-            ownerStep: task.ownerStep,
-            workspacePolicy: task.workspacePolicy,
-            queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
-            promotedGoalId: task.promotedGoalId,
-            promotedAt: task.promotedAt,
-            supervisionFenced: task.supervisionFenced,
-          },
-          jumpTarget: task.threadId
-            ? { kind: 'thread', threadId: task.threadId }
-            : task.promotedGoalId
-              ? { kind: 'goal', goalId: task.promotedGoalId, threadId: null }
-              : null,
-        });
+        allItems.push(standaloneLedgerTask(task));
       }
 
       // Emit Core Goals (merged ONLY with explicitly bound Workbench threads/tasks).
@@ -1222,6 +1246,7 @@ export class StewardLedgerService {
         });
       }
 
+      for (const ref of taskRefs) allItems.push(ref);
       allItems.sort((a, b) => {
         const pa = PHASE_PRIORITY[a.phase] ?? 99;
         const pb = PHASE_PRIORITY[b.phase] ?? 99;
@@ -1280,9 +1305,17 @@ export class StewardLedgerService {
       start = idx + 1;
     }
 
-    const pageItems = allItems.slice(start, start + limit);
+    const page = allItems.slice(start, start + limit);
+    const refs = page.filter(item => item.kind === 'task_ref');
+    const approvals = this.dispatch.approvalDetails(refs.filter(ref => ref.phase === 'needs_user').map(ref => ref.taskId));
+    const unconfirmed = this.dispatch.unconfirmedDispatchDetails(refs.filter(ref => ref.phase === 'blocked').map(ref => ref.taskId));
+    const pageItems = page.flatMap((item): StewardLedgerItem[] => {
+      if (item.kind !== 'task_ref') return [item];
+      const task = (item.phase === 'needs_user' ? approvals : unconfirmed).get(item.taskId);
+      return task ? [standaloneLedgerTask(task)] : [];
+    });
     const nextCursor =
-      start + limit < allItems.length && pageItems.length > 0 ? pageItems.at(-1)!.id : null;
+      start + limit < allItems.length && page.length > 0 ? page.at(-1)!.id : null;
 
     return {
       revision,

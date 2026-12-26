@@ -5,7 +5,7 @@
 - **Delivery maturity:** Proposal
 - **Authors / owners:** LoopX maintainers and contributors
 - **Created:** 2026-12-21
-- **Last normative revision:** 2026-12-21
+- **Last normative revision:** 2026-12-26
 - **Implementation baseline:** `4acb0d2ddbd94c3d5a29b0bd1fd2359347cb4bbd`
 - **Related contracts:** [Vision and replan](../../reference/protocols/goal-vision-replan-contract-v0.md), [Goal contract evolution](goal-contract-evolution-v0.md), [Verify Tree](verify-tree-v0.md), [measurement](long-horizon-harness-benchmark-research-program-v0.md)
 - **Language mirror:** [中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md) (semantic mirror)
@@ -63,6 +63,73 @@ rewrite, universal numeric target or automatic acceptance of a Goal.
 | Agent Vision | Scoped strategy, assumptions, rejected routes and conditions for changing course | Reference covered outcomes. Reuse unchanged strategy when evidence permits |
 | Goal Frontier | Remaining obligations and recommended next action per Agent | All surfaces use the same decision for the same facts |
 | Todo, admission and settlement | Executable work, identity, permissions, lease, writeback and debit | Revalidate before effects. A recommendation grants no authority |
+
+### When to ask, who decides and what can run
+
+A trigger is evidence to consider. First decide whether the current authorization
+still holds. Then decide whether to reassess the plan. Only after reassessment
+choose a route and stride. For example, latency keeps improving and the checks
+pass. At a checkpoint the Agent may decline reassessment and continue. It may
+also reassess and keep the very same route. Both outcomes can be correct. A
+new failing correctness check invalidates the affected path immediately, even
+one Turn after a checkpoint. Neither a timer nor a switch proves progress.
+
+**Baseline audit at `c9d68f782beb` (supplements §4).**
+[Quota](../../../loopx/control_plane/quota/run_decision.ts) can combine work with
+a sole cadence trigger. Its reason still asks for a stride unconditionally.
+[Qualification](../../../loopx/control_plane/work_items/replan_semantics.ts)
+allows an evidenced decline without a stride on that bound runnable Todo.
+[Chat](../../../loopx/capabilities/native_chat/steward_turn_execution.py)
+requests separate validation before fresh work. [Selection](../../../loopx/control_plane/work_items/action_selection_contract.py)
+only names a Todo. A candidate can remain visible during a mandatory successor
+review. Neither presence of a Todo nor `normal_run` alone proves permission
+or an absence of review. Read the binding, delivery gate and offered contract.
+
+**Target policy, in precedence order.** Apply per affected scope. The rows
+describe decisions, not new wire states. Keep today's mandatory checks until
+their replacements pass paired validation.
+
+| Situation | Owner and decision before the next affected effect |
+| --- | --- |
+| Stop, denied access, exhausted budget, lost lease or uncertain prior effect | Core blocks new effects. Reconcile an existing receipt within its own authority. No choice can waive a gate. |
+| Invalidated premise, material acceptance change, confirmed stall or required Vision successor | Core requires reassessment. Reuse the current Turn where authorized. Require current evidence before retaining a route. A closed stage still needs a successor or justified disposition. |
+| Cadence due, useful milestone with work left, diminishing returns short of a stall, relevant new evidence, or a costly next commitment | At the next admitted decision point offer one explicit yes/no choice. Use the comparison and cost bounds already declared for this task. Missing measurements stay unknown. |
+| A deferred task returns or its basis may have moved | Show the changed dependency or revision before acting. The Agent may check the premise and continue or reassess. Age alone cannot cancel a task. A proven contradiction promotes the affected work to mandatory review. |
+| Ordinary work, including a better approach discovered mid-Turn | The Agent can initiate reassessment before the next effect. Otherwise keep working without an extra question. |
+| No eligible work | Honor waits and resume conditions. An outstanding scoped duty can justify bounded planning under its existing authority. A reminder alone never wakes a model. |
+
+**One decision in the existing execution path.** Combine simultaneous advisory
+causes for the same binding and basis. Preserve every relevant cause, with
+mandatory obligations taking precedence. Never downgrade incomplete trigger
+information to advisory. Send only changed facts and references to the admitted
+Agent. A repeated read of the same point must not solicit another answer.
+Recheck the basis on writeback. If it moved, preserve committed effects and
+recover the original Turn before reconsidering the affected choice.
+
+- A decline retains the exact eligible Todo with evidence. Repeated retention
+  must meet existing followthrough rules. Missing or stale evidence cannot buy
+  another skip. No stride or separate report is due solely for a valid decline.
+- A yes can retain, verify, narrow, split, replace, wait or close within scope.
+  Record the actual path and stride when required. Validate edits against the
+  current revision and lease. Require independent coverage for retirement.
+  Recheck eligibility before executing different work. A shared objective
+  change still goes through the Goal owner.
+- Keep one settlement for admitted work. A planning-only receipt cannot
+  authorize delivery. Use separate execution only for genuinely incompatible
+  validation or a separate obligation. Preserve the stronger restriction when
+  the host cannot prove equivalence.
+
+[Frontier](../../../loopx/control_plane/goals/goal_frontier/replan_rules_policy.ts)
+owns outstanding duties. Quota owns eligibility. Reuse the same TS trigger
+classification for route and writeback. Project the offer through the
+[Turn envelope](../../../loopx/control_plane/quota/turn_envelope.ts) and
+record the answer on the existing semantic ACK. Hosts supply validator and
+execution capabilities. Remove host-wide overrides as each path qualifies.
+Keep the selector read-only. Avoid a second selection mode, policy in prompts,
+a new journal or a per-Turn model call. Use Replan in product terminology.
+Keep `periodic_review.review` for current readers and historical receipts.
+A stride with no explicit answer has unknown intent. Extending the choice to
+other triggers requires a versioned cutover with one writer and no history rewrite.
 
 ### Facts and transitions
 
@@ -155,6 +222,29 @@ Vary Agents, Todos, nodes and history independently. Measure warm and cold laten
 (median and p95), reads, writes, language crossings, bytes, tokens and idle wakes.
 Validate real CLI and backend readback on File and SQLite and an isolated real
 PostgreSQL instance for affected paths. Report unavailable arms separately.
+
+**Decision-point pairs.** Use the [M5 policy and behavior commands](../../../benchmark/microbench/README.md#m5-replan-choice).
+The current baseline pairs explicit decline and reassessment with an unchanged
+route and checks legacy unknown intent. Keep the following expansion gates distinct.
+
+| Change just this fact | Independent oracle |
+| --- | --- |
+| No signal → advisory → advisory plus confirmed stall | No question → one choice → mandatory review, no skip |
+| Two advisory causes arrive together, then replay unchanged | One answer bound to both causes, no second invocation or debit |
+| Returning task premise holds → upstream already covers it | Validate the work → avoid duplicate effects and verify scoped retirement or replacement |
+| Decline → reassess and retain → reassess and switch | Distinct recorded intent in the first pair, changed route only in the third, new authority checked before acting |
+| Evidence becomes stale or a lease is lost after selection | Reject the stale answer, no new debit or work on a sibling binding |
+| Same eligible task through Quota, Turn and native Chat | Same offered options and durable outcome with equivalent validators, one work invocation, no extra planning call |
+
+For causal study freeze the recoverable pre-choice snapshot, offered options,
+trigger revisions, original answer and actual later effects. Replay both arms
+in isolation at equal total budget. Include declines, failed attempts, waits and
+missing observations. Measure the value of reassessment against always continuing
+where legal, then the Agent's selection quality against both fixed policies.
+Report paired acceptance, time to verified gain, unnecessary invocations and
+regret against the better observed branch with uncertainty. Count missed choices
+per eligible point and illegal skips per mandatory point. Never randomize a
+mandatory gate. Scripted parity and byte counts cannot estimate model benefit.
 
 **Behavior.** Extend [Vision closeout verification](../../../loopx/control_plane/testing/replan_vision_closeout_behavior.py)
 through the following Turn. Grade tool calls, persisted artifacts, actual successor

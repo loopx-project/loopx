@@ -688,7 +688,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     def steer_queued_turn(
         self, *, session_id: str, queued_turn_id: str, expected_turn_id: str,
         client_ingress_id: str, local_web: bool = False,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """Transfer original queued input under the automatic consumer's fences.
 
         Only a proven non-delivery restores FIFO eligibility. A lost native
@@ -705,7 +705,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self, *, session_id: str, client_ingress_id: str, message: str,
         expected_turn_id: str | None = None, _queued_turn_id: str | None = None,
         origin: str | None = None, attachments: list[AttachmentPayload] | None = None,
-    ) -> tuple[dict[str, Any], bool]:
+    ) -> tuple[dict[str, object], bool]:
         """Steer the exact active Codex Turn with durable ingress deduplication."""
         session = self._require_steering_session(session_id)
         with self.store.steering_delivery_lock(session_id, client_ingress_id):
@@ -793,6 +793,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             time.sleep(0.02)
         if not upstream_turn_id:
             fail_ingress("live_steering_turn_not_started")
+        if (isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend
+                and adapter.session.current_turn_id != upstream_turn_id):
+            fail_ingress("live_steering_turn_mismatch")
         from ..capabilities.native_chat.queued_admission import send_native_steering
         turn = send_native_steering(self, adapter, session_id=session_id, active_turn_id=active_turn_id,
             upstream_turn_id=upstream_turn_id, client_ingress_id=client_ingress_id,
@@ -1533,7 +1536,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 coordination_runtime_root=self.coordination_runtime_root,
             )
             if current_session.get("continue_goal") is True:
-                if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
+                if native_loopx and finalized:
                     from ..managed_runtime import wake_managed_continuation
                     from ..capabilities.native_chat.steward_turn_common import monitor_controller_for
                     wake_managed_continuation(monitor_controller_for(self), session_id, finalized)
@@ -1740,19 +1743,24 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         if gate:
             payload["gate"] = gate
         self.store.append_event(session_id, turn_id, kind="turn.failed", payload=payload)
-        self.store.append_message(session_id, role="error", text=message, turn_id=turn_id)
+        # The attempt ledger needs resume_failed. Only the recovery card
+        # consumes the more specific, structured directory diagnosis.
+        from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES
+
+        cause = gate.get("error_code") if gate and error_code == "resume_failed" else None
+        self.store.append_message(
+            session_id, role="error", text=message, turn_id=turn_id,
+            **({"error_code": cause} if isinstance(cause, str) and cause in RESUME_CWD_ERROR_CODES else {}),
+        )
         self.store.release_active_turn(session_id, turn_id, last_activity_at=completed, last_error_code=error_code)
-        session = self.store.load_session(session_id) or {}
-        if session.get("continue_goal") is True:
+        self._cleanup_managed_mention(self.store.load_session(session_id), failed)
+
+    def _cleanup_managed_mention(self, session: Mapping[str, object] | None, turn: Mapping[str, object]) -> None:
+        if session and session.get("continue_goal") is True:
             try:
-                from ..extensions.lark.managed_inbox_steering import (
-                    cleanup_failed_managed_inbox_mention_turn,
-                )
-                cleanup_failed_managed_inbox_mention_turn(
-                    self,
-                    session=session,
-                    turn=failed,
-                )
+                from ..extensions.lark.managed_inbox_steering import cleanup_failed_managed_inbox_mention_turn
+
+                cleanup_failed_managed_inbox_mention_turn(self, session=session, turn=turn)
             except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
                 pass
 
@@ -1920,18 +1928,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             with self.lock:
                 self.session_queue_wakeups.add(session_id)
             self.turn_release_wakeup.notify()
-        if session and session.get("continue_goal") is True:
-            try:
-                from ..extensions.lark.managed_inbox_steering import (
-                    cleanup_failed_managed_inbox_mention_turn,
-                )
-                cleanup_failed_managed_inbox_mention_turn(
-                    self,
-                    session=session,
-                    turn=updated,
-                )
-            except Exception:  # noqa: BLE001 - Lark reaction cleanup must fail open.
-                pass
+        self._cleanup_managed_mention(session, updated)
         return updated
 
     def wait_for_turn(self, *, session_id: str, turn_id: str, timeout_sec: float | None = None) -> dict[str, Any]:

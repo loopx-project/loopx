@@ -84,7 +84,7 @@ T1 的一次写回可留下回执 R1，但它不自动关闭 G1 或接受整个 
 
 完成基础篇后：
 
-- 想先掌握 1.0 的日常操作面，从[操作 LoopX 1.0 Workspace](./workspace-v1.md)开始；
+- 想跟进目标并验收交付，从 [LoopX Workbench](./workspace-v1.md) 开始；
 - 只想管理自己的项目，从[连接你的 Git 项目](./05-connect-existing-project.md)开始；
 - 想给 LoopX 做任何公开贡献，从[开发者贡献地图与协议入口](./source-protocol-map.md)开始；
 - 已经确定需要独立安装、启停和升级的 Provider/package，再进入
@@ -180,7 +180,7 @@ lifecycle 选择。
 
 ## 版本基线
 
-当前内容面向 LoopX release `v2.4.6`；本地命令示例已按 `loopx 2.4.6` 的
+当前内容面向 LoopX release `v2.4.9`；本地命令示例已按 `loopx 2.4.9` 的
 公开 CLI 与协议表面复核。该版本要求 Python 3.11+ 与 Node.js 24.21.0+。LoopX 会自动管理
 空闲后退出的 TypeScript Effect runtime，用户不需要手工维护 daemon。
 
@@ -204,6 +204,12 @@ node --version
 如果版本不同，先查看当前命令帮助和官方 release notes，再判断差异是文档漂移、发布差异还是
 产品行为变化。本书不猜测不同版本标识之间的发布含义。
 
+### 选择当前操作入口
+
+日常操作使用 [Workbench](./workspace-v1.md)。打开 LoopX.app，或在安装工作台后运行
+`loopx workbench start --with-core`。已弃用的 `loopx dashboard` 只显示迁移提示。
+下文保留早期设计的演变记录。升级请看[当前步骤](../welcome-wagon.md#install-cli)。
+
 ### 如何理解 TypeScript 改造的历史基线
 
 本节解释 `v0.5.4` 的历史迁移背景，不把它当作当前安装版本。当前版本仍以上一节的 release 基线
@@ -226,7 +232,7 @@ Stage 3/Stage 4 是阶段边界；后续 cutover 与 CLI/App 收敛以
 的当前状态为准。`v0.5.4` 只交付了 Stage 3 的第一个 receipt-bound scheduler follow-up 切片；更广的
 CLI/App convergence 与 Stage 4 distribution cleanup 仍是后续方向。
 
-### 从 `v0.4.4` 阅读基线升级到 `v0.5.4`
+### 历史记录：早期迁移范围
 
 如果你读过旧版 Dev Book，优先校准五个变化：
 
@@ -240,13 +246,6 @@ CLI/App convergence 与 Stage 4 distribution cleanup 仍是后续方向。
 
 这张表是阅读导航。某个 surface 是否可用，仍应从当前安装版本的
 `doctor`、`capability show`、对应 Host readback 和 versioned 文档判断。
-
-### 从 `v0.5.4` 进入 `v1.0.0` Workspace
-
-`v1.0.0` 的产品里程碑是 Personal Workspace。它把跨 Goal 总览、Agent lane、已完成任务、Capability 设置、verified reports、
-Goal Channel 与桌面恢复汇集到一个 operator surface，同时保留 CLI、typed Kernel 与项目状态的
-事实所有权。沿[1.0 Workspace 操作章](./workspace-v1.md)完成启动、readback、preview/apply/receipt、
-配置与停用验收，再进入项目接入或开发者贡献主线。
 
 ## 本书的边界
 

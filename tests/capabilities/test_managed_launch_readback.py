@@ -274,3 +274,67 @@ def test_queued_instructions_keep_the_linked_checkout_and_order(steward, tmp_pat
     assert [turn["input"][0]["text"] for turn in turns] == ["first", "second"]
     assert all(turn["sandboxPolicy"]["writableRoots"] == [checkout] for turn in turns)
     assert native_agent_todos(runtime, actor) == initial
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("pause", [False, True])
+def test_automatic_launch_yields_to_owner_before_reservation(steward, tmp_path, monkeypatch, provider, pause):
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+
+    store, runtime, *_ = steward
+    _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    sid, agent = session["session_id"], actor["agent_id"]
+    store.update_session(sid, continue_goal=True)
+    post = native_post(runtime, sid, agent)
+    offset = capture.stat().st_size
+    accept = store.accept_managed_turn
+    params = dict(message="Correct the scope.", operation_id="correction", if_executor_id="codex",
+                  if_permission_mode="workspace_write", goal_instance_id=session.get("goal_instance_id"))
+    attempts = []
+
+    def input_before_commit(*args, **kwargs):
+        attempts.append(kwargs["client_turn_id"])
+        if pause:
+            store.update_session(sid, continue_goal=False)
+        else:
+            status, receipt = post(**params)
+            assert status == 202 and receipt["status"] == "queued", receipt
+        return accept(*args, **kwargs)
+
+    with monkeypatch.context() as held:
+        held.setattr(runtime, "resume_session_queue", lambda **_kw: None)
+        held.setattr(store, "accept_managed_turn", input_before_commit)
+        assert not pump_managed_session_monitors(runtime)
+    attempt, = attempts
+    assert not runtime._steward_monitor_failure_state
+    assert store.turn_for_client(sid, attempt) is None
+    assert not store.load_session(sid).get("active_turn_id")
+    assert capture.stat().st_size == offset
+    if pause:
+        assert store.load_session(sid)["continue_goal"] is False
+        return
+    queued, = store.queued_turns(sid)
+    assert queued["client_turn_id"] == "managed.input.correction"
+    runtime.resume_session_queue(session_id=sid, work_dir=Path(session["managed_workspace_path"]), objective="Review")
+    assert finish(runtime, queued)["status"] == "completed"
+    status, replay = post(**params)
+    assert status == 202 and not replay["created"] and replay["turn_id"] == queued["turn_id"]
+    turn, = pump_managed_session_monitors(runtime)
+    assert finish(runtime, turn)["status"] == "completed"
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    turns = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert len(turns) == 2 and turns[0]["input"][0]["text"] == params["message"]
+    assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
+
+
+def test_only_a_fresh_completed_owner_answer_wakes_continuation():
+    from loopx.capabilities.native_chat.managed_goal_continuation import should_wake_managed_continuation
+
+    answer = {"status": "completed", "loopx_request": {"work_kind": "owner_instruction"}}
+    assert should_wake_managed_continuation(answer)
+    for status in ("queued", "running", "interrupted", "failed"):
+        assert not should_wake_managed_continuation({**answer, "status": status})
+    progress = {"status": "committed", "result_kind": "validated_progress"}
+    assert not should_wake_managed_continuation(answer, recovered=progress)
+    assert not should_wake_managed_continuation({
+        **answer, "loopx_request": {"work_kind": "report"}, "response": {"native_loopx": progress}})
