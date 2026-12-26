@@ -836,7 +836,7 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    [公开发布流程](../../../.github/workflows/release-artifacts.yml)、
    [制品校验](../../../scripts/release_artifacts.py)
 
-   **D1 证据与待评审建议。** 当前 Core wheel 只声明 `standard` extra，未内置
+   **D1 证据与待评审建议。** 当前 Core wheel 声明 `standard` 和 `runtime` extra，未内置
    Node 可执行文件。[解析器](../../../loopx/control_plane/runtime/node_probe.py)
    优先使用 `LOOPX_NODE_BIN`，显式路径无效时拒绝回退。未指定时先查 PATH，
    再查当前解释器的脚本目录。
@@ -903,9 +903,16 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    前驱包是使用相同 Node 的本地版本夹具，并非已发布的旧版本。
    六目标合成 wheel 测试覆盖标签、文件归属及许可证缺失/重复/符号链接拒绝；
    本轮仅 macOS arm64 有真实执行证据。wheel 标签无法表达 Node 的 13.5 下限，
-   因此 macOS wheel 保守要求 14+。裸 Core 和 Meta 依赖保持原状；
-   Core 的 `runtime` extra、候选流水线的可选包生产、其他原生平台及公开发布
-   资格仍待完成，此生产器不关闭 D1。
+   因此 macOS wheel 保守要求 14+。裸 Core 和 Meta 的默认依赖保持原状。
+   Core 的 `runtime` extra 现在精确 pin 同版伴包；候选流水线按 Desktop
+   目标清单构建其源码归档和全部六平台 wheel，再进入既有校验和门禁。
+   离线安装暂存宿主兼容 wheel，检查裸 Core 和 Meta 不安装伴包，并通过同一
+   制品清单校验 Core extra 的 pip 报告。该报告要求 Core 和运行时，拒绝夹带
+   其他 LoopX 包，依赖解析仍由 pip 负责。显式选择、深度 Doctor 和卸载保留
+   原有命令；已移除的显式路径必须报告 Node 缺失。
+   本地 macOS arm64 使用真实候选包重放已提交的安装脚本通过；这不是 GitHub
+   workflow 执行，也不证明交叉构建目标的原生执行。其他原生平台和公开发布
+   资格仍待完成，D1 保持开放。
 
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
    默认关闭的 context strategy 解析相同配置时不加载会话交接与结算执行代码；
