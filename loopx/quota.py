@@ -471,6 +471,7 @@ def quota_status(
     status: object = None,
 ) -> dict[str, object]:
     payload = goal_quota_config(goal)
+    raw_quota = _as_dict(goal.get("quota")) if goal else {}
     compute = _number(payload.get("compute"), default=DEFAULT_COMPUTE_QUOTA)
     spent_slots = _int_number(payload.get("spent_slots"), default=0)
     allowed_slots = _int_number(payload.get("allowed_slots"), default=0)
@@ -481,9 +482,21 @@ def quota_status(
         reason = "goal is stopped by owner; automatic agent turns are paused"
         # Stopping is an owner lifecycle decision.
         # Project zero *effective* allocation while retaining the configured
-        # values so an explicit Goal resume restores the prior quota policy.
+        # values so an explicit Goal resume restores the prior quota policy,
+        # even when re-projecting an already-projected stopped Goal row.
+        configured_compute = (
+            _clamp_compute(_number(raw_quota.get("configured_compute"), default=compute))
+            if "configured_compute" in raw_quota
+            else compute
+        )
+        configured_allowed_slots = (
+            max(0, _int_number(raw_quota.get("configured_allowed_slots"), default=allowed_slots))
+            if "configured_allowed_slots" in raw_quota
+            else allowed_slots
+        )
         payload.update(
-            configured_compute=compute, configured_allowed_slots=allowed_slots,
+            configured_compute=configured_compute,
+            configured_allowed_slots=configured_allowed_slots,
             compute=0.0, allowed_slots=0, blocked_action_scope="automatic_agent_turns",
             goal_activation_state="stopped", pause_cause=AutomaticTurnPauseCause.GOAL_STOPPED.value,
         )
