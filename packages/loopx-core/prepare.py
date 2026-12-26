@@ -234,6 +234,9 @@ def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
         "".join(f"{distribution}=={version}\n" for distribution in STANDARD_CAPABILITY_DISTRIBUTIONS),
         encoding="utf-8",
     )
+    (output / "requires-runtime.txt").write_text(
+        f"loopx-node-runtime=={version}\n", encoding="utf-8",
+    )
     return output
 
 
