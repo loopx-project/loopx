@@ -47,12 +47,33 @@ interface ProgressProps {
 }
 
 /** Reader-owned, read-only evidence remains visible even under a saved custom layout. */
-export function GoalVerification({ data, detail, tree, onOpenAcceptance }: ProgressProps & {
+export function GoalVerification({
+  data,
+  detail,
+  tree,
+  writable,
+  busy,
+  hideOwnerGate,
+  onResolveOwnerGate,
+  onOpenAcceptance,
+}: ProgressProps & {
   tree: AcceptanceTreeView | null;
+  writable?: boolean;
+  busy?: boolean;
+  hideOwnerGate?: boolean;
+  onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
   onOpenAcceptance?: () => void;
 }) {
   return <>
-    {tree && <AcceptanceTreeAdaptiveCard tree={tree} editorial onOpenAcceptance={onOpenAcceptance} />}
+    {tree && <AcceptanceTreeAdaptiveCard
+      tree={tree}
+      editorial
+      writable={writable}
+      busy={busy}
+      hideOwnerGate={hideOwnerGate}
+      onResolveOwnerGate={onResolveOwnerGate}
+      onOpenAcceptance={onOpenAcceptance}
+    />}
     {data.mountedVerifyTree && <UnifiedVerifyTreeExplorer mounted={data.mountedVerifyTree} />}
     {data.deliveryChecks && <DeliveryChecks data={data} detail={detail} hasAcceptanceTree={Boolean(tree)}
       onOpenAcceptance={onOpenAcceptance} />}
@@ -538,12 +559,14 @@ export function AcceptanceTreeAdaptiveCard({
   onOpenAcceptance,
   onAskSteward,
   onRunTree,
+  hideOwnerGate = false,
 }: {
   tree: AcceptanceTreeView;
   writable?: boolean;
   busy?: boolean;
   compact?: boolean;
   editorial?: boolean;
+  hideOwnerGate?: boolean;
   focus?: HomeTarget['acceptance'];
   summarized?: string | null;
   onResolveOwnerGate?: (decision: 'approve' | 'reject') => void;
@@ -618,7 +641,7 @@ export function AcceptanceTreeAdaptiveCard({
         </div>
       </div>
 
-      {tree.pendingOwnerGate && (
+      {tree.pendingOwnerGate && !hideOwnerGate && (
         <div className="acceptance-tree-owner-gate" tabIndex={focus && 'ownerId' in focus && focus.ownerId === tree.pendingOwnerGate.gateId ? -1 : undefined}
           role="region" aria-label={t('loopx.accept.tree.ownerGateTitle')} data-testid="acceptance-owner-gate">
           <strong>{t('loopx.accept.tree.ownerGateTitle')}</strong>
