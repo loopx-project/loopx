@@ -1513,6 +1513,9 @@ class CodexChatAgentSession:
             if message.get("method") == "turn/started" and event_turn_id:
                 turn_id = event_turn_id
                 self.current_turn_id = turn_id
+            elif message.get("method") == "turn/completed":
+                # Native input closes before usage, callbacks and Chat publication.
+                self.current_turn_id = ""
             method = str(message.get("method") or "")
             params = message.get("params")
             if method == "thread/tokenUsage/updated":
@@ -1662,7 +1665,6 @@ class CodexChatAgentSession:
             self._primed_turn_prompt_mode = prompt_mode
         if _native_task and on_task_completed is not None and not saw_context_compaction:
             on_task_completed(turn_id, task_usage)
-        self.current_turn_id = ""
         return response
 
     def _turn_deadline(self, started_at: float, last_activity_at: float) -> float | None:

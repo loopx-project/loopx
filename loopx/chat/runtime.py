@@ -688,7 +688,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
     def steer_queued_turn(
         self, *, session_id: str, queued_turn_id: str, expected_turn_id: str,
         client_ingress_id: str, local_web: bool = False,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """Transfer original queued input under the automatic consumer's fences.
 
         Only a proven non-delivery restores FIFO eligibility. A lost native
@@ -705,7 +705,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self, *, session_id: str, client_ingress_id: str, message: str,
         expected_turn_id: str | None = None, _queued_turn_id: str | None = None,
         origin: str | None = None, attachments: list[AttachmentPayload] | None = None,
-    ) -> tuple[dict[str, Any], bool]:
+    ) -> tuple[dict[str, object], bool]:
         """Steer the exact active Codex Turn with durable ingress deduplication."""
         session = self._require_steering_session(session_id)
         with self.store.steering_delivery_lock(session_id, client_ingress_id):
@@ -793,6 +793,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             time.sleep(0.02)
         if not upstream_turn_id:
             fail_ingress("live_steering_turn_not_started")
+        if (isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend
+                and adapter.session.current_turn_id != upstream_turn_id):
+            fail_ingress("live_steering_turn_mismatch")
         from ..capabilities.native_chat.queued_admission import send_native_steering
         turn = send_native_steering(self, adapter, session_id=session_id, active_turn_id=active_turn_id,
             upstream_turn_id=upstream_turn_id, client_ingress_id=client_ingress_id,
