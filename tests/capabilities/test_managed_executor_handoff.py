@@ -268,8 +268,7 @@ def test_reconnect_only_the_unchanged_handoff_without_replaying_work(steward, tm
     assert post(**retry)[0] == 409
     assert len(client.opens) == 5 and not client.prompts
     assert store.queued_turns(sid)[0]["message"] == "Wait for me."
-    *earlier, pending = store.messages(sid)
-    assert earlier == transcript and pending["text"] == "Wait for me."
+    assert store.messages(sid) == transcript
     assert store.load_session(sid)["upstream_thread_id"] == moved["upstream_thread_id"]
 
 
