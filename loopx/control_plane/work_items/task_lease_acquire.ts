@@ -1,6 +1,7 @@
 import {canonicalWriteScope, compactScopeInput as compact, normalizeWriteScopes, writeScopeCandidates} from "./write_scope_codec.ts";
 export {normalizeWriteScopes} from "./write_scope_codec.ts";
 import {HANDOFF_MODES, type HandoffMode} from "../coordination/handoff_mode_vocabulary.ts";
+import {compactPythonWhitespace} from "../coordination/python_whitespace.ts";
 import {LeaseWorktreeObservationError, observeLeaseWorktree, type LeaseWorkspace} from "./task_lease_workspace.ts";
 import {isCanonicalTodoId} from "../todos/identity.ts";
 import {executeCanonicalTaskLeaseAcquire} from "../coordination/task_lease_acquire.ts";
@@ -127,7 +128,12 @@ function optionalInteger(value: unknown, label: string): number | null {
 }
 
 export function normalizeAgent(value: unknown): string | null {
-  const candidate = compact(value).toLowerCase().replaceAll(" ", "-");
+  // Match Todo claim / Python normalize_todo_claimed_by: fold every Python
+  // whitespace run, including U+0085 and U+001C..U+001F, before mapping spaces
+  // to "-". ECMAScript \s leaves those code points in place and would reject
+  // an owner spelling that claim already accepted.
+  const text = typeof value === "string" ? value : compact(value);
+  const candidate = compactPythonWhitespace(text).toLowerCase().replaceAll(" ", "-");
   return /^[a-z][a-z0-9_.:@-]{0,79}$/u.test(candidate) ? candidate : null;
 }
 
