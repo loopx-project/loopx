@@ -10,6 +10,12 @@ import re
 from urllib.parse import unquote
 
 
+CHAT_IMAGE_MAX_COUNT = 20
+CHAT_IMAGE_MAX_MB = 5
+CHAT_IMAGE_MAX_TOTAL_MB = 40
+CHAT_IMAGE_MAX_BYTES = CHAT_IMAGE_MAX_MB * 1024 * 1024
+CHAT_IMAGE_MAX_TOTAL_BYTES = CHAT_IMAGE_MAX_TOTAL_MB * 1024 * 1024
+
 _REPLY_IMAGE_TYPES: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -52,8 +58,6 @@ def reply_image_workspace(session: Mapping[str, object], turn: Mapping[str, obje
 
 
 def _check_reply_image(data: bytes, mime: str) -> None:
-    from ...chat.attachments import CHAT_IMAGE_MAX_BYTES
-
     if not data or len(data) > CHAT_IMAGE_MAX_BYTES:
         raise ValueError("reply image is empty or exceeds its size bound")
     sig = _REPLY_IMAGE_SIGNATURES.get(mime)
@@ -98,8 +102,6 @@ def capture_reply_image_plan(
     workspace: Path, turn_id: str, targets: Sequence[str],
 ) -> list[str | dict[str, object] | None]:
     """Pin exact local bytes without keeping host paths in Chat responses."""
-    from ...chat.attachments import CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_MAX_TOTAL_BYTES
-
     if all(target.startswith("https://") for target in targets):
         return []  # The original remote-image path remains authoritative.
     if len(targets) > CHAT_IMAGE_MAX_COUNT:

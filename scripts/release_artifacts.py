@@ -391,11 +391,16 @@ def verify_manifest(
     return expected
 
 
-def verify_split_install(dist_dir: Path, checksum_file: Path, report_path: Path, identity: ReleaseIdentity) -> None:
-    """Bind a clean Meta installation report to verified release artifacts."""
+def verify_split_install(
+    dist_dir: Path, checksum_file: Path, report_path: Path, identity: ReleaseIdentity, *, core_runtime: bool = False,
+) -> None:
+    """Bind a clean Meta or Core runtime installation to verified release artifacts."""
     manifest = verify_manifest(dist_dir, checksum_file, identity, split=True)
     meta_wheel, _ = _distribution_artifacts(dist_dir, identity)
     required = _split_dependency_names(_read_split_metadata(meta_wheel, identity), meta_wheel, identity) | {"loopx"}
+    requested_root = "loopx-core" if core_runtime else "loopx"
+    if core_runtime:
+        required = {"loopx-core", "loopx-node-runtime"}
     verified_wheels: dict[str, set[str]] = {}
     for line in manifest.splitlines():
         digest, filename = line.split("  ", 1)
@@ -408,6 +413,7 @@ def verify_split_install(dist_dir: Path, checksum_file: Path, report_path: Path,
             raise ReleaseArtifactError("unsupported pip installation report")
         installed: set[str] = set()
         requested = []
+        requested_extras = []
         for entry in report["install"]:
             metadata = entry["metadata"]
             name = _canonical_distribution_name(metadata["name"])
@@ -415,6 +421,11 @@ def verify_split_install(dist_dir: Path, checksum_file: Path, report_path: Path,
                 raise ReleaseArtifactError("invalid pip installation report entry")
             if entry["requested"]:
                 requested.append((name, metadata["version"]))
+                if core_runtime:
+                    extras = entry.get("requested_extras", [])
+                    if not isinstance(extras, list) or not all(isinstance(extra, str) for extra in extras):
+                        raise ReleaseArtifactError("invalid pip installation report requested_extras")
+                    requested_extras.append(tuple(sorted(extras)))
             if name not in verified_wheels:
                 if name == "loopx" or name.startswith("loopx-"):
                     raise ReleaseArtifactError(f"unverified LoopX distribution in installation report: {name}")
@@ -423,8 +434,15 @@ def verify_split_install(dist_dir: Path, checksum_file: Path, report_path: Path,
             if metadata["version"] != identity.version or digest not in verified_wheels[name] or name in installed:
                 raise ReleaseArtifactError(f"offline install did not use a verified wheel for {name}")
             installed.add(name)
-        if requested != [("loopx", identity.version)]:
-            raise ReleaseArtifactError("expected the verified loopx metapackage as the only requested distribution")
+        if requested != [(requested_root, identity.version)]:
+            raise ReleaseArtifactError(f"expected verified {requested_root} as the only requested distribution")
+        if core_runtime and requested_extras != [("runtime",)]:
+            raise ReleaseArtifactError(
+                "expected loopx-core[runtime] as the requested Core distribution; "
+                "the installation report cannot prove the runtime extra was selected"
+            )
+        if core_runtime and installed - required:
+            raise ReleaseArtifactError("Core runtime installation contains unrelated LoopX distributions")
         missing = sorted(required - installed)
         if missing:
             raise ReleaseArtifactError("offline install omitted required distributions: " + ", ".join(missing))
@@ -640,10 +658,11 @@ def build_parser() -> argparse.ArgumentParser:
             help="require the split loopx metapackage and all of its exact same-version dependencies",
         )
 
-    install = subparsers.add_parser("verify-split-install", help="verify a clean Meta install against split artifacts")
+    install = subparsers.add_parser("verify-split-install", help="verify a clean Meta or Core runtime install against split artifacts")
     install.add_argument("--dist-dir", type=Path, required=True)
     install.add_argument("--checksum-file", type=Path, required=True)
     install.add_argument("--report", type=Path, required=True)
+    install.add_argument("--core-runtime", action="store_true", help="require a clean loopx-core[runtime] install")
 
     recovery = subparsers.add_parser("verify-publication-run", help="verify a tagged build for publication recovery")
     recovery.add_argument("--repo", required=True)
@@ -690,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "verify-checksums":
             verify_manifest(args.dist_dir, args.checksum_file, identity, split=args.split)
         elif args.command == "verify-split-install":
-            verify_split_install(args.dist_dir, args.checksum_file, args.report, identity)
+            verify_split_install(args.dist_dir, args.checksum_file, args.report, identity, core_runtime=args.core_runtime)
         elif args.command == "verify-publication-run":
             verify_publication_run(args.repo, args.run_id, identity.tag, args.commit)
         elif args.command == "check-stable-runtime":

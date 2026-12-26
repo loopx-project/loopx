@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import gc
-import inspect
 import json
 from pathlib import Path
 import threading
