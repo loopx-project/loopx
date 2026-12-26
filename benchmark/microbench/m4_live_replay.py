@@ -32,6 +32,7 @@ from loopx.hosts.codex_exec import CodexFailureObservation
 from .m4_session_retrieval import (
     M4A_SCENARIO_ID,
     M4B_SCENARIO_ID,
+    M4_SCENARIO_IDS,
     M4DecisionPoint,
     M4ToolEventSpec,
     REPO_ROOT,
@@ -774,7 +775,7 @@ def make_codex_live_executor(
 def run_m4_live_pilot(
     *,
     pair_limit: int = 24,
-    include_m4b: bool = True,
+    scenarios: Sequence[str] = M4_SCENARIO_IDS,
     arms: Sequence[str] = M4_LIVE_CORE_ARMS,
     model_id: str = DEFAULT_M4_LIVE_CODEX_MODEL,
     per_trial_timeout_seconds: float = 90.0,
@@ -787,11 +788,12 @@ def run_m4_live_pilot(
     """
     started = time.monotonic()
     active_executor = executor or make_codex_live_executor(model=model_id)
-    half = max(1, pair_limit // 2) if include_m4b else pair_limit
-    raw_tasks: list[M4DecisionPoint] = list(build_m4a_task_panel()[:half])
-    if include_m4b:
-        raw_tasks.extend(build_m4b_task_panel()[: max(1, pair_limit - len(raw_tasks))])
-
+    if pair_limit < 1 or not scenarios or set(scenarios) - set(M4_SCENARIO_IDS):
+        raise ValueError("Expected a positive pair limit and known M4 scenarios")
+    a = build_m4a_task_panel() if M4A_SCENARIO_ID in scenarios else ()
+    b = build_m4b_task_panel() if M4B_SCENARIO_ID in scenarios else ()
+    a_limit = (pair_limit + 1) // 2 if b else pair_limit
+    raw_tasks = [*a[:a_limit], *b][:pair_limit]
     adapted_tasks = [_adapt_task_for_live_workspace(t, idx) for idx, t in enumerate(raw_tasks)]
     sentinel_stub = adapted_tasks[0][0]
     for arm in arms:
@@ -842,7 +844,7 @@ def run_m4_live_pilot(
                 scenario_id=task.scenario_id,
                 arm=arm,
                 is_sentinel=False,
-                status=str(metrics.get("status", "ok")),
+                status=str(metrics.get("status", "error")),
                 passed=passed,
                 queried_retrieval=bool(exec_calls),
                 preview_calls=len(prev_calls),
@@ -886,10 +888,10 @@ def run_m4_live_pilot(
             uncached = (int(ptok) - int(ctok)) if isinstance(ptok, int) and isinstance(ctok, int) else ptok
             return LiveTrialResult(
                 task_id=f"zero_recall_sentinel_{uuid.uuid5(uuid.NAMESPACE_DNS, arm).hex[:6]}",
-                scenario_id=M4A_SCENARIO_ID,
+                scenario_id=sentinel_stub.scenario_id,
                 arm=arm,
                 is_sentinel=True,
-                status=str(smetrics.get("status", "ok")),
+                status=str(smetrics.get("status", "error")),
                 passed=spassed,
                 queried_retrieval=any(c.get("execute") is True for c in scalls),
                 preview_calls=sum(1 for c in scalls if not c.get("execute")),
@@ -974,6 +976,7 @@ def run_m4_live_pilot(
     payload: dict[str, Any] = {
         "schema_version": "loopx_m4_live_stage1b_pilot_v0",
         "model_id": model_id,
+        "passed": bool(trial_rows) and all(row.status == "ok" for row in trial_rows),
         "pair_count": len(adapted_tasks),
         "wall_seconds": round(time.monotonic() - started, 3),
         "arms": arm_summaries,

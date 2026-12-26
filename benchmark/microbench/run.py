@@ -240,6 +240,8 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.m4_pair_limit < 1:
+        parser.error("--m4-pair-limit must be positive")
     if args.pin_exact_base_ref and not args.base_ref:
         parser.error("--pin-exact-base-ref requires --base-ref")
     effective_main_ref = args.base_ref if args.pin_exact_base_ref else args.main_ref
@@ -294,18 +296,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 m4_model = DEFAULT_M4_LIVE_CODEX_MODEL if args.codex_model == DEFAULT_CODEX_MODEL else args.codex_model
                 report["m4_tier1_live"] = run_m4_live_pilot(
-                    pair_limit=max(1, args.m4_pair_limit),
-                    include_m4b=("M4b_noisy_dead_end_retry" in m4_selected),
+                    pair_limit=args.m4_pair_limit,
+                    scenarios=m4_selected,
                     model_id=m4_model,
                     per_trial_timeout_seconds=args.per_call_timeout_seconds,
                 )
+                report["passed"] = report["passed"] and report["m4_tier1_live"]["passed"]
         if not tier1_scenarios:
             report["tier1"] = {
                 "schema_version": "loopx_microbench_receipt_v0",
                 "tier": "tier1_dual_model",
                 "skipped": True,
                 "reason": "m6_separate_study" if "m6_live_replay" in report else "m5_live_replay_unimplemented" if "m5_live_replay" in report else "m4_only_suite_selected" if args.live else "m4_live_replay_unimplemented",
-                "passed": True if args.live and m4_selected else None,
+                "passed": report["passed"] if args.live and m4_selected else None,
             }
         elif not args.live:
             report["tier1"] = {

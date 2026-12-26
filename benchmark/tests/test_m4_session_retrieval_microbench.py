@@ -339,3 +339,28 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
     assert pilot["arms"]["A3"]["repeated_dead_end_rate"] == 0.0
     md = render_microbench_markdown({"tier1": {"skipped": True, "passed": True}, "m4_tier1_live": pilot})
     assert "M4 Stage 1B Live Replay" in md
+
+
+@pytest.mark.parametrize(("selection", "limit", "expected", "status"), [
+    ("m4b", 1, [M4B_SCENARIO_ID], "timeout"),
+    ("m4a", 1, [M4A_SCENARIO_ID], "error"),
+    ("both", 3, [M4A_SCENARIO_ID, M4A_SCENARIO_ID, M4B_SCENARIO_ID], "ok"),
+])
+def test_live_cli_bounds_and_execution_status(selection, limit, expected, status, monkeypatch, capsys):
+    from benchmark.microbench import run
+
+    def replay(**kwargs):
+        return run_m4_live_pilot(**kwargs, arms=("A0",), executor=lambda *_: {"status": status})
+
+    monkeypatch.setattr(run, "run_m4_live_pilot", replay)
+    selector = ["--suite", "m4"] if selection == "both" else ["--scenario", selection]
+    rc = run.main(["--tier", "1", "--live", "--m4-pair-limit", str(limit), *selector])
+    report = json.loads(capsys.readouterr().out)
+    pilot = report["m4_tier1_live"]
+    assert pilot["pair_count"] == limit
+    rows = pilot["trials"]
+    assert [r["scenario_id"] for r in rows if not r["is_sentinel"]] == expected
+    assert all(r["scenario_id"] in expected and r["status"] == status for r in rows)
+    assert not any(r["passed"] for r in rows)
+    assert report["passed"] is pilot["passed"] is (status == "ok")
+    assert rc == (0 if status == "ok" else 1)
