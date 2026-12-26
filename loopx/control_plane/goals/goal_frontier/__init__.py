@@ -617,13 +617,18 @@ def _collect_source_acceptance_gaps(
     agent_profile: PayloadView | None, latest_agent_vision: Payload | None,
 ) -> list[Payload]:
     latest_missing_checkpoint = latest_missing_vision_checkpoint_from_status_payload(status_payload, goal_id=goal_id, agent_id=agent_id)
-    latest_vision_checkpoint = outcome_continuity.latest_outcome_vision_checkpoint_from_status_payload(status_payload, goal_id=goal_id, agent_id=agent_id)
     execution_profile = _opt_dict(_as_dict(project_asset).get("execution_profile"))
-    completion_gaps = (
-        [] if _as_dict(execution_profile).get("replan_after_effective_turns") is not None
-        else outcome_continuity.acceptance_gaps_from_todo_completion_checkpoint(
-            latest_agent_vision, latest_vision_checkpoint,
-            agent_todo_summary=agent_todo_summary, agent_id=agent_id,
+    vision_checkpoint_gaps, outcome_checkpoint_gaps, completion_gaps = (
+        outcome_continuity.collect_outcome_continuity_gaps(
+            status_payload=status_payload,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            agent_vision=latest_agent_vision,
+            missing_checkpoint=latest_missing_checkpoint,
+            agent_todo_summary=agent_todo_summary,
+            include_todo_completion=(
+                _as_dict(execution_profile).get("replan_after_effective_turns") is None
+            ),
             completed_todo_threshold=completed_todo_replan_threshold(execution_profile),
         )
     )
@@ -632,8 +637,8 @@ def _collect_source_acceptance_gaps(
             agent_profile, agent_id=agent_id, agent_vision=latest_agent_vision, missing_checkpoint=latest_missing_checkpoint,
         )
         + acceptance_gaps_from_agent_vision(latest_agent_vision, goal_status=goal_status)
-        + outcome_continuity.acceptance_gaps_from_vision_checkpoint(latest_missing_checkpoint)
-        + outcome_continuity.acceptance_gaps_from_outcome_checkpoint(latest_agent_vision, latest_vision_checkpoint)
+        + vision_checkpoint_gaps
+        + outcome_checkpoint_gaps
         + completion_gaps
         + acceptance_gaps_from_outcomes(agent_todo_summary, agent_id=agent_id)
         + acceptance_gaps_from_held_goal_binding(agent_todo_summary, agent_todo_source_items, agent_id=agent_id)
