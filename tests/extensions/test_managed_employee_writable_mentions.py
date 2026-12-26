@@ -316,8 +316,13 @@ def test_format_mention_steering_message_includes_direct_execution_and_todo_regi
     assert "lark-inbox ack" in text
 
 
-def test_oar_chat_adapter_only_applies_explicit_turn_limits(tmp_path: Path):
+def test_oar_chat_adapter_only_applies_explicit_turn_limits(tmp_path: Path, monkeypatch):
     """Quiet tools may run without events. Only configured limits interrupt a live turn."""
+    from loopx.chat import oar_chat_adapter
+
+    now = [500.0]
+    monkeypatch.setattr(oar_chat_adapter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
     client = _FakeOarClient()
     adapter = OarChatAdapter.start(
         runtime_id="antigravity",
@@ -348,8 +353,31 @@ def test_oar_chat_adapter_only_applies_explicit_turn_limits(tmp_path: Path):
     assert idle_exc.value.error_code == "idle_timeout"
     assert idle_adapter._unhealthy is False
 
-    # Explicit hard_timeout_sec forwards timeout and raises CodexChatTimeoutError(error_code="hard_timeout") without poisoning session.
-    hard_client = _FakeOarClient(
+    # Before hard_timeout_sec expires, oar_prompt_timeout classifies as executor_timeout without poisoning session.
+    early_client = _FakeOarClient(
+        error=OarHostError("oar_prompt_timeout", "OAR prompt connection timed out", failure_kind="executor_timeout")
+    )
+    early_adapter = OarChatAdapter.start(
+        runtime_id="antigravity",
+        display_name="Antigravity",
+        work_dir=tmp_path,
+        permission_mode="unrestricted_explicit",
+        hard_timeout_sec=45.0,
+        idle_timeout_sec=120.0,
+        oar_client=early_client,  # type: ignore[arg-type]
+    )
+    with pytest.raises(CodexChatTimeoutError) as early_exc:
+        early_adapter.start_turn("Connection-timed-out turn.")
+    assert early_client.calls == [{"timeout": 45.0, "idle_timeout": 120.0}]
+    assert early_exc.value.error_code == "executor_timeout"
+
+    # Explicit hard_timeout_sec forwards timeout and raises CodexChatTimeoutError(error_code="hard_timeout") once deadline expires.
+    class _ExpiringOarClient(_FakeOarClient):
+        def prompt_stream(self, prepare, **kwargs):
+            now[0] += 45.0
+            return super().prompt_stream(prepare, **kwargs)
+
+    hard_client = _ExpiringOarClient(
         error=OarHostError("oar_prompt_timeout", "OAR prompt timed out waiting for turn completion", failure_kind="executor_timeout")
     )
     hard_adapter = OarChatAdapter.start(

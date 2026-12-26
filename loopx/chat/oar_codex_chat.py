@@ -543,7 +543,11 @@ def send_oar_codex_chat_turn(
         if exc.code in {"oar_idle_timeout", "oar_prompt_timeout"} or exc.failure_kind == "executor_timeout":
             from .oar_chat_adapter import classify_oar_timeout
 
-            hard_expired = exc.code != "oar_idle_timeout" and session.hard_timeout_sec is not None
+            hard_expired = (
+                exc.code != "oar_idle_timeout"
+                and deadline.expires_at is not None
+                and time.monotonic() >= deadline.expires_at
+            )
             error_code, summary = classify_oar_timeout(
                 exc, label="Codex Chat", hard_expired=hard_expired,
             )

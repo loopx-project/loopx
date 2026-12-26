@@ -1975,15 +1975,22 @@ def test_slow_startup_records_only_timing_on_success_and_failure(monkeypatch, ca
     ]
 
 
-def test_oar_timeout_classification_distinguishes_idle_hard_and_executor_timeouts(tmp_path):
+def test_oar_timeout_classification_distinguishes_idle_hard_and_executor_timeouts(tmp_path, monkeypatch):
     from contextlib import nullcontext
+    from types import SimpleNamespace
+    from loopx.chat import oar_chat_adapter
     from loopx.chat.agent import CodexChatTimeoutError
     from loopx.chat.oar_chat_adapter import OarChatAdapter, classify_oar_timeout
     from loopx.hosts.oar_client import OarHostError
 
+    now = [1000.0]
+    monkeypatch.setattr(oar_chat_adapter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
     class _TimeoutOarClient:
-        def __init__(self, exc: OarHostError) -> None:
+        def __init__(self, exc: OarHostError, *, advance_sec: float = 0.0, confirm_advance_sec: float = 0.0) -> None:
             self._exc = exc
+            self._advance_sec = advance_sec
+            self._confirm_advance_sec = confirm_advance_sec
 
         def ensure_session(self, **_kwargs):
             return {"sessionKey": "oar-timeout-key", "nativeSessionId": "native-timeout-1"}
@@ -1992,13 +1999,29 @@ def test_oar_timeout_classification_distinguishes_idle_hard_and_executor_timeout
             return {"sessionKey": "oar-timeout-key", "nativeSessionId": "native-timeout-1", "model": "agy-model"}
 
         def prompt_stream(self, *_args, **_kwargs):
+            now[0] += self._advance_sec
             raise self._exc
 
         def session_telemetry(self, *_args, **_kwargs):
+            now[0] += self._confirm_advance_sec
             return {"exited": True}
 
         def abort_turn(self, *_args, **_kwargs):
             return {"ok": True}
+
+    def _adapter(client: _TimeoutOarClient, *, hard_timeout_sec: float | None) -> OarChatAdapter:
+        adapter = OarChatAdapter(
+            runtime_id="antigravity",
+            display_name="Antigravity CLI",
+            work_dir=tmp_path,
+            session_id="native-timeout-1",
+            permission_mode="unrestricted_explicit",
+            oar_client=client,
+            hard_timeout_sec=hard_timeout_sec,
+        )
+        adapter._oar_session_key = "oar-timeout-key"
+        adapter._launch_guard = nullcontext
+        return adapter
 
     # 1. Explicit oar_idle_timeout -> idle_timeout + "stopped producing activity."
     code, msg = classify_oar_timeout(
@@ -2009,41 +2032,170 @@ def test_oar_timeout_classification_distinguishes_idle_hard_and_executor_timeout
     assert code == "idle_timeout"
     assert msg == "Antigravity CLI turn stopped producing activity."
 
-    # 2. oar_prompt_timeout with NO hard_timeout_sec configured -> executor_timeout (never mislabeled as idle!)
-    adapter_no_hard = OarChatAdapter(
-        runtime_id="antigravity",
-        display_name="Antigravity CLI",
-        work_dir=tmp_path,
-        session_id="native-timeout-1",
-        permission_mode="unrestricted_explicit",
-        oar_client=_TimeoutOarClient(
-            OarHostError("oar_prompt_timeout", "OAR prompt connection timed out", failure_kind="executor_timeout")
+    # 2. Startup/open/unknown timeouts never leak raw stderr, local paths, or tracebacks.
+    raw_startup = (
+        "OAR host startup timed out; stderr: Traceback (most recent call last): "
+        'File "/data00/home/secret/path/daemon.py", line 42, in main'
+    )
+    code, msg = classify_oar_timeout(
+        OarHostError("oar_host_startup_timeout", raw_startup, failure_kind="executor_timeout"),
+        label="Antigravity CLI",
+        hard_expired=False,
+    )
+    assert code == "executor_timeout"
+    assert msg == "Antigravity CLI turn timed out while starting the runtime host."
+    assert "stderr" not in msg
+    assert "/data00" not in msg
+    assert "Traceback" not in msg
+
+    code, msg = classify_oar_timeout(
+        OarHostError("oar_open_timeout", "secret /home/user/internal detail", failure_kind="executor_timeout"),
+        label="Antigravity CLI",
+        hard_expired=False,
+    )
+    assert code == "executor_timeout"
+    assert msg == "Antigravity CLI turn timed out while opening the runtime session."
+    assert "secret" not in msg and "/home/" not in msg
+
+    code, msg = classify_oar_timeout(
+        OarHostError("custom_timeout", "secret /home/user/trace", failure_kind="executor_timeout"),
+        label="Antigravity CLI",
+        hard_expired=False,
+    )
+    assert code == "executor_timeout"
+    assert msg == "Antigravity CLI turn timed out."
+    assert "secret" not in msg and "/home/" not in msg
+
+    # 3. oar_prompt_timeout with NO hard_timeout_sec configured -> sanitized executor_timeout.
+    adapter_no_hard = _adapter(
+        _TimeoutOarClient(
+            OarHostError("oar_prompt_timeout", "OAR prompt connection timed out /data00/secret", failure_kind="executor_timeout")
         ),
         hard_timeout_sec=None,
     )
-    adapter_no_hard._oar_session_key = "oar-timeout-key"
-    adapter_no_hard._launch_guard = nullcontext
     with pytest.raises(CodexChatTimeoutError) as exc_exec:
         adapter_no_hard.start_turn("continue", lambda *_args: None)
     assert exc_exec.value.error_code == "executor_timeout"
+    assert str(exc_exec.value) == "Antigravity CLI turn timed out waiting for the runtime."
+    assert "/data00" not in str(exc_exec.value)
     assert "stopped producing activity" not in str(exc_exec.value)
-    assert "OAR prompt connection timed out" in str(exc_exec.value)
 
-    # 3. oar_prompt_timeout WITH hard_timeout_sec configured -> hard_timeout
-    adapter_hard = OarChatAdapter(
-        runtime_id="antigravity",
-        display_name="Antigravity CLI",
-        work_dir=tmp_path,
-        session_id="native-timeout-1",
-        permission_mode="unrestricted_explicit",
-        oar_client=_TimeoutOarClient(
-            OarHostError("oar_prompt_timeout", "OAR prompt timed out", failure_kind="executor_timeout")
+    # 4. Immediate oar_prompt_timeout WITH hard_timeout_sec=10.0 (deadline in future) -> executor_timeout.
+    adapter_before_deadline = _adapter(
+        _TimeoutOarClient(
+            OarHostError("oar_prompt_timeout", "OAR prompt connection timed out", failure_kind="executor_timeout"),
+            advance_sec=0.5,
+            confirm_advance_sec=15.0,
         ),
         hard_timeout_sec=10.0,
     )
-    adapter_hard._oar_session_key = "oar-timeout-key"
-    adapter_hard._launch_guard = nullcontext
+    with pytest.raises(CodexChatTimeoutError) as exc_before:
+        adapter_before_deadline.start_turn("continue", lambda *_args: None)
+    assert exc_before.value.error_code == "executor_timeout"
+    assert str(exc_before.value) == "Antigravity CLI turn timed out waiting for the runtime."
+
+    # 5. oar_prompt_timeout once deadline IS reached -> hard_timeout.
+    adapter_hard = _adapter(
+        _TimeoutOarClient(
+            OarHostError("oar_prompt_timeout", "OAR prompt timed out", failure_kind="executor_timeout"),
+            advance_sec=10.0,
+        ),
+        hard_timeout_sec=10.0,
+    )
     with pytest.raises(CodexChatTimeoutError) as exc_hard:
         adapter_hard.start_turn("continue", lambda *_args: None)
     assert exc_hard.value.error_code == "hard_timeout"
     assert str(exc_hard.value) == "Antigravity CLI turn reached its hard time limit."
+
+    # 6. oar_idle_timeout stays idle_timeout even if clock passed deadline.
+    adapter_idle = _adapter(
+        _TimeoutOarClient(
+            OarHostError("oar_idle_timeout", "OAR prompt stopped producing activity", failure_kind="executor_timeout"),
+            advance_sec=12.0,
+        ),
+        hard_timeout_sec=10.0,
+    )
+    with pytest.raises(CodexChatTimeoutError) as exc_idle:
+        adapter_idle.start_turn("continue", lambda *_args: None)
+    assert exc_idle.value.error_code == "idle_timeout"
+    assert str(exc_idle.value) == "Antigravity CLI turn stopped producing activity."
+
+
+def test_oar_codex_chat_timeout_classification_checks_deadline(tmp_path, monkeypatch):
+    import time as real_time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import codex_adapter
+    from loopx.chat import oar_codex_chat
+    from loopx.chat.agent import CodexChatTimeoutError
+    from loopx.hosts import oar_deadline
+    from loopx.hosts.oar_client import OarHostError
+
+    now = [2000.0]
+    fake_time = SimpleNamespace(monotonic=lambda: now[0], sleep=real_time.sleep)
+    monkeypatch.setattr(oar_deadline, "time", fake_time)
+    monkeypatch.setattr(oar_codex_chat, "time", fake_time)
+    monkeypatch.setattr(codex_adapter, "prepare_native_turn_text", lambda *a, **k: ("hello", None))
+
+    def _run(exc: OarHostError, *, advance_sec: float) -> CodexChatTimeoutError:
+        def _fake_guarded(*_args, **_kwargs):
+            now[0] += advance_sec
+            raise exc
+
+        monkeypatch.setattr(oar_codex_chat, "run_guarded_oar_turn", _fake_guarded)
+        session = SimpleNamespace(
+            _oar_client=object(),
+            _oar_session_key="key-1",
+            hard_timeout_sec=10.0,
+            idle_timeout_sec=5.0,
+            work_dir=tmp_path,
+            context_summary="",
+            execution_mode=None,
+            runtime_profile=None,
+            project_context=None,
+            sandbox="read-only",
+            _public_source_read_context="",
+            current_turn_id=None,
+            thread_id="thread-1",
+        )
+        with pytest.raises(CodexChatTimeoutError) as caught:
+            oar_codex_chat.send_oar_codex_chat_turn(
+                session,
+                "hi",
+                on_event=None,
+                output_schema=None,
+                project_collaboration=False,
+                on_native_item=None,
+                turn_start_guard=None,
+                check_running=None,
+                reply_image_turn_id=None,
+                reply_documents=False,
+                envelope_intents=None,
+                native_task=False,
+                sandbox_policy=None,
+                error_cls=RuntimeError,
+                timeout_error_cls=CodexChatTimeoutError,
+                gate_fn=lambda summary, action: {"summary": summary, "action": action},
+            )
+        return caught.value
+
+    before = _run(
+        OarHostError("oar_prompt_timeout", "stderr Traceback /data00/secret", failure_kind="executor_timeout"),
+        advance_sec=0.5,
+    )
+    assert before.error_code == "executor_timeout"
+    assert str(before) == "Codex Chat turn timed out waiting for the runtime."
+    assert "/data00" not in str(before)
+
+    expired = _run(
+        OarHostError("oar_prompt_timeout", "OAR prompt timed out", failure_kind="executor_timeout"),
+        advance_sec=10.0,
+    )
+    assert expired.error_code == "hard_timeout"
+    assert str(expired) == "Codex Chat turn reached its hard time limit."
+
+    idle = _run(
+        OarHostError("oar_idle_timeout", "OAR prompt stopped producing activity", failure_kind="executor_timeout"),
+        advance_sec=12.0,
+    )
+    assert idle.error_code == "idle_timeout"
+    assert str(idle) == "Codex Chat turn stopped producing activity."

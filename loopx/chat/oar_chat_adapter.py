@@ -43,20 +43,26 @@ from .context_usage import context_usage_from_oar_result
 EventSink = Callable[[str, dict[str, Any]], None]
 
 
+_OAR_TIMEOUT_PUBLIC_SUMMARIES: dict[str, str] = {
+    "oar_host_startup_timeout": "turn timed out while starting the runtime host.",
+    "oar_open_timeout": "turn timed out while opening the runtime session.",
+    "oar_prompt_timeout": "turn timed out waiting for the runtime.",
+}
+
+
 def classify_oar_timeout(
     exc: OarHostError,
     *,
     label: str,
     hard_expired: bool,
 ) -> tuple[str, str]:
-    """Classify an OAR timeout without misreporting non-idle timeouts as idle stalls."""
+    """Classify an OAR timeout without misreporting non-idle timeouts or leaking internals."""
     if exc.code == "oar_idle_timeout":
         return "idle_timeout", f"{label} turn stopped producing activity."
     if hard_expired:
         return "hard_timeout", f"{label} turn reached its hard time limit."
-    detail = str(exc).strip()
-    summary = f"{label} turn timed out: {detail}" if detail else f"{label} turn timed out."
-    return "executor_timeout", summary
+    reason = _OAR_TIMEOUT_PUBLIC_SUMMARIES.get(exc.code, "turn timed out.")
+    return "executor_timeout", f"{label} {reason}"
 
 
 def _oar_chat_error(
@@ -794,6 +800,11 @@ class OarChatAdapter:
         idle_timeout = self.idle_timeout_sec
         if idle_timeout is None and self.runtime_id == "antigravity" and self.permission_mode == "unrestricted_explicit":
             idle_timeout = _agy_idle_override()
+        hard_deadline = (
+            time.monotonic() + self.hard_timeout_sec
+            if self.hard_timeout_sec is not None
+            else None
+        )
         try:
             prompt_result = turn.prompt(
                 client,
@@ -815,6 +826,7 @@ class OarChatAdapter:
                 self._unhealthy = True
                 raise self._unconfirmed_timeout_error(turn.id, cause=exc)
             if exc.code in {"oar_prompt_timeout", "oar_idle_timeout"} or exc.failure_kind == "executor_timeout":
+                timeout_observed_at = time.monotonic()
                 if not self._confirm_session_turn_stopped(client, session_key):
                     turn.mark_unconfirmed(client, session_key)
                     self._unhealthy = True
@@ -825,7 +837,11 @@ class OarChatAdapter:
                     self._unhealthy = True
                 # Cancellation/terminal state is confirmed; keep the persistent
                 # OAR session healthy for subsequent turns.
-                hard_expired = exc.code != "oar_idle_timeout" and self.hard_timeout_sec is not None
+                hard_expired = (
+                    exc.code != "oar_idle_timeout"
+                    and hard_deadline is not None
+                    and timeout_observed_at >= hard_deadline
+                )
                 error_code, summary = classify_oar_timeout(
                     exc,
                     label=self.display_name,
