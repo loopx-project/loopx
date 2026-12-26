@@ -1,13 +1,27 @@
 """Contract tests for the deterministic Issue #11955 dual-backend micro-eval harness."""
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
+from types import ModuleType
+from typing import Any
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "examples/evaluations/long_horizon_scheduling_11955_microeval.py"
+
+
+def _load_microeval_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("long_horizon_scheduling_11955_microeval", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _run_harness(*args: str) -> subprocess.CompletedProcess[str]:
@@ -91,3 +105,38 @@ def test_11955_microeval_markdown_and_require_all_pass_gate(tmp_path: Path) -> N
         assert proc.returncode == 1
     else:
         assert proc.returncode == 0
+
+
+def test_11955_microeval_file_only_selection_excludes_sqlite_execution_and_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Subprocess CLI run with --backends file never emits SQLite rows and stays consistent.
+    proc = _run_harness("--backends", "file", "--format", "json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["backends_verified"] == ["file"]
+    assert report["summary"]["failed_count"] == 0, report
+    assert report["summary"]["total_count"] == 12
+    assert all(row["backend"] != "sqlite" for row in report["scenarios"]), report["scenarios"]
+    scenario_ids = {row["scenario_id"] for row in report["scenarios"]}
+    assert "sqlite_multi_agent_lane_history_isolation" not in scenario_ids
+    assert "sqlite_monitor_successor_route_conflict" not in scenario_ids
+    assert "ts_thin_turn_due_and_legacy_monitor_visibility" in scenario_ids
+
+    # 2. Direct in-process check verifies _init_goal is never called with provider="sqlite".
+    module = _load_microeval_module()
+    seen_providers: list[str] = []
+    real_init_goal = module._init_goal
+
+    def _recording_init_goal(root: Path, *, provider: str, **kwargs: Any) -> tuple[Path, Path, Path]:
+        seen_providers.append(provider)
+        result: tuple[Path, Path, Path] = real_init_goal(root, provider=provider, **kwargs)
+        return result
+
+    monkeypatch.setattr(module, "_init_goal", _recording_init_goal)
+    in_proc = module.run_microeval(backends=("file",))
+    assert seen_providers and set(seen_providers) == {"file"}, seen_providers
+    assert in_proc["backends_verified"] == ["file"]
+    assert in_proc["summary"]["total_count"] == 12
+    assert in_proc["summary"]["failed_count"] == 0
+    assert all(row["backend"] != "sqlite" for row in in_proc["scenarios"])

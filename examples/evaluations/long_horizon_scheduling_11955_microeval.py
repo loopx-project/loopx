@@ -669,9 +669,9 @@ def _scenario_ts_restricted_preemption_skip() -> ScenarioResult:
     )
 
 
-def _scenario_ts_thin_turn_due_visibility(root: Path) -> ScenarioResult:
+def _scenario_ts_thin_turn_due_visibility(root: Path, *, provider: str = "sqlite") -> ScenarioResult:
     started = time.perf_counter()
-    project, runtime_root, registry = _init_goal(root, provider="sqlite")
+    project, runtime_root, registry = _init_goal(root, provider=provider)
     adv_id = _add_todo(
         registry,
         runtime_root,
@@ -1759,19 +1759,24 @@ def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str
                     base / f"{provider}-burst9", provider=provider
                 )
             )
+        thin_provider = "sqlite" if "sqlite" in backends else backends[0]
         results.append(_scenario_ts_fourth_sibling_reconsideration())
         results.append(_scenario_ts_restricted_preemption_skip())
-        results.append(_scenario_ts_thin_turn_due_visibility(base / "ts-thin-vis"))
+        results.append(
+            _scenario_ts_thin_turn_due_visibility(base / "ts-thin-vis", provider=thin_provider)
+        )
         results.append(_scenario_ts_multi_window_streak())
         results.append(_scenario_ts_quiet_monitor_flood_isolation())
-        results.append(
-            _scenario_sqlite_multi_agent_lane_history_isolation(base / "sqlite-lane-isolation")
-        )
+        if "sqlite" in backends:
+            results.append(
+                _scenario_sqlite_multi_agent_lane_history_isolation(base / "sqlite-lane-isolation")
+            )
         results.append(_scenario_ts_periodic_review_bound_todo_evidence())
         results.append(_scenario_ts_stale_peer_watch_and_watch_only_head())
-        results.append(
-            _scenario_sqlite_monitor_successor_route_conflict(base / "sqlite-handoff-conflict")
-        )
+        if "sqlite" in backends:
+            results.append(
+                _scenario_sqlite_monitor_successor_route_conflict(base / "sqlite-handoff-conflict")
+            )
 
     passed = sum(1 for r in results if r.status == "passed")
     baseline_gaps = sum(1 for r in results if r.status == "baseline_gap")
