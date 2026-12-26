@@ -576,6 +576,7 @@ export class TsChatOarRuntime {
         ),
       );
     }
+    await this.recoverExitedTurn(sessionId);
     const accepted = await acceptManagedTurn({
       runtime_root: this.runtimeRoot,
       session_id: sessionId,
@@ -725,6 +726,17 @@ export class TsChatOarRuntime {
       if (await executionEnded()) {
         await buffer.close();
         return await this.loadTurnRecord(sessionId, turnId);
+      }
+
+      // Bind upstream_thread_id before advertising activeUpstreamTurnId so steering
+      // receipts pre-written during Turn 1 match both session and adapter state.
+      const openThreadId = String(session.upstream_thread_id ?? "");
+      if (bound.nativeSessionId && bound.nativeSessionId !== openThreadId) {
+        await updateSession({
+          runtime_root: this.runtimeRoot,
+          session_id: sessionId,
+          changes: { upstream_thread_id: bound.nativeSessionId },
+        });
       }
 
       const upstreamTurnId = randomUUID().replaceAll("-", "");
@@ -1289,6 +1301,10 @@ export class TsChatOarRuntime {
       throw new TsChatOarRuntimeError(
         `${bound.displayName} rejected steering input: ${reason}`,
         "steer_rejected",
+        hostToolGate(
+          `${bound.displayName} rejected steering input: ${reason}`,
+          "Send a new message or retry once the active turn settles.",
+        ),
       );
     }
     if (
@@ -1544,12 +1560,25 @@ export class TsChatOarRuntime {
     return updated;
   }
 
-  async recoverExitedTurn(sessionId: string, turnId: string): Promise<void> {
-    const lockPath = executionLockPath(this.paths, sessionId, turnId);
+  async recoverExitedTurn(sessionId: string, turnId?: string | null): Promise<void> {
+    let targetTurnId = typeof turnId === "string" && turnId ? turnId : "";
+    if (!targetTurnId) {
+      const initialSession = await this.loadSessionRecord(sessionId);
+      if (!initialSession) return;
+      targetTurnId =
+        typeof initialSession.active_turn_id === "string"
+          ? initialSession.active_turn_id
+          : "";
+      if (!targetTurnId) return;
+    }
+    if (this.inflightTurns.has(keyOf(sessionId, targetTurnId))) {
+      return;
+    }
+    const lockPath = executionLockPath(this.paths, sessionId, targetTurnId);
     const observed = await readChatExecutionOwner(lockPath);
     if (!observed) {
       const session = await this.loadSessionRecord(sessionId);
-      const turn = await this.loadTurnRecord(sessionId, turnId);
+      const turn = await this.loadTurnRecord(sessionId, targetTurnId);
       if (
         session &&
         turn &&
@@ -1559,7 +1588,7 @@ export class TsChatOarRuntime {
         await completeRecoveredTerminalization({
           runtime_root: this.runtimeRoot,
           session_id: sessionId,
-          turn_id: turnId,
+          turn_id: targetTurnId,
           session,
           turn,
           recovery_messages: {
@@ -1579,7 +1608,7 @@ export class TsChatOarRuntime {
       if (!owner || !jsonDeepEqualWithNumbers(owner.record, undefined, observed.record, undefined)) return;
       const {state: currentState, record: current} = owner;
       const session = await this.loadSessionRecord(sessionId);
-      const turn = await this.loadTurnRecord(sessionId, turnId);
+      const turn = await this.loadTurnRecord(sessionId, targetTurnId);
       if (!session || !turn) return;
       if (turn.status === "interrupting" && processIsAlive(current.pid)) {
         return;
@@ -1589,7 +1618,7 @@ export class TsChatOarRuntime {
         await finalizeManagedTurnCompletion({
           runtime_root: this.runtimeRoot,
           session_id: sessionId,
-          turn_id: turnId,
+          turn_id: targetTurnId,
         });
         return;
       }
@@ -1621,7 +1650,7 @@ export class TsChatOarRuntime {
         }
         await this.failTurn(
           sessionId,
-          turnId,
+          targetTurnId,
           code,
           message,
           "failed",
@@ -1632,7 +1661,7 @@ export class TsChatOarRuntime {
         await completeRecoveredTerminalization({
           runtime_root: this.runtimeRoot,
           session_id: sessionId,
-          turn_id: turnId,
+          turn_id: targetTurnId,
           session,
           turn,
           recovery_messages: {
@@ -1689,6 +1718,7 @@ export class TsChatOarRuntime {
     while (!this.closed) {
       const bound = this.boundSessions.get(sessionId);
       if (bound && bound.unconfirmedTurnId !== null) break;
+      await this.recoverExitedTurn(sessionId);
       const claimRes = await claimNextQueuedTurn({
         runtime_root: this.runtimeRoot,
         session_id: sessionId,

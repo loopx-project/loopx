@@ -117,6 +117,7 @@ export interface ChatHttpGatewayOptions {
   readonly ssePollIntervalMs?: number;
   readonly sseHeartbeatIntervalMs?: number;
   readonly syncTurnWaitTimeoutMs?: number | null;
+  readonly steerStartWaitTimeoutMs?: number;
   readonly openSessionDefaults?: (session: JsonObject) => Partial<OpenSessionOptions>;
 }
 
@@ -124,6 +125,7 @@ export interface ChatHttpGateway {
   readonly server: http.Server;
   readonly upstreamUrl: URL;
   readonly nativeRoutes: readonly string[];
+  readonly startupRecovery?: Promise<number>;
   close(): Promise<void>;
 }
 
@@ -1013,6 +1015,9 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
   const activeSseControllers = new Set<AbortController>();
   const activeSseTasks = new Set<Promise<void>>();
   let closing = false;
+  const startupRecovery = oarRuntime
+    ? oarRuntime.recoverDeadExecutionTurns().catch(() => 0)
+    : undefined;
   const nativeRoutes: readonly string[] = Object.freeze([
     ...NATIVE_CHAT_ROUTES,
     ...(effectiveRuntimeRoot ? CHAT_STORE_NATIVE_ROUTES : []),
@@ -1200,6 +1205,7 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
         ssePollIntervalMs: options.ssePollIntervalMs,
         sseHeartbeatIntervalMs: options.sseHeartbeatIntervalMs,
         syncTurnWaitTimeoutMs: options.syncTurnWaitTimeoutMs,
+        steerStartWaitTimeoutMs: options.steerStartWaitTimeoutMs,
         openSessionDefaults: options.openSessionDefaults,
         activeSseControllers,
         activeSseTasks,
@@ -1245,6 +1251,9 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
     if (activeSseTasks.size > 0) {
       await Promise.allSettled([...activeSseTasks]);
     }
+    if (startupRecovery) {
+      await startupRecovery;
+    }
     if (ownsOarRuntime && oarRuntime) {
       await oarRuntime.close();
     }
@@ -1256,6 +1265,7 @@ export function createChatHttpGateway(options: ChatHttpGatewayOptions): ChatHttp
     server,
     upstreamUrl,
     nativeRoutes,
+    ...(startupRecovery ? { startupRecovery } : {}),
     close,
   };
 }

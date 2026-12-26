@@ -135,6 +135,10 @@ async function main(): Promise<void> {
     ownsOarRuntime: oarRuntime !== undefined,
   });
 
+  if (gateway.startupRecovery) {
+    await gateway.startupRecovery;
+  }
+
   await new Promise<void>((resolve, reject) => {
     gateway.server.once("error", reject);
     gateway.server.listen({ host: bindHost, port: args.port }, () => {
