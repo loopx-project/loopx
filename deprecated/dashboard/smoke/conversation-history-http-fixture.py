@@ -57,6 +57,8 @@ def main() -> None:
             turn, created = store.create_queued_turn("current", client_turn_id="cancelled-input",
                                                      message="Do not execute this cancelled instruction.", origin="web")
             assert created and turn["status"] == "queued"
+            store.append_message("current", role="user", text="Do not execute this cancelled instruction.",
+                                 turn_id=turn["turn_id"], origin="web")
             receipt = store.mutate_queued_input("current", turn["turn_id"], {
                 "action": "cancel", "expected_revision": 0, "operation_id": "cancel-for-export",
             })
