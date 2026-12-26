@@ -7,13 +7,19 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    run_json_cli_inprocess,
+)
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from test_replan_successor_durable_ack import AGENT, GOAL, history, stride_vision
 
@@ -43,6 +49,18 @@ def _cli_subprocess_env() -> dict[str, str]:
     ordered = [root_str, *(entry for entry in existing if entry != root_str)]
     env["PYTHONPATH"] = os.pathsep.join(ordered)
     return env
+
+
+def _replan_cli(tmp_path: Path, runtime: Path) -> Callable[..., dict[str, Any]]:
+    def call(*args: str, expected_code: int = 0) -> dict[str, Any]:
+        code, payload = run_json_cli_inprocess(
+            *args, registry_path=tmp_path / "registry.json", runtime_root=runtime,
+            env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+        )
+        assert code == expected_code, payload.get("error")
+        return payload
+
+    return call
 
 
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, *, later_vision: bool = False, future_monitor: bool = True, initial_todos: list[dict] | None = None, handoff_mode: str = "soft_claim"):
@@ -676,7 +694,9 @@ def test_real_guard_uses_strict_microsecond_vision_ack(
 def test_successor_guard_returns_original_settlement_not_repeated_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, later_vision: bool, interleaved_ack: bool | str,
 ) -> None:
-    call, runtime, index = _fixture(tmp_path, monkeypatch, provider, later_vision=later_vision)
+    fresh_cli, runtime, index = _fixture(tmp_path, monkeypatch, provider, later_vision=later_vision)
+    # Keep a full subprocess control and restart at durable boundaries in every variant.
+    call = _replan_cli(tmp_path, runtime) if later_vision else fresh_cli
     original = _guard(call)
     if later_vision:
         assert original["goal_frontier_projection"]["normalized_progress"]["agent_monitor_open_count"] == 1
@@ -712,7 +732,7 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
             stream.write(json.dumps(newer) + "\n")
 
     # This same-Turn read is a closeout query, not permission for the new work.
-    reread = _guard(call)
+    reread = _guard(fresh_cli)
     assert reread["heartbeat_receipt"]["settlement_identity"] == identity
     assert reread.get("selected_todo") is None
     assert reread["autonomous_replan_obligation"]["resolution_mode"] == "receipt_bound_replan_settlement"
@@ -747,7 +767,7 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
     assert refreshed["settlement_progress"]["state"] == "spend_required"
     persisted = json.loads(Path(refreshed["json_path"]).read_text())
     assert persisted["autonomous_replan_ack"]["semantic_delta"]["obligation_id"] == obligation_id
-    pending = _guard(call)
+    pending = _guard(fresh_cli)
     assert pending["heartbeat_receipt"]["settlement_identity"] == identity
     assert pending["settlement_progress"]["state"] == "spend_required"
     assert pending["settlement_owed"]["effect_id"] == identity["effect_id"]
@@ -768,7 +788,7 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
     spent = call(*shlex.split(spend_actions[0])[1:])
     assert spent["settlement_progress"]["state"] == "settled"
     assert spent["appended"] is True
-    assert call(*shlex.split(actions[1])[1:])["appended"] is False
+    assert fresh_cli(*shlex.split(actions[1])[1:])["appended"] is False
     settled = _guard(call)
     assert settled["effective_action"] == "heartbeat_settled_skip"
     assert settled.get("selected_todo") is None
@@ -786,7 +806,7 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
         "--claimed-by", AGENT, "--text", "[P0] Validate the older independent route",
         "--task-class", "advancement_task", "--action-kind", "validate",
         "--operation-id", "competing-prior-route")
-    fresh = _guard(call, "turn-independent-vision-review")
+    fresh = _guard(fresh_cli, "turn-independent-vision-review")
     assert fresh["effective_action"] != "heartbeat_settled_skip"
     assert fresh["scheduler_hint"]["action"] == "run_now"
     assert fresh["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == 3
@@ -808,7 +828,8 @@ def test_successor_guard_returns_original_settlement_not_repeated_planning(
 def test_invalidated_successor_cannot_rebind_or_close_original_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, invalidation: str, later_vision: bool,
 ) -> None:
-    call, runtime, index = _fixture(tmp_path, monkeypatch, provider, later_vision=later_vision)
+    fresh_cli, runtime, index = _fixture(tmp_path, monkeypatch, provider, later_vision=later_vision)
+    call = _replan_cli(tmp_path, runtime)
     original = _guard(call)
     identity = original["heartbeat_receipt"]["settlement_identity"]
     added = _add(call, identity["replan_obligation_id"])
@@ -821,7 +842,7 @@ def test_invalidated_successor_cannot_rebind_or_close_original_turn(
          "--todo-id", added["todo_id"], *edit)
     # Losing the successor invalidates its settlement proof. The same Turn
     # can still review the original obligation from current canonical facts.
-    guarded = _guard(call)
+    guarded = _guard(fresh_cli)
     assert guarded["heartbeat_receipt"]["settlement_identity"] == identity
     assert guarded["heartbeat_receipt"]["event_id"] == prior_guard["heartbeat_receipt"]["event_id"]
     obligation = guarded["autonomous_replan_obligation"]
@@ -835,7 +856,7 @@ def test_invalidated_successor_cannot_rebind_or_close_original_turn(
     denied = call(*shlex.split(prior_actions[0])[1:], "--no-global-sync",
                   "--suppress-external-sinks", expected_code=1)
     assert denied.get("appended") is not True
-    denied_spend = call(*shlex.split(prior_actions[1])[1:], expected_code=1)
+    denied_spend = fresh_cli(*shlex.split(prior_actions[1])[1:], expected_code=1)
     assert denied_spend.get("appended") is not True
     rows = [json.loads(line) for line in index.read_text().splitlines()]
     assert not any(row.get("classification") == "quota_slot_spent" for row in rows)

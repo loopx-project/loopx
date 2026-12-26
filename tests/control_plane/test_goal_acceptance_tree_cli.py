@@ -1382,6 +1382,9 @@ def test_run_tree_tolerates_unrelated_goal_journal_writes_while_failing_closed_o
 
 
 def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collision(tmp_path: Path) -> None:
+    from functools import partial
+
+    from tests.control_plane.canonical_authority_fixture import run_json_cli_inprocess
     from loopx.capabilities.machine_configuration.verify_tree_packs import (
         build_mounted_verify_tree_explorer,
     )
@@ -1394,8 +1397,12 @@ def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collis
     (project / "tests" / "verify_tree").mkdir(parents=True)
     registry = project / ".loopx" / "registry.json"
     base_opts = ("--registry", str(registry), "--runtime-root", str(runtime))
-    code, boot = _run_cli(
-        repo_root, home, *base_opts, "bootstrap",
+    local_cli = partial(
+        run_json_cli_inprocess, registry_path=registry, runtime_root=runtime,
+        env_overrides={"HOME": str(home), "USERPROFILE": str(home)},
+    )
+    code, boot = local_cli(
+        "bootstrap",
         "--project", str(project), "--goal-id", "v2-collision-goal",
         "--objective", "Verify colliding v2 suite IDs preserve distinct relative paths",
     )
@@ -1437,19 +1444,34 @@ def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collis
         ),
         encoding="utf-8",
     )
-    code, preview = _run_cli(
-        repo_root, home, *base_opts, "machine-config", "preview",
-        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
-    )
+    config = ("--namespace", "verify_tree_packs", "--config-json", str(mc_doc))
+    code, preview = local_cli("machine-config", "preview", *config)
     assert code == 0, preview
+    # A fresh process must accept the preview and persist a mount visible to the original CLI.
     code, applied = _run_cli(
-        repo_root, home, *base_opts, "machine-config", "apply",
-        "--namespace", "verify_tree_packs", "--config-json", str(mc_doc),
+        repo_root, home, *base_opts, "machine-config", "apply", *config,
         "--expected-plan-revision", str(preview["plan_revision"]), "--execute",
     )
     assert code == 0, applied
+    assert applied["readback_verified"] is True
+    code, inspected = local_cli("machine-config", "inspect")
+    assert code == 0, inspected
+    packs = inspected["machine_configuration"]["namespaces"]["verify_tree_packs"]["packs"]
+    assert [(pack["pack_id"], pack["local_path_configured"]) for pack in packs] == [("v2-pack", True)]
+    assert str(ext_repo) not in json.dumps(inspected)
+
+    code, goal = local_cli("goal-acceptance", "inspect", "--goal-id", "v2-collision-goal")
+    assert code == 0, goal
+    public = build_mounted_verify_tree_explorer(
+        runtime, repo_root=project, acceptance_contract=goal["goal_acceptance_contract"],
+    )
+    assert public["unbound_external_pack_ids"] == ["v2-pack"]
+    assert public["external_packs"][0]["bound_gate_verdict"] is None
+    assert public["external_packs"][0]["suites"] == []
+    assert "test_parser" not in json.dumps(public)
 
     explorer1 = build_mounted_verify_tree_explorer(runtime, repo_root=project, include_local_suites=True)
+    assert str(ext_repo) not in json.dumps(explorer1)
     suites1 = explorer1["external_packs"][0]["suites"]
     assert [s["path"] for s in suites1] == [
         "suites/test_other.py",
@@ -1469,3 +1491,20 @@ def test_v2_suite_discovery_preserves_distinct_relative_paths_on_short_id_collis
         "suites/test_parser_tree.py",
     ]
     assert [s["id"] for s in suites2] == ["a", "other", "parser"]
+
+    # Preview leaves discovery intact. Removing the sole mount must preserve the checkout.
+    remove = ("machine-config", "remove", "--namespace", "verify_tree_packs")
+    code, plan = local_cli(*remove)
+    assert code == 0, plan
+    assert build_mounted_verify_tree_explorer(runtime, include_local_suites=True)["total_external_suites"] == 3
+    code, refused = local_cli(
+        *remove, "--expected-plan-revision", str(preview["plan_revision"]), "--execute",
+    )
+    assert code == 2 and refused["status"] == "invalid_request"
+    assert build_mounted_verify_tree_explorer(runtime)["unbound_external_pack_ids"] == ["v2-pack"]
+    code, removed = local_cli(
+        *remove, "--expected-plan-revision", str(plan["plan_revision"]), "--execute",
+    )
+    assert code == 0, removed
+    assert build_mounted_verify_tree_explorer(runtime, include_local_suites=True)["external_packs"] == []
+    assert (sdir / "test_parser_tree.py").is_file()

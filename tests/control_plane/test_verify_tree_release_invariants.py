@@ -1835,3 +1835,137 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
             item["code"] == "BROKEN_NODE_REF" and item["subject"] == subject
             for item in response["findings"]
         )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verify_tree_successor_reassignment_across_replan_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Split TurnRecovery.Settle around the same ownership change in both orders.
+
+    One obligation, two claimants, one successor. Each prefix specifies the
+    expected durable effects independently of the CLI's settlement decision.
+    Before writeback a cached transition can become invalid. After writeback
+    the same change must neither erase the debit obligation nor authorize work.
+    Progress assumes a willing peer returns the claim and a fresh guard runs.
+    """
+    import shlex
+
+    from test_replan_successor_guard_reentry import AGENT, GOAL, TURN, _add, _fixture, _guard, _replan_cli
+    from tests.control_plane.turn_interruption_oracle import jsonl_rows
+
+    fresh_cli, runtime, index = _fixture(tmp_path, monkeypatch, provider)
+    cli = _replan_cli(tmp_path, runtime)
+    before = jsonl_rows(index)
+    receipt = _guard(cli)["heartbeat_receipt"]
+    identity = receipt["settlement_identity"]
+    assert identity["turn_instance_id"] == TURN and not identity.get("todo_id")
+    obligation = identity["replan_obligation_id"]
+    successor = _add(cli, obligation)["todo_id"]
+    peer = "different-agent"
+
+    def transfer(actor: str, target: str) -> None:
+        cli("todo", "update", "--goal-id", GOAL, "--todo-id", successor,
+            "--agent-id", actor, "--claimed-by", target)
+        todo = cli("todo", "list", "--goal-id", GOAL, "--todo-id", successor)["todo"]
+        assert todo["claimed_by"] == target and todo["status"] == "open"
+
+    def original_guard() -> dict[str, Any]:
+        decision = _guard(cli)
+        assert isinstance(decision, dict)
+        assert decision["heartbeat_receipt"]["event_id"] == receipt["event_id"]
+        assert decision["heartbeat_receipt"]["settlement_identity"] == identity
+        assert decision.get("selected_todo") is None
+        return decision
+
+    expected = json.loads((REPO_ROOT / "tests/verify_tree/replan_successor.json").read_text())
+    observed = []
+
+    def checkpoint(step: str, admission: dict[str, Any] | None = None) -> None:
+        rows = jsonl_rows(index)
+        assert rows[:len(before)] == before
+        new = rows[len(before):]
+        assert all(row["settlement_identity"] == identity for row in new)
+        events = jsonl_rows(rollout_event_log_path(runtime, GOAL))
+        debits = [(e["run_id"], e["details"]["settlement_effect_id"])
+                  for e in events if e["event_kind"] == "quota_spend"]
+        guards = [e for e in events if e["event_kind"] == "quota_should_run"]
+        (original,) = [e for e in guards if e["run_id"] == TURN]
+        assert original["event_id"] == receipt["event_id"]
+        assert original["details"]["settlement_effect_id"] == identity["effect_id"]
+        bound = [e for e in guards if e["details"].get("todo_id")]
+        if admission is not None:
+            (event,) = bound
+            assert event["event_id"] == admission["event_id"]
+            assert event["details"]["todo_id"] == successor
+            assert event["details"]["settlement_effect_id"] == admission["settlement_identity"]["effect_id"]
+        effects = {"bounded_replan_progress": "writeback", "quota_slot_spent": "debit"}
+        observed.append({
+            "step": step,
+            "effects": [effects[row["classification"]] for row in new],
+            "admissions": [e["run_id"] for e in bound],
+        })
+        assert observed[-1] == expected[len(observed) - 1]
+        assert debits == [(TURN, identity["effect_id"])] * observed[-1]["effects"].count("debit")
+
+    ready = original_guard()
+    assert ready["replan_action_packet"]["successor_todo_id"] == successor
+    assert ready["replan_action_packet"]["required_outcome"] == "durable_writeback_receipt"
+    writeback, spend = ready["interaction_contract"]["cli_channel"]["next_cli_actions"]
+    refresh_args = [*shlex.split(writeback)[1:], "--no-global-sync", "--suppress-external-sinks"]
+    spend_args = shlex.split(spend)[1:]
+
+    checkpoint("preview")
+    # Deliver the old commands without an intervening guard to refresh readiness.
+    transfer(AGENT, peer)
+    assert cli(*refresh_args, expected_code=1)["appended"] is False
+    assert cli(*spend_args, expected_code=1)["appended"] is False
+    checkpoint("reject_stale_commands")
+    reopened = original_guard()
+    assert reopened["autonomous_replan_obligation"]["obligation_id"] == obligation
+    assert not reopened["replan_action_packet"].get("settlement_only")
+
+    transfer(peer, AGENT)
+    restored = original_guard()["replan_action_packet"]
+    assert restored["successor_todo_id"] == successor and restored["settlement_only"]
+    assert cli(*refresh_args)["settlement_progress"]["state"] == "spend_required"
+    checkpoint("writeback_after_return")
+    committed = jsonl_rows(index)[-1]
+    delta = committed["autonomous_replan_ack"]["semantic_delta"]
+    assert delta["accepted"] and delta["obligation_id"] == obligation and delta["successor_todo_id"] == successor
+
+    transfer(AGENT, peer)
+    pending = original_guard()
+    assert pending["replan_action_packet"]["required_outcome"] == "quota_spend_receipt"
+    assert pending["interaction_contract"]["cli_channel"]["next_cli_actions"] == [spend]
+    assert pending["settlement_owed"]["effect_id"] == identity["effect_id"]
+    checkpoint("reassign_after_writeback")
+    assert cli(*spend_args)["appended"] is True
+    checkpoint("debit_while_away")
+    debit = jsonl_rows(index)[-1]
+    assert debit["quota_spend_commit"]["effect_id"] == identity["effect_id"] + "#quota_spend"
+    assert fresh_cli(*spend_args)["appended"] is False
+    assert original_guard()["effective_action"] == "heartbeat_settled_skip"
+    checkpoint("replay_original")
+    away = _guard(cli, "while-reassigned")
+    assert away.get("selected_todo") is None
+    assert (away["heartbeat_receipt"].get("settlement_identity") or {}).get("todo_id") is None
+
+    checkpoint("guard_while_away")
+    transfer(peer, AGENT)
+    admitted = _guard(cli, "independent-turn")
+    assert admitted["should_run"] and admitted["selected_todo"]["todo_id"] == successor
+    binding = admitted["heartbeat_receipt"]["settlement_identity"]
+    assert binding["todo_id"] == successor and binding["turn_instance_id"] == "independent-turn"
+    assert binding["effect_id"] != identity["effect_id"]
+    checkpoint("admit_after_return", admitted["heartbeat_receipt"])
+
+    # Late delivery of an old guard must not steal the new Turn's binding.
+    assert original_guard()["effective_action"] == "heartbeat_settled_skip"
+    checkpoint("late_original_replay", admitted["heartbeat_receipt"])
+    repeated = _guard(fresh_cli, "independent-turn")["heartbeat_receipt"]
+    assert repeated["event_id"] == admitted["heartbeat_receipt"]["event_id"]
+    assert repeated["settlement_identity"] == binding
+    checkpoint("repeat_independent_guard", repeated)
+    assert observed == expected
+    assert jsonl_rows(index)[-2:] == [committed, debit]
