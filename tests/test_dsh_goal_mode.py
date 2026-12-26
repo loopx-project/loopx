@@ -517,6 +517,21 @@ def test_parse_model_json_ignores_incidental_prose_json_and_picks_last_turn_resu
     )
 
 
+def test_parse_model_json_collapses_only_identical_whole_turn_echoes() -> None:
+    parse = turn_host_adapter.parse_model_json
+    result = {"result_kind": "validated_progress", "summary": 'same }{ "quoted"', "work_evidence": ["one"]}
+    raw = json.dumps(result)
+    assert parse(raw * 2) == result
+    assert parse(raw + "\r\n " + raw + "\t" + raw) == result
+    for other in (
+        raw[:-1], raw + " trailing", json.dumps({**result, "result_kind": "wait"}),
+        json.dumps({**result, "work_evidence": ["two"]}), json.dumps(result, indent=2),
+    ):
+        assert parse(raw + other) is None
+    assert parse('{"summary":"incidental"}' * 2) is None
+    assert parse((raw[:-1] + ",}") * 2) is None
+
+
 def test_parse_model_json_repairs_minor_delimiters_and_preserves_strings() -> None:
     complex_payload = {
         "result_kind": "validated_completion",
@@ -971,6 +986,37 @@ def _turn_plan(request: dict) -> dict:
         "transaction": {"turn_key": request["turn_key"]},
         "turn_envelope": request["turn_envelope"],
     }
+
+
+def test_ordinary_result_omits_placeholders_without_losing_delivery_or_evidence() -> None:
+    request = _signed_request(execution_profile={"work_kind": "engineering_change"})
+    authority = turn_host_adapter.extract_turn_authority(request)
+    prompt = turn_host_adapter.render_prompt(authority)
+    assert "omit path_delta_mode and agent_vision_json" in prompt
+    assert "omit progress_observation_json" in prompt
+    assert "empty agent_vision_json" not in prompt and "Else leave empty" not in prompt
+    assert "create_successor" not in prompt
+    ordinary = {
+        "result_kind": "validated_progress", "summary": "Updated both adapters.",
+        "next_action": "Check the packaged build.", "vision_unchanged_reason": "Same adapters.",
+        "delivery_batch_scale": "multi_surface", "delivery_outcome": "primary_goal_outcome",
+        "work_evidence": ["Both adapters changed."], "validation_evidence": ["Both fixtures passed."],
+    }
+
+    def validate(**changes):
+        result = turn_host_adapter.build_result(request, {**ordinary, **changes})
+        return validate_loopx_turn_host_result(_turn_plan(request), result)
+
+    compact = validate()
+    assert compact["ok"] and compact == validate(
+        path_delta_mode="unchanged", agent_vision_json="", progress_observation_json="",
+    )
+    normalized = compact["result"]
+    assert normalized["path_delta_mode"] == "unchanged"
+    for key in ("delivery_batch_scale", "delivery_outcome", "work_evidence", "validation_evidence"):
+        assert normalized[key] == ordinary[key]
+    assert not validate(path_delta_mode="material_replan")["ok"]
+    assert not validate(delivery_outcome="outcome_gap")["ok"]
 
 
 @pytest.mark.parametrize(

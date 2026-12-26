@@ -7,8 +7,17 @@ import type { PreviewNote, PreviewPick, PreviewPolicy } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
-import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
-export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitWorktree, GitBranchFile, GitBranchDiff, GitDiffOptions } from '../../daemon/src/git';
+export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit, GitWorktree, GitBranchFile, GitBranchDiff, GitDiffOptions } from '../../daemon/src/git';
+
+export type GitTarget = { kind: 'thread'; threadId: string } | { kind: 'goal'; goalId: string };
+
+function gitBasePath(target: string | GitTarget): string {
+  if (typeof target === 'string') return `/api/threads/${target}/git`;
+  return target.kind === 'goal'
+    ? `/api/loopx/goals/${encodeURIComponent(target.goalId)}/git`
+    : `/api/threads/${target.threadId}/git`;
+}
 import type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
@@ -2857,26 +2866,64 @@ export class Api {
     return res.blob();
   }
 
-  gitStatus(threadId: string, signal?: AbortSignal): Promise<GitStatus> {
-    return this.request('GET', `/api/threads/${threadId}/git/status`, undefined, { signal });
+  gitWorktrees(target: string | GitTarget, signal?: AbortSignal): Promise<{ worktrees: GitWorktree[] }> {
+    return this.request('GET', `${gitBasePath(target)}/worktrees`, undefined, { signal });
   }
 
-  gitLog(threadId: string, head?: string | null, skip = 0, signal?: AbortSignal): Promise<GitLog> {
-    const query = new URLSearchParams({ skip: String(skip), ...(head ? { head } : {}) });
-    return this.request('GET', `/api/threads/${threadId}/git/log?${query}`, undefined, { signal });
+  gitStatus(target: string | GitTarget, signal?: AbortSignal, worktree?: string | null): Promise<GitStatus> {
+    const query = worktree ? `?${new URLSearchParams({ worktree })}` : '';
+    return this.request('GET', `${gitBasePath(target)}/status${query}`, undefined, { signal });
   }
 
-  gitCommit(threadId: string, commit: string, signal?: AbortSignal): Promise<GitCommitFiles> {
-    return this.request('GET', `/api/threads/${threadId}/git/commit?${new URLSearchParams({ commit })}`, undefined, { signal });
+  gitBranchDiff(target: string | GitTarget, options?: { worktree?: string | null; base?: string | null }, signal?: AbortSignal): Promise<GitBranchDiff> {
+    const query = new URLSearchParams({
+      ...(options?.worktree ? { worktree: options.worktree } : {}),
+      ...(options?.base ? { base: options.base } : {}),
+    });
+    const suffix = query.size ? `?${query}` : '';
+    return this.request('GET', `${gitBasePath(target)}/branch-diff${suffix}`, undefined, { signal });
   }
 
-  gitDiff(threadId: string, path: string, staged: boolean, commit?: string, signal?: AbortSignal): Promise<GitDiff> {
-    const query = new URLSearchParams({ path, staged: staged ? '1' : '0', ...(commit ? { commit } : {}) });
-    return this.request('GET', `/api/threads/${threadId}/git/diff?${query}`, undefined, { signal });
+  gitLog(target: string | GitTarget, head?: string | null, skip = 0, signal?: AbortSignal, worktree?: string | null): Promise<GitLog> {
+    const query = new URLSearchParams({
+      skip: String(skip),
+      ...(head ? { head } : {}),
+      ...(worktree ? { worktree } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/log?${query}`, undefined, { signal });
   }
 
-  gitOperate(threadId: string, operation: 'fetch' | 'pull'): Promise<GitOperation> {
-    return this.request('POST', `/api/threads/${threadId}/git/${operation}`, {});
+  gitCommit(target: string | GitTarget, commit: string, signal?: AbortSignal, worktree?: string | null): Promise<GitCommitFiles> {
+    const query = new URLSearchParams({
+      commit,
+      ...(worktree ? { worktree } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/commit?${query}`, undefined, { signal });
+  }
+
+  gitDiff(
+    target: string | GitTarget,
+    path: string,
+    staged: boolean,
+    commit?: string,
+    signal?: AbortSignal,
+    options?: { worktree?: string | null; base?: string | null; from?: string | null; to?: string | null },
+  ): Promise<GitDiff> {
+    const query = new URLSearchParams({
+      path,
+      staged: staged ? '1' : '0',
+      ...(commit ? { commit } : {}),
+      ...(options?.worktree ? { worktree: options.worktree } : {}),
+      ...(options?.base ? { base: options.base } : {}),
+      ...(options?.from ? { from: options.from } : {}),
+      ...(options?.to ? { to: options.to } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/diff?${query}`, undefined, { signal });
+  }
+
+  gitOperate(target: string | GitTarget, operation: 'fetch' | 'pull', worktree?: string | null): Promise<GitOperation> {
+    const query = worktree ? `?${new URLSearchParams({ worktree })}` : '';
+    return this.request('POST', `${gitBasePath(target)}/${operation}${query}`, {});
   }
 
   /** One folder of the thread's directory, for the file browser. No path: the directory itself. */

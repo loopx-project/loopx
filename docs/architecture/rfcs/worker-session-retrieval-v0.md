@@ -2,11 +2,11 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Partial (opt-in Workbench manual slice `#10814` shipped; prompt-trigger admission and external providers deferred)
+- **Delivery maturity:** Partial (opt-in Workbench manual slice `#10814`, decoupled `promptMode` and `--todo-id` / `--event-kind` selectors `#11513`, and CLI hardening `f1d3985a4b` shipped; promoting `promptMode` beyond `off` and external providers deferred)
 - **Authors / owners:** LoopX maintainers; collaboration and capability owners
 - **Created:** 2026-12-10
-- **Last normative revision:** 2026-12-17
-- **Implementation baseline:** `300f8eef60`
+- **Last normative revision:** 2026-12-24
+- **Implementation baseline:** `fe528b4beb`
 - **Related contracts:** [Router–Controller–Worker contract](controller-executor-unified-contract-v0.md#worker-session-discovery), [Monorepo distribution split](monorepo-distribution-split-v0.md), [Obelisk session evidence provider](obelisk-session-evidence-provider-v0.md), [Turn memory](../../../loopx/capabilities/turn_memory/README.md), [SQLite collaboration mailbox](sqlite-collaboration-mailbox-v0.md), [Steward unified entry](steward-unified-entry-v0.md), [Session runtime projection](../../reference/protocols/session-runtime-loopx-projection-v0.md)
 - **Language mirror:** [中文版](worker-session-retrieval-v0.zh-CN.md)
 
@@ -17,7 +17,7 @@
 - Section 12 contains narrowed open decisions; proposed answers are not approval.
 - Appendices A–E contain the non-normative execution ledger, decision log, evidence registry, rejected alternatives, and review lessons.
 
-This RFC defines the read-only, default-off **session retrieval** contract (`worker-session-retrieval`) satisfying [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.md#worker-session-discovery) across dispatched worker inspection, Agent Handoff continuation, and same-Goal peer lookup. On `main` (`300f8eef60`), the opt-in TypeScript Workbench slice (`#10814`) is shipped behind `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` / Hub preference (`default: off`); per [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md), `v0` adds **no** new built-in Python Core capability module or top-level `loopx` CLI verb. The English and Chinese documents are semantic mirrors.
+This RFC defines the read-only, default-off **session retrieval** contract (`worker-session-retrieval`) satisfying [Router–Controller–Worker §worker-session-discovery](controller-executor-unified-contract-v0.md#worker-session-discovery) across dispatched worker inspection, Agent Handoff continuation, and same-Goal peer lookup. On `main` (`fe528b4beb`), the opt-in TypeScript Workbench slice (`#10814`), decoupled `promptMode` (`off | gated | passive`, default `off`) with `--todo-id` / multi-value `--event-kind` selectors (`#11513`), and `loopx-context` remote CLI hardening (`f1d3985a4b`) are shipped behind `LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` / Hub preference (`default: off`); per [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md), `v0` adds **no** new built-in Python Core capability module or top-level `loopx` CLI verb. The English and Chinese documents are semantic mirrors.
 
 ---
 
@@ -67,12 +67,12 @@ Three common workarounds fail in practice:
 
 ## 4. Current-system contract
 
-Audited against `main` baseline `300f8eef60`:
+Audited against `main` baseline `fe528b4beb`:
 
-| Surface / Contract | Authoritative owner / location | Current baseline behavior on `300f8eef60` |
+| Surface / Contract | Authoritative owner / location | Current baseline behavior on `fe528b4beb` |
 | --- | --- | --- |
 | Worker-session discovery requirement | [`controller-executor-unified-contract-v0.md#worker-session-discovery`](controller-executor-unified-contract-v0.md#worker-session-discovery) | Accepted contract requiring locate-before-read, scoped inspection, and live-vs-historical separation. |
-| Workbench opt-in session retrieval (`#10814`) | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | Default-off (`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` or Hub setting); exposes preview-first `locate` / `timeline` / `search` / `read-slice` across `--scope workers`, `handover`, and same-Goal `peers` without creating derived tables while disabled. Tables created by an earlier execution remain on disk. |
+| Workbench opt-in session retrieval (`#10814`, `#11513`, `f1d3985a4b`) | [`worker-session-retrieval.ts`](../../../apps/workbench/packages/daemon/src/worker-session-retrieval.ts) · [`loopx-context`](../../../apps/workbench/packages/daemon/bin/loopx-context) | Default-off (`LOOPX_WORKBENCH_SESSION_RETRIEVAL=1` or Hub setting); exposes preview-first `locate` / `timeline` / `search` / `read-slice` across `--scope workers`, `handover`, and same-Goal `peers` without creating derived tables while disabled. Tables created by an earlier execution remain on disk. `#11513` decoupled `promptMode` (`off \| gated \| passive`, default `off`) from backend enablement and added `--todo-id` binding plus multi-value `--event-kind` CLI parity; `f1d3985a4b` hardened `loopx-context` remote CLI parsing, coercions, and live revocation. |
 | Workbench raw thread history & handover | [`context-references.ts`](../../../apps/workbench/packages/daemon/src/context-references.ts) · `loopx-context history` / `handover` | Thread/snapshot pagination bound to handover chains and human-attached conversation references (`#10990`). |
 | Turn memory & Replan cold-path recall | [`turn-memory`](../../../loopx/capabilities/turn_memory/README.md) (`#10828`) · [`packages/loopx-capability-agent-turn-recall`](../../../packages/loopx-capability-agent-turn-recall/README.md) · [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md) | Opt-in out-of-process `turn_memory_provider_v1` (e.g., OpenViking) and `decision-context` single-task Obelisk CLI recall (`host-session:codex:<thread-id>`); scoped to same-agent Turn/Replan context rather than four-step cross-session worker/peer inspection. |
 | Core distribution & subtraction boundary | [`monorepo-distribution-split-v0.md`](monorepo-distribution-split-v0.md) | Freezes `loopx-core` expansion; optional capabilities live in `packages/` or TypeScript runtime owners rather than new Python Core modules. |
@@ -310,12 +310,13 @@ Operational rules:
 | Milestone | Shipped behavior | Status / Gate | Exit evidence | Rollback |
 | --- | --- | --- | --- | --- |
 | M1 · Opt-in Workbench retrieval engine & CLI | TypeScript `worker-session-retrieval.ts`, `worker-session-bindings.ts`, `loopx-context session` (`workers`, `handover`, `peers`), default-off parity | **Implemented on `main` (`#10814`, `925eb95a1f`)** | Workbench workspace typechecks + `worker-session-retrieval.test.ts` conformance, concurrency, pagination, and scope-rejection suites green | Set `LOOPX_WORKBENCH_SESSION_RETRIEVAL=0` or disable Hub setting |
-| M2 · Prompt-trigger decoupling & selector alignment | Separate `promptMode` (`off \| gated \| passive`) from backend `enabled` in `adapters/loopx/context.ts`; wire Todo IDs into target bindings (`--todo-id`) and multi-value `--event-kind` CLI parity | Gated on pre-benchmark hygiene & [`session-retrieval-benchmark-study-v0.md`](session-retrieval-benchmark-study-v0.md) Stage 1 | Paired `A0` vs `A1` (`T_gated` / `T_passive`) benchmark report with zero sentinel prompt churn under `off`/`gated` | Revert prompt mode to `off`; backend stays manual-only |
+| M2 · Prompt-trigger decoupling & selector alignment (implementation) | Separate `promptMode` (`off \| gated \| passive`, default `off`) from backend `enabled` in `worker-session-retrieval.ts`, `adapters/loopx/context.ts`, and `service.ts`; wire Todo IDs into target bindings (`--todo-id`) and multi-value `--event-kind` CLI parity | **Implemented on `main` (`#11513`, `f9c9c022b1`)** | `worker-session-retrieval.test.ts` green covering prompt-mode decoupling, zero-prompt-churn parity, `--todo-id`, and multi-value `--event-kind` | Set `promptMode` / `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT=off`; backend stays manual-only |
+| M2 · Prompt-trigger promotion gate | Promoting `promptMode` beyond `off` (e.g., to `gated`) as a default or recommended mode | **Open / Held at `promptMode=off`** — gated on [`session-retrieval-benchmark-study-v0.md`](session-retrieval-benchmark-study-v0.md) Stage 1 two-model-family Go/No-Go sign-off | Paired `A0` vs `A1` (`T_gated` / `T_passive`) benchmark report across two independent model families with `<= 5%` sentinel overhead and clean telemetry | Revert prompt mode to `off`; backend stays manual-only |
 | Post-`v0` (Deferred) | Policy-authorized unattached same-Goal Peer/Verifier lookup and out-of-process cross-host native CLI session providers under `packages/` | Deferred until `M2` paired evaluation proves net uplift | Dedicated extension/package contract + paired cross-harness handoff evaluation | Uninstall optional package / disable policy grant |
 
 ## 12. Open decisions (narrowed)
 
-1. **Prompt trigger decoupling (`off | gated | passive`) in Workbench Goal & Handover contexts:** Enabling `workerSessionRetrieval` currently appends standing usage lines to `<loopx-context kind="loop">`. Before confirmatory benchmark runs, decouple backend enablement from prompt injection so `T_gated` injects a one-line hint only on typed handoff/repeated-failure situations while routine turns keep byte-identical prompts.
+1. **Prompt trigger decoupling (`off | gated | passive`) in Workbench Goal & Handover contexts — Resolved (`#11513`, `f9c9c022b1`):** Backend enablement and `promptMode` are now orthogonal in `worker-session-retrieval.ts`, `adapters/loopx/context.ts`, and `adapters/loopx/service.ts`, defaulting to `off` (manual/CLI-only) so routine turns keep byte-identical prefixes. Promoting `promptMode` beyond `off` remains gated on Stage 1 two-model-family qualification.
 2. **Same-Goal peer authorization in unattended / verifier loops (Post-`v0`):** `v0` requires an explicit human-attached conversation reference for `--scope peers`. Whether unattended same-Goal peers or asynchronous verifier sessions may resolve bindings directly from Core Todo handoff / request lineage without UI attachment is deferred until `M2` evaluation completes.
 
 ---
@@ -330,13 +331,16 @@ Operational rules:
 | --- | --- | --- | --- |
 | 2026-12-11 | Accepted provider-neutral `worker-session-retrieval` `v0` contract and verified `binding_ref` lineage | PR `#10802` (`20c8c874f7`) | §§1–12 |
 | 2026-12-16 | Shipped opt-in Workbench TypeScript retrieval (`workers`, `handover`, same-Goal `peers`) without Workbench Team Lead coupling or character postings table | PR `#10814` (`925eb95a1f`) | §10 |
-| 2026-12-17 | Narrowed `v0` scope to match `main@300f8eef60` and `monorepo-distribution-split-v0`: dropped unbuilt Python Core capability/CLI M0 slice, unified on `loopx-context session`, and separated M2 prompt gating | Current revision | §§1, 3–6, 9–12 |
+| 2026-12-17 | Narrowed `v0` scope to match `main@300f8eef60` and `monorepo-distribution-split-v0`: dropped unbuilt Python Core capability/CLI M0 slice, unified on `loopx-context session`, and separated M2 prompt gating | PR `#11512` (`e0c4590f93`) | §§1, 3–6, 9–12 |
+| 2026-12-24 | Synced baseline to `main@fe528b4beb`: recorded shipped `#11513` (`promptMode` decoupling + `--todo-id` / multi-value `--event-kind`), `#11515` (Tier-0 M4 harness), and `f1d3985a4b` (`loopx-context` hardening); closed Open Decision #1 while keeping `promptMode=off` gated on two-model-family Stage 1 qualification | Current revision | Header, §§4, 11–12 |
 
 ## Appendix C: Evidence registry
 
 | Evidence id | Claim | Baseline / commit | Verification artifact | Result |
 | --- | --- | --- | --- | --- |
 | `E1` | Opt-in Workbench retrieval across `workers`, `handover`, and `peers` with default-off zero-table parity, dual-cursor replay, `openTools[]` concurrency tracking, and structured `exitCode` attribution | `925eb95a1f` (`#10814`) | `apps/workbench/packages/daemon/test/worker-session-retrieval.test.ts` | Merged and green on `main` |
+| `E2` | Decoupled `promptMode` (`off \| gated \| passive`, default `off`), zero-prompt-churn parity, `--todo-id` target bindings, and multi-value `--event-kind` CLI parity | `f9c9c022b1` (`#11513`) | `apps/workbench/packages/daemon/test/worker-session-retrieval.test.ts` | Merged and green on `main` |
+| `E3` | Hardened `loopx-context` remote CLI parsing, coercions, and live revocation checks | `f1d3985a4b` | `apps/workbench/packages/daemon/test/remote-context-cli.test.ts`, `apps/workbench/packages/daemon/test/remote-files.test.ts` | Merged and green on `main` |
 
 ## Appendix D: Rejected or superseded alternatives
 

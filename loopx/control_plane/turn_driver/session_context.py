@@ -211,7 +211,7 @@ def managed_session_model_delivery(
 ) -> Callable[[str, Mapping[str, Any], str], str]:
     """Render warm Turns from quota's exact saved-file delta, with current controls inline."""
     from ..quota.error_codes import QuotaDecisionTransportError
-    from ..quota.execution_prompt_rules import ADMITTED_TASK_SCOPE_RULE
+    from ..quota.execution_prompt_rules import ADMITTED_TASK_SCOPE_RULE, STRUCTURED_RESULT_RULE
     from .native_context_profile import private_capture_supported
 
     def deliver(instructions: str, packet: Mapping[str, Any], full: str) -> str:
@@ -243,11 +243,10 @@ def managed_session_model_delivery(
                 return _managed_opening(prepared, instructions, packet, full)
             wire = _file_delta_wire(delta)
             warm_header = (
-                "Continue governed Turn; unchanged fields match base. Current controls/deltas are in changes. "
-                "For missing facts use recovery.command with --select /instructions, "
+                "Current controls are in changes. Unchanged fields match base. Use only this Turn's readers for offloaded sources "
+                "and staged review. For missing facts or result rules use recovery.command with --select /instructions, "
                 "--select /request/detail_ref or the specific /request/task_context child. "
-                "Use only this Turn's readers for offloaded sources and staged review. "
-                f"{ADMITTED_TASK_SCOPE_RULE} Return the required result JSON.\n"
+                f"{ADMITTED_TASK_SCOPE_RULE} {STRUCTURED_RESULT_RULE}\n"
             )
             for read in (prepared.initial_read_plan or {}).get("required_outcomes", ()):
                 warm_header = warm_header.rstrip() + f" Use recovery.command. {read['instruction']}\n"

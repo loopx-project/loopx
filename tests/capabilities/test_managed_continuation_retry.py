@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import pytest
@@ -386,16 +386,16 @@ def test_only_matching_failed_preparations_can_yield_to_later_settled_work(tmp_p
 
     assert lookup() == progress
     assert lookup(last=first) is None
-    for patch in ({"first_event_at": first["created_at"]}, {"upstream_turn_id": "started"}, {"delta_count": 1},
+    for delta in ({"first_event_at": first["created_at"]}, {"upstream_turn_id": "started"}, {"delta_count": 1},
                   {"status": "interrupted"}, {"client_turn_id": "managed.different"}, {"session_id": "foreign"},
                   {"response": {}}, {"_automatic_continuation": False}, {"completed_at": None},
                   {"error_code": "runtime_error", "error": "the original portfolio changed beyond the prepared steward creation"}):
-        assert lookup(start={**first, **patch}) is None
-        assert lookup(last={**retry, **patch}) is None
-    for patch in ({"actor": {**owner, "goal_instance_id": "other"}}, {"host": "another"}, {"todo_id": "other"},
+        assert lookup(start={**first, **delta}) is None
+        assert lookup(last={**retry, **delta}) is None
+    for delta in ({"actor": {**owner, "goal_instance_id": "other"}}, {"host": "another"}, {"todo_id": "other"},
                   {"advancement_choices": {}}, {"creation_request": {}}, {"registered_watch": {}}):
         def changed(turn):
-            return {**turn, "loopx_request": {**turn["loopx_request"], **patch}}
+            return {**turn, "loopx_request": {**turn["loopx_request"], **delta}}
 
         assert lookup(changed(first), changed(retry)) is None
         assert lookup(first, changed(retry)) is None
@@ -912,25 +912,35 @@ def test_pump_backs_off_idle_and_scheduled_sessions_and_resets_on_wake(monkeypat
 
 
 def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monkeypatch):
-    from datetime import timedelta
+    stopped = "2026-01-01T00:00:00Z"
+    end_ms = int(datetime.fromisoformat(stopped).timestamp() * 1000)
 
-    now = datetime.now(timezone.utc)
-    recent_stop = (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
-    aged_stop = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-
-    def _run_case(consecutive_waits: int, stop_iso: str):
-        waits: list[tuple[bool, int | None]] = []
-        rechecked: list[str] = []
-        executions = [
-            {
-                "ok": True,
-                "status": "stopped",
-                "result_kind": "wait",
-                "task_read_only": False,
-                "receipt": {"lineage": {"todo_id": "todo_a", "agent_id": "review-a", "goal_id": "g1"}},
-            }
-            for _ in range(consecutive_waits)
-        ]
+    def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False):
+        waits, rechecked, executions, proofs = [], [], [], {}
+        lineage = {"todo_id": "todo_a", "agent_id": "review-a", "goal_id": "g1"}
+        effects = dict(host_invoked=True, state_written=False, quota_spent=False, scheduler_acknowledged=False)
+        for i in range(count):
+            key, effect = "sha256:" + str(i) * 64, f"g1:review-a:todo_a:op{i}"
+            receipt = dict(
+                ok=True, schema_version="loopx_turn_receipt_validation_v0", turn_key=key, lineage=lineage,
+                settlement_effect_id=effect, status="stopped", result_kind="wait", failed_phase=None,
+                completed_phases=["host_execute", "typed_result", "validation"], next_phase=None, errors=[],
+                commit_eligibility=dict(writeback=False, quota_spend=False, scheduler_ack=False),
+            )
+            executions.append(dict(
+                ok=True, schema_version="loopx_turn_execution_v0", status="stopped", result_kind="wait",
+                dry_run=False, replayed=False, execution_mode="isolated-headless", quota_slot_spend_count=0,
+                effects=effects, receipt=receipt,
+            ))
+            proofs[key] = dict(
+                turn_key=key, receipt=receipt, identity=dict(**lineage, turn_instance_id=f"op{i}", effect_id=effect),
+                request_instance=f"op{i}", automatic=True, source="codex", journal_host="codex", bound_todo="todo_a",
+                inspection=dict(schema_version="loopx_turn_journal_inspection_v1", journal_consistent=True,
+                                replay_legal=True, journal_status="stopped", turn_key_matches=True, goal_matches=True,
+                                owner_matches=True, recorded_effects=effects),
+                incomplete_result=not reset or i == count - 1, delivered_live_steer=steer and i == count - 1,
+                stop=stopped, observed_at_ms=end_ms + elapsed,
+            )
         turns = {
             f"managed.advancement.{'a' * 40}" + (f".progress.{i}" if i else ""): {
                 "turn_id": f"t{i}",
@@ -940,33 +950,21 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
                 "loopx_request": {"todo_id": "todo_a", "turn_instance_id": f"managed-session.advancement.{'a' * 40}" + (f".progress.{i}" if i else "")},
                 "response": {"native_loopx": executions[i]},
             }
-            for i in range(consecutive_waits)
+            for i in range(count)
         }
         store = Mock()
         store.load_session.return_value = {"session_id": "s1", "agent_id": "agy-cli"}
         store.turn_for_client.side_effect = lambda _s, cid, **_kw: turns.get(cid)
         actor = {"session_id": "s1", "agent_id": "review-a", "goal_id": "g1"}
-        proof = {
-            "incomplete_result": True,
-            "delivered_live_steer": False,
-            "stop": stop_iso,
-            "turn_key": "sha256:" + "1" * 64,
-            "identity": {"effect_id": "eff-1"},
-        }
         monkeypatch.setattr(continuation, "resolve_advancement_attempt_id", lambda _s, _a, op, **_kw: None if f"managed.{op}" in turns else op)
         monkeypatch.setattr(continuation, "latest_advancement_attempt", lambda _s, _a, op, _c, **_kw: (op, turns[f"managed.{op}"]))
         monkeypatch.setattr(continuation, "retry_candidate", lambda _s, _a, _op, latest, _p: (None, latest))
-        monkeypatch.setattr(continuation, "task_stop_observation", lambda *_a, **_kw: proof)
+        monkeypatch.setattr(continuation, "task_stop_observation", lambda *args, **kw: proofs[args[4]["receipt"]["turn_key"]])
         monkeypatch.setattr(continuation, "_owned_execution", lambda *_a, **_kw: True)
         monkeypatch.setattr(
             continuation,
-            "resolve_validated_progress_continuation_step",
-            lambda **kw: kw["on_stop"](SimpleNamespace(status="stopped", result_kind="wait")),
-        )
-        monkeypatch.setattr(
-            continuation,
             "scheduled_turn_followups",
-            lambda dec, *_a, **_kw: [{"resume_todo_id": "todo_a"}] if dec.get("rechecked") else [],
+            lambda dec, *_a, **_kw: [{"resume_todo_id": "todo_a"}] if dec["selected_todo"]["todo_id"] == "todo_a" else [{}],
         )
         monkeypatch.setattr(continuation, "continuation_decision", lambda dec: dec)
         monkeypatch.setattr(continuation, "_progress_after_wait", lambda *_a, **_kw: None)
@@ -981,9 +979,9 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
             controller=SimpleNamespace(),
             decision_for=dec_for,
             on_wait=lambda ro, dl: waits.append((ro, dl)),
-            wake_decision={"selected_todo": {"todo_id": "todo_other"}},
+            wake_decision={"selected_todo": {"todo_id": nominated}},
             index=SimpleNamespace(
-                attempt_count=consecutive_waits,
+                attempt_count=count,
                 prior_progress=lambda *_a: {},
                 has_later_attempt=lambda *_a: False,
                 missing_attempt_is_gap=lambda *_a: False,
@@ -993,17 +991,48 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         )
         return op, rechecked, waits
 
-    # 2 consecutive waits before 300s cooldown: schedules retry deadline without immediate recheck.
-    op_early, re_early, waits_early = _run_case(2, recent_stop)
-    assert op_early is None and re_early == []
-    assert len(waits_early) == 1 and isinstance(waits_early[0][1], int)
+    for count, delay in [(2, 300_000), (3, 600_000), (4, 1_200_000)]:
+        for nomination in ("todo_other", "todo_a"):
+            assert run(count, delay - 1, nominated=nomination) == (None, [], [(False, end_ms + delay)])
+            op, checks, waits = run(count, delay, nominated=nomination)
+            assert op == f"advancement.{'a' * 40}.progress.{count}" and not waits
+            assert checks == ([] if nomination == "todo_a" else ["todo_a"])
+    for nomination in ("todo_other", "todo_a"):
+        assert run(5, 3_600_000, nominated=nomination) == (None, [], [(False, None)])
+    assert run(5, 0, reset=True)[1] == ["todo_a"]
+    assert run(5, 0, steer=True, nominated="todo_a")[0].endswith(".progress.5")
 
-    # 2 consecutive waits after 300s cooldown: rechecks and reopens progress.2!
-    op_due, re_due, _ = _run_case(2, aged_stop)
-    assert op_due == f"advancement.{'a' * 40}.progress.2"
-    assert re_due == ["todo_a"]
 
-    # 5 consecutive waits: bounded cap stops automatic recheck even after cooldown.
-    op_cap, re_cap, waits_cap = _run_case(5, aged_stop)
-    assert op_cap is None and re_cap == []
-    assert waits_cap == [(False, None)]
+def test_quota_recovery_distinguishes_partial_observation_from_uncertain_effects():
+    admit, base, _, session, goal, request, prior, native = _unbound_choice_fixture(
+        suffix=".quota-retry.1", error_code="quota_exhausted", local_hook_write=True,
+    )
+    hook = native["turn_start_capability_hook_dispatch"]["results"][0]
+    hook.update(status="partial", error_code="dependency_observation_unavailable", agent_read_required=False)
+    hook["readback"].update(degraded=True, results=[{"private": "omit"}])
+
+    now_ms = int(datetime(2026, 12, 25, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def retry(**changes):
+        event = managed_retry._retry_result(native)
+        row = event["turn_start_capability_hook_dispatch"]["results"][0]
+        assert "results" not in row["readback"] and "error_code" not in row
+        row.update(changes)
+        return admit("collaboration.session.managed_turn.admit", {
+            "session": session, "goal": goal, "goal_active": True, "queued_turn_count": 0, "request": request,
+            "continuation_retry": {
+                "quota_recovery": True, "prior": {**prior, "response": {"native_loopx": event}},
+                "journal": "absent", "now_ms": now_ms,
+                "selection_event": event, "selection_quota_exhausted": True,
+            },
+        })
+
+    assert retry()["retry_operation"] == f"{base}.quota-retry.2"
+    for change in (
+        {"agent_read_required": True}, {"agent_read_required": None}, {"status": "failed"},
+        {"has_error": False}, {"external_writes_performed": True},
+    ):
+        assert retry(**change)["retry_allowed"] is False
+    for key, value in (("degraded", None), ("ok", False), ("state_written", False), ("todo_write_performed", True)):
+        with patch.dict(hook["readback"], {key: value}):
+            assert retry()["retry_allowed"] is False

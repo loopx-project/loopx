@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import { sizeLabel } from '../files';
 import { downloadBlob, prepareImage, type PreparedImage } from '../images';
 import {
-  MAX_STEWARD_IMAGES, MAX_STEWARD_UPLOADS, MAX_STEWARD_UPLOAD_BYTES,
+  MAX_STEWARD_IMAGES, MAX_STEWARD_IMAGE_TOTAL_BYTES, MAX_STEWARD_UPLOADS, MAX_STEWARD_UPLOAD_BYTES,
   proxyPathOfCorePath, uploadStewardFile, type ChatUpload,
 } from '../loopx/manager';
 import { IconClose, IconFile, IconRefresh } from './icons';
@@ -86,7 +86,7 @@ export function useStewardAttachments(token: string | undefined) {
         return sum + data.length * 3 / 4 - padding;
       }, 0);
       if (failed) setError(failed.reason instanceof Error ? failed.reason.message : t('images.unreadable'));
-      else if (size > 12 * 1024 * 1024) setError(t('loopx.stewardImagesTooLarge'));
+      else if (size > MAX_STEWARD_IMAGE_TOTAL_BYTES) setError(t('loopx.stewardImagesTooLarge'));
       else return replaceImages(next);
     }
     for (const image of prepared) URL.revokeObjectURL(image.previewUrl);
@@ -167,7 +167,7 @@ export function useStewardAttachments(token: string | undefined) {
       const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
       return sum + data.length * 3 / 4 - padding;
     }, 0);
-    if (size > 12 * 1024 * 1024) {
+    if (size > MAX_STEWARD_IMAGE_TOTAL_BYTES) {
       setError(t('loopx.stewardImagesTooLarge'));
       return { accepted: [], droppedCount: fresh.length, rejectedUrls: fresh.map(img => img.previewUrl), overBudget: true };
     }

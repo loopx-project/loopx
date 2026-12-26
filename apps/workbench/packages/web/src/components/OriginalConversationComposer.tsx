@@ -32,6 +32,8 @@ import {
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import {
+  MAX_STEWARD_IMAGES,
+  MAX_STEWARD_IMAGE_TOTAL_BYTES,
   streamManagerEvents,
   type ChatImage,
   type ManagerActiveTurn,
@@ -133,8 +135,8 @@ export async function imageKey(images: ChatImage[]): Promise<string | undefined>
 
 type DraftChatImage = ChatImage & { id: string };
 
-const MAX_ORIGINAL_IMAGES = 4;
-const MAX_ORIGINAL_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_ORIGINAL_IMAGES = MAX_STEWARD_IMAGES;
+const MAX_ORIGINAL_IMAGE_BYTES = MAX_STEWARD_IMAGE_TOTAL_BYTES;
 
 function stripChatImageIds(entries: readonly DraftChatImage[]): ChatImage[] {
   return entries.map(({ name, data_url }) => ({ name, data_url }));
@@ -944,11 +946,11 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
           >
             {close => <div className="composer-menu-list">
               {imagesEnabled && <button type="button" role="menuitem" className="pop-item"
-                disabled={!canPick || images.length >= 4}
+                disabled={!canPick || images.length >= MAX_STEWARD_IMAGES}
                 onClick={() => { close(); picker.current?.click(); }}>
                 <span className="pop-item-icon"><IconImage size={18} /></span>
                 <span className="pop-item-text"><span className="pop-item-label">{t('loopx.original.addImage')}</span></span>
-                {images.length > 0 && <small className="original-menu-count">{images.length}/4</small>}
+                {images.length > 0 && <small className="original-menu-count">{images.length}/{MAX_STEWARD_IMAGES}</small>}
               </button>}
               {imagesEnabled && toolsMenu && <div className="pop-divider" />}
               {typeof toolsMenu === 'function' ? toolsMenu(close) : toolsMenu}

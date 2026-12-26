@@ -199,6 +199,7 @@ const restartPrior = {{
   first_event_at: "2026-12-25T06:22:43.200000Z",
   completed_at: "2026-12-25T08:17:58.000000Z",
   error_code: "server_restarted",
+  interrupt_requested: false,
   has_error: true,
   response: null,
 }};
@@ -229,39 +230,24 @@ const unresolvedInspection = {{
 const nowReady = Date.parse("2026-12-25T08:20:00.000Z");
 const nowEarly = Date.parse("2026-12-25T08:18:10.000Z");
 
-const restartReady = admitManagedSessionTurn({{
+const restart = (patch = {{}}) => admitManagedSessionTurn({{
   session, goal, goal_active: true, request, queued_turn_count: 0,
   continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: unresolvedInspection,
-    now_ms: nowReady,
+    quota_recovery: true, prior: restartPrior, journal: "present",
+    inspection: unresolvedInspection, now_ms: nowReady, ...patch,
   }},
 }});
-const restartEarly = admitManagedSessionTurn({{
-  session, goal, goal_active: true, request, queued_turn_count: 0,
-  continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: unresolvedInspection,
-    now_ms: nowEarly,
-  }},
-}});
-const restartUnsafeJournal = admitManagedSessionTurn({{
-  session, goal, goal_active: true, request, queued_turn_count: 0,
-  continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: {{ ...unresolvedInspection, completed_phases: ["host_execute"] }},
-    now_ms: nowReady,
-  }},
-}});
+const restartReady = restart();
+const restartEarly = restart({{now_ms: nowEarly}});
+const unsafeRestarts = [
+  {{inspection: {{...unresolvedInspection, completed_phases: ["host_execute"]}}}},
+  {{inspection: {{...unresolvedInspection, owner_matches: false}}}},
+  {{inspection: {{...unresolvedInspection, turn_key_matches: false}}}},
+  {{inspection: {{...unresolvedInspection, goal_matches: false}}}},
+  {{inspection: null}},
+  {{journal: "absent"}},
+  {{prior: {{...restartPrior, interrupt_requested: true}}}},
+].map(restart);
 
 const prehostPrior = {{
   ...restartPrior,
@@ -386,7 +372,7 @@ const unspentWithoutPhaseRejected = recoverableProgress(session, request, actor,
 console.log(JSON.stringify({{
   restartReady,
   restartEarly,
-  restartUnsafeJournal,
+  unsafeRestarts,
   prehostReady,
   prehostRejectsQuota,
   noSpendCommittedOk,
@@ -397,7 +383,7 @@ console.log(JSON.stringify({{
     assert out["restartReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["restartEarly"]["retry_allowed"] is False
     assert isinstance(out["restartEarly"].get("next_eligible_at_ms"), int)
-    assert out["restartUnsafeJournal"] == {"retry_allowed": False}
+    assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 7
     assert out["prehostReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["prehostRejectsQuota"] == {"retry_allowed": False}
     assert out["noSpendCommittedOk"] == {}
@@ -972,6 +958,9 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
     excl_w_wake, _ = _check_held(wait_turn, owner_wake=True)
     assert excl_w_wake == set()
 
+    wait_turn["response"]["native_loopx"]["turn_start_capability_hook_dispatch"] = {"uncertain_local_effects": True}
+    assert _check_held(wait_turn, owner_wake=True)[0] == {"todo_coarse"}
+
     quota_turn = _make_choice_turn("failed", "host_failure", error_code="quota_exhausted")
     excl_q_wake, _ = _check_held(quota_turn, owner_wake=True)
     assert excl_q_wake == {"todo_coarse"}
@@ -1147,7 +1136,7 @@ def test_phase5b_closed_task_window_accepts_user_action_required_stop(monkeypatc
     step = resolve_validated_progress_continuation_step(
         prior_executions=[exec_1, exec_2],
         lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": todo_id},
-        on_stop=lambda r: stopped_receipts.append(r),
+        on_stop=lambda r, retry: stopped_receipts.append(r),
         stop_observation=proof_2,
         closed_windows={turn_key_1: proof_1},
     )
@@ -1169,22 +1158,10 @@ def test_phase5b_closed_task_window_accepts_user_action_required_stop(monkeypatc
     assert called == [True]
 
 
-def test_phase5b_agy_oar_idle_timeout_and_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Managed agy-cli OAR enforces default idle timeout and rotates bloated or stream-stalled threads."""
+def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep rotation tied to transcript and terminal failure evidence."""
     from unittest.mock import Mock
-    from loopx.chat.oar_chat_adapter import (
-        DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS,
-        managed_oar_antigravity_idle_timeout_seconds,
-        should_rotate_bloated_agy_oar_thread as _should_rotate_bloated_agy_oar_thread,
-    )
-
-    monkeypatch.delenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", raising=False)
-    assert managed_oar_antigravity_idle_timeout_seconds(None) == DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS
-    assert managed_oar_antigravity_idle_timeout_seconds(90.0) == 90.0
-    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "0")
-    assert managed_oar_antigravity_idle_timeout_seconds(None) is None
-    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "180")
-    assert managed_oar_antigravity_idle_timeout_seconds(None) == 180.0
+    from loopx.chat.oar_chat_adapter import should_rotate_bloated_agy_oar_thread as _should_rotate_bloated_agy_oar_thread
 
     brain_root = tmp_path / "brain"
     tid = "thread-agy-001"
