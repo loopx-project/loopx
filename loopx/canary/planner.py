@@ -403,6 +403,7 @@ def _select_catalog_profiles(
 def _select_domain_profiles(
     profiles: list[Mapping[str, object]],
     *,
+    changed_files: list[str],
     selector_blob: str,
     requested_catalog_profiles: set[str],
     requested_domain_profiles: set[str],
@@ -410,8 +411,13 @@ def _select_domain_profiles(
     max_profile_checks: int,
 ) -> list[dict[str, object]]:
     selected: list[dict[str, object]] = []
+    # Match repository paths separately from free-text hints and surface names.
+    paths = {path.removeprefix("./") for path in changed_files}
     for profile in profiles:
         reasons = _domain_selection_reasons(profile, selector_blob)
+        for path in string_list(profile, "trigger_paths"):
+            if path in paths:
+                reasons.append(f"changed file matches `{path}`")
         if (
             requested_domain_profiles
             and slug(str(profile.get("id") or "")) not in requested_domain_profiles
@@ -471,6 +477,7 @@ def build_catalog_canary_plan(
     )
     selected_domain_profiles = _select_domain_profiles(
         mapping_list(packet, "domain_profiles"),
+        changed_files=changed_files,
         selector_blob=selector_blob,
         requested_catalog_profiles=requested_catalog_profiles,
         requested_domain_profiles=requested_domain_profiles,

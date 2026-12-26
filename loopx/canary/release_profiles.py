@@ -3,6 +3,21 @@ from __future__ import annotations
 from typing import Any
 
 
+RELEASE_VERSION_PROFILE: dict[str, Any] = {
+    "id": "release-version-contract",
+    "title": "Package version consistency",
+    "purpose": "Check the distribution and runtime versions against the release manifest.",
+    "trigger_paths": ("pyproject.toml", "loopx/__init__.py"),
+    "checks": [
+        {
+            "command": "python3 examples/release/release-version-contract-smoke.py",
+            "tier": "default",
+            "reason": "guards package metadata, the runtime version, and the derived release tag",
+        },
+    ],
+}
+
+
 RELEASE_PROMOTION_PROFILE: dict[str, Any] = {
     "id": "release-promotion",
     "title": "Release promotion readiness",
