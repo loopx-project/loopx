@@ -1315,7 +1315,13 @@ export async function configureManagedContinuation(
   target: OriginalConversation,
   token: string | undefined,
   signal: AbortSignal,
-  opts: { continueGoal: boolean; replyRoute?: string | null; replyRoutes?: string[]; initialStamp?: string },
+  opts: {
+    continueGoal: boolean;
+    replyRoute?: string | null;
+    replyRoutes?: string[];
+    initialStamp?: string;
+    ownerWake?: boolean;
+  },
 ): Promise<ManagedTurnControlState> {
   const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn`;
   const routes = normalizeRouteList(opts.replyRoute, opts.replyRoutes);
@@ -1334,6 +1340,9 @@ export async function configureManagedContinuation(
     agent_id: target.agentId,
     continue_goal: opts.continueGoal,
   };
+  if (opts.ownerWake && opts.continueGoal) {
+    primaryBody.owner_wake = true;
+  }
   if (opts.initialStamp !== undefined) {
     if (!opts.continueGoal || !opts.initialStamp.trim() || opts.initialStamp !== target.updatedAt || routes.length) {
       throw new ManagedDirectoryChanged();
@@ -1347,13 +1356,14 @@ export async function configureManagedContinuation(
   }
 
   let res = await post(primaryBody);
-  // Gracefully fall back to singular reply_route when talking to a pre-#10631 Core server.
-  if (res.status === 409 && opts.continueGoal && routes.length > 1) {
-    res = await post({
+  // Gracefully fall back for older Core servers that reject owner_wake or plural reply_routes.
+  if (res.status === 409 && opts.continueGoal && (opts.ownerWake || routes.length > 1)) {
+    const fallbackBody: Record<string, unknown> = {
       agent_id: target.agentId,
       continue_goal: true,
-      reply_route: routes[0],
-    });
+    };
+    if (routes.length > 0) fallbackBody.reply_route = routes[0];
+    res = await post(fallbackBody);
   }
   const payload: unknown = await res.json().catch(() => null);
   // Preserve an explicit refusal even if the body was truncated. Only an
@@ -1375,6 +1385,42 @@ export async function configureManagedContinuation(
     continueGoal: payload.continue_goal === true,
     replyRoute: savedRoutes[0] ?? null,
     replyRoutes: savedRoutes,
+  };
+}
+
+/** Thin owner_wake trigger: clear backoff hints and schedule one Core-governed continuation wake. */
+export async function wakeManagedSession(
+  target: OriginalConversation,
+  token: string | undefined,
+  signal: AbortSignal,
+): Promise<{ ok: true; sessionId: string; agentId: string; ownerWake: true }> {
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn`;
+  const endpoint = loopxApiPath(path);
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${token ?? ''}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      agent_id: target.agentId,
+      owner_wake: true,
+    }),
+  });
+  const payload: unknown = await res.json().catch(() => null);
+  if (!res.ok || !object(payload) || payload.ok !== true || payload.owner_wake !== true
+    || payload.session_id !== target.sessionId || payload.managed_agent_id !== target.agentId) {
+    if (!res.ok && object(payload) && typeof payload.error === 'string' && payload.error.trim()) {
+      throw new Error(payload.error.trim());
+    }
+    throw new Error('Managed owner_wake trigger failed');
+  }
+  return {
+    ok: true,
+    sessionId: target.sessionId,
+    agentId: target.agentId,
+    ownerWake: true,
   };
 }
 

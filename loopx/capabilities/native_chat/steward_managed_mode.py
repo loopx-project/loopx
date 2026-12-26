@@ -766,11 +766,16 @@ class ManagedSessionTurn:
         reply_route: str | None = None,
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
+        owner_wake: bool = False,
     ) -> dict[str, Any]:
         from ...extensions.managed_delivery import JOINED_CHAT_WILDCARD_ROUTE
 
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
+        if type(owner_wake) is not bool:
+            raise ValueError("owner_wake must be a boolean")
+        if owner_wake and not continue_goal:
+            raise ValueError("owner_wake requires continue_goal=true")
         route_pattern = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 
         def _valid_route(candidate: object) -> bool:
@@ -807,8 +812,9 @@ class ManagedSessionTurn:
                 if not continue_goal or reply_route is not None or reply_routes is not None:
                     raise ValueError("invalid initial continuation request")
                 self._check_initial_launch(session_id, row, if_session_updated_at)
+            was_continuing = row.get("continue_goal") is True
             existing_routes = authorized_continuation_reply_routes(row)
-            if continue_goal and (row.get("continue_goal") is not True or existing_routes != tuple(normalized_routes)):
+            if continue_goal and (not was_continuing or existing_routes != tuple(normalized_routes)):
                 self.admit(self._request(session_id, agent_id, "continuation"))
             self.store.update_session(
                 session_id,
@@ -817,9 +823,16 @@ class ManagedSessionTurn:
                 continuation_reply_route=primary_route,
                 continuation_reply_routes=stored_routes,
             )
+            from .pump_witness import _ensure_dict_cache
             from .steward_monitor_pump import clear_steward_monitor_check_hints
             from .managed_goal_continuation import record_check
             clear_steward_monitor_check_hints(self.controller, session_id)
+            _ensure_dict_cache(self.controller, "_steward_monitor_idle_streak").pop(session_id, None)
+            effective_owner_wake = continue_goal and (owner_wake or was_continuing)
+            if effective_owner_wake:
+                _ensure_dict_cache(self.controller, "_managed_owner_wake_sessions")[session_id] = True
+            elif not continue_goal:
+                _ensure_dict_cache(self.controller, "_managed_owner_wake_sessions").pop(session_id, None)
             record_check(self.controller, session_id, "checking" if continue_goal else "paused")
         if continue_goal and callable(notify := getattr(self.controller, "_steward_monitor_pump_notify", None)):
             notify()
@@ -830,6 +843,38 @@ class ManagedSessionTurn:
             "continue_goal": continue_goal,
             "reply_route": primary_route,
             "reply_routes": list(normalized_routes) if continue_goal else [],
+            **({"owner_wake": True} if effective_owner_wake else {}),
+        }
+
+    def wake(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
+        """Thin owner_wake trigger: clear backoff hints and schedule one Core owner_wake tick."""
+        from .managed_goal_continuation import continuation_status, record_check
+        from .pump_witness import _ensure_dict_cache
+        from .steward_monitor_pump import clear_steward_monitor_check_hints
+
+        with self.controller._session_adapter_lock(session_id):
+            row = self.store.load_session(session_id)
+            if not row or not agent_id or row.get("managed_agent_id") != agent_id:
+                raise ValueError("the original managed Agent Session is required")
+            if row.get("status") == "closed":
+                raise ValueError("the original managed Session is closed")
+            if row.get("continue_goal") is not True:
+                raise ValueError("owner_wake requires an enabled managed continuation")
+            self.admit(self._request(session_id, agent_id, "owner-wake"))
+            clear_steward_monitor_check_hints(self.controller, session_id)
+            _ensure_dict_cache(self.controller, "_steward_monitor_idle_streak").pop(session_id, None)
+            _ensure_dict_cache(self.controller, "_managed_owner_wake_sessions")[session_id] = True
+            record_check(self.controller, session_id, "checking")
+            latest = self.store.load_session(session_id)
+        if callable(notify := getattr(self.controller, "_steward_monitor_pump_notify", None)):
+            notify()
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "managed_agent_id": agent_id,
+            "continue_goal": True,
+            "owner_wake": True,
+            "continuation": continuation_status(self.controller, latest),
         }
 
     def inspect(self, session_id: str, *, agent_id: str | None = None,
@@ -973,9 +1018,15 @@ class ManagedSessionTurn:
                 or self.store.turn_for_client(session_id, "managed." + operation_id)):
             return self.submit(session_id, agent_id=agent_id, operation_id=operation_id)
         request = admit_idle_request(self, session_id, agent_id)
+        from .pump_witness import _ensure_dict_cache
+        from .steward_monitor_pump import clear_steward_monitor_check_hints
+
+        clear_steward_monitor_check_hints(self.controller, session_id)
+        _ensure_dict_cache(self.controller, "_steward_monitor_idle_streak").pop(session_id, None)
+        _ensure_dict_cache(self.controller, "_managed_owner_wake_sessions").pop(session_id, None)
         worker = ManagedSessionTurn(self.controller)
         worker._wake_id = operation_id
-        turn = advance_idle_session(worker, request["actor"])
+        turn = advance_idle_session(worker, request["actor"], owner_wake=True)
         if not turn:
             existing = wake_turn(self.store, session_id, operation_id)
             if existing:

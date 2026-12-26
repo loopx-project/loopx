@@ -87,6 +87,12 @@ def _process_managed_session(
     session_goal_id = str(session["goal_id"])
     goal_fail_key = _failure_key("continuation.session", session_id)
     enrolled = session.get("continue_goal") is True
+    owner_wakes: dict[str, bool] = _ensure_dict_cache(controller, "_managed_owner_wake_sessions")
+    has_owner_wake = bool(enrolled and owner_wakes.get(session_id))
+    if has_owner_wake:
+        cache.pop(key, None)
+        cache.pop(deferred, None)
+        cache.pop(goal_fail_key, None)
     resource = launch_resource(controller.store, session) if enrolled and launching else None
     continuation_only = poll_continuation_only(
         cache, key, deferred, now_mono, DEFAULT_MANAGED_POLL_INTERVAL_SECONDS, enrolled=enrolled,
@@ -141,8 +147,11 @@ def _process_managed_session(
 
         idle_streaks: dict[str, int] = _ensure_dict_cache(controller, "_steward_monitor_idle_streak")
         cache.pop(deferred, None)
+        owner_wake = bool(owner_wakes.pop(session_id, False))
         try:
-            accepted = advance_idle_session(service, request["actor"], cancelled=cancelled)
+            accepted = advance_idle_session(
+                service, request["actor"], cancelled=cancelled, owner_wake=owner_wake,
+            )
             wctx.clear(goal_fail_key)
             if accepted is not None:
                 idle_streaks.pop(session_id, None)
