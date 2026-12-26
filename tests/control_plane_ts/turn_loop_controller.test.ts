@@ -629,7 +629,20 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     operation: "progress_history", executions: [execution], stop_observation,
     budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
   });
-  assert.equal(controllerRequest({operation: "receipt", execution: blocked}).ok, false);
+  // A blocked writeback has a durable identity. Its receipt alone cannot
+  // count as progress or authorize a retry outside the original task window.
+  const checkNoSpendReceipt = (execution: JsonObject) => {
+    const projected = controllerRequest({operation: "receipt", execution});
+    assert.equal(projected.ok, true);
+    assert.equal((projected.value as JsonObject).settlement_effect_id, binding.effect_id);
+    assert.equal((projected.value as JsonObject).turn_key, receipt.turn_key);
+    for (const change of [{quota_slot_spend_count: 1}, {effects: {...bound.effects, quota_spent: true}},
+        {effects: zero}, {scheduler: {completed: false}},
+        {settlement_result: {ok: true, receipts: receipts.slice(0, 1)}}]) {
+      assert.equal(controllerRequest({operation: "receipt", execution: {...execution, ...change}}).ok, false, JSON.stringify(change));
+    }
+  };
+  checkNoSpendReceipt(blocked);
   assert.equal(history(bound).ok, false);
   assert.deepEqual(history(bound, window).value, {requires_window: true});
   assert.deepEqual(history(direct, observed).value, {latest: [controllerRequest({operation: "receipt", execution: direct}).value], exhausted: false});
@@ -648,8 +661,26 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   });
   assert.deepEqual(checkWait(blockedWindow, blocked), [{resume_todo_id: identity.todo_id}]);
   assert.deepEqual(checkWait({...blockedWindow, observed_at_ms: due - 1}, blocked), [{...held, next_eligible_at_ms: due}]);
+  // Bound validated_progress turns can also close as typed_blocked_writeback_no_spend
+  // without quota spend; they close only their own slot and reopen on the next window
+  // without qualifying as paid progress credit.
+  const blockedProgressReceipt = {...noDebit, result_kind: "validated_progress", closeout_kind: "typed_blocked_writeback_no_spend"};
+  const blockedProgress = {...blocked, result_kind: blockedProgressReceipt.result_kind, receipt: blockedProgressReceipt};
+  const blockedProgressWindow = {...window, receipt: blockedProgressReceipt};
+  checkNoSpendReceipt(blockedProgress);
+  assert.equal(history(blockedProgress).ok, false);
+  assert.deepEqual(history(blockedProgress, blockedProgressWindow).value, {requires_window: true});
+  assert.deepEqual(controllerRequest({
+    operation: "progress_history", executions: [blockedProgress, progress],
+    closed_windows: {[receipt.turn_key]: blockedProgressWindow},
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  }).value, {
+    latest: [controllerRequest({operation: "receipt", execution: progress}).value], exhausted: false,
+  });
+  assert.deepEqual(checkWait(blockedProgressWindow, blockedProgress), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...blockedProgressWindow, observed_at_ms: due - 1}, blockedProgress), [{...held, next_eligible_at_ms: due}]);
   for (const patch of [{closeout_kind: "other"}, {commit_eligibility: {...noDebit.commit_eligibility, quota_spend: true}},
-    {lineage: {...identity, todo_id: "other"}}, {result_kind: "validated_progress"}]) {
+    {lineage: {...identity, todo_id: "other"}}, {result_kind: "validated_completion"}]) {
     const altered = {...blockedReceipt, ...patch};
     const run = {...blocked, result_kind: altered.result_kind, receipt: altered};
     const evidence = {...blockedWindow, receipt: altered};
@@ -759,6 +790,26 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     completed_phases: invalid.completed_phases, validation_stage: rejected.validation_stage,
     has_result: false, has_attempted_effect: false, inspection: {...inspection, journal_status: "failed"}};
   assert.deepEqual(checkWait(rejectedProof, rejected), [{resume_todo_id: identity.todo_id}]);
+  // A directly assigned worker has no selector. Its own binding and journal
+  // must qualify both the original slot and a fresh nomination.
+  const {agent_selection: _selector, ...directFailure} = rejected;
+  const directProof = {...rejectedProof, bound_todo: identity.todo_id};
+  assert.deepEqual(history(directFailure, directProof).value, {requires_window: true});
+  assert.deepEqual(checkWait(directProof, directFailure), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...directProof, observed_at_ms: due - 1}, directFailure),
+    [{exclude_todo_id: identity.todo_id, next_eligible_at_ms: due}]);
+  for (const patch of [{automatic: false}, {has_attempted_effect: true}, {has_result: true},
+    {bound_todo: "other"}, {request_instance: "wrong"}, {attempt: 2}, {journal_host: "other"},
+    {inspection: {...directProof.inspection, recorded_effects: {...zero, quota_spent: true}}}]) {
+    const mismatched = {...directProof, ...patch};
+    assert.equal(history(directFailure, mismatched).ok, false);
+    assert.deepEqual(checkWait(mismatched, directFailure), [{}]);
+  }
+  for (const patch of [{replayed: true}, {quota_slot_spend_count: 1}, {validation_stage: "task_postcondition"},
+    {effects: {...zero, scheduler_acknowledged: true}}, {settlement_result: {}}, {turn_start_capability_hook_dispatch: dispatch}]) {
+    assert.equal(history({...directFailure, ...patch}, directProof).ok, false);
+    assert.deepEqual(checkWait(directProof, {...directFailure, ...patch}), [{}]);
+  }
   for (const bad of [{observed_at_ms: due - 1}, {attempt: 2}, {automatic: false}, {has_result: true},
     {has_attempted_effect: true}, {validation_stage: "task_postcondition"}, {task_validation: {}},
     {host_failure: hostFailure}, {request_instance: "wrong"}, {journal_host: "another"},

@@ -30,7 +30,7 @@ from loopx.control_plane.runtime import status_projection_cache as status_cache_
 from loopx.control_plane.runtime import time as runtime_time_read_model  # noqa: E402
 from loopx.control_plane.scheduler import time as scheduler_time_read_model  # noqa: E402
 from loopx.control_plane.todos import active_state_todo_parser as active_state_todo_parser_read_model  # noqa: E402
-from loopx.control_plane.todos import projection as todo_projection_read_model  # noqa: E402
+from loopx.control_plane.todos import todo_semantics as todo_projection_read_model  # noqa: E402
 from loopx.control_plane.todos.contract import (  # noqa: E402
     TODO_TASK_CLASS_ADVANCEMENT,
     TODO_TASK_CLASS_MONITOR,

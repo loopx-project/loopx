@@ -167,7 +167,7 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
                 # Piggyback on the existing census. Never block control traffic on
                 # external delivery, or start another scheduler on a retired worker.
                 if turns and (inbox is None or not inbox.is_alive()) and time.monotonic() >= next_poll:
-                    from ..capabilities.native_chat.managed_session_poll import poll_retiring_inbox
+                    from ..managed_runtime.session_poll import poll_retiring_inbox
 
                     inbox = threading.Thread(
                         target=poll_retiring_inbox, args=(controller, turns, observations), daemon=True,

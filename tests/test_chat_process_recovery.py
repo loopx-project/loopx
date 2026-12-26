@@ -498,3 +498,126 @@ def test_partial_terminalization_finishes_on_the_next_read(ordinary, monkeypatch
         server.server_close()
         serving.join(2)
         runtime.close()
+
+
+def _hold_execution_lock(lock_path_str: str, ready: object) -> None:
+    from loopx.file_lock import exclusive_file_lock
+
+    with exclusive_file_lock(
+        Path(lock_path_str),
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+        policy="single_flight",
+        timeout_seconds=5.0,
+    ):
+        ready.set()  # type: ignore[attr-defined]
+        time.sleep(60)
+
+
+def _create_managed_running_orphan(
+    store: ChatSessionStore, *, workspace: Path, agent_id: str, client_turn_id: str,
+) -> tuple[str, str]:
+    session = store.create_session(
+        goal_id="goal-orphan-recovery",
+        agent_id="codex-app",
+        adapter_kind="codex-app-server",
+        upstream_thread_id=f"thread-{agent_id}",
+        channel_id=f"agent.{agent_id}",
+        managed_agent_id=agent_id,
+        managed_workspace_path=str(workspace.resolve()),
+    )
+    store.update_session(session["session_id"], continue_goal=True)
+    turn, created = store.create_turn(
+        session["session_id"],
+        message="Advance the currently admitted native LoopX work.",
+        origin="native_loopx",
+        client_turn_id=client_turn_id,
+    )
+    assert created
+    tid = str(turn["turn_id"])
+    store.update_turn(session["session_id"], tid, status="running", upstream_turn_id=f"up-{agent_id}")
+    store.update_session(session["session_id"], status="busy", active_turn_id=tid)
+    return str(session["session_id"]), tid
+
+
+def test_managed_orphan_dead_pid_recovered_on_startup_and_idle_poll_without_touching_live_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.managed_runtime import session_poll
+
+    store = ChatSessionStore(tmp_path / "chat")
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    monkeypatch.setattr(session_poll, "reconcile_inbox", lambda *_a, **_kw: None)
+
+    sid_poll, tid_poll = _create_managed_running_orphan(store, workspace=tmp_path, agent_id="worker-poll", client_turn_id="c-poll")
+    sid_boot, tid_boot = _create_managed_running_orphan(store, workspace=tmp_path, agent_id="worker-boot", client_turn_id="c-boot")
+    sid_live, tid_live = _create_managed_running_orphan(store, workspace=tmp_path, agent_id="worker-live", client_turn_id="c-live")
+
+    ctx = multiprocessing.get_context("spawn")
+    children: list[multiprocessing.Process] = []
+    try:
+        for sid, tid in ((sid_poll, tid_poll), (sid_boot, tid_boot), (sid_live, tid_live)):
+            ready = ctx.Event()
+            lock_path = store.turn_execution_lock_path(sid, tid)
+            proc = ctx.Process(target=_hold_execution_lock, args=(str(lock_path), ready))
+            proc.start()
+            children.append(proc)
+            assert ready.wait(10)
+
+        # While all PIDs are alive, neither startup sweep nor idle_for_poll touches any running turn.
+        assert runtime.recover_dead_execution_turns() == 0
+        for sid, tid in ((sid_poll, tid_poll), (sid_boot, tid_boot), (sid_live, tid_live)):
+            sess = store.load_session(sid)
+            assert sess is not None and sess["active_turn_id"] == tid
+            assert session_poll.idle_for_poll(runtime, sess, {}) is False
+            assert store.load_turn(sid, tid)["status"] == "running"
+
+        # Kill only the poll and boot workers; keep sid_live alive.
+        for proc in children[:2]:
+            proc.kill()
+            proc.join(5)
+
+        # 1) idle_for_poll recovers the dead-PID orphan and immediately yields idle=True.
+        poll_sess = store.load_session(sid_poll)
+        assert poll_sess is not None
+        assert session_poll.idle_for_poll(runtime, poll_sess, {}) is True
+        poll_after = store.load_session(sid_poll)
+        poll_turn = store.load_turn(sid_poll, tid_poll)
+        assert poll_after is not None and poll_after["active_turn_id"] is None and poll_after["status"] == "ready"
+        assert poll_turn is not None and poll_turn["status"] == "failed" and poll_turn["error_code"] == "server_restarted"
+
+        # 2) Startup sweep recovers sid_boot while leaving sid_live untouched.
+        assert runtime.recover_dead_execution_turns() == 1
+        boot_after = store.load_session(sid_boot)
+        boot_turn = store.load_turn(sid_boot, tid_boot)
+        assert boot_after is not None and boot_after["active_turn_id"] is None and boot_after["status"] == "ready"
+        assert boot_turn is not None and boot_turn["status"] == "failed" and boot_turn["error_code"] == "server_restarted"
+
+        live_after = store.load_session(sid_live)
+        live_turn = store.load_turn(sid_live, tid_live)
+        assert live_after is not None and live_after["active_turn_id"] == tid_live and live_after["status"] == "busy"
+        assert live_turn is not None and live_turn["status"] == "running"
+    finally:
+        for proc in children:
+            if proc.is_alive():
+                proc.kill()
+            proc.join(5)
+        runtime.close()
+
+
+def test_event_compaction_preserves_unstarted_failed_monitor_turn_phases() -> None:
+    from loopx.chat.event_cache import _preserve_native_preparation
+
+    failed_monitor = {
+        "status": "failed",
+        "origin": "native_loopx",
+        "response": None,
+        "upstream_turn_id": None,
+        "delta_count": 0,
+        "loopx_request": {"operation": "native_turn", "work_kind": "monitor"},
+    }
+    assert _preserve_native_preparation(failed_monitor) is True
+    assert _preserve_native_preparation({**failed_monitor, "status": "completed"}) is False
+    assert _preserve_native_preparation({**failed_monitor, "delta_count": 1}) is False
+    assert _preserve_native_preparation({**failed_monitor, "upstream_turn_id": "up-1"}) is False
+    assert _preserve_native_preparation({**failed_monitor, "loopx_request": {"work_kind": "native_turn"}}) is False

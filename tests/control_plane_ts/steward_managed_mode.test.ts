@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {admitStewardManagedTurn, bindStewardManagedActor, observeStewardNativeExecutor, planStewardManagedMode,
-  planStewardMonitor, observeStewardPortfolio,
-  observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+  planStewardMonitor, observeStewardPortfolio} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_signal_monitor.ts";
 import {planConversationBinding} from "../../loopx/control_plane/collaboration/conversation_binding.ts";
 
 interface ScopedRepositoryItem {
@@ -117,6 +117,7 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
   assert.equal(admitStewardManagedTurn(input).observation_only, true);
   for (const recoverableError of [
     "the portfolio scope changed after observation",
+    "the selected App identity could not be verified",
     "TypeScript Effect runtime returned no verifiable response for collaboration.steward.managed_turn.admit (request budget 10s); the operation may have committed. Read its exact durable receipt before any retry",
     "TypeScript Effect runtime did not connect for collaboration.steward.managed_turn.admit within 2.0s",
   ]) {
@@ -130,6 +131,45 @@ test("signal-unavailable custom monitors admit exactly one zero-effect recovery 
       }).observation_only,
       true,
     );
+  }
+
+  // Legacy terminal monitor turns whose replay-only agent.phase was compacted away
+  // remain recoverable when event_compaction_revision (including 19-digit Python
+  // st_mtime_ns > Number.MAX_SAFE_INTEGER) and exact zero-effect events hold.
+  const nanosecondMtime = 1700000000123456789;
+  assert.equal(Number.isSafeInteger(nanosecondMtime), false);
+  const compactedOriginal = {
+    ...original,
+    error: "the selected App identity could not be verified",
+    event_compaction_revision: [123456789, 4096, nanosecondMtime],
+  };
+  const compactedBasis = {
+    ...basis,
+    original: compactedOriginal,
+    phases: [],
+    event_kinds: ["turn.queued", "manager.context", "turn.failed"],
+  };
+  assert.equal(
+    admitStewardManagedTurn({...input, monitor_restart_basis: compactedBasis}).observation_only,
+    true,
+  );
+  for (const badCompacted of [
+    {original: {...original, error: "the selected App identity could not be verified"}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, -1]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, 1.5]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, Number.NaN]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, Number.POSITIVE_INFINITY]}},
+    {original: {...compactedOriginal, event_compaction_revision: [1, 2, "1700000000123456789"]}},
+    {event_kinds: ["turn.queued", "manager.context", "agent.phase", "turn.failed"]},
+    {event_kinds: ["turn.queued", "turn.failed"]},
+    {contexts: [{schema_version: "wrong_schema"}]},
+    {poll_absent: false},
+  ]) {
+    assert.throws(() => admitStewardManagedTurn({
+      ...input,
+      monitor_restart_basis: {...compactedBasis, ...badCompacted},
+    }));
   }
 
   for (const changed of [

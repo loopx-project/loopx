@@ -13,7 +13,7 @@ from loopx.capabilities.manager_context import _root
 from loopx.control_plane.collaboration import goal_instance_scope, inbox, peer_mailbox, peers
 from loopx.control_plane.effect_runtime import EffectRuntimeIOError
 from loopx.control_plane.goals.source_session_registry_state import guard_path
-from loopx.file_lock import try_exclusive_file_lock
+from loopx.file_lock import LockAcquireTimeoutError, try_exclusive_file_lock
 
 
 def _write_registry(path: Path, instance_id: str) -> None:
@@ -130,3 +130,56 @@ def test_peer_request_keeps_normal_wait_outside_retry_scope(tmp_path: Path) -> N
     finally:
         release.set()
         thread.join()
+
+
+def test_retry_mailbox_operation_retries_lock_timeout_only_before_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = tmp_path / "registry.json"
+    _write_registry(registry, "ginst_" + "c" * 32)
+    waits: list[float] = []
+    seen_timeouts: list[float | None] = []
+    monkeypatch.setattr(goal_instance_scope, "_sleep", waits.append)
+
+    real_scope = goal_instance_scope.collaboration_goal_scope
+    scope_attempts = 0
+
+    def flaky_scope(*args, **kwargs):
+        nonlocal scope_attempts
+        scope_attempts += 1
+        seen_timeouts.append(kwargs.get("timeout_seconds"))
+        if scope_attempts < 3:
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="none")
+        return real_scope(*args, **kwargs)
+
+    monkeypatch.setattr(goal_instance_scope, "collaboration_goal_scope", flaky_scope)
+    op_calls = 0
+
+    def op(scope: goal_instance_scope.CollaborationGoalScope) -> str:
+        nonlocal op_calls
+        op_calls += 1
+        return scope.current_goal_ref["goal_instance_id"]
+
+    assert (
+        goal_instance_scope.retry_mailbox_operation(
+            op, registry, goal_id="g1", agents=("worker",), caller_goal_ref=None,
+        )
+        == "ginst_" + "c" * 32
+    )
+    assert scope_attempts == 3 and op_calls == 1 and len(waits) == 2
+    assert all(timeout == goal_instance_scope._MAILBOX_LOCK_TIMEOUT_SECONDS for timeout in seen_timeouts)
+
+    # LockAcquireTimeoutError raised inside operation() itself must NOT be blindly retried.
+    monkeypatch.setattr(goal_instance_scope, "collaboration_goal_scope", real_scope)
+    inner_calls = 0
+
+    def inner_timeout(_scope: goal_instance_scope.CollaborationGoalScope) -> str:
+        nonlocal inner_calls
+        inner_calls += 1
+        raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="none")
+
+    with pytest.raises(LockAcquireTimeoutError):
+        goal_instance_scope.retry_mailbox_operation(
+            inner_timeout, registry, goal_id="g1", agents=("worker",), caller_goal_ref=None,
+        )
+    assert inner_calls == 1

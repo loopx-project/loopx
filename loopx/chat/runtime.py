@@ -25,14 +25,14 @@ from .manager import (
     manager_session_quota_route as manager_session_quota_route,
 )
 from .coordination import PROJECT_COORDINATION_GUIDANCE, apply_context_handoff
-from .session_open import ChatSessionLifecycleMixin
+from .session_open import ChatSessionLifecycleMixin, rotated_thread_history_changes
 from ..capabilities.native_chat import codex_context, project_context as project_context_policy
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter as CodexAppServerAdapter,
     start_attachment_turn,
 )
 from ..capabilities.native_chat.session_queue import notify_steward_lane_waiters
-from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
+from ..managed_runtime import require_managed_agent_session
 from ..capabilities.native_chat.turn_release import (
     QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
@@ -338,7 +338,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         return load_effective_steward_executor_defaults(self.store.root.parent)
 
     def capabilities(self) -> list[dict[str, Any]]:
-        from ..capabilities.native_chat.steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+        from ..managed_runtime import MANAGED_SESSION_EXECUTOR_HOSTS
 
         builtins = builtin_chat_endpoints(
             codex_bin=self.codex_bin,
@@ -954,6 +954,36 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                                        "runtime_error": WORKER_EXITED_MESSAGE},  # Legacy exact record.
                 )
 
+    def recover_dead_execution_turns(self) -> int:
+        """Sweep orphan active turns whose local `.execution.lock` belongs to a dead PID.
+
+        Live workers, missing locks, and foreign-machine holders are left untouched.
+        """
+        recovered = 0
+        try:
+            sessions = list(self.store.list_sessions())
+        except (OSError, ValueError):
+            return 0
+        for session in sessions:
+            if not isinstance(session, Mapping) or session.get("status") == "closed":
+                continue
+            session_id = session.get("session_id")
+            active_turn_id = session.get("active_turn_id")
+            if not isinstance(session_id, str) or not session_id or not isinstance(active_turn_id, str) or not active_turn_id:
+                continue
+            try:
+                lock_path = self.store.turn_execution_lock_path(session_id, active_turn_id)
+                state, observed = lock_holder_liveness(lock_path)
+                if state != LOCK_HOLDER_DEAD or not lock_holder_matches_local_machine(observed):
+                    continue
+                self.recover_exited_turn(session_id, active_turn_id)
+                refreshed = self.store.load_session(session_id)
+                if refreshed is not None and not refreshed.get("active_turn_id"):
+                    recovered += 1
+            except (OSError, ValueError, KeyError, RuntimeError):
+                continue
+        return recovered
+
     def _run_turn(
         self,
         *,
@@ -1227,7 +1257,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 return
             handoff_allowed: Callable[[], bool] | None = None
             if instruction:
-                from ..capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+                from ..managed_runtime import ManagedSessionTurn
                 response = ManagedSessionTurn(self).execute_instruction(
                     current_turn, session, adapter, event_sink, admitted["instruction_policy"])
             elif native_loopx:
@@ -1346,7 +1376,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         if upload_block:
                             message = f"{message}\n\n{upload_block}" if message else upload_block
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
-                        from ..capabilities.native_chat.managed_handoff import delivered_context, previous_context
+                        from ..managed_runtime import delivered_context, previous_context
 
                         message = previous_context(self.store, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
@@ -1402,16 +1432,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             current_session = self.store.load_session(session_id) or {}
             previous_thread_id = str(current_session.get("upstream_thread_id") or "")
             if adapter.upstream_thread_id != previous_thread_id:
-                if previous_thread_id and current_session.get("adapter_kind") == "antigravity_ls":
-                    history = [
-                        *(current_session.get("upstream_context_history") or []),
-                        {
-                            "thread_id": previous_thread_id,
-                            "manager_context_version": current_session.get("manager_context_version"),
-                        },
-                    ]
+                if previous_thread_id and adapter.upstream_thread_id and current_session.get("adapter_kind") == "antigravity_ls":
                     self.store.update_session(
-                        session_id, upstream_thread_id=adapter.upstream_thread_id, upstream_context_history=history,
+                        session_id, **rotated_thread_history_changes(current_session, adapter.upstream_thread_id),
                     )
                 else:
                     self.store.update_session(session_id, upstream_thread_id=adapter.upstream_thread_id)
@@ -1444,7 +1467,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             )
             if current_session.get("continue_goal") is True:
                 if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
-                    from ..capabilities.native_chat.steward_monitor_pump import wake_managed_continuation
+                    from ..managed_runtime import wake_managed_continuation
                     from ..capabilities.native_chat.steward_turn_common import monitor_controller_for
                     wake_managed_continuation(monitor_controller_for(self), session_id, finalized)
                 try:

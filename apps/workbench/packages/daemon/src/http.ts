@@ -644,7 +644,21 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method !== 'POST') throw new HttpError(405, 'method not allowed');
       const goalDraft = deps.loopGoalDraft ?? manager.loopGoalDraft;
       if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
-      return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
+      const body = await readJson(req);
+      // A browser cancel / dropped connection aborts the in-flight model call; a finished response does not.
+      const abort = new AbortController();
+      res.on('close', () => { if (!res.writableFinished) abort.abort(); });
+      // The connection can already be gone between readJson resolving and attaching the listener.
+      // Note: `req.destroyed` is NOT usable here — Node auto-destroys the IncomingMessage once the
+      // body stream is fully consumed, even while the keep-alive socket and `res` stay healthy.
+      // Check the response and the underlying socket for the real client-gone condition.
+      if (res.destroyed || req.socket?.destroyed) abort.abort();
+      try {
+        return sendJson(res, 200, await goalDraft.draft(body, abort.signal));
+      } catch (error) {
+        if (abort.signal.aborted || res.destroyed) return; // the caller is gone; nothing to answer
+        throw error;
+      }
     }
 
     // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work

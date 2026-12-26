@@ -9,10 +9,8 @@
  * `reduceConversation` / `reduceTasks` projections across all OAR runtimes.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import type {
   AvailableInstallation,
   Runtime,
@@ -30,6 +28,7 @@ import {
   type PromptRun,
   type SessionView,
   type TaskState,
+  type TurnTextPart,
 } from "@botiverse/oar/observe";
 import type {
   CompactionOutcome,
@@ -201,137 +200,17 @@ interface ManagedSessionEntry {
   activeCodexPrompt?: ReturnType<Session["prompt"]>;
   readonly expectedMaxTokens?: number;
   turnBudgetError: EffectRuntimeRequestError | null;
-  readonly cleanupOverlay?: (() => void) | null;
   readonly persistence: PersistenceHealth;
   activeTurnPersistence: { count: number; seqs: number[] } | null;
 }
 
-// --- Upstream-pending OAR compatibility shims (quarantined for removal) ---
-
 /**
- * Upstream-pending shim: per-request `maxTokens` Cordis patch overlay for DSH.
+ * Per-turn runtime invariant guard for DSH `request/header` drift.
  *
- * Removal trigger: delete `DshMaxTokensOverlay`, `prepareDshMaxTokensOverlay`,
- * `verifyDshMaxTokensOverlayApplied`, and `dshRequestBudgetError` once
- * `@botiverse/oar` publishes native per-session `maxTokens` support on `dshRuntime`
- * (tracked in `botiverse/oar#1341`).
+ * `@botiverse/oar@0.145.0` enforces `SessionOptions.maxTokens` natively at
+ * open/resume time (`botiverse/oar#1341`); this check stays to catch any
+ * mid-turn header drift reported after session creation.
  */
-interface DshMaxTokensOverlay {
-  readonly wrapperCommand: string;
-  readonly appliedPath: string;
-  readonly cleanup: () => void;
-}
-
-function shellQuoteSingle(raw: string): string {
-  return `'${raw.replaceAll("'", "'\\''")}'`;
-}
-
-function prepareDshMaxTokensOverlay(command: string, maxTokens: number): DshMaxTokensOverlay {
-  const dir = mkdtempSync(path.join(tmpdir(), "loopx-oar-dsh-budget-"));
-  const cleanup = (): void => {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup of private temporary overlay directory.
-    }
-  };
-  try {
-    const appliedPath = path.join(dir, "applied.ok");
-    const pluginPath = path.join(dir, "budget-overlay.mjs");
-    const patchPath = path.join(dir, "budget-patch.json");
-    const pluginSource = [
-      'import { writeFileSync } from "node:fs";',
-      'export const name = "loopx-dsh-max-tokens";',
-      "export function apply(ctx, config) {",
-      "  const limit = config?.maxTokens;",
-      '  if (!Number.isSafeInteger(limit) || limit <= 0 || typeof ctx?.on !== "function") {',
-      '    throw new Error("loopx-dsh-max-tokens requires positive safe integer maxTokens and Cordis ctx.on");',
-      "  }",
-      '  ctx.on("agent/request", async (_payload, next) => {',
-      "    const resolved = await next();",
-      "    return { ...resolved, maxTokens: limit };",
-      "  });",
-      '  if (typeof config?.appliedPath === "string" && config.appliedPath.length > 0) {',
-      '    writeFileSync(config.appliedPath, `${String(limit)}\\n`, { mode: 0o600 });',
-      "  }",
-      "}",
-      "",
-    ].join("\n");
-    writeFileSync(pluginPath, pluginSource, { mode: 0o600 });
-    writeFileSync(
-      patchPath,
-      JSON.stringify([
-        {
-          insert: [
-            {
-              id: "loopx-dsh-max-tokens",
-              name: pathToFileURL(pluginPath).href,
-              config: { maxTokens, appliedPath },
-            },
-          ],
-        },
-      ]),
-      { mode: 0o600 },
-    );
-    const wrapperPath = path.join(dir, process.platform === "win32" ? "dsh-wrapper.cmd" : "dsh-wrapper");
-    if (process.platform === "win32") {
-      const helperPath = path.join(dir, "dsh-wrapper.mjs");
-      writeFileSync(
-        helperPath,
-        [
-          'import { spawnSync } from "node:child_process";',
-          `const real = ${JSON.stringify(command)};`,
-          `const patch = ${JSON.stringify(patchPath)};`,
-          "const argv = process.argv.slice(2);",
-          'const args = argv.includes("--profile") ? [...argv, "--patch", patch] : argv;',
-          'const res = spawnSync(real, args, { stdio: "inherit" });',
-          "process.exit(res.status ?? 1);",
-          "",
-        ].join("\n"),
-        { mode: 0o600 },
-      );
-      writeFileSync(
-        wrapperPath,
-        `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`,
-        { mode: 0o700 },
-      );
-    } else {
-      const quotedReal = shellQuoteSingle(command);
-      const quotedPatch = shellQuoteSingle(patchPath);
-      const wrapperSource = [
-        "#!/bin/sh",
-        'for arg in "$@"; do',
-        '  if [ "$arg" = "--profile" ]; then',
-        `    exec ${quotedReal} "$@" --patch ${quotedPatch}`,
-        "  fi",
-        "done",
-        `exec ${quotedReal} "$@"`,
-        "",
-      ].join("\n");
-      writeFileSync(wrapperPath, wrapperSource, { mode: 0o700 });
-    }
-    return { wrapperCommand: wrapperPath, appliedPath, cleanup };
-  } catch (error) {
-    cleanup();
-    throw error;
-  }
-}
-
-function verifyDshMaxTokensOverlayApplied(
-  overlay: DshMaxTokensOverlay,
-  expectedMaxTokens: number,
-): void {
-  const applied =
-    existsSync(overlay.appliedPath) &&
-    readFileSync(overlay.appliedPath, "utf8").trim() === String(expectedMaxTokens);
-  if (!applied) {
-    throw new EffectRuntimeRequestError(
-      "DSH runtime did not apply the requested per-request maxTokens limit",
-      "oar_dsh_output_token_limit_unsupported",
-    );
-  }
-}
-
 function dshRequestBudgetError(record: RawEvent, expectedMaxTokens: number): EffectRuntimeRequestError | null {
   if (record.kind !== "frame" || record.body.type !== "session/event:request/header") return null;
   const native = record.body.native as {
@@ -343,6 +222,17 @@ function dshRequestBudgetError(record: RawEvent, expectedMaxTokens: number): Eff
     `DSH request header reported maxTokens=${String(observed)} instead of requested ${String(expectedMaxTokens)}`,
     "oar_dsh_output_token_limit_unsupported",
   );
+}
+
+function isDshMaxTokensUnsupportedError(error: unknown): boolean {
+  if (error instanceof EffectRuntimeRequestError) {
+    return (
+      error.code === "oar_unsupported_session_option" &&
+      error.message.includes("maxTokens")
+    );
+  }
+  const err = error as { name?: unknown; option?: unknown } | null;
+  return err?.name === "UnsupportedOptionError" && err.option === "maxTokens";
 }
 
 export type RuntimeResolver = (runtimeId: string, clientEnvironment?: OarEnvironment) => Promise<Runtime>;
@@ -872,26 +762,24 @@ function serializeLiveEvent(event: Event): Record<string, unknown> {
 }
 
 /**
- * Upstream-pending shim: extract Codex `final_answer` phase text while ignoring
- * `commentary` items that Codex may label only on `item/completed` after sending
- * unphased deltas.
- *
- * Removal trigger: delete `completedCodexChatAnswer` and the `codexChatAnswer`
- * wire flag once `@botiverse/oar` publishes `PromptRun.textParts` / phase-aware
- * Codex text observation natively (tracked in `botiverse/oar#1342`).
+ * Extract Codex `final_answer` (or unphased) answer text from OAR's public
+ * phase-aware `PromptRun.textParts` (`botiverse/oar#1342`), ignoring
+ * `commentary` messages including phases attached on `item/completed`.
  */
-function completedCodexChatAnswer(record: RawEvent, rootId: string, previous: string | undefined): string | undefined {
-  if (record.kind !== "frame" || record.sessionId !== rootId || record.agentPath.length ||
-      record.body.type !== "item/completed" || !isPlainRecord(record.body.native)) return previous;
-  const item = record.body.native.item;
-  if (!isPlainRecord(item) || item.type !== "agentMessage") return previous;
-  if (item.phase === "commentary") return previous ?? "";
-  if (item.phase != null && item.phase !== "final_answer") return "";
-  if (Array.isArray(item.content)) {
-    return item.content.filter((part) => isPlainRecord(part) && (part.type === "text" || part.type === "outputText"))
-      .map((part) => typeof part.text === "string" ? part.text : "").join("");
+export function codexChatAnswerFromTextParts(
+  textParts: readonly TurnTextPart[],
+): string | undefined {
+  let answer: string | undefined;
+  for (const part of textParts) {
+    if (part.phase === "commentary") {
+      answer = answer ?? "";
+    } else if (part.phase !== undefined && part.phase !== "final_answer") {
+      answer = "";
+    } else {
+      answer = part.text;
+    }
   }
-  return typeof item.text === "string" ? item.text : "";
+  return answer;
 }
 
 const NATIVE_CHILD_ITEM_TYPES = new Set(["collabAgentToolCall", "collab_tool_call"]);
@@ -1136,7 +1024,6 @@ export class OarSessionHub {
     let openedSession: Session | null = null;
     let unsubscribeOnFailure: (() => void) | undefined;
     let observerActive = true;
-    let dshBudgetOverlay: DshMaxTokensOverlay | null = null;
     let persistedOpenHealth: PersistenceHealth | null = null;
     let legacySessionId: string | null = null;
     try {
@@ -1204,59 +1091,66 @@ export class OarSessionHub {
         }
       }
 
-      const built = buildLoopxSessionOptions(
-        runtime,
-        {
-          cwd: params.cwd,
-          permissionMode: params.permissionMode ?? "workspace_write",
-          provider: params.provider,
-          model: params.model,
-          effort: isScripted ? undefined : params.effort,
-          serviceTier: params.serviceTier,
-          resume: params.resume,
-          fork: params.fork,
-          name: params.name,
-          systemPrompt: params.systemPrompt,
-          appendSystemPrompt: params.appendSystemPrompt,
-          outputSchema: params.outputSchema,
-          additionalDirectories: params.additionalDirectories,
-          disallowedTools: params.disallowedTools,
-          toolScope: params.toolScope,
-          writeDirectory: params.writeDirectory,
-          env: sessionEnv,
-          launchArgs: params.launchArgs,
-          mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
-          retainedBytes: params.retainedBytes,
-          goals: params.goals,
-          userQuestions: params.userQuestions,
-          endTurnProcessesOnAbort: params.endTurnProcessesOnAbort,
-          sessionLogUpload: params.sessionLogUpload,
-          nativeMemoryDefault: params.nativeMemoryDefault,
-        },
-        installation,
-      );
-
-      let effectiveInstallation = installation;
-      if (!isScripted && runtime.id === "dsh" && params.maxTokens !== undefined) {
-        if (installation.via !== "executable") {
+      const dshMaxTokens = !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined;
+      let built: ReturnType<typeof buildLoopxSessionOptions>;
+      try {
+        built = buildLoopxSessionOptions(
+          runtime,
+          {
+            cwd: params.cwd,
+            permissionMode: params.permissionMode ?? "workspace_write",
+            provider: params.provider,
+            model: params.model,
+            effort: isScripted ? undefined : params.effort,
+            maxTokens: dshMaxTokens,
+            serviceTier: params.serviceTier,
+            resume: params.resume,
+            fork: params.fork,
+            name: params.name,
+            systemPrompt: params.systemPrompt,
+            appendSystemPrompt: params.appendSystemPrompt,
+            outputSchema: params.outputSchema,
+            additionalDirectories: params.additionalDirectories,
+            disallowedTools: params.disallowedTools,
+            toolScope: params.toolScope,
+            writeDirectory: params.writeDirectory,
+            env: sessionEnv,
+            launchArgs: params.launchArgs,
+            mcpServers: mcpServers.length > 0 ? mcpServers : undefined,
+            retainedBytes: params.retainedBytes,
+            goals: params.goals,
+            userQuestions: params.userQuestions,
+            endTurnProcessesOnAbort: params.endTurnProcessesOnAbort,
+            sessionLogUpload: params.sessionLogUpload,
+            nativeMemoryDefault: params.nativeMemoryDefault,
+          },
+          installation,
+        );
+      } catch (error) {
+        if (dshMaxTokens !== undefined && isDshMaxTokensUnsupportedError(error)) {
           throw new EffectRuntimeRequestError(
-            "DSH runtime installation cannot accept a per-request maxTokens overlay",
+            "DSH runtime did not apply the requested per-request maxTokens limit",
             "oar_dsh_output_token_limit_unsupported",
           );
         }
-        dshBudgetOverlay = prepareDshMaxTokensOverlay(installation.command, params.maxTokens);
-        effectiveInstallation = { ...installation, command: dshBudgetOverlay.wrapperCommand };
+        throw error;
       }
 
       openSignal.throwIfAborted();
       const options = built.sessionOptions;
       let readbackOnly = false;
       try {
-        openedSession = await runtime.session(effectiveInstallation, options);
+        openedSession = await runtime.session(installation, options);
       } catch (error) {
+        if (dshMaxTokens !== undefined && isDshMaxTokensUnsupportedError(error)) {
+          throw new EffectRuntimeRequestError(
+            "DSH runtime did not apply the requested per-request maxTokens limit",
+            "oar_dsh_output_token_limit_unsupported",
+          );
+        }
         const resume = resumeReadbackOptions(runtime.id, options, error);
         openSignal.throwIfAborted();
-        openedSession = await runtime.session(effectiveInstallation, resume);
+        openedSession = await runtime.session(installation, resume);
         // A transient configuration fetch failure can leave an otherwise
         // restored ACP session entirely blank. Reconnect once before any
         // prompt or archive claim. Partial or conflicting values are final.
@@ -1266,7 +1160,7 @@ export class OarSessionHub {
           await openedSession.dispose();
           openedSession = null;
           openSignal.throwIfAborted();
-          openedSession = await runtime.session(effectiveInstallation, resume);
+          openedSession = await runtime.session(installation, resume);
         }
         readbackOnly = true;
       }
@@ -1283,9 +1177,6 @@ export class OarSessionHub {
       }
       if (readbackOnly) assertLiveSelection(session, options.model, options.effort);
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
-      if (dshBudgetOverlay !== null && params.maxTokens !== undefined) {
-        verifyDshMaxTokensOverlayApplied(dshBudgetOverlay, params.maxTokens);
-      }
       if (mcpBridge) {
         mcpBridge.setUsageProvider(() => ({
           usage: session.usage().value,
@@ -1319,8 +1210,7 @@ export class OarSessionHub {
         activeTurnAbortOutcome: null,
         activeTurnId: null,
         turnBudgetError: null,
-        expectedMaxTokens: !isScripted && runtime.id === "dsh" ? params.maxTokens : undefined,
-        cleanupOverlay: dshBudgetOverlay?.cleanup ?? null,
+        expectedMaxTokens: dshMaxTokens,
         persistence,
         activeTurnPersistence: null,
       };
@@ -1443,7 +1333,6 @@ export class OarSessionHub {
           }
         } catch { /* preserve in-memory persistence diagnostics */ }
       }
-      try { dshBudgetOverlay?.cleanup(); } catch { /* continue cleanup */ }
       try { await mcpBridge?.close(); } catch { /* preserve the opening failure */ }
       throw normalizeOarError(error);
     } finally {
@@ -1497,7 +1386,6 @@ export class OarSessionHub {
     const turnPersistence = { count: 0, seqs: [] as number[] };
     entry.activeTurnPersistence = turnPersistence;
     const nativeChildItems: Record<string, unknown>[] = [];
-    let completedAnswer: string | undefined;
     let streamClosed = false;
     const emitEvent = onEvent
       ? (event: Record<string, unknown>) => {
@@ -1511,9 +1399,6 @@ export class OarSessionHub {
       : undefined;
     const unsubscribeRaw = entry.session.rawEvents(
       (record: RawEvent) => {
-        if (params.codexChatAnswer && entry.runtimeId === "codex") {
-          completedAnswer = completedCodexChatAnswer(record, entry.session.id, completedAnswer);
-        }
         const childItem = extractSanitizedNativeChildItem(record);
         if (!childItem) return;
         nativeChildItems.push(childItem);
@@ -1609,6 +1494,10 @@ export class OarSessionHub {
         signal: turnAbort.signal,
       });
       if (entry.turnBudgetError) throw entry.turnBudgetError;
+      const codexChatAnswer =
+        params.codexChatAnswer && entry.runtimeId === "codex" && run.kind === "ended"
+          ? codexChatAnswerFromTextParts(run.textParts)
+          : undefined;
       return {
         schema_version: "loopx_oar_prompt_result_v0",
         session_key: entry.sessionKey,
@@ -1626,7 +1515,7 @@ export class OarSessionHub {
           last_error: entry.persistence.lastError,
         },
         ...serializePromptRun(run, entry.session, timedOut),
-        ...(run.kind === "ended" && completedAnswer !== undefined ? { text: completedAnswer } : {}),
+        ...(codexChatAnswer !== undefined ? { text: codexChatAnswer } : {}),
       };
     } catch (error) {
       throw normalizeOarError(error);
@@ -2131,7 +2020,6 @@ export class OarSessionHub {
           await entry.session.dispose();
         } finally {
           entry.unsubscribe();
-          entry.cleanupOverlay?.();
           try {
             if (entry.mcpBridge) {
               await entry.mcpBridge.close();

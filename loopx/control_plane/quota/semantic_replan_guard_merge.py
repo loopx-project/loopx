@@ -418,18 +418,6 @@ def compute_repaired_identity_upgrade_replan_guard_details(
     return repaired_details
 
 
-def is_repairable_orphaned_identity_upgrade_receipt(
-    effective: Mapping[str, object],
-    matching: Sequence[Mapping[str, object]],
-) -> bool:
-    """Prove via causal parent lineage that identity_upgrade left stale guard fields."""
-
-    return (
-        compute_repaired_identity_upgrade_replan_guard_details(effective, matching)
-        is not None
-    )
-
-
 def is_malformed_settlement_state_error(error: BaseException) -> bool:
     """Return True when TS settlement readback emitted ``malformed_settlement_state``."""
 

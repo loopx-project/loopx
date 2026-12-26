@@ -433,10 +433,6 @@ def _classify_approval_sources(record: Mapping[str, Any]) -> list[str]:
     return ["other_approved"]
 
 
-def _classify_approval_source(record: Mapping[str, Any]) -> str:
-    return _classify_approval_sources(record)[0]
-
-
 def _review_commit_oid(review: Mapping[str, Any]) -> str:
     commit = review.get("commit")
     if isinstance(commit, Mapping):

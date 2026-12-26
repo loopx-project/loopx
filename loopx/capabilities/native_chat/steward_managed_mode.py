@@ -568,7 +568,6 @@ class ManagedSessionTurn:
               continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
-        from .steward_turn import StewardTurnHost
         if self.controller.closed.is_set():
             raise ValueError("the original Chat host is stopped")
         actor = request["actor"]
@@ -623,6 +622,16 @@ class ManagedSessionTurn:
                     report["workspace_contract"] = build_delivery_workspace_causality(task)
             else:
                 checkout, renewal = verified_worktree(self.store, session or {})
+        steward_recovery_basis: dict[str, Any] = {}
+        if request.get("work_kind") in ("report", "monitor"):
+            from .steward_turn import StewardTurnHost
+
+            steward_host = StewardTurnHost(self.controller)
+            if request.get("work_kind") == "report":
+                steward_recovery_basis.update(steward_host.report_quota_basis(request))
+                steward_recovery_basis.update(steward_host.report_timeout_basis(request))
+            elif request.get("work_kind") == "monitor":
+                steward_recovery_basis.update(steward_host.monitor_restart_basis(request))
         result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
@@ -635,9 +644,7 @@ class ManagedSessionTurn:
             **({"report_settlement_recovery": settlement_recovery} if settlement_recovery is not None else {}),
             **({"report_frozen_contract_recovery": frozen_contract_recovery} if frozen_contract_recovery is not None else {}),
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
-            **StewardTurnHost(self.controller).report_quota_basis(request),
-            **StewardTurnHost(self.controller).report_timeout_basis(request),
-            **StewardTurnHost(self.controller).monitor_restart_basis(request),
+            **steward_recovery_basis,
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
         if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
@@ -809,6 +816,8 @@ class ManagedSessionTurn:
             from .managed_goal_continuation import record_check
             clear_steward_monitor_check_hints(self.controller, session_id)
             record_check(self.controller, session_id, "checking" if continue_goal else "paused")
+        if continue_goal and callable(notify := getattr(self.controller, "_steward_monitor_pump_notify", None)):
+            notify()
         return {
             "ok": True,
             "session_id": session_id,
@@ -979,6 +988,7 @@ class ManagedSessionTurn:
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
                _idle_delegation: dict[str, str] | None = None,
+               _held_frontier_bypass: dict[str, str] | None = None,
                _material_review_page_ref: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
@@ -1002,6 +1012,10 @@ class ManagedSessionTurn:
                     if todo_id or not operation_id.startswith("replan."):
                         raise ValueError("intake requires an unbound review")
                     request["idle_delegation"] = _idle_delegation
+                if _held_frontier_bypass is not None:
+                    if todo_id or not operation_id.startswith("replan."):
+                        raise ValueError("held frontier bypass requires an unbound review")
+                    request["held_frontier_bypass"] = _held_frontier_bypass
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:

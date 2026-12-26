@@ -318,9 +318,13 @@ def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) 
         if retry:
             facts.update({k: row.get(k) for k in ("schema_version", "phase", "status")})
             facts["has_error"] = row.get("error_code") is not None
+            if isinstance(row.get("agent_read_required"), bool):
+                facts["agent_read_required"] = row["agent_read_required"]
             readback = row.get("readback")
             if isinstance(readback, Mapping):
                 facts["readback"] = {k: readback.get(k) for k in ("ok", "state_written", "todo_write_performed")}
+                if isinstance(readback.get("degraded"), bool):
+                    facts["readback"]["degraded"] = readback["degraded"]
         return facts
 
     results = dispatch.get("results")
@@ -441,7 +445,11 @@ def decide_loop_disposition(
 _DecisionBuilder = Callable[[], Mapping[str, Any] | None]
 
 
-def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+def _progress_facts(
+    execution: Mapping[str, Any], observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if observation and execution.get("status") == "failed":
+        return ScheduledTurnCheck(execution, stop_observation=observation).facts()["execution"]
     if "status" not in execution:
         return _interrupted_facts(execution)["interrupted"]
     facts = _execution_facts(execution)
@@ -513,7 +521,11 @@ def resolve_validated_progress_continuation_step(
     with effect_runtime_request_scope():
         if any(not isinstance(execution, Mapping) for execution in prior_executions):
             return None
-        runs = [_progress_facts(execution) for execution in prior_executions]
+        runs = [
+            _progress_facts(run, stop_observation if i == len(prior_executions) - 1
+                            else (closed_windows or {}).get(str(run.get("resume_turn_key"))))
+            for i, run in enumerate(prior_executions)
+        ]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
         if quota_bound and closed_windows:
