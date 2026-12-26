@@ -358,10 +358,9 @@ def build_structured_result_schema_rules(
         + ("validated_completion | " if allow_completion else "")
         + "repair_required | "
         "replan_required | user_action_required | wait | iteration_failed\n"
-        "- classification: short label (<=120 chars)\n"
-        "- summary: what changed or why stopped (<=400 chars)\n"
-        "- recommended_action: the bounded follow-up recommendation (<=1200 chars)\n"
-        "- next_action: the concrete next step (<=1200 chars)\n"
+        + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE + "\n" if has_execution_profile else "")
+        + "- summary: what changed or why stopped (<=400 chars, optional for wait)\n"
+        "- next_action: concrete next step (<=1200 chars). For wait, give the reason and resume condition here once.\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: why a material result's goal path is unchanged "
@@ -383,5 +382,4 @@ def build_structured_result_schema_rules(
         "iteration_failed when this iteration failed without authorizing a "
         "retry or successor. "
         f"{PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE}"
-        + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE if has_execution_profile else "")
     )

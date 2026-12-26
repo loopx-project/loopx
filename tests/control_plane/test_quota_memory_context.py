@@ -20,13 +20,20 @@ from loopx.control_plane.capability_hooks import (
     TurnContextHookRegistration, dispatch_turn_context_hooks, project_turn_context,
 )
 from tests.capabilities.test_agent_turn_recall import RecallProvider, active_record
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from tests.control_plane.reward_memory_host_fixture import enable_live_memory
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, ALTERNATIVE_TODO_ID, GOAL_ID, _configure_selectable_alternative,
     _initialize_fixture_authority, _write_fixture,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "quota-memory-context-runtime"):
+        yield
 
 
 def run_cli(args: list[str]) -> dict:
@@ -41,7 +48,6 @@ def quota_fixture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
     *, selectable_alternative: bool = False,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     state = project / f".codex/goals/{GOAL_ID}/ACTIVE_GOAL_STATE.md"
     state.write_text(state.read_text().replace(

@@ -164,24 +164,37 @@ def test_unqualified_blocked_replan_cannot_hide_a_real_outcome_gap(invalid):
 
 
 def test_administrative_history_qualification_is_batched_and_ordinary_reads_are_local(monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as retention
     from loopx.control_plane.work_items import autonomous_replan_ack as codec
 
-    calls = []
-    real = codec.effect_runtime_result
+    settlement_calls = []
+    retention_calls = []
+    real_settlement = codec.effect_runtime_result
+    real_retention = retention.effect_runtime_projection_result
 
-    def observe(method, params, **kwargs):
-        calls.append((method, len(params["runs"])))
-        return real(method, params, **kwargs)
+    def observe_settlement(method, params, **kwargs):
+        settlement_calls.append((method, len(params["runs"])))
+        return real_settlement(method, params, **kwargs)
 
-    monkeypatch.setattr(codec, "effect_runtime_result", observe)
+    def observe_retention(method, params, **kwargs):
+        result = real_retention(method, params, **kwargs)
+        retention_calls.append((method, result.get("qualified_candidate_count")))
+        return result
+
+    monkeypatch.setattr(codec, "effect_runtime_result", observe_settlement)
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe_retention)
     goal_semantic_history_from_runs([material_run()] * 100)
-    assert calls == []
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 0)]
+    retention_calls.clear()
     history = goal_semantic_history_from_runs([blocked_replan_run()] * 100 + [material_run()])
-    assert calls == [("quota.settlement.read", 100)]
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 100)]
     assert history["agents"][0]["latest_outcome_vision_checkpoint_run"]["generated_at"] == STAMP
 
 
 def test_retry_history_uses_one_batch_and_never_retimes_the_source(monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as retention
     from loopx.control_plane.work_items import autonomous_replan_ack as codec
 
     waiting = {
@@ -195,24 +208,33 @@ def test_retry_history_uses_one_batch_and_never_retimes_the_source(monkeypatch):
         },
     }
     original = deepcopy(waiting)
-    calls = []
-    real = codec.effect_runtime_result
+    settlement_calls = []
+    retention_calls = []
+    real_settlement = codec.effect_runtime_result
+    real_retention = retention.effect_runtime_projection_result
 
-    def observe(method, params, **kwargs):
-        calls.append((method, len(params["runs"])))
-        return real(method, params, **kwargs)
+    def observe_settlement(method, params, **kwargs):
+        settlement_calls.append((method, len(params["runs"])))
+        return real_settlement(method, params, **kwargs)
 
-    monkeypatch.setattr(codec, "effect_runtime_result", observe)
+    def observe_retention(method, params, **kwargs):
+        result = real_retention(method, params, **kwargs)
+        retention_calls.append((method, result.get("qualified_candidate_count")))
+        return result
+
+    monkeypatch.setattr(codec, "effect_runtime_result", observe_settlement)
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe_retention)
     monkeypatch.setattr("loopx.control_plane.runtime.run_context_retention.now_utc_iso",
                         lambda: "2026-01-01T00:05:00Z")
     history = goal_semantic_history_from_runs([waiting] * 100 + [material_run()])
     # Older retries for the same (agent_id, todo_id) are shadowed by the newest
-    # non-quota row and do not need settlement qualification transport.
-    assert calls == [("quota.settlement.read", 1)]
+    # non-quota row and do not enter settlement qualification.
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 1)]
     assert history["active_blocked_retry_runs"] == [waiting]
     assert waiting == original
     # Distinct (agent_id, todo_id) waiting rows still qualify in one batch.
-    calls.clear()
+    retention_calls.clear()
     distinct_waiting = [
         {
             **waiting,
@@ -222,7 +244,8 @@ def test_retry_history_uses_one_batch_and_never_retimes_the_source(monkeypatch):
         for i in range(5)
     ]
     distinct_history = goal_semantic_history_from_runs(distinct_waiting + [material_run()])
-    assert calls == [("quota.settlement.read", 5)]
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 5)]
     assert distinct_history["active_blocked_retry_runs"] == distinct_waiting
     # One microsecond later the original clock expires; it is not renewed.
     monkeypatch.setattr("loopx.control_plane.runtime.run_context_retention.now_utc_iso",

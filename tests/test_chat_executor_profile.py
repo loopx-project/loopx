@@ -56,6 +56,7 @@ def test_managed_adapter_uses_its_profile_when_machine_default_is_codex(
     monkeypatch.setattr(chat_runtime, "operator_credential_pair", lambda _: {})
     controller = SimpleNamespace(
         hard_timeout_sec=10,
+        idle_timeout_sec=None,
         steward_executor_defaults=lambda: {"executor_endpoint": "codex"},
         _session_objective=lambda **kwargs: kwargs["objective"],
     )
@@ -72,3 +73,14 @@ def test_managed_adapter_uses_its_profile_when_machine_default_is_codex(
             "managed-fixture-model",
             "low",
         )
+        assert (adapter.timeout_sec, adapter.idle_timeout_sec) == (10, None)
+    controller.idle_timeout_sec = 45
+    adapter_with_idle = chat_runtime.ChatRuntimeController._start_adapter(
+        controller,
+        agent_id="dsh",
+        work_dir=tmp_path,
+        goal_id="synthetic-project",
+        objective="Read synthetic evidence",
+    )
+    assert isinstance(adapter_with_idle, chat_runtime.DshChatAdapter)
+    assert (adapter_with_idle.timeout_sec, adapter_with_idle.idle_timeout_sec) == (10, 45)

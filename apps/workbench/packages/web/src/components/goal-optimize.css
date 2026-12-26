@@ -1,0 +1,228 @@
+/*
+ * Inline ✨ Goal optimization on the fresh <新 loop> canvas: a compact liquid-glass trigger
+ * beside Send and a single-layer structured preview strip directly above the composer.
+ * Nothing here renders until the request is long enough or an optimization is active.
+ */
+
+.goal-optimize-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 36px;
+  padding: 0 13px;
+  flex: none;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  backdrop-filter: blur(14px) saturate(180%);
+  -webkit-backdrop-filter: blur(14px) saturate(180%);
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease, opacity 0.15s ease;
+}
+.goal-optimize-btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.goal-optimize-btn:not(:disabled):active { transform: scale(0.95); }
+.goal-optimize-btn.busy { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.goal-optimize-spark { font-size: 14px; line-height: 1; }
+.goal-optimize-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+.goal-optimize-strip {
+  margin: 2px 10px 8px;
+  padding: 12px 14px 11px;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background: var(--lg-composer-fill, color-mix(in srgb, var(--surface) 82%, transparent));
+  box-shadow: var(--shadow-pop, 0 10px 30px -12px rgba(31, 30, 28, 0.18));
+  backdrop-filter: var(--lg-composer-filter, blur(22px) saturate(190%));
+  -webkit-backdrop-filter: var(--lg-composer-filter, blur(22px) saturate(190%));
+  max-height: 440px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  animation: goal-optimize-in 0.22s ease-out;
+}
+@keyframes goal-optimize-in {
+  from { opacity: 0; transform: translateY(7px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.goal-optimize-head { display: flex; align-items: center; justify-content: flex-end; }
+.goal-optimize-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+.goal-optimize-tag.rules { color: var(--warn, #b26a00); }
+
+.goal-optimize-fields {
+  margin: 7px 0 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.goal-optimize-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.goal-optimize-field dt {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+.goal-optimize-field dd {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.goal-optimize-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.goal-optimize-primary,
+.goal-optimize-secondary {
+  height: 32px;
+  padding: 0 15px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease, opacity 0.15s ease, background 0.15s ease;
+}
+.goal-optimize-primary { border: 0; background: var(--accent); color: var(--accent-fg); }
+.goal-optimize-primary:not(:disabled):active,
+.goal-optimize-secondary:not(:disabled):active { transform: scale(0.96); }
+.goal-optimize-secondary {
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  color: var(--text);
+}
+.goal-optimize-secondary:hover { background: var(--surface-2); }
+.goal-optimize-dismiss {
+  margin-left: auto;
+  border: 0;
+  background: none;
+  padding: 4px 6px;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.goal-optimize-dismiss:hover { color: var(--text); background: var(--surface-2); }
+
+/* Compact single-line undo chip after fill-to-edit; quiet until hovered. */
+.goal-fill-undo {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 2px 10px 6px;
+  padding: 2px 4px 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  font-size: 12px;
+  line-height: 1.4;
+  animation: goal-optimize-in 0.18s ease-out;
+}
+.goal-fill-undo-action {
+  border: 0;
+  background: none;
+  padding: 3px 4px;
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.goal-fill-undo-action:hover { background: var(--surface-2); }
+.goal-fill-undo-close {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.goal-fill-undo-close:hover { background: var(--surface-2); color: var(--text); }
+
+.goal-optimize-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 10px 8px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--warn, #b26a00) 30%, var(--border));
+  background: var(--lg-warn-fill, color-mix(in srgb, var(--warn, #b26a00) 10%, var(--surface)));
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  animation: goal-optimize-in 0.18s ease-out;
+}
+.goal-optimize-notice-text { flex: 1 1 auto; min-width: 0; }
+.goal-optimize-retry {
+  flex: none;
+  border: 0;
+  background: none;
+  padding: 2px 4px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.goal-optimize-close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.goal-optimize-close:hover { background: var(--surface-2); color: var(--text); }
+
+@media (max-width: 640px) {
+  /* Match the adjacent 36×36 .send-btn exactly so the bar has zero height mismatch. */
+  .goal-optimize-btn { width: 36px; height: 36px; padding: 0; border-radius: 50%; }
+  .goal-optimize-label { display: none; }
+  .goal-optimize-strip {
+    margin: 0 6px 6px;
+    padding: 10px 12px 9px;
+    border-radius: 16px;
+    max-height: 42vh;
+  }
+  .goal-optimize-fields { gap: 7px; margin: 6px 0 9px; }
+  .goal-optimize-field dd { font-size: 12.5px; line-height: 1.5; }
+  .goal-optimize-actions { gap: 6px; }
+  .goal-optimize-primary,
+  .goal-optimize-secondary { height: 30px; padding: 0 11px; font-size: 12px; }
+  .goal-optimize-dismiss { margin-left: auto; }
+  .goal-optimize-notice { margin: 0 6px 6px; }
+  .goal-fill-undo { margin: 0 6px 6px; }
+}

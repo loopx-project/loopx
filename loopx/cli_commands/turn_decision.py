@@ -413,6 +413,13 @@ class FreshTurnDecisionOwner:
             return decision
 
 
+def resolve_turn_read(
+    read_owner: Callable[[], FreshTurnDecisionOwner],
+) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
+    """Refresh only a rejected read. Keep the owner that produced the accepted decision."""
+    return read_live_quota_snapshot(read_owner(), lambda owner: owner.resolve(), read_owner)
+
+
 def build_fresh_turn_decision_owner(
     args: argparse.Namespace,
     *,
@@ -715,16 +722,10 @@ def build_fresh_envelope_for_managed_step(
     """
 
     with effect_runtime_request_scope():
-        owner = build_fresh_turn_decision_owner(
-            args,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            runtime_root_arg=runtime_root_arg,
-        )
-        return compose_turn_decision(
-            owner.resolve(),
-            scheduler_execution_context=owner.scheduler_execution_context,
-        )
+        owner, decision = resolve_turn_read(lambda: build_fresh_turn_decision_owner(
+            args, registry_path=registry_path, runtime_root=runtime_root, runtime_root_arg=runtime_root_arg,
+        ))
+        return compose_turn_decision(decision, scheduler_execution_context=owner.scheduler_execution_context)
 
 
 __all__ = [
@@ -734,4 +735,5 @@ __all__ = [
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",
+    "resolve_turn_read",
 ]

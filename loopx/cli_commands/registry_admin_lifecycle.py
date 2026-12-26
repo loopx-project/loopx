@@ -2,37 +2,60 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import importlib
 from pathlib import Path
+from typing import Any
 
-from ..global_registry import (
-    render_global_goal_retirement_markdown,
-    render_global_sync_markdown,
-    retire_global_registry_goals,
-    sync_project_registry_to_global,
-)
-from ..history import load_registry
-from ..control_plane.runtime.local_state_migration import (
-    migrate_local_state,
-    render_local_state_migration_markdown,
-    rollback_local_state_migration,
-)
-from ..paths import (
-    DEFAULT_RUNTIME_ROOT,
-    LEGACY_RUNTIME_ROOT as LEGACY_LOCAL_RUNTIME_ROOT,
-    global_registry_path,
-    resolve_runtime_root,
-    select_default_runtime_root,
-)
-from ..project_uninstall import render_project_uninstall_markdown, uninstall_project
-from ..runtime import archive_runtime_goal, render_archive_runtime_markdown
-from ..state_migration import (
-    LEGACY_GLOBAL_REGISTRY,
-    LEGACY_RUNTIME_ROOT,
-    legacy_registry_goal_ids,
-    migrate_legacy_state,
-    parse_key_value_map,
-    render_state_migration_markdown,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "render_global_goal_retirement_markdown": ("..global_registry", "render_global_goal_retirement_markdown"),
+    "render_global_sync_markdown": ("..global_registry", "render_global_sync_markdown"),
+    "retire_global_registry_goals": ("..global_registry", "retire_global_registry_goals"),
+    "sync_project_registry_to_global": ("..global_registry", "sync_project_registry_to_global"),
+    "load_registry": ("..history", "load_registry"),
+    "migrate_local_state": ("..control_plane.runtime.local_state_migration", "migrate_local_state"),
+    "render_local_state_migration_markdown": (
+        "..control_plane.runtime.local_state_migration",
+        "render_local_state_migration_markdown",
+    ),
+    "rollback_local_state_migration": (
+        "..control_plane.runtime.local_state_migration",
+        "rollback_local_state_migration",
+    ),
+    "DEFAULT_RUNTIME_ROOT": ("..paths", "DEFAULT_RUNTIME_ROOT"),
+    "LEGACY_LOCAL_RUNTIME_ROOT": ("..paths", "LEGACY_RUNTIME_ROOT"),
+    "global_registry_path": ("..paths", "global_registry_path"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "select_default_runtime_root": ("..paths", "select_default_runtime_root"),
+    "render_project_uninstall_markdown": ("..project_uninstall", "render_project_uninstall_markdown"),
+    "uninstall_project": ("..project_uninstall", "uninstall_project"),
+    "archive_runtime_goal": ("..runtime", "archive_runtime_goal"),
+    "render_archive_runtime_markdown": ("..runtime", "render_archive_runtime_markdown"),
+    "LEGACY_GLOBAL_REGISTRY": ("..state_migration", "LEGACY_GLOBAL_REGISTRY"),
+    "LEGACY_RUNTIME_ROOT": ("..state_migration", "LEGACY_RUNTIME_ROOT"),
+    "legacy_registry_goal_ids": ("..state_migration", "legacy_registry_goal_ids"),
+    "migrate_legacy_state": ("..state_migration", "migrate_legacy_state"),
+    "parse_key_value_map": ("..state_migration", "parse_key_value_map"),
+    "render_state_migration_markdown": ("..state_migration", "render_state_migration_markdown"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 PrintPayload = Callable[
@@ -147,12 +170,12 @@ def register_registry_lifecycle_commands(
     )
     migrate_state_parser.add_argument(
         "--legacy-registry",
-        default=str(LEGACY_GLOBAL_REGISTRY),
+        default=str(_resolve("LEGACY_GLOBAL_REGISTRY")),
         help="Legacy registry JSON to import from. Defaults to ~/.codex/goal-harness/registry.global.json.",
     )
     migrate_state_parser.add_argument(
         "--legacy-runtime-root",
-        default=str(LEGACY_RUNTIME_ROOT),
+        default=str(_resolve("LEGACY_RUNTIME_ROOT")),
         help="Legacy runtime root. Defaults to ~/.codex/goal-harness.",
     )
     migrate_state_parser.add_argument(
@@ -228,27 +251,27 @@ def handle_registry_lifecycle_command(
             if args.source_runtime_root and args.runtime_root:
                 raise ValueError("select one source root using --source-runtime-root or --runtime-root")
             if args.rollback_receipt:
-                payload = rollback_local_state_migration(
+                payload = _resolve("rollback_local_state_migration")(
                     args.rollback_receipt, execute=bool(args.execute)
                 )
             else:
-                payload = migrate_local_state(
+                payload = _resolve("migrate_local_state")(
                     source_runtime_root=args.source_runtime_root or (
-                        Path(args.runtime_root) if args.runtime_root else LEGACY_LOCAL_RUNTIME_ROOT
+                        Path(args.runtime_root) if args.runtime_root else _resolve("LEGACY_LOCAL_RUNTIME_ROOT")
                     ),
-                    target_runtime_root=args.target_runtime_root or DEFAULT_RUNTIME_ROOT,
+                    target_runtime_root=args.target_runtime_root or _resolve("DEFAULT_RUNTIME_ROOT"),
                     backup_dir=args.backup_dir,
                     expected_plan_id=args.expected_plan_id,
                     execute=bool(args.execute),
                 )
         except Exception as exc:
             payload = {"ok": False, "schema_version": "loopx_local_state_migration_v1", "dry_run": not bool(args.execute), "error": str(exc)}
-        print_payload(payload, args.format, render_local_state_migration_markdown)
+        print_payload(payload, args.format, _resolve("render_local_state_migration_markdown"))
         return 0 if payload.get("ok") else 1
 
     if args.command == "archive-runtime":
         try:
-            payload = archive_runtime_goal(
+            payload = _resolve("archive_runtime_goal")(
                 registry_path=registry_path,
                 runtime_root_override=args.runtime_root,
                 goal_id=args.goal_id,
@@ -267,12 +290,12 @@ def handle_registry_lifecycle_command(
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
             }
-        print_payload(payload, args.format, render_archive_runtime_markdown)
+        print_payload(payload, args.format, _resolve("render_archive_runtime_markdown"))
         return 0 if payload.get("ok") else 1
 
     if args.command == "retire-global-goal":
         try:
-            payload = retire_global_registry_goals(
+            payload = _resolve("retire_global_registry_goals")(
                 runtime_root_override=args.runtime_root,
                 goal_ids=args.goal_id,
                 execute=bool(args.execute),
@@ -290,12 +313,12 @@ def handle_registry_lifecycle_command(
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
             }
-        print_payload(payload, args.format, render_global_goal_retirement_markdown)
+        print_payload(payload, args.format, _resolve("render_global_goal_retirement_markdown"))
         return 0 if payload.get("ok") else 1
 
     if args.command == "uninstall-project":
         try:
-            payload = uninstall_project(
+            payload = _resolve("uninstall_project")(
                 registry_path=registry_path,
                 runtime_root_override=args.runtime_root,
                 goal_ids=args.goal_id,
@@ -316,12 +339,12 @@ def handle_registry_lifecycle_command(
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
             }
-        print_payload(payload, args.format, render_project_uninstall_markdown)
+        print_payload(payload, args.format, _resolve("render_project_uninstall_markdown"))
         return 0 if payload.get("ok") else 1
 
     if args.command == "sync-global":
         try:
-            payload = sync_project_registry_to_global(
+            payload = _resolve("sync_project_registry_to_global")(
                 registry_path=registry_path,
                 runtime_root_override=args.runtime_root,
                 goal_id=args.goal_id,
@@ -333,8 +356,8 @@ def handle_registry_lifecycle_command(
             # (malformed registry, both default roots holding state): report it
             # instead of failing again while building the error payload.
             try:
-                runtime_root: Path | None = resolve_runtime_root(
-                    load_registry(registry_path),
+                runtime_root: Path | None = _resolve("resolve_runtime_root")(
+                    _resolve("load_registry")(registry_path),
                     args.runtime_root,
                     registry_path=registry_path,
                 )
@@ -344,12 +367,12 @@ def handle_registry_lifecycle_command(
                 "ok": False,
                 "registry": str(registry_path),
                 "runtime_root": str(runtime_root) if runtime_root is not None else None,
-                "global_registry": str(global_registry_path(runtime_root)) if runtime_root is not None else None,
+                "global_registry": str(_resolve("global_registry_path")(runtime_root)) if runtime_root is not None else None,
                 "dry_run": bool(args.dry_run),
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
             }
-        print_payload(payload, args.format, render_global_sync_markdown)
+        print_payload(payload, args.format, _resolve("render_global_sync_markdown"))
         return 0 if payload.get("ok") else 1
 
     if args.command == "migrate-state":
@@ -358,21 +381,22 @@ def handle_registry_lifecycle_command(
             target_runtime_root = (
                 Path(args.target_runtime_root).expanduser()
                 if args.target_runtime_root
-                else (Path(args.runtime_root).expanduser() if args.runtime_root else select_default_runtime_root())
+                else (Path(args.runtime_root).expanduser() if args.runtime_root else _resolve("select_default_runtime_root")())
             )
             selected_goal_ids = (
-                legacy_registry_goal_ids(Path(args.legacy_registry))
+                _resolve("legacy_registry_goal_ids")(Path(args.legacy_registry))
                 if args.all_goals
                 else (args.goal_id or [])
             )
-            payload = migrate_legacy_state(
+            parse_kv = _resolve("parse_key_value_map")
+            payload = _resolve("migrate_legacy_state")(
                 legacy_registry_path=Path(args.legacy_registry),
                 target_registry_path=registry_path,
                 legacy_runtime_root=Path(args.legacy_runtime_root),
                 target_runtime_root=target_runtime_root,
                 goal_ids=selected_goal_ids,
-                goal_id_map=parse_key_value_map(args.goal_id_map, flag_name="--goal-id-map"),
-                path_map=parse_key_value_map(args.path_map, flag_name="--path-map"),
+                goal_id_map=parse_kv(args.goal_id_map, flag_name="--goal-id-map"),
+                path_map=parse_kv(args.path_map, flag_name="--path-map"),
                 copy_active_state=bool(args.copy_active_state),
                 copy_runtime=bool(args.copy_runtime),
                 execute=bool(args.execute),
@@ -381,7 +405,7 @@ def handle_registry_lifecycle_command(
                 sync_results = []
                 for migrated_goal_id in payload.get("migrated_goal_ids") or []:
                     sync_results.append(
-                        sync_project_registry_to_global(
+                        _resolve("sync_project_registry_to_global")(
                             registry_path=registry_path,
                             runtime_root_override=str(target_runtime_root),
                             goal_id=str(migrated_goal_id),
@@ -417,7 +441,7 @@ def handle_registry_lifecycle_command(
                 "error": str(exc),
                 **({"error_code": exc.code, **getattr(exc, "payload", {})} if isinstance(getattr(exc, "code", None), str) else {}),
             }
-        print_payload(payload, args.format, render_state_migration_markdown)
+        print_payload(payload, args.format, _resolve("render_state_migration_markdown"))
         return 0 if payload.get("ok") else 1
 
     return None

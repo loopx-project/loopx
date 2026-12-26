@@ -98,6 +98,7 @@ def _worktree_list(repo: Path) -> str:
         check=True,
         capture_output=True,
         text=True,
+        env={**os.environ, "LC_ALL": "C", "LANG": "C"},
     ).stdout
 
 

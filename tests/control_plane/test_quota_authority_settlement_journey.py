@@ -1898,6 +1898,26 @@ def test_returned_command_settles_and_repairs_receipts_without_another_debit(tmp
     assert cli._spend_run_count(runtime) == 1
 
 
+def _race_spend(monkeypatch, project, runtime, registry, attempt):
+    commit = slot_accounting.record_quota_slot_spend_from_preview
+
+    def spend_with_competing_write(preview, status, **kwargs):
+        # The competing writer must not inherit this process’s patched commit.
+        code, competing = cli._run_cli(
+            registry, runtime, "quota", "spend-slot", "--execute", "--source", "controller",
+            "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID, cwd=project, via_subprocess=True,
+        )
+        assert code == 0 and competing["appended"] is True, competing
+        return commit(preview, status, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.chdir(project)
+        patch.setattr(
+            slot_accounting, "record_quota_slot_spend_from_preview", spend_with_competing_write,
+        )
+        return cli_main(attempt)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("binding", ["explicit", "inferred", "unbound"])
 def test_spend_index_conflict_keeps_its_diagnostic_and_retries_the_same_turn(
@@ -1916,17 +1936,6 @@ def test_spend_index_conflict_keeps_its_diagnostic_and_retries_the_same_turn(
     assert code == 0, refreshed
     command = refreshed["settlement_owed"]["command"]
 
-    commit = slot_accounting.record_quota_slot_spend_from_preview
-
-    def spend_with_competing_write(preview, status, **kwargs):
-        # Commit another real spend after the original preview captured its basis.
-        code, competing = cli._run_cli(
-            registry, runtime, "quota", "spend-slot", "--execute", "--source", "controller",
-            "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID, cwd=project,
-        )
-        assert code == 0 and competing["appended"] is True, competing
-        return commit(preview, status, **kwargs)
-
     attempt = shlex.split(command)[1:]
     if binding == "inferred":
         for flag in ("--turn-instance-id", "--max-page-output-bytes"):
@@ -1938,12 +1947,7 @@ def test_spend_index_conflict_keeps_its_diagnostic_and_retries_the_same_turn(
             "quota", "spend-slot", "--execute", "--source", "adapter",
             "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID,
         ]
-    with monkeypatch.context() as patch:
-        patch.chdir(project)
-        patch.setattr(
-            slot_accounting, "record_quota_slot_spend_from_preview", spend_with_competing_write,
-        )
-        code = cli_main(attempt)
+    code = _race_spend(monkeypatch, project, runtime, registry, attempt)
     rejected = json.loads(capsys.readouterr().out)
     assert code == 1 and rejected["ok"] is False, rejected
     assert cli._spend_run_count(runtime) == 1
@@ -2007,22 +2011,7 @@ def test_default_refresh_spend_conflict_recovers_across_profiles_and_remote_wait
     assert refreshed["settlement_progress"]["state"] == "spend_required", refreshed
     command = refreshed["settlement_owed"]["command"]
 
-    commit = slot_accounting.record_quota_slot_spend_from_preview
-
-    def spend_with_competing_write(preview, status, **kwargs):
-        comp_code, competing = cli._run_cli(
-            registry, runtime, "quota", "spend-slot", "--execute", "--source", "controller",
-            "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID, cwd=project,
-        )
-        assert comp_code == 0 and competing["appended"] is True, competing
-        return commit(preview, status, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.chdir(project)
-        patch.setattr(
-            slot_accounting, "record_quota_slot_spend_from_preview", spend_with_competing_write,
-        )
-        code = cli_main(shlex.split(command)[1:])
+    code = _race_spend(monkeypatch, project, runtime, registry, shlex.split(command)[1:])
     rejected = json.loads(capsys.readouterr().out)
     assert code == 1 and rejected["error_code"] == "index_digest_conflict", rejected
     assert rejected["appended"] is False and cli._spend_run_count(runtime) == 1

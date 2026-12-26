@@ -632,7 +632,7 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
         assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
     # Restore as part of the production tick. Keep model scheduling under its usual owner.
-    def check_only(owner, actor):
+    def check_only(owner, actor, **_):
         continuation.check_continuation(owner, actor, (), session=store.load_session(sid))
 
     monkeypatch.setattr(continuation, "advance_idle_session", check_only)
@@ -668,3 +668,34 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
         restore_missing_worktree(service, current)
     assert not checkout.exists() and git(repo, "rev-parse", branch) == local
     assert store.load_session(sid) == current
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_delivered_steer_rechecks_only_its_own_automatic_wait(steward, tmp_path, monkeypatch, provider):
+    service, row, _, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate={
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Answered a question.", "next_action": "Continue the original task.",
+    })
+    store, runtime, *_ = steward
+    sid, agent = row["session_id"], row["managed_agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    first = continuation.advance_idle_session(service, actor)
+    done = finish(runtime, first)
+    stopped = done["response"]["native_loopx"]
+    assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
+    ingress = "inbox." + "a" * 64
+    store.create_ingress_receipt(sid, client_ingress_id=ingress, mode="live_steering",
+                                 message="Quick question?", expected_turn_id=first["turn_id"])
+    assert not continuation.should_wake_managed_continuation(done, store=store)
+    assert continuation.advance_idle_session(service, actor) is None
+    store.update_ingress_receipt(sid, ingress, status="delivered", active_turn_id=first["turn_id"])
+    assert continuation.should_wake_managed_continuation(done, store=store)
+    assert not continuation.should_wake_managed_continuation({**done, "_automatic_continuation": False}, store=store)
+    renewed = continuation.advance_idle_session(service, actor)
+    assert renewed and renewed["client_turn_id"] == first["client_turn_id"] + ".progress.1"
+    assert renewed["loopx_request"]["todo_id"] == todo
+    second = finish(runtime, renewed)
+    assert second["response"]["native_loopx"]["result_kind"] == "wait"
+    assert continuation.advance_idle_session(service, actor) is None
+    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == stopped

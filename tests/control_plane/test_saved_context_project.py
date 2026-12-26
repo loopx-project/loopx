@@ -565,7 +565,7 @@ def test_saved_projection_wire_failure_keeps_committed_current_recovery(tmp_path
         assert "content" not in result and result["recovery"]["sha256"] == recovered_digest
         argv = shlex.split(wire["command"])
         code, page = _run_cli_subprocess(tmp_path / "absent.json", tmp_path / "absent-runtime",
-            *argv[argv.index("quota"):], cwd=tmp_path)
+            *argv[argv.index("quota"):], cwd=tmp_path, via_subprocess=True)
         assert code == 0 and page["offset"] == 0 and json.loads(page["content"]) == original
     recovered = Path(recovered_path).read_bytes()
     assert hashlib.sha256(recovered).hexdigest() == recovered_digest
@@ -1380,7 +1380,7 @@ def test_native_saved_preflight_uses_lifecycle_without_guard_replay(tmp_path, mo
 def test_native_discovery_keeps_plugins_out_of_probe_without_changing_solver(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from benchmark.runtime.context_delivery import prepare_context_delivery
-    from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+    from loopx.extensions.codex_stdio import StdioNativeGoalTransport
     from tests.control_plane.codex_checkpoint_fixture import local_inference_provider
     from tests.control_plane.test_codex_context_boundary import _configure_provider, _native_fixture
 

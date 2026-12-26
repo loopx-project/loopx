@@ -4,6 +4,8 @@ import test from 'node:test';
 import {
   mutateOriginalQueuedTurn,
   readOriginalQueue,
+  readOriginalQueuedInput,
+  type OriginalQueuedTurn,
   steerOriginalQueuedTurn,
   steerOriginalTurn,
   type OriginalConversation,
@@ -130,4 +132,42 @@ test('queued operations reject missing or unrelated receipts', async ctx => {
   response = { ok: true, session_id: target.sessionId, queued_turn_id: 'other',
     turn_id: 'active', client_ingress_id: 'insert', status: 'delivered' };
   await assert.rejects(steerOriginalQueuedTurn(target, 'tok', 'q', { targetTurnId: 'active', clientIngressId: 'insert' }, signal));
+});
+
+
+test('complete queued input uses bounded selected-turn readback and rejects stale or incomplete text', async ctx => {
+  const text = '🙂完整要求 '.repeat(80);
+  const turn: OriginalQueuedTurn = { turnId: 'queued', createdAt: null, origin: 'web', preview: 'summary',
+    characterCount: Array.from(text).length, attachmentCount: 0, steering: null,
+    inputRevision: 2, inputMutationAllowed: true, mutation: null };
+  const session = { session_id: target.sessionId, goal_id: target.goalId, managed_agent_id: target.agentId,
+    goal_instance_id: target.instance, agent_id: 'codex', executor_endpoint_id: 'codex',
+    session_mode: 'managed_runtime', channel_id: 'agent.writer', status: 'busy' };
+  let revision = 2;
+  let content = text;
+  let selected: string | undefined = 'queued';
+  let status = 200;
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    const url = String(input); reads.push(url);
+    if (url.includes('sessions?')) return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
+      goal_id: target.goalId, managed_agent_id: target.agentId, goal_instance_id: target.instance, sessions: [session] });
+    const params = new URL(url, 'http://fixture').searchParams;
+    assert.equal(params.get('turn_id'), 'queued');
+    assert.equal(params.get('message_limit'), '200');
+    return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session,
+      message_page: { turn_id: selected }, messages: [{ role: 'user', turn_id: 'queued', text: content,
+        queue_input_revision: revision }] }, { status });
+  });
+  assert.equal(await readOriginalQueuedInput(target, turn, 'tok', signal), text);
+  revision = 3;
+  await assert.rejects(readOriginalQueuedInput(target, turn, 'tok', signal));
+  revision = 2; content = text.slice(0, 240);
+  await assert.rejects(readOriginalQueuedInput(target, turn, 'tok', signal));
+  content = text; selected = undefined;
+  await assert.rejects(readOriginalQueuedInput(target, turn, 'tok', signal));
+  selected = 'queued'; status = 400; reads.length = 0;
+  await assert.rejects(readOriginalQueuedInput(target, turn, 'tok', signal));
+  assert.equal(reads.length, 2, 'unsupported selector never falls back to an unfiltered transcript');
 });

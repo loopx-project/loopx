@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -59,19 +59,36 @@ MAX_BLOCKED_NOTICE_EFFECTS_PER_REFRESH = 8
 
 
 def _reconcile_receipts(
-    receipts: dict[str, Any], observed: Mapping[str, Mapping[str, Any]],
+    receipts: dict[str, Any],
+    observed: Mapping[str, Mapping[str, Any]],
+    *,
+    notices: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
+    notices_by_identity = (
+        {
+            str(entry["blocker_identity"]): entry
+            for entry in notices
+            if isinstance(entry, Mapping) and entry.get("blocker_identity")
+        }
+        if notices is not None
+        else None
+    )
     changed = False
     for key, receipt in list(receipts.items()):
         if (not isinstance(receipt, Mapping)
                 or receipt.get("kind") != "blocked_notice"
                 or receipt.get("state") in BLOCKED_NOTICE_RETIRED_STATES):
             continue
-        item = observed.get(str(receipt.get("blocker_identity") or ""))
+        identity = str(receipt.get("blocker_identity") or "")
+        item = observed.get(identity)
         if item is None:
             continue  # A missing or paginated row is not a recovery observation.
         status = normalize_todo_status(item.get("status"))
-        notice = build_blocked_transition_notice(item)
+        notice = (
+            notices_by_identity.get(identity)
+            if notices_by_identity is not None
+            else build_blocked_transition_notice(item)
+        )
         state = None
         if item.get("superseded_by"):
             state = BlockedNoticeReceiptState.SUPERSEDED
@@ -214,7 +231,7 @@ def deliver_blocked_notices(
         )
         return result
     receipts = _mapping(raw_binding.get("receipts"))
-    changed = _reconcile_receipts(receipts, observed)
+    changed = _reconcile_receipts(receipts, observed, notices=notices)
     candidates = []
     for notice in notices:
         # A verified steward gate message already explained this exact blocker.

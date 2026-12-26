@@ -294,7 +294,11 @@ def receipt_bound_delegation_successor_candidate(
     """Qualify the original delegation or executor-handoff review using current canonical work."""
     if (
         review is None
-        or review.get("kind") not in ("unlinked_incoming_delegation", "executor_handoff_replan_required")
+        or review.get("kind") not in (
+            "unlinked_incoming_delegation",
+            "executor_handoff_replan_required",
+            "held_frontier_bypass",
+        )
         or not obligation_id
     ):
         return None

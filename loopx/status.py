@@ -1232,6 +1232,7 @@ def build_status_runtime_summaries(
     events_for_goal: EventsForGoal | None = None,
     global_readiness: dict[str, object] | None = None,
     legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
+    agent_lane_id: str | None = None,
 ) -> dict[str, object]:
     return _build_status_runtime_summaries_read_model(
         history=history,
@@ -1248,6 +1249,7 @@ def build_status_runtime_summaries(
         context=build_status_runtime_summary_context(),
         global_readiness=global_readiness,
         legacy_observations=legacy_observations,
+        agent_lane_id=agent_lane_id,
     )
 
 

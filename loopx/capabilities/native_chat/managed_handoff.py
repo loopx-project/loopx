@@ -4,22 +4,58 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, ExitStack, suppress
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...attached_session import managed_session_goal_commit
-from ...chat.oar_chat_adapter import OarChatAdapter
-from ...chat.endpoint_catalog import MANAGED_OAR_RUNTIME_BY_AGENT_ID
-from ...chat.session_open import SessionLaunch, admitted_executor, require_regular_session_paths
-from ...chat.store import CHAT_SESSION_MODE_MANAGED, ChatSessionStore, _opaque_id, utc_now
-from . import managed_subscription
-from .codex_adapter import CodexAppServerAdapter
-from .machine_defaults import codex_profile_home, load_codex_chat_defaults
-from ...hosts.errors import CodexChatAgentError
-from .managed_worktree import observed_worktree
-from .model_settings import normalize_agent_model_id, normalize_agent_reasoning_effort, normalize_session_model_settings
-from .steward_managed_mode import registered_managed_session_identity
 from .turn_release import guard_control, guard_submission
+
+if TYPE_CHECKING:
+    from ...chat.oar_chat_adapter import OarChatAdapter
+    from ...chat.session_open import SessionLaunch
+    from ...chat.store import ChatSessionStore
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "managed_session_goal_commit": ("loopx.attached_session", "managed_session_goal_commit"),
+    "OarChatAdapter": ("loopx.chat.oar_chat_adapter", "OarChatAdapter"),
+    "MANAGED_OAR_RUNTIME_BY_AGENT_ID": ("loopx.chat.endpoint_catalog", "MANAGED_OAR_RUNTIME_BY_AGENT_ID"),
+    "SessionLaunch": ("loopx.chat.session_open", "SessionLaunch"),
+    "admitted_executor": ("loopx.chat.session_open", "admitted_executor"),
+    "require_regular_session_paths": ("loopx.chat.session_open", "require_regular_session_paths"),
+    "CHAT_SESSION_MODE_MANAGED": ("loopx.chat.store", "CHAT_SESSION_MODE_MANAGED"),
+    "ChatSessionStore": ("loopx.chat.store", "ChatSessionStore"),
+    "_opaque_id": ("loopx.chat.store", "_opaque_id"),
+    "utc_now": ("loopx.chat.store", "utc_now"),
+    "managed_subscription": ("loopx.capabilities.native_chat.managed_subscription", None),
+    "CodexAppServerAdapter": ("loopx.capabilities.native_chat.codex_adapter", "CodexAppServerAdapter"),
+    "codex_profile_home": ("loopx.capabilities.native_chat.machine_defaults", "codex_profile_home"),
+    "load_codex_chat_defaults": ("loopx.capabilities.native_chat.machine_defaults", "load_codex_chat_defaults"),
+    "CodexChatAgentError": ("loopx.hosts.errors", "CodexChatAgentError"),
+    "observed_worktree": ("loopx.capabilities.native_chat.managed_worktree", "observed_worktree"),
+    "normalize_agent_model_id": ("loopx.capabilities.native_chat.model_settings", "normalize_agent_model_id"),
+    "normalize_agent_reasoning_effort": ("loopx.capabilities.native_chat.model_settings", "normalize_agent_reasoning_effort"),
+    "normalize_session_model_settings": ("loopx.capabilities.native_chat.model_settings", "normalize_session_model_settings"),
+    "registered_managed_session_identity": ("loopx.capabilities.native_chat.steward_managed_mode", "registered_managed_session_identity"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = import_module(module_name)
+    return module if attr_name is None else getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 class ManagedHandoffConflict(ValueError):
@@ -27,45 +63,48 @@ class ManagedHandoffConflict(ValueError):
 
 
 def _launch(controller: Any, selection: dict[str, Any]) -> SessionLaunch:
+    error_cls = _resolve("CodexChatAgentError")
+    admitted = _resolve("admitted_executor")
+    session_launch_cls = _resolve("SessionLaunch")
     executor = selection["executor"]
     choices = [row for row in controller.capabilities() if row["agent_id"] == executor]
     item = choices[0] if len(choices) == 1 else {}
     if not all(item.get(k) is True for k in ("managed_handoff_supported", "managed_session_supported", "tool_calls")):
-        raise CodexChatAgentError("The selected executor is unavailable.", error_code="provider_unavailable", gate=None)
-    unrestricted = admitted_executor(executor, item, managed=True)
+        raise error_cls("The selected executor is unavailable.", error_code="provider_unavailable", gate=None)
+    unrestricted = admitted(executor, item, managed=True)
     if (selection["if_permission_mode"] not in item.get("managed_handoff_permissions", ())
             or unrestricted is not (executor != "codex")
             or selection["confirm_unrestricted"] is not (selection["if_permission_mode"] == "unrestricted_explicit")):
         raise ManagedHandoffConflict("The receiver access has changed.")
     home, defaults = controller.codex_home, {}
     if item.get("managed_subscription_supported") is True:
-        defaults = load_codex_chat_defaults(controller.store.root.parent)
-        home = codex_profile_home(home, defaults)
+        defaults = _resolve("load_codex_chat_defaults")(controller.store.root.parent)
+        home = _resolve("codex_profile_home")(home, defaults)
     elif "subscription_slot" in selection:
         raise ValueError("This executor does not support a subscription selection.")
-    return SessionLaunch(controller, item, home, defaults, selection.get("subscription_slot"),
-                         selection["agent_model_id"], selection["agent_reasoning_effort"], unrestricted)
+    return session_launch_cls(controller, item, home, defaults, selection.get("subscription_slot"),
+                              selection["agent_model_id"], selection["agent_reasoning_effort"], unrestricted)
 
 
 def _confirm(launch: SessionLaunch, target: Any, checkout: Path) -> None:
     # Adapters attest the native side of the same launch. A shadow endpoint
     # or a mismatched working directory cannot receive this conversation.
     if launch.unrestricted:
-        spec = MANAGED_OAR_RUNTIME_BY_AGENT_ID[launch.endpoint["agent_id"]]
-        bound = (isinstance(target, OarChatAdapter) and target.work_dir == checkout
+        spec = _resolve("MANAGED_OAR_RUNTIME_BY_AGENT_ID")[launch.endpoint["agent_id"]]
+        bound = (isinstance(target, _resolve("OarChatAdapter")) and target.work_dir == checkout
                  and target.permission_mode == "unrestricted_explicit" and target.runtime_id == spec["runtime_id"])
     else:
-        bound = (isinstance(target, CodexAppServerAdapter) and target.session.work_dir == checkout
+        bound = (isinstance(target, _resolve("CodexAppServerAdapter")) and target.session.work_dir == checkout
                  and target.session._managed_goal_read_default and target.session.sandbox == "read-only"
                  and not target.uses_oar_backend)
     if not bound or not target.healthcheck():
-        raise CodexChatAgentError("The executor did not confirm its workspace and access.",
-                                  error_code="provider_unavailable", gate=None)
+        raise _resolve("CodexChatAgentError")("The executor did not confirm its workspace and access.",
+                                              error_code="provider_unavailable", gate=None)
 
 
 def _admit(controller: Any, row: dict[str, Any], selection: dict[str, Any]) -> Path:
     try:
-        require_regular_session_paths(controller.store, selection["session_id"])
+        _resolve("require_regular_session_paths")(controller.store, selection["session_id"])
         capacity_at = None if "reconnect_after_turn_id" in selection else datetime.now(timezone.utc).isoformat()
         if (controller.closed.is_set() or row.get("session_id") != selection["session_id"]
                 or not row.get("managed_agent_id") or not row.get("managed_workspace_path")
@@ -76,11 +115,11 @@ def _admit(controller: Any, row: dict[str, Any], selection: dict[str, Any]) -> P
             selection["reconnect_evidence"] = _reconnect_evidence(
                 controller.store, selection["session_id"], selection["reconnect_after_turn_id"],
             )
-        identity = registered_managed_session_identity(
+        identity = _resolve("registered_managed_session_identity")(
             registry_path=controller.registry_path, goal_id=row["goal_id"], agent_id=row["managed_agent_id"],
             workspace=Path(row["managed_workspace_path"]), session=row, handoff=selection,
         )
-        worktree = observed_worktree(controller.store, row)
+        worktree = _resolve("observed_worktree")(controller.store, row)
         if ("reconnect_after_turn_id" in selection
                 and identity.get("reconnect_after_turn_id") != selection["reconnect_after_turn_id"]):
             raise ValueError("the reconnect proof was not admitted")
@@ -96,7 +135,7 @@ def _admit(controller: Any, row: dict[str, Any], selection: dict[str, Any]) -> P
 
 def _reconnect_evidence(store: ChatSessionStore, sid: str, turn_id: str) -> dict[str, Any]:
     # Forward only the stored identity, outcome and transcript boundary. Never accept these from HTTP.
-    turn = store.load_turn(sid, _opaque_id(turn_id, field="turn_id")) or {}
+    turn = store.load_turn(sid, _resolve("_opaque_id")(turn_id, field="turn_id")) or {}
     messages = store.messages(sid, strict=True)
     return {
         **{key: turn.get(key) for key in ("session_id", "turn_id", "client_turn_id", "status", "origin",
@@ -145,13 +184,13 @@ def handoff_managed_executor(
             or not isinstance(body["agent_model_id"], str) or not isinstance(body["executor"], str)
             or not isinstance(body["from_executor"], str) or (not reconnect and body["from_executor"] == body["executor"])
             or type(body["confirm_unrestricted"]) is not bool or not isinstance(body["if_permission_mode"], str)
-            or ("subscription_slot" in body and not managed_subscription.valid_slot(body["subscription_slot"]))):
+            or ("subscription_slot" in body and not _resolve("managed_subscription").valid_slot(body["subscription_slot"]))):
         raise ValueError("Select the original member and a different managed executor.")
     else:
-        model = normalize_agent_model_id(body["agent_model_id"])
+        model = _resolve("normalize_agent_model_id")(body["agent_model_id"])
         effort = body["agent_reasoning_effort"]
         if effort is not None:
-            effort = normalize_agent_reasoning_effort(effort)
+            effort = _resolve("normalize_agent_reasoning_effort")(effort)
         selection = {**body, "session_id": session_id, "agent_model_id": model, "agent_reasoning_effort": effort}
     store: ChatSessionStore = controller.store
     with controller._session_adapter_lock(session_id):
@@ -159,7 +198,7 @@ def handoff_managed_executor(
         if source is None:
             raise KeyError("chat session was not found")
         checkout = _admit(controller, source, selection)
-        commit = managed_session_goal_commit(store=store, registry_path=controller.registry_path, session_id=session_id)
+        commit = _resolve("managed_session_goal_commit")(store=store, registry_path=controller.registry_path, session_id=session_id)
         if permission_only:
             with commit():
                 if checkout != _admit(controller, source, selection):
@@ -183,7 +222,7 @@ def handoff_managed_executor(
             _confirm(launch, target, checkout)
             binding = launch.binding(controller, target)
             if reconnect:
-                if (not isinstance(target, OarChatAdapter) or target.confirmed_native_id != source["upstream_thread_id"]
+                if (not isinstance(target, _resolve("OarChatAdapter")) or target.confirmed_native_id != source["upstream_thread_id"]
                         or any(source.get(key) != value for key, value in binding.items())):
                     raise ManagedHandoffConflict("The receiver did not confirm the original binding.")
                 with commit():
@@ -227,25 +266,28 @@ def handoff_managed_executor(
 
 def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
     """Keep all conversation state. Only the verified executor binding is replaced."""
+    managed_mode = _resolve("CHAT_SESSION_MODE_MANAGED")
+    opaque_id = _resolve("_opaque_id")
+    now_fn = _resolve("utc_now")
     if set(binding) == {"managed_permission_mode"}:
         from .machine_defaults import MANAGED_CODEX_MODES
-        if (row.get("session_mode") != CHAT_SESSION_MODE_MANAGED or not row.get("managed_agent_id")
+        if (row.get("session_mode") != managed_mode or not row.get("managed_agent_id")
                 or row.get("agent_id") != "codex" or binding["managed_permission_mode"] not in MANAGED_CODEX_MODES):
             raise ValueError("Invalid managed permission change.")
-        return {**row, **binding, "updated_at": utc_now()}
-    thread = _opaque_id(binding["upstream_thread_id"], field="upstream_thread_id")
+        return {**row, **binding, "updated_at": now_fn()}
+    thread = opaque_id(binding["upstream_thread_id"], field="upstream_thread_id")
     history = row.get("upstream_context_history") or []
-    if (row.get("session_mode") != CHAT_SESSION_MODE_MANAGED or not row.get("managed_agent_id")
+    if (row.get("session_mode") != managed_mode or not row.get("managed_agent_id")
             or row["agent_id"] == binding["agent_id"] or row["upstream_thread_id"] == thread
             or any(entry["thread_id"] == thread for entry in history)):
         raise ValueError("expected a new thread for the same managed member")
     # A default model can be unknown. Preserve the actual executor and
     # cutover even then, including moves between endpoints on one host.
-    now = utc_now()
-    previous = {"thread_id": _opaque_id(row["upstream_thread_id"], field="upstream_thread_id"),
+    now = now_fn()
+    previous = {"thread_id": opaque_id(row["upstream_thread_id"], field="upstream_thread_id"),
                 "manager_context_version": row.get("manager_context_version"), "handoff_at": now,
                 "agent_id": row["agent_id"], "agent_model_id": row.get("agent_model_id")}
-    settings = normalize_session_model_settings(
+    settings = _resolve("normalize_session_model_settings")(
         model=binding["agent_model_id"], effort=binding.get("agent_reasoning_effort"),
         tier=binding.get("agent_service_tier"), requested_model=binding["requested_agent_model_id"],
         requested_effort=binding["requested_agent_reasoning_effort"],
@@ -263,7 +305,7 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
             updated.pop(key, None)
     if row.get("managed_worktree"):
         updated.setdefault("managed_worktree_home", str(Path(row.get("codex_home") or store.root).resolve()))
-        observed_worktree(store, updated)
+        _resolve("observed_worktree")(store, updated)
     return updated
 
 
@@ -334,7 +376,7 @@ def previous_context(
     if (isinstance(received, dict) and received.get(lane) == gen) or (lane == "chat" and getattr(adapter, "_handoff_received", None) == gen):
         return message
     sid = session["session_id"]
-    require_regular_session_paths(store, sid)
+    _resolve("require_regular_session_paths")(store, sid)
     path = store._session_dir(sid) / "messages.jsonl"
     orientation = render_executor_handoff_orientation(
         runtime_root if isinstance(runtime_root, Path) else store.root.parent,
