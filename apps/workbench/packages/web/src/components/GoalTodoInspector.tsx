@@ -611,7 +611,7 @@ export function GoalTodoInspector({
           </div>
 
           {token && !refreshing && !pending && detail.goalId === goalId && detail.todoId === todoId &&
-            <TaskReturns task={detail} token={token} onRefresh={() => setReloadNonce(n => n + 1)} />}
+            <TaskReturns task={detail} token={token} readOnly={readOnly} onRefresh={() => setReloadNonce(n => n + 1)} />}
 
           <dl className="goal-todo-inspector-meta">
             <div><dt>{t('loopx.tasks.owner')}</dt><dd>{detail.role === 'user' ? t('loopx.tasks.you') : detail.owner ?? t('loopx.tasks.unassigned')}</dd></div>
