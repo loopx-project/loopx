@@ -5893,6 +5893,7 @@ export const zh = {
   'a2ui.loop.template.security': '安全',
   'a2ui.loop.template.latency': '延迟',
   'a2ui.loop.template.accessibility': '无障碍',
+  'a2ui.loop.template.test_duration': '测试耗时',
   'a2ui.loop.template.repo_health': '仓库健康',
   'a2ui.loop.template.custom': '自定义指标',
   'a2ui.loop.repo': '仓库目录',

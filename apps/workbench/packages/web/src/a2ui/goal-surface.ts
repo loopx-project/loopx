@@ -60,8 +60,8 @@ export const ALLOWED_SURFACE_ACTION_IDS = [
 ] as const;
 export type AllowedSurfaceActionId = (typeof ALLOWED_SURFACE_ACTION_IDS)[number];
 
-export type StitchLoopTemplate = 'security' | 'latency' | 'accessibility' | 'repo_health' | 'custom';
-export const STITCH_LOOP_TEMPLATES: readonly StitchLoopTemplate[] = ['security', 'latency', 'accessibility', 'repo_health', 'custom'];
+export type StitchLoopTemplate = 'security' | 'latency' | 'accessibility' | 'test_duration' | 'repo_health' | 'custom';
+export const STITCH_LOOP_TEMPLATES: readonly StitchLoopTemplate[] = ['security', 'latency', 'accessibility', 'test_duration', 'repo_health', 'custom'];
 /** How far a loop goes on its own. There is no merge: a pull request is as far as it gets. */
 export type StitchLoopAutonomyMode = 'observe' | 'propose' | 'pr';
 export const STITCH_LOOP_AUTONOMY_MODES: readonly StitchLoopAutonomyMode[] = ['observe', 'propose', 'pr'];
@@ -237,6 +237,8 @@ export interface GoalSurfaceSolution {
   tradeoffs: string[];
   visualPreviewPath?: string | null;
 }
+export type GoalSurfaceVisualStatus = 'captured' | 'partial' | 'failed' | 'unavailable' | 'readonly';
+
 export interface GoalSurfaceVisual {
   beforeTitle: string;
   beforeTag: string;
@@ -250,6 +252,17 @@ export interface GoalSurfaceVisual {
   afterCta: string;
   beforeImageUrl?: string | null;
   afterImageUrl?: string | null;
+  status?: GoalSurfaceVisualStatus | null;
+  degradedReason?: string | null;
+  route?: string | null;
+  viewport?: string | null;
+  theme?: 'light' | 'dark' | null;
+  fixtureLabel?: string | null;
+  beforeRevision?: string | null;
+  afterRevision?: string | null;
+  beforeCapturedAt?: string | null;
+  afterCapturedAt?: string | null;
+  reproduceHint?: string | null;
 }
 export interface GoalSurfaceDiffLine { t: 'hunk' | 'add' | 'del' | 'ctx'; s: string }
 export interface GoalSurfacePullRequest {
@@ -605,6 +618,31 @@ export function safeSurfaceUrl(raw: unknown): string | null {
   }
 }
 
+const STITCH_ARTIFACT_IMAGE_PATH_RE = /^\/api\/loopx\/stitch-loops\/[A-Za-z0-9._-]{1,120}\/artifacts\/[A-Za-z0-9._-]{1,160}\.png$/;
+
+/**
+ * Only verified same-origin Stitch Loop PNG artifact endpoints, credential-free HTTPS URLs,
+ * or loopback HTTP preview URLs may be loaded into VisualBeforeAfter images.
+ */
+export function safeVisualImageUrl(raw: unknown): string | null {
+  const url = safeSurfaceUrl(raw);
+  if (!url) return null;
+  if (url.startsWith('/')) {
+    if (url.includes('..')) return null;
+    return STITCH_ARTIFACT_IMAGE_PATH_RE.test(url) ? url : null;
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:') return parsed.href;
+    if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')) {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------------------
 // Validation: fail closed
 // ---------------------------------------------------------------------------------------
@@ -724,10 +762,16 @@ const evidenceShape = list(recordShape({ id: optional(stringShape), source: stri
 const solutionsShape = list(recordShape({ id: stringShape, title: stringShape, summary: stringShape,
   risk: oneOf('low', 'medium', 'high'), scope: stringShape, recommended: optional(boolShape),
   tradeoffs: list(stringShape), visualPreviewPath: optionalText }));
+const visualStatusShape = oneOf('captured', 'partial', 'failed', 'unavailable', 'readonly');
+const visualThemeShape = oneOf('light', 'dark');
 const visualShape = recordShape({ beforeTitle: stringShape, beforeTag: stringShape, beforeTone: stringShape,
   beforeRows: list(list(stringShape)), beforeCta: stringShape, afterTitle: stringShape, afterTag: stringShape,
   afterTone: stringShape, afterRows: list(list(stringShape)), afterCta: stringShape,
-  beforeImageUrl: optionalText, afterImageUrl: optionalText });
+  beforeImageUrl: optionalText, afterImageUrl: optionalText,
+  status: optional(nullable(visualStatusShape)), degradedReason: optionalText,
+  route: optionalText, viewport: optionalText, theme: optional(nullable(visualThemeShape)),
+  fixtureLabel: optionalText, beforeRevision: optionalText, afterRevision: optionalText,
+  beforeCapturedAt: optionalText, afterCapturedAt: optionalText, reproduceHint: optionalText });
 const prShape = recordShape({ number: optional(nullable(numberShape)), url: optionalText, branch: stringShape,
   stats: stringShape, testReport: stringShape, testStatus: optional(nullable(oneOf('passed', 'failed', 'untested'))),
   lines: list(recordShape({ t: oneOf('hunk', 'add', 'del', 'ctx'), s: stringShape })) });
@@ -1562,7 +1606,7 @@ export function synthesizeLocalGoalSurface(
     evidence: observations?.evidence ?? loop?.evidence ?? [],
     solutions: loop?.solutions ?? [],
     selectedSolutionId: loop?.selectedSolutionId ?? null,
-    visual: loop?.visual ?? null,
+    visual: loop?.visual ?? observations?.visual ?? null,
     pr: loop?.pr ?? null,
     hypotheses: loop?.hypotheses ?? [],
     memory: loop?.memory ?? [],
@@ -1618,8 +1662,9 @@ export function synthesizeLocalGoalSurface(
   }
   if (stage === 'explore' && dataModel.evidence?.length) root.push(add('EvidenceList', { items: bind('/evidence') }));
   if (stage === 'decide' && dataModel.solutions?.length) root.push(add('SolutionCompare', { items: bind('/solutions'), selectedId: bind('/selectedSolutionId') }));
+  if (stage === 'decide' && (loop?.visual || dataModel.visual)) root.push(add('VisualBeforeAfter', { data: bind('/visual') }));
   if (stage === 'review' && loop?.pr) root.push(add('DiffPreview', { pr: bind('/pr') }));
-  if (stage === 'review' && loop?.visual) root.push(add('VisualBeforeAfter', { data: bind('/visual') }));
+  if (stage === 'review' && (loop?.visual || dataModel.visual)) root.push(add('VisualBeforeAfter', { data: bind('/visual') }));
   if (stage === 'watch' && loop) {
     root.push(add('TrendChart', {
       points: bind(showAfter ? '/metric/watchHistory' : '/metric/history'), target: bind('/metric/target'),
