@@ -12,6 +12,12 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
 
+from .collaboration_regular_file_io import (
+    SESSION_METADATA_MAX_BYTES,
+    assert_regular_directory,
+    read_regular_file_text,
+)
+
 if TYPE_CHECKING:
     from ...chat.store import ChatSessionStore
 
@@ -28,10 +34,16 @@ def _opaque_id(value: Any, *, field: str) -> str:
     return token
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _read_json(path: Path, *, anchor: Path | None = None) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        text = read_regular_file_text(
+            path,
+            max_bytes=SESSION_METADATA_MAX_BYTES,
+            anchor=anchor,
+            label="source chat metadata",
+        )
+        payload = json.loads(text)
+    except (OSError, UnicodeDecodeError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -76,12 +88,22 @@ def original_turn_reader(store: ChatSessionStore, session_id: str) -> Callable[[
     Keep only trusted store paths, not Turn contents or authorization. The
     caller discards this locator after its read, including between pages.
     """
-    turns_dir = store._session_dir(session_id) / "turns"
+    session_dir = store._session_dir(session_id)
+    turns_dir = session_dir / "turns"
     paths: dict[str, Path] = {}
-    if turns_dir.is_dir():
+    try:
+        turns_ready = assert_regular_directory(
+            turns_dir,
+            allow_missing=True,
+            anchor=store.root.parent,
+            label="source chat turns directory",
+        )
+    except OSError:
+        turns_ready = False
+    if turns_ready:
         discovery = getattr(store, "_turn_discovery_rows", None)
         if callable(discovery):
-            for path, observation, _ in discovery(session_id, turns_dir, _read_json):
+            for path, observation, _ in discovery(session_id, turns_dir, lambda p: _read_json(p, anchor=turns_dir)):
                 client_id = observation.get("client_turn_id") if isinstance(observation, dict) else None
                 if isinstance(client_id, str):
                     paths.setdefault(client_id, path)
@@ -89,7 +111,7 @@ def original_turn_reader(store: ChatSessionStore, session_id: str) -> Callable[[
             for path in turns_dir.glob("*.json"):
                 if path.name.endswith(".events.json"):
                     continue
-                client_id = _read_json(path).get("client_turn_id")
+                client_id = _read_json(path, anchor=turns_dir).get("client_turn_id")
                 if isinstance(client_id, str):
                     paths.setdefault(client_id, path)
 
@@ -97,21 +119,31 @@ def original_turn_reader(store: ChatSessionStore, session_id: str) -> Callable[[
         path = paths.get(client_turn_id)
         if path is None:
             return None
-        payload = _read_json(path)
+        payload = _read_json(path, anchor=turns_dir)
         return payload if payload.get("client_turn_id") == client_turn_id else None
 
     return read
 
 
 def observe_source_chat(coordination_root: Path, route: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    chat_root = _source_chat_root(coordination_root, route)
     session_dir = _source_session_dir(coordination_root, route)
     session_id = session_dir.name
     client_turn_id = _opaque_id(route.get("client_turn_id"), field="client_turn_id")
-    session = _read_json(session_dir / "session.json")
+    turns_dir = session_dir / "turns"
+    try:
+        assert_regular_directory(session_dir, anchor=chat_root, label="source chat session directory")
+        assert_regular_directory(turns_dir, anchor=chat_root, label="source chat turns directory")
+    except OSError as exc:
+        raise ValueError(
+            "original source conversation unavailable for peer context forwarding; "
+            "recover its provenance through the original Chat host, then retry"
+        ) from exc
+    session = _read_json(session_dir / "session.json", anchor=chat_root)
     turn_id = route.get("turn_id")
-    turns = [value for path in sorted((session_dir / "turns").glob("*.json"))
+    turns = [value for path in sorted(turns_dir.glob("*.json"))
              if not path.name.endswith(".events.json")
-             and (value := _read_json(path)).get("schema_version") == CHAT_TURN_SCHEMA_VERSION
+             and (value := _read_json(path, anchor=chat_root)).get("schema_version") == CHAT_TURN_SCHEMA_VERSION
              and value.get("client_turn_id") == client_turn_id]
     if (session.get("schema_version") != CHAT_SESSION_SCHEMA_VERSION
             or session.get("session_id") != session_id or session.get("status") == "closed"

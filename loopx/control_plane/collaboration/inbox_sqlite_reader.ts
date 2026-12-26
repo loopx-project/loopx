@@ -116,10 +116,48 @@ function unavailableMailbox(detail = ""): EffectRuntimePermanentIOError {
   );
 }
 
+function assertSingleLinkSqliteSidecars(dbPath: string): void {
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    const st = lstatSync(`${dbPath}${suffix}`, {bigint: true, throwIfNoEntry: false});
+    if (st && st.nlink !== 1n) {
+      throw new SqliteHardeningError(
+        "peer mailbox database sidecar must not be hard-linked",
+        "symlink",
+        "EMLINK",
+      );
+    }
+  }
+}
+
+function assertRegularMailboxRoot(resolvedRoot: string): void {
+  const dirsToCheck = basename(resolvedRoot) === "manager-context" && basename(dirname(resolvedRoot)) === ".local"
+    ? [dirname(resolvedRoot), resolvedRoot]
+    : [resolvedRoot];
+  for (const dirPath of dirsToCheck) {
+    const st = lstatSync(dirPath, {bigint: true, throwIfNoEntry: false});
+    if (!st) continue;
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new SqliteHardeningError(
+        "peer mailbox root must be a regular directory (symlinks are not permitted)",
+        "symlink",
+        st.isSymbolicLink() ? "ELOOP" : "ENOTDIR",
+      );
+    }
+  }
+}
+
 function openMailbox(dbPath: string, writable: boolean): {db: DatabaseSync; target: VerifiedSqliteTarget} {
   let db: DatabaseSync | undefined;
   try {
     const preOpen = assertRegularSqliteFile(dbPath, "peer mailbox database");
+    if (preOpen.nlink !== 1n) {
+      throw new SqliteHardeningError(
+        "peer mailbox database must not be hard-linked",
+        "symlink",
+        "EMLINK",
+      );
+    }
+    assertSingleLinkSqliteSidecars(dbPath);
     // Encode the native Windows path to preserve the extended-length prefix.
     const location = !writable ? dbPath : process.platform === "win32"
       ? `file:${encodeURIComponent(dbPath)}?mode=rw`
@@ -152,10 +190,19 @@ function recoverBeforeRead(db: DatabaseSync, dbPath: string): void {
 
 export async function withPeerMailbox<T>(root: string, writable: boolean, read: () => Promise<T>): Promise<T> {
   const resolvedRoot = validateSqliteFilePath(root, "peer mailbox root");
+  assertRegularMailboxRoot(resolvedRoot);
   const folder = join(resolvedRoot, "peer-mailbox-v1");
   const folderStat = lstatSync(folder, {bigint: true, throwIfNoEntry: false});
+  const markerStat = lstatSync(`${folder}.initialized`, {bigint: true, throwIfNoEntry: false});
+  if (markerStat && (markerStat.isSymbolicLink() || !markerStat.isFile() || markerStat.nlink !== 1n)) {
+    throw new SqliteHardeningError(
+      "peer mailbox marker must be a regular single-link file",
+      "symlink",
+      markerStat.isSymbolicLink() ? "ELOOP" : markerStat.isFile() ? "EMLINK" : "ENOTREGULAR",
+    );
+  }
   if (!folderStat) {
-    if (!lstatSync(`${folder}.initialized`, {throwIfNoEntry: false})) return readers.run(null, read);
+    if (!markerStat) return readers.run(null, read);
     throw unavailableMailbox();
   }
   if (folderStat.isSymbolicLink() || !folderStat.isDirectory()) {
