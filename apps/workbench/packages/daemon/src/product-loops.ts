@@ -1228,7 +1228,7 @@ export class ProductLoopsService {
       ...(category ? { category } : {}),
       title,
       detail,
-      observedAt: observedAt ?? receivedAt,
+      ...(observedAt ? { observedAt } : {}),
       ...(url ? { url } : {}),
     }].slice(-MAX_EVIDENCE);
     cycle.updatedAt = timestamp;
@@ -2245,25 +2245,39 @@ function coerceAuthoritySources(candidates: readonly unknown[]): GoalEvidence[] 
   const entries = candidates.flatMap(authoritySourceEntries);
   if (!entries.length) return undefined;
 
-  // A retired/inactive/deleted identity stays suppressed if another collection carries a stale
-  // active copy. Aliases from a matched entry are propagated so a later URL/id variant cannot
-  // resurrect it either.
+  // Build the complete transitive closure of retired/inactive/deleted aliases across ALL
+  // entries BEFORE emitting or applying MAX_EVIDENCE truncation, so an earlier URL-only copy
+  // can never survive when a later entry bridges its URL to a retired id/path.
+  const keyed = entries.map(entry => ({
+    entry,
+    keys: authorityEntryKeys(entry),
+    inactive: authorityEntryIsInactive(entry),
+  }));
   const blocked = new Set<string>();
-  for (const entry of entries) {
-    if (!authorityEntryIsInactive(entry)) continue;
-    for (const key of authorityEntryKeys(entry)) blocked.add(key);
+  for (const row of keyed) {
+    if (!row.inactive) continue;
+    for (const key of row.keys) blocked.add(key);
+  }
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const row of keyed) {
+      if (!row.keys.some(key => blocked.has(key))) continue;
+      for (const key of row.keys) {
+        if (!blocked.has(key)) {
+          blocked.add(key);
+          expanded = true;
+        }
+      }
+    }
   }
 
   const seen = new Set<string>();
   const out: GoalEvidence[] = [];
-  for (const entry of entries) {
+  for (const { entry, keys, inactive } of keyed) {
     if (out.length >= MAX_EVIDENCE) break;
-    if (authorityEntryIsInactive(entry)) continue;
-    const keys = authorityEntryKeys(entry);
-    if (keys.some(key => blocked.has(key))) {
-      for (const key of keys) blocked.add(key);
-      continue;
-    }
+    if (inactive) continue;
+    if (keys.some(key => blocked.has(key))) continue;
     if (keys.some(key => seen.has(key))) {
       // Preserve all aliases from duplicate entries as well; first source wins for presentation.
       for (const key of keys) seen.add(key);
@@ -2408,7 +2422,7 @@ function collectEvidence(loop: ProductLoopRecord | null, detail: ReturnType<type
       ...(signal.category ? { category: signal.category } : {}),
       title: signal.title,
       detail: signal.detail,
-      observedAt: signal.observedAt ?? signal.receivedAt,
+      ...(signal.observedAt ? { observedAt: signal.observedAt } : {}),
       ...(signal.url ? { url: signal.url } : {}),
     });
   }

@@ -1639,3 +1639,61 @@ test('HTTP cross-stage A -> B -> A reactive re-authorization recovers on the sam
   assert.equal(calls.length, 4);
   assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
 });
+
+test('production goalSurfaceDetail forwards Core authority_sources, doc_registry, and external_evidence into goal-surfaces evidence', async () => {
+  const goalId = 'goal-auth-prod';
+  const scratch = mkdtempSync(join(tmpdir(), 'loopx-stitch-auth-prod-'));
+  const core = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false }));
+  });
+  servers.push(core);
+  await new Promise<void>(resolve => core.listen(0, '127.0.0.1', resolve));
+
+  const cliData = {
+    goal_filter: goalId,
+    run_history: {
+      goals: [{
+        id: goalId,
+        authority_sources: [
+          { title: 'Old', url: 'https://example.com/retired-doc' },
+          { id: 'doc-retired', title: 'Bridge', url: 'https://example.com/retired-doc' },
+          { id: 'doc-live', title: 'Live Spec', url: 'https://example.com/live-spec', primary: true },
+        ],
+        doc_registry: {
+          items: [
+            { id: 'doc-retired', title: 'Retired Spec', status: 'retired' },
+            { id: 'doc-reg', title: 'Registry Doc', url: 'https://example.com/registry-doc' },
+          ],
+        },
+        external_evidence: {
+          items: [{ id: 'ext-1', title: 'External Ref', url: 'https://example.com/ext-ref' }],
+        },
+      }],
+    },
+    attention_queue: {
+      items: [{
+        goal_id: goalId,
+        status: 'active',
+        goal_channel_projection: { display_name: 'Authority Prod Goal' },
+      }],
+    },
+  };
+
+  const service = new LoopxService({
+    dataDir: scratch,
+    dirs: new Workdirs([]),
+    adapters: new Map(),
+    core: new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`),
+    cli: { command: [process.execPath, '-e', `console.log(JSON.stringify(${JSON.stringify(cliData)}))`, '--'] },
+  });
+
+  const { api } = await startApi(undefined, undefined, id => service.goalSurfaceDetail(id));
+  const res = await api(`/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=explore`);
+  const titles = (res.dataModel.evidence as Array<{ title: string }>).map(item => item.title);
+  assert.ok(titles.includes('Live Spec'), `expected Live Spec in ${JSON.stringify(titles)}`);
+  assert.ok(titles.includes('Registry Doc'), `expected Registry Doc in ${JSON.stringify(titles)}`);
+  assert.ok(titles.includes('External Ref'), `expected External Ref in ${JSON.stringify(titles)}`);
+  assert.equal(titles.includes('Old'), false, 'retired alias must not reappear in production evidence');
+  assert.equal(titles.includes('Bridge'), false, 'retired bridge must stay excluded');
+});

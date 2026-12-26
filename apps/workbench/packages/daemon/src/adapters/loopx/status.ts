@@ -14,6 +14,9 @@ export interface GoalState {
   updatedAt?: string;
   quota?: ReturnType<typeof goalQuota>;
   acceptanceObservation?: Record<string, unknown>;
+  authoritySources?: unknown;
+  docRegistry?: unknown;
+  externalEvidence?: unknown;
 }
 export interface TodoGroup {
   total: number;
@@ -396,11 +399,17 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
   }
   const channel = row.goal_channel_projection;
   const quota = goalQuota(row.quota ?? goal?.quota);
+  const authoritySources = goal?.authority_sources ?? row.authority_sources ?? channel?.authority_sources;
+  const docRegistry = goal?.doc_registry ?? row.doc_registry ?? channel?.doc_registry;
+  const externalEvidence = goal?.external_evidence ?? row.external_evidence ?? channel?.external_evidence;
   return {
     goalId,
     title: channel?.display_name || goal?.display_name || goalId,
     ...(quota && { quota }),
     ...(goal?.acceptance_observation?.goal_id === goalId && { acceptanceObservation: goal.acceptance_observation }),
+    ...(authoritySources !== undefined && { authoritySources }),
+    ...(docRegistry !== undefined && { docRegistry }),
+    ...(externalEvidence !== undefined && { externalEvidence }),
     status: typeof row.status === 'string' ? row.status : 'unknown',
     ...(typeof row.recommended_action === 'string' ? { summary: row.recommended_action } : {}),
     ...(typeof row.waiting_on === 'string' ? { waitingOn: row.waiting_on } : {}),

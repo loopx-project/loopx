@@ -1887,6 +1887,9 @@ export class LoopxService implements LoopxHooks {
       agentTodos: state.agentTodos,
       ...(state.quota && { quota: state.quota }),
       acceptance_observation: state.acceptanceObservation,
+      ...(state.authoritySources !== undefined ? { authority_sources: state.authoritySources } : {}),
+      ...(state.docRegistry !== undefined ? { doc_registry: state.docRegistry } : {}),
+      ...(state.externalEvidence !== undefined ? { external_evidence: state.externalEvidence } : {}),
       ...trees,
     };
   }

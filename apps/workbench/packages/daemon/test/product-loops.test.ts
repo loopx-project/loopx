@@ -1405,7 +1405,7 @@ test('ingestSignal and buildGoalSurfaceDataModel project evidenceLevel, category
   assert.ok(communityItem);
   assert.equal(communityItem!.evidenceLevel, 'community');
   assert.equal(communityItem!.category, 'community');
-  assert.ok(communityItem!.observedAt, 'falls back to receivedAt when observedAt is omitted');
+  assert.equal(communityItem!.observedAt, undefined, 'leaves observedAt omitted instead of fabricating it from receivedAt');
 
   const teardownItem = model.evidence.find(item => item.source === 'oss-notes');
   assert.ok(teardownItem);
@@ -1492,4 +1492,32 @@ test('authority source collection skips empty candidates, merges by priority, de
   }
   const identities = mixed.map(item => item.id ?? `${item.source}\0${item.title}\0${item.detail}`);
   assert.equal(new Set(identities).size, identities.length, 'duplicate identities appear only once');
+});
+
+test('retired authority aliases stay suppressed regardless of entry order or cap', () => {
+  const h = harness();
+  const evidenceFor = (authoritySources: unknown[]) => h.service
+    .buildGoalSurfaceDataModel('goal-1', {
+      goal_id: 'goal-1',
+      authority_sources: authoritySources,
+      doc_registry: {
+        items: [
+          { id: 'doc-x', title: 'Retired X', status: 'retired' },
+          { id: 'doc-ctrl', title: 'Control', url: 'https://example.com/control' },
+        ],
+      },
+    }).evidence;
+
+  const urlOnly = { title: 'Old', url: 'https://example.com/old-doc' };
+  const bridge = { id: 'doc-x', title: 'Bridge', url: 'https://example.com/old-doc' };
+
+  const bridgeFirst = evidenceFor([bridge, urlOnly]);
+  const urlFirst = evidenceFor([urlOnly, bridge]);
+  assert.deepEqual(bridgeFirst.map(item => item.title), ['Control']);
+  assert.deepEqual(urlFirst.map(item => item.title), ['Control']);
+
+  // Also ensure a retired bridge sitting past MAX_EVIDENCE (40) still suppresses an earlier alias.
+  const filler = Array.from({ length: 42 }, (_, idx) => ({ id: `keep-${idx}`, title: `Keep ${idx}` }));
+  const beyondCap = evidenceFor([urlOnly, ...filler, bridge]);
+  assert.equal(beyondCap.some(item => item.title === 'Old' || item.url === 'https://example.com/old-doc'), false);
 });
