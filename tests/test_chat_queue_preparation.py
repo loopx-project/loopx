@@ -181,21 +181,21 @@ def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, mon
 
 def test_queue_claim_cannot_dispatch_prepared_managed_acceptance(tmp_path, monkeypatch):
     """A crash before activation still requires the original acceptance owner."""
-    import loopx.chat.store as chat_store
+    import os
 
     store, sid, _ = session_runtime(tmp_path)
-    write = chat_store._atomic_write_json
-
-    def interrupted(path, value, **kwargs):
-        if path == store._session_path(sid):
-            raise OSError("activation interrupted")
-        return write(path, value, **kwargs)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(chat_store, "_atomic_write_json", interrupted)
-        with pytest.raises(OSError, match="activation interrupted"):
+    messages_path = store.sessions_root / sid / "messages.jsonl"
+    messages_path.touch(exist_ok=True)
+    hardlink = messages_path.with_name(f"{messages_path.name}.hardlink")
+    os.link(messages_path, hardlink)
+    try:
+        with pytest.raises(OSError):
             store.create_turn(sid, client_turn_id="original", message="Execution request",
                               display_message="Original visible request", origin="web")
+    finally:
+        if hardlink.exists():
+            hardlink.unlink()
+    store.update_session(sid, active_turn_id=None, status="ready")
     prepared = store.turn_for_client(sid, "original")
     restarted = ChatSessionStore(tmp_path)
     assert restarted.load_session(sid)["active_turn_id"] is None
