@@ -99,3 +99,13 @@ export type {
 } from './init-command.ts'
 export { resolvePluginLoopXCommand } from './managed-runtime.ts'
 export type { LoopXRuntimeOptions } from './managed-runtime.ts'
+export { BackgroundJobWaitRegistry } from './wait-ownership.ts'
+export type {
+  BackgroundJobWaitBinding,
+  ContinuationAdmissionAction,
+  ContinuationAdmissionDecision,
+  ContinuationAdmissionRequest,
+  ExpectedWaitOwner,
+  RegisterWaitInput,
+  WaitBindingStatus,
+} from './wait-ownership.ts'

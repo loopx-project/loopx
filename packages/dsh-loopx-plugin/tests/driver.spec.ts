@@ -3647,6 +3647,135 @@ describe('continuation Core command route parity', () => {
   })
 })
 
+describe('driver background-job wait ownership across jobId reuse (Issue #8532)', () => {
+  it('prevents delayed t1/r1 settled, cancelled, failed, or bare replays from waking or clearing reused jobId on t2/r2', async () => {
+    const fixture = runnerFixture()
+    const host = fakeAgent()
+    const driver = makeDriver(fixture)
+    try {
+      // Activate session and consume initial continuation evaluation so subsequent
+      // evaluations come strictly from background-job settlement admission.
+      observeActivated(driver, host)
+      await waitFor(() => host.nextTurn.length === 1)
+      driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+      const baselineQuotaCalls = fixture.quotaCalls.length
+
+      // 1) Register job 'j' for (t1, r1) and settle it.
+      const firstBinding = driver.registerBackgroundJobWait(host.agent, {
+        todoId: 't1',
+        receiptId: 'r1',
+        jobId: 'j',
+      })
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't1', 'r1')).toMatchObject({
+        action: 'wait_for_owned_job',
+        shouldRun: false,
+        blockingJobIds: ['j'],
+      })
+
+      const firstSettled = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+      })
+      expect(firstSettled).toMatchObject({
+        action: 'run_now',
+        shouldRun: true,
+        blockingJobIds: [],
+      })
+      await waitFor(() => host.nextTurn.length === 1)
+      driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+      const afterFirstWakeQuotaCalls = fixture.quotaCalls.length
+      expect(afterFirstWakeQuotaCalls).toBeGreaterThan(baselineQuotaCalls)
+
+      // 2) Reuse the same jobId 'j' in the same session for (t2, r2).
+      const secondBinding = driver.registerBackgroundJobWait(host.agent, {
+        todoId: 't2',
+        receiptId: 'r2',
+        jobId: 'j',
+      })
+      expect(secondBinding.generation).toBeGreaterThan(firstBinding.generation)
+
+      // 3) Replay delayed notifications carrying stale (t1, r1), stale generation, or bare context
+      // across settled, cancelled, and failed outcomes — none may wake the driver or clear (t2, r2).
+      for (const outcome of ['settled', 'cancelled', 'failed'] as const) {
+        const replayByWork = driver.settleBackgroundJobWait(host.agent, 'j', outcome, {
+          selectedTodoId: 't1',
+          receiptId: 'r1',
+        })
+        expect(replayByWork.action).toBe('skip_duplicate_wakeup')
+        expect(replayByWork.shouldRun).toBe(false)
+
+        const replayByGen = driver.settleBackgroundJobWait(host.agent, 'j', outcome, {
+          generation: firstBinding.generation,
+        })
+        expect(replayByGen.action).toBe('skip_duplicate_wakeup')
+        expect(replayByGen.shouldRun).toBe(false)
+
+        const mismatchedGenOnLiveWork = driver.settleBackgroundJobWait(host.agent, 'j', outcome, {
+          selectedTodoId: 't2',
+          receiptId: 'r2',
+          generation: firstBinding.generation,
+        })
+        expect(mismatchedGenOnLiveWork.action).toBe('wait_for_owned_job')
+        expect(mismatchedGenOnLiveWork.shouldRun).toBe(false)
+        expect(mismatchedGenOnLiveWork.blockingJobIds).toEqual(['j'])
+
+        const bareReplay = driver.settleBackgroundJobWait(host.agent, 'j', outcome)
+        expect(bareReplay.action).toBe('skip_duplicate_wakeup')
+        expect(bareReplay.shouldRun).toBe(false)
+      }
+
+      // Cross-session / unknown jobId notification must also not wake this session.
+      const unownedWake = driver.settleBackgroundJobWait(host.agent, 'job-unowned', 'cancelled')
+      expect(unownedWake.shouldRun).toBe(false)
+
+      // Give microtasks a tick and verify zero spurious driver evaluations occurred.
+      await new Promise<void>(resolve => setTimeout(resolve, 10))
+      expect(fixture.quotaCalls.length).toBe(afterFirstWakeQuotaCalls)
+      expect(host.nextTurn).toHaveLength(0)
+
+      // Verify (t2, r2) remains actively waiting on 'j'.
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't2', 'r2')).toMatchObject({
+        action: 'wait_for_owned_job',
+        shouldRun: false,
+        blockingJobIds: ['j'],
+      })
+
+      // 4) Deliver the genuine (t2, r2) notification -> unblocks and triggers exactly one wakeup.
+      const secondSettled = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+        selectedTodoId: 't2',
+        receiptId: 'r2',
+      })
+      expect(secondSettled).toMatchObject({
+        action: 'run_now',
+        shouldRun: true,
+        blockingJobIds: [],
+      })
+      await waitFor(() => host.nextTurn.length === 1)
+      driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+      const afterSecondWakeQuotaCalls = fixture.quotaCalls.length
+      expect(afterSecondWakeQuotaCalls).toBeGreaterThan(afterFirstWakeQuotaCalls)
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't2', 'r2')).toMatchObject({
+        action: 'run_now',
+        shouldRun: true,
+        blockingJobIds: [],
+      })
+
+      // Duplicate replay of (t2, r2) is suppressed and queues zero turns.
+      const dupSecond = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+        selectedTodoId: 't2',
+        receiptId: 'r2',
+      })
+      expect(dupSecond.action).toBe('skip_duplicate_wakeup')
+      expect(dupSecond.shouldRun).toBe(false)
+      await new Promise<void>(resolve => setTimeout(resolve, 10))
+      expect(fixture.quotaCalls.length).toBe(afterSecondWakeQuotaCalls)
+      expect(host.nextTurn).toHaveLength(0)
+    } finally {
+      await driver.dispose()
+    }
+  })
+})
+
 describe.skipIf(process.platform === 'win32')(
   'continuation Core command route parity through the real resolver',
   () => {
