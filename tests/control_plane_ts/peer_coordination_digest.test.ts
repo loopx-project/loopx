@@ -14,6 +14,7 @@ import {
   turnEnvelopeActionSignatureDocument,
 } from "../../loopx/control_plane/quota/turn_envelope.ts";
 import { evaluateTurnEnvelope } from "../../loopx/control_plane/quota/turn_envelope.ts";
+import {prepareContextDelivery, restoreContextDelivery} from "../../loopx/control_plane/quota/context_delivery.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 
 const OBSERVED_AT = "2026-11-27T05:00:00Z";
@@ -347,4 +348,48 @@ test("TurnEnvelope v0/v1 and progressive opening preserve peer_coordination_dige
   });
   const selections = ((selected.initial_read_plan as JsonObject)?.selections ?? []) as JsonObject[];
   assert.ok(selections.some((entry) => entry.pointer === "/peer_coordination_digest"));
+});
+
+test("optional discovery uses spare bytes and never competes with facts or repeats on overflow", () => {
+  const request = {schema_version: PEER_COORDINATION_DIGEST_REQUEST_SCHEMA_VERSION,
+    goal_id: "goal-coord", agent_id: "agent-a", registered_agent_count: 2,
+    work_items: multiAgentWorkItems(), observed_at: OBSERVED_AT};
+  const first = projectPeerCoordinationDigest(request);
+  const {optional, ...facts} = first.digest as JsonObject;
+  assert.equal(optional, "agent-directory");
+  assert.equal(facts.omitted, 1);
+  const tight = projectPeerCoordinationDigest({...request, max_bytes: Number(first.serialized_delta_bytes) - 1});
+  assert.deepEqual(tight.digest, facts);
+  assert.deepEqual(tight.displayed_opportunity_ids, first.displayed_opportunity_ids);
+  const empty = projectPeerCoordinationDigest({...request, max_bytes: 128});
+  assert.deepEqual(empty.displayed_opportunity_ids, []);
+  assert.equal((empty.digest as JsonObject).optional, undefined);
+  const next = projectPeerCoordinationDigest({...request, seen_opportunity_ids: first.displayed_opportunity_ids});
+  assert.equal((next.digest as JsonObject).optional, undefined);
+  assert.notDeepEqual(next.displayed_opportunity_ids, first.displayed_opportunity_ids);
+  const quiet = projectPeerCoordinationDigest({...request, seen_opportunity_ids: first.active_opportunity_ids});
+  assert.equal(quiet.serialized_delta_bytes, 0);
+  assert.equal(quiet.digest, null);
+  const renewed = projectPeerCoordinationDigest({...request, seen_opportunity_ids: ["opp_retired"]});
+  assert.deepEqual(renewed.digest, first.digest);
+
+  // Replace old facts and recover the exact view after removal of the hint
+  // or the entire digest, through both host shapes.
+  const scope = {goal_id: request.goal_id, agent_id: request.agent_id, session_id: "one", context_epoch: "epoch"};
+  for (const surface of ["quota_packet", "managed_model_input"]) {
+    const wrap = (digest: unknown): JsonObject => {
+      const task = {reason: "Unchanged context. ".repeat(400), ...(digest ? {peer_coordination_digest: digest} : {})};
+      return surface === "quota_packet" ? task : {instructions: "Review", request: {task_context: task}};
+    };
+    const args = {scope, surface, capture_id: "current"};
+    const baseline = prepareContextDelivery({...args, capture_id: "previous", context: wrap(first.digest)});
+    for (const {digest} of [next, quiet]) {
+      const context = wrap(digest);
+      const current = prepareContextDelivery({...args, context});
+      const delivery = prepareContextDelivery({...args, context, baseline, retained: {complete: true, target: baseline.target}});
+      assert.equal(delivery.mode, "delta");
+      assert.doesNotMatch(JSON.stringify(delivery), /agent-directory/);
+      assert.deepEqual(restoreContextDelivery({delivery, baseline, current}).context, context);
+    }
+  }
 });
