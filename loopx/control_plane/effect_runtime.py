@@ -75,6 +75,9 @@ from .runtime.process_priority import (
     reset_child_idle_ioprio as _reset_child_idle_ioprio,
     should_avoid_publishing_shared_runtime as _should_avoid_publishing_shared_runtime,
 )
+from .effect_runtime_snapshot_registry import (
+    load_local_snapshot_methods as load_local_snapshot_methods,
+)
 from .runtime.stdio_transport import EffectRuntimeStdio
 from .runtime.tcp_pool import (
     close_pooled_endpoint, encode_rpc_json as _encode_rpc_json,
@@ -90,9 +93,7 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_LOCAL_SNAPSHOT_BYTES = 64 * 1024 * 1024
 # Shared packaged transport eligibility; business authority stays with each method.
-LOCAL_SNAPSHOT_METHODS = frozenset(json.loads(
-    Path(__file__).with_name("effect_runtime_snapshot_methods.json").read_text(encoding="utf-8"),
-))
+LOCAL_SNAPSHOT_METHODS = load_local_snapshot_methods()
 MAX_STARTUP_DIAGNOSTIC_BYTES = 8 * 1024
 STARTUP_LOCK_TIMEOUT_SECONDS = 15.0
 STARTUP_POLL_SECONDS = 0.025

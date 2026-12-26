@@ -1,0 +1,101 @@
+import {
+  lazyHandler,
+  type EffectRuntimeHandlerEntry,
+} from "../effect_runtime_handler_registry.ts";
+import { requireJsonObject as requiredObject } from "../runtime_decode.ts";
+
+export function createWorkItemsEffectHandlers(): readonly EffectRuntimeHandlerEntry[] {
+  return [
+    ["work_item.action_portfolio.project", lazyHandler(() => import("./action_portfolio.ts"), ({projectQuotaActionPortfolio}) => projectQuotaActionPortfolio)],
+    ["work_item.action_selection.qualify", lazyHandler(() => import("./action_portfolio.ts"), ({qualifyActionSelection}) => qualifyActionSelection)],
+    ["work_item.action_selection.admission.project", lazyHandler(() => import("./action_selection_admission.ts"), ({projectCurrentActionSelectionAdmission}) => projectCurrentActionSelectionAdmission)],
+    ["work_item.action_selection.recovery.project", lazyHandler(() => import("./action_selection_admission.ts"), ({projectActionSelectionRecovery}) => projectActionSelectionRecovery)],
+    [
+      "work_item.action_selection.reconcile_retained",
+      lazyHandler(() => import("./action_portfolio.ts"), ({reconcileRetainedActionSelection}) => reconcileRetainedActionSelection),
+    ],
+    ["work_item.task_graph.status", lazyHandler(() => import("./task_graph.ts"), ({projectStatusTaskGraph}) => projectStatusTaskGraph)],
+    ["work_item.task_graph.goal_topology", lazyHandler(() => import("./task_graph.ts"), ({projectGoalTaskMap}) => projectGoalTaskMap)],
+    ["work_item.refresh_recommendation.resolve", lazyHandler(() => import("./refresh_recommendation.ts"), ({resolveRefreshRecommendation}) => resolveRefreshRecommendation)],
+    ["work_item.refresh_recommendation.lane", lazyHandler(() => import("./refresh_recommendation.ts"), ({resolveLaneRecommendation}) => resolveLaneRecommendation)],
+    ["work_item.delivery_history.project", lazyHandler(() => import("./delivery_history.ts"), ({projectDeliveryHistory}) => projectDeliveryHistory)],
+    ["work_item.delivery_response.project", lazyHandler(() => import("./delivery_history.ts"), ({projectDeliveryResponse}) => projectDeliveryResponse)],
+    ["work_item.delivery_claim.validate", lazyHandler(() => import("./delivery_outcome.ts"), ({validateDeliveryClaim}) => validateDeliveryClaim)],
+    ["work_item.autonomous_replan_ack_history.project", lazyHandler(() => import("./autonomous_replan_ack_history_policy.ts"), ({evaluateAutonomousReplanAckHistoryPolicy}) => evaluateAutonomousReplanAckHistoryPolicy)],
+    ["work_item.goal_route_hint.project", lazyHandler(() => import("./goal_route_hint_policy.ts"), ({projectGoalRouteHint}) => projectGoalRouteHint)],
+    ["work_items.team_plan.preview", lazyHandler(() => import("./team_plan.ts"), ({previewTeamPlan}) => previewTeamPlan)],
+    ["work_items.team_plan.plan", lazyHandler(() => import("./team_plan.ts"), ({planTeamTransaction}) => planTeamTransaction)],
+    ["work_items.team_plan.identity", lazyHandler(() => import("./team_plan.ts"), ({teamTransactionIdentity}) => value => teamTransactionIdentity(requiredObject(value, "team plan request")))],
+    ["work_items.team_plan.commit", lazyHandler(() => import("./team_plan_authority.ts"), ({commitLocalTeamPlan}) => commitLocalTeamPlan)],
+    ["work_item.external_progress_review.evaluate", lazyHandler(() => import("./external_progress_review_policy.ts"),
+      ({evaluateExternalProgressReview}) => evaluateExternalProgressReview)],
+    ["work_item.interaction_execution.project", lazyHandler(() => import("./interaction_contract.ts"), ({projectInteractionExecution}) => projectInteractionExecution)],
+    ["work_item.interaction_cli_actions.project", lazyHandler(() => import("./interaction_cli_channel_policy.ts"), ({projectInteractionNextCliActions}) => projectInteractionNextCliActions)],
+    ["work_item.interaction_cli_channel.project", lazyHandler(() => import("./interaction_cli_channel_policy.ts"), ({projectInteractionCliChannel}) => projectInteractionCliChannel)],
+    ["work_item.execution_preparation.project", lazyHandler(() => import("./execution_preparation.ts"), ({projectExecutionPreparation}) => projectExecutionPreparation)],
+    ["work_item.interaction_reads.project", lazyHandler(() => import("../quota/turn_envelope.ts"), ({projectInteractionReadsAndGuidance}) => projectInteractionReadsAndGuidance)],
+    ["work_item.blocked_wait_observation.project", lazyHandler(() => import("./interaction_contract.ts"), ({projectBlockedSuccessorWaitObservation}) => projectBlockedSuccessorWaitObservation)],
+    ["work_item.context.plan", lazyHandler(() => import("./interaction_contract.ts"), ({planInteractionWorkContext}) => planInteractionWorkContext)],
+    ["work_item.context.project", lazyHandler(() => import("./interaction_contract.ts"), ({readAndProjectInteractionWorkContext}) => readAndProjectInteractionWorkContext)],
+    ["work_item.replan_settlement.project", lazyHandler(() => import("./replan_settlement.ts"), ({projectReplanSettlementContract}) => projectReplanSettlementContract)],
+    ["work_item.replan_semantics.project", lazyHandler(() => import("./replan_semantics.ts"), ({projectReplanWriteback}) => projectReplanWriteback)],
+    ["work_item.replan_context.project", lazyHandler(() => import("./replan_context.ts"), ({readAndProjectReplanContext}) => readAndProjectReplanContext)],
+    ["work_item.replan_context.project_snapshot", lazyHandler(() => import("./replan_context.ts"), ({projectReplanContextSnapshot}) => projectReplanContextSnapshot)],
+    ["work_item.yardstick.capture", lazyHandler(() => import("./yardstick_decision.ts"), ({normalizeWorkYardstickCapture}) => normalizeWorkYardstickCapture)],
+    ["work_item.yardstick.presentation", lazyHandler(() => import("./yardstick_source.ts"), ({projectWorkYardstickPresentations}) => projectWorkYardstickPresentations)],
+    ["work_item.yardstick.sources", lazyHandler(() => import("./yardstick_source.ts"), ({projectWorkYardstickSourceRequests}) => projectWorkYardstickSourceRequests)],
+    ["work_item.yardstick.continuation", lazyHandler(() => import("./yardstick_source.ts"), ({validateWorkYardstickContinuation}) => validateWorkYardstickContinuation)],
+    ["work_item.lifecycle.evaluate", lazyHandler(() => import("./lifecycle_policy.ts"), ({evaluateWorkItemLifecyclePolicy}) => evaluateWorkItemLifecyclePolicy)],
+    ["explore.finding.admit", lazyHandler(() => import("../capabilities/explore_work_finding.ts"), ({admitExploreWorkFinding}) => admitExploreWorkFinding)],
+    ["explore.finding.receipt", lazyHandler(() => import("./yardstick_decision.ts"), ({projectExploreFindingReceipt}) => projectExploreFindingReceipt)],
+    ["explore.configuration.resolve", lazyHandler(() => import("../capabilities/explore_configuration.ts"), ({resolveExploreConfiguration}) => resolveExploreConfiguration)],
+    ["explore.configuration.goal", lazyHandler(() => import("../capabilities/explore_configuration.ts"), ({resolveExploreGoalConfiguration}) => resolveExploreGoalConfiguration)],
+    ["explore.configuration.plan", lazyHandler(() => import("../capabilities/explore_configuration.ts"), ({planExploreConfiguration}) => planExploreConfiguration)],
+    ["explore.result.normalize", lazyHandler(() => import("../capabilities/explore_result_writeback.ts"), ({normalizeExploreResultAttachment}) => normalizeExploreResultAttachment)],
+    ["explore.execution.normalize", lazyHandler(() => import("../capabilities/explore_execution_observation.ts"), ({normalizeExploreExecutionObservation}) => normalizeExploreExecutionObservation)],
+    ["explore.measurements.normalize", lazyHandler(() => import("../capabilities/explore_measurements.ts"), ({normalizeExploreMeasurementsRequest}) => normalizeExploreMeasurementsRequest)],
+    ["explore.result.evolution", lazyHandler(() => import("../capabilities/explore_result_writeback.ts"), ({planExploreQuestionEvolution}) => planExploreQuestionEvolution)],
+    ["explore.result.intent", lazyHandler(() => import("../capabilities/explore_result_writeback.ts"), ({produceExploreResultIntent}) => produceExploreResultIntent)],
+    ["explore.turn_context", lazyHandler(() => import("../capabilities/explore_context_delivery.ts"),
+      ({projectEmptyExploreTurnContext}) => async params => {
+        const empty = projectEmptyExploreTurnContext(params);
+        if (empty !== undefined) return empty;
+        const {projectExploreTurnContext} = await import("../capabilities/explore_turn_context.ts");
+        const yardstick = params.graph_enabled === true && params.yardstick_enabled === true
+          ? await import("./yardstick_decision.ts") : undefined;
+        return projectExploreTurnContext(params, yardstick);
+      })],
+    ["explore.research.normalize", lazyHandler(() => import("../capabilities/explore_research.ts"), ({normalizeResearchObservation}) => normalizeResearchObservation)],
+    ["explore.research.validate_attribution", lazyHandler(() => import("../capabilities/explore_research.ts"), ({validateResearchAttribution}) => validateResearchAttribution)],
+    ["explore.research.validate_execution", lazyHandler(() => import("../capabilities/explore_research_execution.ts"), ({validateResearchExecution}) => validateResearchExecution)],
+    ["explore.research.composition_policy", lazyHandler(() => import("../capabilities/explore_research_execution.ts"), ({normalizeResearchCompositionPolicy}) => normalizeResearchCompositionPolicy)],
+    ["explore.research.composition_facts", lazyHandler(() => import("../capabilities/explore_research_execution.ts"), ({researchCompositionFacts}) => researchCompositionFacts)],
+    ["explore.research.composition", lazyHandler(() => import("../capabilities/explore_research_execution.ts"), ({projectResearchComposition}) => projectResearchComposition)],
+    ["explore.research.composition_writeback", lazyHandler(() => import("../capabilities/explore_research_execution.ts"), ({qualifyResearchCompositionWriteback}) => qualifyResearchCompositionWriteback)],
+    ["explore.research.composition_successor", lazyHandler(() => import("../capabilities/explore_research_execution.ts"), ({validateResearchCompositionSuccessor}) => validateResearchCompositionSuccessor)],
+    ["explore.research.completion", lazyHandler(() => import("../capabilities/explore_research_execution.ts"), ({qualifyResearchCompletion}) => qualifyResearchCompletion)],
+    ["explore.research.frontier", lazyHandler(() => import("../capabilities/explore_research.ts"), ({projectResearchFrontier}) => projectResearchFrontier)],
+    ["explore.yardstick_fidelity.evaluate", lazyHandler(() => import("../capabilities/yardstick_fidelity.ts"), ({evaluateScopedYardstickFidelity}) => evaluateScopedYardstickFidelity)],
+    ["explore.budgeted_continuation.evaluate", lazyHandler(() => import("../capabilities/budgeted_continuation.ts"), ({evaluateBudgetedContinuationPlan}) => evaluateBudgetedContinuationPlan)],
+    ["explore.counterfactual_continuation.evaluate", lazyHandler(() => import("../capabilities/counterfactual_continuation.ts"), ({evaluateCounterfactualContinuations}) => evaluateCounterfactualContinuations)],
+    ["explore.evolutionary_population.evaluate", lazyHandler(() => import("../capabilities/evolutionary_search.ts"), ({evaluateEvolutionaryPopulation}) => evaluateEvolutionaryPopulation)],
+    ["explore.trajectory_plateau.evaluate", lazyHandler(() => import("../capabilities/trajectory_plateau.ts"), ({evaluateTrajectoryPlateau}) => evaluateTrajectoryPlateau)],
+    ["explore.checkpoint_ratchet.evaluate", lazyHandler(() => import("../capabilities/checkpoint_ratchet.ts"), ({evaluateCheckpointRatchetDecision}) => evaluateCheckpointRatchetDecision)],
+    ["methodology.operators.catalog", lazyHandler(() => import("../capabilities/stage_methodology_operator.ts"), ({listStageMethodologyOperators}) => listStageMethodologyOperators)],
+    ["methodology.operator.verify_output", lazyHandler(() => import("../capabilities/stage_methodology_operator.ts"), ({verifyMethodologyOperatorOutputHandler}) => verifyMethodologyOperatorOutputHandler)],
+    ["work_item.replan_history.project", lazyHandler(() => import("./replan_history_settlement.ts"), ({projectSettledReplanHistory}) => projectSettledReplanHistory)],
+    ["work_item.replan_history.project_snapshot", lazyHandler(() => import("./replan_history_snapshot.ts"), ({projectReplanHistorySnapshot}) => projectReplanHistorySnapshot)],
+    [
+      "work_item.replan_settlement.reentry",
+      lazyHandler(() => import("./replan_settlement.ts"), ({projectTodoLifecycleSettlementReentry}) => projectTodoLifecycleSettlementReentry),
+    ],
+    [
+      "work_item.autonomous_replan_policy.evaluate",
+      lazyHandler(() => import("./autonomous_replan_policy_rules.ts"), ({evaluateAutonomousReplanPolicy}) => evaluateAutonomousReplanPolicy),
+    ],
+    [
+      "work_item.progress_observation.evaluate",
+      lazyHandler(() => import("./progress_observation_policy.ts"), ({evaluateProgressObservationPolicy}) => evaluateProgressObservationPolicy),
+    ],
+  ];
+}

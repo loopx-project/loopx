@@ -1,0 +1,12 @@
+[
+  "goal.vision_wait.project",
+  "goal.checkpoint_read_context.resolve",
+  "goal.checkpoint_read_context.commit",
+  "goal.checkpoint_read_context.inspect_replay",
+  "progress_review.context.qualify",
+  "goals.goal_channel_projection.policy",
+  "goal.lifecycle_board.project",
+  "goal.orphaned_state.evaluate",
+  "goal.vision_packet.compact",
+  "handoff.fragments.evaluate"
+]

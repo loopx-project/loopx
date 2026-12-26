@@ -816,6 +816,37 @@ def test_snapshot_method_declaration_rotates_runtime_and_changes_eligibility(
     assert replacement["pid"] != original["pid"]
 
 
+def test_domain_snapshot_method_declaration_parity_and_rotation(
+    tmp_path: Path, monkeypatch, request,
+) -> None:
+    # 1. Fail-closed duplicate detection in Python loader mirrors TS registry.
+    scratch = tmp_path / "manifest-check"
+    (scratch / "todos").mkdir(parents=True)
+    (scratch / "effect_runtime_snapshot_methods.json").write_text(json.dumps(["runtime.one"]) + "\n", encoding="utf-8")
+    (scratch / "todos" / "effect_snapshot_methods.json").write_text(json.dumps(["todo.two"]) + "\n", encoding="utf-8")
+    assert effect_runtime.load_local_snapshot_methods(scratch) == frozenset({"runtime.one", "todo.two"})
+    (scratch / "todos" / "effect_snapshot_methods.json").write_text(json.dumps(["runtime.one"]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate local snapshot method declaration"):
+        effect_runtime.load_local_snapshot_methods(scratch)
+
+    # 2. Mutating a domain-owned effect_snapshot_methods.json rotates fingerprint and eligibility.
+    staged_root, _ = observe_copied_runtime(tmp_path, monkeypatch, request)
+    monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
+    original_fingerprint = effect_runtime._runtime_fingerprint()
+    original = effect_runtime.effect_runtime_result("runtime.ping", {})
+
+    domain_manifest = staged_root / "todos" / "effect_snapshot_methods.json"
+    methods = json.loads(domain_manifest.read_text(encoding="utf-8"))
+    assert "todo.read" in methods
+    methods.remove("todo.read")
+    domain_manifest.write_text(json.dumps(methods) + "\n", encoding="utf-8")
+    assert effect_runtime._runtime_fingerprint() != original_fingerprint
+    with pytest.raises(effect_runtime.EffectRuntimeRejected, match="snapshot transport is unavailable"):
+        effect_runtime.effect_runtime_result("todo.read", {}, large_local_snapshot=True)
+    replacement = effect_runtime.effect_runtime_result("runtime.ping", {})
+    assert replacement["pid"] != original["pid"]
+
+
 def test_runtime_retirement_trace_filters_private_stderr() -> None:
     raw = b'private path/token\nloopx_fixture_retirement:{"event":{}}\nloopx_fixture_retirement:{"event":"lock_release_error","code":"EPERM","token":"private","path":"private","pid":12,"ms":1}\n'
     assert trace_events(raw) == [{"event": "lock_release_error", "pid": 12, "ms": 1, "code": "EPERM"}]

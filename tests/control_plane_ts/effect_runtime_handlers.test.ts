@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {evaluateQuotaSchedulingWriteScopesOverlap} from "../../loopx/control_plane/work_items/task_lease_acquire_decision.ts";
@@ -6,7 +9,12 @@ import {evaluateQuotaSchedulingWriteScopesOverlap} from "../../loopx/control_pla
 import {
   createEffectRuntimeHandlers,
   dispatchEffectRuntimeMethod,
+  mergeEffectRuntimeHandlerEntries,
 } from "../../loopx/control_plane/effect_runtime_handlers.ts";
+import {
+  LOCAL_SNAPSHOT_METHODS,
+  loadLocalSnapshotMethods,
+} from "../../loopx/control_plane/effect_runtime_snapshot_registry.ts";
 
 const handlers = createEffectRuntimeHandlers({
   fingerprint: "test-fingerprint",
@@ -308,4 +316,45 @@ test("runtime validates semantic replan guard stop clauses using UTF-16 code uni
   ) as Record<string, unknown>;
   assert.equal(rejectedBoundary.valid, false);
   assert.equal(rejectedBoundary.diagnostic_code, "malformed_settlement_state");
+});
+
+test("domain handler composition fails closed on duplicate registrations", () => {
+  assert.throws(
+    () =>
+      mergeEffectRuntimeHandlerEntries([
+        [["demo.one", () => ({ ok: true })]],
+        [["demo.one", () => ({ ok: false })]],
+      ]),
+    /duplicate Effect runtime handler registration: demo\.one/,
+  );
+});
+
+test("every declared local snapshot method is registered and duplicate snapshot manifests fail closed", () => {
+  assert.equal(LOCAL_SNAPSHOT_METHODS.size >= 60, true);
+  const missing = [...LOCAL_SNAPSHOT_METHODS].filter((method) => !handlers.has(method));
+  assert.deepEqual(missing, []);
+
+  const scratch = mkdtempSync(join(tmpdir(), "loopx-snap-manifest-"));
+  try {
+    writeFileSync(join(scratch, "effect_runtime_snapshot_methods.json"), JSON.stringify(["a.one"]) + "\n");
+    mkdirSync(join(scratch, "todos"));
+    writeFileSync(join(scratch, "todos", "effect_snapshot_methods.json"), JSON.stringify(["todos.two"]) + "\n");
+    assert.deepEqual([...loadLocalSnapshotMethods(scratch)].sort(), ["a.one", "todos.two"]);
+
+    // Duplicate across root and domain manifest fails closed.
+    writeFileSync(join(scratch, "todos", "effect_snapshot_methods.json"), JSON.stringify(["a.one"]) + "\n");
+    assert.throws(
+      () => loadLocalSnapshotMethods(scratch),
+      /duplicate local snapshot method declaration: a\.one/,
+    );
+
+    // Non-string entry fails closed.
+    writeFileSync(join(scratch, "todos", "effect_snapshot_methods.json"), JSON.stringify([""]) + "\n");
+    assert.throws(
+      () => loadLocalSnapshotMethods(scratch),
+      /must be non-empty strings/,
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
