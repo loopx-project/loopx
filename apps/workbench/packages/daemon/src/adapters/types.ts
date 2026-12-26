@@ -677,6 +677,7 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     LIMI_SOCKET: undefined, LIMI_KEY: undefined, RAH_TOKEN: undefined,
     ...context,
     LOOPX_WORKBENCH_HUB_TOKEN: undefined, LOOCHAT_HUB_TOKEN: undefined, CALLI_HUB_TOKEN: undefined, LOOPX_OAR_HOST_TOKEN: undefined,
+    LOOPX_SUBAGENT_TOKEN: undefined,
     LOOPX_WORKBENCH_OAR_CORE_ROOT: undefined, LOOPX_WORKBENCH_OAR_CORE_HOST_ENTRY: undefined, LOOPX_WORKBENCH_OAR_CORE_ENV: undefined,
     LOOPX_WORKBENCH_OAR_CORE_PYTHON: undefined, LOOPX_WORKBENCH_OAR_CORE_ENTRY: undefined,
     LOOCHAT_OAR_CORE_ROOT: undefined, LOOCHAT_OAR_CORE_HOST_ENTRY: undefined, LOOCHAT_OAR_CORE_ENV: undefined,
@@ -686,6 +687,7 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
     const upper = key.toUpperCase();
     if (
       upper === 'LOOPX_OAR_HOST_TOKEN' ||
+      upper === 'LOOPX_SUBAGENT_TOKEN' ||
       upper === 'LOOPX_WORKBENCH_HUB_TOKEN' ||
       upper === 'LOOPX_WORKBENCH_TOKEN' ||
       upper === 'LOOCHAT_HUB_TOKEN' ||

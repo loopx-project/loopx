@@ -43,7 +43,7 @@ const SHELL_WRAPPER_RE = /^(?:\/\S*\/)?(?:ba|z|)sh\s+-l?c\s+([\s\S]+)$/;
 
 const SHELL_VALUE = String.raw`(?:'[^']*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|\\.|[^\s'"\\;&|])+`;
 const HEADER_VALUE = String.raw`(?:'[^']*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|[^\s'";&|]+)`;
-const PROVIDER_TOKEN_SHAPE_SOURCE = [
+export const PROVIDER_TOKEN_SHAPE_SOURCE = [
   String.raw`\bgh[pousr]_[a-z0-9]{16,}\b`,
   String.raw`\bgithub_pat_[a-z0-9_]{20,}`,
   String.raw`\b(?:akia|asia)[a-z0-9]{16}\b`,

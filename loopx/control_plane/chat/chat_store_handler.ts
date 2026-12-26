@@ -42,6 +42,7 @@ import {
   bindManagedWorktree,
   claimNextQueuedTurn,
   closeSessionIfIdle,
+  createAsyncSubagentSession,
   createSession,
   handoffCheck,
   handoffCommit,
@@ -62,6 +63,7 @@ import {
   restoreManagedSessionIfIdle,
   sessionCandidates,
   sessionSnapshot,
+  updateAsyncSubagentCallback,
   updateSession,
 } from "./chat_session_store.ts";
 import { throwChatValueError } from "./chat_store_io.ts";
@@ -70,8 +72,10 @@ type ChatStoreOp = (params: JsonObject) => Promise<JsonObject>;
 
 const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
   "session.create": createSession,
+  "session.create_async_subagent": createAsyncSubagentSession,
   "session.load": loadSession,
   "session.update": updateSession,
+  "session.update_async_subagent_callback": updateAsyncSubagentCallback,
   "session.reserve_outcome_request": reserveLoopxOutcomeRequest,
   "session.bind_managed_worktree": bindManagedWorktree,
   "session.prepare_resume": prepareManagedSessionResume,
@@ -127,6 +131,7 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
 
 const OPS_WITHOUT_SESSION_ID = new Set([
   "session.create",
+  "session.create_async_subagent",
   "session.bind_managed_worktree",
   "session.handoff_check",
   "session.candidates",

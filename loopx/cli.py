@@ -12,6 +12,9 @@ if __name__ == "__main__":
 from .cli_commands.spend_ceiling import (
     register_spend_ceiling_command, handle_spend_ceiling_command,
 )
+from .cli_commands.subagent import (
+    register_subagent_command, handle_subagent_command,
+)
 from .cli_commands.automation_cadence import (
     register_automation_cadence_command, handle_automation_cadence_command,
 )
@@ -336,6 +339,7 @@ def build_parser() -> LoopXArgumentParser:
     register_coordination_shadow_command(sub, add_subcommand_format)
     register_automation_cadence_command(sub, add_subcommand_format)
     register_spend_ceiling_command(sub, add_subcommand_format)
+    register_subagent_command(sub, add_subcommand_format)
     register_authority_archive_command(sub, add_subcommand_format)
     register_remote_authority_command(sub, add_subcommand_format)
     register_task_lease_command(sub, add_subcommand_format)
@@ -812,6 +816,12 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     )
     if spend_result is not None:
         return spend_result
+
+    subagent_result = handle_subagent_command(
+        args, output_format=output_format, print_payload=print_payload,
+    )
+    if subagent_result is not None:
+        return subagent_result
 
     authority_shadow_result = handle_authority_shadow_command(
         args,

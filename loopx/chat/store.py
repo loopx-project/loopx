@@ -229,6 +229,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         requested_agent_reasoning_effort: str | None | object = _MODEL_SELECTION_UNSET,
         codex_chat_configuration: dict[str, Any] | None = None, initial_input: ManagedInitialInput | None = None,
         agent_reasoning_effort: str | None = None, agent_service_tier: str | None = None,
+        async_subagent: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         model_settings = normalize_session_model_settings(
             model=agent_model_id, effort=agent_reasoning_effort, tier=agent_service_tier,
@@ -256,6 +257,8 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             }
             bind_initial_worktree(self, probe, session_id, initial_worktree)
             worktree_fields = {k: probe[k] for k in ("managed_worktree", "managed_worktree_registration", "managed_worktree_source") if k in probe}
+        if async_subagent is not None:
+            raise ValueError("async_subagent metadata can only be created via internal async subagent spawn")
         params: dict[str, Any] = {
             "goal_id": goal_id, "goal_instance_id": goal_instance_id, "managed_agent_id": managed_agent_id,
             "managed_workspace_path": managed_workspace_path, "managed_permission_mode": loop_permission,
@@ -263,12 +266,82 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             "upstream_thread_id": upstream_thread_id, "upstream_mode": upstream_mode, "channel_id": channel_id,
             "session_id": session_id, "session_mode": session_mode, "executor_endpoint_id": executor_endpoint_id,
             "host_surface": host_surface, "attached_capabilities": attached_capabilities, "codex_home": codex_home,
-            "project_context": project_context, "steward_context": steward_context, "model_settings": model_settings,
+            "project_context": project_context, "steward_context": steward_context,
+            "model_settings": model_settings,
             "codex_chat_configuration": codex_chat_configuration,
             "initial_input": dict(initial_input) if initial_input is not None else None,
             "initial_worktree_fields": worktree_fields,
         }
         return as_dict(self._tx("session.create", params, number_source=params).get("session"))
+
+    def create_async_subagent_session(
+        self,
+        *,
+        session_id: str,
+        goal_id: str | None,
+        agent_id: str,
+        adapter_kind: str,
+        upstream_thread_id: str,
+        channel_id: str,
+        async_subagent: Mapping[str, Any],
+        upstream_mode: str = "default",
+        session_mode: str = CHAT_SESSION_MODE_MANAGED,
+        executor_endpoint_id: str | None = None,
+        requested_agent_model_id: str | None | object = _MODEL_SELECTION_UNSET,
+        requested_agent_reasoning_effort: str | None | object = _MODEL_SELECTION_UNSET,
+    ) -> dict[str, Any]:
+        model_settings = normalize_session_model_settings(
+            model=None,
+            effort=None,
+            tier=None,
+            requested_model=requested_agent_model_id,
+            requested_effort=requested_agent_reasoning_effort,
+        )
+        params: dict[str, Any] = {
+            "session_id": session_id,
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "adapter_kind": adapter_kind,
+            "upstream_thread_id": upstream_thread_id,
+            "upstream_mode": upstream_mode,
+            "channel_id": channel_id,
+            "session_mode": session_mode,
+            "executor_endpoint_id": executor_endpoint_id,
+            "async_subagent": dict(async_subagent),
+            "model_settings": model_settings,
+        }
+        return as_dict(self._tx("session.create_async_subagent", params, number_source=params).get("session"))
+
+    def update_async_subagent_callback(
+        self,
+        session_id: str,
+        *,
+        expected_callback_state: str | set[str] | list[str] | None = None,
+        expected_callback_revision: int | None = None,
+        add_settled_turn_id: str | None = None,
+        **changes: Any,
+    ) -> dict[str, Any]:
+        change_dict = dict(changes)
+        expected_state_param: str | list[str] | None
+        if isinstance(expected_callback_state, set):
+            expected_state_param = sorted(expected_callback_state)
+        else:
+            expected_state_param = expected_callback_state
+        params: dict[str, Any] = {
+            "session_id": session_id,
+            "expected_callback_state": expected_state_param,
+            "expected_callback_revision": expected_callback_revision,
+            "add_settled_turn_id": add_settled_turn_id,
+            "changes": change_dict,
+        }
+        return as_dict(
+            self._tx(
+                "session.update_async_subagent_callback",
+                params,
+                held_lock_paths=(self._session_path(session_id),),
+                number_source=change_dict,
+            ).get("session")
+        )
 
     def load_session(self, session_id: str) -> dict[str, Any] | None:
         raw = self._tx("session.load", {"session_id": session_id}).get("session")
