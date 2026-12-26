@@ -743,6 +743,39 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_retry as retry
+
+    store, *_ = steward
+    sid, _, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
+    assert post()[0] == 200
+    agent = store.load_session(sid)["managed_agent_id"]
+    store.update_session(sid, continue_goal=True)
+    for index, (status, stopped) in enumerate([
+        ("interrupted", True), ("failed", True), ("failed", False), ("interrupted", False),
+    ]):
+        op = "advancement." + str(index) * 40
+        request = service._request(sid, agent, op, todo)
+        turn = store.accept_managed_turn(
+            sid, client_turn_id="managed." + op, message="advance", display_message="Advance",
+            origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
+        ).turn
+        tid = turn["turn_id"]
+        store.update_turn(sid, tid, status="starting")
+        if stopped:
+            # A crash after recording Stop can still leave a server_restarted terminal.
+            assert store.begin_turn_interrupt(sid, tid, expected_statuses={"starting"})
+        store.update_turn(sid, tid, status=status, error_code="server_restarted" if status == "failed" else None,
+                          completed_at="2026-01-15T10:00:00Z")
+        store.append_event(sid, tid, kind="turn." + status, payload={})
+        store.update_session(sid, status="ready", active_turn_id=None)
+        prior = store.turn_for_client(sid, "managed." + op)
+        probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
+        assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
+        assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch, provider):
     """After handoff, a retry of a selection must honor the same reset as the first attempt."""
     from dataclasses import replace

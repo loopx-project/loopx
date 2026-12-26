@@ -280,6 +280,11 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
             && event.turn_instance_id === request.turn_instance_id)));
 }
 
+function matchesTurnJournal(entry: JsonObject | null): entry is JsonObject {
+  return entry?.schema_version === "loopx_turn_journal_inspection_v1" && entry.ok === true
+    && entry.goal_matches === true && entry.owner_matches === true && entry.turn_key_matches === true;
+}
+
 /** The same failed worker receipt and ledger must qualify for both
  * direct retries and a new choice following a rejected selector. */
 function quotaWorkerRefusal(
@@ -297,9 +302,8 @@ function quotaWorkerRefusal(
     && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
     && lineage !== null && lineage.goal_id === actor.goal_id && lineage.agent_id === actor.agent_id && lineage.todo_id === todoId
     && basis.journal === "zero_write"
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, [])
     && recorded?.state_written === false && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
 }
@@ -455,8 +459,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       && launch.attempts === 1 && launch.result_present === false
       && launch.settlement_phase === "open" && launch.recorded === false
       && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
-      && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true
-      && current.goal_matches === true && current.owner_matches === true && current.turn_key_matches === true
+      && matchesTurnJournal(current)
       && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
       && unresolvedHostStart(current);
   }
@@ -480,9 +483,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
     && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
     && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
     && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
   if (oarInputRefusal) {
@@ -579,7 +581,7 @@ function quotaRecoveryAttempt(
   if (!parsed) return {retry_allowed: false};
   const slot = parsed.base_slot;
   const refusedReview = review && parsed.stage === "quota_retry" && refusedReviewStart(prior, basis.journal);
-  const restartRecovery = basis.restart_recovery === true;
+  const restartRecovery = isManagedRestartInterruptedTurn(prior);
   const transientPrehost = basis.transient_prehost_recovery === true;
   if (review) {
     if (request.material_review_page_ref !== undefined
@@ -602,18 +604,13 @@ function quotaRecoveryAttempt(
     const validTarget = review || choices
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
-    if (!sameRequest || !validTarget || !isManagedRestartInterruptedTurn(prior)) {
+    // Stop is durable before Chat changes status. Even server_restarted can mask it.
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
-    const unspentRestartJournal = basis.journal === "absent" || (
-      basis.journal === "in_progress_unspent"
-      && inspection !== null
-      && inspection.schema_version === "loopx_turn_journal_inspection_v1"
-      && inspection.ok === true
-      && inspection.goal_matches === true
-      && inspection.owner_matches === true
-      && inspection.turn_key_matches === true
+    const unspentRestartJournal = basis.journal === "absent" ? basis.inspection == null : (
+      basis.journal === "present" && matchesTurnJournal(inspection)
       && unresolvedHostStart(inspection)
       && isDeepStrictEqual(inspection.effects, [])
     );

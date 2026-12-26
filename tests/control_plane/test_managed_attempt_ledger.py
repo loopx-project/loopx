@@ -199,6 +199,7 @@ const restartPrior = {{
   first_event_at: "2026-12-25T06:22:43.200000Z",
   completed_at: "2026-12-25T08:17:58.000000Z",
   error_code: "server_restarted",
+  interrupt_requested: false,
   has_error: true,
   response: null,
 }};
@@ -229,39 +230,24 @@ const unresolvedInspection = {{
 const nowReady = Date.parse("2026-12-25T08:20:00.000Z");
 const nowEarly = Date.parse("2026-12-25T08:18:10.000Z");
 
-const restartReady = admitManagedSessionTurn({{
+const restart = (patch = {{}}) => admitManagedSessionTurn({{
   session, goal, goal_active: true, request, queued_turn_count: 0,
   continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: unresolvedInspection,
-    now_ms: nowReady,
+    quota_recovery: true, prior: restartPrior, journal: "present",
+    inspection: unresolvedInspection, now_ms: nowReady, ...patch,
   }},
 }});
-const restartEarly = admitManagedSessionTurn({{
-  session, goal, goal_active: true, request, queued_turn_count: 0,
-  continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: unresolvedInspection,
-    now_ms: nowEarly,
-  }},
-}});
-const restartUnsafeJournal = admitManagedSessionTurn({{
-  session, goal, goal_active: true, request, queued_turn_count: 0,
-  continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: {{ ...unresolvedInspection, completed_phases: ["host_execute"] }},
-    now_ms: nowReady,
-  }},
-}});
+const restartReady = restart();
+const restartEarly = restart({{now_ms: nowEarly}});
+const unsafeRestarts = [
+  {{inspection: {{...unresolvedInspection, completed_phases: ["host_execute"]}}}},
+  {{inspection: {{...unresolvedInspection, owner_matches: false}}}},
+  {{inspection: {{...unresolvedInspection, turn_key_matches: false}}}},
+  {{inspection: {{...unresolvedInspection, goal_matches: false}}}},
+  {{inspection: null}},
+  {{journal: "absent"}},
+  {{prior: {{...restartPrior, interrupt_requested: true}}}},
+].map(restart);
 
 const prehostPrior = {{
   ...restartPrior,
@@ -386,7 +372,7 @@ const unspentWithoutPhaseRejected = recoverableProgress(session, request, actor,
 console.log(JSON.stringify({{
   restartReady,
   restartEarly,
-  restartUnsafeJournal,
+  unsafeRestarts,
   prehostReady,
   prehostRejectsQuota,
   noSpendCommittedOk,
@@ -397,7 +383,7 @@ console.log(JSON.stringify({{
     assert out["restartReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["restartEarly"]["retry_allowed"] is False
     assert isinstance(out["restartEarly"].get("next_eligible_at_ms"), int)
-    assert out["restartUnsafeJournal"] == {"retry_allowed": False}
+    assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 7
     assert out["prehostReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["prehostRejectsQuota"] == {"retry_allowed": False}
     assert out["noSpendCommittedOk"] == {}
