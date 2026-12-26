@@ -601,7 +601,7 @@ def test_attached_completion_replays_closeout_after_restart(
     store.append_completed_response_events(
         session_id,
         turn_id,
-        response={"message": "durable attached response"},
+        response=store.load_turn(session_id, turn_id)["response"],  # type: ignore[index]
     )
 
     assert store.load_turn(session_id, turn_id)["status"] == "completing"  # type: ignore[index]
