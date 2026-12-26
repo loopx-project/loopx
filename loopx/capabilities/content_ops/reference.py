@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected, EffectRuntimeStartupError, effect_runtime_result
+from .catalog_entry import reference_configuration_descriptor as reference_configuration_descriptor
 
 
 def content_reference_operation(operation: str, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -64,6 +65,3 @@ def write_reference_artifact(path: Path, payload: Mapping[str, Any]) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as output:
         output.write(data)
-
-
-from .catalog_entry import reference_configuration_descriptor as reference_configuration_descriptor
