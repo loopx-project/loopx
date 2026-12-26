@@ -1509,13 +1509,27 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const text = typeof payload.text === 'string' ? payload.text : '';
       return { ...turn, answer: turn.answer + text };
     }
-    case 'answer.final':
+    case 'answer.final': {
+      const response = payload.response as { message?: unknown } | undefined;
+      const finalMsg = typeof response?.message === 'string' && response.message ? response.message : '';
+      if (!turn.segments?.length) {
+        return { ...turn, answer: finalMsg || turn.answer };
+      }
+      if (!finalMsg) return turn;
+      const tail = stripPriorSegmentPrefix(finalMsg, turn.segments);
+      if (tail !== null) return { ...turn, answer: tail || turn.answer };
+      // Adapters may send full pre+post concatenated text on answer.final; never duplicate prior segments below a steer bubble.
+      if (turn.answer || turn.segments.some(seg => seg.answer.trim())) return turn;
+      return { ...turn, answer: finalMsg };
+    }
     case 'turn.completed': {
       const response = payload.response as { message?: unknown } | undefined;
-      const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
-      return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined, answer }
-        : { ...turn, answer };
+      const finalMsg = typeof response?.message === 'string' && response.message ? response.message : '';
+      const mergedLive = turn.segments?.length
+        ? [...turn.segments.map(seg => seg.answer), turn.answer].filter(part => part.trim()).join('\n\n')
+        : turn.answer;
+      const answer = finalMsg || mergedLive;
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined, answer };
     }
     case 'turn.interrupted':
       return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined };
@@ -1524,6 +1538,28 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
     default:
       return turn;
   }
+}
+
+function stripPriorSegmentPrefix(full: string, priorSegments: readonly ManagerTurnSegment[]): string | null {
+  let rest = full;
+  let matchedAny = false;
+  for (const seg of priorSegments) {
+    const part = seg.answer;
+    if (!part) continue;
+    const trimmedRest = rest.trimStart();
+    const trimmedPart = part.trim();
+    if (!trimmedPart) continue;
+    if (rest.startsWith(part)) {
+      rest = rest.slice(part.length);
+      matchedAny = true;
+    } else if (trimmedRest.startsWith(trimmedPart)) {
+      rest = trimmedRest.slice(trimmedPart.length);
+      matchedAny = true;
+    } else {
+      return null;
+    }
+  }
+  return matchedAny ? rest.trimStart() : null;
 }
 
 function errorMessage(payload: Record<string, unknown>): string | null {

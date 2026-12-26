@@ -956,3 +956,33 @@ test('readManagerWork splits phase-only history across turn.steered without merg
   assert.equal(plain.steps.length, 1);
   assert.equal(plain.steps[0]?.title, 'Only phase');
 });
+
+test('answer.final with concatenated pre+post text never duplicates prior steered segments and turn.completed preserves merged live fallback', () => {
+  const afterSteer = [
+    delta('First half before steer.'),
+    steerEvent('ev-steer-1', { client_ingress_id: 'ing-cat', message: 'Now pivot' }),
+    delta('Second half after steer.'),
+  ].reduce(applyManagerEvent, idle);
+  assert.equal(afterSteer.segments?.length, 1);
+  assert.equal(afterSteer.segments?.[0]?.answer, 'First half before steer.');
+  assert.equal(afterSteer.answer, 'Second half after steer.');
+
+  // Concatenated answer.final strips the pre-steer prefix so the live post-steer bubble never duplicates segment 0.
+  const finalConcat = applyManagerEvent(afterSteer, {
+    id: 'ev-final-1',
+    kind: 'answer.final',
+    payload: { response: { message: 'First half before steer.\n\nSecond half after steer.' } },
+  });
+  assert.equal(finalConcat.segments?.[0]?.answer, 'First half before steer.');
+  assert.equal(finalConcat.answer, 'Second half after steer.');
+
+  // When turn.completed omits response.message, merged live segments + tail are preserved intact.
+  const completedNoMsg = applyManagerEvent(finalConcat, {
+    id: 'ev-done-1',
+    kind: 'turn.completed',
+    payload: {},
+  });
+  assert.equal(completedNoMsg.state, 'idle');
+  assert.deepEqual(completedNoMsg.segments, []);
+  assert.equal(completedNoMsg.answer, 'First half before steer.\n\nSecond half after steer.');
+});
