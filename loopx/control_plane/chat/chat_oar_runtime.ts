@@ -83,6 +83,13 @@ import {
   TurnEventBuffer,
 } from "./chat_turn_buffer.ts";
 export { type TurnEventBufferOptions, TurnEventBuffer } from "./chat_turn_buffer.ts";
+import {
+  boundLiveStatus,
+  isOarRootEvent,
+  isOarSessionEndedTelemetry,
+  publicOarStatusOrNone,
+} from "./chat_oar_status.ts";
+export { isOarSessionEndedTelemetry, publicOarStatusOrNone } from "./chat_oar_status.ts";
 
 export const SERVER_RESTARTED_MESSAGE =
   "LoopX Chat restarted before this turn finished. " +
@@ -222,122 +229,6 @@ export interface TsChatOarRuntimeOptions {
   readonly defaultHardTimeoutMs?: number;
   readonly interruptTimeoutMs?: number;
   readonly clock?: () => number;
-}
-
-function boundLiveStatus(telemetry: JsonObject, sessionKey: string): JsonObject | null {
-  if (telemetry.session_key !== sessionKey || telemetry.exited === true) return null;
-  const status = telemetry.status;
-  if (!isRecord(status)) return null;
-  if ((status.kind === "idle" || status.kind === "running") && status.released !== true) {
-    return status;
-  }
-  return null;
-}
-
-function isPrintableStatusText(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= 160 &&
-    value.trim().length > 0 &&
-    !/[\x00-\x1f\x7f-\x9f]/.test(value)
-  );
-}
-
-export function isOarSessionEndedTelemetry(
-  telemetry: JsonObject,
-  key: string,
-): boolean {
-  if (telemetry.session_key !== key) return false;
-  if (telemetry.exited === true) return true;
-  const status = telemetry.status;
-  if (typeof status === "string") {
-    return status === "closed" || status === "released" || status === "exited";
-  }
-  if (isRecord(status)) {
-    return (
-      status.released === true ||
-      status.kind === "closed" ||
-      status.kind === "released" ||
-      status.kind === "exited"
-    );
-  }
-  return false;
-}
-
-/**
- * Project only user-facing OAR session status for the currently bound session.
- * Matches ``loopx/hosts/oar_client.py:public_oar_status_or_none``.
- */
-export function publicOarStatusOrNone(
-  telemetry: JsonObject,
-  key: string,
-): JsonObject | null {
-  if (isOarSessionEndedTelemetry(telemetry, key)) return null;
-  const status = boundLiveStatus(telemetry, key);
-  if (status === null) return null;
-  const result: JsonObject = { kind: status.kind };
-  for (const field of ["model", "effort"] as const) {
-    const value = telemetry[field];
-    if (isPrintableStatusText(value)) {
-      result[field] = value;
-    }
-  }
-  const phase = status.phase;
-  if (status.kind === "running") {
-    if (
-      phase === "waiting_model" ||
-      phase === "thinking" ||
-      phase === "responding" ||
-      phase === "compacting"
-    ) {
-      result.phase = phase;
-    } else if (isRecord(phase) && typeof phase.tool === "string") {
-      result.phase = "tool";
-    }
-  }
-  const outcome = status.lastTurnOutcome;
-  if (
-    status.kind === "idle" &&
-    isRecord(outcome) &&
-    (outcome.kind === "completed" ||
-      outcome.kind === "aborted" ||
-      outcome.kind === "failed")
-  ) {
-    result.last_outcome = outcome.kind;
-  }
-  const context = telemetry.context_usage;
-  const percent = isRecord(context) ? context.percent : null;
-  if (
-    typeof percent === "number" &&
-    Number.isFinite(percent) &&
-    percent >= 0 &&
-    percent <= 100
-  ) {
-    result.context_percent = percent;
-  }
-  const persistence = telemetry.persistence;
-  if (isRecord(persistence) && persistence.degraded === true) {
-    result.persistence_degraded = true;
-    const failedCount = persistence.failed_record_count;
-    if (
-      typeof failedCount === "number" &&
-      Number.isInteger(failedCount) &&
-      failedCount > 0
-    ) {
-      result.failed_record_count = failedCount;
-    }
-  }
-  return result;
-}
-
-function isOarRootEvent(event: Record<string, unknown>, nativeSessionId: string): boolean {
-  return (
-    Boolean(nativeSessionId) &&
-    event.sessionId === nativeSessionId &&
-    Array.isArray(event.agentPath) &&
-    event.agentPath.length === 0
-  );
 }
 
 function keyOf(sessionId: string, turnId: string): string {

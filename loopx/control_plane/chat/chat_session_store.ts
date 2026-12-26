@@ -1824,7 +1824,7 @@ export async function handoffCheck(params: JsonObject): Promise<JsonObject> {
     if (
       !row ||
       !jsonDeepEqualWithNumbers(row, parsed.numbers, expected, expectedNumbers) ||
-      row.status !== "ready" ||
+      (row.status !== "ready" && row.status !== "resume_failed") ||
       row.active_turn_id !== null ||
       settled.turns.length > 0
     ) {

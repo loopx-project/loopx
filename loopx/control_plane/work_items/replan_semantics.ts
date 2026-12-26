@@ -317,7 +317,7 @@ function isExternalReview(obligation: JsonObject): boolean {
 // cannot opt an obligation out of the review.
 const STRIDE_REVIEW_TRIGGERS = new Set(["periodic_review_due", "typed_progress_repeat",
   "no_progress_streak", "repeated_action_loop", "external_progress_review_drift"]);
-function onlyPeriodic(obligation: JsonObject): boolean {
+export function onlyPeriodic(obligation: JsonObject): boolean {
   const kinds = triggerKinds(obligation);
   return kinds.length === 1 && kinds[0] === "periodic_review_due" &&
     (obligation.trigger_count === undefined && obligation.omitted_trigger_kind_counts === undefined ||

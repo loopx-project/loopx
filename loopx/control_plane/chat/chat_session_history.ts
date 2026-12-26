@@ -167,6 +167,8 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
     typeof params.return_dispatch_provider === "string" && params.return_dispatch_provider
       ? params.return_dispatch_provider
       : null;
+  const errorCode =
+    typeof params.error_code === "string" && params.error_code ? params.error_code : null;
 
   return await withChatLocks(paths, [mPath], async () => {
     const candidateId = opaqueId(
@@ -194,6 +196,9 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
         ...(gitChanges && role === "agent" ? { git_changes: gitChanges } : {}),
         ...(returnDispatchProvider && origin === "manager_followup" && role === "agent"
           ? { return_dispatch_provider: opaqueId(returnDispatchProvider, "return_dispatch_provider") }
+          : {}),
+        ...(errorCode && role === "error"
+          ? { error_code: opaqueId(errorCode, "error_code") }
           : {}),
       };
       for (const existing of parsed.rows) {
@@ -251,6 +256,7 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
           params.queue_input_revision > 0
             ? params.queue_input_revision
             : null,
+        errorCode,
       },
       inputNumbers,
     );

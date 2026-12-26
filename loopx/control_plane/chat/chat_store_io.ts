@@ -1419,6 +1419,7 @@ export async function appendMessageUnderLock(
     gitChanges?: JsonObject | null;
     returnDispatchProvider?: string | null;
     queueInputRevision?: number | null;
+    errorCode?: string | null;
   },
   numbers?: SourceNumbers,
 ): Promise<{ row: JsonObject; numbers: SourceNumbers; replayed: boolean }> {
@@ -1443,6 +1444,9 @@ export async function appendMessageUnderLock(
       : {}),
     ...(input.returnDispatchProvider && input.origin === "manager_followup" && input.role === "agent"
       ? { return_dispatch_provider: opaqueId(input.returnDispatchProvider, "return_dispatch_provider") }
+      : {}),
+    ...(input.errorCode && input.role === "error"
+      ? { error_code: opaqueId(input.errorCode, "error_code") }
       : {}),
     created_at: utcNowIso(),
   };

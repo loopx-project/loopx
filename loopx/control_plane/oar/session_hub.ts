@@ -1400,7 +1400,7 @@ export class OarSessionHub {
         this.sessionFlushHandlers.delete(sessionKey);
       }
       try { await mcpBridge?.close(); } catch { /* preserve the opening failure */ }
-      throw normalizeOarError(error);
+      throw normalizeOarError(error, params);
     } finally {
       this.pendingSessionKeys.delete(sessionKey);
     }

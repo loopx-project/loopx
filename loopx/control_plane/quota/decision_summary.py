@@ -333,8 +333,10 @@ def resolve_quota_run_decision(
             **periodic_replan_work,
             "replan_obligation_id": replan_obligation.get("obligation_id"),
             "binding": replan_obligation.get("selection_binding"),
-            "triggers": [row.get("kind") if isinstance(row, Mapping) else None
+            "triggers": [{"kind": row.get("kind")} if isinstance(row, Mapping) else None
                          for row in replan_obligation.get("triggers") or ()],
+            **{key: replan_obligation[key] for key in ("trigger_count", "omitted_trigger_kind_counts")
+               if key in replan_obligation},
         } if periodic_replan_work and replan_obligation else None,
         "vision_initialization_context": vision_initialization_context,
         "goal_health_ok": goal_health_ok,

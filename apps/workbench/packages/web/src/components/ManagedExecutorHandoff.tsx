@@ -74,7 +74,7 @@ export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { sourc
   const [destinations, setDestinations] = useState<HandoffDestination[]>([]);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [review, setReview] = useState<OriginalConversation>();
+  const [review, setReview] = useState<{ source: OriginalConversation; preferredDestinationId?: string }>();
   const eligible = Boolean(source && owner && managedHandoffSource(source));
   useLayoutEffect(() => {
     setDestinations([]);
@@ -90,8 +90,8 @@ export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { sourc
   }, [eligible, attempt, token, source?.goalId, source?.instance, source?.agentId, source?.sessionId, source?.executorId, source?.requiredMode]);
   const available = destinations.some(option => option.available);
   const reviewDialog = review && source && destinations.length ? <ManagedHandoffReview {...props}
-    source={review} destinations={destinations}
-    blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} /> : null;
+    source={review.source} destinations={destinations} preferredDestinationId={review.preferredDestinationId}
+    blocked={blocked || review.source.updatedAt !== source.updatedAt} close={() => setReview(undefined)} /> : null;
   return {
     source,
     eligible,
@@ -104,7 +104,7 @@ export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { sourc
     unavailableReason: !available && destinations.length
       ? t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')
       : '',
-    openReview: () => { if (source) setReview(source); },
+    openReview: (preferredDestinationId?: string) => { if (source) setReview({ source, preferredDestinationId }); },
     closeReview: () => setReview(undefined),
     reviewDialog,
   };
@@ -119,7 +119,7 @@ export function ManagedExecutorHandoff(props: Props) {
   if (!handoff.eligible || !handoff.destinations.length) return null;
   return <>
     <button type="button" className="ghost" data-managed-handoff="true"
-      disabled={blocked || !handoff.available} onClick={handoff.openReview}>
+      disabled={blocked || !handoff.available} onClick={() => handoff.openReview()}>
       {handoff.buttonLabel}
     </button>
     {handoff.unavailableReason && <span className="original-control-reason">
@@ -338,8 +338,13 @@ function ManagedPermissionCard({ source, token, blocked, running, onPending, onR
   </div>;
 }
 
-export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead, continuation }: Props & { destinations: HandoffDestination[]; close: () => void }) {
-  const [selection, setSelection] = useState<HandoffSelection>({ id: destinations.length === 1 ? destinations[0].id : '' });
+export function ManagedHandoffReview({ source, destinations, preferredDestinationId, token, blocked, close, onPending, onRead, continuation }: Props & {
+  destinations: HandoffDestination[]; preferredDestinationId?: string; close: () => void;
+}) {
+  const initialDestinationId = preferredDestinationId && destinations.some(option => option.id === preferredDestinationId && option.available)
+    ? preferredDestinationId
+    : destinations.length === 1 ? destinations[0].id : '';
+  const [selection, setSelection] = useState<HandoffSelection>({ id: initialDestinationId });
   const { choice, slot } = selection;
   const endpoint = destinations.find(option => option.id === selection.id);
   const permission = selection.permission;

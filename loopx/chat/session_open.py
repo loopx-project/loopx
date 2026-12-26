@@ -84,7 +84,7 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
-from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES
+from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES, resume_cwd_error_code
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -105,8 +105,16 @@ OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE = (
     "safety check or silently start a fresh upstream session and discard conversation history. "
     "Use Handoff to continue the work in a new Agent session."
 )
+OAR_RESUME_CWD_UNVERIFIED_MESSAGE = (
+    "The previous Agent conversation could not be restored because Core could not verify its saved "
+    "directory for this Session's verified workspace. Retry after checking the local runtime, or "
+    "use Handoff to continue the work in a new Agent session."
+)
 OAR_RESUME_CWD_HANDOFF_ACTION = (
     "Use Handoff to continue the existing work in a new Agent session; do not retry resume on this Session."
+)
+OAR_RESUME_CWD_RETRY_OR_HANDOFF_ACTION = (
+    "Retry after checking the local runtime, or use Handoff to continue the existing work in a new Agent session."
 )
 
 
@@ -124,7 +132,7 @@ def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
     if host is None or host.code not in RESUME_CWD_ERROR_CODES:
         return False, None
     reason = host.resume_cwd_reason
-    if host.code == "oar_resume_cwd_unverified":
+    if host.code == "oar_resume_cwd_unverified" and reason != "cwd_unreported":
         return True, "listing_unavailable"
     if host.code == "oar_resume_cwd_unlisted" and reason is None:
         return True, OAR_EMPTY_RESUME_RECOVERABLE_REASON
@@ -139,12 +147,21 @@ def _can_recover_empty_oar_resume(
     native_resume: str | None,
     accepted_turn_id: str | None,
     reason: str | None,
+    host: OarHostError | None = None,
+    work_dir: Path | None = None,
 ) -> bool:
     """Fail-closed boundary for replacing an unstarted OAR upstream thread."""
-    if reason != OAR_EMPTY_RESUME_RECOVERABLE_REASON or not native_resume:
+    if not native_resume or native_resume != session.get("upstream_thread_id"):
         return False
-    if native_resume != session.get("upstream_thread_id"):
-        return False
+    if reason != OAR_EMPTY_RESUME_RECOVERABLE_REASON:
+        # An idle handoff can create an unused thread before the first
+        # delivery needs a checkout. Only this exact transition is eligible.
+        source, target = session.get("managed_workspace_path"), session.get("managed_worktree")
+        if (reason != "other_cwd" or not host or host.code != "oar_resume_cwd_mismatch"
+                or not session.get("upstream_context_history") or not work_dir
+                or not isinstance(source, str) or not Path(source).is_absolute() or source == target
+                or host.saved_cwd != source or host.requested_cwd != target or target != str(work_dir)):
+            return False
     from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
 
     if selected_agent not in OAR_CHAT_RUNTIME_BY_AGENT_ID:
@@ -160,6 +177,11 @@ def _can_recover_empty_oar_resume(
                 or saved.get("parked_native_working") or saved.get("native_working_checkpoint")
                 or saved.get("upstream_context_history") != session.get("upstream_context_history")):
             return False
+        if reason == "other_cwd" and any(
+            saved.get(key) != session.get(key)
+            for key in ("managed_agent_id", "managed_workspace_path", "managed_worktree", "managed_worktree_registration")
+        ):
+            return False
         handoff_at = None
         history = saved.get("upstream_context_history")
         if history:
@@ -173,8 +195,8 @@ def _can_recover_empty_oar_resume(
                 return False
             last = history[-1]
             handoff_at = parse_timestamp(last.get("handoff_at"))
-            if (not saved.get("managed_agent_id") or not last.get("agent_id")
-                    or last["agent_id"] == selected_agent or handoff_at is None):
+            # In-place handoff changes the thread without changing executors.
+            if not saved.get("managed_agent_id") or not last.get("agent_id") or handoff_at is None:
                 return False
         return has_prior_upstream_activity(
             controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id, handoff_at=handoff_at,
@@ -1631,6 +1653,7 @@ class ChatSessionLifecycleMixin:
                     return _can_recover_empty_oar_resume(
                         self, session, selected_agent=str(selected_agent), native_resume=native_resume,
                         accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
+                        host=_oar_host_failure(exc), work_dir=work_dir,
                     )
 
                 recovered_empty_oar_resume = is_resume_cwd and unprompted()
@@ -1683,17 +1706,23 @@ class ChatSessionLifecycleMixin:
                         active_turn_id=accepted_turn_id, last_error_code=error_code if preserve_error else "resume_failed")
             if preserve_error:
                 raise
-            is_resume_cwd, _reason = _oar_resume_cwd_failure(exc)
+            is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
             host = _oar_host_failure(exc)
             if host is not None and host.code == "oar_model_confirmation_failed":
                 message = "The executor could not confirm the requested model or reasoning effort. No prompt was sent."
                 gate = {"kind": "host_tool_gate", "summary": message, "next_action": "Retry this conversation."}
-            elif is_resume_cwd:
-                message = OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE
+            elif is_resume_cwd and host is not None:
+                cwd_error_code = resume_cwd_error_code(host.code, resume_cwd_reason)
+                unverified = cwd_error_code == "oar_resume_cwd_unverified"
+                message = OAR_RESUME_CWD_UNVERIFIED_MESSAGE if unverified else OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE
                 gate = {
                     "kind": "host_tool_gate",
+                    "error_code": cwd_error_code,
                     "summary": message,
-                    "next_action": OAR_RESUME_CWD_HANDOFF_ACTION,
+                    "next_action": (
+                        OAR_RESUME_CWD_RETRY_OR_HANDOFF_ACTION if unverified else OAR_RESUME_CWD_HANDOFF_ACTION
+                    ),
+                    **({"resume_cwd_reason": resume_cwd_reason} if resume_cwd_reason else {}),
                 }
             else:
                 message = "The previous Agent conversation could not be restored."

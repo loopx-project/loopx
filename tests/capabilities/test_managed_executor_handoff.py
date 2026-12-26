@@ -56,9 +56,10 @@ def _source(steward, tmp_path, monkeypatch, provider, *, delivery=True):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("in_place", [False, True])
+def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypatch, provider, in_place):
     store, runtime, *_ = steward
-    sid, client, post, service, _ = _source(steward, tmp_path, monkeypatch, provider, delivery=False)
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider, delivery=False)
     before = store.load_session(sid)
     history = store.messages(sid)
     assert not before.get("managed_worktree")
@@ -76,6 +77,12 @@ def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypa
     assert not saved.get("managed_worktree") and not saved.get("continue_goal")
     assert not (runtime.codex_home / "worktrees").exists()
 
+    if in_place:
+        store.update_session(sid, status="resume_failed", last_error_code="resume_failed")
+        assert post(from_executor="agy-cli")[0] == 200
+        saved = store.load_session(sid)
+        assert saved["upstream_context_history"][-1]["agent_id"] == saved["agent_id"]
+
     agent = saved["managed_agent_id"]
     cli(runtime, "todo", "add", "--goal-id", saved["goal_id"], "--role", "agent", "--claimed-by", agent,
         "--priority", "P0", "--task-class", "advancement_task", "--text", "Update the repository.",
@@ -87,6 +94,40 @@ def test_idle_peer_handoff_does_not_prepare_delivery(steward, tmp_path, monkeypa
     assert (checkout / "managed-source.txt").read_text() == "ready"
     assert prepared["upstream_thread_id"] == saved["upstream_thread_id"]
     assert not client.prompts and store.messages(sid) == history
+
+    # The provider pins resume to the original directory. Exercise first
+    # dispatch, including a cold adapter, not just checkout preparation.
+    from loopx.hosts.oar_client import OarHostError
+
+    if provider == "sqlite":
+        runtime.adapters.pop(sid).close_session()
+    original_open = client.open_session
+    attempts = []
+
+    def directory_bound(params, **kwargs):
+        assert params["cwd"] == str(checkout)
+        attempts.append(params.get("resume"))
+        if params.get("resume"):
+            raise OarHostError("oar_resume_cwd_mismatch", "different directory", reason="other_cwd",
+                               saved_cwd=saved["managed_workspace_path"], requested_cwd=params["cwd"])
+        return original_open(params, **kwargs)
+
+    monkeypatch.setattr(client, "open_session", directory_bound)
+    client.responses[:] = [json.dumps({"todo_id": todo}), json.dumps({
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Checked the source.", "next_action": "Validate the source.",
+    })]
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="first-after-handoff")
+    assert created
+    result = finish(runtime, accepted)
+    assert result["status"] == "completed" and result["response"]["native_loopx"]["effects"]["host_invoked"]
+    resumed = store.load_session(sid)
+    assert attempts == [saved["upstream_thread_id"], None]
+    assert resumed["managed_agent_id"] == agent and resumed["upstream_context_history"] == saved["upstream_context_history"]
+    assert resumed["upstream_thread_id"] != saved["upstream_thread_id"]
+    assert len(client.prompts) == 2  # one selection, one execution
+    replay, created = service.submit(sid, agent_id=agent, operation_id="first-after-handoff")
+    assert not created and replay["turn_id"] == accepted["turn_id"] and len(client.prompts) == 2
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -267,8 +308,11 @@ def test_reconnect_only_the_unchanged_handoff_without_replaying_work(steward, tm
     assert not client.live_sessions and sid not in runtime.adapters
     assert post(**retry)[0] == 409
     assert len(client.opens) == 5 and not client.prompts
-    assert store.queued_turns(sid)[0]["message"] == "Wait for me."
-    assert store.messages(sid) == transcript
+    queued, = store.queued_turns(sid)
+    assert queued["message"] == "Wait for me." and store.messages(sid) == transcript
+    assert store.claim_next_queued_turn(sid)["turn_id"] == queued["turn_id"]
+    *earlier, pending = store.messages(sid)
+    assert earlier == transcript and pending["text"] == "Wait for me."
     assert store.load_session(sid)["upstream_thread_id"] == moved["upstream_thread_id"]
 
 
@@ -1117,6 +1161,12 @@ def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_me
     ("not_listed", "current-output"),
     ("not_listed", "completed"),
     ("other_cwd", "empty"),
+    ("other_cwd", "wrong-target"),
+    ("other_cwd", "wrong-source"),
+    ("other_cwd", "completed"),
+    ("other_cwd", "current-output"),
+    ("not_listed", "same-empty"),
+    ("not_listed", "same-completed"),
     (None, "completed"),
     ("cwd_unreported", "empty"),
     ("listing_unavailable", "empty"),
@@ -1139,6 +1189,12 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
     assert len(history) == 1 and history[0]["thread_id"] != current and history[0]["handoff_at"]
     runtime.adapters.pop(sid).close_session()
 
+    if activity.startswith("same-"):
+        assert post(from_executor="agy-cli")[0] == 200
+        moved = store.load_session(sid)
+        current, history = moved["upstream_thread_id"], moved["upstream_context_history"]
+        runtime.adapters.pop(sid).close_session()
+        activity = activity.removeprefix("same-")
     if activity == "completed":
         ran, _ = store.create_queued_turn(sid, client_turn_id="current-gen-turn-1", message="hi")
         store.update_turn(sid, ran["turn_id"], status="completed", completed_at=ran["created_at"],
@@ -1156,8 +1212,14 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
     def refuse_resume(params, **kwargs):
         attempts.append(params.get("resume"))
         if params.get("resume"):
+            paths = {}
+            if reason == "other_cwd" and activity != "empty":
+                paths = {
+                    "saved_cwd": str(tmp_path) if activity == "wrong-source" else moved["managed_workspace_path"],
+                    "requested_cwd": str(tmp_path) if activity == "wrong-target" else params["cwd"],
+                }
             raise OarHostError("oar_resume_cwd_mismatch", "resume refused",
-                               failure_kind="session_missing", reason=reason)
+                               failure_kind="session_missing", reason=reason, **paths)
         return original_open(params, **kwargs)
 
     monkeypatch.setattr(client, "open_session", refuse_resume)
@@ -1171,7 +1233,15 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
     if reason != "not_listed" or activity != "empty":
         with pytest.raises(CodexChatAgentError, match="Handoff") as failed:
             resume()
+        expected_code = (
+            "oar_resume_cwd_unlisted"
+            if reason == "not_listed"
+            else "oar_resume_cwd_unverified"
+            if reason in {"listing_unavailable", "cwd_unreported"}
+            else "oar_resume_cwd_mismatch"
+        )
         assert failed.value.error_code == "resume_failed"
+        assert failed.value.gate and failed.value.gate["error_code"] == expected_code
         assert attempts == [current] and not client.prompts
         assert store.load_session(sid)["upstream_thread_id"] == current
     else:
@@ -1495,3 +1565,34 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
     assert offer(replayed=True) is None
     assert offer(agent_selection={"host_invoked": True, "todo_id": todo}) is None
     assert offer(turn_start_capability_hook_dispatch={}) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_handoff_recovers_idle_resume_failed_session_and_restores_ready_status(
+    steward, tmp_path, monkeypatch, provider,
+):
+    store, runtime, *_ = steward
+    sid, _, post, _, _ = _source(steward, tmp_path, monkeypatch, provider)
+    assert post()[0] == 200
+    before = store.load_session(sid)
+    assert before["agent_id"] == "agy-cli"
+
+    # Simulate an idle resume_failed session caused by OAR resume-cwd mismatch.
+    store.update_session(
+        sid, status="resume_failed", active_turn_id=None, last_error_code="oar_resume_cwd_mismatch",
+    )
+    failed = store.load_session(sid)
+    assert failed["status"] == "resume_failed" and failed["last_error_code"] == "oar_resume_cwd_mismatch"
+
+    # In-place same-executor handoff recovers the session cleanly back to ready.
+    status, reply = post(
+        from_executor="agy-cli", executor="agy-cli",
+        if_permission_mode="unrestricted_explicit", confirm_unrestricted=True,
+        if_session_updated_at=failed["updated_at"],
+    )
+    assert status == 200, reply
+    recovered = store.load_session(sid)
+    assert recovered["status"] == "ready"
+    assert recovered["last_error_code"] is None
+    assert recovered["upstream_thread_id"] != before["upstream_thread_id"]
+    assert recovered["upstream_context_history"][-1]["thread_id"] == before["upstream_thread_id"]

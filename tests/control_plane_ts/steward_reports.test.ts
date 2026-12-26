@@ -29,6 +29,17 @@ test("an executor handoff keeps the same registered conversation and requires th
     for (const partial of [{managed_worktree}, {managed_worktree_registration}, {managed_worktree_source: "a".repeat(64)}]) {
       assert.throws(() => admitManagedSessionIdentity({...request, session: {...idle, ...partial}}));
     }
+    assert.deepEqual(
+      admitManagedSessionIdentity({...request, session: {...session, status: "resume_failed"}}),
+      {...identity, executor: to},
+    );
+    if (from === "codex" && to === "codex") {
+      assert.throws(() => admitManagedSessionIdentity({
+        ...request,
+        session: {...session, status: "resume_failed"},
+        handoff: {...handoff, permission_only: true},
+      }));
+    }
     if (to === "codex") {
       assert.deepEqual(
         admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "read_only", confirm_unrestricted: false}}),

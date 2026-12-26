@@ -343,6 +343,7 @@ def _bound_continuation_decision(
         **({"goal_ref": capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=goal_id)}
            if include_goal_ref else {}),
         requested_action_todo_id=todo_id,
+        native_validation_scope="selected_todo",
         turn_instance_id=turn_instance_id,
         workspace_path=workspace_path,
         scheduler_execution_context=scheduler_execution_context_for_turn(

@@ -12,17 +12,26 @@ for (const scenario of fixture.cases) {
   });
 }
 
-test("a separate governance validator must run before fresh periodic work", () => {
-  for (const separate of [true, false]) {
+test("periodic work needs a compatible validator and complete triggers", () => {
+  for (const [facts, expected] of [
+    [{}, true],
+    [{native_validation_scope: "selected_todo", completion_validation_required: true}, true],
+    [{native_validation_scope: "selected_todo"}, false],
+    [{native_validation_scope: "selected_todo", completion_validation_required: "true"}, false],
+    [{native_validation_scope: "all", completion_validation_required: true}, false],
+    [{native_validation_scope: "unknown"}, false],
+    [{trigger_count: 2}, false],
+    [{trigger_count: 2, omitted_trigger_kind_counts: {typed_progress_repeat: 1}}, false],
+  ] as [JsonObject, boolean][]) {
     const result = resolveQuotaRunDecision({...fixture.base_facts, replan_required: true, replan_applies: true,
       periodic_replan_work: {
         requested: "chosen", bound: null, phase: null, binding: null, receipt_action: null,
         candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
-        lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
-        requires_separate_replan: separate, replan_obligation_id: "current",
+        lane: "advancement_task", monitor_only: false, triggers: [{kind: "periodic_review_due"}],
+        replan_obligation_id: "current", ...facts,
       }});
-    assert.equal(result.normal_delivery_allowed, !separate);
-    assert.equal(result.replan_decision_allowed, separate);
+    assert.equal(result.normal_delivery_allowed, expected, JSON.stringify(facts));
+    assert.equal(result.replan_decision_allowed, !expected);
   }
 });
 
@@ -30,7 +39,7 @@ test("periodic replan work resumes only for the same receipt obligation", () => 
   const work = {
     bound: "chosen", phase: "open", binding: "heartbeat_receipt",
     candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
-    lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
+    lane: "advancement_task", monitor_only: false, triggers: [{kind: "periodic_review_due"}],
     receipt_action: "normal_run", receipt_delivery: true, replan_obligation_id: "current",
   };
   for (const id of ["current", "previous", null]) {
@@ -45,7 +54,7 @@ test("direct Turn launch needs the current open task and its explicit delivery g
   const work = {
     bound: "chosen", phase: "open", binding: null,
     candidate: {todo_id: "chosen", task_class: "advancement_task", status: "open"},
-    lane: "advancement_task", monitor_only: false, triggers: ["periodic_review_due"],
+    lane: "advancement_task", monitor_only: false, triggers: [{kind: "periodic_review_due"}],
     receipt_action: "turn_run_once", receipt_delivery: true, replan_obligation_id: "current",
     receipt_replan_obligation_id: "current", lease_required: true, claim_epoch: 1,
   };
@@ -55,8 +64,8 @@ test("direct Turn launch needs the current open task and its explicit delivery g
   assert.equal(launch({}).normal_delivery_allowed, true);
   for (const patch of [{receipt_delivery: null}, {receipt_delivery: false}, {receipt_delivery: "true"},
     {receipt_replan_obligation_id: "earlier"}, {bound: "other"}, {phase: "settlement_pending"},
-    {requires_separate_replan: true}, {binding: "heartbeat_receipt"}, {receipt_action: "normal_run"},
-    {triggers: ["periodic_review_due", "stagnation"]}]) {
+    {native_validation_scope: "all"}, {native_validation_scope: "selected_todo"}, {trigger_count: 2}, {binding: "heartbeat_receipt"}, {receipt_action: "normal_run"},
+    {triggers: [{kind: "periodic_review_due"}, {kind: "stagnation"}]}]) {
     assert.equal(launch(patch).normal_delivery_allowed, false, JSON.stringify(patch));
   }
   assert.equal(launch({}, true).normal_delivery_allowed, false);

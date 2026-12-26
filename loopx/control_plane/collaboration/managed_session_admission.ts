@@ -179,10 +179,12 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
       ? source.managed_worktree_registration === undefined && source.managed_worktree_source === undefined
         && source.managed_worktree_home === undefined
       : typeof source.managed_worktree === "string" && hasWorktreeRegistration(source);
+    const handoffStatusOk = source.status === "ready"
+      || (source.status === "resume_failed" && !reconnect && move.permission_only !== true);
     if (move.goal_id !== goal.goal_id || move.goal_instance_id !== (goal.goal_instance_id ?? null)
         || move.managed_agent_id !== identity.managed_agent_id
         || typeof move.session_id !== "string" || !/^[a-f0-9]{32}$/.test(move.session_id)
-        || source.session_id !== move.session_id || source.status !== "ready" || source.active_turn_id != null
+        || source.session_id !== move.session_id || !handoffStatusOk || source.active_turn_id != null
         || typeof move.if_session_updated_at !== "string" || !move.if_session_updated_at
         || source.updated_at !== move.if_session_updated_at || !workspaceIntact || source.parked_native_working != null
         || (host !== "codex-app-server" && host !== "oar")

@@ -27,6 +27,7 @@ export interface OriginalConversation {
   transcriptRevision?: string | null;
   activeTurnId?: string | null;
   status?: string | null;
+  lastErrorCode?: string | null;
   executorId?: string | null;
   modelId?: string;
   effort?: string;
@@ -194,6 +195,8 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     ...(row.managed_permission != null && { requiredMode: observedPermission(row) }),
     activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
     status: typeof row.status === 'string' ? row.status : null,
+    lastErrorCode: row.last_error_code === null ? null
+      : typeof row.last_error_code === 'string' ? row.last_error_code : undefined,
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
     ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
     ...(modelValue(row.requested_agent_model_id) ? { requestedModelId: row.requested_agent_model_id } : {}),
@@ -637,14 +640,15 @@ export async function managedHandoffDestinations(from: string, token: string, si
 }
 
 export function managedHandoffSource(row: OriginalConversation) {
-  return !getLoopxHostId() && modelValue(row.executorId) && row.status === 'ready' && !row.activeTurnId
+  return !getLoopxHostId() && modelValue(row.executorId)
+    && (row.status === 'ready' || row.status === 'resume_failed') && !row.activeTurnId
     && !!row.updatedAt && Number.isFinite(Date.parse(row.updatedAt));
 }
 
 export async function changeManagedPermission(
   row: OriginalConversation, mode: PermissionMode, token: string, signal: AbortSignal,
 ) {
-  if (!managedHandoffSource(row) || row.executorId !== 'codex' || !knownPermission(row.requiredMode)
+  if (!managedHandoffSource(row) || row.status !== 'ready' || row.executorId !== 'codex' || !knownPermission(row.requiredMode)
     || !knownPermission(mode) || mode === row.requiredMode) throw new ManagedDirectoryChanged();
   signal.throwIfAborted();
   const response = await fetch(`${base}/${encodeURIComponent(row.sessionId)}/managed-handoff`, {

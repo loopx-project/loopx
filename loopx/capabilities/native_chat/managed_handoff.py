@@ -272,6 +272,7 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
     if set(binding) == {"managed_permission_mode"}:
         from .machine_defaults import MANAGED_CODEX_MODES
         if (row.get("session_mode") != managed_mode or not row.get("managed_agent_id")
+                or row.get("status") != "ready"
                 or row.get("agent_id") != "codex" or binding["managed_permission_mode"] not in MANAGED_CODEX_MODES):
             raise ValueError("Invalid managed permission change.")
         return {**row, **binding, "updated_at": now_fn()}
@@ -292,7 +293,7 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
         tier=binding.get("agent_service_tier"), requested_model=binding["requested_agent_model_id"],
         requested_effort=binding["requested_agent_reasoning_effort"],
     )
-    updated = {**row, **binding, **settings, "upstream_context_history": [*history, previous],
+    updated = {**row, **binding, **settings, "status": "ready", "upstream_context_history": [*history, previous],
                "last_error_code": None, "last_activity_at": now, "updated_at": now}
     # A new executor/thread starts with no observed context usage. The previous
     # reading (often a 92% ring from the retired model/window) must not leak onto
