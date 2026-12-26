@@ -590,3 +590,145 @@ test("validateDomainPackManifest blocks dotted reserved schemas, forbidden secre
   assert.ok(codes.has("cli_tool_forbidden_field"));
   assert.ok(codes.has("cli_tool_reserved_command"));
 });
+
+test("builtin_capabilities validation and CapabilityRegistry qualification enforce readiness, origin, and zero-egress", () => {
+  const readyGuard = {
+    ready: true,
+    reason: "loopback_only",
+    telemetry_suppressed: true,
+  };
+  const withBuiltins = validateDomainPackManifest(
+    makeValidManifest({
+      builtin_capabilities: [
+        { capability_id: "change-quality-qualification", required: true },
+        { capability_id: "explore", required: true },
+        { capability_id: "reward-memory", required: false },
+      ],
+    }),
+  );
+  assert.equal(withBuiltins.ok, true);
+  assert.equal(withBuiltins.manifest?.builtin_capabilities?.length, 3);
+
+  const missingRegistry = qualifyDomainPackExecution({
+    manifest: withBuiltins.manifest,
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: readyGuard,
+  });
+  assert.equal(missingRegistry.qualified, false);
+  assert.ok(
+    missingRegistry.violations.some(
+      (v) => v.code === "builtin_capability_registry_unavailable",
+    ),
+  );
+
+  const passed = qualifyDomainPackExecution({
+    manifest: withBuiltins.manifest,
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: readyGuard,
+    registered_capabilities: [
+      {
+        capability_id: "change-quality-qualification",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: true,
+        requires_network: false,
+      },
+      {
+        capability_id: "explore",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: true,
+        requires_network: false,
+      },
+    ],
+  });
+  assert.equal(passed.qualified, true, JSON.stringify(passed.violations));
+
+  const failed = qualifyDomainPackExecution({
+    manifest: makeValidManifest({
+      builtin_capabilities: [
+        { capability_id: "change-quality-qualification", required: true },
+        { capability_id: "external-evidence-research", required: true },
+        { capability_id: "spoofed-extension-cap", required: true },
+        { capability_id: "missing-required-cap", required: true },
+      ],
+    }),
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: readyGuard,
+    registered_capabilities: [
+      {
+        capability_id: "change-quality-qualification",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: false,
+        requires_network: false,
+      },
+      {
+        capability_id: "external-evidence-research",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: true,
+        requires_network: true,
+      },
+      {
+        capability_id: "spoofed-extension-cap",
+        origin: "extension",
+        installed: true,
+        enabled: true,
+        ready: true,
+        requires_network: false,
+      },
+    ],
+  });
+  assert.equal(failed.qualified, false);
+  const failedCodes = new Set(failed.violations.map((v) => v.code));
+  assert.ok(failedCodes.has("builtin_capability_not_ready"));
+  assert.ok(failedCodes.has("byoc_zero_egress_builtin_capability_requires_network"));
+  assert.ok(failedCodes.has("builtin_capability_origin_mismatch"));
+  assert.ok(failedCodes.has("missing_builtin_capability"));
+
+  const leakedReg = qualifyDomainPackExecution({
+    manifest: withBuiltins.manifest,
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: readyGuard,
+    registered_capabilities: [
+      {
+        capability_id: "change-quality-qualification",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: true,
+        local_path: "/private/cap",
+      },
+    ],
+  });
+  assert.equal(leakedReg.qualified, false);
+  assert.ok(
+    leakedReg.violations.some((v) => v.code === "private_local_path_leaked"),
+  );
+
+  const badManifestBuiltins = validateDomainPackManifest(
+    makeValidManifest({
+      builtin_capabilities: [
+        {
+          capability_id: "sample.operator.evaluate",
+          required: true,
+          secret: "no",
+        },
+        { capability_id: "change-quality-qualification", required: true },
+        { capability_id: "change-quality-qualification", required: false },
+      ],
+    }),
+  );
+  assert.equal(badManifestBuiltins.ok, false);
+  const badManifestCodes = new Set(
+    badManifestBuiltins.violations.map((v) => v.code),
+  );
+  assert.ok(badManifestCodes.has("builtin_capability_collides_with_custom_capability"));
+  assert.ok(badManifestCodes.has("builtin_capability_forbidden_field"));
+  assert.ok(badManifestCodes.has("duplicate_builtin_capability_id"));
+});

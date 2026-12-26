@@ -88,6 +88,7 @@ def qualify_domain_pack_execution(
     byoc_guard: ByocZeroEgressStatus | None | object = _UNSET,
     mounted_verify_tree_packs: Sequence[Mapping[str, Any]] | None = None,
     available_capabilities: Sequence[str] | None = None,
+    registered_capabilities: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Qualify a DomainPack manifest against BYOC zero-egress and VerifyTree bindings.
 
@@ -137,5 +138,7 @@ def qualify_domain_pack_execution(
         request_payload["mounted_verify_tree_packs"] = list(mounted_verify_tree_packs)
     if available_capabilities is not None:
         request_payload["available_capabilities"] = list(available_capabilities)
+    if registered_capabilities is not None:
+        request_payload["registered_capabilities"] = list(registered_capabilities)
 
     return _invoke_ts_manifest("qualify", request_payload)

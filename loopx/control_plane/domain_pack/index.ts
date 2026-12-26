@@ -43,6 +43,7 @@ export {
   validateDomainPackManifest,
   type ByocZeroEgressObservation,
   type DomainPackAuthorityPolicy,
+  type DomainPackBuiltinCapabilityRef,
   type DomainPackByocPolicy,
   type DomainPackCapabilityDecl,
   type DomainPackCapabilityKind,
@@ -61,4 +62,5 @@ export {
   type DomainPackVerifyTreeQualificationStatus,
   type DomainPackVerifyTreeTier,
   type DomainPackViolation,
+  type RegisteredCapabilityObservation,
 } from "./manifest.ts";

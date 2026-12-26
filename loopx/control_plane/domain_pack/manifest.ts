@@ -4,6 +4,8 @@
  *
  * Single TypeScript control-plane authority uniting:
  * - Pack capability declarations (`operator`, `verifier`, `adapter`, `connector`)
+ * - Built-in LoopX capability composition (`builtin_capabilities` verified against
+ *   the authoritative `CapabilityRegistry` readiness and zero-egress boundary)
  * - Mounted/pinned VerifyTree pack bindings (`L0_core`..`L3_held_out`)
  * - Auditable external event ledger policy (`loopx_external_event_ledger_v0`)
  * - External private domain state projection boundary (`domain_state_projection`:
@@ -127,10 +129,13 @@ const RESERVED_CORE_CLI_COMMANDS = new Set([
   "bootstrap-command-pack",
   "canary",
   "capability",
+  "change-quality",
   "change-window",
   "chat",
+  "chat-endpoint",
   "check",
   "checkpoint-context",
+  "codex-cli-bootstrap-message",
   "commands",
   "configuration-backup",
   "configure-goal",
@@ -140,16 +145,26 @@ const RESERVED_CORE_CLI_COMMANDS = new Set([
   "dashboard",
   "deepresearch",
   "delegation",
+  "demo",
   "diagnose",
   "doctor",
   "domain-pack",
+  "dsh-launch",
   "explore",
   "extension",
   "external-evidence",
   "first-run-report",
+  "global-gates",
+  "global-lifecycle",
+  "global-risks",
+  "global-summary",
+  "global-todos",
   "goal",
   "goal-acceptance",
+  "goal-channel",
+  "goal-direction",
   "goal-lifecycle",
+  "goal-portfolio",
   "handoff",
   "handoff-mode",
   "heartbeat-prequota",
@@ -158,19 +173,28 @@ const RESERVED_CORE_CLI_COMMANDS = new Set([
   "history",
   "host-mode-plan",
   "init",
+  "integration-branch",
   "issue-fix",
   "lark",
+  "lark-bridge",
   "lark-inbox",
+  "lark-kanban",
+  "loop",
+  "loopx",
   "machine-config",
   "manager-inbox",
   "migrate-local-state",
   "ml-experiment",
+  "new-project-prompt",
   "operator-gate",
   "performance-diagnosis",
+  "periodic-report",
   "pr-review",
   "presentation",
   "preset",
   "project",
+  "project-skill",
+  "promotion-readiness",
   "quota",
   "read-only-map",
   "ready-score",
@@ -179,7 +203,12 @@ const RESERVED_CORE_CLI_COMMANDS = new Set([
   "registry",
   "registry-boundary",
   "remote-authority",
+  "research-checkpoint",
+  "resolve-agent-thread",
+  "resolve-peer-route",
+  "retire-global-goal",
   "review-batch",
+  "review-packet",
   "reward",
   "run",
   "scheduler",
@@ -189,9 +218,15 @@ const RESERVED_CORE_CLI_COMMANDS = new Set([
   "status",
   "steward",
   "summary-all",
+  "supervisor-event",
+  "supervisor-observe",
+  "supervisor-prompt",
+  "sync-global",
   "task-lease",
   "todo",
   "turn",
+  "unbind-agent-thread",
+  "uninstall-project",
   "update",
   "upgrade",
   "upgrade-plan",
@@ -200,6 +235,11 @@ const RESERVED_CORE_CLI_COMMANDS = new Set([
   "version",
   "workbench",
   "workflow-skills",
+  "zcode-goal",
+]);
+const ALLOWED_BUILTIN_CAPABILITY_KEYS = new Set([
+  "capability_id",
+  "required",
 ]);
 const ALLOWED_STATE_PROJECTION_KEYS = new Set([
   "storage_backend",
@@ -223,6 +263,7 @@ const SIDE_EFFECT_RANK: Readonly<Record<DomainPackSideEffectMode, number>> = {
   external_gated: 2,
 };
 const MAX_CAPABILITIES = 64;
+const MAX_BUILTIN_CAPABILITIES = 32;
 const MAX_CLI_TOOLS = 32;
 const MAX_STATE_NAMESPACE_CHARS = 64;
 const MAX_ALLOWED_HOSTS = 32;
@@ -282,12 +323,27 @@ export interface DomainPackCliToolDecl {
   readonly requires_execute_flag: boolean;
 }
 
+export interface DomainPackBuiltinCapabilityRef {
+  readonly capability_id: string;
+  readonly required: boolean;
+}
+
+export interface RegisteredCapabilityObservation {
+  readonly capability_id: string;
+  readonly origin: "builtin" | "extension";
+  readonly installed: boolean;
+  readonly enabled: boolean;
+  readonly ready: boolean;
+  readonly requires_network?: boolean;
+}
+
 export interface DomainPackManifest {
   readonly schema_version: typeof DOMAIN_PACK_MANIFEST_SCHEMA_VERSION;
   readonly pack_id: string;
   readonly pack_version: string;
   readonly title: string;
   readonly capabilities: readonly DomainPackCapabilityDecl[];
+  readonly builtin_capabilities?: readonly DomainPackBuiltinCapabilityRef[];
   readonly verify_tree_pack: DomainPackVerifyTreeBinding;
   readonly external_event_ledger: DomainPackExternalEventLedgerPolicy;
   readonly byoc_policy: DomainPackByocPolicy;
@@ -330,6 +386,7 @@ export interface DomainPackQualificationInput {
   readonly byoc_guard?: ByocZeroEgressObservation | null;
   readonly mounted_verify_tree_packs?: readonly unknown[];
   readonly available_capabilities?: readonly string[];
+  readonly registered_capabilities?: readonly unknown[];
 }
 
 export interface DomainPackQualificationReceipt {
@@ -1215,6 +1272,104 @@ export function validateDomainPackManifest(
     }
   }
 
+  let builtinCapabilities: DomainPackBuiltinCapabilityRef[] | undefined;
+  if (raw.builtin_capabilities !== undefined && raw.builtin_capabilities !== null) {
+    if (!Array.isArray(raw.builtin_capabilities) || raw.builtin_capabilities.length === 0) {
+      push(
+        "invalid_builtin_capabilities",
+        "builtin_capabilities",
+        "builtin_capabilities must be a non-empty array when provided",
+      );
+    } else if (raw.builtin_capabilities.length > MAX_BUILTIN_CAPABILITIES) {
+      push(
+        "too_many_builtin_capabilities",
+        "builtin_capabilities",
+        `builtin_capabilities count exceeds limit (${String(MAX_BUILTIN_CAPABILITIES)})`,
+      );
+    } else {
+      const customCapabilityIds = new Set(capabilities.map((cap) => cap.capability_id));
+      const seenBuiltinIds = new Set<string>();
+      const parsedBuiltins: DomainPackBuiltinCapabilityRef[] = [];
+      for (let index = 0; index < raw.builtin_capabilities.length; index += 1) {
+        const entry = raw.builtin_capabilities[index];
+        const fieldPrefix = `builtin_capabilities[${String(index)}]`;
+        if (!isPlainRecord(entry)) {
+          push(
+            "invalid_builtin_capability_entry",
+            fieldPrefix,
+            "builtin_capabilities entry must be an object",
+          );
+          continue;
+        }
+        let hasForbiddenField = false;
+        for (const key of Object.keys(entry)) {
+          if (!ALLOWED_BUILTIN_CAPABILITY_KEYS.has(key)) {
+            hasForbiddenField = true;
+            push(
+              "builtin_capability_forbidden_field",
+              `${fieldPrefix}.${key}`,
+              `undeclared or sensitive field '${key}' is forbidden in builtin_capabilities entry`,
+            );
+          }
+        }
+        const rawCapId =
+          typeof entry.capability_id === "string" ? entry.capability_id.trim() : "";
+        const validCapId =
+          rawCapId.length > 0 &&
+          IDENTIFIER_RE.test(rawCapId) &&
+          !REMOTE_URL_RE.test(rawCapId) &&
+          !rawCapId.includes("/") &&
+          !rawCapId.includes("\\") &&
+          !rawCapId.includes("..");
+        if (!validCapId) {
+          push(
+            "invalid_builtin_capability_id",
+            `${fieldPrefix}.capability_id`,
+            `builtin capability_id must match ${IDENTIFIER_RE.source}`,
+          );
+        } else if (seenBuiltinIds.has(rawCapId)) {
+          push(
+            "duplicate_builtin_capability_id",
+            `${fieldPrefix}.capability_id`,
+            `duplicate builtin_capabilities entry: ${rawCapId}`,
+          );
+        } else if (customCapabilityIds.has(rawCapId)) {
+          push(
+            "builtin_capability_collides_with_custom_capability",
+            `${fieldPrefix}.capability_id`,
+            `builtin capability '${rawCapId}' must not collide with pack-declared capabilities`,
+          );
+        } else {
+          seenBuiltinIds.add(rawCapId);
+        }
+
+        const required = entry.required;
+        if (typeof required !== "boolean") {
+          push(
+            "invalid_builtin_capability_required",
+            `${fieldPrefix}.required`,
+            "required must be a boolean",
+          );
+        }
+
+        if (
+          !hasForbiddenField &&
+          validCapId &&
+          !customCapabilityIds.has(rawCapId) &&
+          typeof required === "boolean"
+        ) {
+          parsedBuiltins.push({
+            capability_id: rawCapId,
+            required,
+          });
+        }
+      }
+      if (parsedBuiltins.length > 0) {
+        builtinCapabilities = parsedBuiltins;
+      }
+    }
+  }
+
   if (
     violations.length > 0 ||
     !verifyTreeBinding ||
@@ -1231,6 +1386,9 @@ export function validateDomainPackManifest(
     pack_version: packVersion,
     title,
     capabilities,
+    ...(builtinCapabilities !== undefined
+      ? { builtin_capabilities: builtinCapabilities }
+      : {}),
     verify_tree_pack: verifyTreeBinding,
     external_event_ledger: ledgerPolicy,
     byoc_policy: byocPolicy,
@@ -1439,6 +1597,114 @@ export function qualifyDomainPackExecution(
           `capabilities[${String(idx)}].capability_id`,
           `runtime does not expose required capability '${cap.capability_id}'`,
         );
+      }
+    }
+  }
+
+  // Authoritative CapabilityRegistry qualification for composed builtin capabilities.
+  const registeredCapsRaw = input.registered_capabilities;
+  if (registeredCapsRaw !== undefined) {
+    const regLocalPathHit = findForbiddenLocalPathKey(
+      registeredCapsRaw,
+      "registered_capabilities",
+    );
+    if (regLocalPathHit) {
+      push(
+        "private_local_path_leaked",
+        regLocalPathHit,
+        "registered capability observations must not expose machine-private local_path fields",
+      );
+    }
+  }
+  if (manifest.builtin_capabilities && manifest.builtin_capabilities.length > 0) {
+    if (!Array.isArray(registeredCapsRaw)) {
+      push(
+        "builtin_capability_registry_unavailable",
+        "registered_capabilities",
+        "registered_capabilities observation from CapabilityRegistry is required to qualify builtin_capabilities",
+      );
+    } else {
+      const registeredById = new Map<string, RegisteredCapabilityObservation>();
+      for (let idx = 0; idx < registeredCapsRaw.length; idx += 1) {
+        const rawObs = registeredCapsRaw[idx];
+        const fieldPrefix = `registered_capabilities[${String(idx)}]`;
+        if (!isPlainRecord(rawObs)) {
+          push(
+            "invalid_registered_capability_observation",
+            fieldPrefix,
+            "registered_capabilities entry must be an object",
+          );
+          continue;
+        }
+        const obsId =
+          typeof rawObs.capability_id === "string" ? rawObs.capability_id.trim() : "";
+        const obsOrigin = rawObs.origin;
+        const validOrigin = obsOrigin === "builtin" || obsOrigin === "extension";
+        if (
+          !obsId ||
+          !IDENTIFIER_RE.test(obsId) ||
+          !validOrigin ||
+          typeof rawObs.installed !== "boolean" ||
+          typeof rawObs.enabled !== "boolean" ||
+          typeof rawObs.ready !== "boolean" ||
+          (rawObs.requires_network !== undefined &&
+            typeof rawObs.requires_network !== "boolean")
+        ) {
+          push(
+            "invalid_registered_capability_observation",
+            fieldPrefix,
+            "registered_capabilities entry must supply typed capability_id, origin, installed, enabled, ready, and optional requires_network",
+          );
+          continue;
+        }
+        registeredById.set(obsId, {
+          capability_id: obsId,
+          origin: obsOrigin,
+          installed: rawObs.installed,
+          enabled: rawObs.enabled,
+          ready: rawObs.ready,
+          requires_network: rawObs.requires_network,
+        });
+      }
+
+      for (let idx = 0; idx < manifest.builtin_capabilities.length; idx += 1) {
+        const ref = manifest.builtin_capabilities[idx];
+        const fieldPrefix = `builtin_capabilities[${String(idx)}]`;
+        const obs = registeredById.get(ref.capability_id);
+        if (!obs) {
+          if (ref.required) {
+            push(
+              "missing_builtin_capability",
+              `${fieldPrefix}.capability_id`,
+              `required built-in capability '${ref.capability_id}' is not registered in CapabilityRegistry`,
+            );
+          }
+          continue;
+        }
+        if (obs.origin !== "builtin") {
+          push(
+            "builtin_capability_origin_mismatch",
+            `${fieldPrefix}.capability_id`,
+            `capability '${ref.capability_id}' has origin '${obs.origin}' (expected builtin)`,
+          );
+          continue;
+        }
+        if (!obs.installed || !obs.enabled || !obs.ready) {
+          if (ref.required) {
+            push(
+              "builtin_capability_not_ready",
+              `${fieldPrefix}.capability_id`,
+              `required built-in capability '${ref.capability_id}' is not ready (installed=${String(obs.installed)}, enabled=${String(obs.enabled)}, ready=${String(obs.ready)})`,
+            );
+          }
+        }
+        if (zeroEgressEnforced && obs.requires_network === true) {
+          push(
+            "byoc_zero_egress_builtin_capability_requires_network",
+            `${fieldPrefix}.capability_id`,
+            `built-in capability '${ref.capability_id}' requires external network access under BYOC zero-egress`,
+          );
+        }
       }
     }
   }

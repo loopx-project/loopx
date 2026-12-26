@@ -7,9 +7,11 @@ store binding, and request at most the reserved quantity. The result carries
 the check verdicts and a digest of the submitted state.
 
 The paired clean-room CRD manifest `domain-pack.manifest.json` declares the
-same operator under `loopx_domain_pack_manifest_v0` with an isolated
-`self_hosted_postgres` `domain_state_projection` (`core_schema_coupling: false`,
-`zero_egress_required: true`) and a read-only `cli_tools` registration
+same operator under `loopx_domain_pack_manifest_v0`, composes offline built-in
+LoopX capabilities (`change-quality-qualification`, `public-safe-outbound`)
+verified against `CapabilityRegistry`, binds an isolated `self_hosted_postgres`
+`domain_state_projection` (`core_schema_coupling: false`,
+`zero_egress_required: true`), and registers a read-only `cli_tools` entry
 (`allocation-check`).
 
 ## Runtime boundary

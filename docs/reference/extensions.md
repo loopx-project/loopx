@@ -1234,6 +1234,19 @@ by TypeScript `loopx/control_plane/domain_pack/manifest.ts`
   closed on reserved Core CLI command collisions, dangling capabilities,
   side-effect escalation above the backing capability ceiling, or mutating tools
   missing `requires_execute_flag: true`.
+- **Authoritative Built-In Capability Composition (`builtin_capabilities`):**
+  Domain packs can compose registered LoopX built-in capabilities (such as
+  `change-quality-qualification`, `public-safe-outbound`, `explore`,
+  `benchmark-toolkit`, `decision-context`, `reward-memory`, and
+  `reliability-diagnostics`) alongside pack-owned custom operators/verifiers
+  without creating a parallel capability registry. Outer callers project the
+  authoritative `CapabilityRegistry` via
+  `loopx.capabilities.catalog.domain_pack_capability_observations()` into
+  compact, path-free `registered_capabilities` observations; TypeScript
+  `qualifyDomainPackExecution` remains the sole qualification owner and fails
+  closed on missing registry proofs, missing/unready required built-ins,
+  extension origin spoofing, `local_path` leakage, or network-requiring
+  built-ins under `LOOPX_BYOC_ZERO_EGRESS=1`.
 - **Non-escalating Authority & Clean-Room Reference:**
   Every manifest requires `grants_goal_authority: false` and
   `grants_merge_authority: false`. Both `domain_state_projection` and

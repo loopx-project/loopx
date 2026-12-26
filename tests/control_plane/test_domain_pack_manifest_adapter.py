@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import pytest
 
+from loopx import cli_runtime, help_surface
+from loopx.capabilities.catalog import domain_pack_capability_observations
 from loopx.control_plane import domain_pack_manifest as adapter
 
 
@@ -218,6 +221,7 @@ def test_clean_room_byoc_operator_template_manifest_and_fail_closed_hardening() 
         },
         mounted_verify_tree_packs=[],
         available_capabilities=["example.allocation.operator.verify"],
+        registered_capabilities=domain_pack_capability_observations(),
     )
     assert receipt["qualified"] is True, receipt
 
@@ -252,3 +256,134 @@ def test_clean_room_byoc_operator_template_manifest_and_fail_closed_hardening() 
     assert "state_projection_forbidden_field" in hardened_codes
     assert "cli_tool_reserved_command" in hardened_codes
     assert "cli_tool_forbidden_field" in hardened_codes
+
+
+def test_builtin_capabilities_live_registry_qualification_and_zero_egress_enforcement() -> None:
+    observations = domain_pack_capability_observations()
+    assert len(observations) >= 20
+    by_id = {obs["capability_id"]: obs for obs in observations}
+    assert by_id["change-quality-qualification"]["requires_network"] is False
+    assert by_id["external-evidence-research"]["requires_network"] is True
+    assert all("local_path" not in obs for obs in observations)
+
+    offline_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "issue-fix", "required": True},
+            {"capability_id": "change-quality-qualification", "required": True},
+            {"capability_id": "anti-entropy-governance", "required": True},
+            {"capability_id": "public-safe-outbound", "required": True},
+            {"capability_id": "explore", "required": True},
+            {"capability_id": "benchmark-toolkit", "required": True},
+            {"capability_id": "performance-diagnosis", "required": True},
+            {"capability_id": "decision-context", "required": True},
+            {"capability_id": "reward-memory", "required": True},
+            {"capability_id": "reliability-diagnostics", "required": True},
+        ]
+    )
+    ok_receipt = adapter.qualify_domain_pack_execution(
+        offline_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=observations,
+    )
+    assert ok_receipt["qualified"] is True, ok_receipt
+
+    net_manifest = _sample_manifest(
+        builtin_capabilities=[
+            {"capability_id": "external-evidence-research", "required": True},
+            {"capability_id": "unknown-builtin-capability", "required": True},
+        ]
+    )
+    blocked_receipt = adapter.qualify_domain_pack_execution(
+        net_manifest,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=observations,
+    )
+    assert blocked_receipt["qualified"] is False
+    codes = {v["code"] for v in blocked_receipt["violations"]}
+    assert "byoc_zero_egress_builtin_capability_requires_network" in codes
+    assert "missing_builtin_capability" in codes
+
+
+def test_reserved_core_cli_commands_cover_live_core_cli_surface() -> None:
+    cmd_re = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
+    core_commands: set[str] = set()
+    for attr in (
+        "_REGISTRY_OPTIONAL_COMMANDS",
+        "_STATUS_COMMANDS",
+        "PROJECT_LIFECYCLE_COMMANDS",
+        "_REGISTRY_INSPECTION_COMMANDS",
+        "_SELECTED_COMMANDS",
+        "_WORKSPACE_COMMANDS",
+        "_CORE_UPDATE_COMMANDS",
+        "_CORE_BACKUP_COMMANDS",
+    ):
+        values = getattr(cli_runtime, attr, ())
+        for value in values:
+            if isinstance(value, str) and cmd_re.fullmatch(value):
+                core_commands.add(value)
+    for group in help_surface.COMMAND_GROUPS:
+        items = group.get("commands", ()) if isinstance(group, dict) else group[1]
+        for item in items:
+            raw = (
+                item.get("name") or item.get("command")
+                if isinstance(item, dict)
+                else (item[0] if isinstance(item, (list, tuple)) else item)
+            )
+            if not isinstance(raw, str):
+                continue
+            for part in raw.split("/"):
+                part = part.strip()
+                if part.startswith("loopx "):
+                    token = part[6:].strip().split()[0]
+                    if cmd_re.fullmatch(token):
+                        core_commands.add(token)
+                elif cmd_re.fullmatch(part):
+                    core_commands.add(part)
+
+    assert len(core_commands) >= 90
+    sorted_cmds = sorted(core_commands)
+    # Validate in batches of 32 (MAX_CLI_TOOLS) to confirm every Core CLI command is reserved.
+    for start in range(0, len(sorted_cmds), 32):
+        batch = sorted_cmds[start : start + 32]
+        result = adapter.validate_domain_pack_manifest(
+            _sample_manifest(
+                cli_tools=[
+                    {
+                        "tool_id": f"probe.cli.{idx}",
+                        "command": cmd,
+                        "capability_id": "sample.operator.run",
+                        "extension_id": None,
+                        "input_schema_version": "probe_v0",
+                        "side_effect": "read_only",
+                        "requires_execute_flag": False,
+                    }
+                    for idx, cmd in enumerate(batch)
+                ]
+            )
+        )
+        assert result["ok"] is False
+        rejected_fields = {
+            v["field"]
+            for v in result["violations"]
+            if v["code"] == "cli_tool_reserved_command"
+        }
+        missing = [
+            cmd
+            for idx, cmd in enumerate(batch)
+            if f"cli_tools[{idx}].command" not in rejected_fields
+        ]
+        assert not missing, f"Core CLI commands not reserved in manifest.ts: {missing}"

@@ -12,6 +12,16 @@
       "requires_network": false
     }
   ],
+  "builtin_capabilities": [
+    {
+      "capability_id": "change-quality-qualification",
+      "required": true
+    },
+    {
+      "capability_id": "public-safe-outbound",
+      "required": true
+    }
+  ],
   "verify_tree_pack": {
     "pack_id": "example.byoc_allocation_operator.verify_tree",
     "tiers": [

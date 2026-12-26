@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from loopx.capabilities.catalog import (  # noqa: E402
+    domain_pack_capability_observations,
+)
 from loopx.control_plane.domain_pack_manifest import (  # noqa: E402
     qualify_domain_pack_execution,
     validate_domain_pack_manifest,
@@ -221,7 +224,10 @@ def main() -> int:
     assert "cli_tool_reserved_command" in bad_crd_codes
     assert "cli_tool_side_effect_escalation" in bad_crd_codes
 
-    # 5. Clean-room BYOC operator template CRD manifest validates and qualifies cleanly.
+    # 5. Clean-room BYOC operator template CRD manifest validates and qualifies
+    # against the live authoritative CapabilityRegistry under zero-egress.
+    live_registered_caps = domain_pack_capability_observations()
+    assert len(live_registered_caps) >= 20, len(live_registered_caps)
     clean_room_path = (
         ROOT / "examples" / "byoc-domain-operator-template" / "domain-pack.manifest.json"
     )
@@ -232,8 +238,42 @@ def main() -> int:
         byoc_guard=ready_guard,
         mounted_verify_tree_packs=[],
         available_capabilities=["example.allocation.operator.verify"],
+        registered_capabilities=live_registered_caps,
     )
     assert clean_room_receipt["qualified"] is True, clean_room_receipt
+
+    # 6. Classic LoopX built-in capability composition fails closed when registry
+    # proof is missing, capability is unknown, or capability requires external network.
+    missing_reg_receipt = qualify_domain_pack_execution(
+        clean_room_raw,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["example.allocation.operator.verify"],
+    )
+    assert missing_reg_receipt["qualified"] is False
+    assert any(
+        v["code"] == "builtin_capability_registry_unavailable"
+        for v in missing_reg_receipt["violations"]
+    )
+
+    bad_builtin = _base_manifest()
+    bad_builtin["builtin_capabilities"] = [
+        {"capability_id": "external-evidence-research", "required": True},
+        {"capability_id": "nonexistent-builtin-cap", "required": True},
+    ]
+    bad_builtin_receipt = qualify_domain_pack_execution(
+        bad_builtin,
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard=ready_guard,
+        mounted_verify_tree_packs=[],
+        available_capabilities=["smoke.operator.plan"],
+        registered_capabilities=live_registered_caps,
+    )
+    assert bad_builtin_receipt["qualified"] is False
+    bad_builtin_codes = {v["code"] for v in bad_builtin_receipt["violations"]}
+    assert "byoc_zero_egress_builtin_capability_requires_network" in bad_builtin_codes
+    assert "missing_builtin_capability" in bad_builtin_codes
 
     print(
         json.dumps(
@@ -244,7 +284,8 @@ def main() -> int:
                 "pinned_receipt_digest": pinned_receipt["receipt_digest"],
                 "crd_receipt_digest": crd_receipt["receipt_digest"],
                 "clean_room_receipt_digest": clean_room_receipt["receipt_digest"],
-                "negative_cases_verified": 4,
+                "registered_capabilities_observed": len(live_registered_caps),
+                "negative_cases_verified": 6,
             }
         )
     )
