@@ -3,6 +3,7 @@ import { basename, isAbsolute, join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { tryNormalizeTodoAgent } from "../coordination/todo_agents.ts";
 import {
   commitQuotaAccountingArtifactTransaction,
   nextQuotaAccountingArtifactPaths,
@@ -338,9 +339,8 @@ function decodeQuotaVoidDecision(
 
 function normalizedAgentId(before: JsonObject): string | null {
   const identity = jsonObject(before.agent_identity);
-  if (!identity || typeof identity.agent_id !== "string") return null;
-  const value = identity.agent_id.trim().toLowerCase().replace(/ +/g, "-");
-  return /^[a-z][a-z0-9_.:@-]{0,79}$/.test(value) ? value : null;
+  if (!identity) return null;
+  return tryNormalizeTodoAgent(identity.agent_id);
 }
 
 function compactDecision(value: unknown): JsonObject {

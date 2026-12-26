@@ -931,3 +931,25 @@ test("void receipt replay follows a copied runtime and rejects unsafe paths", as
   );
   assert.deepEqual(await readFile(originalJson), originalBytes);
 });
+
+test("quota void commit normalizes Python whitespace agent ids and rejects BOM", async (t) => {
+  for (const [rawAgentId, expected] of [
+    ["Codex\tMain\u0085Control", "codex-main-control"],
+    ["Codex\u001cMain\u00a0Control", "codex-main-control"],
+    ["\ufeffCodex Main Control", null],
+  ] as const) {
+    const fixture = await targetFixture(t);
+    const before = {
+      ...beforeDecision(),
+      agent_identity: { agent_id: rawAgentId },
+    };
+    const committed = requireJsonObject(
+      await evaluateQuotaVoidCommit(await request(fixture, { before })),
+      "void result",
+    );
+    const lines = (await readFile(fixture.indexPath, "utf8")).trim().split("\n");
+    const voidRecord = JSON.parse(lines[lines.length - 1]) as Record<string, unknown>;
+    assert.equal(committed.status, "written");
+    assert.equal(voidRecord.agent_id ?? null, expected);
+  }
+});
