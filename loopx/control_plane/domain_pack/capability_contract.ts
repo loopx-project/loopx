@@ -887,6 +887,12 @@ export class DomainCapabilityRegistry {
    * Cordis-inspired declarative `inject` check & LIFO disposable activation scope.
    * Capabilities missing declared `inject.runtime_capabilities` remain quietly
    * inactive without throwing or registering partial side effects.
+   *
+   * Resolves and validates all requested members before starting any hook, rolls
+   * back already-registered cleanups in LIFO order if activation throws, attempts
+   * every cleanup during disposal while sharing in-flight/settled results across
+   * concurrent `dispose()` calls, and only marks `disposed() === true` once every
+   * cleanup succeeds.
    */
   activateScope(input: {
     readonly capability_ids?: readonly string[];
@@ -894,16 +900,20 @@ export class DomainCapabilityRegistry {
   }): DomainCapabilityScopeActivation {
     const available = new Set(input.available_runtime_capabilities);
     const requestedIds = input.capability_ids ?? this.capabilityIds();
-    const activeIds: string[] = [];
+    const resolvedDefs: DomainCapabilityDefinition[] = [];
+    const seenIds = new Set<string>();
     const inactive: Array<{
       readonly capability_id: string;
       readonly reason: "missing_runtime_capability";
       readonly missing_capabilities: readonly string[];
     }> = [];
-    const teardowns: Array<() => void | Promise<void>> = [];
 
     for (const id of requestedIds) {
       const def = this.get(id);
+      if (seenIds.has(def.capability_id)) {
+        fail(`duplicate capability_id '${def.capability_id}' in activateScope`);
+      }
+      seenIds.add(def.capability_id);
       const missing = def.inject.runtime_capabilities.filter(
         (req) => !available.has(req),
       );
@@ -915,27 +925,82 @@ export class DomainCapabilityRegistry {
         });
         continue;
       }
-      activeIds.push(def.capability_id);
-      const cleanup = def.on_activate_scope?.();
-      if (typeof cleanup === "function") {
-        teardowns.push(cleanup);
+      resolvedDefs.push(def);
+    }
+
+    const activeIds: string[] = [];
+    const teardowns: Array<() => void | Promise<void>> = [];
+
+    for (const def of resolvedDefs) {
+      try {
+        const cleanup = def.on_activate_scope?.();
+        activeIds.push(def.capability_id);
+        if (typeof cleanup === "function") {
+          teardowns.push(cleanup);
+        }
+      } catch (activationError) {
+        const rollbackErrors: unknown[] = [];
+        const rollbackLifo = (startIdx: number): void => {
+          for (let idx = startIdx; idx >= 0; idx -= 1) {
+            const fn = teardowns[idx];
+            if (!fn) continue;
+            try {
+              const res = fn();
+              if (res && typeof (res as PromiseLike<void>).then === "function") {
+                void Promise.resolve(res).then(
+                  () => rollbackLifo(idx - 1),
+                  () => rollbackLifo(idx - 1),
+                );
+                return;
+              }
+            } catch (rollbackErr) {
+              rollbackErrors.push(rollbackErr);
+            }
+          }
+        };
+        rollbackLifo(teardowns.length - 1);
+        if (rollbackErrors.length > 0) {
+          throw new AggregateError(
+            [activationError, ...rollbackErrors],
+            `DomainCapability scope activation failed and ${String(rollbackErrors.length)} rollback cleanup(s) threw`,
+          );
+        }
+        throw activationError;
       }
     }
 
     let isDisposed = false;
+    let disposePromise: Promise<void> | null = null;
     return {
       active_capability_ids: activeIds,
       inactive,
       disposed: () => isDisposed,
-      dispose: async () => {
-        if (isDisposed) return;
-        isDisposed = true;
-        for (let idx = teardowns.length - 1; idx >= 0; idx -= 1) {
-          const fn = teardowns[idx];
-          if (fn) {
-            await fn();
-          }
+      dispose: () => {
+        if (disposePromise !== null) {
+          return disposePromise;
         }
+        disposePromise = (async () => {
+          const errors: unknown[] = [];
+          for (let idx = teardowns.length - 1; idx >= 0; idx -= 1) {
+            const fn = teardowns[idx];
+            if (!fn) continue;
+            try {
+              await fn();
+            } catch (err) {
+              errors.push(err);
+            }
+          }
+          if (errors.length > 0) {
+            throw errors.length === 1
+              ? errors[0]
+              : new AggregateError(
+                  errors,
+                  `DomainCapability scope disposal failed with ${String(errors.length)} cleanup error(s)`,
+                );
+          }
+          isDisposed = true;
+        })();
+        return disposePromise;
       },
     };
   }
@@ -1035,6 +1100,7 @@ export const BUILTIN_DOMAIN_CAPABILITY_RUNTIME_METHODS: readonly string[] = [
   "capabilities.pr_review.order",
   "capabilities.pr_review.conclusion.select",
   "capabilities.pr_review.approval_closeout.plan",
+  "capabilities.pr_review.risk_lane.classify",
   "material_lifecycle.plan_wave_rerank",
   "explore.yardstick_fidelity.evaluate",
   "explore.budgeted_continuation.evaluate",

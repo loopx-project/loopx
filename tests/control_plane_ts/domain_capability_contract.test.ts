@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { improvementContextProvider } from "../../loopx/control_plane/capabilities/goal_capability_organization.ts";
 import {
   BUILTIN_CORE_DOMAIN_PACK_ID,
   BUILTIN_CORE_DOMAIN_PACK_VERSION,
@@ -32,8 +35,22 @@ test("BUILTIN_DOMAIN_CAPABILITY_REGISTRY converges 6 real capabilities and synth
     "periodic_report",
     "goal_capability_organization",
   ]);
-  assert.equal(BUILTIN_DOMAIN_CAPABILITY_REGISTRY.opcodes().length, 17);
-  assert.equal(BUILTIN_DOMAIN_CAPABILITY_RUNTIME_METHODS.length, 22);
+  assert.equal(BUILTIN_DOMAIN_CAPABILITY_REGISTRY.opcodes().length, 18);
+  assert.equal(BUILTIN_DOMAIN_CAPABILITY_RUNTIME_METHODS.length, 23);
+  assert.deepEqual(BUILTIN_DOMAIN_CAPABILITY_REGISTRY.contextProviders(), [
+    improvementContextProvider,
+  ]);
+  const runtimeHandlers = createEffectRuntimeHandlers({
+    fingerprint: "registry-method-parity",
+    requestShutdown: () => undefined,
+  });
+  for (const method of BUILTIN_DOMAIN_CAPABILITY_RUNTIME_METHODS) {
+    assert.equal(
+      runtimeHandlers.has(method),
+      true,
+      `createEffectRuntimeHandlers missing built-in capability method '${method}'`,
+    );
+  }
 
   const manifestResult = BUILTIN_DOMAIN_CAPABILITY_REGISTRY.synthesizePackManifest({
     pack_id: BUILTIN_CORE_DOMAIN_PACK_ID,
@@ -484,4 +501,376 @@ test("Effect runtime dispatches unified domain_capability.*, domain_pack.manifes
     contributions.some((c) => c.capability_id === "goal_capability_organization"),
     true,
   );
+});
+
+test("activateScope validates members up front and rolls back started hooks in LIFO order on failure", () => {
+  const events: string[] = [];
+  const capA: DomainCapabilityDefinition = {
+    ...ISSUE_FIX_DOMAIN_CAPABILITY,
+    capability_id: "cap_a",
+    inject: { runtime_capabilities: [], scientific_operators: [], context_phases: [] },
+    operations: [
+      {
+        opcode: "test.rollback.cap_a",
+        side_effect: "read_only",
+        summary: "Cap A",
+        handler: () => ({ ok: true }),
+      },
+    ],
+    on_activate_scope: () => {
+      events.push("activate:a");
+      return () => {
+        events.push("dispose:a");
+      };
+    },
+  };
+  const capB: DomainCapabilityDefinition = {
+    ...ISSUE_FIX_DOMAIN_CAPABILITY,
+    capability_id: "cap_b",
+    inject: { runtime_capabilities: [], scientific_operators: [], context_phases: [] },
+    operations: [
+      {
+        opcode: "test.rollback.cap_b",
+        side_effect: "read_only",
+        summary: "Cap B",
+        handler: () => ({ ok: true }),
+      },
+    ],
+    on_activate_scope: () => {
+      events.push("activate:b");
+      return () => {
+        events.push("dispose:b");
+      };
+    },
+  };
+  const capFail: DomainCapabilityDefinition = {
+    ...ISSUE_FIX_DOMAIN_CAPABILITY,
+    capability_id: "cap_fail",
+    inject: { runtime_capabilities: [], scientific_operators: [], context_phases: [] },
+    operations: [
+      {
+        opcode: "test.rollback.cap_fail",
+        side_effect: "read_only",
+        summary: "Cap Fail",
+        handler: () => ({ ok: true }),
+      },
+    ],
+    on_activate_scope: () => {
+      events.push("activate:fail");
+      throw new Error("activation_boom");
+    },
+  };
+
+  const registry = createDomainCapabilityRegistry([capA, capB, capFail]);
+
+  // 1. Unknown member fails before any hook starts
+  assert.throws(
+    () =>
+      registry.activateScope({
+        capability_ids: ["cap_a", "unknown_cap"],
+        available_runtime_capabilities: [],
+      }),
+    /unknown DomainCapability 'unknown_cap'/,
+  );
+  assert.deepEqual(events, []);
+
+  // 2. Duplicate member fails before any hook starts
+  assert.throws(
+    () =>
+      registry.activateScope({
+        capability_ids: ["cap_a", "cap_a"],
+        available_runtime_capabilities: [],
+      }),
+    /duplicate capability_id 'cap_a' in activateScope/,
+  );
+  assert.deepEqual(events, []);
+
+  // 3. Failure in later hook rolls back started hooks in LIFO order and rethrows activation error
+  assert.throws(
+    () =>
+      registry.activateScope({
+        capability_ids: ["cap_a", "cap_b", "cap_fail"],
+        available_runtime_capabilities: [],
+      }),
+    /activation_boom/,
+  );
+  assert.deepEqual(events, [
+    "activate:a",
+    "activate:b",
+    "activate:fail",
+    "dispose:b",
+    "dispose:a",
+  ]);
+
+  // 4. Rollback error still runs remaining earlier cleanups and preserves both errors in AggregateError
+  const rollbackEvents: string[] = [];
+  const capARollback: DomainCapabilityDefinition = {
+    ...capA,
+    on_activate_scope: () => {
+      rollbackEvents.push("activate:a");
+      return () => {
+        rollbackEvents.push("dispose:a");
+      };
+    },
+  };
+  const capBThrowCleanup: DomainCapabilityDefinition = {
+    ...capB,
+    on_activate_scope: () => {
+      rollbackEvents.push("activate:b");
+      return () => {
+        rollbackEvents.push("dispose:b:throw");
+        throw new Error("rollback_boom");
+      };
+    },
+  };
+  const capFailRollback: DomainCapabilityDefinition = {
+    ...capFail,
+    on_activate_scope: () => {
+      rollbackEvents.push("activate:fail");
+      throw new Error("activation_boom");
+    },
+  };
+  const registryWithRollbackError = createDomainCapabilityRegistry([
+    capARollback,
+    capBThrowCleanup,
+    capFailRollback,
+  ]);
+  assert.throws(
+    () =>
+      registryWithRollbackError.activateScope({
+        capability_ids: ["cap_a", "cap_b", "cap_fail"],
+        available_runtime_capabilities: [],
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof AggregateError);
+      assert.equal(err.errors.length, 2);
+      assert.match(String(err.errors[0]), /activation_boom/);
+      assert.match(String(err.errors[1]), /rollback_boom/);
+      return true;
+    },
+  );
+  assert.deepEqual(rollbackEvents, [
+    "activate:a",
+    "activate:b",
+    "activate:fail",
+    "dispose:b:throw",
+    "dispose:a",
+  ]);
+});
+
+test("dispose attempts all LIFO cleanups, shares failure across concurrent calls, and keeps disposed()=false on error", async () => {
+  const events: string[] = [];
+  let releaseB!: () => void;
+  const waitB = new Promise<void>((resolve) => {
+    releaseB = resolve;
+  });
+
+  const capA: DomainCapabilityDefinition = {
+    ...ISSUE_FIX_DOMAIN_CAPABILITY,
+    capability_id: "cap_a",
+    inject: { runtime_capabilities: [], scientific_operators: [], context_phases: [] },
+    operations: [
+      {
+        opcode: "test.dispose.cap_a",
+        side_effect: "read_only",
+        summary: "Cap A",
+        handler: () => ({ ok: true }),
+      },
+    ],
+    on_activate_scope: () => {
+      events.push("activate:a");
+      return async () => {
+        events.push("dispose:a");
+      };
+    },
+  };
+  const capB: DomainCapabilityDefinition = {
+    ...ISSUE_FIX_DOMAIN_CAPABILITY,
+    capability_id: "cap_b",
+    inject: { runtime_capabilities: [], scientific_operators: [], context_phases: [] },
+    operations: [
+      {
+        opcode: "test.dispose.cap_b",
+        side_effect: "read_only",
+        summary: "Cap B",
+        handler: () => ({ ok: true }),
+      },
+    ],
+    on_activate_scope: () => {
+      events.push("activate:b");
+      return async () => {
+        events.push("dispose:b:start");
+        await waitB;
+        events.push("dispose:b:fail");
+        throw new Error("dispose_b_boom");
+      };
+    },
+  };
+
+  const registry = createDomainCapabilityRegistry([capA, capB]);
+  const scope = registry.activateScope({ available_runtime_capabilities: [] });
+  assert.equal(scope.disposed(), false);
+
+  const p1 = scope.dispose();
+  const p2 = scope.dispose();
+  releaseB();
+
+  const [r1, r2] = await Promise.allSettled([p1, p2]);
+  assert.equal(r1.status, "rejected");
+  assert.equal(r2.status, "rejected");
+  assert.match(String(r1.reason), /dispose_b_boom/);
+  assert.strictEqual(r1.reason, r2.reason);
+  assert.equal(scope.disposed(), false);
+  // cap_a was still cleaned up even though cap_b failed, and neither cleanup ran twice
+  assert.deepEqual(events, [
+    "activate:a",
+    "activate:b",
+    "dispose:b:start",
+    "dispose:b:fail",
+    "dispose:a",
+  ]);
+
+  // Repeated call after failed dispose preserves failure without re-running cleanups
+  await assert.rejects(() => scope.dispose(), /dispose_b_boom/);
+  assert.equal(scope.disposed(), false);
+  assert.deepEqual(events, [
+    "activate:a",
+    "activate:b",
+    "dispose:b:start",
+    "dispose:b:fail",
+    "dispose:a",
+  ]);
+
+  // Multiple teardown errors are preserved in AggregateError
+  const multiEvents: string[] = [];
+  const capAFail: DomainCapabilityDefinition = {
+    ...capA,
+    on_activate_scope: () => () => {
+      multiEvents.push("dispose:a:fail");
+      throw new Error("dispose_a_boom");
+    },
+  };
+  const capBFail: DomainCapabilityDefinition = {
+    ...capB,
+    on_activate_scope: () => () => {
+      multiEvents.push("dispose:b:fail");
+      throw new Error("dispose_b_boom_2");
+    },
+  };
+  const multiScope = createDomainCapabilityRegistry([capAFail, capBFail]).activateScope({
+    available_runtime_capabilities: [],
+  });
+  await assert.rejects(
+    () => multiScope.dispose(),
+    (err: unknown) => {
+      assert.ok(err instanceof AggregateError);
+      assert.equal(err.errors.length, 2);
+      assert.match(String(err.errors[0]), /dispose_b_boom_2/);
+      assert.match(String(err.errors[1]), /dispose_a_boom/);
+      return true;
+    },
+  );
+  assert.equal(multiScope.disposed(), false);
+  assert.deepEqual(multiEvents, ["dispose:b:fail", "dispose:a:fail"]);
+});
+
+test("ordinary cold-path reads preserve lazy-loading boundaries without importing unrelated built-ins", () => {
+  const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const probeScript = `
+    import module from "node:module";
+    const loaded = new Set();
+    module.registerHooks({
+      load(url, context, nextLoad) {
+        if (url.includes("/loopx/control_plane/")) {
+          loaded.add(url.split("/loopx/control_plane/")[1]);
+        }
+        return nextLoad(url, context);
+      },
+    });
+    const mode = process.argv[1];
+    const { createEffectRuntimeHandlers, dispatchEffectRuntimeMethod } = await import(
+      "./loopx/control_plane/effect_runtime_handlers.ts"
+    );
+    const handlers = createEffectRuntimeHandlers({
+      fingerprint: "cold-path-probe",
+      requestShutdown: () => undefined,
+    });
+    const initLoaded = [...loaded].sort();
+    loaded.clear();
+    if (mode === "before_plan_disabled") {
+      await dispatchEffectRuntimeMethod(handlers, "capability_hook.agent_context.project", {
+        phase: "before_plan",
+        scope: { goal_id: "goal_cold", agent_id: "architect" },
+        capability_improvement: { mode: "off" },
+      });
+    } else if (mode === "pr_review_configuration") {
+      await dispatchEffectRuntimeMethod(handlers, "capabilities.pr_review.configuration", {
+        action: "resolve",
+        registered_agents: ["antigravity"],
+      });
+    } else if (mode === "domain_capability_catalog") {
+      await dispatchEffectRuntimeMethod(handlers, "domain_capability.catalog", {});
+    }
+    console.log(JSON.stringify({ initLoaded, callLoaded: [...loaded].sort() }));
+  `;
+
+  const runProbe = (mode: string): { initLoaded: string[]; callLoaded: string[] } => {
+    const stdout = execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", probeScript, mode],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    return JSON.parse(stdout) as { initLoaded: string[]; callLoaded: string[] };
+  };
+
+  const unrelatedBuiltins = [
+    "domain_pack/builtin_capabilities.ts",
+    "capabilities/issue_fix_monitor_reconciliation.ts",
+    "capabilities/periodic_report_progress.ts",
+    "capabilities/counterfactual_continuation.ts",
+    "capabilities/material_wave_ranking.ts",
+    "capabilities/checkpoint_ratchet.ts",
+  ];
+
+  // 1. Handler init + disabled before_plan context read
+  const beforePlan = runProbe("before_plan_disabled");
+  assert.equal(beforePlan.initLoaded.includes("domain_pack/capability_contract.ts"), false);
+  assert.equal(beforePlan.initLoaded.includes("domain_pack/manifest.ts"), false);
+  assert.equal(beforePlan.initLoaded.includes("domain_pack/builtin_capabilities.ts"), false);
+  for (const mod of [...unrelatedBuiltins, "capabilities/pr_review_order.ts"]) {
+    assert.equal(
+      beforePlan.callLoaded.includes(mod),
+      false,
+      `before_plan disabled read should not load ${mod}`,
+    );
+  }
+
+  // 2. First PR review configuration read loads only pr_review_order.ts, zero unrelated built-ins
+  const prReview = runProbe("pr_review_configuration");
+  assert.equal(prReview.callLoaded.includes("capabilities/pr_review_order.ts"), true);
+  for (const mod of unrelatedBuiltins) {
+    assert.equal(
+      prReview.callLoaded.includes(mod),
+      false,
+      `capabilities.pr_review.configuration should not load ${mod}`,
+    );
+  }
+
+  // 3. domain_capability.catalog loads registry metadata without eagerly importing capability engines
+  const catalog = runProbe("domain_capability_catalog");
+  assert.equal(catalog.callLoaded.includes("domain_pack/builtin_capabilities.ts"), true);
+  for (const mod of [
+    "capabilities/issue_fix_monitor_reconciliation.ts",
+    "capabilities/periodic_report_progress.ts",
+    "capabilities/counterfactual_continuation.ts",
+    "capabilities/material_wave_ranking.ts",
+    "capabilities/pr_review_order.ts",
+    "capabilities/checkpoint_ratchet.ts",
+  ]) {
+    assert.equal(
+      catalog.callLoaded.includes(mod),
+      false,
+      `domain_capability.catalog should not eagerly load ${mod}`,
+    );
+  }
 });

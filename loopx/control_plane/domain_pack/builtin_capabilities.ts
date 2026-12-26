@@ -14,37 +14,11 @@
  * 6. `goal_capability_organization` — Bounded capability trial advisor + `AgentContextProvider`
  */
 
-import { evaluateBudgetedContinuationPlan } from "../capabilities/budgeted_continuation.ts";
-import { evaluateCheckpointRatchetDecision } from "../capabilities/checkpoint_ratchet.ts";
-import { evaluateCounterfactualContinuations } from "../capabilities/counterfactual_continuation.ts";
-import { evaluateEvolutionaryPopulation } from "../capabilities/evolutionary_search.ts";
 import {
   improvementContextProvider,
   planCapabilityImprovement,
 } from "../capabilities/goal_capability_organization.ts";
-import {
-  planIssueFixMonitorReconciliation,
-  type MonitorReconciliationStep,
-} from "../capabilities/issue_fix_monitor_reconciliation.ts";
-import { planMaterialWaveRerank } from "../capabilities/material_wave_ranking.ts";
-import {
-  selectPeriodicReportApprovalRetry,
-  selectPeriodicReportProgress,
-} from "../capabilities/periodic_report_progress.ts";
-import {
-  planPrReviewApprovalCloseout,
-  selectPrReviewConclusion,
-} from "../capabilities/pr_review_approval_closeout.ts";
-import {
-  orderPrReviewQueue,
-  prReviewConfiguration,
-} from "../capabilities/pr_review_order.ts";
-import {
-  listStageMethodologyOperators,
-  verifyMethodologyOperatorOutputHandler,
-} from "../capabilities/stage_methodology_operator.ts";
-import { evaluateTrajectoryPlateau } from "../capabilities/trajectory_plateau.ts";
-import { evaluateScopedYardstickFidelity } from "../capabilities/yardstick_fidelity.ts";
+import type { MonitorReconciliationStep } from "../capabilities/issue_fix_monitor_reconciliation.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireJsonObject } from "../runtime_decode.ts";
@@ -86,14 +60,23 @@ export const ISSUE_FIX_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
       opcode: "capabilities.issue_fix.monitor_reconciliation.plan",
       side_effect: "read_only",
       summary: "Reconcile grouped GitHub PR lifecycle buckets into idempotent continuous_monitor steps",
-      handler: (params) => planIssueFixMonitorReconciliation(params),
+      handler: async (params) => {
+        const { planIssueFixMonitorReconciliation } = await import(
+          "../capabilities/issue_fix_monitor_reconciliation.ts"
+        );
+        return planIssueFixMonitorReconciliation(params);
+      },
     },
   ],
-  propose_transitions: (observation: JsonObject): readonly KernelTransitionProposal[] => {
+  propose_transitions: async (
+    observation: JsonObject,
+  ): Promise<readonly KernelTransitionProposal[]> => {
     const plan =
       observation.schema_version === "loopx_issue_fix_monitor_plan_result_v0"
         ? observation
-        : planIssueFixMonitorReconciliation(observation);
+        : (
+            await import("../capabilities/issue_fix_monitor_reconciliation.ts")
+          ).planIssueFixMonitorReconciliation(observation);
     const cadence = typeof observation.cadence === "string" ? observation.cadence : null;
     const rawSteps = Array.isArray(plan.steps)
       ? (plan.steps as unknown as MonitorReconciliationStep[])
@@ -158,11 +141,13 @@ export const ISSUE_FIX_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
       };
     });
   },
-  project_frontstage: (observation: JsonObject) => {
+  project_frontstage: async (observation: JsonObject) => {
     const plan =
       observation.schema_version === "loopx_issue_fix_monitor_plan_result_v0"
         ? observation
-        : planIssueFixMonitorReconciliation(observation);
+        : (
+            await import("../capabilities/issue_fix_monitor_reconciliation.ts")
+          ).planIssueFixMonitorReconciliation(observation);
     const activeBuckets = Number(plan.active_bucket_count ?? 0);
     const activeMembers = Number(plan.active_member_count ?? 0);
     const nextDueAt = typeof plan.next_due_at === "string" ? plan.next_due_at : null;
@@ -215,32 +200,63 @@ export const PR_REVIEW_QUEUE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
       opcode: "capabilities.pr_review.configuration",
       side_effect: "read_only",
       summary: "Normalize, patch, and resolve machine/goal/agent PR review order & CI wait policy",
-      handler: (params) => prReviewConfiguration(params),
+      handler: async (params) => {
+        const { prReviewConfiguration } = await import("../capabilities/pr_review_order.ts");
+        return prReviewConfiguration(params);
+      },
     },
     {
       opcode: "capabilities.pr_review.order",
       side_effect: "read_only",
       summary: "Order actionable PR review queue items across repository priority tiers",
-      handler: (params) => orderPrReviewQueue(params),
+      handler: async (params) => {
+        const { orderPrReviewQueue } = await import("../capabilities/pr_review_order.ts");
+        return orderPrReviewQueue(params);
+      },
     },
     {
       opcode: "capabilities.pr_review.conclusion.select",
       side_effect: "read_only",
       summary: "Select effective exact-head review opinion and cross-model coverage status",
-      handler: (params) => selectPrReviewConclusion(params),
+      handler: async (params) => {
+        const { selectPrReviewConclusion } = await import(
+          "../capabilities/pr_review_approval_closeout.ts"
+        );
+        return selectPrReviewConclusion(params);
+      },
     },
     {
       opcode: "capabilities.pr_review.approval_closeout.plan",
       side_effect: "read_only",
       summary: "Evaluate exact-head approval closeout holds and blocking review objections",
-      handler: (params) => planPrReviewApprovalCloseout(params),
+      handler: async (params) => {
+        const { planPrReviewApprovalCloseout } = await import(
+          "../capabilities/pr_review_approval_closeout.ts"
+        );
+        return planPrReviewApprovalCloseout(params);
+      },
+    },
+    {
+      opcode: "capabilities.pr_review.risk_lane.classify",
+      side_effect: "read_only",
+      summary: "Classify PR review risk lane and anti-entropy review routing",
+      handler: async (params) => {
+        const { classifyPrReviewRiskLane } = await import(
+          "../capabilities/pr_review_approval_closeout.ts"
+        );
+        return classifyPrReviewRiskLane(params);
+      },
     },
   ],
-  propose_transitions: (observation: JsonObject): readonly KernelTransitionProposal[] => {
+  propose_transitions: async (
+    observation: JsonObject,
+  ): Promise<readonly KernelTransitionProposal[]> => {
     const closeout =
       observation.schema_version === "pull_request_review_approval_closeout_v0"
         ? observation
-        : planPrReviewApprovalCloseout(observation);
+        : (
+            await import("../capabilities/pr_review_approval_closeout.ts")
+          ).planPrReviewApprovalCloseout(observation);
     const exactHead = String(closeout.exact_head ?? "unknown");
     const repo = String(closeout.repository ?? "repository");
     const status = String(closeout.status ?? "hold");
@@ -277,11 +293,13 @@ export const PR_REVIEW_QUEUE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
       },
     ];
   },
-  project_frontstage: (observation: JsonObject) => {
+  project_frontstage: async (observation: JsonObject) => {
     const closeout =
       observation.schema_version === "pull_request_review_approval_closeout_v0"
         ? observation
-        : planPrReviewApprovalCloseout(observation);
+        : (
+            await import("../capabilities/pr_review_approval_closeout.ts")
+          ).planPrReviewApprovalCloseout(observation);
     const status = String(closeout.status ?? "hold");
     const holds = Array.isArray(closeout.hold_reasons) ? closeout.hold_reasons.length : 0;
     const blockers = Array.isArray(closeout.blocking_reviews)
@@ -331,14 +349,23 @@ export const MATERIAL_LIFECYCLE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = 
       opcode: "material_lifecycle.plan_wave_rerank",
       side_effect: "read_only",
       summary: "Compute deterministic horizon-wave and cost-adjusted VOI material rerank preview",
-      handler: (params) => planMaterialWaveRerank(params),
+      handler: async (params) => {
+        const { planMaterialWaveRerank } = await import(
+          "../capabilities/material_wave_ranking.ts"
+        );
+        return planMaterialWaveRerank(params);
+      },
     },
   ],
-  propose_transitions: (observation: JsonObject): readonly KernelTransitionProposal[] => {
+  propose_transitions: async (
+    observation: JsonObject,
+  ): Promise<readonly KernelTransitionProposal[]> => {
     const plan =
       observation.schema_version === "material_wave_rerank_plan_v0"
         ? observation
-        : planMaterialWaveRerank(observation);
+        : (await import("../capabilities/material_wave_ranking.ts")).planMaterialWaveRerank(
+            observation,
+          );
     const summary = requireJsonObject(plan.summary ?? {}, "material plan summary");
     const movedCount = Number(summary.moved_count ?? plan.moved_count ?? 0);
     if (movedCount === 0) {
@@ -359,11 +386,13 @@ export const MATERIAL_LIFECYCLE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = 
       },
     ];
   },
-  project_frontstage: (observation: JsonObject) => {
+  project_frontstage: async (observation: JsonObject) => {
     const plan =
       observation.schema_version === "material_wave_rerank_plan_v0"
         ? observation
-        : planMaterialWaveRerank(observation);
+        : (await import("../capabilities/material_wave_ranking.ts")).planMaterialWaveRerank(
+            observation,
+          );
     const summary = requireJsonObject(plan.summary ?? {}, "material plan summary");
     const total = Number(summary.total_items ?? plan.total_count ?? 0);
     const moved = Number(summary.moved_count ?? plan.moved_count ?? 0);
@@ -459,56 +488,100 @@ export const EXPLORE_SCIENTIFIC_DOMAIN_CAPABILITY: DomainCapabilityDefinition = 
       opcode: "explore.yardstick_fidelity.evaluate",
       side_effect: "read_only",
       summary: "Evaluate scoped multi-point Yardstick fidelity and frontier bias cliffs",
-      handler: (params) => evaluateScopedYardstickFidelity(params),
+      handler: async (params) => {
+        const { evaluateScopedYardstickFidelity } = await import(
+          "../capabilities/yardstick_fidelity.ts"
+        );
+        return evaluateScopedYardstickFidelity(params);
+      },
     },
     {
       opcode: "explore.budgeted_continuation.evaluate",
       side_effect: "read_only",
       summary: "Back-schedule authoritative confirmation from remaining episode budgets",
-      handler: (params) => evaluateBudgetedContinuationPlan(params),
+      handler: async (params) => {
+        const { evaluateBudgetedContinuationPlan } = await import(
+          "../capabilities/budgeted_continuation.ts"
+        );
+        return evaluateBudgetedContinuationPlan(params);
+      },
     },
     {
       opcode: "explore.counterfactual_continuation.evaluate",
       side_effect: "read_only",
       summary: "Evaluate same-checkpoint isolated counterfactual continuation pairs",
-      handler: (params) => evaluateCounterfactualContinuations(params),
+      handler: async (params) => {
+        const { evaluateCounterfactualContinuations } = await import(
+          "../capabilities/counterfactual_continuation.ts"
+        );
+        return evaluateCounterfactualContinuations(params);
+      },
     },
     {
       opcode: "explore.evolutionary_population.evaluate",
       side_effect: "read_only",
       summary: "Plan mechanism-diverse elites, crossovers, mutations, and proxy quarantine",
-      handler: (params) => evaluateEvolutionaryPopulation(params),
+      handler: async (params) => {
+        const { evaluateEvolutionaryPopulation } = await import(
+          "../capabilities/evolutionary_search.ts"
+        );
+        return evaluateEvolutionaryPopulation(params);
+      },
     },
     {
       opcode: "explore.trajectory_plateau.evaluate",
       side_effect: "read_only",
       summary: "Evaluate self-calibrating trajectory plateau status and meta-action",
-      handler: (params) => evaluateTrajectoryPlateau(params),
+      handler: async (params) => {
+        const { evaluateTrajectoryPlateau } = await import(
+          "../capabilities/trajectory_plateau.ts"
+        );
+        return evaluateTrajectoryPlateau(params);
+      },
     },
     {
       opcode: "explore.checkpoint_ratchet.evaluate",
       side_effect: "read_only",
       summary: "Evaluate H2 incumbent checkpoint ratchet, dead-end ledger, and counterfactual fork decision",
-      handler: (params) => evaluateCheckpointRatchetDecision(params),
+      handler: async (params) => {
+        const { evaluateCheckpointRatchetDecision } = await import(
+          "../capabilities/checkpoint_ratchet.ts"
+        );
+        return evaluateCheckpointRatchetDecision(params);
+      },
     },
     {
       opcode: "methodology.operators.catalog",
       side_effect: "read_only",
       summary: "List canonical 5-stage methodology operators",
-      handler: (params) => listStageMethodologyOperators(params),
+      handler: async (params) => {
+        const { listStageMethodologyOperators } = await import(
+          "../capabilities/stage_methodology_operator.ts"
+        );
+        return listStageMethodologyOperators(params);
+      },
     },
     {
       opcode: "methodology.operator.verify_output",
       side_effect: "read_only",
       summary: "Verify methodology operator non-escalation invariants",
-      handler: (params) => verifyMethodologyOperatorOutputHandler(params),
+      handler: async (params) => {
+        const { verifyMethodologyOperatorOutputHandler } = await import(
+          "../capabilities/stage_methodology_operator.ts"
+        );
+        return verifyMethodologyOperatorOutputHandler(params);
+      },
     },
   ],
-  propose_transitions: (observation: JsonObject): readonly KernelTransitionProposal[] => {
+  propose_transitions: async (
+    observation: JsonObject,
+  ): Promise<readonly KernelTransitionProposal[]> => {
     const decision =
       observation.schema_version === "checkpoint_ratchet_decision_v0"
         ? observation
-        : (evaluateCheckpointRatchetDecision(observation) as unknown as JsonObject);
+        : ((
+            await import("../capabilities/checkpoint_ratchet.ts")
+          ).evaluateCheckpointRatchetDecision(observation) as unknown as JsonObject);
     const nodeId = String(decision.node_id ?? "root");
     const disposition = String(decision.ratchet_disposition ?? "continue_probing");
     const trigger = String(decision.ratchet_trigger ?? "none");
@@ -560,11 +633,13 @@ export const EXPLORE_SCIENTIFIC_DOMAIN_CAPABILITY: DomainCapabilityDefinition = 
       },
     ];
   },
-  project_frontstage: (observation: JsonObject) => {
+  project_frontstage: async (observation: JsonObject) => {
     const decision =
       observation.schema_version === "checkpoint_ratchet_decision_v0"
         ? observation
-        : (evaluateCheckpointRatchetDecision(observation) as unknown as JsonObject);
+        : ((
+            await import("../capabilities/checkpoint_ratchet.ts")
+          ).evaluateCheckpointRatchetDecision(observation) as unknown as JsonObject);
     const incumbent = requireJsonObject(
       decision.incumbent_checkpoint ?? {},
       "incumbent_checkpoint",
@@ -619,20 +694,34 @@ export const PERIODIC_REPORT_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
       opcode: "capabilities.periodic_report.progress.select",
       side_effect: "read_only",
       summary: "Select completed non-meta outcomes and next actionable Todo for a report window",
-      handler: (params) => selectPeriodicReportProgress(params),
+      handler: async (params) => {
+        const { selectPeriodicReportProgress } = await import(
+          "../capabilities/periodic_report_progress.ts"
+        );
+        return selectPeriodicReportProgress(params);
+      },
     },
     {
       opcode: "capabilities.periodic_report.approval_retry.select",
       side_effect: "read_only",
       summary: "Derive deterministic retry revision after rejected/cancelled report approval",
-      handler: (params) => selectPeriodicReportApprovalRetry(params),
+      handler: async (params) => {
+        const { selectPeriodicReportApprovalRetry } = await import(
+          "../capabilities/periodic_report_progress.ts"
+        );
+        return selectPeriodicReportApprovalRetry(params);
+      },
     },
   ],
-  propose_transitions: (observation: JsonObject): readonly KernelTransitionProposal[] => {
+  propose_transitions: async (
+    observation: JsonObject,
+  ): Promise<readonly KernelTransitionProposal[]> => {
     const selected =
       observation.schema_version === "periodic_report_progress_selection_result_v0"
         ? observation
-        : selectPeriodicReportProgress(observation);
+        : (
+            await import("../capabilities/periodic_report_progress.ts")
+          ).selectPeriodicReportProgress(observation);
     const outcomes = Array.isArray(selected.outcomes) ? selected.outcomes.length : 0;
     return [
       {
@@ -642,11 +731,13 @@ export const PERIODIC_REPORT_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
       },
     ];
   },
-  project_frontstage: (observation: JsonObject) => {
+  project_frontstage: async (observation: JsonObject) => {
     const selected =
       observation.schema_version === "periodic_report_progress_selection_result_v0"
         ? observation
-        : selectPeriodicReportProgress(observation);
+        : (
+            await import("../capabilities/periodic_report_progress.ts")
+          ).selectPeriodicReportProgress(observation);
     const count = Array.isArray(selected.outcomes) ? selected.outcomes.length : 0;
     return {
       status_label: count > 0 ? "ready" : "empty_window",

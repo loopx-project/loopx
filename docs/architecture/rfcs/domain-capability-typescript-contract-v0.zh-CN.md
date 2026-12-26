@@ -8,7 +8,7 @@
 - **最近规范修订：** 2026-12-12
 - **实现基线：** `750cbbb6160f4f0e17df24f4595ec52e2419a8fe`
 - **相关契约：** [Verify Tree](verify-tree-v0.zh-CN.md)、[TypeScript 控制面迁移](typescript-control-plane-migration-v0.zh-CN.md)、[Target/Yardstick/Stride 决策](target-yardstick-stride-decisions-v0.zh-CN.md)、[长程评测研究计划](long-horizon-harness-benchmark-research-program-v0.zh-CN.md)、[总路线](loopx-overall-roadmap-v0.zh-CN.md)、[Domain Capability Packs](../../product/domain-capability-packs.md)、[扩展与能力参考](../../reference/extensions.md)
-- **语言镜像：** [English](domain-capability-typescript-contract-v0.md)
+- **语言镜像：** [English](domain-capability-typescript-contract-v0.md)（语义镜像）
 
 ## 文档地图与维护契约
 

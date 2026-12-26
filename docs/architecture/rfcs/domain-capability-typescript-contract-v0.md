@@ -8,7 +8,7 @@
 - **Last normative revision:** 2026-12-12
 - **Implementation baseline:** `750cbbb6160f4f0e17df24f4595ec52e2419a8fe`
 - **Related contracts:** [Verify Tree](verify-tree-v0.md), [TypeScript Control-Plane Migration](typescript-control-plane-migration-v0.md), [Target/Yardstick/Stride Decisions](target-yardstick-stride-decisions-v0.md), [Long-Horizon Benchmark Program](long-horizon-harness-benchmark-research-program-v0.md), [Overall Roadmap](loopx-overall-roadmap-v0.md), [Domain Capability Packs](../../product/domain-capability-packs.md), [Extensions and Capabilities](../../reference/extensions.md)
-- **Language mirror:** [中文版](domain-capability-typescript-contract-v0.zh-CN.md)
+- **Language mirror:** [中文版](domain-capability-typescript-contract-v0.zh-CN.md) (semantic mirror)
 
 ## Document map and maintenance contract
 
