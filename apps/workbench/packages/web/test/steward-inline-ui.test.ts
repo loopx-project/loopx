@@ -1623,6 +1623,41 @@ test('paged approval loads only the visible plan; a failed read cannot approve a
   } finally { await act(async () => view?.unmount()); }
 });
 
+test('a stale board decision refreshes the plan and requires a new click on the new version', async tctx => {
+  const api = new ApiClient('fixture');
+  const card = (version: string) => ({
+    kind: 'plan_approval' as const, id: 'plan:p', planId: 'p', title: 'Preview', ownerSteps: [],
+    tasks: [], createdAt: '2026-01-01', detailsDeferred: version, taskCount: 1,
+  });
+  let version = 'first', refreshes = 0;
+  const posts: unknown[] = [];
+  tctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'GET') return json({ ...card(version), detailsDeferred: undefined, detailVersion: version,
+      tasks: [{ taskId: version, title: version, objective: 'check-' + version, agent: 'codex', doneWhen: [], cwd: '', ownerStep: null }] });
+    posts.push([url, JSON.parse(String(init.body))]);
+    if (posts.length === 1) return new Response(JSON.stringify({ error: 'pending_plan_changed' }), { status: 409 });
+    return json({ id: 'p', cancelledCount: 1 });
+  });
+  let view!: ReactTestRenderer;
+  const element = () => createElement(StewardInlineCards, { api, compact: true, cards: [card(version)], onChanged: () => { refreshes++; } });
+  const button = (label: string) => view.root.findAllByType('button').find(b => textOf(b) === label);
+  try {
+    await act(async () => { view = create(element()); await tick(); });
+    await act(async () => { button(t('loopx.goalsPage.openDetail'))!.props.onClick(); await tick(); });
+    await act(async () => { button(t('loopx.stewardCard.approve'))!.props.onClick(); await tick(); });
+    assert.deepEqual(posts, [['/api/steward/plans/p/approve', { detailVersion: 'first' }]]);
+    assert.equal(refreshes, 1);
+    assert.equal(button(t('loopx.stewardCard.approve')), undefined);
+    assert.equal(button(t('loopx.stewardCard.reject')), undefined);
+    version = 'second';
+    await act(async () => { view.update(element()); await tick(); });
+    assert.match(textOf(view.toJSON()), /check-second/);
+    assert.equal(posts.length, 1);
+    await act(async () => { button(t('loopx.stewardCard.reject'))!.props.onClick(); await tick(); });
+    assert.deepEqual(posts[1], ['/api/steward/plans/p/reject', { detailVersion: 'second' }]);
+  } finally { await act(async () => view?.unmount()); }
+});
+
 test('approval detail from an earlier scope or wrong plan cannot replace the selected decision', async () => {
   const mk = (parentThreadId: string) => ({
     kind: 'plan_approval' as const, id: 'plan:p', planId: 'p', title: 'index title', ownerSteps: [],
@@ -1651,10 +1686,11 @@ test('approval detail from an earlier scope or wrong plan cannot replace the sel
 
 test('Goal dock requests scoped summaries and loads only its selected, current approval before enabling decisions', async () => {
   const { useLoopMatterState } = await import('../src/loopx/supervision.js');
+  let version = 'v1';
   const mk = (id: string, parentThreadId: string) => ({ kind: 'plan_approval' as const, id: 'plan:' + id,
     planId: id, title: 'summary ' + id, ownerSteps: [], tasks: [], createdAt: '2026-01-01',
-    detailsDeferred: 'v1', taskCount: 1, detailScope: { goalId: 'g', parentThreadId } });
-  const full = (id: string, parent: string) => ({ ...mk(id, parent), title: 'loaded ' + parent, detailVersion: 'v1',
+    detailsDeferred: version, taskCount: 1, detailScope: { goalId: 'g', parentThreadId } });
+  const full = (id: string, parent: string) => ({ ...mk(id, parent), title: 'loaded ' + parent, detailVersion: version,
     detailsDeferred: undefined, tasks: [{ taskId: id, title: id, objective: 'evidence ' + parent, doneWhen: [], cwd: '', agent: 'codex', ownerStep: null }] });
   const surfaces: Array<{ parentThreadId: string; planDetails?: string }> = [], historyLimits: number[] = [], decisions: string[] = [];
   const reads: Array<{ id: string; parent: string; signal: AbortSignal; finish: (x: unknown) => void; fail: () => void }> = [];
@@ -1663,7 +1699,12 @@ test('Goal dock requests scoped summaries and loads only its selected, current a
   }, stewardTasks: async (s: { limit: number }) => { historyLimits.push(s.limit); return { tasks: [] }; },
     stewardApprovalPlan: (id: string, scope: { goalId: string; parentThreadId: string }, signal: AbortSignal) => new Promise((finish, reject) => {
       assert.equal(scope.goalId, 'g'); reads.push({ id, parent: scope.parentThreadId, signal, finish, fail: () => reject(new ApiError('pending_plan_not_found', {}, 404)) }); }),
-    stewardRejectPlan: async (id: string) => { decisions.push(id); },
+    stewardRejectPlan: async (id: string, _reason?: string, seen?: string) => {
+      decisions.push('reject:' + id + ':' + seen);
+      version = 'v2';
+      throw new ApiError('pending_plan_changed', {}, 409);
+    },
+    stewardApprovePlan: async (id: string, seen?: string) => { decisions.push('approve:' + id + ':' + seen); },
   } as unknown as Api;
   function Goal({ parent }: { parent: string }) {
     const thread = { id: parent, title: 'Main', agent: 'codex', cwd: '', status: 'idle', queued: [] } as unknown as import('../src/api').Thread;
@@ -1695,9 +1736,17 @@ test('Goal dock requests scoped summaries and loads only its selected, current a
     await act(async () => { reads[5]!.finish(wrongMembers); await tick(); }); assert.equal(actions().length, 0);
     await retry(); await act(async () => { reads[6]!.finish(full('q', 'b')); await tick(); });
     assert.equal(actions().length, 2); assert.match(textOf(view.toJSON()), /evidence b/);
-    await act(async () => { actions()[1]!.props.onClick(); await tick(); }); assert.deepEqual(decisions, ['q']);
+    await act(async () => { actions()[1]!.props.onClick(); await tick(); });
+    assert.deepEqual(decisions, ['reject:q:v1']);
+    assert.equal(actions().length, 0);
+    assert.equal(reads[7]!.id, 'q');
+    await act(async () => { reads[7]!.finish(full('q', 'b')); await tick(); });
+    assert.equal(actions().length, 2);
+    assert.equal(decisions.length, 1);
+    await act(async () => { actions()[0]!.props.onClick(); await tick(); });
+    assert.deepEqual(decisions, ['reject:q:v1', 'approve:q:v2']);
     // A compact row for a different owner must not produce either a fetch or controls.
     if (view.root.findAllByProps({ 'data-testid': 'wb-sup-back' }).length) await back();
-    await select('wrong'); assert.equal(actions().length, 0); assert.equal(reads.length, 7);
+    await select('wrong'); assert.equal(actions().length, 0); assert.equal(reads.length, 8);
   } finally { await act(async () => view?.unmount()); }
 });

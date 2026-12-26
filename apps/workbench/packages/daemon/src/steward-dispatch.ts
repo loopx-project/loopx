@@ -186,6 +186,7 @@ export const STEWARD_PLAN_REMEMBER_SCOPES = ['none', 'thread', 'global'] as cons
 export type StewardPlanRememberScope = (typeof STEWARD_PLAN_REMEMBER_SCOPES)[number];
 
 export interface StewardApprovePlanOptions {
+  detailVersion?: string;
   rememberScope?: StewardPlanRememberScope;
   rememberPresetId?: string | null;
   rememberPresetName?: string | null;
@@ -542,6 +543,11 @@ function parsePendingPromotionJson(raw: string | null | undefined): PendingGoalC
 type RouteColumns = Pick<StewardTaskRow, 'return_route_json' | 'parent_goal_id' | 'parent_thread_id'>;
 type ReceiptOrder = { receiptOrder?: number };
 export type ApprovalHead = Pick<StewardTaskRecord, 'id' | 'planId' | 'title' | 'ownerStep' | 'createdAt' | 'updatedAt'> & ReceiptOrder;
+
+/** Shared by the card and its decision. Use newest-first receipt order, including ties. */
+export function approvalVersion(tasks: readonly Pick<ApprovalHead, 'id' | 'updatedAt'>[]): string {
+  return tasks.map(task => `${task.id}:${task.updatedAt}`).join(',');
+}
 
 function rowReturnRoute(row: RouteColumns): StewardReturnRoute | null {
   const parsedRoute = row.return_route_json ? (JSON.parse(row.return_route_json) as StewardReturnRoute) : null;
@@ -2515,6 +2521,21 @@ export class StewardDispatchService {
     };
   }
 
+  // Read the actual decision set. The inbox temporarily hides a plan while
+  // this very approval owns the in-process admission guard.
+  private pendingPlanTasks(id: string, detailVersion?: string): StewardTaskRecord[] {
+    const rows = this.deps.store.db.prepare(`SELECT * FROM steward_tasks
+      WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' ORDER BY ${THREAD_HANDOFF_ORDER}`)
+      .all(id, id) as unknown as StewardTaskRow[];
+    const tasks = rows.map(rowToTask);
+    if (detailVersion !== undefined && (!tasks.length || approvalVersion(tasks) !== detailVersion ||
+        tasks.some(task => task.supervisionFenced || task.promotedGoalId !== null || !this.hasCurrentTaskBinding(task)))) {
+      throw new HttpError(409, 'pending_plan_changed');
+    }
+    if (!tasks.length) throw new HttpError(404, 'pending_plan_not_found');
+    return tasks.reverse(); // Preserve original launch order.
+  }
+
   /** Approve an `awaiting_approval` plan or single task (with optional preset/workspace overrides and remember policy) and start its work immediately. */
   async approvePlan(
     planOrTaskId: string,
@@ -2527,12 +2548,7 @@ export class StewardDispatchService {
     if (rememberScope !== 'none' && rememberScope !== 'thread' && rememberScope !== 'global') {
       throw new HttpError(400, `invalid_remember_scope:${String(rememberScope)}`);
     }
-    const rows = this.deps.store.db
-      .prepare(`SELECT * FROM steward_tasks WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' ORDER BY created_at ASC, rowid ASC`)
-      .all(id, id) as unknown as StewardTaskRow[];
-    if (rows.length === 0) throw new HttpError(404, 'pending_plan_not_found');
-
-    const tasks = rows.map(rowToTask);
+    const tasks = this.pendingPlanTasks(id, opts?.detailVersion);
     return this.admitOnce(tasks, () => this.startApprovedTasks(id, tasks, rememberScope, overrides, opts));
   }
 
@@ -2613,6 +2629,8 @@ export class StewardDispatchService {
     // workspace or thread I/O. Existing-thread continuations have their own
     // withdrawal and workspace reservation rules.
     this.deps.store.transaction(() => {
+      // Override selection may have yielded after the initial version check.
+      if (opts?.detailVersion !== undefined) this.pendingPlanTasks(id, opts.detailVersion);
       const claim = this.deps.store.db.prepare(`UPDATE steward_tasks
         SET readonly = ?, agent = ?, model = ?, effort = ?, permission_mode = ?, workspace_policy = ?,
             status = ?, updated_at = ?
@@ -2655,19 +2673,19 @@ export class StewardDispatchService {
   }
 
   /** Reject/cancel an `awaiting_approval` plan or task without starting any thread. */
-  rejectPlan(planOrTaskId: string, reason?: string): { id: string; cancelledCount: number } {
+  rejectPlan(planOrTaskId: string, reason?: string, detailVersion?: string): { id: string; cancelledCount: number } {
     const id = planOrTaskId.trim();
     if (!id) throw new HttpError(400, 'missing_plan_or_task_id');
     const now = new Date().toISOString();
-    const res = this.deps.store.db
-      .prepare(
+    return this.deps.store.transaction(() => {
+      if (detailVersion !== undefined) this.pendingPlanTasks(id, detailVersion);
+      const res = this.deps.store.db.prepare(
         `UPDATE steward_tasks SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?
          WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
-      )
-      .run(reason?.trim() || 'rejected_by_owner', now, now, id, id);
-    const changes = Number(res.changes ?? 0);
-    if (changes === 0) throw new HttpError(404, 'pending_plan_not_found');
-    return { id, cancelledCount: changes };
+      ).run(reason?.trim() || 'rejected_by_owner', now, now, id, id);
+      if (!res.changes) throw new HttpError(404, 'pending_plan_not_found');
+      return { id, cancelledCount: Number(res.changes) };
+    });
   }
 
   /**

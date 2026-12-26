@@ -1527,8 +1527,13 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'POST' && stewardPlanMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
       const planId = decodeURIComponent(stewardPlanMatch[1]!);
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid_plan_decision');
+      const detailVersion = body.detailVersion;
+      if (detailVersion !== undefined && (typeof detailVersion !== 'string' || !detailVersion.trim())) {
+        throw new HttpError(400, 'invalid_detail_version');
+      }
       if (stewardPlanMatch[2] === 'approve') {
-        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
         const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
         const rememberScope = body.rememberScope !== undefined
           ? (body.rememberScope as 'none' | 'thread' | 'global')
@@ -1539,14 +1544,15 @@ export function createHttpServer(deps: HttpDeps): Server {
           res,
           200,
           await deps.stewardLedger.dispatch.approvePlan(planId, overrides, {
+            detailVersion,
             rememberScope,
             rememberPresetId,
             rememberPresetName,
           }),
         );
       }
-      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
-      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, reason, detailVersion));
     }
 
     if (method === 'POST' && path === '/api/steward/handoff') {

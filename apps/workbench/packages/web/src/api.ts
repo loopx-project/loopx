@@ -2241,11 +2241,11 @@ export class Api {
     const suffix = q.toString();
     return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
-  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  stewardApprovePlan(planId: string, detailVersion?: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, { detailVersion });
   }
-  stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
+  stewardRejectPlan(planId: string, reason?: string, detailVersion?: string): Promise<{ id: string; cancelledCount: number }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, { reason, detailVersion });
   }
   stewardDecideEscalation(
     proposalId: string,

@@ -270,8 +270,8 @@ export function MainConversationDock({
 
   const selectedPlan = activeSupPanel === 'approvals' && activeDecisionCard?.kind === 'plan_approval'
     ? activeDecisionCard : null;
-  const { ready: planDetail, error: planReadError, retry: retryPlan } =
-    useStewardPlanDetails(api, selectedPlan, !!selectedPlan, { goalId, parentThreadId: thread.id });
+  const { ready: planDetail, decide: decidePlan, error: planReadError, retry: retryPlan } =
+    useStewardPlanDetails(api, selectedPlan, !!selectedPlan, reloadNow, { goalId, parentThreadId: thread.id });
 
   const closeSupPanel = useCallback(() => {
     setDismissedIdsByScope((prev) => ({
@@ -563,6 +563,9 @@ export function MainConversationDock({
       const display = planDetail ?? card;
       const busyKey = `plan:${card.planId}`;
       const busy = approvalBusySet.has(busyKey);
+      const submit = (decision: 'approve' | 'reject') => void runScopedApprovalAction(busyKey, async () => {
+        if (await decidePlan(decision)) clearSelectedCard();
+      });
       return {
         title: cleanCardDisplayText(display.title) || t('mainConv.decision.proceedTitle'),
         sourceLabel: display.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting'),
@@ -574,14 +577,14 @@ export function MainConversationDock({
             label: t('mainConv.dock.approve'),
             primary: true,
             disabled: busy,
-            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardApprovePlan(planDetail.planId)),
+            onSelect: () => submit('approve'),
           },
           {
             keyNum: 2,
             label: t('mainConv.decision.rejectEsc', t('common.cancel')),
             isEsc: true,
             disabled: busy,
-            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardRejectPlan(planDetail.planId)),
+            onSelect: () => submit('reject'),
           },
         ] : [],
         coreProposal: null,
@@ -689,7 +692,8 @@ export function MainConversationDock({
       };
     }
     return null;
-  }, [activeDecisionCard, planDetail, approvalBusySet, api, thread.id, handleOpenCardThread, runDetailApprovalAction]);
+  }, [activeDecisionCard, planDetail, decidePlan, clearSelectedCard, approvalBusySet, api, thread.id, handleOpenCardThread,
+    runDetailApprovalAction, runScopedApprovalAction]);
 
   const showDetailCard = Boolean(activeSupPanel === 'approvals' && inlineDecisionMeta);
   const decisionOptsRef = useRef<InlineDecisionOption[]>([]);

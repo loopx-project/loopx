@@ -1,5 +1,5 @@
 import { planTaskSummary } from './LoopInlineTaskCards';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { normalizeUserQuestions } from '../user-questions';
 import {
@@ -1027,17 +1027,19 @@ export function EscalationApprovalCard({
 type PlanCard = Extract<StewardInlineCard, { kind: 'plan_approval' }>;
 // Both the personal board and the Goal dock decide only from the selected full plan.
 export function useStewardPlanDetails(api: Api, card: PlanCard | null, active: boolean,
-  owner?: { goalId: string; parentThreadId: string }) {
+  refresh: () => void, owner?: { goalId: string; parentThreadId: string }) {
   const [attempt, setAttempt] = useState(0);
+  const [conflict, setConflict] = useState<{ key: string; api: Api }>();
   const [response, setResponse] = useState<{ key: string; api: Api; card?: PlanCard; error?: string }>();
   const { goalId, parentThreadId } = card?.detailScope ?? {};
   const id = card?.id, planId = card?.planId, version = card?.detailsDeferred, expectedCount = card?.taskCount;
   const wrongScope = !!(version && owner && (owner.goalId !== goalId || owner.parentThreadId !== parentThreadId));
   // Keying the value (not only aborting the request) prevents reusing a detail for a
   // different selection, version or owner in the render before effect cleanup runs.
-  const key = JSON.stringify([id, planId, version, expectedCount, goalId, parentThreadId, attempt]);
+  const key = JSON.stringify([id, planId, version, card?.detailVersion, expectedCount, goalId, parentThreadId, attempt]);
+  const stale = conflict?.key === key && conflict.api === api;
   useEffect(() => {
-    if (!active || !version || !planId || wrongScope) return;
+    if (!active || !version || !planId || wrongScope || stale) return;
     const ctrl = new AbortController();
     setResponse(undefined);
     api.stewardApprovalPlan(planId, { goalId, parentThreadId }, ctrl.signal).then(
@@ -1056,19 +1058,35 @@ export function useStewardPlanDetails(api: Api, card: PlanCard | null, active: b
           ? t('loopx.returns.stale') : e instanceof Error ? e.message : String(e) }); },
     );
     return () => ctrl.abort();
-  }, [active, api, id, planId, version, expectedCount, goalId, parentThreadId, wrongScope, key]);
+  }, [active, api, id, planId, version, expectedCount, goalId, parentThreadId, wrongScope, key, stale]);
   const current = active && !wrongScope && response?.key === key && response.api === api ? response : null;
-  return { ready: !version ? card : current?.card,
-    error: wrongScope ? t('loopx.returns.stale') : current?.error, retry: () => setAttempt(n => n + 1) };
+  const ready = stale ? null : !version ? card : current?.card;
+  const decide = useCallback(async (decision: 'approve' | 'reject') => {
+    if (!ready) return false;
+    try {
+      if (decision === 'approve') await api.stewardApprovePlan(ready.planId, ready.detailVersion);
+      else await api.stewardRejectPlan(ready.planId, undefined, ready.detailVersion);
+      return true;
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 409 && err.message === 'pending_plan_changed')) throw err;
+      // Both callers refresh the summary after this action. Keep the old
+      // controls unavailable even if that refresh fails. Never repeat the POST.
+      setConflict({ key, api });
+      return false;
+    }
+  }, [api, key, ready]);
+  return { ready, decide, error: wrongScope || stale ? t('loopx.returns.stale') : current?.error,
+    retry: stale ? refresh : () => setAttempt(n => n + 1) };
 }
 
-function PlanApproval({ card, api, paged, disabled, err, runAction }: {
+function PlanApproval({ card, api, paged, disabled, err, runAction, refresh }: {
   card: PlanCard; api: Api; paged: boolean; disabled: boolean; err?: string;
+  refresh: () => void;
   runAction: (id: string, fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const active = Boolean(card.detailsDeferred && (paged || open));
-  const { ready, error: readError, retry } = useStewardPlanDetails(api, card, active);
+  const { ready, decide, error: readError, retry } = useStewardPlanDetails(api, card, active, refresh);
   const display = ready ?? card;
   return (
     <section className="steward-card is-plan" data-card-kind="plan_approval">
@@ -1096,7 +1114,7 @@ function PlanApproval({ card, api, paged, disabled, err, runAction }: {
           type="button"
           className="steward-card-btn is-primary"
           disabled={disabled}
-          onClick={() => void runAction(card.id, () => api.stewardApprovePlan(ready.planId))}
+          onClick={() => void runAction(card.id, () => decide('approve'))}
         >
           {t('loopx.stewardCard.approve')}
         </button>
@@ -1104,7 +1122,7 @@ function PlanApproval({ card, api, paged, disabled, err, runAction }: {
           type="button"
           className="steward-card-btn"
           disabled={disabled}
-          onClick={() => void runAction(card.id, () => api.stewardRejectPlan(ready.planId))}
+          onClick={() => void runAction(card.id, () => decide('reject'))}
         >
           {t('loopx.stewardCard.reject')}
         </button>
@@ -1248,8 +1266,8 @@ export function StewardInlineCards({
         const disabled = busyId === card.id;
         const err = cardError[card.id];
         if (card.kind === 'plan_approval') {
-          return <PlanApproval key={JSON.stringify([card.id, card.detailsDeferred, card.detailScope?.goalId, card.detailScope?.parentThreadId])} card={card} api={api} paged={paged}
-            disabled={disabled} err={err} runAction={runAction} />;
+          return <PlanApproval key={JSON.stringify([card.id, card.planId, card.detailScope?.goalId, card.detailScope?.parentThreadId])} card={card} api={api} paged={paged}
+            disabled={disabled} err={err} runAction={runAction} refresh={onChanged} />;
         }
 
         if (card.kind === 'thread_approval') {

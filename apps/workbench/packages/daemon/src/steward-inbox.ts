@@ -7,7 +7,7 @@ import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { StewardEscalationService } from './steward-escalation.js';
-import type { ApprovalHead, StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
+import { approvalVersion, type ApprovalHead, type StewardDispatchService, type StewardOwnerStep, type StewardTaskRecord } from './steward-dispatch.js';
 import type { StewardReviewFinding, StewardSupervisionGrant, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
 
@@ -535,10 +535,6 @@ export interface StewardInboxDeps {
 
 type ApprovalCard = Extract<StewardInlineCard, { kind: 'plan_approval' }>;
 
-function approvalVersion(tasks: ApprovalHead[]): string {
-  return tasks.map(task => `${task.id}:${task.updatedAt}`).join(',');
-}
-
 function planCard(planId: string, tasks: ApprovalHead[], details: StewardTaskRecord[],
   scope?: { goalId?: string | null; parentThreadId?: string | null }): ApprovalCard {
   const steps = [...new Set(tasks.map((t) => t.ownerStep).filter((s): s is StewardOwnerStep => s !== null))];
@@ -562,7 +558,7 @@ function planCard(planId: string, tasks: ApprovalHead[], details: StewardTaskRec
       ownerStep: t.ownerStep,
     })),
     createdAt: tasks[0]!.createdAt,
-    ...(details.length ? {} : {
+    ...(details.length ? { detailVersion: approvalVersion(tasks) } : {
       detailsDeferred: approvalVersion(tasks), taskCount: tasks.length,
       ...(scope?.goalId || scope?.parentThreadId ? { detailScope: scope } : {}),
     }),
@@ -1051,7 +1047,7 @@ export class StewardInboxService {
     const details = this.deps.dispatch.approvalDetails(heads.map(head => head.id));
     if (!heads.length || details.size !== heads.length) throw new HttpError(404, 'pending_plan_not_found');
     const { goalId, parentThreadId } = this.deps.dispatch.resolveMainScope(scope);
-    return { ...planCard(id, heads, heads.map(head => details.get(head.id)!)), detailVersion: approvalVersion(heads),
+    return { ...planCard(id, heads, heads.map(head => details.get(head.id)!)),
       ...(goalId || parentThreadId ? { detailScope: { goalId, parentThreadId } } : {}) };
   }
 

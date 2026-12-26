@@ -1310,6 +1310,75 @@ test('plan index and paged ledger decode details only for the selected plan or l
   assert.equal((await h.ledger.inbox.surface({ coreUrl: null, planDetails: 'summary' })).counts.needsYou, 26);
 });
 
+for (const decision of ['approve', 'reject'] as const) {
+  test(`HTTP ${decision} requires the exact plan shown before a member changed`, async (t) => {
+    const h = await createHandoffIsolationHarness({ supervisionEnabled: false });
+    const finish = Promise.withResolvers<void>();
+    t.after(async () => { finish.resolve(); await h.close(); });
+    for (const adapter of [h.mainAdapter, h.workerAdapter]) {
+      adapter.setFallback(async () => { await finish.promise; return { stopReason: 'end_turn' }; });
+    }
+    const server = createHttpServer({ manager: h.manager, stewardLedger: h.ledger, token: 'fixture', version: 'fixture' });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const request = async (id: string, body?: unknown) => {
+      const path = '/api/steward/plans/' + id + (body ? '/' + decision : '');
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`, {
+        method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+        headers: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json' },
+      });
+      return { status: res.status, body: await res.json() };
+    };
+    const create = t.mock.method(h.manager, 'createThread');
+    const plan = await pendingPlan(h, 2);
+    const shown = await request(plan.planId);
+    assert.equal(shown.status, 200);
+    assert.equal(shown.body.tasks.length, 2);
+    h.ledger.dispatch.rejectPlan(plan.tasks[0]!.id);
+    const latest = await request(plan.planId);
+    assert.notEqual(latest.body.detailVersion, shown.body.detailVersion);
+    const stale = await request(plan.planId, { detailVersion: shown.body.detailVersion });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error, 'pending_plan_changed');
+    assert.equal(create.mock.callCount(), 0);
+    assert.equal(h.ledger.dispatch.getTask(plan.tasks[1]!.id)?.status, 'awaiting_approval');
+    assert.equal((await request(plan.planId)).body.detailVersion, latest.body.detailVersion);
+
+    const intact = await pendingPlan(h, 2);
+    const { detailVersion } = (await request(intact.planId)).body;
+    const surface = await h.ledger.inbox.surface({ coreUrl: null });
+    const full = surface.inlineCards.find(card => card.kind === 'plan_approval' && card.planId === intact.planId);
+    assert.ok(full?.kind === 'plan_approval' && full.detailVersion === detailVersion);
+    for (const invalid of [null, 1, '']) {
+      assert.equal((await request(intact.planId, { detailVersion: invalid })).status, 400);
+    }
+    const accepted = await request(intact.planId, { detailVersion });
+    assert.equal(accepted.status, 200);
+    if (decision === 'approve') {
+      assert.deepEqual(accepted.body.tasks.map((task: { id: string }) => task.id), intact.tasks.map(task => task.id));
+      for (const task of intact.tasks) assert.equal(h.ledger.dispatch.getTask(task.id)?.status, 'running');
+    } else {
+      assert.equal(accepted.body.cancelledCount, 2);
+    }
+    assert.equal(create.mock.callCount(), decision === 'approve' ? 2 : 0);
+    assert.equal((await request(intact.planId, { detailVersion })).status, 409);
+  });
+}
+
+test('a version changes while approval overrides resolve even with the same members', async (t) => {
+  const h = await createHandoffIsolationHarness({ supervisionEnabled: false });
+  t.after(() => h.close());
+  const { dispatch, inbox } = h.ledger;
+  const { planId, tasks } = await pendingPlan(h, 2);
+  const { detailVersion } = inbox.readApprovalPlan(planId);
+  const launch = dispatch.approvePlan(planId, [{ taskId: tasks[0]!.id, readonly: false, permissionMode: 'ask' }], { detailVersion });
+  h.store.db.prepare('UPDATE steward_tasks SET updated_at = ? WHERE id = ?').run('2030-01-01T00:00:00.000Z', tasks[1]!.id);
+  await assert.rejects(launch, /pending_plan_changed/);
+  assert.equal(dispatch.getTask(tasks[0]!.id)?.readonly, true);
+  assert.equal(inbox.readApprovalPlan(planId).tasks.length, 2);
+  assert.equal(h.workerAdapter.prompts.length, 0);
+});
+
 test('a decision changed during override selection rolls back the entire approval', async (t) => {
   const h = await createHandoffIsolationHarness({ supervisionEnabled: false });
   t.after(() => h.close());
