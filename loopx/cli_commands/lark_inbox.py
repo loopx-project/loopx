@@ -375,6 +375,8 @@ def build_lark_turn_start_inbox_hook(
                 status = "partial" if status == "unavailable" else "observed"
                 observation_count = int(urgency["pending_count"])
                 agent_read_required = True
+                if status == "observed":
+                    error_code = None
         elif status in {"observed", "partial"} and observation_count > 0:
             try:
                 _resolve_lark_activation("drain", runtime_root_arg=runtime_arg)
@@ -388,6 +390,7 @@ def build_lark_turn_start_inbox_hook(
                 joined_pending = int(urgency.get("joined_pending_count") or 0)
                 if joined_pending > 0:
                     observation_count += joined_pending
+        observation_count = max(0, min(observation_count, 10_000))
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,
             "hook_id": "lark.turn_start_inbox_sync",
