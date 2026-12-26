@@ -748,3 +748,27 @@ def test_settle_governed_transition_proposals_shares_effect_runtime_request_scop
             phase=GovernedTransitionSettlementPhase.PRE_SETTLEMENT,
         )
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+def test_team_plan_with_multiline_acceptance_commits_and_replays_cleanly(
+    tmp_path: Path,
+) -> None:
+    project, registry_path = _fixture(tmp_path)
+    proposal = _proposal()
+    proposal["lanes"][0]["lane_id"] = "  lane-alpha  "
+    proposal["lanes"][0]["acceptance"] = "Deliver the intake contract\n  with verified tests  "
+
+    basis = _basis(registry_path)
+    first = _settle(registry_path, proposal, basis=basis)
+
+    assert len(first) == 1
+    assert first[0]["status"] == "committed"
+    assert first[0]["action"] == "created"
+    assert _todos(project).count("loopx:todo ") == 1
+
+    replay = _settle(registry_path, proposal, basis=basis)
+    assert len(replay) == 1
+    assert replay[0]["status"] == "committed"
+    assert replay[0]["action"] == "reused"
+    assert replay[0]["todo_id"] == first[0]["todo_id"]
+    assert _todos(project).count("loopx:todo ") == 1
