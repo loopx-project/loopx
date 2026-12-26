@@ -2824,6 +2824,7 @@ export const en: Messages = {
   'sched.promptPlaceholder': 'What it should do. “{{date}}” is replaced with the day\'s date.',
   'sched.fullAccessHint': 'Tasks run unattended; with full access, nobody checks what they do.',
   'sched.runs': 'Run history',
+  'sched.recentRuns': (n: number) => `Filter last ${n} runs`,
   'sched.noRuns': 'Has not run yet.',
   'sched.viewSession': 'View session',
   'sched.saveChanges': 'Save changes',

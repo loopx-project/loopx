@@ -12078,12 +12078,15 @@ div.file-card:hover { background: var(--surface); }
 .pick-list button:hover { background: var(--hover); }
 
 /* Run history, in the editor. */
+.sched-run-filter { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: 13px; }
+.sched-run-filter select { max-width: 100%; min-height: 38px; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; }
 .sched-runs { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
-.sched-runs li { display: flex; align-items: baseline; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.sched-runs li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 6px 2px; border-bottom: 1px solid var(--border); font-size: 13px; }
 .sched-runs li:last-child { border-bottom: 0; }
 .sched-run-status { flex: none; font-weight: 600; color: var(--text); }
 .sched-run-time { flex: none; color: var(--muted); }
-.sched-run-message { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); }
+.sched-runs .link { margin-inline-start: auto; }
+.sched-run-message { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; color: var(--muted); }
 .sched-runs .sched-dot { align-self: center; }
 .link { flex: none; padding: 0; border: 0; background: none; font: inherit; font-size: 13px; color: var(--text); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .link:hover { opacity: 0.7; }
