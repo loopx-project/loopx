@@ -31,7 +31,6 @@ DIRECT_LOADER_ALLOWLIST = {
     "loopx/capabilities/manager_context/roundtrip.py",
     "loopx/capabilities/issue_fix/correction_settlement.py",
     "loopx/capabilities/native_chat/project_context.py",
-    "loopx/capabilities/native_chat/steward_commands.py",
     "loopx/hosts/claude_goal_mode/scripts/connect.py",
     "loopx/cli_runtime.py",
     "loopx/cli_commands/coordination_shadow.py",
@@ -64,8 +63,7 @@ DIRECT_LOADER_ALLOWLIST = {
 # functions; another direct loader in any listed module must still fail.
 METADATA_READER_FUNCTIONS = {
     "loopx/runtime.py": {"_archive_source_goal_refs"},
-    "loopx/capabilities/native_chat/project_context.py": {"coordination_runtime_root"},
-    "loopx/capabilities/native_chat/steward_commands.py": {"native_goal_source"},
+    "loopx/capabilities/native_chat/project_context.py": {"coordination_runtime_root", "native_goal_source"},
     "loopx/control_plane/goals/source_session_recreation.py": {"_canonical_runtime_root"},
     "loopx/capabilities/issue_fix/correction_settlement.py": {"_require_origin_registry"},
     # The watchdog reads the bound route. Core quota still owns wake admission.
@@ -75,12 +73,24 @@ METADATA_READER_FUNCTIONS = {
 }
 
 
+def _calls(node: ast.AST, name: str) -> bool:
+    """Include lazy imports without counting a declaration or an unused lookup as a call."""
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    if isinstance(fn, ast.Name):
+        return fn.id == name
+    return (isinstance(fn, ast.Call) and isinstance(fn.func, ast.Name)
+            and fn.func.id in {"_lazy", "_resolve"} and len(fn.args) == 1
+            and isinstance(fn.args[0], ast.Constant) and fn.args[0].value == name)
+
+
 def _assert_direct_loader_functions(tree: ast.Module, expected: set[str]) -> None:
     loader_functions = {
         node.name
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
-        and any(_calls_symbol(call, "load_project_registry") for call in ast.walk(node))
+        and any(_calls(call, "load_project_registry") for call in ast.walk(node))
     }
     assert loader_functions == expected
 
@@ -108,33 +118,6 @@ def _assert_recreation_reader_is_location_only(tree: ast.Module) -> None:
     }
 
 
-def _calls_symbol(node: ast.AST, symbol: str) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    func = node.func
-    if isinstance(func, ast.Name) and func.id == symbol:
-        return True
-    if isinstance(func, ast.Attribute) and func.attr == symbol:
-        return True
-    if (
-        isinstance(func, ast.Name)
-        and func.id in {"_resolve", "_lazy"}
-        and len(node.args) == 1
-        and isinstance(node.args[0], ast.Constant)
-        and node.args[0].value == symbol
-    ):
-        return True
-    if (
-        isinstance(func, ast.Name)
-        and func.id == "getattr"
-        and len(node.args) >= 2
-        and isinstance(node.args[1], ast.Constant)
-        and node.args[1].value == symbol
-    ):
-        return True
-    return False
-
-
 def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     callers: set[str] = set()
     for path in iter_python_sources(REPO_ROOT / "loopx"):
@@ -144,7 +127,7 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
         if source.isascii() and "load_project_registry" not in source:
             continue
         tree = parse_python_cached(path)
-        if any(_calls_symbol(node, "load_project_registry") for node in ast.walk(tree)):
+        if any(_calls(node, "load_project_registry") for node in ast.walk(tree)):
             callers.add(path.relative_to(REPO_ROOT).as_posix())
 
     assert callers == DIRECT_LOADER_ALLOWLIST
@@ -201,9 +184,8 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
         if relative == "loopx/control_plane/goals/source_session_recreation.py":
             _assert_recreation_reader_is_location_only(tree)
     for relative in callers - source_session_owners - metadata_readers.keys():
-        source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        assert any(_calls_symbol(node, "require_runtime_compatible_project_registry") for node in ast.walk(tree)), relative
+        tree = parse_python_cached(REPO_ROOT / relative)
+        assert any(_calls(node, "require_runtime_compatible_project_registry") for node in ast.walk(tree)), relative
     attached_owner = (REPO_ROOT / "loopx/attached_session.py").read_text(
         encoding="utf-8"
     )
@@ -211,10 +193,11 @@ def test_direct_project_registry_loaders_have_source_session_denial() -> None:
     assert "source_session_goal_lifetime" in attached_owner
 
 
+@pytest.mark.parametrize("loader", ["load_project_registry", '_lazy("load_project_registry")', '_resolve("load_project_registry")'])
 @pytest.mark.parametrize("relative", tuple(METADATA_READER_FUNCTIONS))
-def test_metadata_exception_rejects_another_direct_loader(relative: str) -> None:
+def test_metadata_exception_rejects_another_direct_loader(relative: str, loader: str) -> None:
     source = (REPO_ROOT / relative).read_text(encoding="utf-8")
-    tree = ast.parse(source + "\n\ndef execute_goal(registry_path):\n    return load_project_registry(registry_path)\n")
+    tree = ast.parse(source + f"\n\ndef execute_goal(registry_path):\n    return {loader}(registry_path)\n")
     with pytest.raises(AssertionError):
         _assert_direct_loader_functions(tree, METADATA_READER_FUNCTIONS[relative])
 

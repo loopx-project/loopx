@@ -11,7 +11,7 @@ from ...control_plane.turn_driver.host_failure import (
     host_failure_retry_available,
     normalize_host_failure_record,
 )
-from .steward_commands import native_goal_source
+from .project_context import native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     _past_precommit_cooldown,

@@ -1536,7 +1536,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 coordination_runtime_root=self.coordination_runtime_root,
             )
             if current_session.get("continue_goal") is True:
-                if native_loopx and native_request.get("work_kind") == "native_turn" and finalized:
+                if native_loopx and finalized:
                     from ..managed_runtime import wake_managed_continuation
                     from ..capabilities.native_chat.steward_turn_common import monitor_controller_for
                     wake_managed_continuation(monitor_controller_for(self), session_id, finalized)

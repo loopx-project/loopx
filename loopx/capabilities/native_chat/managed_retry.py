@@ -22,7 +22,7 @@ from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
 from ...hosts.codex_rollout_file import codex_thread_idle_during
 from ...turn_identity import MANAGED_OPERATION_ID_RE
 from . import steward_monitor_turns
-from .steward_commands import native_goal_source
+from .project_context import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
     classify_native_payload_effects,
