@@ -81,6 +81,7 @@ CLI_COMPAT_RESOURCES = (
     "loopx/control_plane/testing/quota_should_run_parity.py",
     "loopx/control_plane/testing/release_commit_qualification.py",
     "loopx/control_plane/testing/release_evaluation_gate.py",
+    "loopx/control_plane/testing/release_evaluation_guardrails.py",
     "loopx/control_plane/testing/release_metadata.py",
     "loopx/control_plane/testing/replan_semantic_action_behavior.py",
     "loopx/control_plane/testing/replan_semantic_action_fixture.py",
