@@ -414,6 +414,14 @@ def render_native_codex_goal_prompt(
         if not runtime_registry_bound:
             raise NativeCodexProfileError("goal_prompt_runtime_registry_not_bound")
 
+    # Rebinding a legacy registry token can expand a previously valid body.
+    # Check the exact text sent to the host before hashing or recording it.
+    from ...control_plane.heartbeat.budget import NATIVE_GOAL_HOST_MAX_CHARS
+
+    if len(task_body) > NATIVE_GOAL_HOST_MAX_CHARS:
+        raise NativeCodexProfileError(
+            f"goal_prompt_host_budget_exceeded:{len(task_body)}/{NATIVE_GOAL_HOST_MAX_CHARS}"
+        )
     return NativeCodexGoalPrompt(
         task_body=task_body,
         task_body_sha256=hashlib.sha256(task_body.encode("utf-8")).hexdigest(),

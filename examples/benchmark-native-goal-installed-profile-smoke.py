@@ -115,12 +115,14 @@ def _profile_authority_contains_value(profile: NativeCodexProfile, value: str) -
 def main() -> int:
     args = _parser().parse_args()
     with (
-        tempfile.TemporaryDirectory(prefix="loopx-native-goal-profile-smoke-") as raw,
+        # The installed CLI path appears twice alongside the absolute registry
+        # and runtime paths. Keep disposable names short under nested runners.
+        tempfile.TemporaryDirectory(prefix="ng-") as raw,
         ExitStack() as cleanup,
     ):
         profile = install_native_codex_profile(
             REPO_ROOT,
-            Path(raw) / "profile",
+            Path(raw) / "i",
             require_clean_source=not args.allow_dirty_source,
         )
         cleanup.callback(_stop_profile_runtime, profile)
@@ -166,13 +168,13 @@ def main() -> int:
             if key != "raw_values_recorded"
         ):
             raise SystemExit("profile provider environment boundary failed")
-        project = Path(raw) / "project"
+        project = Path(raw) / "w"
         project.mkdir()
         registry = project / ".loopx" / "registry.json"
         runtime_root = project / ".loopx" / "runtime"
         runtime_registry = runtime_root / "registry.global.json"
-        goal_id = "native-goal-profile-smoke"
-        agent_id = "native-goal-smoke-agent"
+        goal_id = "native-goal"
+        agent_id = "smoke"
         _run_profile_cli(
             profile,
             project,
