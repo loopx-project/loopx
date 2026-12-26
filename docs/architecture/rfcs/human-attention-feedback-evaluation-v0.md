@@ -1,21 +1,22 @@
 # RFC: Offline Evaluation of Human Attention Feedback v0
 
-- **RFC status:** Accepted
+- **RFC status:** Retired
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal
+- **Delivery maturity:** Retired (unimplemented proposal with zero code or issue references; reopen via a new proposal if human-attention evaluation resumes)
 - **Authors / owners:** LoopX Research and Benchmark Toolkit maintainers (proposed)
 - **Created:** 2026-12-01
-- **Last normative revision:** 2026-12-01
-- **Implementation baseline:** `2d47ab9efa`
+- **Last normative revision:** 2026-12-25
+- **Implementation baseline:** `fe528b4beb`
 - **Related contracts:** [Long-horizon research program](long-horizon-harness-benchmark-research-program-v0.md#64-human-attention) · [Post-outcome memory utility](post-outcome-memory-utility-attribution-v0.md)
 - **Language mirror:** [中文版](human-attention-feedback-evaluation-v0.zh-CN.md) is the semantic mirror.
 
 ## Document map and maintenance
 
-Sections 1–10 define the proposed design. §4 describes the implementation at
-the pinned baseline, §11 gives the delivery gates, and §12 records open
-decisions. This is an AI-authored proposal for maintainer review. The lifecycle
-header takes effect on merge. The proposal's maturity is recorded independently.
+This RFC is **retired** historical design with no active runtime or benchmark
+track; no code or issue implemented M0–M2, so reopen via a new proposal if
+human-attention feedback evaluation resumes. Sections 1–10 preserve the
+original proposed design, §4 describes the historical baseline, §11 records the
+original delivery gates, and §12 records open decisions.
 
 ## 1. Decision summary
 

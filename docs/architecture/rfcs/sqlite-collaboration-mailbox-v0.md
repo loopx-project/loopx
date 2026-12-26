@@ -2,7 +2,7 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Core peer mailbox storage merged in [#9880](https://github.com/loopx-project/loopx/pull/9880). Atomic local peer return routes merged in [#9911](https://github.com/loopx-project/loopx/pull/9911). Read receipt indexing and team-load improvements are tracked separately.
+- **Delivery maturity:** Implemented (`v0` closed on `main`: default SQLite peer mailbox [#9880](https://github.com/loopx-project/loopx/pull/9880) in `peer-mailbox-v1/messages.sqlite3`, atomic local peer return routes [#9911](https://github.com/loopx-project/loopx/pull/9911), and recovery/routing fixes `#9991`, `#10426`, `#10432`, `#10466`; optional WAL concurrency qualification, historical bulk migration, admission throttling, and multi-runtime scaling deferred to separate future proposals).
 - **Language mirror:** [中文版](sqlite-collaboration-mailbox-v0.zh-CN.md) is the semantic mirror.
 
 The lifecycle header records the design decision. The implementation and qualification sections record what has shipped and which measurements remain open.

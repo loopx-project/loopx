@@ -392,7 +392,12 @@ Paired diffs do not certify translation accuracy.
 
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
   ([中文版](mechanism-convergence-and-learning-loop-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only; budgeted method feedback and structural convergence, with no runtime change.
+  - **Delivery on `main`:** Phase 1 structural convergence closed on `main`
+    (C1/C4/C9 Turn unification, TS stateless read/heartbeat/session-binding
+    ownership, steward optional follow-up `#11625`); active Goal Frontier
+    evolution continues under [`goal-frontier-evidence-and-vision-v0`](goal-frontier-evidence-and-vision-v0.md)
+    (`#11976`) and [`verify-tree-v0`](verify-tree-v0.md); forecast calibration
+    and policy learning remain deferred.
   - **Current boundary:** Reuses Controller C1/C4/C9 and Target/Stride/Explore to
     connect prior expectations, execution, feedback and the next real choice.
     Defines caller migration and duplicate-producer retirement, then staged
@@ -721,10 +726,8 @@ Paired diffs do not certify translation accuracy.
     campaign-to-run dashboard projection are proposed but not implemented.
 - [Offline Evaluation of Human Attention Feedback v0](human-attention-feedback-evaluation-v0.md)
   ([中文版](human-attention-feedback-evaluation-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only.
-  - **Current boundary:** Reviewed interventions become private decision tests.
-    A held-out comparison against a simple Goal check gates the proposed
-    scoped trial for net human attention savings.
+  - **Retired:** Unimplemented design proposal retired with zero code or issue
+    references; reopen via a new proposal if human-attention evaluation resumes.
 - [Bounded Session Retrieval Mechanism Study and Evaluation Plan v0](session-retrieval-benchmark-study-v0.md)
   ([中文版](session-retrieval-benchmark-study-v0.zh-CN.md))
   - **Delivery on `main`:** Partial: M0 shipped via Workbench `promptMode`
