@@ -268,17 +268,24 @@ UNCHANGED_PATH_DELTA_MODE_RULE = (
     "or supply fresh agent_vision_json with empty vision_unchanged_reason."
 )
 
-AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
-    "On a Todo-less autonomous_replan Turn, material results require result_kind=replan_required. "
-    "Supply replan_successor_json if autonomous_replan_obligation or replan_action_packet requires "
-    "new_runnable_successor alone or resolution_mode=todo_lifecycle_settlement. For useful in-scope work use "
+REPLAN_SUCCESSOR_CHOICES = (
+    "For todo_lifecycle_settlement with every trigger already settled by its original completion key, "
+    "leave replan_successor_json empty and supply fresh evidence-linked agent_vision_json with stride_decision. "
+    "For new work set replan_successor_json to "
     '{"schema_version":"turn_replan_successor_v0","mode":"create_successor",'
     '"text":"...","priority":"P1","action_kind":"implement|validate|research|submit|repair",'
     '"target_key":"<kebab-key>"} with text <= 600 chars and optional outcome_id for an uncovered outcome. '
     'Only when all Goal acceptance requirements are satisfied or exhausted may you use '
     '{"schema_version":"turn_replan_successor_v0","mode":"settle_no_followup"}. '
     "This alone requires path_delta_mode=material_replan, agent_vision.state=no_followup "
-    "and path_delta.outcome=stop. For another admitted outcome leave replan_successor_json empty. "
+    "and path_delta.outcome=stop. "
+)
+
+AUTONOMOUS_REPLAN_SUCCESSOR_RULE = (
+    "Todo-less autonomous_replan material results require result_kind=replan_required. "
+    "For new_runnable_successor alone or resolution_mode=todo_lifecycle_settlement: "
+    f"{REPLAN_SUCCESSOR_CHOICES}"
+    "For another admitted outcome leave replan_successor_json empty. "
     "A fresh agent_vision_json replaces the packet. For continue/no_change preserve durable "
     "vision_patch fields, including acceptance_summary. Editing or dropping one requires material_replan."
 )
