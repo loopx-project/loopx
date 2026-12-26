@@ -137,33 +137,34 @@ def run(scenario: str, root: Path) -> int:
 
     failed = False
     if scenario == "before_transcript":
-        original_append_message = store.append_message
+        original_accept_managed_turn = store.accept_managed_turn
+        messages_path = store.sessions_root / session_id / "messages.jsonl"
 
-        def fail_before_transcript(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        def fail_before_transcript(*args: Any, **kwargs: Any) -> Any:
             nonlocal failed
-            if not failed and kwargs.get("role") == "user":
+            if not failed and args and args[0] == session_id:
                 failed = True
-                raise OSError("private transcript fault detail")
-            result = original_append_message(*args, **kwargs)
-            if not isinstance(result, dict):
-                raise TypeError("append_message returned an invalid result")
-            return result
+                messages_path.mkdir()
+                try:
+                    return original_accept_managed_turn(*args, **kwargs)
+                finally:
+                    if messages_path.is_dir():
+                        messages_path.rmdir()
+            return original_accept_managed_turn(*args, **kwargs)
 
-        store.append_message = fail_before_transcript
+        store.accept_managed_turn = fail_before_transcript
     elif scenario == "after_queued":
-        original_append_event = store.append_event
+        original_accept_managed_turn = store.accept_managed_turn
 
-        def fail_after_queued(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        def fail_after_queued(*args: Any, **kwargs: Any) -> Any:
             nonlocal failed
-            result = original_append_event(*args, **kwargs)
-            if not isinstance(result, dict):
-                raise TypeError("append_event returned an invalid result")
-            if not failed and kwargs.get("kind") == "turn.queued":
+            result = original_accept_managed_turn(*args, **kwargs)
+            if not failed and args and args[0] == session_id:
                 failed = True
                 raise OSError("private queued event fault detail")
             return result
 
-        store.append_event = fail_after_queued
+        store.accept_managed_turn = fail_after_queued
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
