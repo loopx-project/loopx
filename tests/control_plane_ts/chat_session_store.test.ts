@@ -1126,3 +1126,233 @@ test("withChatLocks checks containment before creating lock markers and handler 
     }
   });
 });
+
+test("queue.reorder persists FIFO order, preserves concurrent non-web tail, and maps validation/conflict errors", async () => {
+  await withTempRuntime(async (root) => {
+    await transactChatStore({
+      op: "session.create",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      goal_id: "g-reorder",
+      agent_id: "codex",
+      adapter_kind: "codex_app_server",
+      upstream_thread_id: "thr-reorder",
+    });
+
+    const active = await transactChatStore({
+      op: "queue.create",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      client_turn_id: "c-active",
+      message: "active",
+      origin: "web",
+      max_pending: 10,
+    });
+    const activeId = String((active.turn as { turn_id: string }).turn_id);
+    const claimed = await transactChatStore({
+      op: "session.claim_next_queued_turn",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      host_claim_id: "claim-active",
+    });
+    assert.equal((claimed.turn as { turn_id: string }).turn_id, activeId);
+
+    const createTurn = async (clientId: string, origin = "web") => {
+      const res = await transactChatStore({
+        op: "queue.create",
+        runtime_root: root,
+        session_id: "sess-reorder",
+        client_turn_id: clientId,
+        message: clientId,
+        origin,
+        max_pending: 10,
+      });
+      return String((res.turn as { turn_id: string }).turn_id);
+    };
+    const id1 = await createTurn("q-1");
+    const id2 = await createTurn("q-2");
+    const id3 = await createTurn("q-3");
+
+    const listIds = async () => {
+      const res = await transactChatStore({
+        op: "queue.list",
+        runtime_root: root,
+        session_id: "sess-reorder",
+      });
+      return (res.turns as Array<{ turn_id: string }>).map((t) => t.turn_id);
+    };
+    assert.deepEqual(await listIds(), [id1, id2, id3]);
+
+    const reordered = await transactChatStore({
+      op: "queue.reorder",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      request: { turn_ids: [id3, id1, id2] },
+    });
+    assert.deepEqual(reordered.result, { session_id: "sess-reorder", turn_ids: [id3, id1, id2] });
+    assert.deepEqual(await listIds(), [id3, id1, id2]);
+
+    // Concurrent non-web arrival not in request stays untouched at the tail.
+    const larkId = await createTurn("q-lark", "lark");
+    const partial = await transactChatStore({
+      op: "queue.reorder",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      request: { turn_ids: [id2, id3, id1] },
+    });
+    assert.deepEqual(partial.result, { session_id: "sess-reorder", turn_ids: [id2, id3, id1, larkId] });
+    assert.deepEqual(await listIds(), [id2, id3, id1, larkId]);
+
+    // Reordering a non-web turn explicitly fails with queue_mutation_source_unavailable.
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [larkId, id2] },
+        }),
+      /queue_mutation_source_unavailable/,
+    );
+
+    // Turns with _acceptance or pending mutation/reservation are surfaced via
+    // includeReserved: true and rejected with their specific 409 error codes.
+    const paths = chatStorePaths(root);
+    const t2Path = turnPath(paths, "sess-reorder", id2);
+    const t2Raw = JSON.parse(await readFile(t2Path, "utf8")) as Record<string, unknown>;
+    await writeFile(t2Path, JSON.stringify({ ...t2Raw, _acceptance: { state: "pending" } }), "utf8");
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id2, id3] },
+        }),
+      /queue_mutation_source_unavailable/,
+    );
+    await writeFile(
+      t2Path,
+      JSON.stringify({
+        ...t2Raw,
+        _queue_mutation: { operation_id: "op-mut", action: "edit", expected_revision: 0, input_revision: 1, message: "edited" },
+      }),
+      "utf8",
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id2, id3] },
+        }),
+      /queue_mutation_in_progress/,
+    );
+    await writeFile(t2Path, JSON.stringify(t2Raw), "utf8");
+
+    // Invalid requests map to chat value errors (HTTP 400).
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id1, id1] },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "chat_value_error",
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [] },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "chat_value_error",
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: ["   "] },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "chat_value_error",
+    );
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [id1], extra: true },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "chat_value_error",
+    );
+
+    // Missing session maps to chat key error (HTTP 404).
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-missing",
+          request: { turn_ids: [id1] },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "chat_key_error",
+    );
+
+    // Active turn is rejected with queue_turn_already_started (HTTP 409).
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.reorder",
+          runtime_root: root,
+          session_id: "sess-reorder",
+          request: { turn_ids: [activeId, id2] },
+        }),
+      /queue_turn_already_started/,
+    );
+
+    // Finishing active turn lets claim_next_queued_turn honor the persisted order.
+    await transactChatStore({
+      op: "session.release_active_turn",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      turn_id: activeId,
+    });
+    await transactChatStore({
+      op: "turn.update",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      turn_id: activeId,
+      changes: { status: "completed" },
+    });
+    const nextClaimed = await transactChatStore({
+      op: "session.claim_next_queued_turn",
+      runtime_root: root,
+      session_id: "sess-reorder",
+      host_claim_id: "claim-next",
+    });
+    assert.equal((nextClaimed.turn as { turn_id: string }).turn_id, id2);
+    assert.deepEqual(await listIds(), [id3, id1, larkId]);
+  });
+});

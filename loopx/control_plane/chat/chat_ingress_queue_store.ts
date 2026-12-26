@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import {
   planQueuedChatMutation,
+  planQueuedChatReorder,
   selectQueuedChatTurns,
 } from "../turn_driver/chat_queue_steering.ts";
 import {
@@ -134,6 +135,48 @@ async function listQueuedTurnRows(
   return { rows, numbers };
 }
 
+function queueOrderRank(session: JsonObject): Map<string, number> {
+  const rank = new Map<string, number>();
+  const rawOrder = session.queue_order;
+  if (!Array.isArray(rawOrder)) return rank;
+  for (let idx = 0; idx < rawOrder.length; idx += 1) {
+    const tid = rawOrder[idx];
+    if (typeof tid === "string" && !rank.has(tid)) {
+      rank.set(tid, idx);
+    }
+  }
+  return rank;
+}
+
+function validateReorderRequest(raw: unknown): string[] {
+  if (!isRecord(raw)) {
+    throwChatValueError("turn_ids is required");
+  }
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || keys[0] !== "turn_ids") {
+    throwChatValueError("turn_ids is required");
+  }
+  const rawIds = raw.turn_ids;
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    throwChatValueError("turn_ids must be a non-empty list");
+  }
+  const seen = new Set<string>();
+  const turnIds: string[] = [];
+  for (const item of rawIds) {
+    if (
+      typeof item !== "string" ||
+      !item.trim() ||
+      item.length > 160 ||
+      seen.has(item)
+    ) {
+      throwChatValueError("turn_ids must contain unique non-empty strings");
+    }
+    seen.add(item);
+    turnIds.push(item);
+  }
+  return turnIds;
+}
+
 async function queuedTurnsUnlocked(
   paths: ChatStorePaths,
   sessionId: string,
@@ -157,14 +200,21 @@ async function queuedTurnsUnlocked(
     includeReserved: options.includeReserved,
     capacityAt: options.capacityAt,
   });
+  const orderRank = queueOrderRank(session);
   return {
     rows: rows
       .filter((row) => typeof row.turn_id === "string" && selected.has(row.turn_id))
       .sort((a, b) => {
-        const cmp = compareChronology(a.created_at, b.created_at);
-        if (cmp !== 0) return cmp;
         const ta = String(a.turn_id ?? "");
         const tb = String(b.turn_id ?? "");
+        const ra = orderRank.get(ta);
+        const rb = orderRank.get(tb);
+        const ga = ra !== undefined ? 0 : 1;
+        const gb = rb !== undefined ? 0 : 1;
+        if (ga !== gb) return ga - gb;
+        if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
+        const cmp = compareChronology(a.created_at, b.created_at);
+        if (cmp !== 0) return cmp;
         return ta < tb ? -1 : ta > tb ? 1 : 0;
       }),
     numbers,
@@ -531,6 +581,53 @@ export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject>
         },
         dropped_event_key: [sessionId, turnId],
       };
+    },
+    { heldLocks },
+  );
+}
+
+export async function reorderQueuedTurns(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const validatedIds = validateReorderRequest(params.request);
+  const sPath = sessionPath(paths, sessionId);
+  const heldLocks = parseHeldLocks(params.held_locks);
+
+  return await withChatLocks(
+    paths,
+    [sPath],
+    async () => {
+      const sessionParsed = await loadSessionParsed(sPath, paths);
+      if (sessionParsed === null) {
+        throwChatKeyError("chat session was not found");
+      }
+      const session = sessionParsed.value;
+      const { rows } = await queuedTurnsUnlocked(paths, sessionId, {
+        strict: true,
+        includeReserved: true,
+      });
+      const plan = planQueuedChatReorder({
+        session: sessionProjection(session),
+        turns: rows.map((turn) => ({
+          ...queuedTurnBase(turn),
+          has_acceptance: Object.hasOwn(turn, "_acceptance"),
+        })),
+        request: { turn_ids: validatedIds },
+      });
+      if (plan.action === "reject") {
+        throwChatRuntimeError(String(plan.error_code));
+      }
+      const nextOrder = Array.isArray(plan.turn_ids)
+        ? plan.turn_ids.map((tid) => String(tid))
+        : [];
+      session.queue_order = nextOrder;
+      session.updated_at = utcNowIso();
+      await atomicWriteChatJson(sPath, session, {
+        preserveMode: true,
+        numbers: sessionParsed.numbers,
+        paths,
+      });
+      return { result: { session_id: sessionId, turn_ids: nextOrder } };
     },
     { heldLocks },
   );

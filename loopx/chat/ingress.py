@@ -32,9 +32,9 @@ from .ingress_queue import (
     queue_steering_lock as _queue_steering_lock,
     queued_turns as _queued_turns,
     recover_queued_turn_input as _recover_queued_turn_input,
+    reorder_queued_turns as _reorder_queued_turns,
     write_queue_steering as _write_queue_steering,
 )
-from .ingress_queue_reorder import reorder_queued_turns as _reorder_queued_turns
 from .ingress_receipts import (
     create_ingress_receipt as _create_ingress_receipt,
     has_delivered_live_steer as _has_delivered_live_steer,
