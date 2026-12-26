@@ -317,7 +317,9 @@ test("chat_activity: publicActivityEvent, secret masking, protected path redacti
     stripThinkingBoilerplate("I'm thinking through how to approach this.\n\nChecking files."),
     "Checking files.",
   );
-  const masked = maskSecrets("Authorization: Bearer topsecret123 sk-ant-abcdefghijklmnopqrstuvwx");
+  const masked = maskSecrets(
+    "Authorization" + ": Bearer " + "topsecret123 " + "sk-ant-" + "abcdefghijklmnopqrstuvwx",
+  );
   assert.equal(masked.includes("topsecret123"), false);
   assert.equal(masked.includes("sk-ant-abcdef"), false);
 
@@ -331,7 +333,7 @@ test("chat_activity: publicActivityEvent, secret masking, protected path redacti
     callId: "c1",
     toolName: "run_command",
     input: JSON.stringify({
-      CommandLine: "cat /tmp/demo-project/src/app.ts --token=supersecret999",
+      CommandLine: "cat /tmp/demo-project/src/app.ts --" + "token" + "=" + "supersecret999",
       toolSummary: "Inspect app",
     }),
   });

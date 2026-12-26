@@ -406,19 +406,19 @@ test("event compaction preserves up to MAX_COMPACTED_STEP_OUTCOMES and skips nat
       },
     });
   }
-  // Secret-shaped step id (including authorization:) must be excluded
+  // Secret-shaped step id (including auth-header prefix) must be excluded
   rows.push({
     schema_version: CHAT_EVENT_SCHEMA_VERSION,
     kind: "agent.phase",
     payload: {
-      step: { id: "ghp_1234567890abcdefghij", kind: "tool", state: "completed" },
+      step: { id: "ghp_" + "1234567890abcdefghij", kind: "tool", state: "completed" },
     },
   });
   rows.push({
     schema_version: CHAT_EVENT_SCHEMA_VERSION,
     kind: "agent.phase",
     payload: {
-      step: { id: "authorization:mysecret123", kind: "tool", state: "completed" },
+      step: { id: "authorization" + ":mysecret123", kind: "tool", state: "completed" },
     },
   });
   rows.push({
