@@ -784,3 +784,51 @@ test('briefing fields, live metric bindings and banner tones have identical clos
     check(type, { title, items: [item], props: { items: [] } }, false);
   }
 });
+
+test('watch surface includes actionable reflection controls and surfaces replanning callouts when off target', () => {
+  const improved = synthesizeGoalSurface('goal-1', 'watch', structuredClone(dataModel));
+  assert.equal(validateA2UISurface(improved).ok, true);
+  assert.equal(improved.components.some(c => c.id === 'replan'), false, 'improved watch needs no replanning warning');
+  const improvedActions = improved.components.find(c => c.type === 'ActionBar')?.actions?.map(a => a.actionId);
+  assert.deepEqual(improvedActions, ['refresh_reflect', 'pause_loop']);
+
+  const pausedModel = structuredClone(dataModel);
+  pausedModel.loop!.state = 'paused';
+  const paused = synthesizeGoalSurface('goal-1', 'watch', pausedModel);
+  assert.deepEqual(paused.components.find(c => c.type === 'ActionBar')?.actions?.map(a => a.actionId), ['refresh_reflect', 'resume_loop']);
+
+  for (const [verdict, expectedTone] of [['regressed', 'danger'], ['neutral', 'warning'], ['inconclusive', 'warning']] as const) {
+    const model = structuredClone(dataModel);
+    model.metric.watch!.verdict = verdict;
+    const surface = synthesizeGoalSurface('goal-1', 'watch', model);
+    assert.equal(validateA2UISurface(surface).ok, true, verdict);
+    const replan = surface.components.find(c => c.id === 'replan');
+    assert.ok(replan && replan.type === 'Callout', `${verdict} renders a replanning Callout`);
+    assert.equal(replan.tone, expectedTone, verdict);
+    assert.deepEqual(
+      surface.components.find(c => c.type === 'ActionBar')?.actions?.map(a => a.actionId),
+      ['refresh_reflect', 'run_probe', 'pause_loop'],
+      verdict,
+    );
+  }
+  const degraded = structuredClone(dataModel);
+  delete degraded.metric.watch;
+  degraded.loop!.state = 'degraded';
+  degraded.loop!.cycleId = 'cyc-followup';
+  const degradedSurface = synthesizeGoalSurface('goal-1', 'watch', degraded);
+  assert.equal(validateA2UISurface(degradedSurface).ok, true);
+  assert.equal(degradedSurface.components.find(c => c.type === 'StatusBanner')?.tone, 'neutral');
+  const degradedReplan = degradedSurface.components.find(c => c.id === 'replan');
+  assert.ok(degradedReplan && degradedReplan.type === 'Callout' && degradedReplan.tone === 'danger');
+  assert.deepEqual(
+    degradedSurface.components.find(c => c.type === 'ActionBar')?.actions?.map(a => a.actionId),
+    ['refresh_reflect', 'run_probe', 'pause_loop'],
+  );
+
+  // Routine decide/review prompts must not reuse the red danger error tone even when high evidence exists.
+  const highEv = structuredClone(dataModel);
+  highEv.evidence = [{ id: 'ev-h', source: 'probe', severity: 'high', title: 'High finding', detail: 'd' }];
+  assert.equal(synthesizeGoalSurface('goal-1', 'explore', highEv).components.find(c => c.type === 'StatusBanner')?.tone, 'danger');
+  assert.equal(synthesizeGoalSurface('goal-1', 'decide', highEv).components.find(c => c.type === 'StatusBanner')?.tone, 'warning');
+  assert.equal(synthesizeGoalSurface('goal-1', 'review', highEv).components.find(c => c.type === 'StatusBanner')?.tone, 'info');
+});

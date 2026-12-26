@@ -899,3 +899,22 @@ def test_blocked_peer_activation_does_not_hide_admitted_native_children() -> Non
     assert peer["execution_state"] == "blocked"
     assert peer["activation_allowed"] is False
     assert peer["blocked_peer_lanes"][0]["reason_codes"] == ["peer_agent_activation_unavailable", "peer_lane_not_resume_ready"]
+
+
+def test_admission_does_not_dispatch_raw_summary_per_candidate(monkeypatch) -> None:
+    from loopx.control_plane.quota import selected_todo_projection as projection
+
+    calls = []
+    dispatch = projection.effect_runtime_result
+
+    def observe(method, params):
+        calls.append(method)
+        return dispatch(method, params)
+
+    monkeypatch.setattr(projection, "effect_runtime_result", observe)
+    contract = _contract(
+        [_todo(f"todo_job_{i}") for i in range(12)],
+        available_capabilities=["subagent_spawn"],
+    )
+    assert contract and contract["eligible_child_lanes"][0]["todo_id"] == "todo_job_1"
+    assert not calls

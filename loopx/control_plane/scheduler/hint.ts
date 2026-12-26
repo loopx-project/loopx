@@ -322,7 +322,8 @@ function completeCadenceProjection(request: CompleteHintRequest, profile: HintPr
   const scheduled = arbitration.scheduled_recheck_after_seconds;
   const recheck = typeof scheduled === "number"
     ? Math.min(scheduled, typeof frontierSeconds === "number" ? frontierSeconds : scheduled) : frontierSeconds;
-  if (typeof scheduled === "number") (loops.local_scheduler as JsonObject).recheck_after_seconds = recheck;
+  // Compact scheduler observations carry the local interval, not frontier identities.
+  if (typeof recheck === "number") (loops.local_scheduler as JsonObject).recheck_after_seconds = recheck;
   if (request.include_detail) hint.cold_path_detail = {schema_version: "scheduler_hint_detail_v0", source: "quota.should-run", ...loops,
     final_quota_replan_check: replan, reset_policy_detail: resetDetail(profile, identity, cadence, keys), stateful_backoff_detail: backoffDetail(profile, cadence, decision),
     ...(profile.detail ? {cadence_context: profile.detail} : {}), ...(frontier ? {frontier_recheck: frontier} : {})};

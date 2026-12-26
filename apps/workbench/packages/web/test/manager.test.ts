@@ -579,3 +579,13 @@ test('only outstanding receipts in the same Goal and current history page need r
   assert.equal(hasPendingGoalReturns([...queued, ...done], 'preview'), true);
   assert.equal(hasPendingGoalReturns([...queued, ...Array(DEFAULT_MANAGER_HISTORY_LIMIT).fill(done[0])], 'preview'), false);
 });
+
+test('only original managed replies can carry a known pause reason', () => {
+  const row = { role: 'agent', text: 'summary', message_id: 'managed.a.completed', turn_id: 'a',
+    wait_reason: 'missing_host_execution_evidence' };
+  const messages = parseManagerHistory([row, { ...row, turn_id: 'b' }, { ...row, role: 'user' },
+    { ...row, origin: 'native_loopx' }, { ...row, wait_reason: 'other' },
+    { ...row, wait_reason: undefined, text: '本轮等待后续执行条件。' }]);
+  assert.deepEqual(messages.map(m => m.waitReason),
+    ['missing_host_execution_evidence', undefined, undefined, undefined, undefined, undefined]);
+});

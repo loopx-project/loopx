@@ -64,10 +64,12 @@ def _safe_history_list(row: Mapping[str, Any]) -> list[Any]:
     return list(row["context_recovery_history"]) if isinstance(row.get("context_recovery_history"), list) else []
 
 
-def _external_lifecycle(operation: str, **payload: Any) -> dict[str, Any]:
-    return effect_runtime.effect_runtime_result(
-        "collaboration.conversation.external_request_lifecycle", {"operation": operation, **payload},
-    )
+def _external_lifecycle(operation: str, **payload: object) -> dict[str, Any]:
+    raw = payload.get("row")
+    strip = isinstance(raw, Mapping) and "attachments" in raw
+    rpc = {**payload, "row": {k: v for k, v in raw.items() if k != "attachments"}} if strip else payload
+    res = effect_runtime.effect_runtime_result("collaboration.conversation.external_request_lifecycle", {"operation": operation, **rpc})
+    return {**res, "row": {**res["row"], "attachments": raw["attachments"]}} if strip and isinstance(res.get("row"), Mapping) else res
 
 
 class ChatExternalConversations(ExternalStewardCommissionMixin):

@@ -1,13 +1,13 @@
-import { Fragment, memo, useId, useMemo, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { shortenPaths } from '../paths';
 import { stepElapsedLabel, workSections, type WorkEntry } from '../timeline';
-import { EntityMarkdown } from './EntityMarkdown';
-import { RUN_FOLD_MIN, WorkRun, useWorkDuration } from './WorkTimeline';
+import { EntityMarkdown, useFileLinkAction } from './EntityMarkdown';
+import { WorkRun, useWorkDisclosure, useWorkDuration } from './WorkTimeline';
 import type { ManagerTurnState } from '../loopx/manager';
 import { workActions, type ManagerWorkStep } from '../loopx/manager-steps';
 import {
   groupStewardWorkSteps,
-  resolveActiveWorkSummary,
   resolveStewardProgressLabel,
 } from '../loopx/steward-work-steps';
 import { ActivityIcon, IconChevron } from './icons';
@@ -48,7 +48,6 @@ function StewardWorkLabel({
 export interface StewardWorkStepsProps {
   /** Raw activity phase labels from turn.steps; protocol-ack noise is filtered out. */
   statusSteps?: readonly string[];
-  initiallyOpen?: boolean;
   earlierSteps?: boolean;
   /** Visible, bounded steps from the Core stream. */
   steps: readonly ManagerWorkStep[];
@@ -58,13 +57,16 @@ export interface StewardWorkStepsProps {
   turnState?: ManagerTurnState;
   startedAt?: string | null;
   endedAt?: string | null;
-  /** Show completed tool rows individually instead of folding them into a run summary. */
-  expandCompletedRuns?: boolean;
+  /** Start live turns collapsed to a 3-line newest preview window; clicking expands to a 15-line scrollable timeline. */
+  compactLive?: boolean;
+  /** Workspace root paths used to shorten absolute paths like Chat's StepRow. */
+  roots?: readonly string[];
+  /** Optional host file opener; falls back to copying the path when absent or on error. */
+  onOpenFile?: (path: string) => Promise<void>;
 }
 
 /** Live progress for both steward and managed turns. */
 export function StewardWorkSteps({
-  initiallyOpen = false,
   earlierSteps = false,
   statusSteps = [],
   steps,
@@ -73,27 +75,57 @@ export function StewardWorkSteps({
   turnState,
   startedAt = null,
   endedAt = null,
-  expandCompletedRuns = false,
+  compactLive = false,
+  roots,
+  onOpenFile,
 }: StewardWorkStepsProps) {
-  const [expanded, setExpanded] = useState<boolean>();
+  const { open, toggle } = useWorkDisclosure(live, false, false, !compactLive);
   const actions = useMemo(() => workActions(steps), [steps]);
-  const openByDefault = initiallyOpen || steps.some(step => step.note);
-  const chronological = openByDefault || actions.length !== steps.length;
-  const open = expanded ?? openByDefault;
   const panelId = useId();
   const isStopping = stopping || turnState === 'stopping';
+  const hasSteps = steps.length > 0;
+  const isLivePeek = hasSteps && live && compactLive && !open;
+  const isCompactExpanded = hasSteps && live && compactLive && open;
+  const showBody = hasSteps && (open || isLivePeek);
+  const [peekOverflow, setPeekOverflow] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = useRef(open);
 
-  const headline = useMemo(
-    () => resolveStewardProgressLabel({ statusSteps, workSteps: actions, live, stopping: isStopping, turnState }),
-    [statusSteps, actions, live, isStopping, turnState],
-  );
-  const groups = useMemo(() => groupStewardWorkSteps(actions, live), [actions, live]);
-  const { activeCount, activeTitle } = useMemo(
-    () => resolveActiveWorkSummary(groups, statusSteps, live),
-    [groups, statusSteps, live],
-  );
+  useEffect(() => {
+    const inner = innerRef.current;
+    if (!inner) return;
+    inner.inert = isLivePeek;
+  }, [isLivePeek, showBody]);
+
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!body) {
+      setPeekOverflow(false);
+      return;
+    }
+    if (isLivePeek) {
+      const sync = () => {
+        body.scrollTop = body.scrollHeight;
+        setPeekOverflow(body.scrollHeight - body.clientHeight > 6);
+      };
+      sync();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(sync);
+      observer.observe(body);
+      if (innerRef.current) observer.observe(innerRef.current);
+      return () => observer.disconnect();
+    }
+    setPeekOverflow(false);
+    if (isCompactExpanded && !wasOpen) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }, [isLivePeek, isCompactExpanded, open, steps]);
 
   if (steps.length === 0) {
+    const headline = resolveStewardProgressLabel({ statusSteps, workSteps: actions, live, stopping: isStopping, turnState });
     if (!headline) return null;
     const isDirectPhase =
       headline === t('loopx.workSteps.working') ||
@@ -130,9 +162,6 @@ export function StewardWorkSteps({
 
   const failed = actions.filter(step => step.state === 'failed').length;
   const hasUnconfirmed = !live && actions.some(step => step.state === 'running');
-  const showActiveSummary = live && !open && activeCount > 0 && Boolean(activeTitle);
-  const showStatusHeadline = live && !open && !showActiveSummary && Boolean(activeTitle) && activeTitle !== t('loopx.workSteps.working');
-
   return (
     <section className="row work steward-work-steps" aria-label={t('loopx.workSteps.inspect')}>
       <button
@@ -142,7 +171,7 @@ export function StewardWorkSteps({
         {...(turnState ? { 'data-turn-state': turnState } : {})}
         aria-expanded={open}
         aria-controls={panelId}
-        onClick={() => setExpanded(!open)}
+        onClick={toggle}
       >
         {live ? <span className="steward-work-breath-dot" aria-hidden="true" /> : null}
         <StewardWorkLabel
@@ -152,14 +181,8 @@ export function StewardWorkSteps({
           startedAt={startedAt}
           endedAt={endedAt}
         />
-        {!showActiveSummary && actions.length > 0 ? (
+        {(open || live) && actions.length > 0 ? (
           <span className="muted steward-work-steps-count">· {t(earlierSteps ? 'loopx.workSteps.recent' : 'view.steps', actions.length)}</span>
-        ) : null}
-        {showActiveSummary ? (
-          <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeCount, activeTitle)}</span>
-        ) : null}
-        {showStatusHeadline ? (
-          <span className="work-active" title={activeTitle}>· {activeTitle}</span>
         ) : null}
         {failed > 0 ? (
           <span className="steward-work-steps-failures">· {t('loopx.workSteps.failures', failed)}</span>
@@ -167,11 +190,22 @@ export function StewardWorkSteps({
         <IconChevron size={14} open={open} />
       </button>
 
-      {open ? (
-        <div id={panelId} className={chronological ? 'work-body core-work-timeline' : 'work-body steward-work-steps-panel'} data-steward-steps-panel="true">
-          {chronological
-            ? <CoreWorkTimeline steps={steps} live={live} expandCompletedRuns={expandCompletedRuns} />
-            : <StepList groups={groups} live={live} />}
+      {showBody ? (
+        <div
+          id={panelId}
+          className={`work-body core-work-timeline${isLivePeek ? ' is-compact-preview' : ''}${isCompactExpanded ? ' is-compact-expanded' : ''}`}
+          data-steward-steps-panel={open ? 'true' : undefined}
+          data-steward-live-preview={isLivePeek ? 'true' : undefined}
+          onClick={isLivePeek ? toggle : undefined}
+        >
+          <div
+            ref={bodyRef}
+            className={`core-work-timeline-scroll${isLivePeek && peekOverflow ? ' is-overflow' : ''}`}
+          >
+            <div ref={innerRef} className="core-work-timeline-inner">
+              <CoreWorkTimeline steps={steps} live={live} roots={roots} onOpenFile={onOpenFile} />
+            </div>
+          </div>
         </div>
       ) : null}
     </section>
@@ -183,8 +217,16 @@ const WorkNote = memo(function WorkNote({ text }: { text: string }) {
 });
 
 /** Use the chat timeline's note boundaries and call counts, keeping Core's own detail renderer. */
-export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live, expandCompletedRuns = false }: {
-  steps: readonly ManagerWorkStep[]; live: boolean; expandCompletedRuns?: boolean;
+export const CoreWorkTimeline = memo(function CoreWorkTimeline({
+  steps,
+  live,
+  roots,
+  onOpenFile,
+}: {
+  steps: readonly ManagerWorkStep[];
+  live: boolean;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
 }) {
   const byId = new Map(steps.map(step => [step.id, step]));
   const entries: WorkEntry[] = [];
@@ -203,34 +245,75 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live, ex
     const kind = step.kind === 'command'
       ? step.verb === 'read' || step.verb === 'search' ? step.verb : 'execute'
       : step.kind;
-    entries.push({ kind: 'step', step: { id, title, kind, status, diffs: [] } });
+    const state = status === 'running' ? (live ? 'in_progress' : 'interrupted') : status;
+    entries.push({ kind: 'step', step: { id, title, kind, status: state, diffs: [] } });
   }
-  const rows = (items: typeof steps) => <StepList groups={groupStewardWorkSteps(items, live)} live={live} />;
+  const rows = (items: typeof steps) => (
+    <StepList
+      groups={groupStewardWorkSteps(items, live, roots)}
+      live={live}
+      roots={roots}
+      onOpenFile={onOpenFile}
+    />
+  );
   return <>{workSections(entries).map(section => {
     if (section.kind === 'note' && summaries.has(section)) {
       return <div className="work-note" key={section.key} style={{ whiteSpace: 'pre-wrap' }}>{section.text}</div>;
     }
     if (section.kind === 'note') return <WorkNote key={section.key} text={section.text} />;
     if (section.kind !== 'run') return null;
-    // Split at failures and active commands so folding never reorders them.
-    const spans: (typeof section.steps)[] = [];
-    for (const step of section.steps) {
-      const previous = spans.at(-1);
-      if (previous && (previous[0].status === 'completed') === (step.status === 'completed')) previous.push(step);
-      else spans.push([step]);
-    }
-    return spans.map(span => {
-      const key = span[0].id;
-      const render = () => rows(span.map(step => byId.get(step.id)!));
-      return !expandCompletedRuns && span.length >= RUN_FOLD_MIN && span[0].status === 'completed'
-        ? <WorkRun key={key} steps={span}>{render}</WorkRun>
-        : <Fragment key={key}>{render()}</Fragment>;
-    });
+    return <WorkRun key={section.key} steps={section.steps}>
+      {() => rows(section.steps.map(step => byId.get(step.id)!))}
+    </WorkRun>;
   })}</>;
 });
 
-function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWorkSteps>; live: boolean }) {
+function FileTargetButton({
+  fullTarget,
+  displayTarget,
+  onOpenFile,
+}: {
+  fullTarget: string;
+  displayTarget: string;
+  onOpenFile?: (path: string) => Promise<void>;
+}) {
+  const { note, act, defaultTitle } = useFileLinkAction(fullTarget, onOpenFile);
+
+  return (
+    <div className="steward-work-step-target">
+      <button
+        type="button"
+        className="file-link steward-work-step-target-btn"
+        title={defaultTitle}
+        onClick={act}
+      >
+        {displayTarget}
+      </button>
+      {note ? (
+        <span className="file-link-note steward-work-step-target-note" role="status">
+          {note}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function StepList({
+  groups,
+  live,
+  roots,
+  onOpenFile,
+}: {
+  groups: ReturnType<typeof groupStewardWorkSteps>;
+  live: boolean;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
+}) {
   const panelId = useId();
+  const rootList = useMemo(
+    () => (roots?.length ? roots.map(root => root.trim()).filter(root => root && root !== '/') : []),
+    [roots],
+  );
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const toggleRow = (id: string) => {
     setExpandedIds(current => {
@@ -255,19 +338,20 @@ function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWork
             ? t('loopx.workSteps.unknown')
             : group.state === 'running'
               ? t('step.running')
-              : single?.step.duration_ms === undefined ? null : stepElapsedLabel(single.step.duration_ms);
+              : null;
+        const elapsed = single?.step.duration_ms === undefined ? null : stepElapsedLabel(single.step.duration_ms);
 
         const rowInner = (
           <>
             <span className={`steward-step-ico is-${group.state}`} aria-hidden="true">
               <ActivityIcon kind={group.activityKind} size={15} />
             </span>
-            <span className="step-title steward-work-step-title" title={group.title}>{group.title}</span>
+            <span className="step-title steward-work-step-title" title={group.fullTitle ?? group.title}>{group.title}</span>
             {group.items.length > 1 ? (
               <span className="steward-work-step-mult">×{group.items.length}</span>
             ) : null}
-            {badge ? (
-              <span className={`step-status steward-work-step-badge is-${group.state}`}>{badge}</span>
+            {badge || elapsed ? (
+              <span className={`step-status steward-work-step-badge is-${group.state}`}>{[badge, elapsed].filter(Boolean).join(' · ')}</span>
             ) : null}
           </>
         );
@@ -300,7 +384,17 @@ function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWork
                 <div id={detailId} className="step-detail steward-work-step-detail">
                   <div className="step-detail-content">
                     {single.fullTarget ? (
-                      <div className="steward-work-step-target">{single.fullTarget}</div>
+                      single.isFileTarget ? (
+                        <FileTargetButton
+                          fullTarget={single.fullTarget}
+                          displayTarget={single.displayTarget ?? single.fullTarget}
+                          onOpenFile={onOpenFile}
+                        />
+                      ) : (
+                        <div className="steward-work-step-target" title={single.fullTarget}>
+                          {single.displayTarget ?? single.fullTarget}
+                        </div>
+                      )
                     ) : null}
                     {single.rawDetail ? (
                       <pre className={single.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
@@ -313,26 +407,30 @@ function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWork
                 <div id={detailId} className="step-detail steward-work-step-detail is-group">
                   <div className="step-detail-content">
                     <ul className="steward-work-step-sublist">
-                      {group.items.map((item, idx) => (
-                        <li
-                          key={item.step.id}
-                          className="steward-work-step-subitem"
-                          data-work-step={item.step.id}
-                        >
-                          <div className="steward-work-step-subhead">
-                            <span className={`steward-step-ico is-${item.step.state === 'running' && !live ? 'unknown' : item.step.state}`} aria-hidden="true">
-                              <ActivityIcon kind={item.activityKind} size={13} />
-                            </span>
-                            <span className="steward-work-step-sublabel">{item.step.title || item.title}</span>
-                            <span className="steward-work-step-subidx">#{idx + 1}</span>
-                          </div>
-                          {item.rawDetail && item.rawDetail !== item.step.title ? (
-                            <pre className={item.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
-                              <code>{item.rawDetail}</code>
-                            </pre>
-                          ) : null}
-                        </li>
-                      ))}
+                      {group.items.map((item, idx) => {
+                        const rawLabel = item.step.title || item.title;
+                        const label = rootList.length ? shortenPaths(rawLabel, rootList) : rawLabel;
+                        return (
+                          <li
+                            key={item.step.id}
+                            className="steward-work-step-subitem"
+                            data-work-step={item.step.id}
+                          >
+                            <div className="steward-work-step-subhead">
+                              <span className={`steward-step-ico is-${item.step.state === 'running' && !live ? 'unknown' : item.step.state}`} aria-hidden="true">
+                                <ActivityIcon kind={item.activityKind} size={13} />
+                              </span>
+                              <span className="steward-work-step-sublabel" title={rawLabel}>{label}</span>
+                              <span className="steward-work-step-subidx">#{idx + 1}</span>
+                            </div>
+                            {item.rawDetail && item.rawDetail !== item.step.title ? (
+                              <pre className={item.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
+                                <code>{item.rawDetail}</code>
+                              </pre>
+                            ) : null}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 </div>

@@ -1,7 +1,7 @@
 """Find selected managed revisions independently of the message pagination window."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +44,9 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(request, Mapping):
         return {}
     ref = {"id": path.stem, "client": client, "start": started}
+    if turn.get("origin") in ("web", "lark", "api") and turn.get("status") == "completed":
+        completed = parse_timestamp(turn.get("completed_at")) or started
+        return {**ref, "stop_superseder": completed, "owner_input": True}
     result = completed_native_execution(turn) or {}
     if turn.get("_automatic_continuation") is False:
         # This is only a locator. A selected ID cannot prove progress.
@@ -64,7 +67,10 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
         # A later repair can commit the original journal without changing this immutable reply.
         if result.get("ok") is False and result.get("resume_turn_key") and result.get("journal_observation"):
             return ref
-        return ref if result.get("result_kind") == "replan_required" and result.get("status") == "committed" else {}
+        if result.get("result_kind") == "replan_required" and result.get("status") == "committed":
+            completed = parse_timestamp(turn.get("completed_at")) or started
+            return {**ref, "stop_superseder": completed}
+        return {}
     if not client.startswith("managed.advancement."):
         return {}
     if isinstance(choices, dict):
@@ -126,8 +132,10 @@ class ManagedHistory:
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
+    bound_progress: dict[tuple[str, str], list[tuple[datetime, str]]] = field(default_factory=dict)
     explicit: dict[str, list[tuple[datetime, str]]] = field(default_factory=dict)
     replans: list[dict[str, Any]] = field(default_factory=list)
+    latest_stop_superseder: datetime | None = None
 
     def observe_attempt(self, client: str, progress: tuple[str, str, str, str, str] | None) -> None:
         self.attempt_count += 1
@@ -194,10 +202,17 @@ class ManagedHistory:
 
     def explicit_before(self, todo: str, following: Mapping[str, Any] | None) -> str | None:
         """Latest same-task observation in this interval. Never cross the next admitted slot."""
+        return self._before(self.explicit.get(todo, ()), following)
+
+    def bound_before(self, todo: str, revision: str, following: Mapping[str, Any] | None) -> str | None:
+        return self._before(self.bound_progress.get((todo, revision), ()), following)
+
+    @staticmethod
+    def _before(rows: Sequence[tuple[datetime, str]], following: Mapping[str, Any] | None) -> str | None:
         end = parse_timestamp(following.get("created_at")) if following is not None else None
         if following is not None and end is None:
             return None
-        for started, key in reversed(self.explicit.get(todo, ())):
+        for started, key in reversed(rows):
             if end is None or started < end:
                 return key
         return None
@@ -227,6 +242,12 @@ def managed_history(
     for item in sorted(_references(store, session), key=lambda ref: (ref["start"], ref["id"])):
         if item["id"] == active:
             continue
+        superseder = item.get("stop_superseder")
+        if isinstance(superseder, datetime):
+            if index.latest_stop_superseder is None or superseder > index.latest_stop_superseder:
+                index.latest_stop_superseder = superseder
+        if item.get("owner_input"):
+            continue
         client = item["client"]
         if client.startswith("managed.advancement."):
             index.observe_attempt(client, item.get("progress"))
@@ -240,6 +261,8 @@ def managed_history(
             pair = (item["todo"], item["revision"])
             if item["choice"]:
                 index.last_choice[pair] = item["id"]
+            elif item.get("progress"):
+                index.bound_progress.setdefault(pair, []).append((item["start"], item["id"]))
             if not item.get("retained_only"):
                 index.first.setdefault(pair, item["start"])
                 index.last[pair] = item

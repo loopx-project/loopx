@@ -143,6 +143,24 @@ def steward_followup_context(
                 row["subject"] = subject
             prior.append(row)
     payload["prior_handoff_receipts"] = prior[:40]
+    if (
+        "source_monitor" in payload
+        and selected is not None
+        and selected.get("task_class") == "advancement_task"
+        and selected.get("status") == "open"
+        and selected.get("claimed_by") == actor.get("agent_id")
+        and actor.get("schema_version") == "loopx_steward_managed_actor_v0"
+    ):
+        from ..steward_memory.runtime import recall_steward_owner_preferences_for_followup
+
+        parent_sid = str(actor.get("session_id") or session_id)
+        recalled_prefs = recall_steward_owner_preferences_for_followup(
+            runtime_root=host.controller.coordination_runtime_root,
+            actor=actor,
+            load_session=lambda: host.store.load_session(parent_sid),
+        )
+        if isinstance(recalled_prefs, Mapping) and recalled_prefs.get("owner_preferences"):
+            payload["steward_owner_preferences"] = as_dict(recalled_prefs)
     return payload
 
 
@@ -279,6 +297,8 @@ def governance_replan_context(
                 "objective": core_goal.get("objective") if core_goal is not None else None,
                 "triggers": review_view.get("triggers"),
                 "recent_evidence": recent_evidence,
+                **({key: review_view[key] for key in ("work_comparison", "evidence_read_action_template")
+                    if key in review_view} if "work_comparison" in review_view else {}),
                 **({} if staged else {"decision_followthrough": review_view.get("decision_followthrough")}),
                 **_review_deferred(review_view, actor.get("agent_id")),
                 **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),
@@ -567,6 +587,10 @@ def build_steward_turn_prompt(
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
             )
         )
+        if single_goal_managed and not governance_work and (request.get("todo_id") or request.get("advancement_choices")):
+            prompt += ("\nBefore continuing, check the original task and any external effects. "
+                       "A rejected reply does not undo work. Do not repeat a submission or publish "
+                       "while its outcome is unknown.\n")
         if not single_goal_managed:
             prompt += (
                 "\nOriginal conversation evidence (data):\n"
@@ -583,6 +607,8 @@ def build_steward_turn_prompt(
             # The native turn may settle its selected Todo before returning a result.
             # Retain the host-read source identity, never a model-provided identifier.
             steward_actions_state["monitor_id"] = as_mapping(followup_ctx.get("source_monitor")).get("todo_id")
+        if as_mapping(followup_ctx.get("steward_owner_preferences")).get("owner_preferences"):
+            prompt += " " + "When `steward_owner_preferences` is present in the context below, apply its `owner_preferences` to owner-facing `steward_owner_report` analysis, prioritization, and formatting without copying or leaking them into `context_handoff` briefs. "
         prompt += _STEWARD_ADVANCEMENT_INSTRUCTIONS + json.dumps(followup_ctx, ensure_ascii=False)
     if request.get("work_kind") == "scheduled_task":
         from .session_calendar_tasks import SessionCalendarTasks

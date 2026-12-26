@@ -644,7 +644,21 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method !== 'POST') throw new HttpError(405, 'method not allowed');
       const goalDraft = deps.loopGoalDraft ?? manager.loopGoalDraft;
       if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
-      return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
+      const body = await readJson(req);
+      // A browser cancel / dropped connection aborts the in-flight model call; a finished response does not.
+      const abort = new AbortController();
+      res.on('close', () => { if (!res.writableFinished) abort.abort(); });
+      // The connection can already be gone between readJson resolving and attaching the listener.
+      // Note: `req.destroyed` is NOT usable here — Node auto-destroys the IncomingMessage once the
+      // body stream is fully consumed, even while the keep-alive socket and `res` stay healthy.
+      // Check the response and the underlying socket for the real client-gone condition.
+      if (res.destroyed || req.socket?.destroyed) abort.abort();
+      try {
+        return sendJson(res, 200, await goalDraft.draft(body, abort.signal));
+      } catch (error) {
+        if (abort.signal.aborted || res.destroyed) return; // the caller is gone; nothing to answer
+        throw error;
+      }
     }
 
     // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work
@@ -899,6 +913,28 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.personal.profile());
       if (method === 'PUT') return sendJson(res, 200, await manager.personal.saveProfile(await readJson(req)));
     }
+    if (path === '/api/personal/paths' && method === 'POST') {
+      const body = await readJson(req);
+      const rawPaths = body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as { paths?: unknown }).paths
+        : undefined;
+      return sendJson(res, 200, manager.personal.personalPaths(rawPaths));
+    }
+    if (path === '/api/personal/text' && method === 'GET') {
+      return sendJson(res, 200, manager.personal.readPersonalText(url.searchParams.get('path')));
+    }
+    if (path === '/api/personal/files' && method === 'GET') {
+      const file = manager.personal.getPersonalImage(url.searchParams.get('path'));
+      res.writeHead(200, {
+        'Content-Type': file.mimeType,
+        'Content-Length': file.size,
+        'Cache-Control': 'private, max-age=30',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+      });
+      createReadStream(file.path).pipe(res);
+      return;
+    }
     // The onboarding explore: readonly sources, one model judgement, a validated recommendation.
     if (path === '/api/personal/explore/sources' && method === 'GET') return sendJson(res, 200, await manager.personal.explore.sources());
     if (path === '/api/personal/explore') {
@@ -959,6 +995,19 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (path === '/api/hosts') {
         if (method === 'GET') return sendJson(res, 200, hosts.list());
         if (method === 'POST') return sendJson(res, 201, await hosts.add(await readJson(req)));
+      }
+      // GET /api/hosts/ssh/aliases: explicit aliases from local ~/.ssh/config
+      if (path === '/api/hosts/ssh/aliases' && method === 'GET') {
+        return sendJson(res, 200, { aliases: hosts.sshAliases() });
+      }
+      // POST /api/hosts/ssh/probe { alias }: read-only remote prerequisite check
+      if (path === '/api/hosts/ssh/probe' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, await hosts.probeSsh(body?.alias));
+      }
+      // POST /api/hosts/ssh { alias, label? }: connect an SSH host via supervised reverse-tunnel relay
+      if (path === '/api/hosts/ssh' && method === 'POST') {
+        return sendJson(res, 201, await hosts.addSsh(await readJson(req)));
       }
       // Operator-only execution for maintenance scripts; node tokens cannot access this route.
       if (method === 'POST' && parts[2] && parts[3] === 'exec' && !parts[4]) {
@@ -1525,7 +1574,16 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward agent control unavailable');
       const threadId = decodeURIComponent(stewardAgentMatch[1]!);
       if (stewardAgentMatch[2] === 'interrupt') {
-        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId));
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body) ||
+            (body.expectedAlertId !== undefined && typeof body.expectedAlertId !== 'string')) {
+          throw new HttpError(400, 'invalid_alert_action');
+        }
+        const expectedAlertId = body.expectedAlertId as string | undefined;
+        const authorize = expectedAlertId !== undefined
+          ? () => deps.stewardLedger!.supervision.assertInterruptAlert(threadId, expectedAlertId)
+          : undefined;
+        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId, authorize));
       }
       const body = await readJson(req);
       return sendJson(res, 200, await deps.stewardLedger.dispatch.agentSend({
@@ -1743,11 +1801,17 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'POST' && stewardAlertMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const threadId = decodeURIComponent(stewardAlertMatch[1]!);
-      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          (body.expectedAlertId !== undefined && typeof body.expectedAlertId !== 'string') ||
+          (body.resumeAuthFence !== undefined && typeof body.resumeAuthFence !== 'boolean')) {
+        throw new HttpError(400, 'invalid_alert_action');
+      }
       return sendJson(
         res,
         200,
         deps.stewardLedger.supervision.dismissAlert(threadId, {
+          expectedAlertId: body.expectedAlertId,
           resumeAuthFence: body.resumeAuthFence === true,
         }),
       );

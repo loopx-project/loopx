@@ -283,7 +283,7 @@ def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_pa
         worker.join()
 
 
-@pytest.mark.parametrize(("provider", "global_directory"), [("file", False), ("sqlite", True)])
+@pytest.mark.parametrize(("provider", "global_directory"), [("file", False), ("file", True), ("sqlite", True)])
 def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monkeypatch, provider, global_directory):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
     from canonical_authority_fixture import initialize_canonical_authority
@@ -367,6 +367,9 @@ def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monke
             read("todo_missing")
         assert missing.value.code == 404
 
+        if global_directory:
+            _check_task_returns(server, source, runtime, read, monkeypatch)
+
         for url in (attached, managed):
             with urlopen(url, timeout=30) as response:
                 summary = json.load(response)
@@ -427,6 +430,86 @@ def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monke
         server.shutdown()
         server.server_close()
         worker.join()
+
+
+def _check_task_returns(server, source, runtime, read, monkeypatch):
+    from urllib.parse import urlencode
+    from loopx.capabilities.manager_context import deliver, tracking
+    from loopx.control_plane.collaboration.links import link
+
+    rid = deliver(runtime, source, session={"session_id": "reader", "channel_id": "manager"},
+        turn={"client_turn_id": "check", "origin": "web", "message": "Private instructions"},
+        request={"goal_id": "reading-goal", "agent_id": "agent-a"})["request_id"]
+    link(runtime, source, "reading-goal", "agent-a", rid, ["todo_current"], [])
+    detail = read()
+    assert rid not in json.dumps(detail)
+    args = {"goal_id": "reading-goal", "todo_id": "todo_current", **detail["review_basis"]}
+    path = f"http://127.0.0.1:{server.server_port}/api/chat/todo/returns?"
+
+    def request(params=args, *, owner=True, error=None, suffix=""):
+        headers = {"X-LoopX-Local-Owner": "1"} if owner else {}
+        req = Request(path + urlencode(params) + suffix, headers=headers)
+        if error:
+            with pytest.raises(HTTPError) as failed:
+                urlopen(req, timeout=15)
+            assert failed.value.code == error
+            assert rid not in failed.value.read().decode()
+            return
+        with urlopen(req, timeout=15) as response:
+            assert response.headers["Cache-Control"] == "no-store"
+            return json.load(response)
+
+    request(owner=False, error=403)
+    request(suffix="&todo_id=", error=400)
+    request(dict(args, offset="-1"), error=400)
+    request(dict(args, source_identity="old"), error=409)
+    request(dict(args, provider_revision="old"), error=409)
+    request(dict(args, todo_id="todo_missing"), error=409)
+    other = request(dict(args, todo_id="todo_retained"))
+    assert other["matched"] == 0 and other["rows"] == [] and other["coverage"]["scan_complete"]
+    result = request()
+    assert result["review_basis"] == detail["review_basis"]
+    assert result["matched"] == 1 and result["todo_id"] == "todo_current"
+    row, = result["rows"]
+    assert row["request_id"] == rid and row["agent_id"] == "agent-a"
+    assert row["return_replies"] == [] and row["decision"]["status"] == "not_recorded"
+    assert not {"source_id", "brief", "linked_todos", "agenda"} & row.keys()
+    assert "Private instructions" not in json.dumps(result)
+    assert request(dict(args, offset=1))["rows"] == []
+    original, registration = tracking.query, source.read_bytes()
+
+    # Exercise the HTTP projection separately from inbox validation. Older
+    # deliveries may have no disposition and private diagnostics stay local.
+    def versions(*a, **kw):
+        page = original(*a, **kw)
+        replies = [{"phase": "conclusion", "result_key": f"conclusion-{n:08d}",
+                    "status": "delivered", "error": "Private diagnostics"} for n in range(1, 18)]
+        replies[-2]["requester_disposition"] = "accepted"
+        replies[-1]["requester_disposition"] = "rejected"
+        page["rows"][0].update(return_replies=replies, evidence_unavailable=True)
+        return page
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tracking, "query", versions)
+        history, = request()["rows"]
+        replies = history["return_replies"]
+        assert history["has_warnings"] and history["return_count"] == 17 and len(replies) == 16
+        assert replies[0]["result_key"] == "conclusion-00000002"
+        assert "requester_disposition" not in replies[0] and "Private diagnostics" not in json.dumps(history)
+        assert [v["requester_disposition"] for v in replies[-2:]] == ["accepted", "rejected"]
+
+    def change_source(*a, **kw):
+        page = original(*a, **kw)
+        source.write_bytes(registration + b" ")
+        return page
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(tracking, "query", change_source)
+            request(error=409)
+    finally:
+        source.write_bytes(registration)
+    assert request()["rows"] == result["rows"] and read() == detail
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

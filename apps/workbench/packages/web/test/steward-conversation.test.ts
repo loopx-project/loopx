@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import { registerHooks } from 'node:module';
 import * as React from 'react';
 import { createElement } from 'react';
@@ -25,9 +25,11 @@ const {
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
 const { t } = await import('../src/i18n/index.js');
+const { clearExecutorModelCaches } = await import('../src/loopx/executor-model.js');
 const { openStewardPlus } = await import('./popover-test-utils');
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const json = (value: unknown) => new Response(JSON.stringify(value));
+afterEach(() => clearExecutorModelCaches());
 
 for (const concurrent of [false, true]) for (const failed of [false, true]) {
   test(`an older history ${failed ? 'failure' : 'response'} cannot replace the next turn (concurrent=${concurrent})`, async () => {
@@ -1061,13 +1063,14 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     const bar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
     const collapsedSerialized = JSON.stringify(renderer!.toJSON());
     assert.match(collapsedSerialized, /处理中/);
-    assert.match(collapsedSerialized, /正在执行命令/);
+    assert.equal(bar.props['aria-expanded'], true);
+    assert.doesNotMatch(collapsedSerialized, /读取管家状态|SKILL\.md/);
     assert.match(collapsedSerialized, /4 步/);
     assert.match(collapsedSerialized, /1 步失败/);
     assert.doesNotMatch(collapsedSerialized, /Agent 返回了处理状态/);
 
     // Expand and verify no liveOnly subtitle and no exit-0 spam.
-    await act(async () => { bar.props.onClick(); });
+    await act(async () => renderer!.root.findByProps({ className: 'step-head run-head' }).props.onClick());
     const serialized = JSON.stringify(renderer!.toJSON());
     assert.doesNotMatch(serialized, /仅当前实时预览/);
     assert.doesNotMatch(serialized, /Agent 返回了处理状态/);
@@ -1096,6 +1099,8 @@ test('live steward turn merges 16 noisy status events and work steps into one co
       streamController.close();
       await tick();
     });
+    assert.match(JSON.stringify(renderer!.toJSON()), /Read the plan.*已运行 1 条命令.*Final stored reply/);
+    await act(async () => renderer!.root.findByProps({ className: 'step-head run-head' }).props.onClick());
     const replay = JSON.stringify(renderer!.toJSON());
     assert.match(replay, /Read the plan.*运行测试.*Final stored reply/);
     const command = renderer!.root.findByProps({ 'data-work-step': 's1' });
@@ -1287,7 +1292,8 @@ test('mounting StewardConversation with an active_turn immediately attaches SSE,
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 1);
     const stepJson = JSON.stringify(renderer!.toJSON());
     assert.match(stepJson, /处理中 · 1[89] 秒/);
-    assert.match(stepJson, /运行中：读取 Goal 状态/);
+    assert.match(stepJson, /1 步 · 运行中/);
+    assert.doesNotMatch(stepJson, /读取 Goal 状态/);
 
     finished = true;
     await act(async () => {
@@ -3349,4 +3355,101 @@ test('explicit executor override (user_explicit with configured_endpoint null) s
   });
   assert.deepEqual(opens, [{ context_kind: 'manager' }]);
   assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
+});
+
+test('P1-1 & P1-2: Steward preserves clientTurnId on retry of image-attached note, avoids orphan images on duplicate note, and retains reused image bindings', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedRevoke = URL.revokeObjectURL;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const revoked: string[] = [];
+  URL.revokeObjectURL = (url: string) => { revoked.push(url); };
+
+  const posts: Array<{ message: string; clientTurnId: string; attachments: number }> = [];
+  let failFirst = true;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'img-note-s1' });
+    if (path.endsWith('/sessions/img-note-s1')) return json({ messages: [] });
+    if (path.endsWith('/turns')) {
+      const body = JSON.parse(String(init?.body)) as { message: string; client_turn_id: string; attachments?: unknown[] };
+      posts.push({ message: body.message, clientTurnId: body.client_turn_id, attachments: body.attachments?.length ?? 0 });
+      if (failFirst) {
+        failFirst = false;
+        return new Response(JSON.stringify({ ok: false, error: 'network glitch' }), { status: 500, headers: { 'content-type': 'application/json' } });
+      }
+      return json({ turn_id: 't-ok', events_url: '/api/chat/sessions/img-note-s1/turns/t-ok/events' });
+    }
+    if (path.endsWith('/events')) return new Response('event: turn.completed\ndata: {}\n\n');
+    return json({ adapters: [] });
+  };
+
+  const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const img = (id: string) => ({ id, name: `${id}.png`, data: b64, mimeType: 'image/png', previewUrl: `blob:steward/${id}` });
+  const shared = img('shared');
+  const dupNew = img('dup-new');
+  const consumed: string[] = [];
+  let ui!: ReactTestRenderer;
+
+  const renderWith = (note: { id: string; quote: string; comment: string; nonce: number; pendingImages?: ReturnType<typeof img>[] } | null) =>
+    createElement(StewardPage, {
+      token: 'steward-img-token',
+      failure: null,
+      noteTargetKey: 'steward',
+      note,
+      onNoteConsumed: (id: string) => consumed.push(id),
+    });
+
+  try {
+    await act(async () => {
+      ui = create(renderWith(null), { createNodeMock: () => ({ scrollIntoView() {}, focus() {} }) });
+      await tick();
+    });
+
+    // Note 1 brings shared image.
+    await act(async () => {
+      ui.update(renderWith({ id: 'n1', quote: '引用一', comment: '看附图', nonce: 1, pendingImages: [shared] }));
+    });
+    assert.equal(ui.root.findAllByProps({ className: 'steward-image-thumb' }).length, 1);
+
+    // Duplicate note id with a new pending image must NOT leave an orphan image in files.images!
+    await act(async () => {
+      ui.update(renderWith({ id: 'n1', quote: '重复引用', comment: '应丢弃', nonce: 2, pendingImages: [dupNew] }));
+    });
+    assert.equal(ui.root.findAllByProps({ className: 'steward-image-thumb' }).length, 1, 'duplicate note must not add orphan image');
+    assert.ok(revoked.includes('blob:steward/dup-new'), 'rejected duplicate pending image URL must be revoked');
+
+    // Note 2 reuses already-attached `shared` image ID: must retain binding to图片 1!
+    await act(async () => {
+      ui.update(renderWith({ id: 'n2', quote: '引用二', comment: '复用同一张图', nonce: 3, pendingImages: [shared] }));
+    });
+    assert.equal(ui.root.findAllByProps({ className: 'note-attached-chip with-thumbs' }).length, 2, 'reused image must stay bound on second note');
+
+    // First send fails (500): retry button MUST match messageBody(draft, notes, images) and keep same clientTurnId!
+    await act(async () => {
+      ui.root.findByType('textarea').props.onChange({ target: { value: '正文' } });
+    });
+    await act(async () => {
+      await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.message, '[注释 1]\n附图：图片 1\n> 引用一\n评论：看附图\n\n[注释 2]\n附图：图片 1\n> 引用二\n评论：复用同一张图\n\n正文');
+    assert.equal(posts[0]!.attachments, 1);
+
+    // Submit again (retry): must reuse exact clientTurnId (proving retryPost matches messageBody(draft, notes, images))!
+    await act(async () => {
+      await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+      await tick();
+    });
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1]!.clientTurnId, posts[0]!.clientTurnId, 'retry must reuse exact clientTurnId');
+    assert.equal(posts[1]!.message, posts[0]!.message);
+  } finally {
+    globalThis.fetch = savedFetch;
+    URL.revokeObjectURL = savedRevoke;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    await act(async () => ui?.unmount());
+  }
 });

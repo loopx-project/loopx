@@ -29,7 +29,6 @@ from .inbox_reply import (
     CommandRunner,
     SourceAuthorityVerifier,
     reply_lark_event_inbox,
-    update_lark_inbox_reply,
 )
 from .manager_reply_format import repair_manager_reply_text
 from .outbound import present_lark_conversation_text
@@ -175,48 +174,73 @@ def deliver_lark_markdown_reply(
     source_authority_verifier: SourceAuthorityVerifier | None = None,
     before_send: Callable[[str], Mapping[str, Any]] | None = None,
     delivery_attempt_recorder: Callable[[Mapping[str, str | None]], None] | None = None,
+    prior_attempt: Mapping[str, Any] | None = None,
+    resume_parts: bool = False,
     fail_open: bool = False,
 ) -> dict[str, Any]:
     """Format and deliver a Markdown `post` reply, optionally ACKing after verification."""
     effective_runner = runner if runner is not None else _inbox_reply._default_runner
     try:
         formatted_text, repairs = format_lark_markdown_reply(text)
-        result = reply_lark_event_inbox(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
-            text=formatted_text,
-            content_format="markdown",
-            reply_placement=reply_placement,
-            delivery_id=delivery_id,
-            execute=True,
-            runner=effective_runner,
-            source_membership_verifier=source_membership_verifier,
-            source_authority_verifier=source_authority_verifier,
-            before_send=before_send,
-            delivery_attempt_recorder=delivery_attempt_recorder,
-            short_message_limit=None,
-            finalize_reactions=finalize_reactions,
-            record_event_receipt=record_event_receipt,
-        )
+        if prior_attempt is not None:
+            result = _inbox_reply.verify_lark_inbox_reply(
+                project=project, config_path=config_path, message_id=message_id,
+                text=formatted_text, attempt=prior_attempt, delivery_id=delivery_id,
+                resume_parts=resume_parts, before_send=before_send,
+                reply_placement=reply_placement, runner=effective_runner,
+                source_membership_verifier=source_membership_verifier,
+                source_authority_verifier=source_authority_verifier,
+                finalize_reactions=finalize_reactions, record_event_receipt=record_event_receipt,
+            )
+        else:
+            result = reply_lark_event_inbox(
+                project=project,
+                config_path=config_path,
+                message_id=message_id,
+                text=formatted_text,
+                content_format="markdown",
+                reply_placement=reply_placement,
+                delivery_id=delivery_id,
+                execute=True,
+                runner=effective_runner,
+                source_membership_verifier=source_membership_verifier,
+                source_authority_verifier=source_authority_verifier,
+                before_send=before_send,
+                delivery_attempt_recorder=delivery_attempt_recorder,
+                short_message_limit=None,
+                finalize_reactions=finalize_reactions,
+                record_event_receipt=record_event_receipt,
+            )
         if repairs:
             result["rich_text_repairs"] = repairs
         reply_verified = bool(result.get("reply_verified") is True)
         if reply_verified and acknowledge:
-            ack = acknowledge_lark_event_inbox(
-                project=project,
-                config_path=config_path,
-                message_ids=[message_id],
-                execute=True,
-            )
-            result["source_acknowledged"] = bool(
-                ack.get("ok") is True
-                and (
-                    int(ack.get("new_count") or 0) >= 1
-                    or int(ack.get("already_acknowledged_count") or 0) >= 1
+            if result.get("receipt_persisted") is False:
+                return {**result, "source_acknowledged": False}
+            try:
+                ack = acknowledge_lark_event_inbox(
+                    project=project,
+                    config_path=config_path,
+                    message_ids=[message_id],
+                    execute=True,
                 )
-            )
-            result["acknowledge_receipt"] = ack
+                result["source_acknowledged"] = bool(
+                    ack.get("ok") is True
+                    and (
+                        int(ack.get("new_count") or 0) >= 1
+                        or int(ack.get("already_acknowledged_count") or 0) >= 1
+                    )
+                )
+                result["acknowledge_receipt"] = ack
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                if not fail_open:
+                    raise
+                result["source_acknowledged"] = False
+            # Provider verification survives a local ACK failure. A second
+            # delivery would repeat the answer rather than repair the ACK.
+            if not result["source_acknowledged"]:
+                return {**result, "ok": False, "status": "sent_verified_cleanup_pending",
+                        "blocker": "lark_inbox_acknowledgement_pending"}
             if finalize_reactions and not result.get("reaction_cleanup_verified"):
                 cleanup = finalize_feedback(
                     project=project,
@@ -227,7 +251,7 @@ def deliver_lark_markdown_reply(
                 )
                 cleanup_ok = bool(cleanup.get("ok") is True)
                 result["reaction_cleanup_verified"] = cleanup_ok
-                if cleanup_ok:
+                if cleanup_ok and result.get("receipt_persisted") is not False:
                     result["ok"] = True
                     result["status"] = "sent_verified"
                     result["blocker"] = None
@@ -243,56 +267,4 @@ def deliver_lark_markdown_reply(
             "error": str(exc),
             "reply_verified": False,
             "source_acknowledged": False,
-        }
-
-
-def update_lark_progress_reply(
-    *,
-    project: str | Path,
-    config_path: str | Path,
-    message_id: str,
-    text: str,
-    previous_text: str,
-    attempt: Mapping[str, Any],
-    before_send: Callable[[str], Any],
-    delivery_attempt_recorder: Callable[[Any], None],
-    reply_placement: str | None = None,
-    finalize_reactions: bool = False,
-    require_previous_text_match: bool = False,
-    source_membership_verifier: Callable[[], bool] | None = None,
-    source_authority_verifier: SourceAuthorityVerifier | None = None,
-    runner: CommandRunner | None = None,
-    fail_open: bool = False,
-) -> dict[str, Any]:
-    """Update an existing Markdown `post` progress reply in place."""
-    effective_runner = runner if runner is not None else _inbox_reply._default_runner
-    try:
-        formatted_text, repairs = format_lark_markdown_reply(text)
-        result = update_lark_inbox_reply(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
-            text=formatted_text,
-            previous_text=previous_text,
-            attempt=attempt,
-            reply_placement=reply_placement,
-            runner=effective_runner,
-            source_membership_verifier=source_membership_verifier,
-            source_authority_verifier=source_authority_verifier,
-            before_send=before_send,
-            delivery_attempt_recorder=delivery_attempt_recorder,
-            finalize_reactions=finalize_reactions,
-            require_previous_text_match=require_previous_text_match,
-        )
-        if repairs:
-            result["rich_text_repairs"] = repairs
-        return result
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        if not fail_open:
-            raise
-        return {
-            "ok": False,
-            "status": "update_error",
-            "error": str(exc),
-            "reply_verified": False,
         }

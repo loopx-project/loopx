@@ -17,8 +17,10 @@ for (const action of ['managed-handoff', 'loopx']) test(action + ' requires a lo
     return 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   };
   const received: string[] = [];
+  const historyHeaders: unknown[] = [];
   const coreUrl = new URL(await run(createServer((req, res) => {
     assert.equal(req.headers.authorization, undefined);
+    if (req.url === '/api/chat/todo/returns?offset=0') historyHeaders.push(req.headers['x-loopx-local-owner']);
     if (req.url === '/api/chat/todo/handoff') assert.equal(req.headers['x-loopx-local-owner'], '1');
     received.push(req.url!);
     res.writeHead(409).end();
@@ -61,6 +63,26 @@ for (const action of ['managed-handoff', 'loopx']) test(action + ' requires a lo
   }
   assert.equal(await read(node + preview, token), 403);
   assert.equal(await read(hub + '/api/hosts/other/proxy' + preview.slice(4), token), 403);
+  const history = '/api/loopx/api/chat/todo/returns';
+  const get = async (url: string, bearer: string) => (await fetch(url, {
+    headers: { Authorization: 'Bearer ' + bearer, 'X-LoopX-Local-Owner': '1' },
+  })).status;
+  for (const link of [reader, operator]) {
+    assert.equal(await get(hub + history + '?offset=0', link), 403);
+    assert.equal(await get(hub + history + ';view', link), 403);
+  }
+  assert.equal(await get(node + history, token), 403);
+  assert.equal(await get(hub + '/api/hosts/other/proxy' + history.slice(4), token), 403);
+  const external = await run(createHttpServer({ ...options, coreUrl: new URL('https://localhost') }));
+  assert.equal(await get(external + history, token), 403);
+  const reports = '/api/loopx/api/chat/goal-results';
+  for (const suffix of ['', '/todo_book', '/todo_book/', ';view', '/todo_book;view']) {
+    const route = reports + suffix + '?goal_id=book';
+    for (const link of [reader, operator]) assert.equal(await get(hub + route, link), 403);
+    assert.equal(await get(node + route, token), 403);
+    assert.equal(await get(hub + '/api/hosts/other/proxy' + route.slice(4), token), 403);
+    assert.equal(await get(external + route, token), 403);
+  }
   assert.equal(remote.mock.callCount(), 0);
   const bare = await run(createServer((req, res) => void proxyToCore(req, res, handoff, '', coreUrl)));
   assert.equal(await post(bare), 403);
@@ -69,5 +91,10 @@ for (const action of ['managed-handoff', 'loopx']) test(action + ' requires a lo
   assert.equal(await post(hub + '/api/loopx' + session + '/turns', operator), 409);
   assert.equal(await read(hub + preview, token), 409);
   assert.equal(await post(hub + preview, token), 409);
-  assert.deepEqual(received, [handoff, session + '/turns', '/api/chat/todo/handoff', '/api/chat/todo/handoff']);
+  assert.equal(await read(hub + history + '?offset=0', token), 409);
+  assert.equal(await read(hub + reports + '?goal_id=book', token), 409);
+  assert.equal(await read(hub + reports + '/todo_book?goal_id=book', token), 409);
+  assert.deepEqual(historyHeaders, ['1']);
+  assert.deepEqual(received, [handoff, session + '/turns', '/api/chat/todo/handoff', '/api/chat/todo/handoff',
+    '/api/chat/todo/returns?offset=0', '/api/chat/goal-results?goal_id=book', '/api/chat/goal-results/todo_book?goal_id=book']);
 });

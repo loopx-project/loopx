@@ -7,11 +7,11 @@ from pathlib import Path
 import pytest
 
 from loopx.cli import build_parser
-from loopx.cli_commands.spend_ceiling import (
+from loopx.cli_commands.spend_ceiling import handle_spend_ceiling_command
+from loopx.control_plane.quota.spend_observation import (
     _observed_for_rules,
     _observed_spend,
     _rule_bindings,
-    handle_spend_ceiling_command,
 )
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
@@ -406,9 +406,9 @@ def test_admission_reads_one_index_view_for_totals_and_settlements(
     assert rc == 0, settled
     assert settled["reservation"]["usage_visible"] is False
 
-    import loopx.cli_commands.spend_ceiling as spend_ceiling_module
+    import loopx.control_plane.quota.spend_observation as spend_observation_module
 
-    real_loader = spend_ceiling_module.load_index_snapshot
+    real_loader = spend_observation_module.load_index_snapshot
 
     def loader_that_races(index_path: Path, **kwargs: object) -> object:
         loaded = real_loader(index_path, **kwargs)  # type: ignore[arg-type]
@@ -420,12 +420,12 @@ def test_admission_reads_one_index_view_for_totals_and_settlements(
                 _run("run-lag", ago=timedelta(0), usage=_usage(input_tokens=50))) + "\n")
         return loaded
 
-    monkeypatch.setattr(spend_ceiling_module, "load_index_snapshot",
+    monkeypatch.setattr(spend_observation_module, "load_index_snapshot",
                         loader_that_races)
     rc, raced = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
     assert rc == 0, raced
     assert raced["decision"]["headroom_before"] == 30
-    monkeypatch.setattr(spend_ceiling_module, "load_index_snapshot", real_loader)
+    monkeypatch.setattr(spend_observation_module, "load_index_snapshot", real_loader)
 
     # A stable view counts the run once: the hold releases and the same 50 is
     # already inside the observed total, so a further 50 still exceeds 100.

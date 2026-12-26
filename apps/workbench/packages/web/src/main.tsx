@@ -1,3 +1,4 @@
+import './components/GoalEvidenceCard.css';
 import './storage-migration';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -19,6 +20,8 @@ import './components/goal-team.css';
 import './components/artifact-flow.css';
 import './components/goal-loop-turn.css';
 import './components/image-quote.css';
+import './components/selection-menu.css';
+import './components/goal-optimize.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();

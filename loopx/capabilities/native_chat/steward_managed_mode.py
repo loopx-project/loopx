@@ -18,10 +18,7 @@ from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
-from ...control_plane.turn_driver.command_validation import (
-    CanonicalTaskValidationUnavailable as ManagedTaskValidationUnavailable,  # noqa: F401
-    CanonicalTurnTaskValidation,
-)
+from ...control_plane.turn_driver.command_validation import CanonicalTurnTaskValidation
 from ...file_lock import exclusive_file_lock
 from ...turn_identity import MANAGED_OPERATION_ID_RE
 from .managed_worktree import missing_checkout, observed_worktree, renew_binding, verified_worktree
@@ -528,6 +525,10 @@ def require_managed_agent_session(controller: Any, session: dict[str, Any], work
         raise ValueError("the original registered Agent Session identity changed")
 
 
+class ManagedContinuationPaused(ValueError):
+    """The owner paused continuation before automatic submission acquired the lock."""
+
+
 class ManagedSessionTurn:
     """Thin local-owner entry to the existing Turn worker and task validator.
 
@@ -537,40 +538,8 @@ class ManagedSessionTurn:
     def __init__(self, controller: Any) -> None:
         self.controller, self.store = controller, controller.store
         self._core_validation: CanonicalTurnTaskValidation | None = None
-        self._manual_basis: dict[str, Any] | None = None
         self._wake_id: str | None = None
         self.validation_unavailable = False
-        self._allow_undeclared_progress = False
-
-    @property
-    def allow_undeclared_progress(self) -> bool:
-        return bool(getattr(self, "_allow_undeclared_progress", False))
-
-    @allow_undeclared_progress.setter
-    def allow_undeclared_progress(self, value: bool) -> None:
-        self._allow_undeclared_progress = bool(value)
-        core = getattr(self, "_core_validation", None)
-        if core is not None:
-            core.allow_undeclared_progress = self._allow_undeclared_progress
-
-    @property
-    def validation_basis(self) -> dict[str, Any] | None:
-        core = getattr(self, "_core_validation", None)
-        if core is not None:
-            return core.validation_basis
-        return getattr(self, "_manual_basis", None)
-
-    @validation_basis.setter
-    def validation_basis(self, value: dict[str, Any] | None) -> None:
-        self._manual_basis = value
-        core = getattr(self, "_core_validation", None)
-        if core is not None:
-            core.validation_basis = value
-
-    @property
-    def task_validator(self) -> Any:
-        core = getattr(self, "_core_validation", None)
-        return core.task_validator if core is not None else None
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
@@ -599,7 +568,6 @@ class ManagedSessionTurn:
               continuation_retry: dict[str, Any] | None = None, maintain_worktree: bool = False) -> dict[str, Any]:
         from .conversation_bindings import ChatConversationBindings
         from .steward_commands import native_goal_source
-        from .steward_turn import StewardTurnHost
         if self.controller.closed.is_set():
             raise ValueError("the original Chat host is stopped")
         actor = request["actor"]
@@ -654,6 +622,16 @@ class ManagedSessionTurn:
                     report["workspace_contract"] = build_delivery_workspace_causality(task)
             else:
                 checkout, renewal = verified_worktree(self.store, session or {})
+        steward_recovery_basis: dict[str, Any] = {}
+        if request.get("work_kind") in ("report", "monitor"):
+            from .steward_turn import StewardTurnHost
+
+            steward_host = StewardTurnHost(self.controller)
+            if request.get("work_kind") == "report":
+                steward_recovery_basis.update(steward_host.report_quota_basis(request))
+                steward_recovery_basis.update(steward_host.report_timeout_basis(request))
+            elif request.get("work_kind") == "monitor":
+                steward_recovery_basis.update(steward_host.monitor_restart_basis(request))
         result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
@@ -666,9 +644,7 @@ class ManagedSessionTurn:
             **({"report_settlement_recovery": settlement_recovery} if settlement_recovery is not None else {}),
             **({"report_frozen_contract_recovery": frozen_contract_recovery} if frozen_contract_recovery is not None else {}),
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
-            **StewardTurnHost(self.controller).report_quota_basis(request),
-            **StewardTurnHost(self.controller).report_timeout_basis(request),
-            **StewardTurnHost(self.controller).monitor_restart_basis(request),
+            **steward_recovery_basis,
             "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
 
         if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
@@ -840,6 +816,8 @@ class ManagedSessionTurn:
             from .managed_goal_continuation import record_check
             clear_steward_monitor_check_hints(self.controller, session_id)
             record_check(self.controller, session_id, "checking" if continue_goal else "paused")
+        if continue_goal and callable(notify := getattr(self.controller, "_steward_monitor_pump_notify", None)):
+            notify()
         return {
             "ok": True,
             "session_id": session_id,
@@ -1010,6 +988,7 @@ class ManagedSessionTurn:
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
                _idle_delegation: dict[str, str] | None = None,
+               _held_frontier_bypass: dict[str, str] | None = None,
                _material_review_page_ref: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
@@ -1025,13 +1004,18 @@ class ManagedSessionTurn:
             if _automatic:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
-                    raise ValueError("the original managed Session is unavailable for automatic continuation")
+                    refusal = ManagedContinuationPaused if row and row.get("continue_goal") is False else ValueError
+                    raise refusal("the original managed Session is unavailable for automatic continuation")
                 if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
                     raise ValueError("the managed conversation advanced during admission")
                 if _idle_delegation is not None:
                     if todo_id or not operation_id.startswith("replan."):
                         raise ValueError("intake requires an unbound review")
                     request["idle_delegation"] = _idle_delegation
+                if _held_frontier_bypass is not None:
+                    if todo_id or not operation_id.startswith("replan."):
+                        raise ValueError("held frontier bypass requires an unbound review")
+                    request["held_frontier_bypass"] = _held_frontier_bypass
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:
@@ -1242,7 +1226,6 @@ class ManagedSessionTurn:
                 agent_id=actor["agent_id"],
                 workspace=workspace,
             )
-            self._core_validation.allow_undeclared_progress = self._allow_undeclared_progress
         return self._core_validation
 
     def _validation_source(
@@ -1251,7 +1234,7 @@ class ManagedSessionTurn:
         return self._core_task_validation(request).read_source(todo_id, allow_observation=allow_observation)
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
-                           _checked_work_identity: dict[str, str] | None = None) -> None:
+                           _checked_work_identity: dict[str, str] | None = None) -> CanonicalTurnTaskValidation:
         core = self._core_task_validation(request)
         core.prepare(
             native_request,
@@ -1259,22 +1242,7 @@ class ManagedSessionTurn:
             checked_work_identity=_checked_work_identity,
             disallow_unscheduled_cadence=request.get("work_kind") != "scheduled_task",
         )
-
-    @property
-    def observing_undeclared_task(self) -> bool:
-        basis = self.validation_basis
-        return bool(basis and basis["plan"].get("reason") == "no_declaration")
-
-    def recheck_observation(self, request: dict[str, Any]) -> None:
-        basis = self.validation_basis
-        if basis is None:
-            raise ValueError("the observed original task or its acceptance changed")
-        fresh = self._validation_source(request, basis["todo_id"], allow_observation=True)
-        CanonicalTurnTaskValidation.verify_observation_basis(
-            basis,
-            fresh,
-            allow_undeclared_progress=self.allow_undeclared_progress,
-        )
+        return core
 
     def validator(
         self, request: dict[str, Any], *, turn_id: str,

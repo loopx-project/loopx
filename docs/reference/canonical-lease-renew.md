@@ -484,6 +484,34 @@ keeps its explicit replacement behavior.
 硬租约已释放时可走下面的空闲流程，也可另获执行权再预览。保存后另行确认转交。
 省略草稿编号的原有准备命令仍可替换备注。
 
+When a task links Explore questions, the owner's full local inspection can
+include `evidence_review`. Before an agreed handoff, check the saved Todo's
+`explore_result_node_refs`. Adding a link after preparation changes the task
+facts. Review the new revision before preparing again. Keep the relevant
+question, original finding and both trial references in `source_refs`.
+Cite a finding recorded with `explore finding` at settlement without
+submitting the same attachment again.
+
+A `current` note can still predate newer results for the same question.
+If Explore is available, the receiving owner can use
+`loopx explore turn-context` with the same Goal and Todo, their own Agent
+and `--result-node` for the linked question. Find the original `finding_id`.
+Follow `result_page.next_command` as needed, restarting if the revision
+changes. Compare both the trial basis and result in `evidence_refs`. Two
+trials can share a failure. Leave missing or ambiguous matches unverified.
+Inspection reads no graph and grants no execution rights.
+
+已有 Explore 关联时，负责人可在本地完整检查中看到核对提示。约定交接后，
+先确认问题已写入任务的 `explore_result_node_refs`。准备后再增加关联会改变
+任务依据，需要复核新版本。用 `source_refs` 保留问题、原发现、试用依据和结果
+引用。结算时引用已记录的发现，避免再次提交同一附件。
+
+交接说明仍有效时，同一问题也可能有新结果。若 Explore 可用，接手的负责人
+可用自己的身份在原 Goal 和任务下按 `--result-node` 查询，找回原发现并核对
+后续记录。按返回的命令翻页，版本变化时重新读取。不同试用可能有相同的失败
+结果，需同时核对试用依据和结果。缺失或有歧义时保留未核实状态。检查本身
+不读取探索图，也不授予执行权。
+
 ### Prepare one idle task
 
 For an open hard-lease task still assigned to you, use the original workspace.

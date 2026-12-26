@@ -10,32 +10,58 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from contextlib import ExitStack
+from importlib import import_module
 import importlib.metadata
 import json
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
-from .turn_host_adapter import (
-    build_result,
-    build_sdk_config as build_sdk_config,
-    normalize_runner_outcome,
-    parse_model_json,
-    render_prompt,
-    extract_turn_authority,
-    terminal_error_reason,
-    terminal_output_budget_state,
-)
-from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from ...control_plane.runtime.node_probe import resolve_node_executable
-from ...control_plane.turn_driver import managed_operation_host as operations
-from ...control_plane.turn_driver.operation_requests import operation_request_source, request_reference_instruction
-from ...control_plane.turn_driver.codex_sessions import _lineage, select_managed_operation_session
-from ..dsh_executor import valid_dsh_operation_token_limit
-from .operation_connection import DshOperationConnection
-from ...control_plane.turn_driver.host_candidate import assert_turn_host_request_version
-from ...control_plane.turn_driver.host_failure import BuiltInHostError
+if TYPE_CHECKING:
+    from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from .operation_connection import DshOperationConnection
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "build_result": ("loopx.hosts.dsh.turn_host_adapter", "build_result"),
+    "build_sdk_config": ("loopx.hosts.dsh.turn_host_adapter", "build_sdk_config"),
+    "normalize_runner_outcome": ("loopx.hosts.dsh.turn_host_adapter", "normalize_runner_outcome"),
+    "parse_model_json": ("loopx.hosts.dsh.turn_host_adapter", "parse_model_json"),
+    "render_prompt": ("loopx.hosts.dsh.turn_host_adapter", "render_prompt"),
+    "extract_turn_authority": ("loopx.hosts.dsh.turn_host_adapter", "extract_turn_authority"),
+    "terminal_error_reason": ("loopx.hosts.dsh.turn_host_adapter", "terminal_error_reason"),
+    "terminal_output_budget_state": ("loopx.hosts.dsh.turn_host_adapter", "terminal_output_budget_state"),
+    "FirstPartyHostGoalAdmission": ("loopx.control_plane.goals.first_party_host_admission", "FirstPartyHostGoalAdmission"),
+    "resolve_node_executable": ("loopx.control_plane.runtime.node_probe", "resolve_node_executable"),
+    "operations": ("loopx.control_plane.turn_driver.managed_operation_host", None),
+    "operation_request_source": ("loopx.control_plane.turn_driver.operation_requests", "operation_request_source"),
+    "request_reference_instruction": ("loopx.control_plane.turn_driver.operation_requests", "request_reference_instruction"),
+    "_lineage": ("loopx.control_plane.turn_driver.codex_sessions", "_lineage"),
+    "select_managed_operation_session": ("loopx.control_plane.turn_driver.codex_sessions", "select_managed_operation_session"),
+    "valid_dsh_operation_token_limit": ("loopx.hosts.dsh_executor", "valid_dsh_operation_token_limit"),
+    "DshOperationConnection": ("loopx.hosts.dsh.operation_connection", "DshOperationConnection"),
+    "assert_turn_host_request_version": ("loopx.control_plane.turn_driver.host_candidate", "assert_turn_host_request_version"),
+    "BuiltInHostError": ("loopx.control_plane.turn_driver.host_failure", "BuiltInHostError"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = import_module(module_name)
+    return module if attr_name is None else getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 DSH_OPERATION_TRANSPORT = "dsh-native-operation-tools-v0"
 
@@ -59,7 +85,7 @@ def _sdk_runtime_pin(
             or modules.name != "node_modules"
         ):
             raise ValueError("explicit DSH operation runtime is not qualified")
-        executable = resolve_node_executable()
+        executable = _resolve("resolve_node_executable")()
         if executable is None:
             raise ValueError("explicit DSH operation runtime requires Node")
         node = Path(executable).resolve(strict=True)
@@ -182,8 +208,9 @@ def _run_dsh_operation_host(
     owner: NativeDshOperationHost,
 ) -> dict[str, Any]:
     """One owned SDK run; final prose cannot create an operation outcome."""
-    assert_turn_host_request_version(request)
-    authority = extract_turn_authority(request, include_session_lineage=True)
+    ops = _resolve("operations")
+    _resolve("assert_turn_host_request_version")(request)
+    authority = _resolve("extract_turn_authority")(request, include_session_lineage=True)
     if not all(
         isinstance(value, str) and value
         for value in (provider, model, reasoning_effort)
@@ -191,15 +218,15 @@ def _run_dsh_operation_host(
         raise ValueError("an explicit DSH operation profile is required")
     if (
         type(max_tokens) is not int
-        or not valid_dsh_operation_token_limit(max_tokens)
+        or not _resolve("valid_dsh_operation_token_limit")(max_tokens)
         or not 0 < timeout_seconds <= 600
     ):
         raise ValueError("DSH operation run requires bounded token and time budgets")
-    lineage = _lineage(request, checked_lineage=(authority["_session_lineage"]
-                       if "work_contract" in request else None))
+    lineage = _resolve("_lineage")(request, checked_lineage=(authority["_session_lineage"]
+                                   if "work_contract" in request else None))
     module = operation_module.resolve(strict=True)
     patch = cordis.resolve(strict=True) if cordis else None
-    request_source = operation_request_source(operation_request_file, operation_request_sha256)
+    request_source = _resolve("operation_request_source")(operation_request_file, operation_request_sha256)
     runtime_pin, explicit_launch = _sdk_runtime_pin(runtime_bin)
     profile: dict[str, Any] = {
         "transport": DSH_OPERATION_TRANSPORT,
@@ -232,7 +259,7 @@ def _run_dsh_operation_host(
     profile_digest = hashlib.sha256(
         json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    selection = select_managed_operation_session(
+    selection = _resolve("select_managed_operation_session")(
         runtime_root, request=request, lineage=lineage, host="dsh",
         transport=DSH_OPERATION_TRANSPORT, profile_digest=profile_digest, model=model,
         reasoning_effort=reasoning_effort, goal_admission=goal_admission,
@@ -246,10 +273,10 @@ def _run_dsh_operation_host(
     session_id = binding["session_id"] if binding else "loopx-dsh-" + uuid.uuid4().hex
     if owner.session_id is not None and owner.session_id != session_id:
         raise ValueError("an owned DSH connection cannot switch session identity")
-    route = operations.operation_executor_route(
+    route = ops.operation_executor_route(
         lineage, host="dsh", session_id=session_id, profile_digest=profile_digest,
     )
-    operations.require_confirmed_operation_resume(
+    ops.require_confirmed_operation_resume(
         runtime_root=runtime_root, registry_path=registry_path, request=request,
         lineage=lineage, binding=binding, host="dsh", profile_digest=profile_digest,
         model=model, reasoning_effort=reasoning_effort,
@@ -258,7 +285,7 @@ def _run_dsh_operation_host(
     continuations: list[dict[str, Any]] = []
 
     def native_start(host_turn_id: str) -> None:
-        operations.record_operation_start(
+        ops.record_operation_start(
             runtime_root=runtime_root, registry_path=registry_path,
             continuations=continuations, route=route, model=model,
             reasoning_effort=reasoning_effort, host_turn_id=host_turn_id,
@@ -273,7 +300,7 @@ def _run_dsh_operation_host(
     owner.on_start = native_start
     if owner.connection is None:
         connection = owner.resources.enter_context(
-            DshOperationConnection(
+            _resolve("DshOperationConnection")(
                 session_id,
                 native_profile,
                 on_start=lambda turn: owner.native_start(turn),
@@ -282,7 +309,7 @@ def _run_dsh_operation_host(
         owner.connection = connection
         owner.session_id = session_id
         owned_patch = _write_owned_operation_patch(module, connection.path)
-        config = build_sdk_config(
+        config = _resolve("build_sdk_config")(
             provider=provider,
             model=model,
             reasoning_effort=reasoning_effort,
@@ -313,7 +340,7 @@ def _run_dsh_operation_host(
     process = getattr(harness.client, "_proc", None)
     if process is None or process.poll() is not None:
         raise ValueError("SDK owned process handle is unavailable")
-    handler = operations.operation_tool_handler(
+    handler = ops.operation_tool_handler(
         runtime_root=runtime_root,
         registry_path=registry_path,
         lineage=lineage,
@@ -331,7 +358,7 @@ def _run_dsh_operation_host(
 
     selection.store(session_id)
     owner.handler = handler
-    continuations.extend(operations.operation_continuations(
+    continuations.extend(ops.operation_continuations(
         runtime_root=runtime_root, registry_path=registry_path, lineage=lineage,
         route=route, goal_ref=request.get("goal_ref"),
     ))
@@ -341,7 +368,7 @@ def _run_dsh_operation_host(
         if on_notification is not None:
             on_notification(notification)
 
-    prompt = render_prompt(authority) + (
+    prompt = _resolve("render_prompt")(authority) + (
         "\nUse loopx_operation for context/pending/prepare/inspect/consume/report. "
         "Prepare creates only a canonical proposal and may run before human confirmation. "
         "Only first successful consume with execution_allowed=true permits the exact domain effect. "
@@ -349,27 +376,27 @@ def _run_dsh_operation_host(
         "Final prose is not an operation outcome. Do not invent missing terms.\n"
         "Canonical locators for this binding: "
         + json.dumps(continuations, sort_keys=True)
-        + request_reference_instruction(request_source is not None)
+        + _resolve("request_reference_instruction")(request_source is not None)
     )
     timer = threading.Timer(timeout_seconds, owner.close)
     timer.daemon = True
     timer.start()
     try:
-        outcome = normalize_runner_outcome(
+        outcome = _resolve("normalize_runner_outcome")(
             harness.run(prompt, session_id=session_id, on_notification=observe)
         )
     finally:
         timer.cancel()
     if (
-        terminal_error_reason(outcome) is not None
-        or terminal_output_budget_state(outcome) is not None
+        _resolve("terminal_error_reason")(outcome) is not None
+        or _resolve("terminal_output_budget_state")(outcome) is not None
     ):
-        raise BuiltInHostError(
+        raise _resolve("BuiltInHostError")(
             "dsh_operation_native_turn_failed",
             failure_kind="unknown",
             recovery_kind="resume_session",
         )
-    return build_result(request, parse_model_json(outcome["final_response"]))
+    return _resolve("build_result")(request, _resolve("parse_model_json")(outcome["final_response"]))
 
 
 class NativeDshOperationHost:

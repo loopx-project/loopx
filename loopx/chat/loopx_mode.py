@@ -1356,11 +1356,23 @@ class DelegationWakeService:
         self.goal_context = goal_context
         self.interval = interval
         self.stop = threading.Event()
+        self._wake_cond = threading.Condition()
+        self._wake_requested = False
         self.thread = threading.Thread(
             target=self.run, daemon=True, name="loopx-delegation-wakes"
         )
 
+    def notify(self) -> None:
+        """Request one immediate pump tick without bypassing admission or failure deadlines."""
+        with self._wake_cond:
+            self._wake_requested = True
+            self._wake_cond.notify_all()
+
     def start(self) -> DelegationWakeService:
+        try:
+            setattr(self.controller, "_steward_monitor_pump_notify", self.notify)
+        except (AttributeError, TypeError):
+            pass
         self.thread.start()
         return self
 
@@ -1379,8 +1391,18 @@ class DelegationWakeService:
                 pump_steward_monitors(self.controller, cancelled=self.stop.is_set)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 _LOG.warning("Native steward monitor unavailable; original work retained")
-            self.stop.wait(self.interval)
+            with self._wake_cond:
+                if not self.stop.is_set() and not self._wake_requested:
+                    self._wake_cond.wait(self.interval)
+                self._wake_requested = False
 
     def close(self) -> None:
-        self.stop.set()
+        if getattr(self.controller, "_steward_monitor_pump_notify", None) == self.notify:
+            try:
+                setattr(self.controller, "_steward_monitor_pump_notify", None)
+            except (AttributeError, TypeError):
+                pass
+        with self._wake_cond:
+            self.stop.set()
+            self._wake_cond.notify_all()
         self.thread.join(timeout=3)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from copy import deepcopy
+from functools import cached_property
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -70,7 +71,7 @@ READ_TOOL = {
             "host_surface": {"type": "string", "minLength": 1,
                              "description": "Agent_route only: optionally narrow to an observed binding's exact host surface. This does not select another machine or grant delivery."},
             "todo_id": {"type": "string", "minLength": 1,
-                        "description": "Todos only, with goal_id: read one exact record including its complete permitted text. Recover content_truncated excerpts; a completed record does not authorize new work."},
+                        "description": "With goal_id in todos, recover complete permitted text for content_truncated. Completion grants no new work. In owner handoffs with goal_id, find explicitly linked requests."},
             "query": {"type": "string", "maxLength": 200, "description": "Agents: match identity/responsibility, not Goal requirements. Todos: search permitted full task text before paging; requires goal_id and the discovered source_id. Omit to browse."},
             "request_id": {
                 "type": "string",
@@ -621,8 +622,8 @@ def rejected_read_arguments(arguments: dict[str, Any]) -> list[str]:
             if name in arguments:
                 rejected.append(f"{name}:not_for_view_agent_route")
     if "todo_id" in arguments:
-        if view != "todos":
-            rejected.append("todo_id:only_for_view_todos")
+        if view not in {"todos", "handoffs"}:
+            rejected.append("todo_id:only_for_view_todos_or_handoffs")
         elif not isinstance(arguments["todo_id"], str) or not arguments["todo_id"]:
             rejected.append("todo_id:must_be_a_nonempty_string")
         elif not arguments.get("goal_id"):
@@ -953,7 +954,7 @@ class ManagerInspection:
     def __init__(
         self,
         *,
-        context: dict[str, Any],
+        context: dict[str, Any] | Callable[[], dict[str, Any]],
         registry_path: Path,
         runtime_root: Path,
         owner_scope: bool,
@@ -967,7 +968,7 @@ class ManagerInspection:
         discovery_scope: Callable[[], list[str] | None] | None = None,
         delegation_authority: Callable[[], dict] | None = None,
     ) -> None:
-        self.context = context
+        self._context = context
         self.registry_path = registry_path
         self.runtime_root = runtime_root
         self.owner_scope = owner_scope
@@ -983,6 +984,11 @@ class ManagerInspection:
         # An explicit report read freezes one bounded source in this original
         # Turn's reader. No durable shadow history or cross-session cache.
         self._report_snapshot = None
+
+    @cached_property
+    def context(self) -> dict[str, Any]:
+        """Resolve deferred directories only inside the authorized Turn reader."""
+        return self._context() if callable(self._context) else self._context
 
     def sources(self) -> list[dict[str, Any]]:
         if self.context.get("scope") == "owner_goal":
@@ -1388,6 +1394,7 @@ class ManagerInspection:
                     owner_scope=self.owner_scope,
                     channel_id=self.channel_id,
                     request_id=arguments.get("request_id"),
+                    related_todo_id=arguments.get("todo_id"),
                     offset=offset,
                     limit=limit,
                 )

@@ -132,16 +132,6 @@ export function resolveGoalDetailsSection(opts: {
   return goalFocusMatches(opts) ? (opts.focus?.section ?? null) : null;
 }
 
-/** Explicit report deep links apply only to the matched host, conversation, and Goal. */
-export function resolveGoalDetailsReportId(opts: {
-  threadId: string;
-  goalId: string;
-  focus: GoalDetailFocusState | null;
-  focusMatchesHost?: boolean;
-}): string | null {
-  return goalFocusMatches(opts) ? (opts.focus?.reportId ?? null) : null;
-}
-
 /** Explicit Goal navigation overrides a prior remembered collapse once, while allowing later manual collapses. */
 export function resolveGoalDetailsExpanded(opts: {
   threadId: string;

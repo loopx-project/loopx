@@ -34,6 +34,7 @@ from ..attached_session import (
 from ..capabilities.manager_context.chat_history import StewardPageChanged
 from ..capabilities.manager_runtime import manager_runtime_session_fields
 from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
+from ..capabilities.native_chat.startup_timing import slow_startup
 from ..capabilities.native_chat.conversation_binding_contracts import ProjectStewardPage
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter,
@@ -48,7 +49,7 @@ from ..capabilities.native_chat.model_settings import (
 )
 from ..capabilities.native_chat.rollover_history import rollover_history
 from ..capabilities.native_chat.turn_release import guard_control, guard_submission, session_owner
-from ..capabilities.native_chat.steward_managed_mode import (
+from ..managed_runtime import (
     MANAGED_SESSION_EXECUTOR_HOSTS,
     prepare_managed_session_route,
     require_managed_agent_session,
@@ -87,6 +88,7 @@ from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
+    from ..hosts.oar_client import OarHostError
     from ..attached_session import ManagedSessionGoalCommit
     from ..control_plane.collaboration.action_store import ChatActionStore
     from .runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
@@ -108,14 +110,18 @@ OAR_RESUME_CWD_HANDOFF_ACTION = (
 )
 
 
-def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
-    """Return ``(is_resume_cwd_failure, typed_reason)`` from the exception chain."""
+def _oar_host_failure(error: BaseException) -> OarHostError | None:
     from ..hosts.oar_client import OarHostError
 
     # OarChatAdapter preserves the host exception with "raise ... from".
     # Other providers and unrelated exceptions cannot opt into thread reset.
     host = error if isinstance(error, OarHostError) else error.__cause__
-    if not isinstance(host, OarHostError) or host.code not in RESUME_CWD_ERROR_CODES:
+    return host if isinstance(host, OarHostError) else None
+
+
+def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
+    host = _oar_host_failure(error)
+    if host is None or host.code not in RESUME_CWD_ERROR_CODES:
         return False, None
     reason = host.resume_cwd_reason
     if host.code == "oar_resume_cwd_unverified":
@@ -172,6 +178,7 @@ def _can_recover_empty_oar_resume(
                 return False
         return has_prior_upstream_activity(
             controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id, handoff_at=handoff_at,
+            controller=controller, session=saved,
         ) is False
     except Exception:  # noqa: BLE001 - unreadable history cannot authorize a reset.
         return False
@@ -296,7 +303,7 @@ def read_exact_original_session(
     requested_effort: str | None = None,
 ) -> dict[str, Any] | None:
     """Read one exact opening under the caller's existing Session opening lock."""
-    from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
+    from ..managed_runtime import require_managed_agent_session
     from .store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
     from ..control_plane.collaboration import conversation_scope
 
@@ -763,6 +770,7 @@ class ChatSessionLifecycleMixin:
                 from .oar_chat_adapter import OarChatAdapter
 
                 return OarChatAdapter.start(
+                    idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                     runtime_id="claude",
                     display_name="Claude Code",
                     work_dir=work_dir,
@@ -774,6 +782,7 @@ class ChatSessionLifecycleMixin:
                     permission_mode="unrestricted_explicit",
                 )
             return ClaudeCodeAdapter.start(
+                idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                 claude_bin=self.claude_bin, work_dir=work_dir, resume_thread_id=resume_thread_id, tool_scope="read_only",
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None)
@@ -791,7 +800,7 @@ class ChatSessionLifecycleMixin:
                 objective=self._session_objective(
                     goal_id=goal_id, objective=objective, project_coordination=project_coordination and not execution_mode),
                 work_dir=work_dir, provider=str(profile["provider"]), model=model, reasoning_effort=reasoning_effort,
-                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 900.0,
+                timeout_sec=self.hard_timeout_sec, idle_timeout_sec=self.idle_timeout_sec,
                 # The adapter replays visible history when opening a fresh native session.
                 history=list(history or []), credential=_runtime.operator_credential_pair(self))
         if agent_id in {"anthropic-api", "openai-api"}:
@@ -846,6 +855,7 @@ class ChatSessionLifecycleMixin:
                     **oar_config,
                 }
             return OarChatAdapter.start(
+                idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                 runtime_id=oar_spec["runtime_id"],
                 display_name=oar_spec["display_name"],
                 work_dir=work_dir,
@@ -1109,7 +1119,7 @@ class ChatSessionLifecycleMixin:
             initial_worktree = None
             adapter_dir = work_dir
             if unrestricted and if_no_managed_session is not None:
-                from ..capabilities.native_chat.managed_worktree import initial_executor_worktree
+                from ..managed_runtime import initial_executor_worktree
 
                 initial_checkout = initial_executor_worktree(self, selected_scope, agent_id)
                 if initial_checkout:
@@ -1158,7 +1168,7 @@ class ChatSessionLifecycleMixin:
                 if (initial_worktree and session_id and isinstance(adapter, OarChatAdapter)
                         and adapter.work_dir == adapter_dir):
                     if adapter.close_session_confirmed():
-                        from ..capabilities.native_chat.managed_worktree import rollback_unpublished_worktree
+                        from ..managed_runtime import rollback_unpublished_worktree
 
                         rollback_unpublished_worktree(self.store, selected_scope, session_id, initial_worktree)
                 else:
@@ -1194,6 +1204,7 @@ class ChatSessionLifecycleMixin:
         with self._session_adapter_lock(session_id):
             return self._ensure_adapter_locked(session, work_dir=work_dir, objective=objective)
 
+    @slow_startup("adapter_prepare")
     def _ensure_adapter_locked(
         self,
         session: dict[str, Any],
@@ -1228,7 +1239,7 @@ class ChatSessionLifecycleMixin:
         from .steward_uploads import local_owner_steward
         local_steward = local_owner_steward(session)
         if session.get("managed_agent_id") and session.get("managed_worktree"):
-            from ..capabilities.native_chat.managed_worktree import missing_checkout, observed_worktree
+            from ..managed_runtime import missing_checkout, observed_worktree
 
             if accepted_turn_id and missing_checkout(self.store, session):
                 accepted = self.store.load_turn(session_id, accepted_turn_id) or {}
@@ -1374,13 +1385,9 @@ class ChatSessionLifecycleMixin:
         refresh_oar_model = resume_trusted_steward_oar and model_allocation is not None and not quota_route
         last_model = session.get("agent_model_id")
         requested_model = last_model
-        if refresh_oar_model:
-            # The last observed model is not a session pin.
+        if refresh_oar_model or resume_unrestricted_oar:
+            # A previous observation is not a selection to reapply on resume.
             requested_model = session.get("requested_agent_model_id")
-        elif resume_unrestricted_oar:
-            # A previous handshake may have recorded a provider fallback.
-            # Restore an explicit choice before considering the last observation.
-            requested_model = session.get("requested_agent_model_id") or last_model
         elif session["agent_id"] == "codex":
             # Codex resolves trusted project defaults on resume. Older private
             # project Sessions recorded an observed model without a model choice.
@@ -1583,7 +1590,18 @@ class ChatSessionLifecycleMixin:
                         "project_context_migration": legacy_project_context, "manager_profile_changed": manager_profile_changed,
                         "settings_changed": settings_changed, "executor_reallocated": model_allocation is not None,
                         "isolated_answer_review": answer_fallback})
+            from .oar_chat_adapter import OarChatAdapter, should_rotate_bloated_agy_oar_thread
+
             oar_worktree_rotated = False
+            oar_bloat_rotated = bool(
+                resume_unrestricted_oar
+                and should_rotate_bloated_agy_oar_thread(
+                    self,
+                    session=session,
+                    selected_agent=str(selected_agent),
+                    native_resume=native_resume,
+                )
+            )
             recovered_empty_oar_resume = False
             start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
@@ -1617,10 +1635,8 @@ class ChatSessionLifecycleMixin:
             def start_adapter(resume_thread_id: str | None) -> ChatRuntimeAdapter:
                 return self._start_adapter(**start_kwargs, resume_thread_id=resume_thread_id)
 
-            from .oar_chat_adapter import OarChatAdapter
-
             try:
-                adapter = start_adapter(native_resume)
+                adapter = start_adapter(None if oar_bloat_rotated else native_resume)
             except Exception as exc:
                 is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
 
@@ -1655,17 +1671,17 @@ class ChatSessionLifecycleMixin:
                         and model_allocation.get("configured_model")):
                     expected_model = (agent_config or {}).get("model") or model_allocation["model"]
                 expected_effort = session.get("requested_agent_reasoning_effort") if verify_selection else None
+                # Check the ID returned by the handshake. Recovery and relocation
+                # can explicitly start a fresh thread above.
+                if (native_resume and (resume_unrestricted_oar or refresh_oar_model)
+                        and not recovered_empty_oar_resume and not oar_worktree_rotated and not oar_bloat_rotated
+                        and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
+                    raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
+                                              error_code="unsupported_configuration", gate=None)
                 if refresh_oar_model:
-                    if (native_resume and not recovered_empty_oar_resume
-                            and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
-                        raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
-                                                  error_code="unsupported_configuration", gate=None)
                     expected_model = (agent_config or {}).get("model")
                     expected_effort = (agent_config or {}).get("reasoning_effort")
                 observed_settings = self._observed_model_settings(adapter, expected_effort, expected_model)
-                if resume_unrestricted_oar and not expected_model and isinstance(adapter, OarChatAdapter):
-                    # The last observation was a handshake hint, not a session pin.
-                    adapter.requested_model = None
                 if session.get("upstream_mode") == CODEX_GOAL_CHAT_MODE:
                     if not isinstance(adapter, CodexAppServerAdapter):
                         raise CodexChatAgentError("Native Goal continuation requires a Codex adapter.",
@@ -1689,7 +1705,11 @@ class ChatSessionLifecycleMixin:
             if preserve_error:
                 raise
             is_resume_cwd, _reason = _oar_resume_cwd_failure(exc)
-            if is_resume_cwd:
+            host = _oar_host_failure(exc)
+            if host is not None and host.code == "oar_model_confirmation_failed":
+                message = "The executor could not confirm the requested model or reasoning effort. No prompt was sent."
+                gate = {"kind": "host_tool_gate", "summary": message, "next_action": "Retry this conversation."}
+            elif is_resume_cwd:
                 message = OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE
                 gate = {
                     "kind": "host_tool_gate",
@@ -1773,12 +1793,12 @@ class ChatSessionLifecycleMixin:
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
                 elif (conversation_scope(session)["kind"] == "owner_goal"
-                      and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE) or recovery_changes:
+                      and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE) or recovery_changes or oar_bloat_rotated:
                     goal_changes: dict[str, Any] = {}
                     if (conversation_scope(session)["kind"] == "owner_goal"
                             and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE):
                         goal_changes["coordination_context_version"] = PROJECT_CONTEXT_VERSION
-                    if oar_worktree_rotated:
+                    if oar_worktree_rotated or oar_bloat_rotated:
                         rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
                         if rotated:
                             goal_changes.update(rotated, last_error_code=None)

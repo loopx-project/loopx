@@ -312,6 +312,67 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal(((await executeTodoContinuation(f.store, adopt)).adoption as JsonObject).status, "replayed");
   });
 
+  test(`${provider}: linked evidence review follows the private inspection step, never the transfer`, async t => {
+    const f = await fixture(t, provider);
+    const source = {...f.base, action: "inspect", lease_proof: f.sourceProof};
+    const inspect = (extra: JsonObject = {}) => executeTodoContinuation(f.store, {...source, ...extra});
+    const node = "question_original";
+    const plain = "Check the trial. Source refs and Explore in prose are not task links.";
+    await patch(f.store, f.base.todo_id, {note: plain, explore_result_node_refs: []});
+    assert.equal((await inspect()).evidence_review, undefined);
+    assert.equal((await inspect({draft: true})).evidence_review, undefined);
+
+    await patch(f.store, f.base.todo_id, {explore_result_node_refs: [node]});
+    const before = await loaded(f.store);
+    const initial = await inspect();
+    const draft = await inspect({draft: true});
+    assert.equal((initial.preview as JsonObject).next_action, "prepare_if_agreed");
+    assert.match(String(initial.evidence_review), /before.*prepar/i);
+    assert.match(String(initial.evidence_review), /explore_result_node_refs/);
+    assert.match(String(initial.evidence_review), /settlement/i);
+    assert.equal(draft.evidence_review, initial.evidence_review);
+    assert.deepEqual((draft.draft as JsonObject).context, {work_summary: plain});
+    assert.equal((await executeTodoContinuation(f.store, {...f.base, action: "inspect"})).evidence_review, undefined);
+    assert.equal((await inspect({target_agent_id: "agent-b"})).evidence_review, undefined);
+    assert.deepEqual(await loaded(f.store), before);
+
+    const prepared = await executeTodoContinuation(f.store, {...f.prepare,
+      expected_provider_revision: before.provider_revision, context: {work_summary: plain, source_refs: [node]}});
+    assert.equal(prepared.ok, true);
+    assert.equal(prepared.evidence_review, undefined);
+    assert.equal((await inspect()).evidence_review, undefined);
+    assert.equal((await f.inspect()).evidence_review, undefined);
+    assert.equal((await f.transfer()).status, "applied");
+    const transferred = await loaded(f.store);
+    const ready = await f.inspect();
+    assert.equal(ready.note_state, "current");
+    assert.equal(ready.can_adopt, true);
+    assert.equal((ready.preview as JsonObject).next_action, "review_adoption");
+    assert.deepEqual((ready.digest as JsonObject).source_refs, [node]);
+    assert.match(String(ready.evidence_review), /explore turn-context.*--result-node/);
+    assert.match(String(ready.evidence_review), /finding_id/);
+    assert.match(String(ready.evidence_review), /evidence_refs.*trial basis.*result/);
+    assert.doesNotMatch(JSON.stringify(ready.preview), /evidence_review|question_original|turn-context/);
+    assert.equal((await executeTodoContinuation(f.store,
+      {...f.receiver, action: "inspect", artifacts: ["missing"]})).evidence_review, undefined);
+    assert.deepEqual(await loaded(f.store), transferred);
+    const {registry} = await handoffCli(f);
+    const {stdout} = await executeFile(PYTHON, ["-m", "loopx.cli", "--registry", registry,
+      "--runtime-root", f.root, "handoff", "inspect", "--format", "digest", "--goal-id", "goal-a",
+      "--todo-id", f.base.todo_id, "--agent-id", "agent-b", "--session-id", "receiver",
+      "--workspace", f.root, "--task-lease-idempotency-key", f.receiverProof.idempotency_key,
+      "--task-lease-expected-version", String(f.receiverProof.expected_version)],
+      {env: {...process.env, PYTHONPATH: process.cwd()}, timeout: 60000});
+    assert.ok(stdout.includes(String(ready.evidence_review)));
+    assert.ok(stdout.includes(String(ready.next_step)));
+
+    await patch(f.store, f.base.todo_id, {explore_result_node_refs: [node, "question_added"]});
+    const stale = await f.inspect();
+    assert.equal(stale.note_state, "stale");
+    assert.equal(stale.can_adopt, false);
+    assert.doesNotMatch(String(stale.evidence_review), /--result-node/);
+  });
+
   test(`${provider}: inspection distinguishes owner proof, context, environment and source session`, async t => {
     const f = await fixture(t, provider);
     const source = {...f.base, action: "inspect"};
