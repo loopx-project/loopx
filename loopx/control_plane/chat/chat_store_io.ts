@@ -184,11 +184,21 @@ export function parseInstantMs(value: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-export function chronologyKey(value: unknown): [number, number, string] {
+export function chronologyKey(value: unknown): [number, number, string, string] {
   const raw = value === null || value === undefined ? "" : String(value);
-  const parsed = parseInstantMs(value);
-  if (parsed === null) return [0, -Infinity, raw];
-  return [1, parsed, raw];
+  const trimmed = raw.trim();
+  if (!trimmed) return [0, -Infinity, "", raw];
+  const fracMatch = /\.(\d+)(?=(?:Z|[+-]\d{2}:\d{2})$)/i.exec(trimmed);
+  const fracNorm = fracMatch ? fracMatch[1].replace(/0+$/, "") : "";
+  const withoutFrac = fracMatch
+    ? `${trimmed.slice(0, fracMatch.index)}${trimmed.slice(fracMatch.index + fracMatch[0].length)}`
+    : trimmed;
+  const normalized = withoutFrac.endsWith("Z")
+    ? withoutFrac
+    : withoutFrac.replace(/\+00:00$/, "Z");
+  const wholeSecMs = Date.parse(normalized);
+  if (!Number.isFinite(wholeSecMs)) return [0, -Infinity, "", raw];
+  return [1, wholeSecMs, fracNorm, raw];
 }
 
 export function compareChronology(a: unknown, b: unknown): number {
@@ -196,7 +206,8 @@ export function compareChronology(a: unknown, b: unknown): number {
   const kb = chronologyKey(b);
   if (ka[0] !== kb[0]) return ka[0] - kb[0];
   if (ka[1] !== kb[1]) return ka[1] < kb[1] ? -1 : 1;
-  return ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0;
+  if (ka[2] !== kb[2]) return ka[2] < kb[2] ? -1 : 1;
+  return ka[3] < kb[3] ? -1 : ka[3] > kb[3] ? 1 : 0;
 }
 
 export interface ChatStorePaths {
@@ -956,6 +967,7 @@ function lockRank(path: string): number {
  * ownership on a regular non-symlink lock file before skipping re-acquisition.
  */
 export async function withChatLocks<T>(
+  paths: ChatStorePaths,
   targets: readonly string[],
   operation: () => Promise<T>,
   options: { heldLocks?: readonly HeldLockHandoff[]; timeoutMs?: number } = {},
@@ -967,6 +979,9 @@ export async function withChatLocks<T>(
     if (ra !== rb) return ra - rb;
     return a < b ? -1 : a > b ? 1 : 0;
   });
+  for (const target of unique) {
+    await assertContainedNonSymlink(paths, target);
+  }
 
   const heldMap = new Map<string, HeldLockHandoff>();
   for (const h of options.heldLocks ?? []) {
@@ -1049,9 +1064,40 @@ export function jsonDeepEqual(left: unknown, right: unknown): boolean {
   return true;
 }
 
+const JSON_NUMBER_PATTERN = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+
+function canonicalizeJsonNumber(
+  raw: string,
+): { neg: boolean; digits: string; exp: bigint } | null {
+  const match = JSON_NUMBER_PATTERN.exec(raw.trim());
+  if (!match) return null;
+  const neg = match[1] === "-";
+  const intPart = match[2];
+  const fracPart = match[3] ?? "";
+  const expPart = match[4] ? BigInt(match[4]) : 0n;
+  const combined = `${intPart}${fracPart}`;
+  const trimmedLeading = combined.replace(/^0+/, "");
+  if (!trimmedLeading) {
+    return { neg: false, digits: "0", exp: 0n };
+  }
+  const trimmedTrailing = trimmedLeading.replace(/0+$/, "");
+  const trailingZeros = BigInt(trimmedLeading.length - trimmedTrailing.length);
+  const exp = expPart - BigInt(fracPart.length) + trailingZeros;
+  return { neg, digits: trimmedTrailing, exp };
+}
+
+function jsonNumbersEqual(leftRaw: string, rightRaw: string): boolean {
+  const left = canonicalizeJsonNumber(leftRaw);
+  const right = canonicalizeJsonNumber(rightRaw);
+  if (left === null || right === null) return leftRaw === rightRaw;
+  return left.neg === right.neg && left.digits === right.digits && left.exp === right.exp;
+}
+
 /**
- * Token-aware deep equality preserving exact >53-bit integer and 19-digit
- * nanosecond spellings recorded in `SourceNumbers` WeakMaps.
+ * Token-aware deep equality matching Python's `==` on JSON values:
+ * - Booleans never equal numbers (strict JSON type check).
+ * - Equivalent numeric values compare equal (`1 == 1.0`, `-0.0 == 0`, `1e2 == 100`).
+ * - Arbitrary-precision integers preserve exact spelling from `SourceNumbers` WeakMaps.
  */
 export function jsonDeepEqualWithNumbers(
   left: unknown,
@@ -1070,7 +1116,7 @@ export function jsonDeepEqualWithNumbers(
       const aTok = aParent && key !== null ? leftNumbers?.get(aParent)?.get(key) : undefined;
       const bTok = bParent && key !== null ? rightNumbers?.get(bParent)?.get(key) : undefined;
       if (aTok !== undefined || bTok !== undefined) {
-        return (aTok ?? String(a)) === (bTok ?? String(b));
+        return jsonNumbersEqual(aTok ?? String(a), bTok ?? String(b));
       }
       return a === b;
     }
@@ -1104,10 +1150,19 @@ export function requireMatchingReplay(
   existing: JsonObject,
   identity: string,
   request: JsonObject,
+  existingNumbers?: SourceNumbers,
+  requestNumbers?: SourceNumbers,
 ): void {
   for (const [field, value] of Object.entries(request)) {
     const existingValue = Object.hasOwn(existing, field) ? existing[field] : null;
-    if (!jsonDeepEqual(existingValue, value)) {
+    const isMatch =
+      typeof existingValue === "number" && typeof value === "number"
+        ? jsonNumbersEqual(
+            existingNumbers?.get(existing)?.get(field) ?? String(existingValue),
+            requestNumbers?.get(request)?.get(field) ?? String(value),
+          )
+        : jsonDeepEqualWithNumbers(existingValue, existingNumbers, value, requestNumbers);
+    if (!isMatch) {
       throwChatValueError(`${identity} already belongs to a different request`);
     }
   }
@@ -1116,6 +1171,8 @@ export function requireMatchingReplay(
 export function requireMatchingMessageReplay(
   existing: JsonObject,
   candidate: JsonObject,
+  existingNumbers?: SourceNumbers,
+  candidateNumbers?: SourceNumbers,
 ): void {
   for (const field of MESSAGE_PAYLOAD_FIELDS) {
     let existingValue = Object.hasOwn(existing, field) ? existing[field] : null;
@@ -1124,7 +1181,7 @@ export function requireMatchingMessageReplay(
       existingValue = existingValue === null || existingValue === undefined ? [] : existingValue;
       candidateValue = candidateValue === null || candidateValue === undefined ? [] : candidateValue;
     }
-    if (!jsonDeepEqual(existingValue, candidateValue)) {
+    if (!jsonDeepEqualWithNumbers(existingValue, existingNumbers, candidateValue, candidateNumbers)) {
       throwChatMessageConflictError(asString(candidate.message_id), field);
     }
   }

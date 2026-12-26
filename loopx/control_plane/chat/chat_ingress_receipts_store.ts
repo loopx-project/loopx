@@ -1,6 +1,7 @@
 import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
+import { requireNonEmptyString, type SourceNumbers } from "../runtime_decode.ts";
 import {
   CHAT_INGRESS_SCHEMA_VERSION,
   applySourceNumberTokens,
@@ -28,7 +29,6 @@ import {
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
-import type { SourceNumbers } from "../runtime_decode.ts";
 
 const ALLOWED_INGRESS_UPDATE_FIELDS = new Set([
   "status",
@@ -65,9 +65,9 @@ async function strictIngressReceiptUnlocked(
 }
 
 export async function strictIngressReceipt(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const ingressId = String(params.client_ingress_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const ingressId = requireNonEmptyString(params.client_ingress_id, "client_ingress_id");
   try {
     const parsed = await strictIngressReceiptUnlocked(paths, sessionId, ingressId);
     if (!parsed) return { receipt: null };
@@ -83,9 +83,9 @@ export async function strictIngressReceipt(params: JsonObject): Promise<JsonObje
 }
 
 export async function createIngressReceipt(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const rawIngressId = String(params.client_ingress_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const rawIngressId = requireNonEmptyString(params.client_ingress_id, "client_ingress_id");
   const normalizedIngressId = opaqueId(rawIngressId, "client_ingress_id");
   const normalizedMode = opaqueId(params.mode, "mode");
   const message = String(params.message ?? "");
@@ -96,13 +96,22 @@ export async function createIngressReceipt(params: JsonObject): Promise<JsonObje
   const imageFingerprints = Array.isArray(params.image_fingerprints)
     ? (params.image_fingerprints as JsonObject[])
     : null;
+  const inputNumbers = applySourceNumberTokens(
+    { image_fingerprints: imageFingerprints },
+    params.source_number_tokens,
+  );
 
   const session = await loadSessionFromPath(sessionPath(paths, sessionId), paths);
   if (session === null) {
     throwChatKeyError("chat session was not found");
   }
   const target = ingressPath(paths, sessionId, normalizedIngressId);
-  return await withChatLocks([target], async () => {
+  try {
+    await assertContainedNonSymlink(paths, target);
+  } catch {
+    throwChatOsError("Ingress receipt is unreadable", [target]);
+  }
+  return await withChatLocks(paths, [target], async () => {
     const existingParsed = await strictIngressReceiptUnlocked(
       paths,
       sessionId,
@@ -123,7 +132,13 @@ export async function createIngressReceipt(params: JsonObject): Promise<JsonObje
       ) {
         request.image_fingerprints = imageFingerprints;
       }
-      requireMatchingReplay(existing, "client_ingress_id", request);
+      requireMatchingReplay(
+        existing,
+        "client_ingress_id",
+        request,
+        existingParsed.numbers,
+        inputNumbers,
+      );
       const out: JsonObject = { receipt: existing, created: false };
       return {
         ...out,
@@ -155,15 +170,15 @@ export async function createIngressReceipt(params: JsonObject): Promise<JsonObje
 }
 
 export async function updateIngressReceipt(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const ingressId = String(params.client_ingress_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const ingressId = requireNonEmptyString(params.client_ingress_id, "client_ingress_id");
   const changes = isRecord(params.changes) ? { ...params.changes } : {};
   const changeNumbers = applySourceNumberTokens(changes, params.source_number_tokens);
   const unknown = Object.keys(changes).filter((k) => !ALLOWED_INGRESS_UPDATE_FIELDS.has(k));
   const target = ingressPath(paths, sessionId, ingressId);
   await assertContainedNonSymlink(paths, target);
-  return await withChatLocks([target], async () => {
+  return await withChatLocks(paths, [target], async () => {
     const parsed = await readChatJsonParsed(target, paths);
     const payload = parsed.value;
     if (payload.schema_version !== CHAT_INGRESS_SCHEMA_VERSION) {
@@ -190,8 +205,8 @@ export async function updateIngressReceipt(params: JsonObject): Promise<JsonObje
 }
 
 export async function loopxIngress(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const dir = join(sessionDir(paths, sessionId), "ingress");
   await assertContainedNonSymlink(paths, dir);
   const names = await listDirSafe(dir);
@@ -220,7 +235,7 @@ export async function loopxIngress(params: JsonObject): Promise<JsonObject> {
 }
 
 export async function hasDeliveredLiveSteer(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = typeof params.session_id === "string" ? params.session_id : "";
   const turnId = typeof params.turn_id === "string" ? params.turn_id : "";
   if (!sessionId || !turnId) return { delivered: false };
@@ -257,6 +272,7 @@ export async function hasDeliveredLiveSteer(params: JsonObject): Promise<JsonObj
       ) {
         const remaining = Math.max(0, deadline - Date.now());
         row = await withChatLocks(
+          paths,
           [deliveryPath(paths, sessionId, ingressId)],
           async () => {
             const fresh = await strictIngressReceiptUnlocked(paths, sessionId, ingressId);

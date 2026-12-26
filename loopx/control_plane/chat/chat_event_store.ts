@@ -3,6 +3,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
+import { requireNonEmptyString } from "../runtime_decode.ts";
 import {
   MAX_COMPACTED_STEP_OUTCOMES,
   REPLAY_ONLY_EVENT_KINDS,
@@ -18,7 +19,7 @@ import {
   fileRevisionToJson,
   formatFileRevision,
   isRecord,
-  jsonDeepEqual,
+  jsonDeepEqualWithNumbers,
   listDirEntriesSafe,
   maintenancePath,
   openRegularNoFollow,
@@ -286,7 +287,10 @@ export async function planCompletedResponseEventsUnlocked(
   let toWrite = events;
   if (idempotent) {
     const kinds = new Set(events.map((e) => e.kind));
-    const { rows } = await readJsonlParsed(targetEventPath, { raiseOnError: false, paths });
+    const { rows, numbers: existingNumbers } = await readJsonlParsed(targetEventPath, {
+      raiseOnError: false,
+      paths,
+    });
     const existing = rows.filter(
       (row) => typeof row.kind === "string" && kinds.has(row.kind),
     );
@@ -294,7 +298,12 @@ export async function planCompletedResponseEventsUnlocked(
       if (
         i >= events.length ||
         String(existing[i].kind ?? "") !== events[i].kind ||
-        !jsonDeepEqual(existing[i].payload, events[i].payload)
+        !jsonDeepEqualWithNumbers(
+          existing[i].payload,
+          existingNumbers,
+          events[i].payload,
+          numbers,
+        )
       ) {
         throwChatValueError("chat completion event history conflicts with response");
       }
@@ -305,15 +314,15 @@ export async function planCompletedResponseEventsUnlocked(
 }
 
 export async function appendCompletedResponseEvents(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const response = isRecord(params.response) ? params.response : {};
   const terminalMetadata = isRecord(params.terminal_metadata) ? params.terminal_metadata : null;
   const idempotent = params.idempotent === true;
   const numbers = applySourceNumberTokens(response, params.source_number_tokens);
   const evPath = eventPath(paths, sessionId, turnId);
-  const appended = await withChatLocks([evPath], () =>
+  const appended = await withChatLocks(paths, [evPath], () =>
     planCompletedResponseEventsUnlocked(
       evPath,
       response,
@@ -342,7 +351,7 @@ function revisionsEqual(
 }
 
 export async function compactCompletedEvents(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const olderThanHours =
     typeof params.older_than_hours === "number" && Number.isFinite(params.older_than_hours)
       ? Math.max(0, params.older_than_hours)
@@ -420,7 +429,7 @@ export async function compactCompletedEvents(params: JsonObject): Promise<JsonOb
       } catch {
         continue;
       }
-      await withChatLocks([mPath, tPath, ePath], async () => {
+      await withChatLocks(paths, [mPath, tPath, ePath], async () => {
         const freshTurnParsed = await readChatJsonParsed(tPath, paths);
         const freshTurn = freshTurnParsed.value;
         if (
@@ -457,7 +466,7 @@ export async function compactCompletedEvents(params: JsonObject): Promise<JsonOb
 }
 
 export async function listCompletingTurns(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessions = await listDirEntriesSafe(paths.sessionsRoot);
   const completing: { session_id: string; turn_id: string }[] = [];
   for (const sessionEntry of sessions) {
@@ -490,9 +499,9 @@ export async function listCompletingTurns(params: JsonObject): Promise<JsonObjec
 }
 
 export async function appendEventsBatch(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const rawEvents = Array.isArray(params.events) ? params.events : [];
   const evPath = eventPath(paths, sessionId, turnId);
   const numbers = applySourceNumberTokens(
@@ -501,6 +510,7 @@ export async function appendEventsBatch(params: JsonObject): Promise<JsonObject>
   );
   const heldLocks = parseHeldLocks(params.held_locks);
   return await withChatLocks(
+    paths,
     [evPath],
     async () => {
       const { rows } = await readJsonlParsed(evPath, { raiseOnError: false, paths });

@@ -541,7 +541,7 @@ def chat_store_transact(
         if tokens:
             payload["source_number_tokens"] = tokens
     try:
-        raw: object = effect_runtime_result("chat.store.transact", payload)
+        raw: object = effect_runtime_result("chat.store.transact", payload, large_local_snapshot=True)
     except EffectRuntimeRemoteError as exc:
         _raise_chat_store_error(exc, on_error_path=on_error_path)
         raise

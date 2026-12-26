@@ -452,3 +452,63 @@ def test_python_ts_roundtrip_preserves_bigint_and_mtime_ns_precision(tmp_path: P
     )
     retained = store.native_result(sid, tid)
     assert retained["big"] == big_int
+
+
+def test_read_session_fenced_respects_ts_effect_lock(tmp_path: Path) -> None:
+    from loopx.chat.store import ChatSessionBusyError
+    from loopx.file_lock import exclusive_mutation_file_lock
+
+    store, sid = _dedup_store(tmp_path)
+    s_path = store._session_path(sid)
+    with exclusive_mutation_file_lock(s_path, agent_id="ts-test", operation="hold"):
+        with pytest.raises(ChatSessionBusyError):
+            with store.read_session_fenced(sid):
+                pytest.fail("read_session_fenced must not read while .ts-effect.lock is held")
+    with store.read_session_fenced(sid) as session:
+        assert session is not None and session["session_id"] == sid
+
+
+def test_create_queued_turn_replay_skips_validate_session(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    calls: list[str] = []
+
+    def validate(_session: object) -> None:
+        calls.append("called")
+
+    created, is_new = store.create_queued_turn(
+        sid,
+        client_turn_id="replay-before-validate",
+        message="hello",
+        validate_session=validate,
+    )
+    assert is_new is True
+    assert calls == ["called"]
+
+    replay, is_replay_new = store.create_queued_turn(
+        sid,
+        client_turn_id="replay-before-validate",
+        message="hello",
+        validate_session=validate,
+    )
+    assert is_replay_new is False
+    assert replay["turn_id"] == created["turn_id"]
+    assert calls == ["called"]
+
+
+def test_append_completed_response_events_rejects_bigint_ulp_conflict(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="ev-big-ulp", message="check")
+    tid = str(turn["turn_id"])
+    big_a = 9007199254740993123456
+    big_b = 9007199254740993123400
+
+    store.append_completed_response_events(
+        sid, tid, response={"message": "ok", "count": 1, "big_id": big_a}, idempotent=True,
+    )
+    store.append_completed_response_events(
+        sid, tid, response={"message": "ok", "count": 1.0, "big_id": big_a}, idempotent=True,
+    )
+    with pytest.raises(ValueError, match="conflicts with response"):
+        store.append_completed_response_events(
+            sid, tid, response={"message": "ok", "count": 1, "big_id": big_b}, idempotent=True,
+        )

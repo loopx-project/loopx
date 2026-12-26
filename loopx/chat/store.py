@@ -63,8 +63,11 @@ from ..control_plane.collaboration.source_chat_observation import (
 )
 from ..control_plane.runtime.time import chronology_key
 from ..file_lock import (
+    LockAcquireTimeoutError,
+    LockAcquisitionPolicy,
     exclusive_cross_runtime_file_lock,
     exclusive_file_lock,
+    exclusive_mutation_file_lock,
     try_exclusive_file_lock,
     write_json_atomic,
 )
@@ -514,10 +517,20 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         if not lock.acquire(blocking=False):
             raise ChatSessionBusyError("chat session is changing; retry")
         try:
-            with try_exclusive_file_lock(path, preserve_holder=True) as held:
-                if held is None:
-                    raise ChatSessionBusyError("chat session is changing; retry")
-                yield self.load_session(session_id)
+            try:
+                with exclusive_mutation_file_lock(
+                    path,
+                    policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+                    timeout_seconds=0.0,
+                    agent_id="loopx-chat",
+                    operation="read_session_fenced",
+                ):
+                    with try_exclusive_file_lock(path, preserve_holder=True) as held:
+                        if held is None:
+                            raise ChatSessionBusyError("chat session is changing; retry")
+                        yield self.load_session(session_id)
+            except LockAcquireTimeoutError as exc:
+                raise ChatSessionBusyError("chat session is changing; retry") from exc
         finally:
             lock.release()
 

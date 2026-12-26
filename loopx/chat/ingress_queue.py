@@ -11,6 +11,17 @@ from .attachments import normalize_chat_attachments, validate_chat_turn_envelope
 from .ingress_common import IngressStoreHostProtocol, LockFileFn, as_dict, chat_store_transact, store_cache_dropper
 
 
+def _flush_session_events(host: IngressStoreHostProtocol, session_id: str) -> None:
+    lock = getattr(host, "_event_lock", None)
+    pending = getattr(host, "_event_pending", None)
+    if lock is None or not isinstance(pending, dict):
+        return
+    with lock:
+        turn_ids = [tid for sid, tid in pending if sid == session_id]
+    for tid in turn_ids:
+        host.flush_events(session_id, tid)
+
+
 def queued_turns(
     host: IngressStoreHostProtocol, session_id: str, *, strict: bool = False,
     include_reserved: bool = False, capacity_at: str | None = None,
@@ -69,6 +80,8 @@ def write_queue_steering(
 ) -> dict[str, object]:
     """Persist the typed steering plan inside the caller's cross-runtime fences."""
     tid = str(turn.get("turn_id") or "")
+    if tid:
+        host.flush_events(session_id, tid)
     held = (host._session_path(session_id), host._turn_path(session_id, tid)) if tid else ()
     plan_dict = cast(dict[str, object], plan) if isinstance(plan, dict) else as_dict(plan)
     return as_dict(chat_store_transact(
@@ -120,13 +133,9 @@ def create_queued_turn(
     ext_target = as_dict(external_agent_target) if external_agent_target is not None else None
     collab_req = as_dict(collaboration_request) if collaboration_request is not None else None
     managed_inst = as_dict(managed_instruction) if managed_instruction is not None else None
+    _flush_session_events(host, session_id)
     validated_session: dict[str, object] | None = None
     require_validated = validate_session is not None
-    if validate_session is not None:
-        cur = host.load_session(session_id)
-        if cur is not None and cur.get("status") != "closed":
-            validate_session(cur)
-            validated_session = cur
     params: dict[str, object] = {
         "session_id": session_id, "client_turn_id": client_turn_id, "message": str(message),
         "attachments": norm_attachments, "uploads": norm_uploads, "goal_instance_id": goal_instance_id,
@@ -134,7 +143,7 @@ def create_queued_turn(
         "collaboration_request": collab_req, "managed_instruction": managed_inst, "max_pending": max_pending,
         "require_validated_session": require_validated,
     }
-    for _ in range(3):
+    for _ in range(4):
         num_src = {
             "attachments": norm_attachments, "uploads": norm_uploads,
             "external_agent_target": ext_target, "collaboration_request": collab_req,
@@ -169,6 +178,7 @@ def settle_expired_queued_turns(
     host: IngressStoreHostProtocol, session_id: str, *, now: datetime,
 ) -> list[dict[str, object]]:
     """Persist queue expiry in TypeScript and return the live queued Turns."""
+    _flush_session_events(host, session_id)
     raw = chat_store_transact(
         host.root.parent, "queue.settle_expired",
         {"session_id": session_id, "now": now.isoformat().replace("+00:00", "Z")},
@@ -183,6 +193,7 @@ def fail_unrecoverable_queued_turn(
 ) -> dict[str, object] | None:
     """Quarantine one unrecoverable queued Turn in the TypeScript store."""
     del lock_fn
+    host.flush_events(session_id, turn_id)
     raw = chat_store_transact(
         host.root.parent, "queue.fail_unrecoverable",
         {"session_id": session_id, "turn_id": turn_id, "error_code": error_code, "error": error},

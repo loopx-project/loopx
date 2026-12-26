@@ -13,9 +13,11 @@ import {
   assertContainedNonSymlink,
   atomicWriteChatJson,
   chatStorePaths,
+  compareChronology,
   decodeChatJournalLines,
   eventPath,
   ingressPath,
+  jsonDeepEqualWithNumbers,
   messagesPath,
   sessionPath,
   turnPath,
@@ -509,6 +511,7 @@ test("big-int preservation and held-lock witness verification", async () => {
       await assert.rejects(
         () =>
           withChatLocks(
+            paths,
             [tPath],
             async () => "ok",
             { heldLocks: [{ target: tPath, pid: process.pid, token: "wrong-token" }] },
@@ -516,6 +519,7 @@ test("big-int preservation and held-lock witness verification", async () => {
         /does not match live owner/,
       );
       const ok = await withChatLocks(
+        paths,
         [tPath],
         async () => "ok",
         { heldLocks: [{ target: tPath, pid: process.pid, token: lock.token }] },
@@ -935,5 +939,190 @@ test("Round 2 regressions: symlinked turns/ingress dirs and ULP-adjacent >53-bit
       source_number_tokens: [[["validated_session", "epoch_ns"], bigB]],
     });
     assert.equal(retry.retry_validate_session, true);
+  });
+});
+
+test("jsonDeepEqualWithNumbers matches Python == and event/queue/turn replay rejects >53-bit ULP conflicts", async () => {
+  const bigA = "9007199254740993123456";
+  const bigB = "9007199254740993123400";
+  const mkNum = (v: number, tok: string): { obj: JsonObject; nums: WeakMap<object, Map<string, string>> } => {
+    const obj: JsonObject = { n: v };
+    const nums = new WeakMap<object, Map<string, string>>();
+    nums.set(obj, new Map([["n", tok]]));
+    return { obj, nums };
+  };
+  const one = mkNum(1, "1");
+  const oneFloat = mkNum(1, "1.0");
+  const negZero = mkNum(-0, "-0.0");
+  const zero = mkNum(0, "0");
+  const hundred = mkNum(100, "100");
+  const hundredExp = mkNum(100, "1e2");
+  const aBig = mkNum(Number(bigA), bigA);
+  const bBig = mkNum(Number(bigB), bigB);
+  assert.equal(jsonDeepEqualWithNumbers(one.obj, one.nums, oneFloat.obj, oneFloat.nums), true);
+  assert.equal(jsonDeepEqualWithNumbers(negZero.obj, negZero.nums, zero.obj, zero.nums), true);
+  assert.equal(jsonDeepEqualWithNumbers(hundred.obj, hundred.nums, hundredExp.obj, hundredExp.nums), true);
+  assert.equal(jsonDeepEqualWithNumbers(aBig.obj, aBig.nums, bBig.obj, bBig.nums), false);
+  assert.equal(jsonDeepEqualWithNumbers({ n: true }, undefined, one.obj, one.nums), false);
+
+  await withTempRuntime(async (root) => {
+    await seedSession(root, "sess-eq");
+    // event.append_completed_response accepts 1 == 1.0 and rejects bigA != bigB
+    const firstEv = await transactChatStore({
+      op: "event.append_completed_response",
+      runtime_root: root,
+      session_id: "sess-eq",
+      turn_id: "t-ev-eq",
+      idempotent: true,
+      response: { message: "ok", count: 1, big_id: Number(bigA) },
+      source_number_tokens: [
+        [["count"], "1"],
+        [["big_id"], bigA],
+      ],
+    });
+    assert.equal(firstEv.appended_count, 1);
+
+    const replaySame = await transactChatStore({
+      op: "event.append_completed_response",
+      runtime_root: root,
+      session_id: "sess-eq",
+      turn_id: "t-ev-eq",
+      idempotent: true,
+      response: { message: "ok", count: 1, big_id: Number(bigA) },
+      source_number_tokens: [
+        [["count"], "1.0"],
+        [["big_id"], bigA],
+      ],
+    });
+    assert.equal(replaySame.appended_count, 0);
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "event.append_completed_response",
+          runtime_root: root,
+          session_id: "sess-eq",
+          turn_id: "t-ev-eq",
+          idempotent: true,
+          response: { message: "ok", count: 1, big_id: Number(bigB) },
+          source_number_tokens: [
+            [["count"], "1"],
+            [["big_id"], bigB],
+          ],
+        }),
+      /conflicts with response/,
+    );
+
+    // queue.create replay rejects >53-bit ULP difference in external_agent_target
+    const created = await transactChatStore({
+      op: "queue.create",
+      runtime_root: root,
+      session_id: "sess-eq",
+      client_turn_id: "c-eq-big",
+      message: "hi",
+      origin: "external",
+      max_pending: 5,
+      external_agent_target: { id: Number(bigA) },
+      source_number_tokens: [[["external_agent_target", "id"], bigA]],
+    });
+    assert.equal(created.created, true);
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.create",
+          runtime_root: root,
+          session_id: "sess-eq",
+          client_turn_id: "c-eq-big",
+          message: "hi",
+          origin: "external",
+          max_pending: 5,
+          external_agent_target: { id: Number(bigB) },
+          source_number_tokens: [[["external_agent_target", "id"], bigB]],
+        }),
+      /different request/,
+    );
+
+    // turn.update allows FIRST write of collaboration_answer with >53-bit int,
+    // allows identical replay, and rejects >53-bit ULP conflict
+    const paths = chatStorePaths(root);
+    const peerPath = turnPath(paths, "sess-eq", "t-peer-eq");
+    await writeFile(
+      peerPath,
+      `{"schema_version":"${CHAT_TURN_SCHEMA_VERSION}","turn_id":"t-peer-eq","session_id":"sess-eq","client_turn_id":"cp-1","status":"completed","origin":"peer","collaboration_request":{"id":"r1"}}\n`,
+      "utf8",
+    );
+    const firstWrite = await transactChatStore({
+      op: "turn.update",
+      runtime_root: root,
+      session_id: "sess-eq",
+      turn_id: "t-peer-eq",
+      changes: { collaboration_answer: { id: Number(bigA) } },
+      source_number_tokens: [[["collaboration_answer", "id"], bigA]],
+    });
+    assert.ok(firstWrite.turn);
+    const replayWrite = await transactChatStore({
+      op: "turn.update",
+      runtime_root: root,
+      session_id: "sess-eq",
+      turn_id: "t-peer-eq",
+      changes: { collaboration_answer: { id: Number(bigA) } },
+      source_number_tokens: [[["collaboration_answer", "id"], bigA]],
+    });
+    assert.ok(replayWrite.turn);
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "turn.update",
+          runtime_root: root,
+          session_id: "sess-eq",
+          turn_id: "t-peer-eq",
+          changes: { collaboration_answer: { id: Number(bigB) } },
+          source_number_tokens: [[["collaboration_answer", "id"], bigB]],
+        }),
+      /immutable/,
+    );
+  });
+});
+
+test("compareChronology sorts mixed microsecond and millisecond ISO timestamps identically to Python", () => {
+  assert.ok(compareChronology("2026-12-26T06:00:00.123001Z", "2026-12-26T06:00:00.123Z") > 0);
+  assert.ok(compareChronology("2026-12-26T06:00:00.123455Z", "2026-12-26T06:00:00.123456Z") < 0);
+  // Identical instants fall back to raw string tiebreak, matching Python chronology_key(value)
+  assert.ok(compareChronology("2026-12-26T06:00:00.123000Z", "2026-12-26T06:00:00.123Z") < 0);
+  assert.ok(compareChronology("2026-12-26T06:00:00.500+00:00", "2026-12-26T06:00:00.5Z") < 0);
+  assert.equal(compareChronology("2026-12-26T06:00:00.123456Z", "2026-12-26T06:00:00.123456Z"), 0);
+});
+
+test("withChatLocks checks containment before creating lock markers and handler rejects missing required params", async () => {
+  await withTempRuntime(async (root) => {
+    const outside = await mkdtemp(join(tmpdir(), "loopx-chat-outside-"));
+    try {
+      const paths = chatStorePaths(root);
+      const escapedTarget = join(outside, "escape.json");
+      await assert.rejects(
+        () => withChatLocks(paths, [escapedTarget], async () => "bad"),
+        /escapes runtime root/,
+      );
+      await assert.rejects(
+        () => readFile(`${escapedTarget}.ts-effect.lock`, "utf8"),
+        { code: "ENOENT" },
+      );
+
+      await assert.rejects(
+        () => transactChatStore({ op: "queue.list", session_id: "sess-1" }),
+        /runtime_root/,
+      );
+      await assert.rejects(
+        () => transactChatStore({ op: "queue.list", runtime_root: root }),
+        /session_id/,
+      );
+      await assert.rejects(
+        () => transactChatStore({ op: "turn.load", runtime_root: root, session_id: "sess-1" }),
+        /turn_id/,
+      );
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 });

@@ -22,7 +22,6 @@ import {
   dirOpaqueId,
   eventPath,
   isRecord,
-  jsonDeepEqual,
   jsonDeepEqualWithNumbers,
   listDirSafe,
   loadSessionFromPath,
@@ -55,7 +54,7 @@ import {
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
-import type { SourceNumbers } from "../runtime_decode.ts";
+import { requireNonEmptyString, type SourceNumbers } from "../runtime_decode.ts";
 
 function queuedTurnBase(turn: JsonObject): JsonObject {
   return {
@@ -173,8 +172,8 @@ async function queuedTurnsUnlocked(
 }
 
 export async function queuedTurns(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const { rows, numbers } = await queuedTurnsUnlocked(paths, sessionId, {
     strict: params.strict === true,
     includeReserved: params.include_reserved === true,
@@ -262,7 +261,11 @@ async function recoverQueuedTurnInputUnlocked(
     return;
   }
   const mPath = messagesPath(paths, sessionId);
-  const { rows: messageRows } = await readJsonlParsed(mPath, { raiseOnError: true, strict: true, paths });
+  const { rows: messageRows, numbers: msgNumbers } = await readJsonlParsed(mPath, {
+    raiseOnError: true,
+    strict: true,
+    paths,
+  });
   const inputs = messageRows.filter(
     (row) => row.turn_id === turnId && row.role === "user",
   );
@@ -280,7 +283,7 @@ async function recoverQueuedTurnInputUnlocked(
     if (inputs.length !== 1) {
       throwChatValueError("queued Turn has ambiguous input messages");
     }
-    requireMatchingMessageReplay(inputs[0], expected);
+    requireMatchingMessageReplay(inputs[0], expected, msgNumbers, numbers);
   } else {
     const attachments = validateRecoverableAttachments(expectedAttachments);
     const storedUploads =
@@ -311,14 +314,14 @@ async function recoverQueuedTurnInputUnlocked(
 }
 
 export async function recoverQueuedTurnInput(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const turn = isRecord(params.turn) ? params.turn : {};
   const turnId = String(turn.turn_id ?? "");
   const numbers = applySourceNumberTokens(turn, params.source_number_tokens);
   const mPath = messagesPath(paths, sessionId);
   const ePath = eventPath(paths, sessionId, turnId);
-  await withChatLocks([mPath, ePath], () =>
+  await withChatLocks(paths, [mPath, ePath], () =>
     recoverQueuedTurnInputUnlocked(paths, sessionId, turn, numbers),
   );
   return { ok: true };
@@ -333,13 +336,13 @@ async function applyQueuedInputMessagePatchUnlocked(
   messagePatch: JsonObject,
   allowMissingTranscript: boolean,
   turnNumbers?: SourceNumbers,
+  patchNumbers?: SourceNumbers,
 ): Promise<void> {
   const { rows, numbers: msgNumbers } = await readJsonlParsed(mPath, {
     raiseOnError: true,
     strict: true,
     paths,
   });
-  void turnNumbers;
   const matches = rows.filter((r) => r.turn_id === turnId && r.role === "user");
   if (matches.length === 0 && allowMissingTranscript) return;
   if (matches.length !== 1) {
@@ -350,7 +353,12 @@ async function applyQueuedInputMessagePatchUnlocked(
   if (currentRev !== receipt.input_revision) {
     if (
       row.text !== turn.message ||
-      !jsonDeepEqual(row.attachments ?? null, turn.attachments ?? null)
+      !jsonDeepEqualWithNumbers(
+        row.attachments ?? null,
+        msgNumbers,
+        turn.attachments ?? null,
+        turnNumbers,
+      )
     ) {
       throwChatOsError("Original queued input changed");
     }
@@ -368,10 +376,13 @@ async function applyQueuedInputMessagePatchUnlocked(
       ];
     }
     Object.assign(row, messagePatch);
+    if (patchNumbers) {
+      copySourceNumbersForTree(messagePatch, patchNumbers, msgNumbers);
+    }
     await replaceJsonlRows(mPath, rows, msgNumbers, paths);
   } else {
     for (const [key, value] of Object.entries(messagePatch)) {
-      if (!jsonDeepEqual(row[key], value)) {
+      if (!jsonDeepEqualWithNumbers(row[key], msgNumbers, value, patchNumbers)) {
         throwChatOsError("Queued input revision conflicts with its receipt");
       }
     }
@@ -379,10 +390,11 @@ async function applyQueuedInputMessagePatchUnlocked(
 }
 
 export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const request = isRecord(params.request) ? params.request : {};
+  const requestNumbers = applySourceNumberTokens(request, params.source_number_tokens);
   const sPath = sessionPath(paths, sessionId);
   const tPath = turnPath(paths, sessionId, turnId);
   const mPath = messagesPath(paths, sessionId);
@@ -390,6 +402,7 @@ export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject>
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(
+    paths,
     [sPath, tPath, mPath, ePath],
     async () => {
       const sessionParsed = await loadSessionParsed(sPath, paths);
@@ -463,13 +476,19 @@ export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject>
           messagePatch,
           allowMissingTranscript,
           turnParsed.numbers,
+          requestNumbers,
         );
         const event = isRecord(plan.event) ? plan.event : {};
         const eventKind = String(event.kind ?? "");
         const eventPayload = isRecord(event.payload) ? event.payload : {};
-        const { rows: existingEvents } = await readJsonlParsed(ePath, { raiseOnError: false, paths });
+        const { rows: existingEvents, numbers: existingEventNumbers } = await readJsonlParsed(
+          ePath,
+          { raiseOnError: false, paths },
+        );
         const hasEvent = existingEvents.some(
-          (e) => e.kind === eventKind && jsonDeepEqual(e.payload, eventPayload),
+          (e) =>
+            e.kind === eventKind &&
+            jsonDeepEqualWithNumbers(e.payload, existingEventNumbers, eventPayload, requestNumbers),
         );
         if (!hasEvent) {
           await appendEventsUnderLock(
@@ -518,8 +537,8 @@ export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject>
 }
 
 export async function writeQueueSteering(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const rawTurn = isRecord(params.turn) ? params.turn : {};
   const turn: JsonObject = { ...rawTurn };
   const plan = isRecord(params.plan) ? params.plan : {};
@@ -541,6 +560,7 @@ export async function writeQueueSteering(params: JsonObject): Promise<JsonObject
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(
+    paths,
     [sPath, tPath, ePath],
     async () => {
       const updatedTurn: JsonObject = { ...turn, _queue_steering: reservation };
@@ -567,9 +587,14 @@ export async function writeQueueSteering(params: JsonObject): Promise<JsonObject
           steered_into_turn_id: reservation.target_turn_id,
           response: updatedTurn.response,
         };
-        const { rows: existingEvents } = await readJsonlParsed(ePath, { raiseOnError: false, paths });
+        const { rows: existingEvents, numbers: existingEventNumbers } = await readJsonlParsed(
+          ePath,
+          { raiseOnError: false, paths },
+        );
         const hasEvent = existingEvents.some(
-          (e) => e.kind === "turn.completed" && jsonDeepEqual(e.payload, payload),
+          (e) =>
+            e.kind === "turn.completed" &&
+            jsonDeepEqualWithNumbers(e.payload, existingEventNumbers, payload, rawTurnNumbers),
         );
         if (!hasEvent) {
           await appendEventsUnderLock(
@@ -594,9 +619,9 @@ export async function writeQueueSteering(params: JsonObject): Promise<JsonObject
 export async function completeRecoveredTerminalization(
   params: JsonObject,
 ): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const session = isRecord(params.session) ? params.session : null;
   const turn = isRecord(params.turn) ? params.turn : null;
   const recoveryMessages = isRecord(params.recovery_messages) ? params.recovery_messages : {};
@@ -620,6 +645,7 @@ export async function completeRecoveredTerminalization(
     if (turn.error !== message) return { ok: true };
     if (await hasTurnFailedEventUnlocked(paths, ePath, code, message)) return { ok: true };
     await withChatLocks(
+      paths,
       [tPath, ePath],
       async () => {
         const currentParsed = await loadTurnFromPath(tPath, paths);
@@ -643,6 +669,7 @@ export async function completeRecoveredTerminalization(
   if (code !== "server_restarted" && turn.error !== message) return { ok: true };
 
   await withChatLocks(
+    paths,
     [sPath, mPath, ePath],
     async () => {
       await ensureTurnFailedEventUnlocked(paths, ePath, code, message);
@@ -680,8 +707,8 @@ export async function completeRecoveredTerminalization(
 }
 
 export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = dirOpaqueId(params.session_id, "session_id");
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = dirOpaqueId(requireNonEmptyString(params.session_id, "session_id"), "session_id");
   const clientId = opaqueId(params.client_turn_id, "client_turn_id");
   const message = String(params.message ?? "");
   const originId = opaqueId(params.origin ?? "external", "origin");
@@ -737,6 +764,7 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
   const mPath = messagesPath(paths, sessionId);
   await assertContainedNonSymlink(paths, sPath);
   return await withChatLocks(
+    paths,
     [paths.runtimeActivationPath, sPath, mPath],
     async () => {
       const turnsDir = join(sessionDir(paths, sessionId), "turns");
@@ -775,7 +803,14 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
           managedInstruction !== null ||
           existingLoopxRequest?.work_kind === "owner_instruction"
         ) {
-          if (!jsonDeepEqual(existingLoopxRequest, managedInstruction)) {
+          if (
+            !jsonDeepEqualWithNumbers(
+              existingLoopxRequest,
+              existingParsed.numbers,
+              managedInstruction,
+              inputNumbers,
+            )
+          ) {
             throwChatValueError("managed instruction identity changed");
           }
         }
@@ -796,10 +831,16 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
             : existing.message,
         };
         propagateObjectNumberTokens(existing, existingForReplay, existingParsed.numbers);
-        requireMatchingReplay(existingForReplay, "client_turn_id", replayCheck);
+        requireMatchingReplay(
+          existingForReplay,
+          "client_turn_id",
+          replayCheck,
+          existingParsed.numbers,
+          inputNumbers,
+        );
         if (!Object.hasOwn(existing, "_acceptance")) {
           const ePath = eventPath(paths, sessionId, String(existing.turn_id));
-          await withChatLocks([ePath], () =>
+          await withChatLocks(paths, [ePath], () =>
             recoverQueuedTurnInputUnlocked(paths, sessionId, existing, existingParsed.numbers),
           );
         }
@@ -913,7 +954,7 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
         },
         inputNumbers,
       );
-      await withChatLocks([ePath], () =>
+      await withChatLocks(paths, [ePath], () =>
         appendEventsUnderLock(
           ePath,
           [{ kind: "turn.queued", payload: { delivery_mode: "session_queue" } }],
@@ -931,8 +972,8 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
 }
 
 export async function settleExpiredQueuedTurns(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const nowMs = parseInstantMs(params.now) ?? Date.now();
   const { rows: candidates } = await queuedTurnsUnlocked(paths, sessionId);
   const liveTurns: JsonObject[] = [];
@@ -943,7 +984,7 @@ export async function settleExpiredQueuedTurns(params: JsonObject): Promise<Json
     const turnId = String(turn.turn_id);
     const tPath = turnPath(paths, sessionId, turnId);
     const ePath = eventPath(paths, sessionId, turnId);
-    await withChatLocks([tPath, ePath], async () => {
+    await withChatLocks(paths, [tPath, ePath], async () => {
       const parsed = await loadTurnFromPath(tPath, paths);
       const current = parsed?.value;
       if (!current || current.status !== "queued") return;
@@ -982,14 +1023,14 @@ export async function settleExpiredQueuedTurns(params: JsonObject): Promise<Json
 }
 
 export async function failUnrecoverableQueuedTurn(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const errorCode = String(params.error_code ?? "");
   const errorText = String(params.error ?? "");
   const tPath = turnPath(paths, sessionId, turnId);
   const ePath = eventPath(paths, sessionId, turnId);
-  return await withChatLocks([tPath, ePath], async () => {
+  return await withChatLocks(paths, [tPath, ePath], async () => {
     const parsed = await loadTurnFromPath(tPath, paths);
     const current = parsed?.value;
     if (!current || current.status !== "queued") {

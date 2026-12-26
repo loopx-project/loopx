@@ -13,7 +13,6 @@ import {
   eventPath,
   hasIntegralFloatToken,
   isRecord,
-  jsonDeepEqual,
   jsonDeepEqualWithNumbers,
   loadSessionParsed,
   loadTurnFromPath,
@@ -34,7 +33,7 @@ import {
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
-import type { SourceNumbers } from "../runtime_decode.ts";
+import { requireNonEmptyString, type SourceNumbers } from "../runtime_decode.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { planCompletedResponseEventsUnlocked } from "./chat_event_store.ts";
 
@@ -120,9 +119,9 @@ function localGoalReplyRoute(session: JsonObject, turn: JsonObject): boolean {
 }
 
 export async function loadTurn(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const tPath = turnPath(paths, sessionId, turnId);
   await assertContainedNonSymlink(paths, tPath);
   const parsed = await loadTurnFromPath(tPath, paths);
@@ -135,8 +134,8 @@ export async function loadTurn(params: JsonObject): Promise<JsonObject> {
 }
 
 export async function previousReplyTurns(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const beforeTurnId =
     typeof params.before_turn_id === "string" ? params.before_turn_id : null;
   const errorsOnly = params.errors_only === true;
@@ -215,9 +214,9 @@ export async function previousReplyTurns(params: JsonObject): Promise<JsonObject
 }
 
 export async function retainNativeResult(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const result = isRecord(params.result) ? params.result : {};
   const completedTurn = isRecord(params.completed_turn) ? params.completed_turn : null;
   const retainNumbers = applySourceNumberTokens(
@@ -229,6 +228,7 @@ export async function retainNativeResult(params: JsonObject): Promise<JsonObject
   const heldLocks = parseHeldLocks(params.held_locks);
 
   await withChatLocks(
+    paths,
     [tPath],
     async () => {
       const turnParsed = await loadTurnFromPath(tPath, paths);
@@ -266,9 +266,9 @@ export async function retainNativeResult(params: JsonObject): Promise<JsonObject
 }
 
 export async function updateTurn(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const expectedStatuses = Array.isArray(params.expected_statuses)
     ? new Set(params.expected_statuses.map(String))
     : null;
@@ -278,6 +278,7 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(
+    paths,
     [tPath],
     async () => {
       const parsed = await loadTurnFromPath(tPath, paths);
@@ -344,9 +345,6 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
             (typeof obs.manager_context_version === "number" &&
               Number.isSafeInteger(obs.manager_context_version) &&
               !hasIntegralFloatToken(obs, "manager_context_version", changeNumbers)));
-        const existingObs = Object.hasOwn(payload, "native_context_preparation")
-          ? payload.native_context_preparation
-          : obs;
         if (
           payload.status !== "queued" ||
           payload.upstream_turn_id ||
@@ -358,7 +356,13 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
           !PLANNED_METHODS.has(obs.planned_method) ||
           typeof obs.source_thread_id !== "string" ||
           !obs.source_thread_id ||
-          !jsonDeepEqual(existingObs, obs)
+          (Object.hasOwn(payload, "native_context_preparation") &&
+            !jsonDeepEqualWithNumbers(
+              payload.native_context_preparation,
+              parsed.numbers,
+              obs,
+              changeNumbers,
+            ))
         ) {
           throwChatValueError(
             "native context preparation is an immutable queued-Turn observation",
@@ -367,14 +371,17 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
       }
       if (Object.hasOwn(changes, "collaboration_answer")) {
         const answer = changes.collaboration_answer;
-        const existingAnswer = Object.hasOwn(payload, "collaboration_answer")
-          ? payload.collaboration_answer
-          : answer;
         if (
           payload.origin !== "peer" ||
           !isRecord(payload.collaboration_request) ||
           !isRecord(answer) ||
-          !jsonDeepEqual(existingAnswer, answer)
+          (Object.hasOwn(payload, "collaboration_answer") &&
+            !jsonDeepEqualWithNumbers(
+              payload.collaboration_answer,
+              parsed.numbers,
+              answer,
+              changeNumbers,
+            ))
         ) {
           throwChatValueError(
             "original peer model output is immutable and belongs only to its admitted Turn",
@@ -399,9 +406,9 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
 }
 
 export async function beginTurnInterrupt(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const expectedStatuses = new Set(
     Array.isArray(params.expected_statuses) ? params.expected_statuses.map(String) : [],
   );
@@ -410,6 +417,7 @@ export async function beginTurnInterrupt(params: JsonObject): Promise<JsonObject
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(
+    paths,
     [tPath, ePath],
     async () => {
       const parsed = await loadTurnFromPath(tPath, paths);
@@ -467,9 +475,9 @@ async function releaseActiveTurnUnlocked(
 export async function finalizeManagedTurnCompletion(
   params: JsonObject,
 ): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const verifiedScheduledNative = isRecord(params.verified_scheduled_native)
     ? params.verified_scheduled_native
     : null;
@@ -484,6 +492,7 @@ export async function finalizeManagedTurnCompletion(
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(
+    paths,
     [sPath, tPath, mPath, ePath],
     async () => {
       const turnParsed = await loadTurnFromPath(tPath, paths);
@@ -656,9 +665,9 @@ async function finalizeAttachedTurnCompletionUnlocked(
 export async function finalizeAttachedTurnCompletion(
   params: JsonObject,
 ): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const sPath = sessionPath(paths, sessionId);
   const tPath = turnPath(paths, sessionId, turnId);
   const mPath = messagesPath(paths, sessionId);
@@ -666,6 +675,7 @@ export async function finalizeAttachedTurnCompletion(
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(
+    paths,
     [sPath, tPath, mPath, ePath],
     async () => {
       const finalized = await finalizeAttachedTurnCompletionUnlocked(
@@ -686,9 +696,9 @@ export async function finalizeAttachedTurnCompletion(
 }
 
 export async function completeAttachedTurn(params: JsonObject): Promise<JsonObject> {
-  const paths = chatStorePaths(String(params.runtime_root));
-  const sessionId = String(params.session_id);
-  const turnId = String(params.turn_id);
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const turnId = requireNonEmptyString(params.turn_id, "turn_id");
   const normalizedClaimId = opaqueId(params.claim_id, "claim_id");
   const normalizedCompletionId = opaqueId(params.completion_id, "completion_id");
   const response = isRecord(params.response) ? { ...params.response } : {};
@@ -701,6 +711,7 @@ export async function completeAttachedTurn(params: JsonObject): Promise<JsonObje
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(
+    paths,
     [sPath, tPath, mPath, ePath],
     async () => {
       const sessionParsed = await loadSessionParsed(sPath, paths);

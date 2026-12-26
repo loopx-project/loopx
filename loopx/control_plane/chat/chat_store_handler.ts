@@ -67,12 +67,41 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
   "event.list_completing": listCompletingTurns,
 };
 
+const OPS_WITHOUT_SESSION_ID = new Set([
+  "event.compact_completed",
+  "event.compact_rows",
+  "event.list_completing",
+  "receipt.has_delivered_live_steer",
+]);
+
+const OPS_WITH_TURN_ID = new Set([
+  "queue.mutate",
+  "queue.complete_recovered_terminalization",
+  "queue.fail_unrecoverable",
+  "turn.load",
+  "turn.retain_native_result",
+  "turn.update",
+  "turn.begin_interrupt",
+  "turn.finalize_managed_completion",
+  "turn.finalize_attached_completion",
+  "turn.complete_attached",
+  "event.append_completed_response",
+  "event.append_batch",
+]);
+
 export async function transactChatStore(rawParams: JsonObject): Promise<JsonObject> {
   const params = requireJsonObject(rawParams, "chat.store.transact params");
   const op = requireNonEmptyString(params.op, "chat.store.transact op");
   const handler = Object.hasOwn(CHAT_STORE_OPS, op) ? CHAT_STORE_OPS[op] : undefined;
   if (!handler) {
     throwChatValueError(`unsupported chat.store.transact op: ${op}`);
+  }
+  requireNonEmptyString(params.runtime_root, `${op} runtime_root`);
+  if (!OPS_WITHOUT_SESSION_ID.has(op)) {
+    requireNonEmptyString(params.session_id, `${op} session_id`);
+  }
+  if (OPS_WITH_TURN_ID.has(op)) {
+    requireNonEmptyString(params.turn_id, `${op} turn_id`);
   }
   return await handler(params);
 }
