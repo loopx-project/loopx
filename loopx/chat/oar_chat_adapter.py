@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
 from dataclasses import dataclass, field
+import json
 import math
 import os
 from pathlib import Path
@@ -214,59 +215,60 @@ def _agy_oar_max_transcript_bytes() -> int:
     return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
 
 
-def _latest_terminal_managed_failure_or_untyped(controller: Any, session: Mapping[str, Any]) -> bool:
-    if session.get("last_error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+def _is_terminal_managed_timeout_or_untyped(
+    controller: Any, store: Any, sid: str, turn: Mapping[str, Any],
+) -> bool:
+    if turn.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
         return True
-    sid = str(session.get("session_id") or "")
-    if not sid:
-        return False
+    nlx = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
+    if isinstance(nlx, Mapping):
+        if nlx.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+            return True
+        if nlx.get("result_kind") == "wait":
+            from ..capabilities.native_chat.managed_progress import stopped_wait_reason
+
+            # Older host-only results carry the explicit diagnostic inline.
+            if "receipt" not in nlx:
+                host = nlx.get("host_result")
+                return isinstance(host, Mapping) and host.get("classification") == "no_typed_host_result"
+            if turn.get("session_id") != sid:
+                return False
+            return stopped_wait_reason(controller, store, turn, nlx) == "no_typed_host_result"
+    return False
+
+
+def _recent_managed_failures(controller: Any, sid: str, required: int) -> bool:
     from .store import TERMINAL_TURN_STATES
 
     store = controller.store
     seen: set[str] = set()
     try:
-        messages = store.messages(sid)
-    except Exception:
-        return False
-    for row in reversed(messages):
-        tid = row.get("turn_id") if isinstance(row, Mapping) else None
-        if not isinstance(tid, str) or not tid or tid in seen:
-            continue
-        seen.add(tid)
-        if len(seen) > 16:
-            break
-        try:
+        for row in reversed(store.messages(sid)):
+            tid = row.get("turn_id") if isinstance(row, Mapping) else None
+            if not isinstance(tid, str) or not tid or tid in seen:
+                continue
+            seen.add(tid)
+            if len(seen) > 16:
+                break
             turn = store.load_turn(sid, tid)
-        except Exception:
-            continue
-        if not isinstance(turn, Mapping) or turn.get("origin") != "native_loopx":
-            continue
-        if turn.get("status") not in TERMINAL_TURN_STATES:
-            continue
-        if turn.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
-            return True
-        nlx = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
-        if isinstance(nlx, Mapping):
-            if nlx.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
+            if not isinstance(turn, Mapping):
+                break
+            if turn.get("origin") != "native_loopx" or turn.get("status") not in TERMINAL_TURN_STATES:
+                continue
+            if not _is_terminal_managed_timeout_or_untyped(controller, store, sid, turn):
+                break
+            required -= 1
+            if not required:
                 return True
-            if nlx.get("result_kind") == "wait":
-                from ..capabilities.native_chat.managed_progress import stopped_wait_reason
-
-                # Older host-only results carry the explicit diagnostic inline.
-                if "receipt" not in nlx:
-                    host = nlx.get("host_result")
-                    return isinstance(host, Mapping) and host.get("classification") == "no_typed_host_result"
-                if turn.get("session_id") != sid:
-                    return False
-                return stopped_wait_reason(controller, store, turn, nlx) == "no_typed_host_result"
-        return False
+    except (OSError, KeyError, ValueError):
+        pass  # Gaps cannot establish consecutive failures.
     return False
 
 
 def should_rotate_bloated_agy_oar_thread(
     controller: Any, *, session: Mapping[str, Any], selected_agent: str, native_resume: str | None,
 ) -> bool:
-    """Rotate managed agy-cli OAR sessions off bloated or stream-stalled upstream threads."""
+    """Rotate managed agy-cli OAR sessions off bloated or persistently stream-stalled upstream threads."""
     if not (session.get("managed_agent_id") and selected_agent == "agy-cli" and native_resume):
         return False
     if not _AGY_THREAD_ID_RE.fullmatch(native_resume):
@@ -287,19 +289,27 @@ def should_rotate_bloated_agy_oar_thread(
         size = 0
     if size >= max_bytes:
         return True
-    if not _latest_terminal_managed_failure_or_untyped(controller, session):
+    if not size:
         return False
-    if size >= max(1, max_bytes // 3):
+    short = size < max(1, max_bytes // 3)
+    if not _recent_managed_failures(controller, str(session.get("session_id") or ""), 2 if short else 1):
+        return False
+    if not short:
         return True
-    if size > 0:
-        try:
-            with transcript.open("rb") as fh:
-                fh.seek(max(0, size - 4096))
-                tail = fh.read().decode("utf-8", errors="replace").lower()
-            if any(marker in tail for marker in _AGY_STREAM_TIMEOUT_MARKERS):
-                return True
-        except OSError:
-            pass
+    # A short thread needs corroboration from a provider error, never quoted message text.
+    try:
+        with transcript.open("rb") as fh:
+            fh.seek(max(0, size - 4096))
+            for line in fh.read(4096).splitlines():
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                error = event.get("error") if isinstance(event, dict) else None
+                if isinstance(error, str) and any(marker in error.lower() for marker in _AGY_STREAM_TIMEOUT_MARKERS):
+                    return True
+    except OSError:
+        pass
     return False
 
 

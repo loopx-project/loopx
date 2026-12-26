@@ -1185,26 +1185,56 @@ def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.Monke
     assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="codex", native_resume=tid) is False
     assert _should_rotate_bloated_agy_oar_thread(healthy, session={"session_id": "s1"}, selected_agent="agy-cli", native_resume=tid) is False
 
-    # Small thread with stream idle timeout tail + prior no_typed_host_result -> rotate!
-    log_path.write_text('{"error":"API error (attempt 8): request failed: stream idle timeout (5m0s): context deadline exceeded"}\n', encoding="utf-8")
+    # Short thread (< max_bytes // 3) with a SINGLE transient stream idle timeout MUST NOT rotate.
+    log_path.write_text('{"error":"API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded"}\n', encoding="utf-8")
     assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="agy-cli", native_resume=tid) is False
-    failed = Mock()
-    failed.store.messages.return_value = [{"turn_id": "turn1"}]
-    failed.store.load_turn.return_value = {
+    untyped_turn = {
         "origin": "native_loopx", "session_id": "s1",
         "status": "completed",
         "response": {"message": "本轮等待后续执行条件。", "native_loopx": {"result_kind": "wait", "host_result": {"classification": "no_typed_host_result"}}},
     }
-    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid) is True
+    healthy_turn = {
+        "origin": "native_loopx", "session_id": "s1",
+        "status": "completed",
+        "response": {"message": "Done", "native_loopx": {"ok": True, "result_kind": "validated_progress"}},
+    }
+    single_failed = Mock()
+    single_failed.store.messages.return_value = [{"turn_id": "turn1"}, {"turn_id": "turn2"}]
+    single_failed.store.load_turn.side_effect = lambda _sid, turn_id: untyped_turn if turn_id == "turn2" else healthy_turn
+    assert _should_rotate_bloated_agy_oar_thread(single_failed, session=session, selected_agent="agy-cli", native_resume=tid) is False
 
-    # A normal wait can have the very same saved copy as an untyped response.
-    turn = failed.store.load_turn.return_value
-    turn["response"]["native_loopx"] = {"result_kind": "wait", "receipt": {"result_kind": "wait"}}
-    log_path.write_text("x" * 400, encoding="utf-8")
-    assert not _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid)
-    turn["error_code"] = "executor_timeout"
-    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid)
+    # Short thread with >= 2 CONSECUTIVE timeout/untyped failures + stream idle timeout tail -> rotate!
+    repeated_failed = Mock()
+    repeated_failed.store.messages.return_value = [{"turn_id": "turn1"}, {"turn_id": "turn2"}]
+    repeated_failed.store.load_turn.return_value = untyped_turn
+    assert _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid) is True
+
+    log_path.write_text('{"message":"stream idle timeout"}\n', encoding="utf-8")
+    assert not _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid)
+    log_path.write_text('{"error":"stream idle timeout"}\n', encoding="utf-8")
+
+    # A missing intermediate result cannot prove consecutive failures.
+    repeated_failed.store.messages.return_value.insert(1, {"turn_id": "missing"})
+    repeated_failed.store.load_turn.side_effect = [untyped_turn, FileNotFoundError(), untyped_turn]
+    assert not _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid)
+
+    # Medium thread (>= max_bytes // 3) with 1 timeout/untyped failure -> rotate!
+    log_path.write_text("y" * 400, encoding="utf-8")
+    assert _should_rotate_bloated_agy_oar_thread(single_failed, session=session, selected_agent="agy-cli", native_resume=tid) is True
+
+    # A normal wait can have the very same saved copy as an untyped response and must NOT rotate.
+    normal_wait_turn = {
+        "origin": "native_loopx", "session_id": "s1",
+        "status": "completed",
+        "response": {"message": "本轮等待后续执行条件。", "native_loopx": {"result_kind": "wait", "receipt": {"result_kind": "wait"}}},
+    }
+    wait_ctrl = Mock()
+    wait_ctrl.store.messages.return_value = [{"turn_id": "turn1"}]
+    wait_ctrl.store.load_turn.return_value = normal_wait_turn
+    assert not _should_rotate_bloated_agy_oar_thread(wait_ctrl, session=session, selected_agent="agy-cli", native_resume=tid)
+    normal_wait_turn["error_code"] = "executor_timeout"
+    assert _should_rotate_bloated_agy_oar_thread(wait_ctrl, session=session, selected_agent="agy-cli", native_resume=tid)
 
     # Explicit disable via LOOPX_AGY_MAX_TRANSCRIPT_BYTES=0 -> never rotate.
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "0")
-    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid) is False

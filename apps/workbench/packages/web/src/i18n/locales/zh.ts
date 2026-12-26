@@ -4891,6 +4891,8 @@ export const zh = {
   'loopx.switch.subscription': '可选订阅，留空使用本机默认设置，不沿用之前的绑定。',
   'loopx.switch.reader': '仅用于核对原记录。接手方沿用工作树和历史，另开线程，使用自己的账号。',
   'loopx.switch.open': (name: string) => '交接给 ' + name,
+  'loopx.switch.openInPlace': (name: string) => '原地交接（' + name + '）',
+  'loopx.switch.inPlaceOption': (name: string) => name + '（新线程）',
   'loopx.switch.unsupported': '不支持托管执行。',
   'loopx.switch.unavailable': '目标执行器当前不可用，请检查本机登录和执行器。',
   'loopx.switch.select': '请选择',
