@@ -26,6 +26,7 @@ from .active_state_editing import (
 from .contract import normalize_todo_id
 from ..effect_runtime import EffectRuntimeRejected
 from .goal_todo_projection import project_todo_read
+from .todos_regular_file_io import read_regular_text
 
 
 TodoCompletionProjectionSource = Literal["materialized"]
@@ -35,7 +36,7 @@ def _read_legacy_todo_record(
     state_file: Path, *, todo_id: str,
 ) -> tuple[dict[str, Any], set[str], TodoCompletionProjectionSource]:
     """Decode explicit legacy Markdown; canonical callers never enter this IO path."""
-    lines = state_file.read_text(encoding="utf-8").splitlines()
+    lines = read_regular_text(state_file).splitlines()
     block: dict[str, Any] | None = None
     projection_source: TodoCompletionProjectionSource = "materialized"
     match = find_todo_block(lines, todo_id=todo_id)

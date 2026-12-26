@@ -33,15 +33,19 @@ def resolve_goal_state(
         if project is None:
             raise ValueError("relative state file requires --project or registry repo")
         state_file = project / state_file
-    state_file = state_file.resolve()
+    resolved_target = state_file.resolve()
     if state_file_override is not None:
         if project is None:
             raise ValueError("--state-file override requires --project or a registry goal with repo")
         registered_resolved = (
             registered_state_file.resolve() if registered_state_file is not None else None
         )
-        if state_file != registered_resolved and not state_file.is_relative_to(project):
+        if resolved_target != registered_resolved and not resolved_target.is_relative_to(project):
             raise ValueError(
-                f"--state-file {state_file} escapes project root {project}"
+                f"--state-file {resolved_target} escapes project root {project}"
             )
+    if state_file.is_symlink():
+        state_file = state_file.parent.resolve() / state_file.name
+    else:
+        state_file = resolved_target
     return goal, project, state_file
