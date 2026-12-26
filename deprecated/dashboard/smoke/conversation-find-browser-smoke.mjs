@@ -63,9 +63,12 @@ try {
     assert(!JSON.stringify(partial).includes("Unrelated conversation"));
     const partialMarkdown = await download("Markdown");
     await page.getByText(zh ? "已取消排队" : "Cancelled before starting", {exact: true}).waitFor();
+    for (const exported of [JSON.stringify(partial), partialMarkdown]) {
+      assert(!exported.includes("Cancelled before dequeue."), "Deferred input never entered the transcript");
+    }
     const cancelled = partial.messages.find(message => message.text === "Do not execute this cancelled instruction.");
     assert(cancelled, "The original cancelled input remains in the transcript");
-    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 1});
+    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 2});
     assert.deepEqual({json: cancelled.queue_input_cancelled === true,
       markdown: partialMarkdown.includes('"queue_input_cancelled":true')},
       {json: true, markdown: true}, "Both downloads must preserve the real cancellation receipt shown by the timeline");
@@ -188,7 +191,7 @@ try {
     await page.getByRole("navigation", {name: zh ? "管家视图" : "Manager view"}).getByRole("button", {name: /^(Chat|对话)$/}).click();
     assert.equal(await input.count(), 0, "Changing the conversation discards its private search");
     assert.equal(api.turnRequests.length, 0);
-    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 1});
+    assert.deepEqual(await command("inspect"), {store_unchanged: true, turn_count: 2});
     await workspace.close(); workspace = null;
   }
   console.log("conversation-find: packaged HTTP/store, en/zh, full-text expansion, navigation/wrap, literal no-match, scope reset, narrow layout and zero writes passed");
