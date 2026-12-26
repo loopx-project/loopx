@@ -32,8 +32,12 @@ function workbenchBuild(dir: string, lifecycle = nodeHostLifecycle) {
   return app;
 }
 
+function shortTmpDir(): string {
+  return process.platform === 'darwin' ? '/tmp' : tmpdir();
+}
+
 test('a Desktop recovery bundle stays subordinate to an operator pin', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'wb-desktop-bundle-'));
+  const root = mkdtempSync(join(shortTmpDir(), 'wb-desktop-bundle-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, 'state');
   mkdirSync(state);
@@ -212,7 +216,7 @@ test('--with-core and the Workbench bridge resolve relative OAR storage from the
 });
 
 test('managed launch accepts a matching Node-host build and rejects prior Python-bridge builds before spawning', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'wb-protocol-compat-'));
+  const dir = mkdtempSync(join(shortTmpDir(), 'wb-protocol-compat-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const worker = join(root, 'loopx/control_plane/runtime/workbench_service.ts');
@@ -672,7 +676,7 @@ test('workbench_autostart includes Linux x86_64 TypeScript V8 flags and verifies
 });
 
 test('stopped launches follow the active release and retain saved external pins', async () => {
-  const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-upgrade-'));
+  const root = mkdtempSync(join(shortTmpDir(), 'wb-upgrade-'));
   const { LOOPX_WORKBENCH_DIR, LOOPX_WORKBENCH_HOME, LOOCHAT_HOME } = process.env;
   delete process.env.LOOPX_WORKBENCH_DIR;
   delete process.env.LOOPX_WORKBENCH_HOME;
@@ -763,7 +767,7 @@ test('missing or unbuilt Workbench emits typed error_code over CLI JSON', t => {
 });
 
 test('managed Core receives explicit runtimeRoot before chat, retains ownership across restarts, and stops cleanly', async t => {
-  const dir = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-rt-'));
+  const dir = mkdtempSync(join(shortTmpDir(), 'wb-rt-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = join(dir, 'st');
   mkdirSync(state, { recursive: true });

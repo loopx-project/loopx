@@ -250,6 +250,8 @@ for (const retired of [
   "settlement.receipt_bound_terminal_phase",
   "todo.completion.reduce",
   "todo.monitor_metadata.plan",
+  "collaboration.result.delivery_ready",
+  "explore.research.completion",
 ]) {
   test(`unused leaf RPC ${retired} fails closed`, async () => {
     assert.equal(handlers.has(retired), false);
