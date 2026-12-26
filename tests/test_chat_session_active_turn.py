@@ -140,7 +140,7 @@ def test_concurrent_managed_turn_creation_claims_active_once(
     monkeypatch,
 ) -> None:
     store, session_id = _create_chat_session(tmp_path)
-    turn_write_threads = _slow_new_turn_writes(monkeypatch)
+    _slow_new_turn_writes(monkeypatch)
     results, errors = _run_two_client_turn_creators(
         lambda client_turn_id: store.create_turn(
             session_id,
@@ -926,7 +926,7 @@ def test_concurrent_queued_turn_creation_is_atomic(
         )
         assert created
         assert queued["status"] == "queued"
-    turn_write_threads = _slow_new_turn_writes(monkeypatch)
+    _slow_new_turn_writes(monkeypatch)
     results, errors = _run_two_client_turn_creators(
         lambda client_turn_id: store.create_queued_turn(
             session_id,
@@ -952,7 +952,7 @@ def test_concurrent_queued_turn_creation_is_idempotent(
     monkeypatch,
 ) -> None:
     store, session_id = _create_chat_session(tmp_path)
-    turn_write_threads = _slow_new_turn_writes(monkeypatch)
+    _slow_new_turn_writes(monkeypatch)
     results: list[tuple[str, str, bool]] = []
 
     def create() -> None:
