@@ -226,6 +226,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         strict: bool = False,
         include_reserved: bool = False,
         capacity_at: str | None = None,
+        include_recovery: bool = False,
     ) -> list[dict[str, object]]:
         return _queued_turns(
             self,
@@ -233,7 +234,12 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             strict=strict,
             include_reserved=include_reserved,
             capacity_at=capacity_at,
+            include_recovery=include_recovery,
         )
+
+    def has_queued_claim_work(self, session_id: str) -> bool:
+        """True when a Turn is claimable or carries a ``_queue_mutation`` to recover/quarantine."""
+        return bool(self.queued_turns(session_id, include_recovery=True))
 
     def queue_steering_lock(self, session_id: str, turn_id: str) -> AbstractContextManager[object]:
         """Use the same Session->Turn fences as automatic queue consumption."""

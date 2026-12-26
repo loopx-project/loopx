@@ -635,3 +635,145 @@ def test_ts_queued_action_handlers_match_ts_exported_constants() -> None:
     )
     assert claim_handled == set(ts_actions["claim"])
     assert recovery_handled == set(ts_actions["recovery"])
+
+
+def test_admission_validator_recovers_orphaned_mutations_in_fifo_order(tmp_path: Path) -> None:
+    store, sid = _make_store_and_session(tmp_path)
+    t1, _ = store.create_queued_turn(sid, client_turn_id="val-edit-1", message="Old head", origin="web")
+    t1_id = str(t1["turn_id"])
+    t2, _ = store.create_queued_turn(sid, client_turn_id="val-next-2", message="Second item", origin="web")
+    t2_id = str(t2["turn_id"])
+
+    t1_path = store._turn_path(sid, t1_id)
+    raw_t1 = json.loads(t1_path.read_text(encoding="utf-8"))
+    raw_t1["_queue_mutation"] = {
+        "operation_id": "val-edit-op",
+        "action": "edit",
+        "expected_revision": 0,
+        "input_revision": 1,
+        "message": "Edited head",
+    }
+    t1_path.write_text(json.dumps(raw_t1), encoding="utf-8")
+
+    observed: list[tuple[str, str, int | None]] = []
+
+    def validator(turn: dict[str, object]) -> None:
+        observed.append((str(turn["turn_id"]), str(turn.get("message")), turn.get("input_revision")))  # type: ignore[arg-type]
+
+    claimed = store.claim_next_queued_turn(sid, host_claim_id="host-val-1", admission_validator=validator)
+    assert claimed is not None and claimed["turn_id"] == t1_id
+    assert claimed["message"] == "Edited head"
+    assert observed == [(t1_id, "Edited head", 1)]
+
+    store.release_active_turn(sid, t1_id)
+    store.update_turn(sid, t1_id, status="completed")
+
+    # Orphaned cancel on t2 followed by t3 advances cleanly to t3.
+    t3, _ = store.create_queued_turn(sid, client_turn_id="val-after-cancel-3", message="Third item", origin="web")
+    t3_id = str(t3["turn_id"])
+    t2_path = store._turn_path(sid, t2_id)
+    raw_t2 = json.loads(t2_path.read_text(encoding="utf-8"))
+    raw_t2["_queue_mutation"] = {
+        "operation_id": "val-cancel-op",
+        "action": "cancel",
+        "expected_revision": 0,
+        "input_revision": 1,
+    }
+    t2_path.write_text(json.dumps(raw_t2), encoding="utf-8")
+
+    observed.clear()
+    claimed_t3 = store.claim_next_queued_turn(sid, host_claim_id="host-val-2", admission_validator=validator)
+    assert claimed_t3 is not None and claimed_t3["turn_id"] == t3_id
+    assert observed == [(t3_id, "Third item", None)]
+    assert store.load_turn(sid, t2_id)["status"] == "interrupted"  # type: ignore[index]
+
+
+def test_corrupt_queue_mutation_receipts_quarantine_and_advance(tmp_path: Path) -> None:
+    store, sid = _make_store_and_session(tmp_path)
+    cases = [
+        ("empty", {}, "queued_turn_mutation_invalid", True),
+        ("bad-op", {"operation_id": "bad/id", "action": "cancel", "expected_revision": 0, "input_revision": 1}, "queued_turn_mutation_invalid", True),
+        ("blank-edit", {"operation_id": "blank-op", "action": "edit", "expected_revision": 0, "input_revision": 1, "message": "   "}, "queued_turn_mutation_invalid", True),
+        ("stale-rev", {"operation_id": "stale-op", "action": "cancel", "expected_revision": 3, "input_revision": 4}, "queue_input_revision_conflict", False),
+    ]
+    for label, bad_mutation, expected_code, strict_rejects in cases:
+        bad, _ = store.create_queued_turn(sid, client_turn_id=f"py-bad-{label}", message=f"Bad {label}", origin="web")
+        bad_id = str(bad["turn_id"])
+        healthy, _ = store.create_queued_turn(sid, client_turn_id=f"py-ok-{label}", message=f"OK {label}", origin="web")
+        healthy_id = str(healthy["turn_id"])
+        bad_path = store._turn_path(sid, bad_id)
+        raw_bad = json.loads(bad_path.read_text(encoding="utf-8"))
+        raw_bad["_queue_mutation"] = bad_mutation
+        bad_path.write_text(json.dumps(raw_bad), encoding="utf-8")
+
+        # Strict GET /queue read still fails closed on structurally corrupt metadata.
+        if strict_rejects:
+            with pytest.raises((ValueError, RuntimeError)):
+                store.queued_turns(sid, strict=True, include_reserved=True)
+        # Recovery check wakes consumer even when the head carries a corrupt/stale mutation.
+        assert store.has_queued_claim_work(sid) is True
+
+        claimed = store.claim_next_queued_turn(sid, host_claim_id=f"host-py-{label}")
+        assert claimed is not None and claimed["turn_id"] == healthy_id
+        quarantined = store.load_turn(sid, bad_id)
+        assert quarantined is not None
+        assert quarantined["status"] == "failed"
+        assert quarantined["error_code"] == expected_code
+        assert "_queue_mutation" not in quarantined
+        events = store.events_after(sid, bad_id, None)
+        assert any(ev.get("kind") == "turn.failed" and ev.get("payload", {}).get("error_code") == expected_code for ev in events)
+        store.release_active_turn(sid, healthy_id)
+        store.update_turn(sid, healthy_id, status="completed")
+
+
+def test_cold_start_and_consumer_wake_for_sole_mutation_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from loopx.hosts import chat_generation
+
+    store, sid = _make_store_and_session(tmp_path)
+    sole, _ = store.create_queued_turn(sid, client_turn_id="sole-mut", message="Sole item", origin="web")
+    sole_id = str(sole["turn_id"])
+    sole_path = store._turn_path(sid, sole_id)
+    raw = json.loads(sole_path.read_text(encoding="utf-8"))
+    raw["_queue_mutation"] = {
+        "operation_id": "sole-cancel-op",
+        "action": "cancel",
+        "expected_revision": 0,
+        "input_revision": 1,
+    }
+    sole_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # Default queued_turns hides _queue_mutation, while has_queued_claim_work wakes recovery.
+    assert store.queued_turns(sid) == []
+    assert store.has_queued_claim_work(sid) is True
+
+    resumed: list[str] = []
+    monkeypatch.setattr(
+        "loopx.chat.session_open.session_context",
+        lambda *_a, **_kw: {"project": str(tmp_path), "objective": "obj", "title": "title"},
+    )
+    fake_server = SimpleNamespace(
+        chat_store=store,
+        registry_path=tmp_path / "registry.json",
+        runtime_controller=SimpleNamespace(
+            recover_exited_turn=lambda *_a, **_kw: None,
+            resume_session_queue=lambda *, session_id, **_kw: resumed.append(session_id),
+        ),
+    )
+    chat_generation._resume(fake_server, sid)  # type: ignore[arg-type]
+    assert resumed == [sid]
+
+    # Pending steering without _queue_mutation must NOT wake recovery.
+    raw.pop("_queue_mutation")
+    raw["_queue_steering"] = {
+        "schema_version": "loopx_chat_queue_steering_v1",
+        "status": "pending",
+        "client_ingress_id": "ing-only",
+        "target_turn_id": "active-only",
+        "operation_id": "op-only",
+    }
+    sole_path.write_text(json.dumps(raw), encoding="utf-8")
+    assert store.has_queued_claim_work(sid) is False

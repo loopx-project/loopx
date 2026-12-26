@@ -25,6 +25,7 @@ def _flush_session_events(host: IngressStoreHostProtocol, session_id: str) -> No
 def queued_turns(
     host: IngressStoreHostProtocol, session_id: str, *, strict: bool = False,
     include_reserved: bool = False, capacity_at: str | None = None,
+    include_recovery: bool = False,
 ) -> list[dict[str, object]]:
     """List ordered queued Turns persisted and selected by the TypeScript store."""
     failed = getattr(host, "_last_read_error_paths", None)
@@ -38,9 +39,17 @@ def queued_turns(
             setattr(host, "_last_read_error_paths", err_map)
         err_map[session_id] = error_path
 
+    payload: dict[str, object] = {
+        "session_id": session_id,
+        "strict": strict,
+        "include_reserved": include_reserved,
+        "capacity_at": capacity_at,
+    }
+    if include_recovery:
+        payload["include_recovery"] = True
     raw = chat_store_transact(
         host.root.parent, "queue.list",
-        {"session_id": session_id, "strict": strict, "include_reserved": include_reserved, "capacity_at": capacity_at},
+        payload,
         on_error_path=record_error,
     ).get("turns")
     return cast(list[dict[str, object]], raw) if isinstance(raw, list) else []
@@ -194,12 +203,20 @@ def recover_queued_turn_input(
 
 def settle_expired_queued_turns(
     host: IngressStoreHostProtocol, session_id: str, *, now: datetime,
+    recover_mutations: bool = False, held_lock_paths: tuple[Path, ...] = (),
 ) -> list[dict[str, object]]:
     """Persist queue expiry in TypeScript and return the live queued Turns."""
     _flush_session_events(host, session_id)
+    payload: dict[str, object] = {
+        "session_id": session_id,
+        "now": now.isoformat().replace("+00:00", "Z"),
+    }
+    if recover_mutations:
+        payload["recover_mutations"] = True
     raw = chat_store_transact(
         host.root.parent, "queue.settle_expired",
-        {"session_id": session_id, "now": now.isoformat().replace("+00:00", "Z")},
+        payload,
+        held_lock_paths=held_lock_paths,
         drop_cache=store_cache_dropper(host),
     ).get("turns")
     return cast(list[dict[str, object]], raw) if isinstance(raw, list) else []

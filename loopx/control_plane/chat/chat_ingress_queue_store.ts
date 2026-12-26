@@ -3,16 +3,20 @@ import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import {
+  planQueuedChatClaim,
   planQueuedChatInputRecovery,
   planQueuedChatMutation,
   planQueuedChatReorder,
   selectQueuedChatTurns,
 } from "../turn_driver/chat_queue_steering.ts";
+import { dropHistoryCacheForSession } from "./chat_session_history.ts";
 import {
   CHAT_SESSION_MODE_MANAGED,
   CHAT_TURN_SCHEMA_VERSION,
   MESSAGE_PAYLOAD_FIELDS,
   QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
+  QUEUED_TURN_MUTATION_INVALID_CODE,
+  QUEUED_TURN_MUTATION_INVALID_ERROR,
   appendEventsUnderLock,
   appendMessageUnderLock,
   applySourceNumberTokens,
@@ -182,17 +186,48 @@ function validateReorderRequest(raw: unknown): string[] {
   return turnIds;
 }
 
-export async function queuedTurnsUnlocked(
+function sortQueuedTurnRows(session: JsonObject, rows: readonly JsonObject[]): JsonObject[] {
+  const orderRank = queueOrderRank(session);
+  return [...rows].sort((a, b) => {
+    const ta = String(a.turn_id ?? "");
+    const tb = String(b.turn_id ?? "");
+    const ra = orderRank.get(ta);
+    const rb = orderRank.get(tb);
+    const ga = ra !== undefined ? 0 : 1;
+    const gb = rb !== undefined ? 0 : 1;
+    if (ga !== gb) return ga - gb;
+    if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
+    const cmp = compareChronology(a.created_at, b.created_at);
+    if (cmp !== 0) return cmp;
+    return ta < tb ? -1 : ta > tb ? 1 : 0;
+  });
+}
+
+function isPendingSteeringTurn(turn: JsonObject): boolean {
+  return isRecord(turn._queue_steering) && turn._queue_steering.status === "pending";
+}
+
+export async function listOrderedQueuedTurnCandidatesUnlocked(
   paths: ChatStorePaths,
   sessionId: string,
-  options: { strict?: boolean; includeReserved?: boolean; capacityAt?: string | null } = {},
+  options: {
+    strict?: boolean;
+    includeReserved?: boolean;
+    capacityAt?: string | null;
+    allowInvalidMutation?: boolean;
+  } = {},
 ): Promise<{ rows: JsonObject[]; numbers: SourceNumbers }> {
   const session = await loadSessionFromPath(sessionPath(paths, sessionId), paths);
   if (session === null) {
     throwChatKeyError("chat session was not found");
   }
   const activeTurnId = String(session.active_turn_id ?? "");
-  const { rows, numbers } = await listQueuedTurnRows(paths, sessionId, activeTurnId, options.strict === true);
+  const { rows, numbers } = await listQueuedTurnRows(
+    paths,
+    sessionId,
+    activeTurnId,
+    options.strict === true,
+  );
   if (
     rows.length === 0 &&
     !options.strict &&
@@ -201,39 +236,59 @@ export async function queuedTurnsUnlocked(
   ) {
     return { rows: [], numbers };
   }
-  const selected = selectTurnIdsInProcess(rows, activeTurnId, {
-    includeReserved: options.includeReserved,
-    capacityAt: options.capacityAt,
-  });
-  const orderRank = queueOrderRank(session);
+  let filtered: JsonObject[];
+  if (options.allowInvalidMutation === true && options.strict !== true) {
+    filtered = rows.filter((row) => {
+      if (row._queue_mutation !== null && row._queue_mutation !== undefined) {
+        return true;
+      }
+      const selected = selectTurnIdsInProcess([row], activeTurnId, {
+        includeReserved: options.includeReserved,
+        capacityAt: options.capacityAt,
+      });
+      return typeof row.turn_id === "string" && selected.has(row.turn_id);
+    });
+  } else {
+    const selected = selectTurnIdsInProcess(rows, activeTurnId, {
+      includeReserved: options.includeReserved,
+      capacityAt: options.capacityAt,
+    });
+    filtered = rows.filter((row) => typeof row.turn_id === "string" && selected.has(row.turn_id));
+  }
   return {
-    rows: rows
-      .filter((row) => typeof row.turn_id === "string" && selected.has(row.turn_id))
-      .sort((a, b) => {
-        const ta = String(a.turn_id ?? "");
-        const tb = String(b.turn_id ?? "");
-        const ra = orderRank.get(ta);
-        const rb = orderRank.get(tb);
-        const ga = ra !== undefined ? 0 : 1;
-        const gb = rb !== undefined ? 0 : 1;
-        if (ga !== gb) return ga - gb;
-        if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
-        const cmp = compareChronology(a.created_at, b.created_at);
-        if (cmp !== 0) return cmp;
-        return ta < tb ? -1 : ta > tb ? 1 : 0;
-      }),
+    rows: sortQueuedTurnRows(session, filtered),
     numbers,
   };
+}
+
+export async function queuedTurnsUnlocked(
+  paths: ChatStorePaths,
+  sessionId: string,
+  options: { strict?: boolean; includeReserved?: boolean; capacityAt?: string | null } = {},
+): Promise<{ rows: JsonObject[]; numbers: SourceNumbers }> {
+  return await listOrderedQueuedTurnCandidatesUnlocked(paths, sessionId, options);
 }
 
 export async function queuedTurns(params: JsonObject): Promise<JsonObject> {
   const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
-  const { rows, numbers } = await queuedTurnsUnlocked(paths, sessionId, {
-    strict: params.strict === true,
-    includeReserved: params.include_reserved === true,
-    capacityAt: typeof params.capacity_at === "string" ? params.capacity_at : null,
-  });
+  const strict = params.strict === true;
+  const includeRecovery = !strict && params.include_recovery === true;
+  const { rows, numbers } = includeRecovery
+    ? await listOrderedQueuedTurnCandidatesUnlocked(paths, sessionId, {
+        strict: false,
+        includeReserved: true,
+        allowInvalidMutation: true,
+        capacityAt: typeof params.capacity_at === "string" ? params.capacity_at : null,
+      }).then((res) => ({
+        rows: res.rows.filter((row) => !isPendingSteeringTurn(row)),
+        numbers: res.numbers,
+      }))
+    : await queuedTurnsUnlocked(paths, sessionId, {
+        strict,
+        includeReserved: params.include_reserved === true,
+        capacityAt: typeof params.capacity_at === "string" ? params.capacity_at : null,
+      });
   const out: JsonObject = { turns: rows };
   return {
     ...out,
@@ -366,7 +421,7 @@ export async function recoverQueuedTurnInputUnlocked(
     role: "user",
     turn_id: turnId,
     text: String(turn.message ?? ""),
-    origin: String(turn.origin ?? ""),
+    origin: typeof turn.origin === "string" && turn.origin ? turn.origin : null,
     attachments: expectedAttachments,
     ...(Object.hasOwn(turn, "uploads") ? { uploads: turn.uploads } : {}),
   };
@@ -420,7 +475,7 @@ export async function recoverQueuedTurnInputUnlocked(
           role: "user",
           turnId,
           text: String(expected.text),
-          origin: String(expected.origin),
+          origin: typeof expected.origin === "string" ? expected.origin : null,
           attachments: validatedAttachments,
           uploads: plan.include_uploads ? storedUploads : null,
           queueInputRevision: plan.queue_input_revision,
@@ -633,11 +688,73 @@ async function applyQueuedInputMutationUnlocked(
   return turn;
 }
 
+export type OrphanedMutationRecoveryResult =
+  | { outcome: "recovered"; turn: JsonObject; numbers: SourceNumbers }
+  | { outcome: "quarantined"; turn: JsonObject; numbers: SourceNumbers; errorCode: string };
+
+export async function quarantineCorruptQueuedMutationUnlocked(
+  paths: ChatStorePaths,
+  tPath: string,
+  ePath: string,
+  turnParsed: { value: JsonObject; numbers: SourceNumbers },
+  errorCode: string,
+  errorText: string,
+): Promise<{ turn: JsonObject; numbers: SourceNumbers }> {
+  const cur = turnParsed.value;
+  const completed = utcNowIso();
+  cur.status = "failed";
+  cur.error_code = errorCode;
+  cur.error = errorText;
+  cur.completed_at = completed;
+  cur.last_activity_at = completed;
+  delete cur._queue_mutation;
+  await atomicWriteChatJson(tPath, cur, {
+    preserveMode: true,
+    numbers: turnParsed.numbers,
+    paths,
+  });
+  await ensureTurnFailedEventUnlocked(paths, ePath, errorCode, errorText);
+  return { turn: cur, numbers: turnParsed.numbers };
+}
+
+export async function expireTurnIfDueUnlocked(
+  paths: ChatStorePaths,
+  tPath: string,
+  ePath: string,
+  current: JsonObject,
+  numbers: SourceNumbers,
+  nowMs: number,
+): Promise<boolean> {
+  const expiresMs = parseInstantMs(current.expires_at);
+  if (expiresMs === null || expiresMs > nowMs) {
+    return false;
+  }
+  const completed = utcNowIso();
+  current.status = "timed_out";
+  current.error_code = "session_queue_expired";
+  current.error = "Queued Agent ingress expired before dispatch.";
+  current.completed_at = completed;
+  current.last_activity_at = completed;
+  await atomicWriteChatJson(tPath, current, {
+    preserveMode: true,
+    numbers,
+    paths,
+  });
+  await appendEventsUnderLock(
+    ePath,
+    [{ kind: "turn.failed", payload: { error_code: "session_queue_expired" } }],
+    undefined,
+    paths,
+  );
+  return true;
+}
+
 /**
- * Idempotently finalize a persisted ``_queue_mutation`` receipt while the
- * caller holds the canonical Session->Turn->messages->events lock chain.
- * Live ``mutateQueuedInput`` holds those same four locks end to end, so any
- * receipt observed here was orphaned by an interrupted writer/crash.
+ * Idempotently finalize (or quarantine if corrupt/inconsistent) a persisted
+ * ``_queue_mutation`` receipt while the caller holds the canonical
+ * Session->Turn->messages->events lock chain. Live ``mutateQueuedInput`` holds
+ * those same four locks end to end, so any receipt observed here was orphaned
+ * by an interrupted writer/crash.
  */
 export async function recoverOrphanedQueuedMutationUnlocked(
   paths: ChatStorePaths,
@@ -650,7 +767,7 @@ export async function recoverOrphanedQueuedMutationUnlocked(
   sessionParsed: { value: JsonObject; numbers: SourceNumbers },
   turnParsed: { value: JsonObject; numbers: SourceNumbers },
   receipt: JsonObject,
-): Promise<{ turn: JsonObject; numbers: SourceNumbers }> {
+): Promise<OrphanedMutationRecoveryResult> {
   const request: JsonObject = {
     operation_id: receipt.operation_id,
     expected_revision: receipt.expected_revision,
@@ -665,16 +782,64 @@ export async function recoverOrphanedQueuedMutationUnlocked(
     input_revision: turn.input_revision ?? 0,
     operations: turn._queue_operations ?? [],
   };
-  const plan = planQueuedChatMutation({
-    session: sessionProjection(sessionParsed.value),
-    turn: turnInput,
-    request,
-  });
+  let plan: JsonObject;
+  try {
+    plan = planQueuedChatMutation({
+      session: sessionProjection(sessionParsed.value),
+      turn: turnInput,
+      request,
+    });
+  } catch {
+    const quarantined = await quarantineCorruptQueuedMutationUnlocked(
+      paths,
+      tPath,
+      ePath,
+      turnParsed,
+      QUEUED_TURN_MUTATION_INVALID_CODE,
+      QUEUED_TURN_MUTATION_INVALID_ERROR,
+    );
+    return {
+      outcome: "quarantined",
+      turn: quarantined.turn,
+      numbers: quarantined.numbers,
+      errorCode: QUEUED_TURN_MUTATION_INVALID_CODE,
+    };
+  }
   if (plan.action === "reject") {
-    throwChatRuntimeError(String(plan.error_code));
+    const errorCode = String(plan.error_code);
+    if (errorCode === "session_closed" || errorCode === "queue_steering_in_progress") {
+      throwChatRuntimeError(errorCode);
+    }
+    const quarantined = await quarantineCorruptQueuedMutationUnlocked(
+      paths,
+      tPath,
+      ePath,
+      turnParsed,
+      errorCode,
+      QUEUED_TURN_MUTATION_INVALID_ERROR,
+    );
+    return {
+      outcome: "quarantined",
+      turn: quarantined.turn,
+      numbers: quarantined.numbers,
+      errorCode,
+    };
   }
   if (plan.action !== "apply") {
-    throwChatRuntimeError("queue_mutation_recovery_conflict");
+    const quarantined = await quarantineCorruptQueuedMutationUnlocked(
+      paths,
+      tPath,
+      ePath,
+      turnParsed,
+      "queue_mutation_recovery_conflict",
+      QUEUED_TURN_MUTATION_INVALID_ERROR,
+    );
+    return {
+      outcome: "quarantined",
+      turn: quarantined.turn,
+      numbers: quarantined.numbers,
+      errorCode: "queue_mutation_recovery_conflict",
+    };
   }
   const appliedReceipt = isRecord(plan.receipt) ? plan.receipt : receipt;
   const updatedTurn = await applyQueuedInputMutationUnlocked(
@@ -691,7 +856,7 @@ export async function recoverOrphanedQueuedMutationUnlocked(
     appliedReceipt,
     turnParsed.numbers,
   );
-  return { turn: updatedTurn, numbers: turnParsed.numbers };
+  return { outcome: "recovered", turn: updatedTurn, numbers: turnParsed.numbers };
 }
 
 export async function mutateQueuedInput(params: JsonObject): Promise<JsonObject> {
@@ -1157,13 +1322,22 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
       );
       let queuedCount = 0;
       if (filteredCandidates.length > 0) {
-        const selected = selectTurnIdsInProcess(filteredCandidates, activeTurnId, {
-          includeReserved: true,
-          capacityAt: nowIso,
-        });
-        queuedCount = filteredCandidates.filter(
-          (row) => typeof row.turn_id === "string" && selected.has(row.turn_id),
-        ).length;
+        const mutationReserved = filteredCandidates.filter(
+          (row) => row._queue_mutation !== null && row._queue_mutation !== undefined,
+        );
+        const nonMutation = filteredCandidates.filter(
+          (row) => row._queue_mutation === null || row._queue_mutation === undefined,
+        );
+        queuedCount = mutationReserved.length;
+        if (nonMutation.length > 0) {
+          const selected = selectTurnIdsInProcess(nonMutation, activeTurnId, {
+            includeReserved: true,
+            capacityAt: nowIso,
+          });
+          queuedCount += nonMutation.filter(
+            (row) => typeof row.turn_id === "string" && selected.has(row.turn_id),
+          ).length;
+        }
       }
       if (queuedCount >= maxPending) {
         throwChatRuntimeError("session_queue_full");
@@ -1241,12 +1415,92 @@ export async function settleExpiredQueuedTurnsUnlocked(
   paths: ChatStorePaths,
   sessionId: string,
   nowMs: number,
+  options: {
+    recoverMutations?: boolean;
+    sessionParsed?: { value: JsonObject; numbers: SourceNumbers };
+  } = {},
 ): Promise<{ turns: JsonObject[]; numbers: SourceNumbers; droppedKeys: [string, string][] }> {
-  const { rows: candidates } = await queuedTurnsUnlocked(paths, sessionId);
   const liveTurns: JsonObject[] = [];
   const liveNumbers: SourceNumbers = new WeakMap();
   const droppedKeys: [string, string][] = [];
 
+  if (options.recoverMutations === true) {
+    const sPath = sessionPath(paths, sessionId);
+    const sessionParsed = options.sessionParsed ?? (await loadSessionParsed(sPath, paths));
+    if (!sessionParsed || sessionParsed.value.status === "closed") {
+      return { turns: liveTurns, numbers: liveNumbers, droppedKeys };
+    }
+    const { rows: candidates } = await listOrderedQueuedTurnCandidatesUnlocked(paths, sessionId, {
+      includeReserved: true,
+      allowInvalidMutation: true,
+    });
+    for (const turn of candidates) {
+      if (isPendingSteeringTurn(turn)) continue;
+      const turnId = String(turn.turn_id);
+      const tPath = turnPath(paths, sessionId, turnId);
+      const mPath = messagesPath(paths, sessionId);
+      const ePath = eventPath(paths, sessionId, turnId);
+      await withChatLocks(paths, [tPath, mPath, ePath], async () => {
+        let parsed = await loadTurnFromPath(tPath, paths);
+        let current = parsed?.value ?? null;
+        if (!current || !parsed || current.status !== "queued") return;
+        const claimPlan = planQueuedChatClaim({
+          active_turn_id: String(sessionParsed.value.active_turn_id ?? "") || null,
+          turn: {
+            turn_id: current.turn_id,
+            status: current.status,
+            goal_instance_id: current.goal_instance_id ?? null,
+            mutation: current._queue_mutation ?? null,
+            reservation: current._queue_steering ?? null,
+          },
+        });
+        if (claimPlan.action === "skip") return;
+        if (claimPlan.action === "quarantine_mutation") {
+          await quarantineCorruptQueuedMutationUnlocked(
+            paths,
+            tPath,
+            ePath,
+            parsed,
+            claimPlan.error_code,
+            claimPlan.error,
+          );
+          dropHistoryCacheForSession(paths, sessionId);
+          droppedKeys.push([sessionId, turnId]);
+          return;
+        }
+        if (claimPlan.action === "recover_mutation") {
+          const recovered = await recoverOrphanedQueuedMutationUnlocked(
+            paths,
+            sessionId,
+            turnId,
+            sPath,
+            tPath,
+            mPath,
+            ePath,
+            sessionParsed,
+            parsed,
+            claimPlan.receipt,
+          );
+          dropHistoryCacheForSession(paths, sessionId);
+          droppedKeys.push([sessionId, turnId]);
+          if (recovered.outcome === "quarantined" || recovered.turn.status !== "queued") {
+            return;
+          }
+          current = recovered.turn;
+          parsed = { value: recovered.turn, numbers: recovered.numbers };
+        }
+        if (await expireTurnIfDueUnlocked(paths, tPath, ePath, current, parsed.numbers, nowMs)) {
+          droppedKeys.push([sessionId, turnId]);
+          return;
+        }
+        copySourceNumbersForTree(current, parsed.numbers, liveNumbers);
+        liveTurns.push(current);
+      });
+    }
+    return { turns: liveTurns, numbers: liveNumbers, droppedKeys };
+  }
+
+  const { rows: candidates } = await queuedTurnsUnlocked(paths, sessionId);
   for (const turn of candidates) {
     const turnId = String(turn.turn_id);
     const tPath = turnPath(paths, sessionId, turnId);
@@ -1255,30 +1509,12 @@ export async function settleExpiredQueuedTurnsUnlocked(
       const parsed = await loadTurnFromPath(tPath, paths);
       const current = parsed?.value;
       if (!current || current.status !== "queued") return;
-      const expiresMs = parseInstantMs(current.expires_at);
-      if (expiresMs === null || expiresMs > nowMs) {
-        copySourceNumbersForTree(current, parsed.numbers, liveNumbers);
-        liveTurns.push(current);
+      if (await expireTurnIfDueUnlocked(paths, tPath, ePath, current, parsed.numbers, nowMs)) {
+        droppedKeys.push([sessionId, turnId]);
         return;
       }
-      const completed = utcNowIso();
-      current.status = "timed_out";
-      current.error_code = "session_queue_expired";
-      current.error = "Queued Agent ingress expired before dispatch.";
-      current.completed_at = completed;
-      current.last_activity_at = completed;
-      await atomicWriteChatJson(tPath, current, {
-        preserveMode: true,
-        numbers: parsed.numbers,
-        paths,
-      });
-      await appendEventsUnderLock(
-        ePath,
-        [{ kind: "turn.failed", payload: { error_code: "session_queue_expired" } }],
-        undefined,
-        paths,
-      );
-      droppedKeys.push([sessionId, turnId]);
+      copySourceNumbersForTree(current, parsed.numbers, liveNumbers);
+      liveTurns.push(current);
     });
   }
   return { turns: liveTurns, numbers: liveNumbers, droppedKeys };
@@ -1288,13 +1524,21 @@ export async function settleExpiredQueuedTurns(params: JsonObject): Promise<Json
   const paths = chatStorePaths(String(params.runtime_root));
   const sessionId = String(params.session_id);
   const nowMs = parseInstantMs(params.now) ?? Date.now();
-  const { turns: liveTurns, numbers: liveNumbers, droppedKeys } =
-    await settleExpiredQueuedTurnsUnlocked(paths, sessionId, nowMs);
-  const out: JsonObject = { turns: liveTurns };
+  const recoverMutations = params.recover_mutations === true;
+  const heldLocks = parseHeldLocks(params.held_locks);
+  const settled = recoverMutations
+    ? await withChatLocks(
+        paths,
+        [sessionPath(paths, sessionId)],
+        () => settleExpiredQueuedTurnsUnlocked(paths, sessionId, nowMs, { recoverMutations: true }),
+        { heldLocks },
+      )
+    : await settleExpiredQueuedTurnsUnlocked(paths, sessionId, nowMs);
+  const out: JsonObject = { turns: settled.turns };
   return {
     ...out,
-    dropped_keys: droppedKeys,
-    source_number_tokens: collectOutputNumberTokens(out, liveNumbers),
+    dropped_keys: settled.droppedKeys,
+    source_number_tokens: collectOutputNumberTokens(out, settled.numbers),
   };
 }
 

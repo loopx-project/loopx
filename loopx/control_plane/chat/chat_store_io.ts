@@ -56,6 +56,9 @@ export const MAX_COMPACTED_STEP_OUTCOMES = 80;
 export const QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid";
 export const QUEUED_TURN_ATTACHMENTS_INVALID_ERROR =
   "queued Turn attachments must be null or a list of objects";
+export const QUEUED_TURN_MUTATION_INVALID_CODE = "queued_turn_mutation_invalid";
+export const QUEUED_TURN_MUTATION_INVALID_ERROR =
+  "queued Turn mutation receipt is invalid";
 
 export const TERMINAL_EVENT_BY_TURN_STATE: Readonly<Record<string, string>> = {
   completed: "turn.completed",

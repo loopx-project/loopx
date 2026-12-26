@@ -10,7 +10,9 @@ import {
 import {
   createQueuedTurn,
   mutateQueuedInput,
+  queuedTurns,
   recoverQueuedTurnInputUnlocked,
+  settleExpiredQueuedTurns,
 } from "../../loopx/control_plane/chat/chat_ingress_queue_store.ts";
 import {
   appendMessage,
@@ -246,7 +248,24 @@ test("planQueuedChatClaim enforces lock-time status, reservations, mutation, and
     planQueuedChatClaim({active_turn_id: null, turn: valid, admitted_goal_instance_id: "gi-other"}),
     {action: "reject", error_code: "goal_instance_mismatch"},
   );
-  assert.deepEqual(QUEUED_CHAT_CLAIM_ACTIONS, ["claim", "recover_mutation", "skip", "reject"]);
+  for (const badMutation of [
+    {},
+    {operation_id: "bad/id", action: "cancel", expected_revision: 0, input_revision: 1},
+    {operation_id: "ok-1", action: "edit", expected_revision: 0, input_revision: 1, message: "   "},
+    {operation_id: "ok-2", action: "cancel", expected_revision: 0, input_revision: 1, message: "extra"},
+    {operation_id: "ok-3", action: "cancel", expected_revision: 0, input_revision: 1, extra: true},
+  ]) {
+    const plan = planQueuedChatClaim({active_turn_id: null, turn: {...valid, mutation: badMutation}});
+    assert.equal(plan.action, "quarantine_mutation");
+    assert.equal(plan.error_code, "queued_turn_mutation_invalid");
+  }
+  assert.deepEqual(QUEUED_CHAT_CLAIM_ACTIONS, [
+    "claim",
+    "recover_mutation",
+    "quarantine_mutation",
+    "skip",
+    "reject",
+  ]);
   assert.deepEqual(QUEUED_CHAT_INPUT_RECOVERY_ACTIONS, [
     "noop",
     "append_event",
@@ -851,6 +870,165 @@ test("claimNextQueuedTurn auto-recovers crash-orphaned _queue_mutation receipts 
     const badAfter = JSON.parse(await readFile(badAttPath, "utf8")) as Record<string, unknown>;
     assert.equal(badAfter.status, "failed");
     assert.equal(badAfter.error_code, "queued_turn_attachments_invalid");
+
+    // 5. Corrupt or inconsistent _queue_mutation receipts are quarantined (while strict list still throws)
+    //    and include_recovery wakes consumers for mutation turns but not steering-only turns.
+    const corruptCases: Array<{
+      label: string;
+      mutation: Record<string, unknown>;
+      expectedCode: string;
+      strictRejects: boolean;
+    }> = [
+      {label: "empty", mutation: {}, expectedCode: "queued_turn_mutation_invalid", strictRejects: true},
+      {
+        label: "bad-op-id",
+        mutation: {operation_id: "bad/id", action: "cancel", expected_revision: 0, input_revision: 1},
+        expectedCode: "queued_turn_mutation_invalid",
+        strictRejects: true,
+      },
+      {
+        label: "blank-edit",
+        mutation: {operation_id: "blank-1", action: "edit", expected_revision: 0, input_revision: 1, message: "   "},
+        expectedCode: "queued_turn_mutation_invalid",
+        strictRejects: true,
+      },
+      {
+        label: "stale-rev",
+        mutation: {operation_id: "stale-1", action: "cancel", expected_revision: 3, input_revision: 4},
+        expectedCode: "queue_input_revision_conflict",
+        strictRejects: false,
+      },
+    ];
+    for (const tc of corruptCases) {
+      const bad = await createQueuedTurn({
+        runtime_root: runtimeRoot,
+        session_id: sessionId,
+        client_turn_id: `corrupt-${tc.label}`,
+        message: `Bad ${tc.label}`,
+        origin: "web",
+        max_pending: 20,
+      });
+      const badId = String((bad.turn as Record<string, unknown>).turn_id);
+      const badPath = turnPath(paths, sessionId, badId);
+      const badRaw = JSON.parse(await readFile(badPath, "utf8")) as Record<string, unknown>;
+      badRaw._queue_mutation = tc.mutation;
+      await writeFile(badPath, JSON.stringify(badRaw), "utf8");
+
+      if (tc.strictRejects) {
+        await assert.rejects(() =>
+          queuedTurns({runtime_root: runtimeRoot, session_id: sessionId, strict: true, include_reserved: true}),
+        );
+      }
+      const recovery = await queuedTurns({runtime_root: runtimeRoot, session_id: sessionId, include_recovery: true});
+      assert.ok((recovery.turns as Array<Record<string, unknown>>).some(t => t.turn_id === badId));
+
+      const healthy = await createQueuedTurn({
+        runtime_root: runtimeRoot,
+        session_id: sessionId,
+        client_turn_id: `healthy-after-${tc.label}`,
+        message: `Healthy after ${tc.label}`,
+        origin: "web",
+        max_pending: 20,
+      });
+      const healthyId = String((healthy.turn as Record<string, unknown>).turn_id);
+      const claimedHealthy = await claimNextQueuedTurn({
+        runtime_root: runtimeRoot,
+        session_id: sessionId,
+        host_claim_id: `host-${tc.label}`,
+      });
+      assert.equal((claimedHealthy.turn as Record<string, unknown>).turn_id, healthyId);
+      const quarantinedAfter = JSON.parse(await readFile(badPath, "utf8")) as Record<string, unknown>;
+      assert.equal(quarantinedAfter.status, "failed");
+      assert.equal(quarantinedAfter.error_code, tc.expectedCode);
+      assert.equal("_queue_mutation" in quarantinedAfter, false);
+      const qEvents = (await readFile(eventPath(paths, sessionId, badId), "utf8"))
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      assert.ok(qEvents.some(ev => ev.kind === "turn.failed" && ev.payload?.error_code === tc.expectedCode));
+      await releaseActiveTurn({runtime_root: runtimeRoot, session_id: sessionId, turn_id: healthyId});
+    }
+
+    // 6. Steering-only queued turn is excluded from include_recovery.
+    const steerOnly = await createQueuedTurn({
+      runtime_root: runtimeRoot,
+      session_id: sessionId,
+      client_turn_id: "steer-only",
+      message: "Steered",
+      origin: "web",
+      max_pending: 20,
+    });
+    const steerOnlyId = String((steerOnly.turn as Record<string, unknown>).turn_id);
+    const steerOnlyPath = turnPath(paths, sessionId, steerOnlyId);
+    const steerRaw = JSON.parse(await readFile(steerOnlyPath, "utf8")) as Record<string, unknown>;
+    steerRaw._queue_steering = {
+      schema_version: QUEUE_STEERING_SCHEMA,
+      status: "pending",
+      client_ingress_id: "ing-1",
+      target_turn_id: "active-1",
+      operation_id: "op-1",
+    };
+    await writeFile(steerOnlyPath, JSON.stringify(steerRaw), "utf8");
+    const steerRecovery = await queuedTurns({runtime_root: runtimeRoot, session_id: sessionId, include_recovery: true});
+    assert.deepEqual(steerRecovery.turns, []);
+    steerRaw.status = "completed";
+    await writeFile(steerOnlyPath, JSON.stringify(steerRaw), "utf8");
+
+    // 7. settleExpiredQueuedTurns(recover_mutations=true) preserves FIFO for orphaned edits and skips cancels/corrupt.
+    const s1 = await createQueuedTurn({
+      runtime_root: runtimeRoot,
+      session_id: sessionId,
+      client_turn_id: "settle-edit-1",
+      message: "Before edit",
+      origin: "web",
+      max_pending: 20,
+    });
+    const s1Id = String((s1.turn as Record<string, unknown>).turn_id);
+    const s2 = await createQueuedTurn({
+      runtime_root: runtimeRoot,
+      session_id: sessionId,
+      client_turn_id: "settle-next-2",
+      message: "Second item",
+      origin: "web",
+      max_pending: 20,
+    });
+    const s2Id = String((s2.turn as Record<string, unknown>).turn_id);
+    const s1Path = turnPath(paths, sessionId, s1Id);
+    const s1Raw = JSON.parse(await readFile(s1Path, "utf8")) as Record<string, unknown>;
+    s1Raw._queue_mutation = {
+      operation_id: "settle-edit-op",
+      action: "edit",
+      expected_revision: 0,
+      input_revision: 1,
+      message: "After edit",
+    };
+    await writeFile(s1Path, JSON.stringify(s1Raw), "utf8");
+    const settled = await settleExpiredQueuedTurns({
+      runtime_root: runtimeRoot,
+      session_id: sessionId,
+      recover_mutations: true,
+    });
+    const settledTurns = settled.turns as Array<Record<string, unknown>>;
+    assert.deepEqual(settledTurns.map(t => t.turn_id), [s1Id, s2Id]);
+    assert.equal(settledTurns[0].message, "After edit");
+    assert.equal(settledTurns[0].input_revision, 1);
+
+    // 8. recoverQueuedTurnInputUnlocked with origin: null replays cleanly against a row omitting origin.
+    const nullReplayTurnId = "null-origin-replay";
+    await recoverQueuedTurnInputUnlocked(paths, sessionId, {
+      turn_id: nullReplayTurnId,
+      message: "Null origin body",
+      origin: null,
+    });
+    await recoverQueuedTurnInputUnlocked(paths, sessionId, {
+      turn_id: nullReplayTurnId,
+      message: "Null origin body",
+      origin: null,
+    });
+    const nullReplayRows = ((await readMessages({runtime_root: runtimeRoot, session_id: sessionId, strict: true}))
+      .messages as Array<Record<string, unknown>>).filter(r => r.turn_id === nullReplayTurnId);
+    assert.equal(nullReplayRows.length, 1);
+    assert.equal("origin" in nullReplayRows[0], false);
   } finally {
     await rm(runtimeRoot, {recursive: true, force: true});
   }
