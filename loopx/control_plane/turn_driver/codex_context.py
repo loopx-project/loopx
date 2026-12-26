@@ -649,6 +649,11 @@ def _resolve_codex_context_hook_output(
                 # An invalid optional prefetch must leave raw recovery reachable.
                 prefetch_hook = None
         if prefetch_hook is not None:
+            if not prefetch_hook:
+                # Locked verification proved this session or recovery source was concurrently
+                # retired/replaced; suppress stale raw_recovery_text while preserving any
+                # still-valid independent output computed inside Lock 1.
+                return semantic_unit_output if semantic_unit_output is not None else {}
             return merge_semantic_unit_hook_output(prefetch_hook, semantic_unit_output)
         fallback_out = {"hookSpecificOutput": {"hookEventName": name, "additionalContext": raw_recovery_text}}
         return merge_semantic_unit_hook_output(fallback_out, semantic_unit_output)

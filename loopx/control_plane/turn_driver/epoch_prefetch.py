@@ -1430,7 +1430,16 @@ def resolve_codex_context_epoch_prefetch_hook(
     raw_recovery_text: str,
     raw_recovery_text_builder: Callable[[Mapping[str, Any]], str] | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve Stage-then-Swap EpochReset or KeepRaw output for SessionStart hooks."""
+    """Resolve Stage-then-Swap EpochReset or KeepRaw output for SessionStart hooks.
+
+    Returns:
+      - ``{"hookSpecificOutput": ...}`` when Stage-then-Swap resolved or regenerated
+        recovery output from locked on-disk state;
+      - ``{}`` when locked on-disk verification proved the session was replaced or the
+        recovery source was concurrently retired with no valid replacement (caller must
+        suppress stale raw recovery while keeping any still-valid independent output);
+      - ``None`` when prefetch is disabled/skipped and raw recovery fallback remains valid.
+    """
     cfg = (
         event.get("epoch_prefetch")
         if isinstance(event.get("epoch_prefetch"), Mapping)
@@ -1470,8 +1479,9 @@ def resolve_codex_context_epoch_prefetch_hook(
             or (isinstance(event_cwd, str) and event_cwd
                 and current_state.get("cwd") != event_cwd)
         ):
-            # A concurrent discard or session replacement invalidated this journal; fail closed.
-            return None
+            # A concurrent discard or session replacement invalidated this journal; fail closed
+            # and suppress stale pre-lock raw recovery fallback.
+            return {}
         current_recovery = current_state.get("recovery")
         current_path, current_sha256, current_command = _recovery_source_identity(current_recovery)
         source_mismatch = (
@@ -1482,7 +1492,8 @@ def resolve_codex_context_epoch_prefetch_hook(
         if source_mismatch:
             # Same-session recovery source changed or retired between locks.
             # Never execute stale prefetch or attach a stale receipt to the newer epoch;
-            # regenerate raw recovery instructions from the current valid recovery record.
+            # regenerate raw recovery instructions from the current valid recovery record,
+            # or suppress raw fallback ({}) if recovery was retired.
             if (
                 raw_recovery_text_builder is not None
                 and isinstance(current_recovery, Mapping)
@@ -1495,7 +1506,7 @@ def resolve_codex_context_epoch_prefetch_hook(
                         "additionalContext": raw_recovery_text_builder(current_recovery),
                     }
                 }
-            return None
+            return {}
         goal_label = str(current_state.get("goal_id") or state.get("goal_id") or event.get("goal_id") or "default")
         agent_label = str(current_state.get("agent_id") or state.get("agent_id") or event.get("agent_id") or "default")
         context_epoch = str(current_state.get("context_epoch") or state.get("context_epoch") or "epoch-0")

@@ -2506,12 +2506,12 @@ def test_resolve_codex_context_epoch_prefetch_hook_uses_locked_state_and_rejects
         continuation_text=f"read {capture_file}",
         raw_recovery_text=f"raw {capture_file}",
     )
-    assert mismatched is None
+    assert mismatched == {}
     s2_disk = codex_context._state(ctx_dir)
     assert s2_disk["session_id"] == "s2"
     assert "epoch_prefetch" not in s2_disk
 
-    # Case 3: Same session & cwd retired recovery between locks -> fail closed without writing receipt.
+    # Case 3: Same session & cwd retired recovery between locks -> suppress stale fallback without writing receipt.
     codex_context._save(
         ctx_dir,
         {
@@ -2534,7 +2534,7 @@ def test_resolve_codex_context_epoch_prefetch_hook_uses_locked_state_and_rejects
         continuation_text=f"read {capture_file}",
         raw_recovery_text=f"raw {capture_file}",
     )
-    assert retired is None
+    assert retired == {}
     retired_disk = codex_context._state(ctx_dir)
     assert retired_disk["context_epoch"] == "epoch-retired"
     assert "epoch_prefetch" not in retired_disk
@@ -2656,6 +2656,173 @@ def test_codex_context_hook_two_snapshot_race_skips_stale_prefetch_and_regenerat
     assert disk_after["recovery"]["path"] == str(capture_file_2)
     assert disk_after["recovery"]["sha256"] == capture_sha_2
     assert "epoch_prefetch" not in disk_after
+    assert not (ctx_dir / "epoch_prefetch").exists()
+    assert not (ctx_dir / "epoch_prefetch.sqlite").exists()
+
+
+@pytest.mark.parametrize("session_source", ["compact", "clear"])
+def test_codex_context_hook_two_lock_race_suppresses_retired_recovery_and_preserves_independent_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_source: str,
+) -> None:
+    """If same session+cwd retires recovery between locks, never leak stale read-capture-1 to caller."""
+    from contextlib import contextmanager
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+    from loopx.control_plane.turn_driver import semantic_unit_hook as su_mod
+
+    ctx_dir = tmp_path / "codex-ctx"
+    ctx_dir.mkdir(mode=0o700)
+    raw_history = [{"turn": idx, "log": f"verbose exploratory tool output row {idx} " * 4} for idx in range(60)]
+    capture_file_1 = tmp_path / "capture-1.json"
+    capture_sha_1 = write_decision_capture(
+        capture_file_1,
+        {"ok": True, "summary": {"next_probe": "STALE CAPTURE 1 SUMMARY"}, "exploratory_history": raw_history},
+    )
+
+    def _seed_session() -> None:
+        codex_context._save(
+            ctx_dir,
+            {
+                "session_id": "s1",
+                "cwd": str(tmp_path),
+                "context_epoch": "epoch-1",
+                "goal_id": "goal-a",
+                "agent_id": "agent-a",
+                "candidate": {"capture_bytes_verified": True},
+                "recovery": {
+                    "path": str(capture_file_1),
+                    "sha256": capture_sha_1,
+                    "command": f"read-capture-1 {capture_file_1}",
+                },
+            },
+        )
+
+    orig_locked = codex_context._locked
+    executed_commands: list[list[str]] = []
+
+    def spy_prefetch(argv, **kwargs):
+        executed_commands.append(list(argv))
+        raise AssertionError("stale prefetch_command must not execute after recovery retirement")
+
+    monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", spy_prefetch)
+
+    base_event = {
+        "session_id": "s1",
+        "cwd": str(tmp_path),
+        "hook_event_name": "SessionStart",
+        "source": session_source,
+        "epoch_prefetch": {
+            "enabled": True,
+            "initiator": "turn_driver",
+            "timeout_ms": 10000,
+            "max_output_bytes": 4096,
+            "prefetch_command": [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "quota",
+                "context-read",
+                "--capture-file",
+                str(capture_file_1),
+                "--capture-sha256",
+                capture_sha_1,
+                "--select",
+                "/summary",
+            ],
+            "reclaimed_turns": 25,
+            "dropped_failures": 1,
+            "failure_facts": ["fact-1"],
+            "open_obligations": ["ob-1"],
+        },
+    }
+
+    # Subcase A: Same session+cwd advances epoch and deletes recovery between Lock 1 and Lock 2
+    # with no independent semantic_unit_output -> caller receives {} (no stale read-capture-1).
+    _seed_session()
+    lock_entries = 0
+
+    @contextmanager
+    def retire_recovery_on_lock_2(directory: str):
+        nonlocal lock_entries
+        lock_entries += 1
+        if lock_entries == 2:
+            with orig_locked(directory) as root:
+                current = codex_context._state(root)
+                current["context_epoch"] = "epoch-retired-2"
+                current.pop("recovery", None)
+                codex_context._save(root, current)
+        with orig_locked(directory) as root:
+            yield root
+
+    monkeypatch.setattr(codex_context, "_locked", retire_recovery_on_lock_2)
+    res_plain = codex_context.codex_context_hook(str(ctx_dir), dict(base_event))
+    assert lock_entries == 2
+    assert executed_commands == []
+    assert res_plain == {}
+    disk_after_plain = codex_context._state(ctx_dir)
+    assert disk_after_plain["context_epoch"] == "epoch-retired-2"
+    assert "recovery" not in disk_after_plain
+    assert "epoch_prefetch" not in disk_after_plain
+    assert not (ctx_dir / "epoch_prefetch").exists()
+    assert not (ctx_dir / "epoch_prefetch.sqlite").exists()
+
+    # Subcase B: Same retirement race when Lock 1 produced still-valid independent semantic_unit_output
+    # -> preserve independent output while suppressing stale read-capture-1 and epochPrefetch.
+    _seed_session()
+    lock_entries = 0
+    independent_out = {
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": "INDEPENDENT COMPACTION HANDOFF SUMMARY",
+            "semanticUnitCompactionHandoff": {"fold_count": 1},
+        }
+    }
+    orig_semantic_hook = su_mod.run_locked_semantic_unit_hook
+    monkeypatch.setattr(su_mod, "run_locked_semantic_unit_hook", lambda **kwargs: independent_out)
+    res_with_independent = codex_context.codex_context_hook(str(ctx_dir), dict(base_event))
+    assert lock_entries == 2
+    assert executed_commands == []
+    hook_out = res_with_independent["hookSpecificOutput"]
+    assert hook_out["additionalContext"] == "INDEPENDENT COMPACTION HANDOFF SUMMARY"
+    assert hook_out["semanticUnitCompactionHandoff"] == {"fold_count": 1}
+    assert f"read-capture-1 {capture_file_1}" not in hook_out["additionalContext"]
+    assert "epochPrefetch" not in hook_out
+    assert "epoch_prefetch" not in codex_context._state(ctx_dir)
+    monkeypatch.setattr(su_mod, "run_locked_semantic_unit_hook", orig_semantic_hook)
+
+    # Subcase C: Concurrent session s2 replaces session.json between Lock 1 and Lock 2
+    # -> suppress stale s1 read-capture-1 and leave s2 journal untouched.
+    _seed_session()
+    lock_entries = 0
+
+    @contextmanager
+    def replace_session_on_lock_2(directory: str):
+        nonlocal lock_entries
+        lock_entries += 1
+        if lock_entries == 2:
+            with orig_locked(directory) as root:
+                codex_context._save(
+                    root,
+                    {
+                        "session_id": "s2",
+                        "cwd": str(tmp_path),
+                        "context_epoch": "epoch-s2",
+                        "goal_id": "goal-b",
+                        "agent_id": "agent-b",
+                    },
+                )
+        with orig_locked(directory) as root:
+            yield root
+
+    monkeypatch.setattr(codex_context, "_locked", replace_session_on_lock_2)
+    res_replaced = codex_context.codex_context_hook(str(ctx_dir), dict(base_event))
+    assert lock_entries == 2
+    assert executed_commands == []
+    assert res_replaced == {}
+    s2_after = codex_context._state(ctx_dir)
+    assert s2_after["session_id"] == "s2"
+    assert "epoch_prefetch" not in s2_after
     assert not (ctx_dir / "epoch_prefetch").exists()
     assert not (ctx_dir / "epoch_prefetch.sqlite").exists()
 
