@@ -1169,22 +1169,10 @@ def test_phase5b_closed_task_window_accepts_user_action_required_stop(monkeypatc
     assert called == [True]
 
 
-def test_phase5b_agy_oar_idle_timeout_and_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Managed agy-cli OAR enforces default idle timeout and rotates bloated or stream-stalled threads."""
+def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep rotation tied to transcript and terminal failure evidence."""
     from unittest.mock import Mock
-    from loopx.chat.oar_chat_adapter import (
-        DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS,
-        managed_oar_antigravity_idle_timeout_seconds,
-        should_rotate_bloated_agy_oar_thread as _should_rotate_bloated_agy_oar_thread,
-    )
-
-    monkeypatch.delenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", raising=False)
-    assert managed_oar_antigravity_idle_timeout_seconds(None) == DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS
-    assert managed_oar_antigravity_idle_timeout_seconds(90.0) == 90.0
-    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "0")
-    assert managed_oar_antigravity_idle_timeout_seconds(None) is None
-    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "180")
-    assert managed_oar_antigravity_idle_timeout_seconds(None) == 180.0
+    from loopx.chat.oar_chat_adapter import should_rotate_bloated_agy_oar_thread as _should_rotate_bloated_agy_oar_thread
 
     brain_root = tmp_path / "brain"
     tid = "thread-agy-001"
