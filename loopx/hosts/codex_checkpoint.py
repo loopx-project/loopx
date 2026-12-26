@@ -135,7 +135,9 @@ def _native_observation_fingerprint(home: Path, *, deadline: float) -> dict[str,
             if entry.is_dir():
                 fingerprint[str(entry.relative_to(home))] = None
             elif entry.is_file():
-                with entry.open('rb') as stream:
+                from .hosts_regular_file_io import open_regular_binary_read
+
+                with open_regular_binary_read(entry) as stream:
                     fingerprint[str(entry.relative_to(home))] = hashlib.file_digest(stream, 'sha256').hexdigest()
             else:
                 raise ValueError('Native failure observation requires regular source members')
@@ -548,6 +550,8 @@ def native_session_checkpoint(env: dict[str, str], session_id: str, *, timeout: 
                     turn["id"] == required_completed_turn_id and turn["status"] == "completed"
                     for turn in turns[len(original):]):
                 raise ValueError("native capture lost its completed continuation cursor")
+    from .hosts_regular_file_io import read_regular_bytes
+
     members = _native_store_components(home)
     encoded = json.dumps(turns, sort_keys=True, separators=(",", ":")).encode()
     return {"components": members, "metadata": {
@@ -558,7 +562,7 @@ def native_session_checkpoint(env: dict[str, str], session_id: str, *, timeout: 
         "visible_history_sha256": hashlib.sha256(encoded).hexdigest(), "host_version": version,
         "guest_home": str(home), "guest_workspace": env["LOOPX_PROJECT"],
         "path_profile": "preserve_guest_paths_in_isolated_environment",
-        "config_sha256": hashlib.sha256((home / "config.toml").read_bytes()).hexdigest(),
+        "config_sha256": hashlib.sha256(read_regular_bytes(home / "config.toml")).hexdigest(),
         "store_members": [{"id": c["id"], "name": Path(c["source_path"]).name} for c in members],
         "model_calls": 0, "execution_authority_granted": False,
     }}
@@ -593,7 +597,9 @@ def checkpoint_destination_config(config_path: Path, source_sha256: str,
     never its protocol, credential contract, tools or permissions. The complete
     source and destination config digests remain in the transition provenance.
     """
-    source = config_path.read_bytes()
+    from .hosts_regular_file_io import read_regular_bytes
+
+    source = read_regular_bytes(config_path)
     if hashlib.sha256(source).hexdigest() != source_sha256:
         raise ValueError("native checkpoint effective configuration differs")
     if destination_config is None:
@@ -603,7 +609,7 @@ def checkpoint_destination_config(config_path: Path, source_sha256: str,
     if (not destination_config.is_absolute() or
             destination_config.resolve(strict=True) != destination_config):
         raise ValueError("checkpoint model configuration requires a physical absolute path")
-    target = destination_config.read_bytes()
+    target = read_regular_bytes(destination_config)
     original, changed = tomllib.loads(source.decode("utf-8")), tomllib.loads(target.decode("utf-8"))
     keys = ("model", "model_reasoning_effort")
     if any(not isinstance(config.get(key), str) or not config[key].strip()
@@ -682,18 +688,25 @@ def _fork_native_checkpoint(env: dict[str, str], unit: Path, expected_sha256: st
         effect_runtime_result,
     )
 
+    from .hosts_regular_file_io import (
+        atomic_write_regular_bytes,
+        open_exclusive_regular_write,
+        read_regular_bytes,
+        read_regular_json,
+    )
+
     deadline = time.monotonic() + timeout
     with effect_runtime_request_scope():
         effect_runtime_result("runtime.checkpoint_artifacts", {
             "action": "verify", "root": str(unit), "expected_sha256": expected_sha256,
         }, timeout=timeout, large_local_snapshot=True)
-        manifest = json.loads((unit / "checkpoint.json").read_text(encoding="utf-8"))
+        manifest = read_regular_json(unit / "checkpoint.json")
         native = manifest["point_metadata"]["native_session"]
         if native.get("interrupted_guard") is not None:
             component_id = manifest["point_metadata"].get("held_decision_component_id")
             if component_id not in {entry["id"] for entry in manifest["components"]}:
                 raise ValueError("interrupted checkpoint lacks its held decision participant")
-            raw = (unit / "components" / component_id).read_bytes()
+            raw = read_regular_bytes(unit / "components" / component_id)
             if hashlib.sha256(raw).hexdigest() != native["interrupted_guard"]["decision_sha256"]:
                 raise ValueError("interrupted checkpoint held decision digest differs")
             guard = native["interrupted_guard"]
@@ -750,14 +763,14 @@ def _fork_native_checkpoint(env: dict[str, str], unit: Path, expected_sha256: st
         basis["model_transition"] = transition
     attempt = None
     if recovering:
-        attempt = json.loads(attempt_path.read_bytes())
+        attempt = read_regular_json(attempt_path)
         if (not isinstance(attempt, dict) or set(attempt) != {"basis", "source_thread_ids"} or
                 attempt["basis"] != basis or not isinstance(attempt["source_thread_ids"], list) or
                 any(not isinstance(v, str) or not v for v in attempt["source_thread_ids"]) or
                 len(set(attempt["source_thread_ids"])) != len(attempt["source_thread_ids"]) or
                 native["session_id"] not in attempt["source_thread_ids"]):
             raise ValueError("native fork attempt differs from the requested checkpoint or destination")
-        if (home / "config.toml").read_bytes() != config:
+        if read_regular_bytes(home / "config.toml") != config:
             raise ValueError("native fork recovery effective configuration differs")
     else:
         home.mkdir(parents=True, mode=0o700)
@@ -767,7 +780,7 @@ def _fork_native_checkpoint(env: dict[str, str], unit: Path, expected_sha256: st
                 shutil.copytree(source, destination)
             else:
                 shutil.copy2(source, destination)
-        (home / "config.toml").write_bytes(config)
+        atomic_write_regular_bytes(home / "config.toml", config, mode=0o600, reject_existing_symlink=True)
     with StdioNativeGoalTransport.spawn(
         [env["CODEX_BIN"], "-c", "features.goals=false", "app-server", "--listen", "stdio://"],
         cwd=env["LOOPX_PROJECT"], env=env, stderr=subprocess.DEVNULL,
@@ -795,9 +808,8 @@ def _fork_native_checkpoint(env: dict[str, str], unit: Path, expected_sha256: st
             attempt = {"basis": basis, "source_thread_ids": sorted(inventory)}
             # Persist before dispatch. Partial preparation is not a license to
             # fork again; a missing outcome stays explicitly unresolved.
-            with os.fdopen(os.open(attempt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
-                           encoding="utf-8") as file:
-                json.dump(attempt, file, sort_keys=True)
+            with open_exclusive_regular_write(attempt_path, mode=0o600) as file:
+                file.write(json.dumps(attempt, sort_keys=True).encode("utf-8"))
                 file.flush()
                 os.fsync(file.fileno())
             directory = os.open(home, os.O_RDONLY)
@@ -860,13 +872,19 @@ def admit_native_checkpoint_session(env: dict[str, str], unit: Path, expected_sh
     effect_runtime_result("runtime.checkpoint_artifacts", {
         "action": "verify", "root": str(unit), "expected_sha256": expected_sha256,
     }, timeout=timeout, large_local_snapshot=True)
-    metadata = json.loads((unit / "checkpoint.json").read_bytes())["point_metadata"]
+    from .hosts_regular_file_io import (
+        read_regular_bytes,
+        read_regular_json,
+        read_regular_text,
+    )
+
+    metadata = read_regular_json(unit / "checkpoint.json")["point_metadata"]
     source_profile = (metadata.get("session") or {}).get("session_profile_digest")
     from loopx.control_plane.content_digest import BARE_SHA256_PATTERN
 
     if not isinstance(source_profile, str) or not BARE_SHA256_PATTERN.fullmatch(source_profile):
         raise ValueError("checkpoint session admission requires its captured source session profile")
-    if tomllib.loads(config_path.read_text(encoding="utf-8")).get("features", {}).get("goals") is not False:
+    if tomllib.loads(read_regular_text(config_path)).get("features", {}).get("goals") is not False:
         raise ValueError("checkpoint session admission requires native automatic Goals explicitly disabled")
     config, transition = checkpoint_destination_config(
         config_path, metadata["native_session"]["config_sha256"], destination_config,
@@ -883,7 +901,7 @@ def admit_native_checkpoint_session(env: dict[str, str], unit: Path, expected_sh
             project=Path(env["LOOPX_PROJECT"]), codex_bin=binary,
             home=Path(env["CODEX_HOME"]), sandbox=sandbox,
             model=transition["source_model"], reasoning_effort=transition["source_effort"],
-            config_bytes=config_path.read_bytes())
+            config_bytes=read_regular_bytes(config_path))
         if observed_source != source_profile:
             raise ValueError("checkpoint source session profile changed")
         target_profile = codex_session_profile_digest(

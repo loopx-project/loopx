@@ -44,10 +44,10 @@ INTERFACE_PATTERNS = {
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
+    from ..hosts_regular_file_io import read_regular_json
+
     try:
-        if path.stat().st_size > MAX_METADATA_BYTES:
-            return None
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = read_regular_json(path, max_bytes=MAX_METADATA_BYTES)
         return value if isinstance(value, dict) else None
     except (OSError, ValueError):
         return None
@@ -258,14 +258,16 @@ def _desktop_version(executable: Path, resources: Path) -> dict[str, Any]:
             except (ValueError, AttributeError):
                 pass
     plist_path = resources.parent / "Info.plist"
-    if plist_path.is_file():
-        try:
-            with plist_path.open("rb") as stream:
-                value = plistlib.load(stream).get("CFBundleShortVersionString")
-            if isinstance(value, str):
-                return {"value": value, "evidence": "Info.plist CFBundleShortVersionString", "identity_verified": resources.parent.parent.name.casefold() == "zcode.app"}
-        except (OSError, ValueError, plistlib.InvalidFileException):
-            pass
+    try:
+        from ..hosts_regular_file_io import read_regular_bytes
+
+        value = plistlib.loads(
+            read_regular_bytes(plist_path, max_bytes=MAX_METADATA_BYTES)
+        ).get("CFBundleShortVersionString")
+        if isinstance(value, str):
+            return {"value": value, "evidence": "Info.plist CFBundleShortVersionString", "identity_verified": resources.parent.parent.name.casefold() == "zcode.app"}
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        pass
     package = _read_json(resources / "app/package.json")
     if package and isinstance(package.get("version"), str):
         return {"value": package["version"], "evidence": "installed app/package.json", "identity_verified": str(package.get("name", "")).casefold() == "zcode"}

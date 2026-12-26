@@ -1,7 +1,6 @@
 """One launchd listener for compatible immutable Chat releases on the same host."""
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import re
@@ -260,8 +259,13 @@ def serve_supervised(host: str, port: int, *, root: Path = Path(__file__).resolv
     if not is_loopback_host(host) or "--no-open" not in sys.argv:
         raise ValueError("rolling Chat requires a headless loopback service")
     path = directory(os.environ.pop(BINDING))
+    from .hosts_regular_file_io import read_regular_json
+
     pin = path / "active.json"
-    initial = json.loads(pin.read_text(encoding="utf-8")) if pin.exists() else release_runtime_identity(root)
+    try:
+        initial = read_regular_json(pin)
+    except FileNotFoundError:
+        initial = release_runtime_identity(root)
     args = [arg for arg in sys.argv[1:] if arg != "--replace-existing-loopx-chat"]
     address = path / "control"
     with socket.create_server((host, port), backlog=128) as listener, socket.socket(socket.AF_UNIX) as control:

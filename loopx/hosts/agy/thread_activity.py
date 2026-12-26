@@ -661,9 +661,9 @@ def installed_antigravity_watchdogs(
         if not _is_non_symlink_file(plist_path):
             continue
         try:
-            if plist_path.stat().st_size > 256 * 1024:
-                continue
-            payload = plistlib.loads(plist_path.read_bytes())
+            from ..hosts_regular_file_io import read_regular_bytes
+
+            payload = plistlib.loads(read_regular_bytes(plist_path, max_bytes=256 * 1024))
         except Exception:  # noqa: BLE001 - unreadable plist never fails status/doctor.
             continue
         if not isinstance(payload, dict):
@@ -1080,7 +1080,9 @@ def _inspect_hooks_antigravity_watchdogs(
     if effective_platform != "darwin" or not _is_non_symlink_file(hooks_config_path):
         return [], []
     try:
-        raw = json.loads(hooks_config_path.read_text(encoding="utf-8"))
+        from ..hosts_regular_file_io import read_regular_json
+
+        raw = read_regular_json(hooks_config_path)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return [], []
     if not isinstance(raw, Mapping):

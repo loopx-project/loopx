@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import json
-import os
 from pathlib import Path
-import tempfile
 from typing import cast
+
+from .hosts_regular_file_io import (
+    atomic_write_regular_bytes,
+    read_regular_json,
+    read_regular_text,
+)
 
 JsonEntryFactory = Callable[[], object | None]
 
@@ -104,13 +108,13 @@ def opencode_direct_goal_plugin_conflicts(
     invalid: list[str] = []
     for name in ("opencode.json", "opencode.jsonc"):
         path = root / name
-        if not path.exists():
-            continue
         try:
-            content = path.read_text(encoding="utf-8")
+            content = read_regular_text(path)
             if path.suffix == ".jsonc":
                 content = strip_jsonc_trailing_commas(strip_jsonc_comments(content))
             payload_obj: object = json.loads(content)
+        except FileNotFoundError:
+            continue
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             invalid.append(str(path))
             continue
@@ -147,11 +151,14 @@ def target_package_dependencies(
     execute: bool,
 ) -> str:
     """Preview or upsert pinned npm dependencies in a host ``package.json`` file."""
-    if path.exists():
-        try:
-            payload_obj: object = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return "blocked_invalid_user_package_json"
+    try:
+        payload_obj: object = read_regular_json(path)
+    except FileNotFoundError:
+        payload = {"private": True, "dependencies": dict(dependencies)}
+        status = "created" if execute else "would_create"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "blocked_invalid_user_package_json"
+    else:
         if not isinstance(payload_obj, dict):
             return "blocked_invalid_user_package_json"
         payload = cast(dict[str, object], payload_obj)
@@ -167,39 +174,27 @@ def target_package_dependencies(
             return "unchanged"
         payload["dependencies"] = wanted
         status = "updated" if execute else "would_update"
-    else:
-        payload = {"private": True, "dependencies": dict(dependencies)}
-        status = "created" if execute else "would_create"
     if execute:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        write_json_atomic(path, payload)
     return status
 
 
 def write_json_atomic(path: Path, payload: object) -> None:
     """Replace ``path`` in one atomic step, preserving existing file permissions."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode = path.stat().st_mode if path.exists() else None
-    handle, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(payload, indent=2) + "\n")
-        if mode is not None:
-            os.chmod(tmp, mode & 0o7777)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    atomic_write_regular_bytes(
+        path,
+        (json.dumps(payload, indent=2) + "\n").encode("utf-8"),
+        default_mode=0o600,
+        preserve_existing_mode=True,
+        reject_existing_symlink=True,
+        fsync_directory=True,
+    )
 
 
 def read_json_marker_section(marker_path: Path, section: str) -> dict[str, object]:
     """Read one mapping section from a LoopX ownership marker, failing closed to ``{}``."""
     try:
-        payload_obj: object = json.loads(marker_path.read_text(encoding="utf-8"))
+        payload_obj: object = read_regular_json(marker_path)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     if not isinstance(payload_obj, dict):
@@ -219,8 +214,8 @@ def read_managed_json_entry(
 ) -> dict[str, object] | None:
     """Return the existing entry when proven LoopX-managed by its sidecar, else ``None``."""
     try:
-        marker_obj: object = json.loads(marker_path.read_text(encoding="utf-8"))
-        config_obj: object = json.loads(config_path.read_text(encoding="utf-8"))
+        marker_obj: object = read_regular_json(marker_path)
+        config_obj: object = read_regular_json(config_path)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(marker_obj, dict) or not isinstance(config_obj, dict):
@@ -265,7 +260,10 @@ def merge_managed_json_entry(
 ) -> str:
     """Fail-closed merge or uninstall of one LoopX-owned entry in a host JSON file."""
     try:
-        text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        try:
+            text = read_regular_text(config_path)
+        except FileNotFoundError:
+            text = ""
         raw_obj: object = json.loads(text) if text.strip() else {}
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return invalid_status
