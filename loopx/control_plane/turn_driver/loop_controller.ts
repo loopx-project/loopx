@@ -692,15 +692,14 @@ function provenReplanUnspentHostFailure(result: JsonObject, observed: JsonObject
     && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
 }
 
-function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
-  return isQuotaExhaustedHostFailure(result) && provenReplanUnspentHostFailure(result, observed, obligation);
-}
-
-function retryableReplanHostFailureBackoff(
+function replanHostFailureBackoff(
   result: JsonObject, observed: JsonObject, obligation: unknown, waitCount: unknown,
 ): number | null {
-  if (result.result_kind !== "host_failure" || isQuotaExhaustedHostFailure(result)) return null;
-  if (!provenReplanUnspentHostFailure(result, observed, obligation)) return null;
+  if (result.result_kind !== "host_failure" || !provenReplanUnspentHostFailure(result, observed, obligation)) {
+    return null;
+  }
+  const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
+  if (isQuotaExhaustedHostFailure(result)) return quotaCooldownSeconds(result, attempt);
   let normalized: JsonObject;
   try {
     normalized = normalizeHostFailure(result.host_failure);
@@ -714,7 +713,6 @@ function retryableReplanHostFailureBackoff(
       || typeof backoff !== "number" || !Number.isSafeInteger(backoff) || backoff < 0) {
     return null;
   }
-  const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
   return attempt < maxAttempts ? backoff : null;
 }
 
@@ -1040,17 +1038,12 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       return replanFollowup(decision, waitCount, null);
     return {};
   }
-  const quotaExhaustedReplan = fresh.route === "replan_required"
+  const hostFailureReplan = fresh.route === "replan_required"
     && result.result_kind === "host_failure"
-    && (result.error_code === "quota_exhausted" || object(result.host_failure).kind === "quota_exhausted");
-  const retryableHostFailureReplan = fresh.route === "replan_required"
-    && result.result_kind === "host_failure"
-    && !quotaExhaustedReplan
-    && object(result.host_failure).retryable === true;
+    && (isQuotaExhaustedHostFailure(result) || object(result.host_failure).retryable === true);
   const rejected = (fresh.route === "replan_required"
     && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"))
-    || quotaExhaustedReplan
-    || retryableHostFailureReplan;
+    || hostFailureReplan;
   const failedChoice = fresh.route !== "replan_required"
     && result.status === "failed"
     && result.ok === false
@@ -1077,14 +1070,9 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || requestedObligation !== obligation) return {};
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
-    if (quotaExhaustedReplan && provenReplanQuotaExhaustion(result, observed, obligation)) {
-      const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
-      return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
-    }
-    if (retryableHostFailureReplan) {
-      const backoff = retryableReplanHostFailureBackoff(result, observed, obligation, waitCount);
-      if (backoff !== null) return replanFollowup(decision, waitCount, null, backoff);
-      return {};
+    if (hostFailureReplan) {
+      const backoff = replanHostFailureBackoff(result, observed, obligation, waitCount);
+      return backoff !== null ? replanFollowup(decision, waitCount, null, backoff) : {};
     }
     if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {
