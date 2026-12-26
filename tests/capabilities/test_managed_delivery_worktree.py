@@ -725,6 +725,17 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
     current = store.load_session(sid)
     if obstruction:
         assert list(checkout.iterdir()) == [foreign] and foreign.read_text() == "keep"
+        # A closed window still belongs to this Session after the checkout moves.
+        active = service._request(sid, agent, "preview")["actor"]
+        prior = {**active, "workspace_path": str(checkout)}
+        previous = {"loopx_request": {"actor": prior}}
+        assert continuation.retained_choice_owner(store, current, active, previous) == prior
+        assert active["workspace_path"] == str(fallback)
+        for field in ("goal_instance_id", "session_id", "agent_id", "workspace_path"):
+            foreign = {"loopx_request": {"actor": {**prior, field: "unrelated"}}}
+            assert continuation.retained_choice_owner(store, current, active, foreign) == active
+        with pytest.raises(ValueError, match="binding"):
+            continuation.retained_choice_owner(store, {**current, "managed_worktree_registration": None}, active, previous)
         checkout = fallback
     assert observed_worktree(store, current) == checkout
     assert git(checkout, "symbolic-ref", "--short", "HEAD") == branch
