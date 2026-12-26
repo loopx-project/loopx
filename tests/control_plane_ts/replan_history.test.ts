@@ -557,3 +557,57 @@ test("multi-window single-Todo streak counts across ACKs and fails closed on oth
   assert.equal(capped.single_todo_consecutive_turns, undefined);
   assert.equal(capped.single_todo_review_windows, undefined);
 });
+
+test("multi-window single-Todo streak crosses settled todo-less autonomous replan ACKs on both settlement and public paths", () => {
+  const key = (n: number) => JSON.stringify(["worker-a", `turn-${n}`]);
+  const withTodo = (n: number, todoId: string | null, extra: JsonObject = {}) => run(n, {
+    todo_id: todoId,
+    settlement_identity: { agent_id: "worker-a", turn_instance_id: `turn-${n}`, todo_id: todoId },
+    ...extra,
+  });
+  const runs = [
+    withTodo(6, "todo_long"),
+    withTodo(5, "todo_long"),
+    withTodo(4, null, { accepted_ack: true, classification: "replan_required" }),
+    withTodo(3, null, { accepted_ack: true, classification: "replan_required" }),
+    withTodo(2, "todo_long"),
+    withTodo(1, "todo_long"),
+  ];
+  const qualified = new Map<string, string | null>([
+    [key(6), "todo_long"],
+    [key(5), "todo_long"],
+    [key(4), null],
+    [key(3), null],
+    [key(2), "todo_long"],
+    [key(1), "todo_long"],
+  ]);
+
+  // Settlement-qualified path: back-to-back todo-less ACKs count as one window boundary (4 turns, 2 windows).
+  const settled = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    qualified,
+  ).trigger as JsonObject;
+  assert.equal(settled.kind, "periodic_review_due");
+  assert.equal(settled.single_todo_id, "todo_long");
+  assert.equal(settled.single_todo_consecutive_turns, 4);
+  assert.equal(settled.single_todo_review_windows, 2);
+
+  // Public-history path (qualified undefined): matches settlement-qualified streak counts.
+  const pub = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+  ).trigger as JsonObject;
+  assert.equal(pub.kind, "periodic_review_due");
+  assert.equal(pub.single_todo_id, "todo_long");
+  assert.equal(pub.single_todo_consecutive_turns, 4);
+  assert.equal(pub.single_todo_review_windows, 2);
+
+  // A todo-bound ACK on a different Todo still breaks the streak.
+  const otherTodoAck = new Map(qualified).set(key(4), "todo_other");
+  const broken = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    otherTodoAck,
+  ).trigger as JsonObject;
+  assert.equal(broken.single_todo_id, "todo_long");
+  assert.equal(broken.single_todo_consecutive_turns, undefined);
+  assert.equal(broken.single_todo_review_windows, undefined);
+});

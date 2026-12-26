@@ -207,6 +207,7 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
             }
             if (!result.settled) continue;
             qualifiedExtra = true;
+            if (candidate.ack && result.todoId === null) continue;
             if (result.todoId !== initialTrigger.single_todo_id) break;
           }
           if (qualifiedExtra) return finishReplanHistory(prepared, qualified);

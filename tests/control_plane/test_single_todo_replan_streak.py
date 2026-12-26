@@ -262,3 +262,234 @@ def test_multi_window_single_todo_streak_enforces_review_and_resets_on_sibling(
     assert "single_todo_id" not in win3_trigger
     assert "single_todo_consecutive_turns" not in win3_trigger
     assert "single_todo_review_windows" not in win3_trigger
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_multi_window_single_todo_streak_survives_todoless_autonomous_replan_ack(
+    tmp_path: Path, provider: str
+) -> None:
+    """A real todo-less autonomous replan ACK (todo_id=None) must mark a window boundary without breaking the streak."""
+    project, runtime, registry = _setup_streak_fixture(tmp_path, provider)
+
+    def cli(*args: str) -> tuple[int, dict[str, Any]]:
+        return _run_cli(registry, runtime, *args, cwd=project)
+
+    def settle_ordinary(turn_id: str, todo_id: str) -> None:
+        binding = (
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--todo-id",
+            todo_id,
+            "--turn-instance-id",
+            turn_id,
+        )
+        rc_g, guard = cli("quota", "should-run", "--codex-app", *binding)
+        assert rc_g == 0 and guard["normal_delivery_allowed"], guard
+        assert not guard.get("replan_action_packet"), guard
+        rc_r, res = cli(
+            "refresh-state",
+            *binding,
+            "--classification",
+            "validated_progress",
+            "--delivery-batch-scale",
+            "implementation",
+            "--delivery-outcome",
+            "outcome_progress",
+            "--delivery-boundary",
+            "in_flight_continuation",
+            "--no-global-sync",
+            "--suppress-external-sinks",
+            "--settle-turn",
+            "--settlement-receipt",
+        )
+        assert rc_r == 0, res
+
+    # Window 1: 2 settled turns on TODO_ID.
+    settle_ordinary("tl-w1-t1", TODO_ID)
+    settle_ordinary("tl-w1-t2", TODO_ID)
+
+    # Settle Window 1 via a real todo-less autonomous replan (requires_separate_replan=True, NO --todo-id),
+    # matching the managed Steward / Chat governance replan admission path.
+    from loopx.cli_commands.turn_decision import build_fresh_turn_decision_owner
+    from loopx.cli_runtime import _build_selected_parser
+    from loopx.control_plane.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import (
+        ensure_turn_heartbeat_settlement_receipt,
+    )
+
+    turn_args = _build_selected_parser("turn").parse_args(
+        [
+            "turn",
+            "run-once",
+            "--goal-id",
+            GOAL_ID,
+            "--agent-id",
+            AGENT_ID,
+            "--project",
+            str(project),
+            "--turn-instance-id",
+            "tl-w1-replan",
+            "--host",
+            "generic-cli",
+        ]
+    )
+    turn_args.requires_separate_replan = True
+    replan_guard = build_fresh_turn_decision_owner(
+        turn_args,
+        registry_path=registry,
+        runtime_root=runtime,
+        runtime_root_arg=str(runtime),
+    ).resolve()
+    assert replan_guard["ok"] is True and replan_guard["decision"] == "autonomous_replan_required", replan_guard
+    obligation_id = replan_guard["autonomous_replan_obligation"]["obligation_id"]
+    replan_identity = SettlementIdentity(
+        goal_id=GOAL_ID,
+        agent_id=AGENT_ID,
+        todo_id=None,
+        replan_obligation_id=obligation_id,
+        turn_instance_id="tl-w1-replan",
+    )
+    ensure_turn_heartbeat_settlement_receipt(
+        runtime,
+        replan_identity,
+        semantic_replan_guard_scoped=True,
+        semantic_replan_obligation_id=obligation_id,
+        decision_at_admission=replan_guard,
+    )
+    stride_w1 = replan_guard["replan_action_packet"]["stride_control"]["minimal_example"]
+    vision_path = tmp_path / "todoless-vision.json"
+    vision_w1 = {
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "vision_patch_proposed",
+        "vision_patch": {"acceptance_summary": "Complete batch 1 checks."},
+        "todo_delta": [f"retain:{TODO_ID}"],
+        "path_delta": {
+            "schema_version": "goal_path_delta_v0",
+            "outcome": "replan",
+            "prior_assumption": "Inputs are ready.",
+            "observed_reality": "Batch 1 verified.",
+            "retained": ["Continue bounded work."],
+            "evidence_refs": ["artifact:batch-1"],
+        },
+        "stride_decision": stride_w1,
+    }
+    vision_path.write_text(json.dumps(vision_w1), encoding="utf-8")
+    rc, replan_settled = cli(
+        "refresh-state",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--replan-obligation-id",
+        obligation_id,
+        "--turn-instance-id",
+        "tl-w1-replan",
+        "--classification",
+        "replan_required",
+        "--delivery-batch-scale",
+        "multi_surface",
+        "--delivery-outcome",
+        "outcome_progress",
+        "--delivery-boundary",
+        "semantic_closeout",
+        "--agent-vision-json",
+        str(vision_path),
+        "--no-global-sync",
+        "--suppress-external-sinks",
+        "--settle-turn",
+        "--settlement-receipt",
+    )
+    assert rc == 0, replan_settled
+    assert replan_settled["autonomous_replan_ack"]["recorded"] is True, replan_settled
+    assert _classification_count(runtime, "quota_slot_spent") == 3
+
+    # Window 2: 2 more settled turns on TODO_ID -> 4 consecutive work turns across 2 review windows.
+    settle_ordinary("tl-w2-t1", TODO_ID)
+    settle_ordinary("tl-w2-t2", TODO_ID)
+    assert _classification_count(runtime, "quota_slot_spent") == 5
+
+    # Both todo-less and todo-bound guards must detect the 4-turn, 2-window streak.
+    rc, win2_todoless = cli(
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        "tl-w2-replan-check",
+    )
+    assert rc == 0 and win2_todoless["decision"] == "autonomous_replan_required", win2_todoless
+    tl_trigger = win2_todoless["autonomous_replan_obligation"]["triggers"][0]
+    assert tl_trigger["kind"] == "periodic_review_due"
+    assert tl_trigger.get("single_todo_id") == TODO_ID
+    assert tl_trigger.get("single_todo_consecutive_turns") == 4
+    assert tl_trigger.get("single_todo_review_windows") == 2
+
+    win2_binding = (
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--todo-id",
+        TODO_ID,
+        "--turn-instance-id",
+        "tl-w2-bound-replan",
+    )
+    rc, win2_bound = cli("quota", "should-run", "--codex-app", *win2_binding)
+    assert rc == 0 and win2_bound["normal_delivery_allowed"], win2_bound
+    bound_trigger = win2_bound["autonomous_replan_obligation"]["triggers"][0]
+    assert bound_trigger.get("single_todo_consecutive_turns") == 4
+    assert bound_trigger.get("single_todo_review_windows") == 2
+    streak_contract = win2_bound["replan_action_packet"]["writeback_contract"]["single_todo_streak"]
+    assert streak_contract["todo_id"] == TODO_ID
+    assert streak_contract["consecutive_turns"] == 4
+    assert streak_contract["review_windows"] == 2
+    assert "review=true" in str(streak_contract["rule"])
+
+    # Verify periodic_review=false shortcut is rejected with zero extra quota spend.
+    win2_offer = win2_bound["replan_action_packet"]["writeback_contract"]["periodic_review"]
+    follow = win2_bound["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
+    subsequent_ref = follow["ordinary_work"]["evidence"][0]["evidence_ref"]
+    vision_w2_bypass = {
+        "schema_version": "goal_vision_replan_contract_v0",
+        "state": "active",
+        "vision_patch": {"acceptance_summary": "Complete batch 2 checks."},
+        "todo_delta": [f"retain:{TODO_ID}"],
+        "path_delta": {
+            "outcome": "continue",
+            "prior_assumption": "Inputs are ready.",
+            "observed_reality": "Batch 2 verified.",
+            "retained": ["Continue bounded work."],
+            "evidence_refs": [subsequent_ref],
+        },
+        "periodic_review": {
+            "reference_context_id": win2_offer["reference_context_id"],
+            "reference_obligation_id": win2_offer["reference_obligation_id"],
+            "review": False,
+        },
+    }
+    vision_path.write_text(json.dumps(vision_w2_bypass), encoding="utf-8")
+    rc, refused = cli(
+        "refresh-state",
+        *win2_binding,
+        "--classification",
+        "validated_progress",
+        "--delivery-batch-scale",
+        "implementation",
+        "--delivery-outcome",
+        "outcome_progress",
+        "--delivery-boundary",
+        "semantic_closeout",
+        "--agent-vision-json",
+        str(vision_path),
+        "--no-global-sync",
+        "--suppress-external-sinks",
+        "--settle-turn",
+        "--settlement-receipt",
+    )
+    assert rc == 1 and "4 consecutive work Turns across 2 periodic review windows" in str(refused), refused
+    assert _classification_count(runtime, "quota_slot_spent") == 5

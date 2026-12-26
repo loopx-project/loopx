@@ -278,9 +278,21 @@ function isCountablePeriodicWork(
     (!qualified || (row.agent !== null && row.turn !== null && qualified.has(JSON.stringify([row.agent, row.turn]))));
 }
 
+function laneAckTurns(runs: readonly Run[], lane: string): ReadonlySet<string> {
+  const ackTurns = new Set<string>();
+  for (const run of runs) {
+    if (run.agent === lane && run.ack && run.turn) {
+      ackTurns.add(JSON.stringify([run.agent, run.turn]));
+    }
+  }
+  return ackTurns;
+}
+
 /** Count an unbroken single-Todo work streak across prior ACK boundaries in this lane.
  * Fails closed on the first settled work Turn bound to another Todo or missing a verified binding.
- * Peer runs, neutral accounting rows, and non-material monitor polls never extend or break the streak.
+ * Lane-attributed todo-less autonomous replan ACKs mark a review window boundary without counting
+ * as work or breaking the streak. Peer runs, neutral accounting rows, and non-material monitor
+ * polls never extend or break the streak.
  */
 function singleTodoStreak(
   request: Request,
@@ -290,18 +302,22 @@ function singleTodoStreak(
 ): { consecutiveTurns: number; reviewWindows: number } | null {
   const boundTodo = (row: Run) => qualified
     ? qualified.get(JSON.stringify([row.agent, row.turn])) : row.recordedTodo;
+  const ackTurns = laneAckTurns(request.runs, lane);
   const seenTurns = new Set<string>();
   let consecutiveTurns = 0;
   let reviewWindows = 1;
   let crossedAck = false;
   for (const run of request.runs) {
     if (run.agent && run.agent !== lane) continue;
-    if (run.ack) crossedAck = true;
-    if (!isCountablePeriodicWork(run, request, qualified)) continue;
     const key = run.turn ? JSON.stringify([run.agent ?? lane, run.turn]) : null;
+    const isAck = run.ack || (run.agent === lane && key !== null && ackTurns.has(key));
+    if (isAck) crossedAck = true;
+    if (!isCountablePeriodicWork(run, request, qualified)) continue;
     if (key && seenTurns.has(key)) continue;
     if (key) seenTurns.add(key);
-    if (run.agent !== lane || boundTodo(run) !== todo) break;
+    const runTodo = boundTodo(run);
+    if (isAck && run.agent === lane && runTodo === null) continue;
+    if (run.agent !== lane || runTodo !== todo) break;
     if (crossedAck && consecutiveTurns > 0) {
       reviewWindows += 1;
       crossedAck = false;
@@ -512,9 +528,10 @@ export function periodicStreakCandidateTurns(
   prepared: PreparedReplanHistory,
   lane: string,
   alreadyChecked: ReadonlySet<string>,
-): readonly Readonly<{ agent: string; turn: string; key: string }>[] {
+): readonly Readonly<{ agent: string; turn: string; key: string; ack: boolean }>[] {
+  const ackTurns = laneAckTurns(prepared.request.runs, lane);
   const seen = new Set<string>(alreadyChecked);
-  const candidates: { agent: string; turn: string; key: string }[] = [];
+  const candidates: { agent: string; turn: string; key: string; ack: boolean }[] = [];
   for (const row of prepared.request.runs) {
     if (row.agent !== lane || !row.turn || !row.classification) continue;
     if (prepared.request.neutral.has(row.classification)) continue;
@@ -522,7 +539,7 @@ export function periodicStreakCandidateTurns(
     const key = JSON.stringify([row.agent, row.turn]);
     if (seen.has(key)) continue;
     seen.add(key);
-    candidates.push({ agent: row.agent, turn: row.turn, key });
+    candidates.push({ agent: row.agent, turn: row.turn, key, ack: ackTurns.has(key) });
   }
   return candidates;
 }

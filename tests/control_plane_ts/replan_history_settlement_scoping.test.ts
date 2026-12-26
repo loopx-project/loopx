@@ -776,3 +776,122 @@ test("tolerant and strict settlement modes agree on multi-window single-Todo str
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("tolerant and strict settlement modes preserve multi-window streak across a settled todo-less autonomous replan ACK", async () => {
+  const root = await createSettledTurnFixture(["t-1", "t-2", "t-3", "t-4"]);
+  try {
+    const replanTurn = "replan-todoless-1";
+    const replanId = settlementIdentity({
+      goal_id: GOAL_ID,
+      agent_id: AGENT_ID,
+      todo_id: null,
+      replan_obligation_id: "replan-ob-1",
+      turn_instance_id: replanTurn,
+    });
+    const goalDir = join(root, "goals", GOAL_ID);
+    await appendFile(
+      join(goalDir, "rollout-event-log.jsonl"),
+      [
+        JSON.stringify({
+          schema_version: "loopx_rollout_event_v0",
+          event_id: `should-run-${replanTurn}`,
+          event_kind: "quota_should_run",
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          run_id: replanTurn,
+          details: {
+            todo_id: null,
+            replan_obligation_id: "replan-ob-1",
+            settlement_effect_id: replanId.effect_id,
+          },
+        }),
+        JSON.stringify({
+          schema_version: "loopx_rollout_event_v0",
+          event_id: `refresh-${replanTurn}`,
+          event_kind: "refresh_state",
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          run_id: replanTurn,
+          details: {
+            todo_id: null,
+            replan_obligation_id: "replan-ob-1",
+            settlement_effect_id: replanId.effect_id,
+          },
+        }),
+        JSON.stringify({
+          schema_version: "loopx_rollout_event_v0",
+          event_id: `spend-${replanTurn}`,
+          event_kind: "quota_spend",
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          run_id: replanTurn,
+          details: { settlement_effect_id: replanId.effect_id },
+        }),
+      ].join("\n") + "\n",
+    );
+    await appendFile(
+      join(goalDir, "runs", "index.jsonl"),
+      [
+        JSON.stringify({
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          todo_id: null,
+          replan_obligation_id: "replan-ob-1",
+          turn_instance_id: replanTurn,
+          classification: "replan_required",
+          delivery_outcome: "outcome_progress",
+          settlement_identity: replanId,
+        }),
+        JSON.stringify({
+          goal_id: GOAL_ID,
+          agent_id: AGENT_ID,
+          todo_id: null,
+          replan_obligation_id: "replan-ob-1",
+          turn_instance_id: replanTurn,
+          classification: "quota_slot_spent",
+          settlement_identity: replanId,
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const runs = [
+      makeRunRow("t-4", 5),
+      makeRunRow("t-3", 4),
+      { ...makeRunRow(replanTurn, 3, { ack: true }), classification: "replan_required" },
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+    for (const tolerate of [true, false]) {
+      const res = await projectSettledReplanHistory(
+        makeRequest(root, runs, { operation: "periodic", periodicThreshold: 2, tolerate }),
+      );
+      const trigger = requireJsonObject(res.trigger, "trigger");
+      assert.equal(trigger.kind, "periodic_review_due");
+      assert.equal(trigger.single_todo_id, TODO_ID);
+      assert.equal(trigger.run_count, 2);
+      assert.equal(trigger.single_todo_consecutive_turns, 4);
+      assert.equal(trigger.single_todo_review_windows, 2);
+    }
+
+    // Negative control: a settled todo-less NON-ACK turn still fails closed and breaks the streak.
+    const nonAckRuns = [
+      makeRunRow("t-4", 5),
+      makeRunRow("t-3", 4),
+      { ...makeRunRow(replanTurn, 3, { ack: false }), classification: "state_refreshed" },
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+    for (const tolerate of [true, false]) {
+      const res = await projectSettledReplanHistory(
+        makeRequest(root, nonAckRuns, { operation: "periodic", periodicThreshold: 2, tolerate }),
+      );
+      const trigger = requireJsonObject(res.trigger, "trigger");
+      assert.equal(trigger.kind, "periodic_review_due");
+      assert.equal(trigger.single_todo_id, TODO_ID);
+      assert.equal(trigger.single_todo_consecutive_turns, undefined);
+      assert.equal(trigger.single_todo_review_windows, undefined);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
