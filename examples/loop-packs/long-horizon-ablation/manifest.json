@@ -1,0 +1,49 @@
+{
+  "schema_version": "loopx_domain_pack_manifest_v0",
+  "pack_id": "standard.long_horizon_ablation",
+  "pack_version": "0.1.0",
+  "title": "Standard Long-Horizon Ablation Pack",
+  "capabilities": [
+    {
+      "capability_id": "standard.ablation.operator.experiment",
+      "kind": "operator",
+      "entrypoint": "loopx/domain_packs/ml_experiment.py",
+      "side_effect": "read_only",
+      "requires_network": false
+    },
+    {
+      "capability_id": "standard.ablation.verifier.evidence",
+      "kind": "verifier",
+      "entrypoint": "examples/ml-experiment-domain-pack-smoke.py",
+      "side_effect": "read_only",
+      "requires_network": false
+    }
+  ],
+  "verify_tree_pack": {
+    "pack_id": "standard.long_horizon_ablation.verify_tree",
+    "tiers": [
+      "L0_core",
+      "L1_public"
+    ],
+    "manifest_sha256": null,
+    "pinned_revision": null,
+    "optional_for_public_contributors": true
+  },
+  "external_event_ledger": {
+    "enabled": true,
+    "schema_version": "loopx_external_event_ledger_v0",
+    "editable_by_owner": true,
+    "zero_egress_required": true
+  },
+  "byoc_policy": {
+    "zero_egress_required": true,
+    "network_policy": "zero_egress",
+    "allowed_hosts": [],
+    "require_telemetry_suppressed": true
+  },
+  "authority_policy": {
+    "grants_goal_authority": false,
+    "grants_merge_authority": false,
+    "require_explicit_owner_gate_for_external_writes": true
+  }
+}
