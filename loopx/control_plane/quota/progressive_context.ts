@@ -2134,7 +2134,9 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     // and owner hold apply even when no outcome can be selected safely.
     if (sourceRow?.source === "goal_acceptance" && contract) {
       const goal = [...basis, "goal_objective"];
-      for (const field of ["objective", "revision", "digest"]) include(...goal, field);
+      // The first read must carry amended intent before older narrative sources.
+      for (const field of ["objective", "revision", "digest"])
+        if (Object.hasOwn(object(contract.goal_objective) ?? {}, field)) opening.push(pointer([...goal, field]));
       const adoption = object(contract.goal_objective)?.peer_adoption;
       const actor = capturedAgentId(context);
       if (actor !== null && Array.isArray(adoption)) adoption.forEach((row, index) => {
