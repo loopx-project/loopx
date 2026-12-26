@@ -19,6 +19,7 @@ import { GoalConversationsList, type GoalConversationActions } from './GoalConve
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
+import type { OpenGitRequest } from './TurnGitChangesCard';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
@@ -431,10 +432,11 @@ export function goalTasksReadOnly(bound: boolean, directReader?: boolean, readOn
 }
 
 /** Shared in-place Goal details; an unbound Core Goal is a read-only reader unless opened in the full operator route. */
-export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onOpenGit, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
+  onOpenGit?: (opts?: OpenGitRequest) => void;
   goalTurns?: GoalTurns;
   headerSlot?: HTMLElement | null;
 
@@ -653,7 +655,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
           && (bound.loopx.permission === 'workspace_auto' || bound.loopx.permission === 'full_access') ? bound.id : null} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot}
+      <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot} api={surfaceApi} onOpenGit={onOpenGit}
         onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
           const chars = Array.from(text.trim().slice(0, 2002));
           const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
@@ -849,6 +851,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
             goalStopped={goalStopped}
             onAgentsChanged={handleMutated}
             headerSlot={headerSlot}
+            api={surfaceApi}
+            onOpenGit={onOpenGit}
             onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
               const chars = Array.from(text.trim().slice(0, 2002));
               const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');

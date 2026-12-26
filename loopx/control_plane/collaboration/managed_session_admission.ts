@@ -217,23 +217,30 @@ function matchesReplanAttempt(prior: JsonObject, request: JsonObject, attempt: s
     && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
 }
 
-/** The immediately preceding executor may differ. Never change the
- * revision set, checkout or actor and never authorize a task replay. */
-function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
+function lastExecutorHandoff(session: JsonObject) {
   const history = session.upstream_context_history;
   const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
   const source = managedEndpoint(previous?.agent_id);
   if (!previous || !source || previous.agent_id === session.agent_id
       || typeof previous.thread_id !== "string" || !previous.thread_id
       || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
-      || previous.thread_id === session.upstream_thread_id
-      || !isDeepStrictEqual(prior.loopx_request, {...request, host: source.host})) return false;
+      || previous.thread_id === session.upstream_thread_id) return null;
+  const at = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
+  return {previous, source, at};
+}
+
+/** The immediately preceding executor may differ. Never change the
+ * revision set, checkout or actor and never authorize a task replay. */
+function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
+  const move = lastExecutorHandoff(session);
+  if (!move || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
+  const {previous, source, at: cutover} = move;
+  const history = session.upstream_context_history;
   // Original cutovers recorded only the endpoint. Within one transport
   // we must know the interruption preceded this particular handoff.
   if (previous.handoff_at === undefined) return source.host !== request.host
     && (receiverStart === undefined || Array.isArray(history) && history.length === 1);
   const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
-  const cutover = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
   return end !== null && cutover !== null && end <= cutover
     && (receiverStart === undefined || cutover <= receiverStart);
 }
@@ -280,6 +287,11 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
             && event.turn_instance_id === request.turn_instance_id)));
 }
 
+function matchesTurnJournal(entry: JsonObject | null): entry is JsonObject {
+  return entry?.schema_version === "loopx_turn_journal_inspection_v1" && entry.ok === true
+    && entry.goal_matches === true && entry.owner_matches === true && entry.turn_key_matches === true;
+}
+
 /** The same failed worker receipt and ledger must qualify for both
  * direct retries and a new choice following a rejected selector. */
 function quotaWorkerRefusal(
@@ -297,9 +309,8 @@ function quotaWorkerRefusal(
     && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
     && lineage !== null && lineage.goal_id === actor.goal_id && lineage.agent_id === actor.agent_id && lineage.todo_id === todoId
     && basis.journal === "zero_write"
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, [])
     && recorded?.state_written === false && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
 }
@@ -455,8 +466,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       && launch.attempts === 1 && launch.result_present === false
       && launch.settlement_phase === "open" && launch.recorded === false
       && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
-      && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true
-      && current.goal_matches === true && current.owner_matches === true && current.turn_key_matches === true
+      && matchesTurnJournal(current)
       && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
       && unresolvedHostStart(current);
   }
@@ -480,9 +490,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
     && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
     && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
     && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
   if (oarInputRefusal) {
@@ -521,7 +530,7 @@ function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: Json
 
 /** The short retry must follow a matching unstarted attempt in the same slot. */
 function resumeFailureAfterRefusal(
-  request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
+  session: JsonObject, request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
 ): boolean {
   const first = jsonObject(basis.preparation_source);
   if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
@@ -533,6 +542,17 @@ function resumeFailureAfterRefusal(
   if (end === null || next === null || end >= next || next > stop) return false;
   if (basis.obligation == null) {
     return isManagedPreDispatchFailure(first) && first.started_at === null && first.error_code === "resume_failed";
+  }
+  // Two OAR executors can have identical requests. A handoff during or
+  // after the refusal cannot authorize recovery on the receiving endpoint.
+  const history = session.upstream_context_history;
+  if (request.host === "oar" && history != null) {
+    if (!Array.isArray(history)) return false;
+    if (history.length) {
+      const entered = lastExecutorHandoff(session)?.at ?? null;
+      const created = typeof first.created_at === "string" ? parseTodoTimestampMicros(first.created_at) : null;
+      if (entered === null || created === null || created < entered || created > end) return false;
+    }
   }
   return refusedReviewStart(first, basis.journal);
 }
@@ -579,7 +599,7 @@ function quotaRecoveryAttempt(
   if (!parsed) return {retry_allowed: false};
   const slot = parsed.base_slot;
   const refusedReview = review && parsed.stage === "quota_retry" && refusedReviewStart(prior, basis.journal);
-  const restartRecovery = basis.restart_recovery === true;
+  const restartRecovery = isManagedRestartInterruptedTurn(prior);
   const transientPrehost = basis.transient_prehost_recovery === true;
   if (review) {
     if (request.material_review_page_ref !== undefined
@@ -598,22 +618,17 @@ function quotaRecoveryAttempt(
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
   const retryOperation = nextManagedRetryOperation(parsed);
   const afterDelay = (seconds: number) => evaluateManagedRetryDelay(completedMicros, nowMs, seconds, retryOperation);
+  const validTarget = review || choices
+    ? request.todo_id === null
+    : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
-    if (!sameRequest || !validTarget || !isManagedRestartInterruptedTurn(prior)) {
+    // Stop is durable before Chat changes status. Even server_restarted can mask it.
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
-    const unspentRestartJournal = basis.journal === "absent" || (
-      basis.journal === "in_progress_unspent"
-      && inspection !== null
-      && inspection.schema_version === "loopx_turn_journal_inspection_v1"
-      && inspection.ok === true
-      && inspection.goal_matches === true
-      && inspection.owner_matches === true
-      && inspection.turn_key_matches === true
+    const unspentRestartJournal = basis.journal === "absent" ? basis.inspection == null : (
+      basis.journal === "present" && matchesTurnJournal(inspection)
       && unresolvedHostStart(inspection)
       && isDeepStrictEqual(inspection.effects, [])
     );
@@ -621,19 +636,17 @@ function quotaRecoveryAttempt(
     return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
   }
   if (transientPrehost) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || result === null || effects === null
         || !isManagedPreHostZeroEffectFailure(prior, result, effects, basis.journal)) {
       return {retry_allowed: false};
     }
+    // An attempted selection has its own receipt and retry rules.
+    if (choices && parsed.is_primary && result.error_code !== "lock_acquire_timeout"
+        && (result.agent_selection !== undefined || result.effects_scope !== "current_invocation"
+            || !repeatableTurnStart(result))) return {retry_allowed: false};
     return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
   }
   if (basis.pre_dispatch_recovery === true) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || basis.journal !== "absent"
         || (!refusedReview && !isManagedPreDispatchFailure(prior))) {
       return {retry_allowed: false};
@@ -645,7 +658,7 @@ function quotaRecoveryAttempt(
         && prior.error_code === "runtime_unavailable"
         && isManagedPreDispatchFailure(prior);
       if (!runtimeUnavailableRetry && (parsed.preliminary_suffix !== "precommit-retry"
-          || !resumeFailureAfterRefusal(request, slot, basis, prior, completedMicros))) {
+          || !resumeFailureAfterRefusal(session, request, slot, basis, prior, completedMicros))) {
         return {retry_allowed: false};
       }
     }

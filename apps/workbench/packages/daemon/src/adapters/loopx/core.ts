@@ -161,12 +161,21 @@ export async function recordWorkbenchThreadBinding(
   ];
   try {
     // The CLI also writes a JSON refusal to stdout on exit 1.
-    const { stdout, failed } = await new Promise<{ stdout: string; failed: boolean }>(resolve => {
+    const { stdout, failed, timedOut } = await new Promise<{ stdout: string; failed: boolean; timedOut: boolean }>(resolve => {
       execFile(exe, args, {
         cwd: cli.cwd, timeout: 15_000, maxBuffer: 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
-      }, (error, stdout) => resolve({ stdout, failed: !!error }));
+      }, (error, stdout) => resolve({
+        stdout,
+        failed: !!error,
+        timedOut: Boolean((error as { killed?: boolean } | null)?.killed),
+      }));
     });
-    const payload = JSON.parse(stdout);
+    let payload: Record<string, any>;
+    try {
+      payload = JSON.parse(stdout);
+    } catch {
+      return { ...identity, status: 'unavailable', reason: timedOut ? 'bind_timeout' : 'bind_failed' };
+    }
     const binding = payload?.binding;
     if (!failed && payload?.ok === true && binding?.status === 'bound' && binding.host_surface === identity.hostSurface
       && binding.thread_id === threadId && binding.agent_id === agentId
@@ -175,7 +184,7 @@ export async function recordWorkbenchThreadBinding(
     }
     const reason = payload?.error_kind;
     if (reason === 'agent_not_registered') return { ...identity, status: reason, reason };
-    return { ...identity, status: 'unavailable', reason: typeof reason === 'string' && reason ? reason : 'bind_failed' };
+    return { ...identity, status: 'unavailable', reason: typeof reason === 'string' && reason ? reason : (timedOut ? 'bind_timeout' : 'bind_failed') };
   } catch {
     return { ...identity, status: 'unavailable', reason: 'bind_failed' };
   }

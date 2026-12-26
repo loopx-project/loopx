@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { GitManager } from '../src/git.js';
@@ -13,6 +13,8 @@ import { Store } from '../src/store.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { PiRpcAdapter } from '../src/adapters/pi.js';
 import { createHttpServer } from '../src/http.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
+import { Workdirs } from '../src/workdirs.js';
 
 const run = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
 const configure = (cwd: string) => { run(cwd, 'config', 'user.name', 'Test'); run(cwd, 'config', 'user.email', 'test@example.com'); };
@@ -85,7 +87,16 @@ test('Git rejects traversal, symlinks escaping the checkout, invalid revisions a
     await assert.rejects(h.service.commitFiles('t', '--all'), refusal('invalid_commit'));
     await assert.rejects(h.service.log('t', null, -1), refusal('invalid_page'));
     await assert.rejects(h.service.diff('t', 'absent'), refusal('file_changed'));
-    const plain = new GitManager(() => h.dir, () => {}, () => false); assert.equal((await plain.status('t')).isRepo, false);
+    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    try {
+      const parent = dirname(h.dir);
+      process.env.GIT_CEILING_DIRECTORIES = Array.from(new Set([parent, realpathSync(parent)])).join(delimiter);
+      const plain = new GitManager(() => h.dir, () => {}, () => false);
+      assert.equal((await plain.status('t')).isRepo, false);
+    } finally {
+      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+    }
   } finally { h.cleanup(); }
 });
 
@@ -171,4 +182,221 @@ test('Git serializes network operations across linked worktrees and holds new tu
     const result = await service.operate('main', 'pull');
     assert.equal(result.statusError, true); assert.equal(result.status, null);
   } finally { h.cleanup(); }
+});
+
+test('worktree discovery, branch diff vs main, and hash range diff stay scoped to authorized checkouts', async () => {
+  const h = setup();
+  try {
+    writeFileSync(join(h.repo, 'base.txt'), 'base\n');
+    commit(h.repo, 'initial');
+    const wtDir = join(h.repo, '.worktrees', 'slice-a');
+    run(h.repo, 'worktree', 'add', '-b', 'codex/slice-a', wtDir, 'main');
+    const beforeHead = run(wtDir, 'rev-parse', 'HEAD');
+    writeFileSync(join(wtDir, 'committed.ts'), 'export const value = 1;\nexport const two = 2;\n');
+    run(wtDir, 'add', 'committed.ts');
+    run(wtDir, 'commit', '-m', 'add committed file');
+    const afterHead = run(wtDir, 'rev-parse', 'HEAD');
+    writeFileSync(join(wtDir, 'untracked.txt'), 'draft line\n');
+
+    const service = new GitManager(() => h.repo, () => {}, () => false);
+    const worktrees = await service.worktrees('t1');
+    assert.equal(worktrees.length, 2);
+    const slice = worktrees.find(w => w.branch === 'codex/slice-a');
+    assert.ok(slice);
+    assert.equal(slice.main, false);
+    assert.equal(slice.dirtyCount, 1);
+    assert.equal(slice.aheadOfBase, 1);
+    assert.equal(slice.relPath, '.worktrees/slice-a');
+
+    // Branch diff covers BOTH committed branch files and uncommitted/untracked files relative to main
+    const branch = await service.branchDiff('t1', slice.relPath);
+    assert.ok(branch.mergeBase);
+    assert.deepEqual(branch.files.map(f => [f.path, f.status, f.added]), [
+      ['committed.ts', 'A', 2],
+      ['untracked.txt', '?', 1],
+    ]);
+    assert.equal(branch.added, 3);
+
+    const committedDiff = await service.diff('t1', 'committed.ts', false, null, { worktree: slice.relPath, base: branch.mergeBase });
+    assert.match(committedDiff.text, /\+export const value = 1;/);
+
+    const rangeDiff = await service.diff('t1', 'committed.ts', false, null, { worktree: slice.relPath, fromRef: beforeHead, toRef: afterHead });
+    assert.match(rangeDiff.text, /\+export const two = 2;/);
+
+    await assert.rejects(
+      service.diff('t1', 'committed.ts', false, null, { worktree: slice.relPath, fromRef: '0'.repeat(40), toRef: afterHead }),
+      refusal('snapshot_unavailable'),
+    );
+    await assert.rejects(
+      service.status('t1', '/outside/unauthorized'),
+      refusal('invalid_path'),
+    );
+  } finally { h.cleanup(); }
+});
+
+test('Goal-scoped Git HTTP endpoints list worktrees, branch diffs, and range diffs under the Goal workspace', async () => {
+  const h = setup();
+  const data = join(h.dir, 'data');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(h.repo, 'base.txt'), 'base\n');
+  commit(h.repo, 'initial');
+  const wtDir = join(h.repo, '.worktrees', 'goal-slice');
+  run(h.repo, 'worktree', 'add', '-b', 'codex/goal-slice', wtDir, 'main');
+  const beforeRef = run(wtDir, 'rev-parse', 'HEAD');
+  writeFileSync(join(wtDir, 'feature.ts'), 'export const ok = true;\n');
+  run(wtDir, 'add', 'feature.ts');
+  run(wtDir, 'commit', '-m', 'add feature');
+  const afterRef = run(wtDir, 'rev-parse', 'HEAD');
+
+  const registryPath = join(h.dir, 'registry.json');
+  writeFileSync(registryPath, '{}');
+  const fakeCli = join(h.dir, 'fake-loopx.mjs');
+  writeFileSync(fakeCli, `process.stdout.write(${JSON.stringify(JSON.stringify({ ok: true, goals: [{ id: 'goal-demo', repo: h.repo, activation_state: 'active' }] }))});\n`);
+  const dirs = new Workdirs([h.dir], join(data, 'workdirs.json'), join(data, 'scratch'));
+  const store = new Store(data);
+  const adapter = new PiRpcAdapter([process.execPath, fileURLToPath(new URL('fixtures/fake-pi.mjs', import.meta.url))]);
+  const loopx = new LoopxService({
+    dataDir: data,
+    dirs,
+    cli: { command: [process.execPath, fakeCli], registry: registryPath },
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), dirs, new AttachmentStore(data), loopx);
+  loopx.attach(manager);
+  const server = createHttpServer({ manager, loopx, token: 'goal-git-token', webDir: null, version: 'test' });
+  try {
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/loopx/goals/goal-demo/git`;
+    const get = (path: string) => fetch(`${base}/${path}`, { headers: { Authorization: 'Bearer goal-git-token' } });
+
+    const wtRes = await get('worktrees');
+    assert.equal(wtRes.status, 200);
+    const wtBody = await wtRes.json() as { worktrees: Array<{ relPath: string; branch: string | null }> };
+    assert.equal(wtBody.worktrees.length, 2);
+    const slice = wtBody.worktrees.find(w => w.branch === 'codex/goal-slice');
+    assert.ok(slice);
+
+    const branchRes = await get(`branch-diff?worktree=${encodeURIComponent(slice.relPath)}`);
+    assert.equal(branchRes.status, 200);
+    const branchBody = await branchRes.json() as { files: Array<{ path: string; added: number }> };
+    assert.deepEqual(branchBody.files.map(f => [f.path, f.added]), [['feature.ts', 1]]);
+
+    const diffRes = await get(`diff?path=feature.ts&from=${beforeRef}&to=${afterRef}&worktree=${encodeURIComponent(slice.relPath)}`);
+    assert.equal(diffRes.status, 200);
+    const diffBody = await diffRes.json() as { text: string };
+    assert.match(diffBody.text, /\+export const ok = true;/);
+
+    const deniedRes = await get('status?worktree=%2Foutside%2Fescape');
+    assert.equal(deniedRes.status, 403);
+    assert.equal((await deniedRes.json() as { gitCode?: string }).gitCode, 'invalid_path');
+  } finally {
+    await manager.shutdown();
+    await new Promise<void>(r => server.close(() => r()));
+    store.close();
+    h.cleanup();
+  }
+});
+
+test('Goal-scoped Git refuses workspace_not_allowed instead of falling back to a stale local binding', async () => {
+  const h = setup();
+  const outside = mkdtempSync(join(tmpdir(), 'loopx-goal-outside-'));
+  const data = join(h.dir, 'data');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(h.repo, 'base.txt'), 'base\n');
+  commit(h.repo, 'initial');
+
+  const registryPath = join(h.dir, 'registry.json');
+  writeFileSync(registryPath, '{}');
+  const fakeCli = join(h.dir, 'fake-loopx.mjs');
+  writeFileSync(
+    fakeCli,
+    `process.stdout.write(${JSON.stringify(JSON.stringify({ ok: true, goals: [{ id: 'goal-outside', repo: outside, activation_state: 'active' }] }))});\n`,
+  );
+  const dirs = new Workdirs([h.dir], join(data, 'workdirs.json'), join(data, 'scratch'));
+  const store = new Store(data);
+  const adapter = new PiRpcAdapter([process.execPath, fileURLToPath(new URL('fixtures/fake-pi.mjs', import.meta.url))]);
+  const loopx = new LoopxService({
+    dataDir: data,
+    dirs,
+    cli: { command: [process.execPath, fakeCli], registry: registryPath },
+  });
+  // Seed a stale local binding pointing inside allowedWorkdirs for both goals.
+  loopx.bindings.set('stale-outside', {
+    goalId: 'goal-outside',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: h.repo,
+    permission: 'read_only',
+  });
+  loopx.bindings.set('valid-missing', {
+    goalId: 'goal-missing',
+    goalAgentId: 'codex',
+    managedAgentId: null,
+    goalInstanceId: null,
+    workspace: h.repo,
+    permission: 'read_only',
+  });
+  const manager = new ThreadManager(store, new Map([['pi', adapter]]), dirs, new AttachmentStore(data), loopx);
+  loopx.attach(manager);
+  const server = createHttpServer({ manager, loopx, token: 'goal-git-token', webDir: null, version: 'test' });
+  try {
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as AddressInfo).port;
+    const req = (goalId: string) =>
+      fetch(`http://127.0.0.1:${port}/api/loopx/goals/${goalId}/git/worktrees`, {
+        headers: { Authorization: 'Bearer goal-git-token' },
+      });
+
+    const denied = await req('goal-outside');
+    assert.equal(denied.status, 400);
+    assert.equal((await denied.json() as { code?: string }).code, 'workspace_not_allowed');
+
+    const fallback = await req('goal-missing');
+    assert.equal(fallback.status, 200);
+    const body = await fallback.json() as { worktrees: Array<{ relPath: string }> };
+    assert.equal(body.worktrees.length, 1);
+  } finally {
+    await manager.shutdown();
+    await new Promise<void>(r => server.close(() => r()));
+    store.close();
+    rmSync(outside, { recursive: true, force: true });
+    h.cleanup();
+  }
+});
+
+test('outside-checkout linked worktree resolves by unique basename and rejects ambiguous duplicates', async () => {
+  const h = setup();
+  try {
+    writeFileSync(join(h.repo, 'base.txt'), 'base\n');
+    commit(h.repo, 'initial');
+
+    const parentA = join(h.dir, 'parent-a');
+    const siblingWt = join(parentA, 'sibling-wt');
+    mkdirSync(parentA, { recursive: true });
+    run(h.repo, 'worktree', 'add', '-b', 'codex/sibling-a', siblingWt, 'main');
+    const beforeRef = run(siblingWt, 'rev-parse', 'HEAD');
+    writeFileSync(join(siblingWt, 'outside.ts'), 'export const outside = true;\n');
+    run(siblingWt, 'add', 'outside.ts');
+    run(siblingWt, 'commit', '-m', 'outside edit');
+    const afterRef = run(siblingWt, 'rev-parse', 'HEAD');
+
+    const service = new GitManager(() => h.repo, () => {}, () => false);
+    const status = await service.status('t1', 'sibling-wt');
+    assert.equal(status.isRepo, true);
+    assert.equal(status.branch, 'codex/sibling-a');
+
+    const diff = await service.diff('t1', 'outside.ts', false, null, { worktree: 'sibling-wt', fromRef: beforeRef, toRef: afterRef });
+    assert.match(diff.text, /\+export const outside = true;/);
+
+    // Adding a second outside worktree with the same basename makes basename resolution ambiguous.
+    const parentB = join(h.dir, 'parent-b');
+    const dupWt = join(parentB, 'sibling-wt');
+    mkdirSync(parentB, { recursive: true });
+    run(h.repo, 'worktree', 'add', '-b', 'codex/sibling-b', dupWt, 'main');
+
+    await assert.rejects(service.status('t1', 'sibling-wt'), refusal('invalid_path'));
+    await assert.rejects(service.diff('t1', 'outside.ts', false, null, { worktree: 'sibling-wt', fromRef: beforeRef, toRef: afterRef }), refusal('invalid_path'));
+  } finally {
+    h.cleanup();
+  }
 });
