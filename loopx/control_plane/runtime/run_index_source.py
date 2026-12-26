@@ -7,7 +7,7 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .run_index_duplicates import index_identity
@@ -133,16 +133,23 @@ def read_run_index_snapshot(
 
 
 @dataclass(slots=True)
-class TurnHistorySource:
-    """One strict decode during task selection. Never store derived status or quota."""
+class TurnHistoryEntry:
+    """Stable positions belong to exactly one strict decode, never a live decision."""
 
-    entry: tuple[Path, RunIndexSnapshot] | None = None
+    path: Path
+    snapshot: RunIndexSnapshot
+    semantic_indexes: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class TurnHistorySource:
+    entry: TurnHistoryEntry | None = None
 
     def verified(self, path: Path) -> RunIndexSnapshot | None:
         entry = self.entry
-        if entry is None or entry[0] != path:
+        if entry is None or entry.path != path:
             return None
-        saved = entry[1]
+        saved = entry.snapshot
         if saved.source_revision is None:
             return None
         # A stat hit alone is not authority. Reopen under current permissions,
