@@ -219,7 +219,7 @@ def _agy_oar_max_transcript_bytes() -> int:
     return DEFAULT_AGY_OAR_MAX_TRANSCRIPT_BYTES
 
 
-def _latest_terminal_managed_failure_or_untyped(store: Any, session: Mapping[str, Any]) -> bool:
+def _latest_terminal_managed_failure_or_untyped(controller: Any, session: Mapping[str, Any]) -> bool:
     if session.get("last_error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
         return True
     sid = str(session.get("session_id") or "")
@@ -227,6 +227,7 @@ def _latest_terminal_managed_failure_or_untyped(store: Any, session: Mapping[str
         return False
     from .store import TERMINAL_TURN_STATES
 
+    store = controller.store
     seen: set[str] = set()
     try:
         messages = store.messages(sid)
@@ -254,20 +255,21 @@ def _latest_terminal_managed_failure_or_untyped(store: Any, session: Mapping[str
             if nlx.get("error_code") in {"idle_timeout", "upstream_stream_timeout", "executor_timeout"}:
                 return True
             if nlx.get("result_kind") == "wait":
-                host_res = nlx.get("host_result")
-                if isinstance(host_res, Mapping) and host_res.get("classification") == "no_typed_host_result":
-                    return True
-                rec = nlx.get("receipt")
-                if isinstance(rec, Mapping) and rec.get("result_kind") == "wait":
-                    msg = str((turn.get("response") or {}).get("message") or "")
-                    if "等待后续执行条件" in msg:
-                        return True
+                from ..capabilities.native_chat.managed_progress import stopped_wait_reason
+
+                # Older host-only results carry the explicit diagnostic inline.
+                if "receipt" not in nlx:
+                    host = nlx.get("host_result")
+                    return isinstance(host, Mapping) and host.get("classification") == "no_typed_host_result"
+                if turn.get("session_id") != sid:
+                    return False
+                return stopped_wait_reason(controller, store, turn, nlx) == "no_typed_host_result"
         return False
     return False
 
 
 def should_rotate_bloated_agy_oar_thread(
-    store: Any, *, session: Mapping[str, Any], selected_agent: str, native_resume: str | None,
+    controller: Any, *, session: Mapping[str, Any], selected_agent: str, native_resume: str | None,
 ) -> bool:
     """Rotate managed agy-cli OAR sessions off bloated or stream-stalled upstream threads."""
     if not (session.get("managed_agent_id") and selected_agent == "agy-cli" and native_resume):
@@ -290,7 +292,7 @@ def should_rotate_bloated_agy_oar_thread(
         size = 0
     if size >= max_bytes:
         return True
-    if not _latest_terminal_managed_failure_or_untyped(store, session):
+    if not _latest_terminal_managed_failure_or_untyped(controller, session):
         return False
     if size >= max(1, max_bytes // 3):
         return True

@@ -1194,32 +1194,40 @@ def test_phase5b_agy_oar_idle_timeout_and_bloat_thread_rotation(tmp_path: Path, 
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
 
     session = {"session_id": "s1", "managed_agent_id": "review-a", "agent_id": "agy-cli"}
-    healthy_store = Mock()
-    healthy_store.messages.return_value = []
+    healthy = Mock()
+    healthy.store.messages.return_value = []
 
     # Small healthy thread -> do NOT rotate.
     log_path.write_text('{"type":"PLANNER_RESPONSE"}\n', encoding="utf-8")
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="agy-cli", native_resume=tid) is False
 
     # Oversized thread (>= max_bytes) -> rotate immediately!
     log_path.write_text("x" * 1200, encoding="utf-8")
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is True
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="agy-cli", native_resume=tid) is True
     # Non-agy-cli or unmanaged session -> never rotate.
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="codex", native_resume=tid) is False
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session={"session_id": "s1"}, selected_agent="agy-cli", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="codex", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session={"session_id": "s1"}, selected_agent="agy-cli", native_resume=tid) is False
 
     # Small thread with stream idle timeout tail + prior no_typed_host_result -> rotate!
     log_path.write_text('{"error":"API error (attempt 8): request failed: stream idle timeout (5m0s): context deadline exceeded"}\n', encoding="utf-8")
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
-    failed_store = Mock()
-    failed_store.messages.return_value = [{"turn_id": "turn1"}]
-    failed_store.load_turn.return_value = {
-        "origin": "native_loopx",
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    failed = Mock()
+    failed.store.messages.return_value = [{"turn_id": "turn1"}]
+    failed.store.load_turn.return_value = {
+        "origin": "native_loopx", "session_id": "s1",
         "status": "completed",
         "response": {"message": "本轮等待后续执行条件。", "native_loopx": {"result_kind": "wait", "host_result": {"classification": "no_typed_host_result"}}},
     }
-    assert _should_rotate_bloated_agy_oar_thread(failed_store, session=session, selected_agent="agy-cli", native_resume=tid) is True
+    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid) is True
+
+    # A normal wait can have the very same saved copy as an untyped response.
+    turn = failed.store.load_turn.return_value
+    turn["response"]["native_loopx"] = {"result_kind": "wait", "receipt": {"result_kind": "wait"}}
+    log_path.write_text("x" * 400, encoding="utf-8")
+    assert not _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid)
+    turn["error_code"] = "executor_timeout"
+    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid)
 
     # Explicit disable via LOOPX_AGY_MAX_TRANSCRIPT_BYTES=0 -> never rotate.
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "0")
-    assert _should_rotate_bloated_agy_oar_thread(failed_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid) is False
