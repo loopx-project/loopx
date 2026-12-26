@@ -2004,6 +2004,7 @@ button.goal-task-session { padding-inline: 7px; }
   .original-queue-tray .queue-attachments { padding-inline: 4px; font-size: 9.5px; }
   .original-queue-tray .queue-now,
   .original-queue-tray .queue-remove { min-height: 32px; }
+  .original-queue-tray .queue-grip { width: auto; height: auto; min-width: 32px; min-height: 32px; padding: 6px; margin-left: -6px; }
   .original-steered-badge { font-size: 10px; }
 }
 @media (max-width: 640px) {

@@ -3115,6 +3115,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     if (selectedId) api.sendQueuedNow(selectedId, queuedId).then(refreshThreads).catch(handleError);
   };
 
+  const reorderQueued = (ids: string[]): Promise<void> | void => {
+    if (!selectedId) return;
+    return api.reorderQueued(selectedId, ids).then(async () => { await refreshThreads(); }).catch((e) => {
+      handleError(e);
+      throw e;
+    });
+  };
+
   const decide = async (approvalId: string, optionId: string | null) => {
     const id = selectedId;
     const body = optionId === null ? { cancel: true as const } : { optionId };
@@ -5663,6 +5671,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onRemoveQueued={removeQueued}
           onEditQueued={editQueued}
           onSendQueuedNow={sendQueuedNow}
+          onReorderQueued={reorderQueued}
           restore={restore}
           note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
           onNoteConsumed={consumeNote}
@@ -5932,7 +5941,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         const a = agents.find((v) => v.id === thread.agent);
         return a ? <MemberModel part={part} agent={a} models={modelsByAgent[a.id] ?? []} value={{ model: thread.model ?? null, effort: thread.effort ?? null }} onNeed={needModels} onChange={({ model, effort }) => { void api.updateThread(thread.id, { model, effort }).then(() => refreshThreads()).catch(handleError); }}
           permission={a.capabilities.permissionModes.length ? thread.permissionMode : undefined} onPermission={(permissionMode) => { void api.updateThread(thread.id, { permissionMode }).then(() => refreshThreads()).catch(handleError); }} /> : null;
-      }} leadAgent={threads.find((t) => t.id === coordination.rootId)?.agent} phone={compact} noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor} onClose={() => setAgentsOpen(false)} onOpen={thread => { openThread(thread); setAgentsOpen(false); }} onAdjust={(name, draft) => { setAgentsOpen(false); setSelectedId(coordination.rootId); setRestore({ text: t('app.adjustTask', name) + draft, nonce: Date.now() }); }} onRefresh={() => { void refreshThreads(); }} onError={handleError} />}
+      }} leadAgent={threads.find((t) => t.id === coordination.rootId)?.agent} phone={compact} noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor} onClose={() => setAgentsOpen(false)} onOpen={thread => { openThread(thread); setAgentsOpen(false); }} onAdjust={(name, draft) => { setAgentsOpen(false); setSelectedId(coordination.rootId); setRestore({ text: t('app.adjustTask', name) + draft, nonce: Date.now() }); }} onRefresh={refreshThreads} onError={handleError} />}
       {activeOverviewDetail && !compact && <DockPanel hidden={Boolean(activeGoalPanel || preview || picture || termOpen || (diffFile && diffFile.threadId === selected?.id))} label={t(activeOverviewDetail.section === 'all' ? 'overview.label' : `overview.${activeOverviewDetail.section}`)} onDismiss={closeOverviewDetail}>{overviewBody(closeOverviewDetail, true, activeOverviewDetail.section)}</DockPanel>}
       {activeGoalPanel && !api.demo && (() => {
         const panelGoal = loopxStatus?.goals.find((item) => item.goalId === activeGoalPanel.goalId);

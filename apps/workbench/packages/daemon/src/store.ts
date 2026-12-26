@@ -1290,6 +1290,32 @@ export class Store {
     this.db.prepare('UPDATE queued_user_text SET thread_id = ? WHERE thread_id = ? AND id = ?').run(toThreadId, fromThreadId, id);
   }
 
+  reorderQueuedUserText(threadId: string, orderedIds: readonly string[]): void {
+    if (!orderedIds.length) return;
+    this.transaction(() => {
+      const rows = this.db.prepare(
+        'SELECT id, text, work_mode AS workMode FROM queued_user_text WHERE thread_id = ? ORDER BY rowid',
+      ).all(threadId) as Array<{ id: string; text: string; workMode: 'execute' | 'plan' }>;
+      if (rows.length < 2) return;
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const seen = new Set<string>();
+      const next: typeof rows = [];
+      for (const id of orderedIds) {
+        const row = byId.get(id);
+        if (row && !seen.has(id)) {
+          seen.add(id);
+          next.push(row);
+        }
+      }
+      for (const row of rows) {
+        if (!seen.has(row.id)) next.push(row);
+      }
+      this.db.prepare('DELETE FROM queued_user_text WHERE thread_id = ?').run(threadId);
+      const insert = this.db.prepare('INSERT INTO queued_user_text (thread_id, id, text, work_mode) VALUES (?, ?, ?, ?)');
+      for (const row of next) insert.run(threadId, row.id, row.text, row.workMode);
+    });
+  }
+
   /** Active threads by default; pass `archived: true` for the archive instead. */
   listThreads(opts: { archived?: boolean } = {}): ThreadRecord[] {
     const where = opts.archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';

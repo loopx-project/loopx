@@ -2429,6 +2429,7 @@ export const en: Messages = {
   'composer.sendNow': 'Send now',
   'composer.editQueued': 'Take back into the composer to edit',
   'composer.edit': 'Edit',
+  'composer.dragQueued': 'Drag to reorder queued message',
   'composer.cancelQueued': 'Cancel this queued message',
   'composer.attachments': 'Attachments to send',
   'composer.remove': (name: string) => `Remove ${name}`,
