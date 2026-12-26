@@ -678,8 +678,17 @@ This does not widen project grants or authorize another Session.
 Pending web inputs offer **Edit** and **Cancel queued message** in the queue's
 existing actions. Editing preserves attachments and the original text in the
 message's edit history. Cancellation retains the sent history and never calls
-the active Turn's interrupt operation. External, bound, collaboration and LoopX
-execution inputs continue through their original source entry.
+the active Turn's interrupt operation. The one exception to the original-source
+entry rule is a managed Session's `owner_instruction` queued from the web
+composer (`loopx_execution=true` with `loopx_request.work_kind="owner_instruction"`):
+it stays editable and cancellable as a withdrawal before claim, and steerable
+only while its exact Session, Goal, executor, permission, workspace and actor
+binding still matches the canonical managed Turn admission. Every other LoopX
+execution input (automatic advancement, scheduled, report or other managed
+work), together with external, bound and collaboration inputs, continues through
+its original source entry. A drifted owner instruction remains editable or
+cancellable but cannot be steered until the binding matches again; claim-time
+managed admission remains the execution gate.
 
 The existing paged history reader returns visible input and `queue_input_revision`
 from the same canonical user message, retaining original-source audience projection.

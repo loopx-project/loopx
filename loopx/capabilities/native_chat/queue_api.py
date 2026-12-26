@@ -122,8 +122,13 @@ class ChatQueueRequestMixin:
             else:
                 self._session_context(session)
             mutable_source = unbound_input_source_denial(session) is None
+            queued, mutation_allowed_ids = store.queued_turns_with_mutation_allowed(
+                session_id, strict=True, include_reserved=True
+            )
+            if not mutable_source:
+                mutation_allowed_ids = set()
             rows: list[dict[str, Any]] = []
-            for turn in store.queued_turns(session_id, strict=True, include_reserved=True):
+            for turn in queued:
                 # Reuse history's exact admission/source checks before truncating;
                 # a preview cannot decode a partial context envelope.
                 original = {"role": "user", "origin": turn.get("origin"),
@@ -139,7 +144,7 @@ class ChatQueueRequestMixin:
                     "attachment_count": len(turn.get("attachments") or []),
                     "steering": turn.get("_queue_steering"),
                     "input_revision": turn.get("input_revision", 0),
-                    "input_mutation_allowed": mutable_source and turn.get("origin") == "web",
+                    "input_mutation_allowed": turn["turn_id"] in mutation_allowed_ids,
                     "mutation": turn.get("_queue_mutation"),
                 })
             self._send_json({"ok": True, "schema_version": CHAT_STORE_SCHEMA_VERSION,

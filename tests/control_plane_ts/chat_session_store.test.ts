@@ -1447,3 +1447,110 @@ test("queue.reorder persists FIFO order, preserves concurrent non-web tail, and 
     assert.deepEqual(await listIds(), [id3, id1, larkId]);
   });
 });
+
+test("queue.list returns TS-selected input_mutation_allowed_ids for owner_instruction, reserved, malformed, and closed sessions", async () => {
+  await withTempRuntime(async (root) => {
+    const paths = chatStorePaths(root);
+    await seedSession(root, "sess-mut", { status: "ready" });
+    const makeManagedTurn = async (clientId: string, workKind: string) => {
+      const created = await transactChatStore({
+        op: "queue.create",
+        runtime_root: root,
+        session_id: "sess-mut",
+        client_turn_id: clientId,
+        message: `msg-${clientId}`,
+        origin: "web",
+        managed_instruction: {
+          operation: "native_turn",
+          work_kind: workKind,
+        },
+        max_pending: 10,
+      });
+      return created.turn as JsonObject;
+    };
+
+    const ownerTurn = await makeManagedTurn("owner-1", "owner_instruction");
+    const nonOwnerTurn = await makeManagedTurn("adv-1", "goal_advance");
+    const pendingSteer = await makeManagedTurn("owner-steer", "owner_instruction");
+    const pendingMut = await makeManagedTurn("owner-mut", "owner_instruction");
+    const nullFlagTurn = await makeManagedTurn("owner-null", "owner_instruction");
+
+    const ownerId = String(ownerTurn.turn_id);
+    const nonOwnerId = String(nonOwnerTurn.turn_id);
+    const pendingSteerId = String(pendingSteer.turn_id);
+    const pendingMutId = String(pendingMut.turn_id);
+    const nullFlagId = String(nullFlagTurn.turn_id);
+
+    await atomicWriteChatJson(
+      turnPath(paths, "sess-mut", pendingSteerId),
+      {
+        ...pendingSteer,
+        _queue_steering: {
+          schema_version: "loopx_chat_queue_steering_v1",
+          status: "pending",
+          target_turn_id: "active-1",
+          client_ingress_id: "s-1",
+          operation_id: "op-steer-1",
+        },
+      },
+      { paths },
+    );
+    await atomicWriteChatJson(
+      turnPath(paths, "sess-mut", pendingMutId),
+      { ...pendingMut, _queue_mutation: { action: "edit", expected_revision: 0, operation_id: "m-1", input_revision: 1, message: "pending" } },
+      { paths },
+    );
+    await atomicWriteChatJson(
+      turnPath(paths, "sess-mut", nullFlagId),
+      { ...nullFlagTurn, loopx_execution: null },
+      { paths },
+    );
+
+    const listed = await transactChatStore({
+      op: "queue.list",
+      runtime_root: root,
+      session_id: "sess-mut",
+      include_reserved: true,
+    });
+    assert.deepEqual(
+      new Set((listed.turns as JsonObject[]).map((row) => row.turn_id)),
+      new Set([ownerId, nonOwnerId, pendingSteerId, pendingMutId, nullFlagId]),
+    );
+    assert.deepEqual(listed.input_mutation_allowed_ids, [ownerId]);
+
+    const edited = await transactChatStore({
+      op: "queue.mutate",
+      runtime_root: root,
+      session_id: "sess-mut",
+      turn_id: ownerId,
+      request: { operation_id: "edit-owner-1", expected_revision: 0, action: "edit", message: "updated owner" },
+    });
+    assert.equal((edited.result as JsonObject).input_revision, 1);
+
+    await assert.rejects(
+      () =>
+        transactChatStore({
+          op: "queue.mutate",
+          runtime_root: root,
+          session_id: "sess-mut",
+          turn_id: nonOwnerId,
+          request: { operation_id: "edit-non-owner-1", expected_revision: 0, action: "edit", message: "nope" },
+        }),
+      /queue_mutation_source_unavailable/,
+    );
+
+    await transactChatStore({
+      op: "session.update",
+      runtime_root: root,
+      session_id: "sess-mut",
+      changes: { status: "closed" },
+    });
+    const closedList = await transactChatStore({
+      op: "queue.list",
+      runtime_root: root,
+      session_id: "sess-mut",
+      include_reserved: true,
+    });
+    assert.deepEqual(closedList.input_mutation_allowed_ids, []);
+  });
+});

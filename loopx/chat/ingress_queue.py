@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import cast
 
+from ..control_plane.chat_turn_acceptance import decode_input_mutation_allowed_ids
 from .attachments import normalize_chat_attachments, validate_chat_turn_envelope
 from .ingress_common import IngressStoreHostProtocol, LockFileFn, as_dict, chat_store_transact, store_cache_dropper
 
@@ -22,11 +23,11 @@ def _flush_session_events(host: IngressStoreHostProtocol, session_id: str) -> No
         host.flush_events(session_id, tid)
 
 
-def queued_turns(
+def queued_turns_with_mutation_allowed(
     host: IngressStoreHostProtocol, session_id: str, *, strict: bool = False,
     include_reserved: bool = False, capacity_at: str | None = None,
-) -> list[dict[str, object]]:
-    """List ordered queued Turns persisted and selected by the TypeScript store."""
+) -> tuple[list[dict[str, object]], set[str]]:
+    """List ordered queued Turns and TS-authorized mutable Turn IDs in one call."""
     failed = getattr(host, "_last_read_error_paths", None)
     if isinstance(failed, dict):
         failed.pop(session_id, None)
@@ -38,12 +39,34 @@ def queued_turns(
             setattr(host, "_last_read_error_paths", err_map)
         err_map[session_id] = error_path
 
-    raw = chat_store_transact(
+    payload = chat_store_transact(
         host.root.parent, "queue.list",
         {"session_id": session_id, "strict": strict, "include_reserved": include_reserved, "capacity_at": capacity_at},
         on_error_path=record_error,
-    ).get("turns")
-    return cast(list[dict[str, object]], raw) if isinstance(raw, list) else []
+    )
+    raw = payload.get("turns")
+    if not isinstance(raw, list):
+        raise ValueError("chat queue selection result has invalid turns")
+    turns: list[dict[str, object]] = []
+    turn_ids: set[str] = set()
+    for row in raw:
+        if not isinstance(row, dict) or not isinstance(tid := row.get("turn_id"), str) or not tid or tid in turn_ids:
+            raise ValueError("chat queue selection result has invalid turns")
+        turn_ids.add(tid)
+        turns.append(row)
+    allowed_ids = decode_input_mutation_allowed_ids(payload.get("input_mutation_allowed_ids"), turn_ids)
+    return turns, allowed_ids
+
+
+def queued_turns(
+    host: IngressStoreHostProtocol, session_id: str, *, strict: bool = False,
+    include_reserved: bool = False, capacity_at: str | None = None,
+) -> list[dict[str, object]]:
+    """List ordered queued Turns persisted and selected by the TypeScript store."""
+    turns, _ = queued_turns_with_mutation_allowed(
+        host, session_id, strict=strict, include_reserved=include_reserved, capacity_at=capacity_at,
+    )
+    return turns
 
 
 def queue_steering_lock(
