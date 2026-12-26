@@ -132,17 +132,41 @@ def render_start_goal_guided_markdown(payload: dict[str, Any]) -> str:
                 "- **default: register a fresh agent**",
                 f"  - preview: `{fresh_registration.get('preview_command')}`",
                 f"  - apply: `{fresh_registration.get('execute_command')}`",
-                f"  - rerun: `{fresh_registration.get('rerun_start_goal_command')}`",
             ]
-        choices = [
-            f"- explicit takeover `{choice.get('agent_id')}`: `{choice.get('rerun_start_goal_command')}`"
-            for choice in identity_gate.get("choices") or []
-            if isinstance(choice, dict)
-        ]
+            if fresh_registration.get("bind_thread_command"):
+                fresh_lines.append(
+                    f"  - bind thread: `{fresh_registration.get('bind_thread_command')}`"
+                )
+            if fresh_registration.get("reenter_host_command"):
+                fresh_lines.append(
+                    "  - re-enter in Pi (CLI rerun never mints pi_session_authority.token): "
+                    f"`{fresh_registration.get('reenter_host_command')}`"
+                )
+            fresh_lines.append(
+                f"  - rerun: `{fresh_registration.get('rerun_start_goal_command')}`"
+            )
+        choices = []
+        for choice in identity_gate.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            line = (
+                f"- explicit takeover `{choice.get('agent_id')}`: "
+                f"`{choice.get('rerun_start_goal_command')}`"
+            )
+            if choice.get("bind_thread_command"):
+                line += f"\n  - bind thread: `{choice.get('bind_thread_command')}`"
+            if choice.get("reenter_host_command"):
+                line += (
+                    "\n  - re-enter in Pi (CLI rerun never mints pi_session_authority.token): "
+                    f"`{choice.get('reenter_host_command')}`"
+                )
+            choices.append(line)
+        boundary_note = identity_gate.get("host_authority_minting_boundary")
+        boundary_lines = [f"- **host authority boundary**: {boundary_note}"] if boundary_note else []
         identity_gate_lines = (
             "\n## Agent Identity Gate\n\n"
             f"{identity_gate.get('reason')}\n\n"
-            + "\n".join([*fresh_lines, *choices])
+            + "\n".join([*fresh_lines, *choices, *boundary_lines])
             + "\n"
         )
     goal_gate = _dict_field(transaction, "goal_selection_gate")
@@ -266,14 +290,29 @@ After a PR exists, reconcile compact public PR state through the capability-owne
     identity_gate = _dict_field(activation, "identity_selection_gate")
 
     if identity_gate:
-        choices = "\n".join(
-            f"- explicit takeover `{choice.get('agent_id')}`: rerun with "
-            f"`--agent-id {choice.get('agent_id')}`"
-            for choice in identity_gate.get("choices") or []
-            if isinstance(choice, dict)
-        )
+        choice_lines = []
+        for choice in identity_gate.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            line = (
+                f"- explicit takeover `{choice.get('agent_id')}`: rerun with "
+                f"`--agent-id {choice.get('agent_id')}`"
+            )
+            if choice.get("bind_thread_command"):
+                line += f" (bind thread: `{choice.get('bind_thread_command')}`)"
+            choice_lines.append(line)
+        choices = "\n".join(choice_lines)
+        boundary_note = identity_gate.get("host_authority_minting_boundary")
+        boundary_suffix = f"\n\nHost authority boundary: {boundary_note}" if boundary_note else ""
         fresh_registration = _dict_field(identity_gate, "fresh_agent_registration")
         if fresh_registration:
+            fresh_cmds = [
+                str(fresh_registration.get("preview_command") or ""),
+                str(fresh_registration.get("execute_command") or ""),
+            ]
+            if fresh_registration.get("bind_thread_command"):
+                fresh_cmds.append(str(fresh_registration.get("bind_thread_command")))
+            fresh_cmd_block = "\n".join(cmd for cmd in fresh_cmds if cmd)
             action = f"""Resolve agent identity before planning writes or host-loop activation.
 No unscoped heartbeat or quota command is advertised for a new agent connection.
 
@@ -281,15 +320,14 @@ Reason: {identity_gate.get("reason")}
 
 Default fresh-agent registration:
 ```bash
-{fresh_registration.get("preview_command") or ""}
-{fresh_registration.get("execute_command") or ""}
+{fresh_cmd_block}
 ```
 
 Only with explicit takeover intent, choose one existing identity:
 {choices}
 
 Rerun `{payload.get("canonical_cli_command")} --agent-id <selected-agent-id>`
-after fresh registration or exact takeover selection before continuing."""
+after fresh registration or exact takeover selection before continuing.{boundary_suffix}"""
         else:
             action = f"""Select one registered agent lane before planning writes or host-loop activation.
 No unscoped heartbeat or quota command is advertised for this multi-agent goal.
@@ -300,7 +338,7 @@ Identity-aware choices:
 {choices}
 
 Rerun `{payload.get("canonical_cli_command")} --agent-id <registered-agent-id>`
-with the selected identity before continuing."""
+with the selected identity before continuing.{boundary_suffix}"""
     elif goal_text:
         action = f"""This is an explicit goal-start invocation. Connect project-local LoopX state if needed:
 
