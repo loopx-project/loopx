@@ -262,7 +262,7 @@ function intentPaths(context: JsonObject, surface: Surface): Path[] {
   if (surface === "managed_inbox") return [];
   const prefix = surface === "managed_model_input" ? ["request", "task_context"] : [];
   const descend = (root: JsonObject, path: string[]) =>
-    path.reduce<JsonObject | undefined>((row, key) => jsonObject(row?.[key]), root);
+    path.reduce<JsonObject | null>((row, key) => jsonObject(row?.[key]), root);
   const task = descend(context, prefix);
   if (!task) return [];
   const paths: Path[] = [];
