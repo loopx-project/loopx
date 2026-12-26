@@ -14,9 +14,21 @@ export const TEAM_TRANSACTION_SCHEMA = "steward_team_plan_transaction_v0";
 const priorities: ReadonlySet<string> = new Set(TODO_PRIORITIES);
 const declaredGaps = new Set(["agent_not_registered", "capability_not_granted", "audience_not_authorized"]);
 const hostGaps = new Set([...declaredGaps, "action_kind_not_supported"]);
+interface LaneIdentity {
+  readonly lane_id: string;
+  readonly agent_id: string;
+  readonly acceptance: string;
+}
 function text(value: unknown, label: string): string {
   if (typeof value !== "string" || !value.trim() || value.trim().length > 600) throw new EffectRuntimeRequestError(`${label} must be a non-empty string`);
   return value.trim().replace(/\s+/gu, " ");
+}
+function laneIdentity(lane: JsonObject): LaneIdentity {
+  return {
+    lane_id: text(lane.lane_id, "lane_id"),
+    agent_id: text(lane.agent_id, "agent_id"),
+    acceptance: text(lane.acceptance, "lane acceptance"),
+  };
 }
 function todo(value: unknown): JsonObject {
   const item = requireJsonObject(value, "first_todo");
@@ -42,11 +54,10 @@ export function previewTeamPlan(value: unknown): JsonObject {
   const gaps: JsonObject[] = [];
   const lanes = plan.lanes.map(raw => {
     const lane = requireJsonObject(raw, "lane");
-    const id = text(lane.lane_id, "lane_id");
+    const base = laneIdentity(lane);
+    const {lane_id: id, agent_id: agent} = base;
     if (seen.has(id)) throw new EffectRuntimeRequestError("steward team plan preview repeats a lane_id");
     seen.add(id);
-    const agent = text(lane.agent_id, "agent_id");
-    const base = {lane_id: id, agent_id: agent, acceptance: text(lane.acceptance, "lane acceptance")};
     let reason: string | null = null;
     let declined: JsonObject | null = null;
     let note: string | null = null;
@@ -116,9 +127,15 @@ export function replayTeamTransaction(request: JsonObject, previous: JsonObject)
       result.lane_settlements.length === 0 ||
       result.lane_settlements.length + result.gap_lanes.length !== lanes.length ||
       result.gap_count !== result.gap_lanes.length) throw new EffectRuntimeRequestError("invalid team plan receipt");
+  const lanesById = new Map<string, LaneIdentity>();
+  for (const rawLane of lanes) {
+    const lane = laneIdentity(requireJsonObject(rawLane, "lane"));
+    if (lanesById.has(lane.lane_id)) throw new EffectRuntimeRequestError("steward team plan preview repeats a lane_id");
+    lanesById.set(lane.lane_id, lane);
+  }
   const ids = result.lane_settlements.map(raw => {
     const settled = requireJsonObject(raw, "lane settlement");
-    const lane = lanes.map(rawLane => requireJsonObject(rawLane, "lane")).find(item => item.lane_id === settled.lane_id);
+    const lane = typeof settled.lane_id === "string" ? lanesById.get(settled.lane_id) : undefined;
     if (!lane || settled.todo_id !== laneTodoId(identity.operation_id, lane.lane_id) ||
         settled.agent_id !== lane.agent_id || settled.acceptance !== lane.acceptance) {
       throw new EffectRuntimeRequestError("team plan receipt lane identity mismatch");

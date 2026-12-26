@@ -12,6 +12,7 @@ from .contract import (
     normalize_required_write_scopes,
     normalize_todo_decision_scope,
     normalize_todo_required_decision_scopes,
+    normalize_todo_supervise_recommendation,
     normalize_todo_task_class,
 )
 
@@ -59,6 +60,7 @@ def compact_todo_projection_item(
         "target_capabilities",
         "decision_scope",
         "required_decision_scopes",
+        "supervise_recommendation",
         "claimed_by",
         "blocks_agent",
         "excluded_agents",
@@ -108,6 +110,13 @@ def compact_todo_projection_item(
         compact["required_decision_scopes"] = required_decision_scopes
     else:
         compact.pop("required_decision_scopes", None)
+    supervise_recommendation = normalize_todo_supervise_recommendation(
+        compact.get("supervise_recommendation")
+    )
+    if supervise_recommendation:
+        compact["supervise_recommendation"] = supervise_recommendation
+    else:
+        compact.pop("supervise_recommendation", None)
     compact["task_class"] = (
         projection_task_class(compact)
         if task_class_text is None

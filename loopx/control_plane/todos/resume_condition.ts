@@ -249,8 +249,24 @@ function requireResumeWhen(value: unknown, label: string): ResumeSpec {
 
 /** Project only a typed Todo dependency; a monitor scope is never part of its identity. */
 export function todoResumeDependencyId(value: unknown): string | null {
-  const spec = parseResumeWhen(value);
+  return dependencyId(parseResumeWhen(value));
+}
+
+function dependencyId(spec: ResumeSpec | null): string | null {
   return spec?.kind === "todo_done" || spec?.kind === "monitor_changed" ? spec.target : null;
+}
+
+/** A shareable dependency locator, without monitor scope or ambiguous PR numbers. */
+export function todoResumeDependency(value: unknown): JsonObject | null {
+  const spec = parseResumeWhen(value);
+  if (!spec) return null;
+  if (spec.kind === "pr_merged") {
+    const pr = normalizedPrRef(spec.target);
+    if (!pr?.repo || pr.repo.split("/").some(part => part === "." || part === "..")) return null;
+    return {kind: spec.kind, target: pr.normalized};
+  }
+  const target = dependencyId(spec);
+  return target ? {kind: spec.kind, target} : null;
 }
 
 /** The Todo whose completion this condition awaits, in any stored spelling. */

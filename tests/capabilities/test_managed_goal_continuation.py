@@ -772,6 +772,28 @@ def test_material_review_recovers_journal_verified_zero_write_host_failure_when_
         )
     assert partial_exhausted.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
 
+    # A transient executor outage must not consume the page's last retry in five seconds.
+    timeout = build_host_failure_record("executor_timeout", attempt=1)
+    turns = {"managed." + base_op: _make_host_failed_turn(timeout)}
+
+    def after_timeout(seconds, clean=True):
+        return continuation._resolve_material_review_operation_id(
+            store, "s1", page_ref, now=completed_ts + seconds, zero_inbox_effects_fn=lambda: clean,
+        )
+
+    assert after_timeout(5) is None
+    assert after_timeout(1_799) is None
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as changed:
+        after_timeout(1_800, clean=False)
+    assert changed.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+    assert after_timeout(1_800) == f"{base_op}.recovery"
+    turns[f"managed.{base_op}.recovery"] = _make_host_failed_turn(
+        timeout, completed_at="2026-12-24T00:30:00Z",
+    )
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as stopped:
+        after_timeout(86_400)
+    assert stopped.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+
     # Inconsistent journal or completed phase still fails closed even if inbox readback is clean.
     bad_journal = {
         **transport_attempt_1,

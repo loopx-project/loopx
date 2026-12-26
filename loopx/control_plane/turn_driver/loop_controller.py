@@ -123,11 +123,13 @@ class ValidatedTurnReceipt:
     def from_execution(
         cls, execution_payload: Mapping[str, Any], *, request_identity: SettlementIdentity | None = None,
         interrupted: Mapping[str, Any] | None = None, original_task: Mapping[str, Any] | None = None,
+        retirement: Mapping[str, Any] | None = None,
     ) -> ValidatedTurnReceipt:
         value = _controller_result("receipt", execution=(
             dict(execution_payload) if isinstance(execution_payload, Mapping) else {}
         ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}),
            **({"original_task": dict(original_task)} if original_task is not None else {}),
+           **({"retirement": dict(retirement)} if retirement is not None else {}),
            **_interrupted_facts(interrupted))
         return cls._from_qualified(value)
 
@@ -483,7 +485,7 @@ def resolve_validated_progress_continuation_step(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
-    on_stop: Callable[[ValidatedTurnReceipt | None], None] | None = None,
+    on_stop: Callable[[ValidatedTurnReceipt | None, Mapping[str, Any] | None], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
     closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
@@ -541,7 +543,7 @@ def resolve_validated_progress_continuation_step(
             history = _controller_result("progress_history", executions=runs, budget=budget._transport(), **args)
             if history.get("requires_window") is True:
                 if quota_bound and on_stop is not None:
-                    on_stop(None)
+                    on_stop(None, None)
                 return None
             latest = [ValidatedTurnReceipt._from_qualified(record) for record in history["latest"]]
             receipts = {r.lineage["todo_id"]: r for r in latest}
@@ -553,7 +555,7 @@ def resolve_validated_progress_continuation_step(
         final = receipts[expected_todo]
         if final.status == "stopped" or history.get("exhausted") is True:
             if on_stop is not None:
-                on_stop(final)
+                on_stop(final, history.get("incomplete_retry"))
             return None
         if history.get("exhausted") is not False:
             return None

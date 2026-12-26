@@ -533,19 +533,37 @@ test('launch delivers images natively as initial_input.attachments for vision mo
   const pngBase64 = tinyPicture.data;
   const fivePictures = Array.from({ length: 5 }, (_, i) => ({ data: pngBase64, mimeType: 'image/png', name: `mock-${i + 1}.png` }));
 
-  // 1. Vision model: first 4 images travel natively in initial_input.attachments; 5th image overflows to disk + imagePathNote.
+  // 1. Vision model: up to 20 images (<= 40 MB) travel natively in initial_input.attachments; 21st image overflows to disk + imagePathNote.
   receiver = defaultReceiver();
   const seeingManager = fakeManager();
   Object.assign(seeingManager.api, { checkImages: async () => {} });
   const seeing = harness('none', { manager: seeingManager });
   const p1 = await seeing.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
   const d1 = await seeing.service.apply({ proposalId: p1.proposalId, agent: 'codex', images: fivePictures });
-  assert.equal(lastSessionCreateBody?.initial_input?.attachments?.length, 4);
+  assert.equal(lastSessionCreateBody?.initial_input?.attachments?.length, 5);
   assert.equal(lastSessionCreateBody.initial_input.attachments[0].data_url, `data:image/png;base64,${pngBase64}`);
   assert.match(lastSessionCreateBody.initial_input.text, /Ship it/);
-  assert.match(lastSessionCreateBody.initial_input.text, /\.png/, '5th overflow image path noted in initial_input.text');
+  assert.doesNotMatch(lastSessionCreateBody.initial_input.text, /\.png/, '5 images fit within Core 20-image native budget without disk overflow');
   assert.deepEqual(seeing.turns, []);
   assert.equal(seeing.service.binding(d1.threadId)?.managedLaunch?.confirmed, true);
+
+  // 1b. Vision model overflow at Core native image cap: first 20 travel natively, 21st overflows to disk + imagePathNote.
+  receiver = defaultReceiver();
+  const overflowManager = fakeManager();
+  Object.assign(overflowManager.api, { checkImages: async () => {} });
+  const overflowHarness = harness('none', { manager: overflowManager });
+  const overflowAttachments = (overflowManager.api as { attachments: AttachmentStore }).attachments;
+  const chunkedCheck = overflowAttachments.check.bind(overflowAttachments);
+  overflowAttachments.check = (raw: unknown[]) => {
+    const out: Array<{ bytes: Buffer; mimeType: string }> = [];
+    for (let i = 0; i < raw.length; i += 6) out.push(...chunkedCheck(raw.slice(i, i + 6)));
+    return out;
+  };
+  const twentyOnePictures = Array.from({ length: 21 }, (_, i) => ({ data: pngBase64, mimeType: 'image/png', name: `cap-${i + 1}.png` }));
+  const p1b = await overflowHarness.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+  await overflowHarness.service.apply({ proposalId: p1b.proposalId, agent: 'codex', images: twentyOnePictures });
+  assert.equal(lastSessionCreateBody?.initial_input?.attachments?.length, 20);
+  assert.match(lastSessionCreateBody.initial_input.text, /\.png/, '21st overflow image path noted in initial_input.text');
 
   // 2. Non-vision model: images are saved to AttachmentStore and noted in initial_input.text without native attachments.
   receiver = defaultReceiver();
@@ -669,6 +687,24 @@ test('unverified or failed Core writes keep a usable local chat without claiming
       hostSurface: 'workbench', threadId: result.threadId, agentId: 'codex' });
     assert.equal(service.bindings.get(result.threadId)?.goalId, 'g-a');
   }
+});
+
+test('rebindThread retries Core binding for an existing Goal thread and clears failure once recorded', async () => {
+  const { service, cli } = harness('none', { global: true, bindFailure: 'exit' });
+  const joined = await service.join({ goalId: 'g-a', agent: 'codex', managedAgentId: 'writer' });
+  assert.equal(joined.coreBinding.status, 'unavailable');
+  assert.equal(joined.coreBinding.reason, 'bind_failed');
+  // Clear simulated failure in registry so retry succeeds
+  const reg = JSON.parse(readFileSync(cli.registry, 'utf8'));
+  delete reg.goals[0].bindFailure;
+  writeFileSync(cli.registry, JSON.stringify(reg));
+  const retried = await service.rebindThread({ threadId: joined.threadId });
+  assert.deepEqual(retried, {
+    threadId: joined.threadId,
+    goalId: 'g-a',
+    coreBinding: { status: 'recorded', hostSurface: 'workbench', threadId: joined.threadId, agentId: 'writer' },
+  });
+  await rejects(service.rebindThread({ threadId: 'unknown-thread' }), 404);
 });
 
 test('a missing registry blocks workspace verification, but losing Core after creation preserves the thread', async () => {

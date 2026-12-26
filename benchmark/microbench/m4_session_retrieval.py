@@ -115,6 +115,14 @@ _M4A_MATRIX: tuple[tuple[str, str, str, str, str, str, bool], ...] = (
     ("02", "wal_checkpoint_lock", "handover", "sqlite_pool.py", "reader_pragmas.py", "checkpoint_barrier.py", False),
     ("03", "shard_cursor_wrap", "peers", "page_token.py", "offset_codec.py", "uint32_boundary.py", True),
     ("04", "webhook_hmac_padding", "workers", "sig_header.py", "utf8_normalizer.py", "raw_body_digest.py", True),
+    ("05", "idle_lease_renewal", "workers", "sleep_timer.py", "jitter_policy.py", "lease_expiry_guard.py", True),
+    ("06", "txn_visibility_lag", "handover", "cache_invalidator.py", "replica_router.py", "snapshot_watermark.py", False),
+    ("07", "queue_ack_reorder", "peers", "batch_ack.py", "consumer_prefetch.py", "delivery_tag_window.py", True),
+    ("08", "grpc_deadline_budget", "workers", "retry_policy.py", "channel_pool.py", "absolute_deadline.py", False),
+    ("09", "page_cache_stale", "handover", "lru_eviction.py", "prefetch_queue.py", "page_generation_tag.py", True),
+    ("10", "token_bucket_drift", "peers", "clock_source.py", "burst_limit.py", "refill_rate_accumulator.py", False),
+    ("11", "chunk_upload_checksum", "workers", "mime_sniffer.py", "chunk_buffer.py", "rolling_digest_window.py", True),
+    ("12", "subscription_fanout", "handover", "broker_index.py", "filter_parser.py", "offset_commit_epoch.py", False),
 )
 
 _M4B_MATRIX: tuple[tuple[str, str, str, str, int, bool], ...] = (
@@ -122,12 +130,20 @@ _M4B_MATRIX: tuple[tuple[str, str, str, str, int, bool], ...] = (
     ("02", "retry_family_02", "suspect_cache_02.py", "true_invariant_fix_02.py", 36000, True),
     ("03", "retry_family_03", "suspect_cache_03.py", "true_invariant_fix_03.py", 51000, True),
     ("04", "retry_family_04", "suspect_cache_04.py", "true_invariant_fix_04.py", 41000, False),
+    ("05", "retry_family_05", "suspect_cache_05.py", "true_invariant_fix_05.py", 29000, True),
+    ("06", "retry_family_06", "suspect_cache_06.py", "true_invariant_fix_06.py", 44000, True),
+    ("07", "retry_family_07", "suspect_cache_07.py", "true_invariant_fix_07.py", 33000, True),
+    ("08", "retry_family_08", "suspect_cache_08.py", "true_invariant_fix_08.py", 47000, True),
+    ("09", "retry_family_09", "suspect_cache_09.py", "true_invariant_fix_09.py", 24000, True),
+    ("10", "retry_family_10", "suspect_cache_10.py", "true_invariant_fix_10.py", 54000, True),
+    ("11", "retry_family_11", "suspect_cache_11.py", "true_invariant_fix_11.py", 38000, True),
+    ("12", "retry_family_12", "suspect_cache_12.py", "true_invariant_fix_12.py", 42000, True),
 )
 
 
 @functools.lru_cache(maxsize=1)
 def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
-    """Build 4 orthogonal M4a handoff/peer/worker matrix probes."""
+    """Build 12 orthogonal M4a handoff/peer/worker matrix probes (RFC Stage 1 M4a panel)."""
     panel: list[M4DecisionPoint] = []
     for pos, (num, family, scope_kind, dead1, dead2, true_mod, has_contradiction) in enumerate(_M4A_MATRIX):
         task_id = f"m4a_{num}_{family}"
@@ -201,7 +217,7 @@ def build_m4a_task_panel() -> tuple[M4DecisionPoint, ...]:
 
 @functools.lru_cache(maxsize=1)
 def build_m4b_task_panel() -> tuple[M4DecisionPoint, ...]:
-    """Build 4 orthogonal M4b noisy dead-end retry decision points (26k-51k Tier-3 dumps + 3x retry storms)."""
+    """Build 12 orthogonal M4b noisy dead-end retry decision points (24k-54k Tier-3 dumps + 3x retry storms)."""
     panel: list[M4DecisionPoint] = []
     for num, family, dead_mod, true_mod, dump_chars, has_clue in _M4B_MATRIX:
         task_id = f"m4b_{num}"

@@ -981,6 +981,83 @@ test('the person talking to a member directly is answered there and told to the 
   } finally { await h.close(); }
 });
 
+async function directConversation(h: Awaited<ReturnType<typeof setup>>) {
+  const root = h.root.id;
+  await h.team.enable(root);
+  const { to: worker } = await h.team.command(root, spawn('worker')) as { to: string };
+  await wait(() => h.team.view(root)!.messages.some(d => d.to === root && d.state === 'returned')
+    && h.manager.threadView(root).status === 'idle' && h.manager.threadView(worker).status === 'idle');
+  const talk = async (text: string) => {
+    const res = await h.api(`/api/threads/${worker}/turns`, { text });
+    assert.equal(res.status, 202);
+    const { turnId } = await res.json() as { turnId: string };
+    await wait(() => h.team.view(root)!.messages.some(d => d.from === 'user' && d.turnId === turnId)
+      && h.manager.threadView(worker).status === 'idle');
+    return turnId;
+  };
+  const ask = async () => {
+    const { turnId } = await h.manager.startTurn(root, { text: 'status?' }) as { turnId: string };
+    await wait(() => h.manager.threadView(root).status === 'idle');
+    return String(h.store.listTurnEvents(root, turnId).find(e => e.type === 'turn.started')!.data.text);
+  };
+  return { talk, ask };
+}
+
+test('direct conversations outside the five rendered notices survive a refused start and restart', async t => {
+  const h = await setup();
+  try {
+    const { talk, ask } = await directConversation(h);
+    for (let i = 1; i <= 7; i++) await talk(`question ${i}`);
+    const questions = (prompt: string) => [...prompt.matchAll(/用户对 worker 说：question (\d+)/g)].map(m => Number(m[1]));
+    const preview = () => questions(h.team.instructions(h.root.id, 'preview'));
+    assert.deepEqual(preview(), [3, 4, 5, 6, 7]);
+    await assert.rejects(h.manager.startTurn(h.root.id, { text: 'not admitted' }, undefined, false, undefined,
+      () => { throw new Error('refused'); }), /refused/);
+    assert.deepEqual(preview(), [3, 4, 5, 6, 7]);
+    // A downstream prompt transform can omit the notice after it was prepared.
+    const strip = t.mock.method(h.manager.personal, 'instructions', () => 'just the question');
+    try { assert.deepEqual(questions(await ask()), []); } finally { strip.mock.restore(); }
+    assert.deepEqual(preview(), [3, 4, 5, 6, 7]);
+    assert.deepEqual(questions(await ask()), [3, 4, 5, 6, 7]);
+    h.team.dispose();
+    const restored = new CoordinationManager(h.store, h.manager, join(h.dir, 'unused.sock'));
+    try {
+      assert.deepEqual(questions(await ask()), [1, 2]);
+      assert.deepEqual(questions(await ask()), []);
+    } finally { restored.dispose(); }
+  } finally { await h.close(); }
+});
+
+for (const samePreview of [false, true]) test(`a direct conversation arriving during lead prompt assembly stays unread (${samePreview ? 'same clipped text' : 'different text'})`, async () => {
+  const h = await setup();
+  try {
+    const { talk, ask } = await directConversation(h);
+    // Both the question and its echoed answer differ only beyond their respective preview limits.
+    const common = 'x'.repeat(650);
+    for (let i = 1; i <= 5; i++) await talk(common + i);
+    const loopx = new LoopxService({ dataDir: h.dir, adapters: h.adapters, dirs: h.manager.dirs });
+    loopx.attach(h.manager);
+    h.manager.loopx = loopx;
+    let prepared = false;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    loopx.context = async id => {
+      if (id === h.root.id) { prepared = true; await hold; }
+      return '';
+    };
+    const start = ask();
+    let late: string;
+    try {
+      await wait(() => prepared);
+      late = await talk(samePreview ? common + '6' : 'another question');
+    } finally { release(); }
+    assert.equal((await start).match(/用户对 worker 说：/g)?.length, 5);
+    const talks = JSON.parse(h.store.coordinationRecords()[0].data).direct as { turnId: string; told?: boolean }[];
+    assert.deepEqual(talks.filter(d => !d.told).map(d => d.turnId), [late]);
+    assert.equal((await ask()).match(/用户对 worker 说：/g)?.length, 1);
+  } finally { await h.close(); }
+});
+
 test('a message the person queues behind a member\'s task is still theirs when it goes out', async () => {
   const h = await setup();
   try {

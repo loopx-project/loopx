@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { ResumeCwdError } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
@@ -41,6 +42,7 @@ import {
 import { nodeTypescriptFlags } from "../../loopx/control_plane/runtime/node_version.ts";
 import {
   OarSessionHub,
+  codexChatAnswerFromTextParts,
   decodeAnswerQuestionParams,
   decodeOpenSessionParams,
   decodeSendPromptParams,
@@ -311,6 +313,49 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
     assert.equal(normalized.reason, reason);
     assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
   }
+  const withPaths = normalizeOarError(Object.assign(new Error("cwd mismatch"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "other_cwd",
+    savedCwd: "/workspace/original",
+    requestedCwd: "/workspace/worktree",
+  }));
+  assert.equal(withPaths.code, "oar_resume_cwd_mismatch");
+  assert.equal(withPaths.saved_cwd, "/workspace/original");
+  assert.equal(withPaths.requested_cwd, "/workspace/worktree");
+  assert.equal(effectRuntimeErrorPayload(withPaths).saved_cwd, "/workspace/original");
+  assert.equal(effectRuntimeErrorPayload(withPaths).requested_cwd, "/workspace/worktree");
+  for (const savedCwd of ["/workspace/original ", "/workspace/original\n"]) {
+    const error = Object.assign(new Error("cwd"), { name: "ResumeCwdError", reason: "other_cwd", savedCwd });
+    assert.notEqual(effectRuntimeErrorPayload(normalizeOarError(error)).saved_cwd, "/workspace/original");
+  }
+  const native = new ResumeCwdError("cwd", {
+    sessionId: "thread", reason: "other_cwd", savedCwd: "/workspace", requestedCwd: "/checkout",
+  });
+  for (const open of [
+    { resume: "other", cwd: "/checkout" }, { resume: "thread", cwd: "/other" },
+    { resume: "thread", cwd: "/checkout", fork: {} }, { cwd: "/checkout" },
+  ]) {
+    const refused = normalizeOarError(native, open);
+    assert.equal(refused.code, "oar_resume_cwd_unverified");
+    assert.equal(refused.saved_cwd, undefined);
+  }
+  const conflictingPaths = normalizeOarError(Object.assign(new Error("cwd conflict"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "other_cwd",
+    savedCwd: "/workspace/a",
+    details: { saved_cwd: "/workspace/b" },
+  }));
+  assert.equal(conflictingPaths.saved_cwd, undefined);
+  assert.equal(effectRuntimeErrorPayload(conflictingPaths).saved_cwd, undefined);
+  const nonOtherCwdDropsSaved = normalizeOarError(Object.assign(new Error("not listed"), {
+    name: "UnsupportedOptionError",
+    option: "cwd",
+    reason: "not_listed",
+    savedCwd: "/workspace/ignored",
+  }));
+  assert.equal(nonOtherCwdDropsSaved.saved_cwd, undefined);
   const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
     name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
   }));
@@ -526,7 +571,8 @@ if (!process.argv.includes("acp")) {
   process.exit(0);
 }
 const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
-const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const lists = readFileSync(log, "utf8").split("session/list").length - 1;
+const { first, next, last, directory } = JSON.parse(readFileSync("scenario", "utf8"));
 const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
 const configOptions = [first, next, last][attempts];
 for await (const line of createInterface({input: process.stdin})) {
@@ -535,7 +581,11 @@ for await (const line of createInterface({input: process.stdin})) {
   appendFileSync(log, method + "\\n");
   let result;
   if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
-  else if (method === "session/list") result = {sessions:[{sessionId, cwd:process.cwd()}]};
+  else if (method === "session/list") {
+    const cwd = directory === "other" ? process.cwd() + "/other"
+      : directory === "transient" && !lists ? null : process.cwd();
+    result = directory === "unavailable" ? {} : {sessions:directory === "absent" ? [] : [{sessionId, cwd}]};
+  }
   else if (params.sessionId !== sessionId) process.exit(2);
   else if (method === "session/resume") result = {sessionId, configOptions};
   else if (method === "session/prompt") result = {stopReason:"end_turn"};
@@ -578,6 +628,26 @@ for await (const line of createInterface({input: process.stdin})) {
     }
     const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
     assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
+  }
+  const retry = { ...request, model: undefined, effort: undefined };
+  for (const directory of ["transient", "unavailable", "other", "absent"]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ directory, first: live }));
+    if (directory === "transient") {
+      const opened = await hub.openSession(retry);
+      assert.equal(opened.native_session_id, resume);
+      await hub.sendPrompt({ sessionKey: "pin", input: "work" });
+      await hub.closeSession("pin");
+    } else {
+      const reason = directory === "other" ? "other_cwd"
+        : directory === "absent" ? "not_listed" : "listing_unavailable";
+      await assert.rejects(hub.openSession(retry), directory === "other"
+        ? { reason, saved_cwd: cwd + "/other", requested_cwd: cwd } : { reason });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize");
+    assert.deepEqual(calls, directory === "transient"
+      ? ["session/list", "session/list", "session/resume", "session/prompt"]
+      : directory === "unavailable" ? ["session/list", "session/list"] : ["session/list"], directory);
   }
 });
 
@@ -2742,4 +2812,135 @@ test("normalizeOarError maps ResumeCwdError and cwd UnsupportedOptionError reaso
     option: "sandbox",
   });
   assert.equal(normalizeOarError(nonCwdUnsupported).code, "oar_unsupported_session_option");
+});
+
+test("codexChatAnswerFromTextParts filters commentary and unknown phases from public textParts", () => {
+  assert.equal(codexChatAnswerFromTextParts([]), undefined);
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Thinking out loud." },
+    ]),
+    "",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "final_answer", text: "Ready." },
+    ]),
+    "Ready.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", text: "Unphased final." },
+    ]),
+    "Unphased final.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "final_answer", text: "Primary answer." },
+      { messageId: "m2", phase: "commentary", text: "Trailing note." },
+    ]),
+    "Primary answer.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "status", text: "Noise." },
+    ]),
+    "",
+  );
+});
+
+test("OarSessionHub passes native maxTokens to dsh and maps maxTokens refusal to oar_dsh_output_token_limit_unsupported", async (t) => {
+  const cwd = await tempDir(t, "oar-dsh-max-tokens-");
+  const seenOptions: Record<string, unknown>[] = [];
+  const baseRuntime = scriptedRuntime({ turn() {} });
+  const fakeDsh = {
+    ...baseRuntime,
+    id: "dsh" as const,
+    execution: "process" as const,
+    refusedSessionOptions: {},
+    detect: async () => ({
+      kind: "available" as const,
+      via: "executable" as const,
+      command: process.execPath,
+      version: "0.2.1-rc.5",
+    }),
+    session: async (_installation: unknown, options: Record<string, unknown>) => {
+      seenOptions.push(options);
+      return baseRuntime.session(
+        { kind: "available", via: "in_process", description: "fixture" } as never,
+        options as never,
+      );
+    },
+  };
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => fakeDsh as never,
+  });
+  try {
+    const opened = await hub.openSession({
+      sessionKey: "dsh-native-budget",
+      runtimeId: "dsh",
+      cwd,
+      maxTokens: 1024,
+      permissionMode: "workspace_write",
+    });
+    assert.equal(opened.runtime_id, "dsh");
+    assert.equal(seenOptions.length, 1);
+    assert.equal(seenOptions[0]?.maxTokens, 1024);
+  } finally {
+    await hub.disposeAll();
+  }
+
+  const refusingDsh = {
+    ...fakeDsh,
+    refusedSessionOptions: { maxTokens: "DSH version lacks maxTokens" },
+  };
+  const refusingHub = new OarSessionHub({
+    runtimeResolver: async () => refusingDsh as never,
+  });
+  try {
+    await assert.rejects(
+      refusingHub.openSession({
+        sessionKey: "dsh-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await refusingHub.disposeAll();
+  }
+
+  const sessionErrorDsh = {
+    ...fakeDsh,
+    session: async () => {
+      throw Object.assign(new Error("DSH did not apply maxTokens 1024"), {
+        name: "UnsupportedOptionError",
+        option: "maxTokens",
+      });
+    },
+  };
+  const errorHub = new OarSessionHub({
+    runtimeResolver: async () => sessionErrorDsh as never,
+  });
+  try {
+    await assert.rejects(
+      errorHub.openSession({
+        sessionKey: "dsh-session-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await errorHub.disposeAll();
+  }
 });

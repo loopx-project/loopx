@@ -47,7 +47,11 @@ from ..control_plane.runtime.private_permissions import (
     require_private_path,
 )
 from ..file_lock import exclusive_cross_runtime_file_lock
-from .oar_error_details import RESUME_CWD_ERROR_CODES, resume_cwd_reason_from_error
+from .oar_error_details import (
+    RESUME_CWD_ERROR_CODES,
+    resume_cwd_paths_from_error,
+    resume_cwd_reason_from_error,
+)
 from .oar_guarded_turn import (
     OAR_PROMPT_SOCKET_GRACE_SECONDS as OAR_PROMPT_SOCKET_GRACE_SECONDS,
     _call_abort_with_fence as _call_abort_with_fence,
@@ -90,12 +94,16 @@ _PRIVATE_HOST_ENV_PREFIXES = (
 StreamEventCallback = Callable[[dict[str, object]], None]
 
 
+_PATH_UNSET = object()
+
+
 class OarHostError(RuntimeError):
     """Typed error returned by the LoopX OAR Session Host."""
 
     def __init__(
         self, code: str, message: str, *, failure_kind: str | None = None, recovery_kind: str | None = None,
         reason: str | None = None, resume_cwd_reason: str | None = None,
+        saved_cwd: str | None | object = _PATH_UNSET, requested_cwd: str | None | object = _PATH_UNSET,
         details: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(message)
@@ -106,6 +114,15 @@ class OarHostError(RuntimeError):
         resolved = resume_cwd_reason or reason or (
             resume_cwd_reason_from_error({"details": details}) if details is not None else None)
         self.reason = self.resume_cwd_reason = resolved
+        detail_saved, detail_requested = (
+            resume_cwd_paths_from_error({"details": details}) if details is not None else (None, None)
+        )
+        self.saved_cwd: str | None = (
+            detail_saved if saved_cwd is _PATH_UNSET else (saved_cwd if isinstance(saved_cwd, str) else None)
+        )
+        self.requested_cwd: str | None = (
+            detail_requested if requested_cwd is _PATH_UNSET else (requested_cwd if isinstance(requested_cwd, str) else None)
+        )
 
 
 def _rpc_timeout(limit: float, deadline: float | None) -> float:
@@ -579,7 +596,9 @@ def _decode_error(decoded: dict[str, object]) -> OarHostError:
         failure_kind = "transport_lost"
     details = err.get("details")
     reason = resume_cwd_reason_from_error(err) if code in RESUME_CWD_ERROR_CODES else None
+    saved_cwd, requested_cwd = resume_cwd_paths_from_error(err) if code in RESUME_CWD_ERROR_CODES else (None, None)
     return OarHostError(code, message, failure_kind=failure_kind, reason=reason,
+                        saved_cwd=saved_cwd, requested_cwd=requested_cwd,
                         details=details if isinstance(details, Mapping) else None)
 
 
@@ -1679,8 +1698,29 @@ class OarSessionClient:
     ) -> dict[str, object]:
         if timeout is not None:
             return self._timed_cleanup("oar.close_session", {"session_key": session_key}, timeout)
-        return self._exchange("oar.close_session", {"session_key": session_key},
-                              timeout=None, control_channel=True, existing_host_only=existing_host_only)
+        deadline = time.monotonic() + self._timeout
+
+        def close() -> dict[str, object]:
+            return self._exchange("oar.close_session", {"session_key": session_key},
+                                  timeout=_rpc_timeout(self._timeout, deadline), control_channel=True,
+                                  existing_host_only=existing_host_only)
+
+        try:
+            return close()
+        except OSError:
+            if not existing_host_only:
+                raise
+            # A retiring adapter drops the key. Only retry a lost request if
+            # the same Hub still reports that idle handle. Absence is not a
+            # disposal receipt and must not authorize checkout removal.
+            try:
+                observed = self.session_telemetry(session_key, status_only=True, timeout=_rpc_timeout(self._timeout, deadline))
+            except (OarHostError, OSError):
+                observed = {}
+            status = _bound_live_status(observed, session_key)
+            if status is None or status["kind"] != "idle":
+                raise
+            return close()
 
     def shutdown(self) -> dict[str, object]:
         graceful = False

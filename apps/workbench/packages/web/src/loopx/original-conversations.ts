@@ -1,4 +1,4 @@
-import { handoffDestinations, permissionRequest, knownPermission, modelValue, preparedContinuationState, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { handoffDestinations, permissionRequest, knownPermission, modelValue, transferRequest, type HandoffDestination, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 export type { HandoffDestination } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import {
   buildManagerTurnEventsPath,
@@ -27,6 +27,7 @@ export interface OriginalConversation {
   transcriptRevision?: string | null;
   activeTurnId?: string | null;
   status?: string | null;
+  lastErrorCode?: string | null;
   executorId?: string | null;
   modelId?: string;
   effort?: string;
@@ -194,6 +195,8 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     ...(row.managed_permission != null && { requiredMode: observedPermission(row) }),
     activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
     status: typeof row.status === 'string' ? row.status : null,
+    lastErrorCode: row.last_error_code === null ? null
+      : typeof row.last_error_code === 'string' ? row.last_error_code : undefined,
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
     ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
     ...(modelValue(row.requested_agent_model_id) ? { requestedModelId: row.requested_agent_model_id } : {}),
@@ -637,14 +640,15 @@ export async function managedHandoffDestinations(from: string, token: string, si
 }
 
 export function managedHandoffSource(row: OriginalConversation) {
-  return !getLoopxHostId() && modelValue(row.executorId) && row.status === 'ready' && !row.activeTurnId
+  return !getLoopxHostId() && modelValue(row.executorId)
+    && (row.status === 'ready' || row.status === 'resume_failed') && !row.activeTurnId
     && !!row.updatedAt && Number.isFinite(Date.parse(row.updatedAt));
 }
 
 export async function changeManagedPermission(
   row: OriginalConversation, mode: PermissionMode, token: string, signal: AbortSignal,
 ) {
-  if (!managedHandoffSource(row) || row.executorId !== 'codex' || !knownPermission(row.requiredMode)
+  if (!managedHandoffSource(row) || row.status !== 'ready' || row.executorId !== 'codex' || !knownPermission(row.requiredMode)
     || !knownPermission(mode) || mode === row.requiredMode) throw new ManagedDirectoryChanged();
   signal.throwIfAborted();
   const response = await fetch(`${base}/${encodeURIComponent(row.sessionId)}/managed-handoff`, {
@@ -669,7 +673,7 @@ export async function handoffManagedSession(
   token: string, signal: AbortSignal, slot?: string,
 ): Promise<OriginalConversation> {
   signal.throwIfAborted();
-  if (!managedHandoffSource(row) || row.executorId !== target.from || row.executorId === target.id
+  if (!managedHandoffSource(row) || row.executorId !== target.from
     || (row.requiredMode !== undefined && row.requiredMode !== target.currentPermission)
     || !knownPermission(target.permissionMode) || target.unrestricted !== (target.permissionMode === 'unrestricted_explicit')
     || !target.available || !target.supported || !modelValue(target.id)
@@ -694,7 +698,9 @@ export async function handoffManagedSession(
     || result.session.session_id !== row.sessionId || result.session.agent_id !== target.id
     || result.session.executor_endpoint_id !== target.id || (result.session.subscription_slot ?? undefined) !== slot
     || result.session.agent_model_id !== choice.value
-    || (choice.effort !== undefined && result.session.agent_reasoning_effort !== choice.effort)) {
+    || (choice.effort !== undefined && result.session.agent_reasoning_effort !== choice.effort)
+    || (target.id === target.from && (typeof result.session.updated_at !== 'string'
+      || !Number.isFinite(Date.parse(result.session.updated_at)) || result.session.updated_at === row.updatedAt))) {
     throw new ManagedDirectoryChanged();
   }
   return parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
@@ -1078,12 +1084,6 @@ export async function startManagedSession(params: {
 export async function verifyManagedLaunch(
   created: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, activated = false,
 ): Promise<string> {
-  return (await verifyManagedBinding(created, unrestricted, token, signal, activated)).updatedAt;
-}
-
-async function verifyManagedBinding(
-  created: OriginalConversation, unrestricted: boolean, token: string | undefined, signal: AbortSignal, activated: boolean,
-) {
   const { goalId, agentId, sessionId, updatedAt } = created;
   if (!updatedAt?.trim() || created.status !== 'ready' || created.activeTurnId) throw new ManagedDirectoryChanged();
   const endpoint = loopxApiPath(base);
@@ -1099,7 +1099,7 @@ async function verifyManagedBinding(
     || (unrestricted ? current.unrestricted?.confirmed !== true : !!current.unrestricted)) {
     throw new ManagedDirectoryChanged();
   }
-  return { current, updatedAt };
+  return updatedAt;
 }
 
 /** Confirm the exact receiver even when the first write's reply was lost.
@@ -1134,37 +1134,6 @@ async function nativeControl(target: OriginalConversation, token: string | undef
   const path = `${base}/${encodeURIComponent(target.sessionId)}/native-turn?${new URLSearchParams({ agent_id: target.agentId })}`;
   const res = await get(path, token, signal);
   return matchesContinuation(res, target) && typeof res.available === 'boolean' ? res : null;
-}
-
-// A conflict alone cannot diagnose a missing checkout. Only offer the separate Core
-// check for an unchanged, paused member. Core decides whether a checkout is needed.
-export async function canPrepareHandoffTree(source: OriginalConversation, token: string, signal: AbortSignal) {
-  if (!managedHandoffSource(source) || source.continueGoal || source.requiredMode !== 'workspace_write') return false;
-  const control = await nativeControl(source, token, signal);
-  signal.throwIfAborted();
-  if (getLoopxHostId() || control?.available !== true || control.continue_goal !== false
-    || control.can_prepare_continuation !== true || !Array.isArray(control.registered_agents)
-    || !control.registered_agents.every(id => typeof id === 'string' && id.trim())
-    || !control.registered_agents.includes(source.agentId) || new Set(control.registered_agents).size < 2) return false;
-  const { current } = await verifyManagedBinding(source, false, token, signal, false);
-  return !getLoopxHostId() && current.requiredMode === source.requiredMode;
-}
-
-export async function prepareHandoffTree(source: OriginalConversation, token: string, signal: AbortSignal) {
-  if (!(await canPrepareHandoffTree(source, token, signal)) || getLoopxHostId()) throw new ManagedDirectoryChanged();
-  signal.throwIfAborted();
-  const response = await fetch(`${base}/${encodeURIComponent(source.sessionId)}/native-turn`, {
-    method: 'POST', signal, redirect: 'error',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ agent_id: source.agentId, prepare_continuation: true }),
-  });
-  if (!response.ok) throw new OriginalConversationReadError(response.status);
-  const result: unknown = await response.json();
-  if (!object(result) || result.ok !== true || result.session_id !== source.sessionId
-    || result.managed_agent_id !== source.agentId || result.can_guard_launch !== true
-    || !object(result.continuation) || !preparedContinuationState(result.continuation.state)
-    || result.continuation.independent_worktree !== true
-    || !(await canPrepareHandoffTree(source, token, signal))) throw new ManagedDirectoryChanged();
 }
 
 /** Inspect governed `loopx turn` availability and continuation settings for one Core session. */
@@ -1569,6 +1538,29 @@ export async function steerOriginalQueuedTurn(
     status: payload.status,
     ...(typeof payload.message_id === 'string' && payload.message_id ? { messageId: payload.message_id } : {}),
   };
+}
+
+/** Reorder persisted queued turns for an original conversation via `POST .../queue/reorder`. */
+export async function reorderOriginalQueuedTurns(
+  target: OriginalConversation,
+  token: string | undefined,
+  turnIds: readonly string[],
+  signal: AbortSignal,
+): Promise<string[]> {
+  if (!turnIds.length || turnIds.some((id) => !id.trim())) {
+    throw new Error('Invalid queued turn order');
+  }
+  const path = `${base}/${encodeURIComponent(target.sessionId)}/queue/reorder`;
+  const payload = await postQueueAction(target, token, path, { turn_ids: [...turnIds] }, signal);
+  if (
+    payload.session_id !== target.sessionId ||
+    !Array.isArray(payload.turn_ids) ||
+    payload.turn_ids.length === 0 ||
+    payload.turn_ids.some((id) => typeof id !== 'string' || !id.trim())
+  ) {
+    throw new Error('Unconfirmed queue reorder receipt');
+  }
+  return payload.turn_ids as string[];
 }
 
 export class OriginalSteerRefused extends Error {}

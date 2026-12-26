@@ -378,7 +378,7 @@ test('P2-3 & P2-5: replacing same note id cleans old exclusive image, and quote-
   }
 });
 
-test('P1-3: concurrent image decodes in OriginalConversationComposer never exceed MAX_ORIGINAL_IMAGES (4)', async (ctx) => {
+test('P1-3: concurrent image decodes in OriginalConversationComposer never exceed MAX_ORIGINAL_IMAGES (20)', async (ctx) => {
   stubBrowserStorage(ctx);
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   const pngBytes = Buffer.from(IMG_PNG_BASE64, 'base64');
@@ -420,13 +420,15 @@ test('P1-3: concurrent image decodes in OriginalConversationComposer never excee
   });
   try {
     const fileInput = ui.root.findByProps({ type: 'file' });
-    // Fire two overlapping picks of 3 files each (6 total): cap must strictly hold at 4!
+    // Fire two overlapping picks of 12 files each (24 total): cap must strictly hold at 20!
+    const batchA = Array.from({ length: 12 }, (_, i) => makeFile(`a-${i}.png`));
+    const batchB = Array.from({ length: 12 }, (_, i) => makeFile(`b-${i}.png`));
     await act(async () => {
-      fileInput.props.onChange({ target: { files: [makeFile('a.png'), makeFile('b.png'), makeFile('c.png')], value: 'x' } });
-      fileInput.props.onChange({ target: { files: [makeFile('d.png'), makeFile('e.png'), makeFile('f.png')], value: 'y' } });
+      fileInput.props.onChange({ target: { files: batchA }, value: 'x' });
+      fileInput.props.onChange({ target: { files: batchB }, value: 'y' });
       await new Promise((r) => setTimeout(r, 80));
     });
-    assert.equal(ui.root.findAllByProps({ className: 'attachment' }).length, 4, 'concurrent picks must never exceed 4 images');
+    assert.equal(ui.root.findAllByProps({ className: 'attachment' }).length, 20, 'concurrent picks must never exceed 20 images');
   } finally {
     await act(async () => ui.unmount());
   }
