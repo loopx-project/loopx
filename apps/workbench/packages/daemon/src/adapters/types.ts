@@ -575,7 +575,7 @@ export interface AgentAdapter {
   readSubagentHistory?(
     conversationId: string,
     cwd: string,
-    opts?: { threadId?: string; maxEvents?: number; running?: boolean },
+    opts?: { threadId?: string; maxEvents?: number; running?: boolean; parentSessionId?: string },
   ): Promise<SubagentHistory>;
   /**
    * Folders outside the thread's directory where the agent keeps files it made for this session.

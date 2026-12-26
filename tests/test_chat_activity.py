@@ -616,8 +616,14 @@ def test_oar_invoke_subagent_extracts_safe_conversation_id_without_output_leak()
     assert "SECRET_PROMPT_BODY" not in json.dumps(step)
     assert "SECRET_OUTPUT_BODY" not in json.dumps(step)
 
-    # Namespaced subagent tool names (e.g. default_api:invoke_subagent, ns/invoke_subagent) match too.
-    for idx, namespaced in enumerate(("default_api:invoke_subagent", "ns/invoke_subagent")):
+    # Namespaced subagent tool names (e.g. default_api:invoke_subagent, ns/invoke_subagent, ctx · tool) match too.
+    for idx, namespaced in enumerate((
+        "default_api:invoke_subagent",
+        "ns/invoke_subagent",
+        "agy · invoke_subagent",
+        "agy · default_api:invoke_subagent",
+        "ns/ctx · spawn_agent",
+    )):
         cid = f"call_ns_{idx}"
         activity.consume({"kind": "tool_call_started", "callId": cid, "toolName": namespaced, "input": {"Role": "Helper"}})
         ns_end = activity.consume({
@@ -628,8 +634,22 @@ def test_oar_invoke_subagent_extracts_safe_conversation_id_without_output_leak()
             "output": json.dumps({"conversationId": ns_child_id, "Prompt": "SECRET_NS_PROMPT"}),
         })
         ns_step = ns_end[-1][1]
-        assert f"ConversationId: {ns_child_id}" in ns_step.get("detail", "")
+        assert f"ConversationId: {ns_child_id}" in ns_step.get("detail", ""), namespaced
         assert "SECRET_NS_PROMPT" not in json.dumps(ns_step)
+
+    # Trailing/non-spawn segments after separator must NOT match.
+    for idx, non_spawn in enumerate(("invoke_subagent · status", "invoke_subagent/", "default_api:read_file")):
+        cid = f"call_nonspawn_{idx}"
+        activity.consume({"kind": "tool_call_started", "callId": cid, "toolName": non_spawn, "input": {"Role": "X"}})
+        non_end = activity.consume({
+            "kind": "tool_call_ended",
+            "callId": cid,
+            "toolName": non_spawn,
+            "result": "ok",
+            "output": f"conversationId: {child_id}\n",
+        })
+        non_step = non_end[-1][1]
+        assert "ConversationId:" not in non_step.get("detail", ""), non_spawn
 
     # Ordinary tools must never extract conversationId from tool output.
     activity.consume({"kind": "tool_call_started", "callId": "call_other_1", "toolName": "custom_tool", "input": {"Role": "X"}})

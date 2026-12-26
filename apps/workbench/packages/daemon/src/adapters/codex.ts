@@ -50,6 +50,7 @@ import type {
   SkillDir,
   SlashCommand,
   StartOptions,
+  SubagentHistory,
   SystemPrompt,
   TurnHooks,
   TurnInput,
@@ -1302,9 +1303,25 @@ export class CodexAppServerAdapter implements AgentAdapter {
     return liveRow ?? diskRow;
   }
 
-  async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {
-    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
-    return readCodexSubagentHistory(configDir, conversationId, opts);
+  async readSubagentHistory(
+    conversationId: string,
+    cwd: string,
+    opts?: { threadId?: string; maxEvents?: number; running?: boolean; parentSessionId?: string },
+  ) {
+    if (opts?.parentSessionId) {
+      const { configDir, sessionPath } = await this.sessionLocation(opts.parentSessionId, cwd);
+      if (sessionPath) {
+        return readCodexSubagentHistory(configDir, conversationId, opts);
+      }
+    }
+    const homes = await codexCandidateHomes(this.env, cwd);
+    let last: SubagentHistory = { events: [], truncated: false, unavailable: 'transcript_not_found' };
+    for (const configDir of homes) {
+      const result = await readCodexSubagentHistory(configDir, conversationId, opts);
+      if (result.unavailable !== 'transcript_not_found') return result;
+      last = result;
+    }
+    return last;
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */

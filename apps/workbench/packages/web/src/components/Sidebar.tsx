@@ -6,6 +6,7 @@ import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../a
 import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, representedHostTurn, type DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
 import type { ManagerDelegation } from '../loopx/manager';
 import { dispatchLabel } from './GoalDispatchedAgentsStrip';
+import { ManagedSubagentsNotice } from './StewardWorkSteps';
 import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
 import type { LoopxGoal } from '../loopx/status';
@@ -97,6 +98,7 @@ interface Props {
     delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
     hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
     selectedSubagentId?: string | null;
+    managedSubagentsNotice?: { status: 'error' | 'incomplete'; exhausted: boolean; onRetry: () => void } | null;
     openSubagent?: (entry: DispatchedAgentEntry) => void;
     openSteward?: (goalId: string) => void;
     needsCount?: number;
@@ -1315,6 +1317,13 @@ export function Sidebar({
   );
   const goalSections = (
     <>
+      {directory?.managedSubagentsNotice ? (
+        <ManagedSubagentsNotice
+          status={directory.managedSubagentsNotice.status}
+          exhausted={directory.managedSubagentsNotice.exhausted}
+          onRetry={directory.managedSubagentsNotice.onRetry}
+        />
+      ) : null}
       {activeGoalGroups.map(renderGoalSection)}
       {stoppedGoalFold}
     </>

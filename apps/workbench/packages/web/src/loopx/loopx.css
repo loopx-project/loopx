@@ -3718,6 +3718,48 @@ button.goal-distance-chip:hover {
   }
 }
 
+.managed-subagents-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 4px 0 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.managed-subagents-notice.is-error > svg {
+  color: var(--danger);
+  flex: 0 0 auto;
+}
+
+.managed-subagents-notice.is-incomplete > svg {
+  color: var(--warn);
+  flex: 0 0 auto;
+}
+
+.managed-subagents-notice-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.managed-subagents-notice-retry {
+  margin-left: auto;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sidebar .managed-subagents-notice {
+  margin: 6px 10px 4px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .managed-subagent-card-dot { animation: none; opacity: 0.78; }
   .managed-subagent-card,

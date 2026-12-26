@@ -1724,6 +1724,7 @@ export class ThreadManager {
     const history = await adapter.readSubagentHistory(conversationId, thread.cwd, {
       threadId: id,
       running: subagent.status === 'running',
+      ...(thread.agentSessionId ? { parentSessionId: thread.agentSessionId } : {}),
     });
     return {
       threadId: id,
