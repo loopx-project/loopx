@@ -1170,9 +1170,6 @@ def execute_steward_turn(
         argv += ["--manual-interval-bypass-reason", "operator_manual_advance"]
     args = _build_selected_parser("turn").parse_args(argv)
     args.host, args.session_scope = str(request["host"]), "agent"
-    # Chat validates read-only governance separately from Todo delivery.
-    # Ask Quota for that route before claiming work or binding a receipt.
-    args.requires_separate_replan = True
     if isinstance(adapter, OarChatAdapter):
         args.oar_runtime = adapter.runtime_id
     if managed_native:
@@ -1211,12 +1208,10 @@ def execute_steward_turn(
         if not report_work and request.get("todo_id") and not request.get("resume_turn_key"):
             from .steward_commands import native_command
 
-            selected = as_mapping(
-                native_command(
-                    host.controller,
-                    ["todo", "list", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"]), "--agent-id", str(actor["agent_id"])],
-                )
-            )
+            selected = native_command(host.controller, [
+                "todo", "list", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"]),
+                "--agent-id", str(actor["agent_id"]),
+            ])
             if selected.get("matched") is True:
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))

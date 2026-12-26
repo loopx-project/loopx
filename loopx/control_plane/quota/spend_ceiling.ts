@@ -716,9 +716,14 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
   if (launchBound && launchBound.unit !== rule.unit) {
     return {...base, decision: "deny", reason_code: "spend_launch_bound_unit_mismatch"};
   }
+  const exhausted = (): SpendDecision => ({
+    ...base, decision: "deny", reason_code: "spend_ceiling_exceeded", headroom_before: 0,
+  });
   if (!observation || observation.coverage === "unreadable") {
     // A hard ceiling never admits on unprovable spend; only soft mode may warn.
     if (rule.mode === "soft" && rule.unknown_spend === "admit_with_warning") {
+      // Missing history cannot free known reservations or pending settlements.
+      if (held >= rule.amount) return exhausted();
       return {...base, warning: "spend_measurement_unreadable"};
     }
     return {...base, decision: "deny", reason_code: "spend_measurement_unreadable"};
@@ -737,10 +742,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     }
     base.warning = "spend_measurement_incomplete";
   }
-  if (observation.observed + held >= rule.amount) {
-    return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded",
-      headroom_before: 0};
-  }
+  if (observation.observed + held >= rule.amount) return exhausted();
   if (rule.mode === "soft") {
     // The estimate stays advisory: soft ceilings stop the next launch but
     // cannot stop the current one, so the estimate is reported without

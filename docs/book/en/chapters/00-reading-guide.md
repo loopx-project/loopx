@@ -89,8 +89,7 @@ Developers ready to enter Kernel implementation can go directly to the
 
 After those chapters:
 
-- to learn the daily 1.0 operator surface first, start with
-  [Operate the LoopX 1.0 Workspace](./workspace-v1.md);
+- to follow a Goal and check delivery, start with [LoopX Workbench](./workspace-v1.md);
 - to manage your own repository, start with
   [Connect an existing Git project](./05-connect-existing-project.md);
 - to make any public LoopX contribution, start with the
@@ -198,8 +197,8 @@ Do not bypass a newer permission or lifecycle check just to make an older exampl
 
 ## Version baseline
 
-This book targets LoopX release `v2.4.6`. Local command examples were checked against
-the public `loopx 2.4.6` CLI and protocol surface. It requires Python 3.11+ and Node.js 24.21.0+.
+This book targets LoopX release `v2.4.9`. Local command examples were checked against
+the public `loopx 2.4.9` CLI and protocol surface. It requires Python 3.11+ and Node.js 24.21.0+.
 LoopX starts and reuses its managed, idle-exiting TypeScript Effect runtime automatically; users do not
 operate that runtime as a manual daemon.
 
@@ -225,6 +224,13 @@ If your version differs, inspect current command help and release notes before d
 documentation drift, a release difference, or a product behavior change. This book does not guess what
 different version identifiers imply.
 
+### Choose the current interface
+
+Use [Workbench](./workspace-v1.md) for daily work. Launch LoopX.app or run
+`loopx workbench start --with-core` after installing Workbench. The deprecated
+`loopx dashboard` command prints migration guidance. The history below explains
+older design decisions. For upgrades, see the [current steps](../welcome-wagon.md#install-cli).
+
 ### Reading the TypeScript migration's historical baseline
 
 This section explains migration history at `v0.5.4`, not the currently installed version. The preceding
@@ -249,7 +255,7 @@ for later cutovers and final CLI/App convergence. `v0.5.4` ships only the first 
 follow-up slice of Stage 3; broader CLI/App convergence and Stage 4 distribution cleanup remain future
 work.
 
-### Updating your mental model from `v0.4.4` to `v0.5.4`
+### History of the early migration
 
 If you read an earlier edition of the Dev Book, recalibrate these five areas first:
 
@@ -263,16 +269,6 @@ If you read an earlier edition of the Dev Book, recalibrate these five areas fir
 
 This table is a reading map, not a copy of the release notes. Confirm whether a surface is usable through
 the installed release's `doctor`, `capability show`, Host readback, and versioned documentation.
-
-### From `v0.5.4` into the `v1.0.0` Workspace
-
-The `v1.0.0` product milestone is the Personal Workspace, not blanket promotion of every staged
-authority path or optional Provider. It brings cross-Goal overview, Agent lanes, completed work,
-Capability settings, verified reports, Goal Channels, and desktop recovery into one operator surface
-while preserving the authority of the CLI, typed Kernel, and project state. Follow the
-[1.0 Workspace operations chapter](./workspace-v1.md) through startup, readback,
-preview/apply/receipt, configuration, and disable checks before entering the project-onboarding or
-developer-contribution path.
 
 ## Deliberate scope
 

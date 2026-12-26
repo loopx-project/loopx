@@ -1,6 +1,25 @@
-# Operate the LoopX 1.0 Workspace
+# Using LoopX Workbench
 
-`v1.0.0` is the **Personal Workspace milestone**: it gathers long-running work spanning sessions and Agents into an inspectable, operable local operator surface. This chapter explains how that operator surface relates to the control-plane sources of truth, and why actions taken in the UI must follow a governed path.
+Open **LoopX.app** to use Workbench, the experimental default desktop interface. On macOS or Linux,
+[install Workbench separately if needed](../welcome-wagon.md#for-human), then run:
+
+```bash
+loopx workbench start --with-core
+```
+
+Open the private sign-in link locally. Keep it out of screenshots and reports.
+
+## Follow a Goal from conversation to delivery
+
+1. In the project, run `loopx status`. Select the same Goal in Workbench. The sidebar separates
+   Steward chats from regular sessions. Open the main conversation to check the latest request.
+2. Drag queued follow-ups into the desired order. A queued request enters history when dispatched.
+   In a Loop with Antigravity subagents, inspect their progress before requesting a second run.
+3. Compare the turn’s Git diff in Loop or Goal with the Todo delivery report. If a test ran,
+   look for its command, name and result. [Try the exercise](../welcome-wagon.md#for-agent).
+
+If the UI and CLI disagree, compare the Goal, source and operation receipt before retrying.
+The following case uses the **legacy Personal Workspace**. Its Manager and Agent lanes belong to that interface.
 
 ## An afternoon where the UI looked fine {#pause-readback}
 
@@ -38,14 +57,15 @@ The Workspace presents and initiates governed actions, but Goal, Todo, Gate, eve
 
 The whole chapter compresses into one sentence: **the Workspace is where you observe and initiate.**
 
-## Confirm the runtime before trusting the page
+## Emergency fallback for Personal Workspace
 
-Check version and diagnostics before starting or reusing the service; `dashboard --no-open` is not merely a state query:
+`loopx dashboard` prints migration guidance without starting the old service.
+Only use the deprecated browser UI for temporary recovery. The last command starts a service.
 
 ```bash
 loopx --version
 loopx doctor
-loopx dashboard --no-open
+loopx dashboard --legacy --no-open
 ```
 
 The command prints the actual loopback URL. The default page and status projection can be read back like this:
@@ -55,7 +75,7 @@ curl -fsS http://127.0.0.1:8767/chat/ >/dev/null
 curl -fsS http://127.0.0.1:8767/status.json
 ```
 
-`loopx dashboard` serves the packaged Workspace, the status projection, and Agent Chat together. If a desktop shell of the same version has already started the service, it reuses the process verified through the capability fingerprint rather than starting a second source of truth. **The port is only a default**; automated checks should read the command output instead of treating the default URL as a permanent contract.
+**The port is only a default**; automated checks should read the command output instead of treating the default URL as a permanent contract.
 
 Once the Workspace is open, make three matching checks:
 
@@ -112,7 +132,7 @@ A pause removes that Goal from active attention and projects effective automated
 
 ## Four kinds of "enabled" must stay separate
 
-The 1.0 Workspace can display Goal capability and typed machine policy, but four facts must be judged separately:
+Personal Workspace can display Goal capability and typed machine policy, but four facts must be judged separately:
 
 | Fact | Read it with | What it does not mean |
 |---|---|---|
@@ -176,7 +196,7 @@ Continuous reporting is a separate authorization chain: a custom profile declare
 
 **Boundary three: a CLI update cannot repair native-shell defects.** Browser / PWA users continue through the CLI update flow; launcher or updater problems in the desktop shell need desktop-side handling.
 
-## 1.0 acceptance checklist
+## Personal Workspace acceptance checklist
 
 For one Workspace acceptance pass, confirm at least that:
 

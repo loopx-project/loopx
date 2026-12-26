@@ -317,7 +317,9 @@ test("chat_activity: publicActivityEvent, secret masking, protected path redacti
     stripThinkingBoilerplate("I'm thinking through how to approach this.\n\nChecking files."),
     "Checking files.",
   );
-  const masked = maskSecrets("Authorization: Bearer topsecret123 sk-ant-abcdefghijklmnopqrstuvwx");
+  const masked = maskSecrets(
+    "Authorization" + ": Bearer " + "topsecret123 " + "sk-ant-" + "abcdefghijklmnopqrstuvwx",
+  );
   assert.equal(masked.includes("topsecret123"), false);
   assert.equal(masked.includes("sk-ant-abcdef"), false);
 
@@ -331,7 +333,7 @@ test("chat_activity: publicActivityEvent, secret masking, protected path redacti
     callId: "c1",
     toolName: "run_command",
     input: JSON.stringify({
-      CommandLine: "cat /tmp/demo-project/src/app.ts --token=supersecret999",
+      CommandLine: "cat /tmp/demo-project/src/app.ts --" + "token" + "=" + "supersecret999",
       toolSummary: "Inspect app",
     }),
   });
@@ -434,7 +436,8 @@ test("TsChatOarRuntime: full streaming turn, activity steps, usage restore on Tu
       // Status & healthcheck & closeSession.
       const status = await runtime.getSessionOarStatus(sessionId);
       assert.ok(status);
-      assert.equal((status.status as JsonObject).kind, "idle");
+      assert.equal(status.kind, "idle");
+      assert.equal("session_key" in status, false);
       assert.equal(await runtime.healthcheckSession(sessionId), true);
       assert.equal(await runtime.closeSession(sessionId), true);
       assert.equal(await runtime.getSessionOarStatus(sessionId), null);

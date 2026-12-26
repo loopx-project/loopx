@@ -1724,6 +1724,7 @@ export class ThreadManager {
     const history = await adapter.readSubagentHistory(conversationId, thread.cwd, {
       threadId: id,
       running: subagent.status === 'running',
+      ...(thread.agentSessionId ? { parentSessionId: thread.agentSessionId } : {}),
     });
     return {
       threadId: id,
@@ -4244,6 +4245,33 @@ export class ThreadManager {
     this.setQueue(threadId, queue.filter((q) => q.id !== queuedId));
     this.startNextQueued(threadId);
     return { text: taken.displayText ?? taken.text, images: taken.images, ...(videos.length ? { videos } : {}), ...(taken.mentions ? { mentions: taken.mentions } : {}) };
+  }
+
+  /** Changes the order of waiting messages in this thread without starting or interrupting turns. */
+  reorderQueued(threadId: string, ids: unknown): void {
+    this.getThread(threadId);
+    if (!Array.isArray(ids) || ids.length === 0) throw new HttpError(400, 'ids must be a non-empty array');
+    const seen = new Set<string>();
+    const requested: string[] = [];
+    for (const raw of ids) {
+      if (typeof raw !== 'string' || !raw.trim() || raw !== raw.trim() || seen.has(raw)) {
+        throw new HttpError(400, 'ids must contain unique non-empty strings');
+      }
+      seen.add(raw);
+      requested.push(raw);
+    }
+    const queue = this.queues.get(threadId) ?? [];
+    const byId = new Map(queue.map((q) => [q.id, q]));
+    for (const id of requested) {
+      if (!byId.has(id)) throw new HttpError(409, 'waiting message is no longer queued');
+    }
+    const next = [
+      ...requested.map((id) => byId.get(id)!),
+      ...queue.filter((q) => !seen.has(q.id)),
+    ];
+    const durableIds = next.filter((q) => q.durable).map((q) => q.id);
+    if (durableIds.length > 1) this.store.reorderQueuedUserText(threadId, durableIds);
+    this.setQueue(threadId, next);
   }
 
   private nonInterruptingQueue(thread: ThreadRecord, q: QueuedTurn): boolean {

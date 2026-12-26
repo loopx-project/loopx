@@ -356,5 +356,7 @@ def test_periodic_replan_never_upgrades_planning_receipts_or_mixed_triggers() ->
                   {"receipt_action": "autonomous_replan_required"}, {"receipt_replan_obligation_id": "replan-other"},
                   {"monitor_only": True}, {"candidate": None}):
         assert not _resolve(replan_obligation=replan, periodic_replan_work={**work, **patch}).normal_delivery_allowed
+    for omitted in ({"trigger_count": 2}, {"omitted_trigger_kind_counts": {"workspace_guard_stall": 1}}):
+        assert not _resolve(replan_obligation={**replan, **omitted}, periodic_replan_work=work).normal_delivery_allowed
     mixed = {**replan, "triggers": [{"kind": "periodic_review_due"}, {"kind": "workspace_guard_stall"}]}
     assert not _resolve(replan_obligation=mixed, periodic_replan_work=work).normal_delivery_allowed

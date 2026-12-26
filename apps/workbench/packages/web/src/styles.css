@@ -7722,6 +7722,84 @@ div.file-card:hover { background: var(--surface); }
   font-size: 13.5px;
 }
 
+.queue-entry {
+  position: relative;
+}
+
+.queue-entry.dragging {
+  opacity: 0.45;
+}
+
+.queue-entry.dragging .queue-grip {
+  cursor: grabbing;
+  color: var(--text);
+}
+
+.queue-entry.drop-before::before,
+.queue-entry.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.queue-entry.drop-before::before {
+  top: -2px;
+}
+
+.queue-entry.drop-after::after {
+  bottom: -2px;
+}
+
+.queue-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 24px;
+  margin-left: -4px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  cursor: grab;
+  touch-action: none;
+}
+
+.queue-grip:hover:not(:disabled),
+.queue-grip:focus-visible {
+  background: var(--hover);
+  color: var(--muted);
+}
+
+.queue-grip:active:not(:disabled) {
+  cursor: grabbing;
+  color: var(--text);
+}
+
+.queue-grip:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+@media (max-width: 640px) {
+  .queue-grip {
+    width: auto;
+    height: auto;
+    min-width: 32px;
+    min-height: 36px;
+    padding: 6px;
+    margin-left: -6px;
+  }
+}
+
 .queue-badge {
   flex-shrink: 0;
   padding: 1px 7px;
