@@ -486,10 +486,14 @@ def archive_session_history(
     messages_path = session_dir / "messages.jsonl"
     turns_dir = session_dir / "turns"
 
+    from ...file_lock import exclusive_cross_runtime_file_lock
+
     with (
-        store._locked_session_path(session_token, "archive_session_history"),
-        exclusive_file_lock(messages_path, agent_id="loopx-chat", operation="archive_session_messages"),
         store.locked_session_maintenance(session_token, "archive_session_maintenance"),
+        store._locked_session_path(session_token, "archive_session_history"),
+        exclusive_cross_runtime_file_lock(
+            messages_path, agent_id="loopx-chat", operation="archive_session_messages"
+        ),
     ):
         session = store.load_session(session_token)
         if session is None:

@@ -89,11 +89,16 @@ def _registration(project: Path, target: Path, branch: str) -> str:
     return _registrations(project, target, branch)[0]
 
 
-def missing_checkout(store: Any, row: Mapping[str, Any]) -> bool:
+def missing_checkout(store: Any, row: Mapping[str, Any], *, returning: bool = False) -> bool:
     """An absent delivery directory cannot invalidate a Goal or authorize a replacement."""
     saved = row.get("managed_worktree")
-    if not saved or os.path.lexists(saved):
+    # Only the result check may disregard an ordinary directory left at the
+    # original path. Never execute there or treat it as a restoration target.
+    if not saved:
         return False
+    if os.path.lexists(saved):
+        if not returning or not Path(saved).is_dir() or os.path.lexists(Path(saved) / ".git"):
+            return False
     _, target, _ = _location(store, row)
     if str(target) != saved or target.resolve() != target:
         raise ValueError("the managed worktree binding changed")

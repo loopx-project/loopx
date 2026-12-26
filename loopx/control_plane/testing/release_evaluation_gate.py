@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -20,6 +19,22 @@ from ..runtime.held_out_verify_tree_attestation import (
     _is_safe_attestation_token as _is_safe_attestation_token,
     _is_valid_iso_timestamp as _is_valid_iso_timestamp,
     validate_held_out_verify_tree_attestation as validate_held_out_verify_tree_attestation,
+)
+from .release_evaluation_guardrails import (
+    MINOR_RELEASE_GUARDRAILS_SCHEMA_VERSION as MINOR_RELEASE_GUARDRAILS_SCHEMA_VERSION,
+    FORMAL_GUARDRAILS_SERIES as _FORMAL_GUARDRAILS_SERIES,
+    MinorReleaseGuardrailsSpec as _MinorReleaseGuardrailsSpec,
+    _as_float,
+    _as_int,
+    _as_bool,
+    _as_str,
+    _as_mapping,
+    _as_sequence,
+    parse_minor_release_guardrails as _parse_minor_release_guardrails,
+    validate_paired_evidence as _validate_paired_evidence,
+    validate_public_evidence_refs as _validate_public_evidence_refs,
+    validate_rolling_main_context as _validate_rolling_main_context_impl,
+    validate_series_release_guardrails as _validate_series_release_guardrails,
 )
 from .release_metadata import checkout_release_metadata, read_release_json
 
@@ -108,58 +123,16 @@ def _load_json_object(path: Path, *, label: str) -> dict[str, object]:
     return loaded
 
 
-def _as_float(value: object, *, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field} must be a number")
-    try:
-        number = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{field} must be a finite number") from exc
-    if not math.isfinite(number):
-        raise ValueError(f"{field} must be a finite number")
-    return number
-
-
 def _as_optional_float(value: object, *, field: str) -> float | None:
     if value is None:
         return None
     return _as_float(value, field=field)
 
 
-def _as_int(value: object, *, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field} must be an integer")
-    return value
-
-
-def _as_bool(value: object, *, field: str) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError(f"{field} must be a boolean")
-    return value
-
-
-def _as_str(value: object, *, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field} must be a non-empty string")
-    return value.strip()
-
-
 def _as_optional_str(value: object, *, field: str) -> str | None:
     if value is None:
         return None
     return _as_str(value, field=field)
-
-
-def _as_mapping(value: object, *, field: str) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{field} must be an object")
-    return value
-
-
-def _as_sequence(value: object, *, field: str) -> Sequence[object]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise ValueError(f"{field} must be an array")
-    return value
 
 
 def _parse_caps(
@@ -655,7 +628,9 @@ def _validate_battlelines(
     issues: list[str],
     has_valid_held_out_attestation: bool = False,
     enforce_held_out_attestation_cap: bool = True,
-) -> None:
+    require_verifiable_paired_evidence: bool = False,
+    require_public_evidence_refs: bool = False,
+) -> tuple[float | None, dict[str, float] | None]:
     raw_lines = _as_sequence(evaluation.get("battlelines"), field="evaluation.battlelines")
     seen_scores: dict[str, float] = {}
     benchmark_uplift_claimed = _as_bool(
@@ -698,6 +673,18 @@ def _validate_battlelines(
         )
         if not paired and dim_values["C"] > spec.c_cap:
             issues.append(f"c_cap_exceeded_without_paired_evidence:{bid}")
+        _validate_paired_evidence(
+            line,
+            bid=bid,
+            c_value=dim_values["C"],
+            c_cap=spec.c_cap,
+            paired=paired,
+            benchmark_uplift_claimed=benchmark_uplift_claimed,
+            require_verifiable=require_verifiable_paired_evidence,
+            issues=issues,
+        )
+        if require_public_evidence_refs:
+            _validate_public_evidence_refs(line, bid=bid, issues=issues)
         if default_off and dim_values["D"] > spec.d_cap:
             issues.append(f"d_cap_exceeded_when_default_off:{bid}")
         if spec.b_dual_stack_ci_cap is not None:
@@ -741,7 +728,7 @@ def _validate_battlelines(
     missing = sorted(set(spec.battleline_meta) - set(seen_scores))
     if missing:
         issues.append(f"missing_battlelines:{','.join(missing[:5])}")
-        return
+        return None, None
 
     for did in _EXPECTED_DOMAIN_IDS:
         ids = spec.domain_battlelines[did]
@@ -777,6 +764,28 @@ def _validate_battlelines(
                 issues.append(f"domain_b_average_mismatch:{did}")
     if _as_int(b_scale.get("battleline_count"), field="b_scale.battleline_count") != core_count:
         issues.append("b_scale_battleline_count_mismatch")
+    return b_reported, b_domains
+
+
+def _validate_rolling_main_context(
+    evaluation: Mapping[str, object],
+    *,
+    spec: _RubricSpec,
+    top_a_score: float,
+    top_b_score: float | None,
+    candidate_major: int,
+    issues: list[str],
+) -> None:
+    _validate_rolling_main_context_impl(
+        evaluation,
+        weights=spec.weights,
+        top_a_score=top_a_score,
+        top_b_score=top_b_score,
+        candidate_major=candidate_major,
+        validate_domain_map=_validate_domain_map,
+        validate_battlelines=lambda ev, **kw: _validate_battlelines(ev, spec=spec, **kw),
+        issues=issues,
+    )
 
 
 def _validate_source_and_git(
@@ -1122,6 +1131,7 @@ def _validate_evaluation_against_specs(
     tag_objects: Mapping[tuple[str, str], str] | None = None,
     enforce_clean_gate: bool = True,
     disk_archived_specs: Mapping[str, _RubricSpec] | None = None,
+    minor_release_guardrails: _MinorReleaseGuardrailsSpec | None = None,
 ) -> list[str]:
     issues: list[str] = []
     if evaluation.get("schema_version") != RELEASE_EVALUATION_SCHEMA_VERSION:
@@ -1212,6 +1222,11 @@ def _validate_evaluation_against_specs(
     elif enforce_clean_gate and scope != "full_41_battlelines":
         issues.append("clean_gate_requires_full_41_battlelines")
 
+    expected_semver = parse_semver_tuple(expected_version)
+    require_verifiable_paired = expected_semver >= _FORMAL_GUARDRAILS_SERIES
+    b_reported_final: float | None = None
+    b_domains_final: dict[str, float] | None = None
+
     for spec in specs_to_check:
         a_domains = _validate_domain_map(
             a_scale.get("domain_scores"),
@@ -1221,15 +1236,38 @@ def _validate_evaluation_against_specs(
             issues=issues,
         )
         if scope_valid and scope == "full_41_battlelines":
-            candidate_major = parse_semver_tuple(expected_version)[0]
-            _validate_battlelines(
+            candidate_major = expected_semver[0]
+            b_reported_final, b_domains_final = _validate_battlelines(
                 evaluation,
                 spec=spec,
                 a_domains=a_domains,
                 candidate_major=candidate_major,
                 issues=issues,
                 has_valid_held_out_attestation=has_valid_held_out_attestation,
+                require_verifiable_paired_evidence=require_verifiable_paired,
+                require_public_evidence_refs=require_verifiable_paired,
             )
+
+    _validate_rolling_main_context(
+        evaluation,
+        spec=active_spec,
+        top_a_score=a_reported,
+        top_b_score=b_reported_final,
+        candidate_major=expected_semver[0],
+        issues=issues,
+    )
+
+    if enforce_clean_gate:
+        _validate_series_release_guardrails(
+            evaluation,
+            expected_version=expected_version,
+            guardrails=minor_release_guardrails,
+            parse_semver=parse_semver_tuple,
+            a_reported=a_reported,
+            b_reported=b_reported_final,
+            b_domains=b_domains_final,
+            issues=issues,
+        )
 
     _validate_archived_assessments(
         evaluation,
@@ -1270,6 +1308,7 @@ def validate_evaluation_document(
 ) -> list[str]:
     """Validate one release evaluation payload against horizon rules and return issues."""
     active_spec, archived_specs, exit_gates_by_major = _validate_horizon(horizon)
+    minor_guardrails = _parse_minor_release_guardrails(horizon, parse_semver=parse_semver_tuple)
     parity_issues: list[str] = []
     disk_specs: dict[str, _RubricSpec] | None = None
     if evaluations_dir is not None:
@@ -1293,6 +1332,7 @@ def validate_evaluation_document(
         tag_repo=repo_root if verify_git_tags else None,
         enforce_clean_gate=enforce_clean_gate,
         disk_archived_specs=disk_specs,
+        minor_release_guardrails=minor_guardrails,
     )
     return sorted(set([*parity_issues, *doc_issues]))
 
@@ -1343,16 +1383,24 @@ def validate_release_evaluation_gate(
     )
     transition_kind = classify_semver_transition(candidate_version, prior_stable_version)
     (
-        _horizon,
+        horizon,
         active_spec,
         archived_specs,
         exit_gates_by_major,
         parity_issues_by_file,
         disk_specs,
     ) = _load_validated_ledger_rubrics(evaluations_dir)
+    minor_guardrails = _parse_minor_release_guardrails(horizon, parse_semver=parse_semver_tuple)
     parity_issues = [
         item for file_issues in parity_issues_by_file.values() for item in file_issues
     ]
+    missing_prior_issues: list[str] = []
+    if (
+        transition_kind in {"major", "minor"}
+        and parse_semver_tuple(candidate_version) >= _FORMAL_GUARDRAILS_SERIES
+        and (prior_stable_version is None or not prior_stable_version.strip())
+    ):
+        missing_prior_issues.append("missing_prior_stable_version_for_formal_release")
 
     if evaluation_json is not None and transition_kind != "patch":
         resolved_path: Path | None = evaluation_json if evaluation_json.is_file() else None
@@ -1379,7 +1427,7 @@ def validate_release_evaluation_gate(
             "evaluation_path": None,
             "a_scale_score": None,
             "b_scale_score": None,
-            "issues": sorted(set([*parity_issues, issue])),
+            "issues": sorted(set([*parity_issues, *missing_prior_issues, issue])),
         }
 
     evaluation = _load_json_object(resolved_path, label="release evaluation")
@@ -1416,6 +1464,7 @@ def validate_release_evaluation_gate(
                 prior_major_for_gate=None,
                 enforce_clean_gate=parse_semver_tuple(prior_expected_ver) >= (2, 3, 0),
                 disk_archived_specs=disk_specs,
+                minor_release_guardrails=minor_guardrails,
             )
             extra_issues.extend(f"prior_evaluation:{item}" for item in prior_doc_issues)
         else:
@@ -1436,6 +1485,7 @@ def validate_release_evaluation_gate(
             tag_repo=repo_root if verify_git_tags else None,
             enforce_clean_gate=parse_semver_tuple(parent_version) >= (2, 3, 0),
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
         if patch_change_summary is not None:
             from .patch_reevaluation_policy import evaluate_patch_reevaluation_trigger
@@ -1486,8 +1536,9 @@ def validate_release_evaluation_gate(
             tag_repo=repo_root if verify_git_tags else None,
             enforce_clean_gate=True,
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
-    issues = sorted(set([*parity_issues, *issues, *extra_issues]))
+    issues = sorted(set([*parity_issues, *missing_prior_issues, *issues, *extra_issues]))
 
     a_scale = evaluation.get("a_scale")
     b_scale = evaluation.get("b_scale")
@@ -1575,6 +1626,7 @@ def validate_evaluation_ledger_tree(
         parity_issues_by_file,
         disk_specs,
     ) = _load_validated_ledger_rubrics(evaluations_dir)
+    minor_guardrails = _parse_minor_release_guardrails(horizon, parse_semver=parse_semver_tuple)
     history_dir = evaluations_dir / "history"
     history_files = sorted(
         history_dir.glob("v*.json"),
@@ -1611,6 +1663,7 @@ def validate_evaluation_ledger_tree(
             tag_objects=tag_objects,
             enforce_clean_gate=parsed >= (2, 3, 0),
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
         if issues:
             all_issues[path.name] = issues
@@ -1634,6 +1687,7 @@ def validate_evaluation_ledger_tree(
             prior_major_for_gate=None,
             enforce_clean_gate=parse_semver_tuple(current_ver) >= (2, 3, 0),
             disk_archived_specs=disk_specs,
+            minor_release_guardrails=minor_guardrails,
         )
         if current_issues:
             all_issues["current.json"] = current_issues

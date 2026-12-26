@@ -43,6 +43,54 @@ function readBinding(raw: unknown, threadId: string): JoinCoreBindingResult | nu
   return { status, hostSurface, threadId, agentId, ...(typeof reason === 'string' ? { reason } : {}) };
 }
 
+export function coreBindingNoticeMessage(binding: JoinCoreBindingResult | null | undefined): string {
+  if (!binding) return t('loopx.newChat.unavailable');
+  if (binding.status === 'agent_not_registered' || binding.reason === 'agent_not_registered') {
+    return t('loopx.newChat.notRegistered');
+  }
+  switch (binding.reason) {
+    case 'goal_not_found':
+      return t('loopx.newChat.reason.goalNotFound');
+    case 'source_registry_missing':
+    case 'source_registry_goal_missing':
+    case 'source_registry_invalid':
+      return t('loopx.newChat.reason.sourceRegistryMissing');
+    case 'global_registry_write_denied':
+    case 'registry_write_denied':
+      return t('loopx.newChat.reason.writeDenied');
+    case 'thread_agent_binding_conflict':
+      return t('loopx.newChat.reason.conflict');
+    case 'bind_timeout':
+      return t('loopx.newChat.reason.timeout');
+    default:
+      return t('loopx.newChat.unavailable');
+  }
+}
+
+export function canRetryCoreBinding(binding: JoinCoreBindingResult | null | undefined): boolean {
+  if (!binding || binding.status === 'recorded') return false;
+  return binding.reason !== 'thread_agent_binding_conflict';
+}
+
+export async function rebindGoalConversation(
+  token: string | undefined,
+  threadId: string,
+  signal?: AbortSignal,
+  host?: string | null,
+): Promise<JoinCoreBindingResult | null> {
+  const res = await fetch(loopxApiPath('/api/loopx/launch/rebind', host), {
+    method: 'POST',
+    signal,
+    headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ threadId }),
+  });
+  const json = (await res.json().catch(() => null) ?? {}) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new Error(typeof json.error === 'string' && json.error.trim() ? json.error : `HTTP ${res.status}`);
+  }
+  return 'coreBinding' in json ? readBinding(json.coreBinding, threadId) : null;
+}
+
 export async function readJoinedThread(api: Pick<Api, 'thread'>, goalId: string, joined: JoinGoalResult, signal?: AbortSignal): Promise<Thread> {
   const thread = await api.thread(joined.threadId, signal);
   if (joined.goalId !== goalId || goalConversation(goalId, [thread], joined.threadId) !== thread) {
