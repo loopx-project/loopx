@@ -44,11 +44,24 @@ def queued_turns_with_mutation_allowed(
         on_error_path=record_error,
     )
     raw = payload.get("turns")
-    turns = cast(list[dict[str, object]], raw) if isinstance(raw, list) else []
+    if not isinstance(raw, list):
+        raise ValueError("chat queue selection result has invalid turns")
+    turns: list[dict[str, object]] = []
+    turn_ids: set[str] = set()
+    for row in raw:
+        if not isinstance(row, dict) or not isinstance(tid := row.get("turn_id"), str) or not tid or tid in turn_ids:
+            raise ValueError("chat queue selection result has invalid turns")
+        turn_ids.add(tid)
+        turns.append(row)
     raw_allowed = payload.get("input_mutation_allowed_ids")
-    if not isinstance(raw_allowed, list) or not all(isinstance(item, str) for item in raw_allowed):
+    if not isinstance(raw_allowed, list):
         raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
-    return turns, set(raw_allowed)
+    allowed_ids: set[str] = set()
+    for item in raw_allowed:
+        if not isinstance(item, str) or not item or item in allowed_ids or item not in turn_ids:
+            raise ValueError("chat queue selection result has invalid input_mutation_allowed_ids")
+        allowed_ids.add(item)
+    return turns, allowed_ids
 
 
 def queued_turns(

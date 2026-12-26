@@ -183,8 +183,17 @@ def _validate_managed_owner_instruction_steering(
         if expected_host == "oar"
         else ("workspace_write" if raw_mode is None else raw_mode)
     )
+    session_agent_id = session.get("agent_id")
+    session_goal_id = session.get("goal_id")
+    session_managed_agent_id = session.get("managed_agent_id")
     if (
         not op_id
+        or not isinstance(session_agent_id, str)
+        or not session_agent_id.strip()
+        or not isinstance(session_goal_id, str)
+        or not session_goal_id.strip()
+        or not isinstance(session_managed_agent_id, str)
+        or not session_managed_agent_id.strip()
         or not isinstance(actor, Mapping)
         or request.get("operation") != "native_turn"
         or request.get("work_kind") != "owner_instruction"
@@ -192,14 +201,14 @@ def _validate_managed_owner_instruction_steering(
         or request.get("turn_instance_id") != f"managed-session.{op_id}"
         or request.get("todo_id") is not None
         or request.get("validation_command") is not None
-        or request.get("executor_id") != session.get("agent_id")
+        or request.get("executor_id") != session_agent_id
         or request.get("permission_mode") != expected_mode
         or expected_mode not in {"workspace_write", "unrestricted_explicit"}
         or actor.get("schema_version") != "loopx_managed_session_actor_v0"
-        or actor.get("goal_id") != session.get("goal_id")
+        or actor.get("goal_id") != session_goal_id
         or actor.get("goal_instance_id") != session.get("goal_instance_id")
         or actor.get("session_id") != session_id
-        or actor.get("agent_id") != session.get("managed_agent_id")
+        or actor.get("agent_id") != session_managed_agent_id
     ):
         raise RuntimeError("queue_steering_source_unavailable")
 
@@ -219,8 +228,6 @@ def steer_queued_turn(
         turn = controller.store.load_turn(session_id, queued_turn_id)
         if session is None or turn is None:
             raise KeyError("chat turn was not found")
-        if turn.get("loopx_execution") is True and _is_owner_instruction(turn):
-            _validate_managed_owner_instruction_steering(session_id, session, turn)
         if admitted_steward is not None and any(session.get(key) != admitted_steward.get(key) for key in (
             "steward_context", "project_context", "channel_id", "goal_id", "agent_id",
             "executor_endpoint_id", "manager_authorization_scope_id",
@@ -244,6 +251,8 @@ def steer_queued_turn(
         decision = plan("prepare")
         if decision["action"] in {"dispatch", "unresolved"}:
             if decision["action"] == "dispatch":
+                if turn.get("loopx_execution") is True and _is_owner_instruction(turn):
+                    _validate_managed_owner_instruction_steering(session_id, session, turn)
                 turn = controller.store.write_queue_steering(session_id, turn, decision)
             try:
                 if admitted_steward is not None:

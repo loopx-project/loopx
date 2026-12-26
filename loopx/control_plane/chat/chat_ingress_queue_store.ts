@@ -102,17 +102,28 @@ function selectQueuedTurnsInProcess(
     turns: turns.map((t) => ({ ...queuedTurnBase(t), expires_at: t.expires_at ?? null })),
   });
   const rawIds = result.turn_ids;
-  if (!Array.isArray(rawIds) || !rawIds.every((id): id is string => typeof id === "string")) {
+  if (!Array.isArray(rawIds) || !rawIds.every((id): id is string => typeof id === "string" && id.length > 0)) {
     throwChatValueError("chat queue selection result has invalid turn_ids");
   }
+  const turnIds = new Set(rawIds);
+  if (turnIds.size !== rawIds.length) {
+    throwChatValueError("chat queue selection result has duplicate turn_ids");
+  }
   const rawAllowed = result.input_mutation_allowed_ids;
-  if (!Array.isArray(rawAllowed) || !rawAllowed.every((id): id is string => typeof id === "string")) {
+  if (
+    !Array.isArray(rawAllowed) ||
+    !rawAllowed.every((id): id is string => typeof id === "string" && id.length > 0)
+  ) {
     throwChatValueError("chat queue selection result has invalid input_mutation_allowed_ids");
   }
-  return {
-    turnIds: new Set(rawIds),
-    inputMutationAllowedIds: new Set(rawAllowed),
-  };
+  const inputMutationAllowedIds = new Set(rawAllowed);
+  if (
+    inputMutationAllowedIds.size !== rawAllowed.length ||
+    rawAllowed.some((id) => !turnIds.has(id))
+  ) {
+    throwChatValueError("chat queue selection result has invalid input_mutation_allowed_ids");
+  }
+  return { turnIds, inputMutationAllowedIds };
 }
 
 async function listQueuedTurnRows(

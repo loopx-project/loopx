@@ -799,6 +799,49 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
     assert code == 200 and steered["status"] == "delivered"
     assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
 
+    # Already-delivered steering replays idempotently even after session binding drifts,
+    # while missing required session identity fields fail closed on new dispatch validation.
+    from loopx.capabilities.native_chat.queued_admission import _validate_managed_owner_instruction_steering
+    saved_session = store.load_session(sid)
+    _atomic_write_json(
+        store._session_path(sid),
+        {**saved_session, "managed_permission_mode": "unrestricted_explicit"},
+        preserve_mode=True,
+    )
+    code, replayed_steer = request(f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer", {
+        "target_turn_id": active, "client_ingress_id": "owner-steer-op",
+    })
+    assert code == 200 and replayed_steer["status"] == "delivered"
+    _atomic_write_json(store._session_path(sid), saved_session, preserve_mode=True)
+
+    for missing_key, req_key, actor_key in (
+        ("agent_id", "executor_id", None),
+        ("goal_id", None, "goal_id"),
+        ("managed_agent_id", None, "agent_id"),
+    ):
+        bad_session = {**saved_session, missing_key: None}
+        bad_req = {**req_edit}
+        if req_key is not None:
+            bad_req[req_key] = None
+        if actor_key is not None:
+            bad_req["actor"] = {**req_edit["actor"], actor_key: None}
+        bad_turn = {**store.load_turn(sid, turn_edit["turn_id"]), "loopx_request": bad_req}
+        with pytest.raises(RuntimeError, match="queue_steering_source_unavailable"):
+            _validate_managed_owner_instruction_steering(sid, bad_session, bad_turn)
+
+    # Strict Python facade decode rejects empty, duplicate, and non-subset queue selection outputs.
+    from loopx.chat import ingress_queue as iq_mod
+    for bad_payload in (
+        {"turns": [{"turn_id": "t1"}], "input_mutation_allowed_ids": [""]},
+        {"turns": [{"turn_id": "t1"}], "input_mutation_allowed_ids": ["t1", "t1"]},
+        {"turns": [{"turn_id": "t1"}], "input_mutation_allowed_ids": ["other"]},
+        {"turns": [{"turn_id": "t1"}, {"turn_id": "t1"}], "input_mutation_allowed_ids": []},
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(iq_mod, "chat_store_transact", lambda *_a, _p=bad_payload, **_kw: _p)
+            with pytest.raises(ValueError, match="chat queue selection result has invalid"):
+                iq_mod.queued_turns_with_mutation_allowed(store, sid)
+
     # Closed session reports input_mutation_allowed: False from the TS queue selector.
     orig_status = store.load_session(sid)["status"]
     store.update_session(sid, status="closed")

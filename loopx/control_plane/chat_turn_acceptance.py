@@ -298,19 +298,6 @@ def queued_chat_turn_ids(
     return turn_ids
 
 
-def queued_chat_input_mutation_allowed_ids(
-    turns: Sequence[Mapping[str, object]], active_turn_id: str | None, *,
-    include_reserved: bool = False, capacity_at: str | None = None,
-    session_status: str | None = None,
-) -> set[str]:
-    """Return queued turn IDs whose source satisfies the TS mutation owner."""
-    _, allowed_ids = select_queued_chat_turns(
-        turns, active_turn_id, include_reserved=include_reserved, capacity_at=capacity_at,
-        session_status=session_status,
-    )
-    return allowed_ids
-
-
 def plan_native_mention_ingress(**facts: object) -> dict[str, object]:
     """Ask the shared queue/steering owner to select one exact ingress."""
     return _as_object_dict(effect_runtime_result("chat.queue.mention", facts), label="chat mention ingress")
