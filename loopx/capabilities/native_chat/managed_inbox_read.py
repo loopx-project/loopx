@@ -11,7 +11,10 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
+from ...control_plane.collaboration.goal_instance_scope import (
+    collaboration_goal_scope,
+    observe_collaboration_goal,
+)
 from ...control_plane.collaboration.peers import read_inbox
 from ..manager_context.inbox_delivery import InboxOpening, read_pages as _read_pages
 from .steward_turn_common import as_mapping
@@ -50,11 +53,12 @@ class ManagedInbox:
 
     def opening(
         self, pages: list[dict[str, Any]], *, actor: Mapping[str, object], runtime_root: Path,
+        capture: Callable[..., dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         from ...cli_commands.context_machine import capture_context_recovery
 
         delivery = InboxOpening(self.session_id)
-        view = delivery.opening(pages, actor=actor, runtime_root=runtime_root, capture=capture_context_recovery)
+        view = delivery.opening(pages, actor=actor, runtime_root=runtime_root, capture=capture or capture_context_recovery)
         self.read_confirmation, self.confirm_read = delivery.read_confirmation, delivery.confirm_read
         return view
 
@@ -284,6 +288,7 @@ def managed_inbox_read(
     *, actor: Mapping[str, object], authority: Mapping[str, object],
     registry_path: Path, runtime_root: Path, workspace: Path, receiver: ManagedInbox | None = None,
     bulk_context_reader: bool = False, work_turn_key: object = None, prepare_context: InboxDelivery | None = None,
+    capture: Callable[..., dict[str, Any]] | None = None,
 ) -> str:
     if not _requires_attention_read(authority):
         return ""
@@ -295,7 +300,7 @@ def managed_inbox_read(
     if (not isinstance(goal, str) or not isinstance(agent, str)
             or (identity.get("goal_id"), identity.get("agent_id")) != (goal, agent)):
         raise ValueError("managed Inbox read requires the admitted Goal and Agent")
-    with collaboration_goal_scope(registry_path, goal_id=goal, agents=(agent,)) as scope:
+    with observe_collaboration_goal(registry_path, goal_id=goal, agents=(agent,)) as scope:
         if actor.get("goal_instance_id") != scope.goal.get("goal_instance_id"):
             raise ValueError("managed Inbox read requires the same Goal lifetime")
         reference = scope.current_goal_ref
@@ -316,12 +321,12 @@ def managed_inbox_read(
            if receiver is not None and receiver.work_turn_key else {}),
         workspace=workspace, caller_goal_ref=reference,
     ))
-    view = receiver.opening(pages, actor=actor, runtime_root=runtime_root) if receiver is not None else pages
+    view = receiver.opening(pages, actor=actor, runtime_root=runtime_root, capture=capture) if receiver is not None else pages
     history = "previously_read" in view[0]
     payload = view[0] if len(view) == 1 else {"pages": view}
     body, delivered = _read_markdown(payload, runtime_root=runtime_root, cursors_followed=True,
                                      bulk_context_reader=bulk_context_reader, max_inline_output_bytes=NATIVE_INBOX_MARKDOWN_OUTPUT_BYTES,
-                                     prepare_context=None if history else prepare_context)
+                                     prepare_context=None if history else prepare_context, capture=capture)
     if not delivered:
         raise ValueError("the managed Inbox capture is unavailable")
     return (

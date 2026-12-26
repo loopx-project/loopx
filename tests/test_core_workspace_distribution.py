@@ -118,7 +118,7 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
             "loopx/capabilities/native_chat/codex_task_fold.py",
             "loopx/capabilities/native_chat/managed_goal_continuation.py",
             "loopx/capabilities/native_chat/managed_inbox_read.py",
-            "loopx/capabilities/native_chat/managed_session_poll.py",
+            "loopx/managed_runtime/session_poll.py",
             "loopx/capabilities/native_chat/managed_worktree.py",
             "loopx/capabilities/native_chat/model_settings_api.py",
             "loopx/capabilities/native_chat/queue_api.py",

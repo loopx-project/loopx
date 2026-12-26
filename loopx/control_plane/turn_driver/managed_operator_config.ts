@@ -1490,3 +1490,67 @@ export function evaluateStagnationSelectiveReset(params: JsonObject): JsonObject
     checkpoint_context_refresh: refreshPayload,
   };
 }
+
+/** Pure projection for `publicSession` sidecar summaries owned by `managed_operator_config`. */
+export function projectManagedOperatorPublicSessionSummary(
+  loaded: unknown,
+  payload: JsonObject,
+): JsonObject | null {
+  const record = jsonObject(loaded);
+  if (!record) return null;
+  const sid = String(payload.session_id ?? "");
+  const currentGoalInstanceId = Object.hasOwn(payload, "goal_instance_id")
+    ? (payload.goal_instance_id ?? null)
+    : null;
+  const recordGoalInstanceId = Object.hasOwn(record, "goal_instance_id")
+    ? (record.goal_instance_id ?? null)
+    : null;
+  if (
+    !sid ||
+    String(record.session_id ?? "") !== sid ||
+    String(record.goal_id ?? "") !== String(payload.goal_id ?? "") ||
+    String(record.managed_agent_id ?? "") !== String(payload.managed_agent_id ?? "") ||
+    recordGoalInstanceId !== currentGoalInstanceId
+  ) {
+    return null;
+  }
+  const overrideObj = jsonObject(record.session_override);
+  const sessionOverride = overrideObj && Object.keys(overrideObj).length > 0 ? overrideObj : null;
+  const lastObj = jsonObject(record.last_configured);
+  const lastConfigured = lastObj && Object.keys(lastObj).length > 0 ? lastObj : null;
+  const adoptedObj = jsonObject(record.adopted_snapshot);
+  const adopted = adoptedObj && Object.keys(adoptedObj).length > 0 ? adoptedObj : null;
+  const explicitlyConfigured = record.explicitly_configured === true;
+  if (!explicitlyConfigured && adopted === null && sessionOverride === null) {
+    return null;
+  }
+  const configured =
+    sessionOverride !== null
+      ? resolveManagedOperatorConfig({ session_override: sessionOverride })
+      : lastConfigured !== null
+        ? { ...lastConfigured }
+        : resolveManagedOperatorConfig({});
+  const evaluated = evaluateManagedOperatorEffectiveState({
+    configured,
+    explicitly_configured: explicitlyConfigured || configured.source !== "default",
+    active_turn_id: Object.hasOwn(payload, "active_turn_id") ? (payload.active_turn_id ?? null) : null,
+    adopted_snapshot: adopted,
+    session_identity: {
+      session_id: payload.session_id ?? null,
+      goal_id: payload.goal_id ?? null,
+      goal_instance_id: currentGoalInstanceId,
+      managed_agent_id: payload.managed_agent_id ?? null,
+    },
+  });
+  return {
+    schema_version: "loopx_managed_operator_session_summary_v0",
+    state: evaluated.state ?? null,
+    preset: configured.preset ?? null,
+    autoFold: configured.autoFold ?? null,
+    metaDecisionOperators: configured.metaDecisionOperators ?? null,
+    configured_fingerprint: configured.configured_fingerprint ?? null,
+    effective_fingerprint: adopted ? (adopted.effective_fingerprint ?? null) : null,
+    launch_fingerprint: adopted ? (adopted.launch_fingerprint ?? null) : null,
+    adopted_turn_id: adopted ? (adopted.adopted_turn_id ?? null) : null,
+  };
+}

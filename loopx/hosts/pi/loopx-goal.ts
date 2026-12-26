@@ -201,6 +201,21 @@ function packetNeedsHostSelection(packet: StartGoalPacket): boolean {
   return !activation || activation.activation_allowed !== true;
 }
 
+function parseLoopxStartArgs(raw: string): { goalId: string | null; goalText: string; error?: string } {
+  const rest = raw.trim();
+  const match = /^--goal-id(?=$|[=\s])(?:=(\S*)|\s+(\S+))?(?:\s+([\s\S]*))?$/.exec(rest);
+  if (!match) return { goalId: null, goalText: rest };
+  const candidate = match[1] ?? match[2] ?? "";
+  if (!candidate || candidate.startsWith("-")) {
+    return { goalId: null, goalText: "", error: "Missing or invalid value for --goal-id." };
+  }
+  const goalText = (match[3] ?? "").trim();
+  if (!goalText) {
+    return { goalId: null, goalText: "", error: "Missing goal text after --goal-id." };
+  }
+  return { goalId: candidate, goalText };
+}
+
 // execFile rejects on typed non-zero CLI outcomes. Node preserves the JSON
 // stdout on that error, so task_lease_v0 remains the authoritative result.
 async function runLoopxTaskLeaseCli(
@@ -365,6 +380,11 @@ export default function (pi: ExtensionAPI) {
     // A status widget from an earlier /loopx preview would otherwise keep
     // floating while the guided start packet renders its own summary.
     ctx.ui.setWidget("loopx", undefined);
+    const parsed = parseLoopxStartArgs(trimmed);
+    if (parsed.error) {
+      ctx.ui.notify(`LoopX start-goal failed: ${parsed.error}`, "error");
+      return;
+    }
     try {
       const threadId = piThreadId(ctx.sessionManager.getSessionFile());
       const stdout = await runLoopxCli(
@@ -376,7 +396,8 @@ export default function (pi: ExtensionAPI) {
           "--project",
           ".",
           "--goal-text",
-          trimmed,
+          parsed.goalText,
+          ...(parsed.goalId ? ["--goal-id", parsed.goalId] : []),
           "--host-surface",
           "pi",
           ...(threadId ? ["--thread-id", threadId] : []),

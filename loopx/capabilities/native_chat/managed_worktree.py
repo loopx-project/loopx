@@ -45,7 +45,10 @@ def _location(store: Any, row: Mapping[str, Any]) -> tuple[Path, Path, str]:
     if not project.is_absolute() or not project.name or not home.is_absolute():
         raise ValueError("the managed project is unavailable")
     name = "loopx-" + session
-    return project, home / "worktrees" / name / project.name, "codex/" + name
+    target = home / "worktrees" / name / project.name
+    if row.get("managed_worktree") == str(target) + ".recovered":
+        target = Path(row["managed_worktree"])
+    return project, target, "codex/" + name
 
 
 def _directory_keys(directory: Path) -> tuple[str, str]:
@@ -90,9 +93,9 @@ def _registration(project: Path, target: Path, branch: str) -> str:
 
 
 def missing_checkout(store: Any, row: Mapping[str, Any]) -> bool:
-    """An absent delivery directory cannot invalidate a Goal or authorize a replacement."""
+    """An ordinary directory without Git metadata is never a usable checkout."""
     saved = row.get("managed_worktree")
-    if not saved or os.path.lexists(saved):
+    if not saved or (os.path.lexists(saved) and (not Path(saved).is_dir() or os.path.lexists(Path(saved) / ".git"))):
         return False
     _, target, _ = _location(store, row)
     if str(target) != saved or target.resolve() != target:
@@ -217,12 +220,12 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
     if not session.get("managed_worktree") or session.get("continue_goal") is not True:
         return
     project, target, branch = _location(service.store, session)
-    if session["managed_worktree"] != str(target) or os.path.lexists(target):
+    if not missing_checkout(service.store, session):
         return
     sid = session["session_id"]
     with service.controller._session_adapter_lock(sid):
         row = service.store.load_session(sid)
-        if (not row or row != session or target.resolve() != target or os.path.lexists(target)
+        if (not row or row != session or not missing_checkout(service.store, row)
                 or _git_worktree_root(project) != project):
             raise ValueError("the managed worktree recovery source changed")
         request = service._request(sid, row["managed_agent_id"], "preview")
@@ -244,6 +247,13 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
             matches = _legacy_branch_matches(service, request, project, ref, tip)
         if not matches:
             raise ValueError("the managed worktree branch has no matching original source")
+        # The original path can be recreated by the host after Git cleanup.
+        # Keep its contents intact. Only one fixed sibling inside this Session
+        # is available, and only for a previously pinned branch.
+        if os.path.lexists(target):
+            if target.name != project.name or row.get("managed_worktree_source") != source:
+                raise ValueError("the original managed worktree path is occupied")
+            target = target.with_name(target.name + ".recovered")
         registration = _add_checkout(project, target, branch, retained=tip)
         if service.admit(request, repair=evidence).get("restore_worktree") is not True:
             raise ValueError("the managed Session changed during worktree recovery")

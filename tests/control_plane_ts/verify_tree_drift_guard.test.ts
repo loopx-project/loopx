@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -64,7 +71,7 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
   assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
   assert.equal(report.findings.length, 0);
   assert.equal(report.packId, "loopx-self-host");
-  assert.ok(report.activeLeafCount >= 14);
+  assert.ok(report.activeLeafCount >= 32);
   assert.equal(report.externalPackBindings.length, 1);
   assert.equal(
     report.externalPackBindings[0]?.status,
@@ -77,7 +84,130 @@ test("live repository passes VerifyTree TypeScript spine and anti-drift guard in
     (LOOPX_VERIFY_TREE_PACK.relatedOpenPrWatches ?? [])
       .map((w) => w.prNumber)
       .sort((a, b) => a - b),
-    [10247, 10249, 10259],
+    [],
+  );
+});
+
+test("canonical pack binds the 12 active leaves for SYS-4, J01/02/04/05/07/10, and B02", () => {
+  const nodesById = new Map(
+    [
+      ...LOOPX_VERIFY_TREE_PACK.systemInvariants,
+      ...LOOPX_VERIFY_TREE_PACK.journeys,
+      ...LOOPX_VERIFY_TREE_PACK.benchmarks,
+    ].map((node) => [node.id, node]),
+  );
+  const expectedLeaves: Array<{
+    nodeId: string;
+    id: string;
+    runner: VerifierLeafBinding["runner"];
+    path: string;
+  }> = [
+    {
+      nodeId: "SYS-4",
+      id: "leaf-verifier-gate-same-ref-fold",
+      runner: "pytest_release_invariant",
+      path: "tests/control_plane/test_semantic_unit_fold_hooks.py",
+    },
+    {
+      nodeId: "J01",
+      id: "leaf-dashboard-loopback-daemon-reuse-probe",
+      runner: "pytest_release_invariant",
+      path: "tests/test_dashboard_command.py",
+    },
+    {
+      nodeId: "J02",
+      id: "leaf-chat-stop-fence-preparation",
+      runner: "pytest_release_invariant",
+      path: "tests/test_chat_queue_preparation.py",
+    },
+    {
+      nodeId: "J04",
+      id: "leaf-j04-chat-conversation-stop-bindings",
+      runner: "pytest_release_invariant",
+      path: "tests/test_chat_conversation_bindings.py",
+    },
+    {
+      nodeId: "J04",
+      id: "leaf-steward-fast-slow-lane-isolation",
+      runner: "pytest_release_invariant",
+      path: "tests/test_steward_topic_lanes.py",
+    },
+    {
+      nodeId: "J05",
+      id: "leaf-explore-comparison-provenance",
+      runner: "pytest_release_invariant",
+      path: "tests/control_plane/test_explore_measurements.py",
+    },
+    {
+      nodeId: "J07",
+      id: "leaf-lark-group-coaddress-dedup",
+      runner: "pytest_release_invariant",
+      path: "tests/extensions/test_lark_group_coaddress.py",
+    },
+    {
+      nodeId: "J10",
+      id: "leaf-j10-continuous-monitor-zero-spend",
+      runner: "pytest_release_invariant",
+      path: "tests/control_plane/test_monitor_observation_admission.py",
+    },
+    {
+      nodeId: "J10",
+      id: "leaf-j10-bounded-window-revision-pinned-chat",
+      runner: "pytest_release_invariant",
+      path: "tests/test_chat_manager_inspection.py",
+    },
+    {
+      nodeId: "J10",
+      id: "leaf-j10-bounded-window-revision-pinned-report",
+      runner: "pytest_release_invariant",
+      path: "tests/test_manager_report_source.py",
+    },
+    {
+      nodeId: "J10",
+      id: "leaf-j10-circuit-breaker-fail-closed",
+      runner: "pytest_release_invariant",
+      path: "tests/control_plane/test_delegation_dag_circuit_breaker.py",
+    },
+    {
+      nodeId: "B02",
+      id: "leaf-b02-quantitative-research-operators",
+      runner: "tsc",
+      path: "tests/control_plane_ts/quantitative_research_operators.test.ts",
+    },
+  ];
+
+  for (const expected of expectedLeaves) {
+    const node = nodesById.get(expected.nodeId);
+    assert.ok(node, `${expected.nodeId} must exist in LOOPX_VERIFY_TREE_PACK`);
+    const leaf = node.leafBindings.find((candidate) => candidate.id === expected.id);
+    assert.ok(leaf, `${expected.nodeId} must bind ${expected.id}`);
+    assert.equal(leaf.runner, expected.runner);
+    assert.equal(leaf.path, expected.path);
+    assert.equal(leaf.lifecycle, "active");
+    assert.equal(leaf.writeBoundaryIsolated, true);
+    assert.equal(
+      leaf.transitionalPythonBridge,
+      undefined,
+      `${expected.id} is outside tests/verify_tree/ and must not carry transitionalPythonBridge`,
+    );
+  }
+
+  const repoRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../..",
+  );
+  // Pin the two named J02 stop-fence regressions inside the broader queue preparation suite.
+  const stopSource = readFileSync(
+    path.join(repoRoot, "tests/test_chat_queue_preparation.py"),
+    "utf-8",
+  );
+  assert.ok(
+    stopSource.includes("def test_stop_wins_over_late_preparation_failure("),
+    "J02 target file must still define test_stop_wins_over_late_preparation_failure",
+  );
+  assert.ok(
+    stopSource.includes("def test_http_stop_retains_fence_until_late_worker_acknowledges("),
+    "J02 target file must still define test_http_stop_retains_fence_until_late_worker_acknowledges",
   );
 });
 
@@ -394,7 +524,7 @@ test("open-PR drift radar distinguishes mapped reservations, watched invariant P
   }
 });
 
-test("default LOOPX_VERIFY_TREE_PACK open-PR radar tracks active open watches (#10247, #10249, #10259) and omits closed snapshots", () => {
+test("default LOOPX_VERIFY_TREE_PACK open-PR radar omits merged historical watches (#10247, #10249, #10259) and closed snapshots", () => {
   const tempRepo = buildSyntheticRepoFromPack(LOOPX_VERIFY_TREE_PACK);
   try {
     const report = evaluateVerifyTreeDrift({
@@ -436,13 +566,7 @@ test("default LOOPX_VERIFY_TREE_PACK open-PR radar tracks active open watches (#
     });
     assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
     const byPr = new Map(report.openPrRadar.map((r) => [r.prNumber, r]));
-    assert.deepEqual([...byPr.keys()].sort((a, b) => a - b), [10247, 10249, 10259]);
-    assert.equal(byPr.get(10247)?.classification, "mapped_watch");
-    assert.deepEqual(byPr.get(10247)?.mappedTargetIds, ["J04", "SYS-3", "SYS-4"]);
-    assert.equal(byPr.get(10249)?.classification, "mapped_watch");
-    assert.deepEqual(byPr.get(10249)?.mappedTargetIds, ["B01", "B02", "SYS-8"]);
-    assert.equal(byPr.get(10259)?.classification, "mapped_watch");
-    assert.deepEqual(byPr.get(10259)?.mappedTargetIds, ["J03", "J09", "SYS-1", "SYS-2"]);
+    assert.deepEqual([...byPr.keys()].sort((a, b) => a - b), []);
     assert.equal(byPr.has(10261), false);
     assert.equal(byPr.has(10270), false);
     assert.equal(byPr.has(9548), false);

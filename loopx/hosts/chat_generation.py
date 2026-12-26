@@ -8,6 +8,7 @@ import queue
 import select
 import socket
 import threading
+import time
 from typing import Any, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -101,6 +102,8 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
     stopped = threading.Event()
     hints: queue.SimpleQueue[str] | None = None
     started = stopping = False
+    inbox: threading.Thread | None = None
+    next_poll = 0.0
     # A handler can enqueue after the last adapter exits. Census and dispatch
     # share this single ordered command stream, including accepted SSE streams.
     handlers: set[threading.Thread] = set()
@@ -141,6 +144,7 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
                 threading.Thread(target=_stop_background, args=(server, stopped), daemon=True).start()
             elif command == b"R" and stopped.is_set():
                 hints = controller.retire_session_queues()
+                observations = getattr(controller, "_managed_inbox_live_observations", {})
             elif command == b"W" and started and hints is None:
                 failed = []
                 for sid in receive(channel)["sessions"]:
@@ -156,10 +160,21 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
             if controller.queue_claims is not None and controller.queue_claims.draining:
                 busy = True
             with controller.lock:
-                owned = sorted(set(controller.session_queue_threads) |
-                               {sid for sid, _ in controller.turn_done_events})
+                turns = tuple(controller.turn_done_events)
+                owned = sorted(set(controller.session_queue_threads) | {sid for sid, _ in turns})
             wake: set[str] = set()
             if hints is not None:
+                # Piggyback on the existing census. Never block control traffic on
+                # external delivery, or start another scheduler on a retired worker.
+                if turns and (inbox is None or not inbox.is_alive()) and time.monotonic() >= next_poll:
+                    from ..managed_runtime.session_poll import poll_retiring_inbox
+
+                    inbox = threading.Thread(
+                        target=poll_retiring_inbox, args=(controller, turns, observations), daemon=True,
+                    )
+                    inbox.start()
+                    next_poll = time.monotonic() + 5
+                busy = busy or (inbox is not None and inbox.is_alive())
                 while len(wake) < 128:
                     try:
                         wake.add(hints.get_nowait())

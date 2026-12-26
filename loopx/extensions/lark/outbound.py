@@ -100,10 +100,6 @@ def lark_member_identities(value: Any) -> set[str]:
     return set(_call_ts_outbound({"op": "member_identities", "value": value}))
 
 
-def normalized_lark_lines(value: Any) -> str:
-    return cast(str, _call_ts_outbound({"op": "normalized_lines", "value": value}))
-
-
 def present_lark_conversation_text(text: str) -> str:
     return cast(str, _call_ts_outbound({"op": "present_conversation_text", "text": text}))
 

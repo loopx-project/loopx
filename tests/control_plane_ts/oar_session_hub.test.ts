@@ -41,6 +41,7 @@ import {
 import { nodeTypescriptFlags } from "../../loopx/control_plane/runtime/node_version.ts";
 import {
   OarSessionHub,
+  codexChatAnswerFromTextParts,
   decodeAnswerQuestionParams,
   decodeOpenSessionParams,
   decodeSendPromptParams,
@@ -508,6 +509,76 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
     await bridge.close();
     await new Promise<void>((resolve) => callbackServer.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity resume can confirm a pin without the model menu", { skip: process.platform === "win32" }, async t => {
+  const cwd = await tempDir(t);
+  const executablePath = path.join(cwd, "agy.mjs");
+  const resume = "00000000-0000-4000-8000-000000000001";
+  const requestLog = path.join(cwd, "requests");
+  const hub = new OarSessionHub();
+  t.after(() => hub.disposeAll());
+  await writeFile(executablePath, `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { appendFileSync, readFileSync } from "node:fs";
+if (!process.argv.includes("acp")) {
+  console.log(process.argv.includes("--help") ? "Usage of antigravity-cli" : "1.9.0");
+  process.exit(0);
+}
+const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
+const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
+const configOptions = [first, next, last][attempts];
+for await (const line of createInterface({input: process.stdin})) {
+  const {id, method, params} = JSON.parse(line);
+  if (id == null) continue;
+  appendFileSync(log, method + "\\n");
+  let result;
+  if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
+  else if (method === "session/list") result = {sessions:[{sessionId, cwd:process.cwd()}]};
+  else if (params.sessionId !== sessionId) process.exit(2);
+  else if (method === "session/resume") result = {sessionId, configOptions};
+  else if (method === "session/prompt") result = {stopReason:"end_turn"};
+  else process.exit(3);
+  console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
+}
+`, { mode: 0o700 });
+  const option = (id: string, currentValue: string, options: object[] = []) =>
+    ({ id, name: id, type: "select", category: id, currentValue, options });
+  const model = option("model", "carbon"), effort = option("thought_level", "high");
+  const live = [model, effort];
+  const other = option("model", "other");
+  const request = decodeOpenSessionParams({
+    runtimeId: "antigravity", cwd, executablePath, resume, permissionMode: "unrestricted_explicit",
+    model: "carbon", effort: "high", sessionKey: "pin",
+  });
+  for (const { first, next, last = live, attempts, allowed } of [
+    { first: [], next: live, attempts: 2, allowed: true },
+    { first: [], next: [], attempts: 3, allowed: true },
+    { first: [], next: [], last: [], attempts: 3, allowed: false },
+    { first: [], next: [], last: [other, effort], attempts: 3, allowed: false },
+    { first: [], next: [model], attempts: 2, allowed: false },
+    { first: [], next: [other, effort], attempts: 2, allowed: false },
+    { first: [], next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
+    { first: [other], next: live, attempts: 1, allowed: false },
+    { first: [option("model", "carbon", [{ value: "other", name: "other" }])], next: live, attempts: 1, allowed: false },
+    { first: live, next: live, attempts: 2, allowed: true },
+  ]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ first, next, last }));
+    if (allowed) {
+      const opened = await hub.openSession(request);
+      assert.equal(opened.native_session_id, resume);
+      assert.equal(opened.model, "carbon");
+      assert.equal(opened.effort, "high");
+      await hub.sendPrompt({ sessionKey: "pin", input: "work", expectedModel: "carbon", expectedEffort: "high" });
+      await hub.closeSession("pin");
+    } else {
+      await assert.rejects(hub.openSession(request), { code: "oar_model_confirmation_failed" });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
+    assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
   }
 });
 
@@ -2672,4 +2743,135 @@ test("normalizeOarError maps ResumeCwdError and cwd UnsupportedOptionError reaso
     option: "sandbox",
   });
   assert.equal(normalizeOarError(nonCwdUnsupported).code, "oar_unsupported_session_option");
+});
+
+test("codexChatAnswerFromTextParts filters commentary and unknown phases from public textParts", () => {
+  assert.equal(codexChatAnswerFromTextParts([]), undefined);
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Thinking out loud." },
+    ]),
+    "",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "final_answer", text: "Ready." },
+    ]),
+    "Ready.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", text: "Unphased final." },
+    ]),
+    "Unphased final.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "final_answer", text: "Primary answer." },
+      { messageId: "m2", phase: "commentary", text: "Trailing note." },
+    ]),
+    "Primary answer.",
+  );
+  assert.equal(
+    codexChatAnswerFromTextParts([
+      { messageId: "m1", phase: "commentary", text: "Plan." },
+      { messageId: "m2", phase: "status", text: "Noise." },
+    ]),
+    "",
+  );
+});
+
+test("OarSessionHub passes native maxTokens to dsh and maps maxTokens refusal to oar_dsh_output_token_limit_unsupported", async (t) => {
+  const cwd = await tempDir(t, "oar-dsh-max-tokens-");
+  const seenOptions: Record<string, unknown>[] = [];
+  const baseRuntime = scriptedRuntime({ turn() {} });
+  const fakeDsh = {
+    ...baseRuntime,
+    id: "dsh" as const,
+    execution: "process" as const,
+    refusedSessionOptions: {},
+    detect: async () => ({
+      kind: "available" as const,
+      via: "executable" as const,
+      command: process.execPath,
+      version: "0.2.1-rc.5",
+    }),
+    session: async (_installation: unknown, options: Record<string, unknown>) => {
+      seenOptions.push(options);
+      return baseRuntime.session(
+        { kind: "available", via: "in_process", description: "fixture" } as never,
+        options as never,
+      );
+    },
+  };
+  const hub = new OarSessionHub({
+    runtimeResolver: async () => fakeDsh as never,
+  });
+  try {
+    const opened = await hub.openSession({
+      sessionKey: "dsh-native-budget",
+      runtimeId: "dsh",
+      cwd,
+      maxTokens: 1024,
+      permissionMode: "workspace_write",
+    });
+    assert.equal(opened.runtime_id, "dsh");
+    assert.equal(seenOptions.length, 1);
+    assert.equal(seenOptions[0]?.maxTokens, 1024);
+  } finally {
+    await hub.disposeAll();
+  }
+
+  const refusingDsh = {
+    ...fakeDsh,
+    refusedSessionOptions: { maxTokens: "DSH version lacks maxTokens" },
+  };
+  const refusingHub = new OarSessionHub({
+    runtimeResolver: async () => refusingDsh as never,
+  });
+  try {
+    await assert.rejects(
+      refusingHub.openSession({
+        sessionKey: "dsh-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await refusingHub.disposeAll();
+  }
+
+  const sessionErrorDsh = {
+    ...fakeDsh,
+    session: async () => {
+      throw Object.assign(new Error("DSH did not apply maxTokens 1024"), {
+        name: "UnsupportedOptionError",
+        option: "maxTokens",
+      });
+    },
+  };
+  const errorHub = new OarSessionHub({
+    runtimeResolver: async () => sessionErrorDsh as never,
+  });
+  try {
+    await assert.rejects(
+      errorHub.openSession({
+        sessionKey: "dsh-session-refused-budget",
+        runtimeId: "dsh",
+        cwd,
+        maxTokens: 1024,
+        permissionMode: "workspace_write",
+      }),
+      (err: unknown) =>
+        (err as { code?: string }).code === "oar_dsh_output_token_limit_unsupported",
+    );
+  } finally {
+    await errorHub.disposeAll();
+  }
 });

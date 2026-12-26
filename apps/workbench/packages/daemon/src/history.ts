@@ -681,11 +681,20 @@ export class HistoryStore {
   async since(thread: string, after: number): Promise<{ events: HistoryEvent[]; turns: string[]; snapshotSeq: number }> {
     const snapshotSeq = this.latest(thread);
     const turns = (this.db.prepare('SELECT DISTINCT turn_id FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NOT NULL').all(thread, after, snapshotSeq) as { turn_id: string }[]).map(r => r.turn_id);
+    // A goal control can start before startup recovery records the interrupted turn.
+    // Replaying other late endings would close a newer turn in the live timeline.
+    const interrupted = this.db.prepare(`SELECT * FROM events
+      WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NOT NULL
+        AND type='turn.error' AND json_extract(data, '$.code')='interrupted'`)
+      .all(thread, after, snapshotSeq) as unknown as Row[];
+    const interruptions = new Map(interrupted.map(row => [row.turn_id, row]));
     const events: HistoryEvent[] = [];
     for (const turn of turns) {
       const { start, end } = this.bounds(thread, turn);
       const until = Math.min(end, snapshotSeq + 1);
       events.push(...this.turnView(thread, turn, start, until).filter(e => e.turnId === turn));
+      const interruption = interruptions.get(turn);
+      if (interruption && interruption.seq >= end) events.push(eventOf(interruption));
     }
     const global = this.db.prepare('SELECT * FROM events WHERE thread_id=? AND seq>? AND seq<=? AND turn_id IS NULL AND ' + visibleVoice('events') + ' ORDER BY seq').all(thread, after, snapshotSeq) as unknown as Row[];
     events.push(...global.map(eventOf));

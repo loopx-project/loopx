@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
 } from "../capabilities/explore_context_delivery.ts";
-import { compactRunnableCandidates, compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactRunnableCandidates, compactTodoContextSource, outcomeReadPlan, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -142,12 +142,21 @@ const CONTRACT_CAPSULE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+// Keep scheduler guidance naming legacy fields alongside their projection.
+export const SCHEDULER_QUOTA_GUIDANCE = {
+  boundedWork: "execution_obligation requires a bounded progress or replan segment before another quiet no-op",
+  fallbackSpend: "follow heartbeat_recommendation; spend only after validated delivery or safe-bypass writeback",
+};
+
 export function schedulerQuotaContext(payload: JsonObject) {
+  const recommendation = jsonObject(payload.heartbeat_recommendation) ?? {};
+  const obligation = jsonObject(payload.execution_obligation) ?? {};
   return {
-    recommended_mode: String(object(payload.heartbeat_recommendation).recommended_mode || ""),
-    spend_policy: object(payload.automation_liveness).spend_policy
-      || object(payload.execution_obligation).spend_policy
-      || object(payload.heartbeat_recommendation).spend_policy || null,
+    must_attempt_work: obligation.must_attempt_work,
+    recommended_mode: String(recommendation.recommended_mode || ""),
+    spend_policy: jsonObject(payload.automation_liveness)?.spend_policy
+      || obligation.spend_policy
+      || recommendation.spend_policy || null,
   };
 }
 
@@ -266,13 +275,11 @@ function scheduler(payload: JsonObject, turn: ReturnType<typeof interpretQuotaSh
   if (action !== null && action !== undefined) result.action = action;
   if (cadenceClass !== null && cadenceClass !== undefined) result.cadence_class = cadenceClass;
   Object.assign(result, pickNonNull(source, ["reason_code", "spend_policy"]));
-  const appAutomation = object(source.app_automation);
-  const legacyCodexApp = object(source.codex_app);
-  const sourceApp = Object.keys(appAutomation).length > 0 ? appAutomation : legacyCodexApp;
-  if (Object.keys(sourceApp).length === 0) return result;
-  const sourceRef = Object.keys(appAutomation).length > 0
-    ? "full_decision.scheduler_hint.app_automation"
-    : "full_decision.scheduler_hint.codex_app";
+  // Prefer the current hint but keep only projections present in the source.
+  const hints = ["app_automation", "codex_app"].filter(key => Object.keys(jsonObject(source[key]) ?? {}).length);
+  if (!hints.length) return result;
+  const sourceApp = object(source[hints[0]]);
+  const sourceRef = `full_decision.scheduler_hint.${hints[0]}`;
   const app = pickNonNull(sourceApp, [
     "host_surface", "apply", "host_action", "recommended_rrule",
     "no_spend_for_cadence_change", "execution_interval_policy", "guarantee",
@@ -308,12 +315,8 @@ function scheduler(payload: JsonObject, turn: ReturnType<typeof interpretQuotaSh
       detail_ref: `${sourceRef}.failure_hint.cli_args`,
     };
   }
-  if (Object.keys(app).length > 0) {
-    if (Object.keys(appAutomation).length > 0) result.app_automation = app;
-    // Preserve the historical compact field only when the full source packet
-    // also supplied the Codex compatibility projection. A Trae packet never
-    // acquires a Codex identity while crossing the Turn boundary.
-    if (Object.keys(legacyCodexApp).length > 0) result.codex_app = app;
+  if (Object.keys(app).length) {
+    for (const key of hints) result[key] = app;
   }
   return result;
 }
@@ -920,20 +923,6 @@ const STANDARD_TODO_WRITE_HINT_RULE =
   "Todo or check Goal acceptance for a useful independent successor to record. " +
   "Settle any bound Turn, then rerun admission. Non-blocking requests use user_action.";
 
-function usesStandardOneStepWorkSegment(decision: JsonObject): boolean {
-  const heartbeat = object(decision.heartbeat_recommendation);
-  return decision.normal_delivery_allowed === true &&
-    heartbeat.recommended_mode === "steering_audit_then_one_step" &&
-    heartbeat.spend_policy === STANDARD_ONE_STEP_SPEND_POLICY;
-}
-
-function usesStandardOwnerBlockerGuidance(decision: JsonObject): boolean {
-  const writeHint = object(decision.todo_write_hint);
-  return decision.normal_delivery_allowed === true &&
-    decision.effective_action === EffectiveAction.NORMAL_RUN &&
-    writeHint.rule === STANDARD_TODO_WRITE_HINT_RULE;
-}
-
 const THIN_OFFLOAD_TOP_LEVEL_KEYS = [
   "active_state_next_action",
   "agent_lane_next_action",
@@ -1057,11 +1046,13 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       compactWork.source_count = origSources.length;
       compactWork.source_index = origSources.slice(0, THIN_SOURCE_INDEX_LIMIT).map((entry, index) => {
         const row = object(entry);
+        const address = {pointer: `${pointer}/${index}`};
         return {
           index,
           source: typeof row.source === "string" ? row.source : null,
           ...(typeof row.kind === "string" && row.kind ? {kind: row.kind} : {}),
-          pointer: `${pointer}/${index}`,
+          ...address,
+          ...outcomeReadPlan(decision, row, address),
           bytes: jsonByteLength(entry),
           sha256_16: sectionDigest16(entry),
         };
@@ -1200,7 +1191,19 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   return {view: thin, sourceValues: precision?.values, offloaded_pointers, section_digests};
 }
 
+function standardGuidance(decision: JsonObject) {
+  const admitted = decision.normal_delivery_allowed === true;
+  const heartbeat = jsonObject(decision.heartbeat_recommendation);
+  return {
+    ordinary_work_segment_guidance: admitted && heartbeat?.recommended_mode === "steering_audit_then_one_step" &&
+      heartbeat.spend_policy === STANDARD_ONE_STEP_SPEND_POLICY,
+    owner_blocker_guidance: admitted && decision.effective_action === EffectiveAction.NORMAL_RUN &&
+      jsonObject(decision.todo_write_hint)?.rule === STANDARD_TODO_WRITE_HINT_RULE,
+  };
+}
+
 function hostModelContextChanges(
+  standard: ReturnType<typeof standardGuidance>,
   decision: JsonObject, request: JsonObject, canReadOriginal: boolean, numberTokens?: unknown,
 ): {
   projection: JsonObject;
@@ -1232,12 +1235,8 @@ function hostModelContextChanges(
   // checked Worker disposition guidance); preserve custom or non-ordinary rules.
   const writeHint = object(decision.todo_write_hint);
   const hintCount = Object.keys(writeHint).length;
-  const removeWriteHintKeys = usesStandardOwnerBlockerGuidance(decision)
-    ? ["rule", "section", "agent_todo_command_template",
-       "user_action_command_template", "user_gate_command_template"]
-    : ["section", "agent_todo_command_template",
-       "user_action_command_template", "user_gate_command_template"];
-  for (const key of removeWriteHintKeys) {
+  if (standard.owner_blocker_guidance) delete writeHint.rule;
+  for (const key of ["section", "agent_todo_command_template", "user_action_command_template", "user_gate_command_template"]) {
     if (typeof writeHint[key] === "string") delete writeHint[key];
   }
   const retainedHints = Object.keys(writeHint).length;
@@ -1248,7 +1247,7 @@ function hostModelContextChanges(
   // Only the standard legacy rule has a known split: accounting stays with
   // settlement, and the built-in renderers explain the work segment. Keep
   // unfamiliar text intact; it can carry additional execution conditions.
-  if (usesStandardOneStepWorkSegment(decision)) {
+  if (standard.ordinary_work_segment_guidance) {
     const heartbeat = object(decision.heartbeat_recommendation);
     delete heartbeat.spend_policy;
     context.heartbeat_recommendation = heartbeat;
@@ -2287,15 +2286,15 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     }
     // The caller already holds this exact checked source. Return only the
     // resolved facts it needs, not another full copy over the transport.
+    const guidance = standardGuidance(decision);
     const modelContext = request.include_model_context === true
       ? hostModelContextChanges(
-          decision, request, request.original_context_readable === true && legacy === null,
+          guidance, decision, request, request.original_context_readable === true && legacy === null,
           request.source_number_tokens)
       : null;
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,
       execution_profile_present: Object.keys(object(decision.execution_profile)).length > 0,
-      ordinary_work_segment_guidance: usesStandardOneStepWorkSegment(decision),
-      owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
+      ...guidance,
       ...(modelContext !== null
         ? {model_context_schema_version: "loopx_turn_model_context_v0",
           model_context_changes: modelContext.projection,

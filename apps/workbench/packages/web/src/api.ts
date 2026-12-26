@@ -7,8 +7,17 @@ import type { PreviewNote, PreviewPick, PreviewPolicy } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
-import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
-export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitWorktree, GitBranchFile, GitBranchDiff, GitDiffOptions } from '../../daemon/src/git';
+export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit, GitWorktree, GitBranchFile, GitBranchDiff, GitDiffOptions } from '../../daemon/src/git';
+
+export type GitTarget = { kind: 'thread'; threadId: string } | { kind: 'goal'; goalId: string };
+
+function gitBasePath(target: string | GitTarget): string {
+  if (typeof target === 'string') return `/api/threads/${target}/git`;
+  return target.kind === 'goal'
+    ? `/api/loopx/goals/${encodeURIComponent(target.goalId)}/git`
+    : `/api/threads/${target.threadId}/git`;
+}
 import type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
@@ -1134,6 +1143,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  recovered?: boolean;
   prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
@@ -1688,6 +1698,8 @@ export interface SessionLoopx {
   /** `core`: the core's external-session bindings; `content`: the session's own text; `workbench`: started here. */
   basis: 'core' | 'content' | 'workbench';
   source: string;
+  /** Registered Goal member from a Core scan, which can differ from the executor. */
+  agentId?: string;
   goals?: string[];
 }
 
@@ -1747,7 +1759,17 @@ export interface TerminalInfo {
 export type TerminalFrame = { type: 'backlog'; data: string } | { type: 'out'; data: string } | { type: 'exit'; code: number };
 
 /** Connection and operation errors from another machine. */
-export type HostFailure = 'not_joined' | 'relay_lost' | 'unreachable' | 'host_offline' | 'too_large';
+export type HostFailure =
+  | 'not_joined'
+  | 'relay_lost'
+  | 'no_ssh'
+  | 'host_key'
+  | 'auth'
+  | 'unreachable'
+  | 'forward_denied'
+  | 'ssh_failed'
+  | 'host_offline'
+  | 'too_large';
 
 /** A folder an agent reads skills from. `agents` are the instances that see it. */
 export interface SkillLocation {
@@ -1859,10 +1881,26 @@ export interface HostInfo {
   /** The name reported by the node. */
   target: string;
   status: 'connecting' | 'online' | 'offline';
+  transport?: 'relay' | 'ssh_relay';
+  sshAlias?: string;
+  tunnelStatus?: 'connecting' | 'connected' | 'error';
   code?: HostFailure;
   /** The connection failure reported by the hub. */
   error?: string;
   version?: string;
+}
+
+export interface SshHostProbeResult {
+  alias: string;
+  ok: boolean;
+  code?: string;
+  error?: string;
+  remediationCommand?: string;
+  details?: {
+    loopxPath?: string;
+    nodeVersion?: string;
+    workbenchState?: string;
+  };
 }
 
 /** Where a path of the API is when another machine answers it: the same path, behind the hub's proxy. */
@@ -2052,6 +2090,21 @@ export class Api {
     return this.send('POST', `${this.base}/api/hosts`, { label });
   }
 
+  /** Explicit Host aliases configured in the hub machine's OpenSSH config. */
+  sshHostAliases(): Promise<{ aliases: string[] }> {
+    return this.send('GET', `${this.base}/api/hosts/ssh/aliases`);
+  }
+
+  /** Read-only pre-flight check of a configured SSH host before joining it. */
+  probeSshHost(alias: string): Promise<SshHostProbeResult> {
+    return this.send('POST', `${this.base}/api/hosts/ssh/probe`, { alias });
+  }
+
+  /** Joins a configured SSH host as an interactive relay node over a supervised SSH reverse tunnel. */
+  addSshHost(alias: string, label?: string): Promise<HostInfo> {
+    return this.send('POST', `${this.base}/api/hosts/ssh`, { alias, ...(label ? { label } : {}) });
+  }
+
   removeHost(id: string): Promise<void> {
     return this.send('DELETE', `${this.base}/api/hosts/${encodeURIComponent(id)}`);
   }
@@ -2201,8 +2254,12 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
-    return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
+  stewardInterruptAgent(threadId: string, expectedAlertId?: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
+    return this.request(
+      'POST',
+      `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`,
+      expectedAlertId !== undefined ? { expectedAlertId } : {},
+    );
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
     return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/ack`, {});
@@ -2224,12 +2281,12 @@ export class Api {
   }
   stewardDismissAlert(
     threadId: string,
-    opts?: { resumeAuthFence?: boolean },
+    opts: { expectedAlertId: string; resumeAuthFence?: boolean },
   ): Promise<{ threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null }> {
     return this.request(
       'POST',
       `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`,
-      opts?.resumeAuthFence ? { resumeAuthFence: true } : {},
+      opts,
     );
   }
   stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
@@ -2801,6 +2858,11 @@ export class Api {
     return this.request('POST', `/api/threads/${threadId}/queue/${queuedId}/now`);
   }
 
+  /** Changes the order of messages waiting behind the running turn. */
+  reorderQueued(threadId: string, ids: readonly string[]): Promise<void> {
+    return this.request('POST', `/api/threads/${threadId}/queue/reorder`, { ids: [...ids] });
+  }
+
   /** An image file in the thread's directory that the agent made or mentioned. Rejects if there is none. */
   async threadFile(threadId: string, path: string): Promise<Blob> {
     const res = await fetch(this.url(`/api/threads/${threadId}/files?path=${encodeURIComponent(path)}`), { headers: this.headers() });
@@ -2809,26 +2871,64 @@ export class Api {
     return res.blob();
   }
 
-  gitStatus(threadId: string, signal?: AbortSignal): Promise<GitStatus> {
-    return this.request('GET', `/api/threads/${threadId}/git/status`, undefined, { signal });
+  gitWorktrees(target: string | GitTarget, signal?: AbortSignal): Promise<{ worktrees: GitWorktree[] }> {
+    return this.request('GET', `${gitBasePath(target)}/worktrees`, undefined, { signal });
   }
 
-  gitLog(threadId: string, head?: string | null, skip = 0, signal?: AbortSignal): Promise<GitLog> {
-    const query = new URLSearchParams({ skip: String(skip), ...(head ? { head } : {}) });
-    return this.request('GET', `/api/threads/${threadId}/git/log?${query}`, undefined, { signal });
+  gitStatus(target: string | GitTarget, signal?: AbortSignal, worktree?: string | null): Promise<GitStatus> {
+    const query = worktree ? `?${new URLSearchParams({ worktree })}` : '';
+    return this.request('GET', `${gitBasePath(target)}/status${query}`, undefined, { signal });
   }
 
-  gitCommit(threadId: string, commit: string, signal?: AbortSignal): Promise<GitCommitFiles> {
-    return this.request('GET', `/api/threads/${threadId}/git/commit?${new URLSearchParams({ commit })}`, undefined, { signal });
+  gitBranchDiff(target: string | GitTarget, options?: { worktree?: string | null; base?: string | null }, signal?: AbortSignal): Promise<GitBranchDiff> {
+    const query = new URLSearchParams({
+      ...(options?.worktree ? { worktree: options.worktree } : {}),
+      ...(options?.base ? { base: options.base } : {}),
+    });
+    const suffix = query.size ? `?${query}` : '';
+    return this.request('GET', `${gitBasePath(target)}/branch-diff${suffix}`, undefined, { signal });
   }
 
-  gitDiff(threadId: string, path: string, staged: boolean, commit?: string, signal?: AbortSignal): Promise<GitDiff> {
-    const query = new URLSearchParams({ path, staged: staged ? '1' : '0', ...(commit ? { commit } : {}) });
-    return this.request('GET', `/api/threads/${threadId}/git/diff?${query}`, undefined, { signal });
+  gitLog(target: string | GitTarget, head?: string | null, skip = 0, signal?: AbortSignal, worktree?: string | null): Promise<GitLog> {
+    const query = new URLSearchParams({
+      skip: String(skip),
+      ...(head ? { head } : {}),
+      ...(worktree ? { worktree } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/log?${query}`, undefined, { signal });
   }
 
-  gitOperate(threadId: string, operation: 'fetch' | 'pull'): Promise<GitOperation> {
-    return this.request('POST', `/api/threads/${threadId}/git/${operation}`, {});
+  gitCommit(target: string | GitTarget, commit: string, signal?: AbortSignal, worktree?: string | null): Promise<GitCommitFiles> {
+    const query = new URLSearchParams({
+      commit,
+      ...(worktree ? { worktree } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/commit?${query}`, undefined, { signal });
+  }
+
+  gitDiff(
+    target: string | GitTarget,
+    path: string,
+    staged: boolean,
+    commit?: string,
+    signal?: AbortSignal,
+    options?: { worktree?: string | null; base?: string | null; from?: string | null; to?: string | null },
+  ): Promise<GitDiff> {
+    const query = new URLSearchParams({
+      path,
+      staged: staged ? '1' : '0',
+      ...(commit ? { commit } : {}),
+      ...(options?.worktree ? { worktree: options.worktree } : {}),
+      ...(options?.base ? { base: options.base } : {}),
+      ...(options?.from ? { from: options.from } : {}),
+      ...(options?.to ? { to: options.to } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/diff?${query}`, undefined, { signal });
+  }
+
+  gitOperate(target: string | GitTarget, operation: 'fetch' | 'pull', worktree?: string | null): Promise<GitOperation> {
+    const query = worktree ? `?${new URLSearchParams({ worktree })}` : '';
+    return this.request('POST', `${gitBasePath(target)}/${operation}${query}`, {});
   }
 
   /** One folder of the thread's directory, for the file browser. No path: the directory itself. */

@@ -27,7 +27,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from loopx.goal_mode_context import (  # noqa: E402
     find_registry as _find_registry,
-    first_registered_agent,
     project_root_for as _project_root_for,
     resolve_goal_context,
 )
@@ -42,10 +41,6 @@ def find_registry(cwd) -> Path | None:
 
 def project_root_for(cwd) -> Path | None:
     return _project_root_for(cwd)
-
-
-def _agent_of(goal: dict):
-    return first_registered_agent(goal)
 
 
 def loop_md_path(project_root) -> Path:

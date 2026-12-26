@@ -17,7 +17,8 @@ export interface ChatImage {
 }
 
 // Mirror Core's chat attachment envelope for local feedback and history validation.
-export const MAX_STEWARD_IMAGES = 4;
+export const MAX_STEWARD_IMAGES = 20;
+export const MAX_STEWARD_IMAGE_TOTAL_BYTES = 40 * 1024 * 1024;
 export const MAX_STEWARD_UPLOADS = 10;
 export const MAX_STEWARD_UPLOAD_BYTES = 25 * 1024 * 1024;
 
@@ -29,12 +30,44 @@ export interface ChatUpload {
   download_url: string;
 }
 
+export type GitFileStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U' | '?';
+
+export interface ManagerTurnChangedFile {
+  path: string;
+  status: GitFileStatus;
+  added: number;
+  removed: number;
+  binary?: boolean;
+  untracked?: boolean;
+}
+
+export interface ManagerTurnWorktreeSummary {
+  worktreeRel: string;
+  branch: string | null;
+  beforeRef: string;
+  afterRef: string;
+  files: ManagerTurnChangedFile[];
+  added: number;
+  removed: number;
+  totalFiles: number;
+  truncated: boolean;
+}
+
+export interface ManagerTurnChanges extends ManagerTurnWorktreeSummary {
+  otherWorktrees?: ManagerTurnWorktreeSummary[];
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
+  /** The history endpoint binds these uncharged stops to the original receipt. */
+  waitReason?: 'wait' | 'no_typed_host_result' | 'missing_host_execution_evidence' | 'unsupported_host_result_kind';
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
+  gitChanges?: ManagerTurnChanges;
   images?: ChatImage[];
   uploads?: ChatUpload[];
+  /** True when the raw Core user message carried non-empty attachments or uploads, even when omitted from display. */
+  hasAttachments?: boolean;
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
@@ -188,6 +221,7 @@ export interface ManagerTurn {
   workWindow?: WorkStepWindow;
   /** The answer text accumulated from answer.delta events. */
   answer: string;
+  gitChanges?: ManagerTurnChanges;
   error: string | null;
 }
 
@@ -1152,9 +1186,63 @@ export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[
   });
 }
 
+const GIT_HASH_RE = /^[0-9a-f]{40,64}$/;
+const GIT_FILE_STATUS_SET = new Set<string>(['A', 'M', 'D', 'R', 'C', 'T', 'U', '?']);
+
+function parseTurnWorktreeSummary(raw: unknown): ManagerTurnWorktreeSummary | undefined {
+  const row = objectRow(raw);
+  if (row.schema_version !== undefined && row.schema_version !== 'git_turn_changes_v0') return undefined;
+  const beforeRef = typeof row.before_ref === 'string' ? row.before_ref : '';
+  const afterRef = typeof row.after_ref === 'string' ? row.after_ref : '';
+  if (!GIT_HASH_RE.test(beforeRef) || !GIT_HASH_RE.test(afterRef)) return undefined;
+  if (!Array.isArray(row.files)) return undefined;
+  const files: ManagerTurnChangedFile[] = [];
+  for (const item of row.files) {
+    const file = objectRow(item);
+    if (typeof file.path !== 'string' || !file.path) continue;
+    const rawStatus = typeof file.status === 'string' ? file.status : '';
+    const status: GitFileStatus = GIT_FILE_STATUS_SET.has(rawStatus) ? (rawStatus as GitFileStatus) : '?';
+    files.push({
+      path: file.path,
+      status,
+      added: typeof file.added === 'number' && Number.isFinite(file.added) && file.added >= 0 ? Math.floor(file.added) : 0,
+      removed: typeof file.removed === 'number' && Number.isFinite(file.removed) && file.removed >= 0 ? Math.floor(file.removed) : 0,
+      ...(file.binary === true ? { binary: true } : {}),
+      ...(file.untracked === true ? { untracked: true } : {}),
+    });
+  }
+  const totalFiles = typeof row.total_files === 'number' && Number.isFinite(row.total_files) && row.total_files >= files.length
+    ? Math.floor(row.total_files)
+    : files.length;
+  if (totalFiles <= 0) return undefined;
+  return {
+    worktreeRel: typeof row.worktree_rel === 'string' ? row.worktree_rel : '',
+    branch: typeof row.branch === 'string' && row.branch ? row.branch : null,
+    beforeRef,
+    afterRef,
+    files,
+    added: typeof row.added === 'number' && Number.isFinite(row.added) && row.added >= 0
+      ? Math.floor(row.added) : files.reduce((sum, f) => sum + f.added, 0),
+    removed: typeof row.removed === 'number' && Number.isFinite(row.removed) && row.removed >= 0
+      ? Math.floor(row.removed) : files.reduce((sum, f) => sum + f.removed, 0),
+    totalFiles,
+    truncated: row.truncated === true,
+  };
+}
+
+export function parseManagerTurnChanges(raw: unknown): ManagerTurnChanges | undefined {
+  const main = parseTurnWorktreeSummary(raw);
+  if (!main) return undefined;
+  const row = objectRow(raw);
+  const others = Array.isArray(row.other_worktrees)
+    ? row.other_worktrees.map(parseTurnWorktreeSummary).filter((entry): entry is ManagerTurnWorktreeSummary => Boolean(entry))
+    : [];
+  return others.length ? { ...main, otherWorktrees: others } : main;
+}
+
 export function parseManagerHistory(raw: unknown, {
-  goalId, includeImages = false, uploadSessionId,
-}: { goalId?: string; includeImages?: boolean; uploadSessionId?: string } = {}): ManagerMessage[] {
+  goalId, includeImages = false, uploadSessionId, preserveAttachmentOnly = false,
+}: { goalId?: string; includeImages?: boolean; uploadSessionId?: string; preserveAttachmentOnly?: boolean } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -1164,16 +1252,33 @@ export function parseManagerHistory(raw: unknown, {
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
     const uploads = uploadSessionId && role === 'user' ? chatUploads(record.uploads, uploadSessionId) : [];
+    const rawHasAttachments = role === 'user' && (
+      chatImages(record.attachments).length > 0
+      || (Array.isArray(record.attachments) && record.attachments.some(entry => {
+        const mime = objectRow(entry).mime_type;
+        return mime === 'text/plain' || mime === 'text/markdown';
+      }))
+      || (Array.isArray(record.uploads) && record.uploads.length > 0)
+    );
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
-    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length)) continue;
+    const gitChanges = role === 'agent' ? parseManagerTurnChanges(record.git_changes) : undefined;
+    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length && !gitChanges && !(preserveAttachmentOnly && rawHasAttachments))) continue;
+    const reason = record.wait_reason;
+    const waitReason = role === 'agent' && record.origin == null && typeof record.turn_id === 'string'
+      && record.turn_id && record.message_id === `managed.${record.turn_id}.completed`
+      && (reason === 'wait' || reason === 'no_typed_host_result' || reason === 'missing_host_execution_evidence'
+        || reason === 'unsupported_host_result_kind') ? reason : undefined;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(waitReason && { waitReason }),
       ...(delegations.length ? {delegations} : {}),
+      ...(gitChanges ? { gitChanges } : {}),
       ...(images.length ? { images } : {}),
       ...(uploads.length ? { uploads } : {}),
+      ...(rawHasAttachments ? { hasAttachments: true as const } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
@@ -1298,13 +1403,18 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       const text = typeof payload.text === 'string' ? payload.text : '';
       return { ...turn, answer: turn.answer + text };
     }
+    case 'git.changes': {
+      const parsed = parseManagerTurnChanges(payload);
+      return parsed ? { ...turn, gitChanges: parsed } : turn;
+    }
     case 'answer.final':
     case 'turn.completed': {
-      const response = payload.response as { message?: unknown } | undefined;
+      const response = payload.response as { message?: unknown; git_changes?: unknown } | undefined;
       const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
+      const gitChanges = parseManagerTurnChanges(response?.git_changes) ?? turn.gitChanges;
       return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, answer }
-        : { ...turn, answer };
+        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, answer, ...(gitChanges ? { gitChanges } : {}) }
+        : { ...turn, answer, ...(gitChanges ? { gitChanges } : {}) };
     }
     case 'turn.interrupted':
       return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined };

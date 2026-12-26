@@ -546,6 +546,34 @@ def test_turn_closing_does_not_accept_steering(conversation, status):
     assert len(store.messages(session_id)) == 1
 
 
+def test_native_completion_closes_steering_before_chat_finishes(conversation, monkeypatch):
+    from loopx.capabilities.native_chat import codex_adapter
+
+    store, runtime, sid, start, post = conversation
+    finished, publish = threading.Event(), threading.Event()
+    response = codex_adapter.native_turn_response
+
+    def delay_publication(*args, **kwargs):
+        finished.set()
+        assert publish.wait(10)
+        return response(*args, **kwargs)
+
+    monkeypatch.setattr(codex_adapter, "native_turn_response", delay_publication)
+    turn_id = start("closing")
+    try:
+        assert post(turn_id)[0] == 200
+        assert finished.wait(5)
+        assert store.load_turn(sid, turn_id)["status"] == "running"
+        for _ in range(2):
+            code, receipt = post(turn_id, identity="too-late", text="New direction")
+            assert code == 409 and receipt["delivery_state"] == "not_delivered"
+        assert not store.steering_receipt(sid, "too-late").get("native_steering")
+    finally:
+        publish.set()
+    assert runtime.wait_for_turn(session_id=sid, turn_id=turn_id, timeout_sec=5)["status"] == "completed"
+    assert not any(row["text"] == "New direction" for row in store.messages(sid))
+
+
 def test_legacy_unbound_ingress_stays_compatible(conversation):
     store, runtime, session_id, start, _ = conversation
     turn_id = start("legacy")
@@ -639,11 +667,11 @@ def test_web_image_steering_reaches_one_exact_native_turn_and_replays(conversati
 def test_steering_rejects_invalid_images_before_reserving_or_sending(conversation):
     store, _, session_id, start, post = conversation
     turn = start("task")
-    for invalid in ([_IMAGE_ONE] * 5, [{**_IMAGE_ONE, "size": 5}], [{**_IMAGE_ONE, "name": "x" * 65000}],
+    for invalid in ([_IMAGE_ONE] * 21, [{**_IMAGE_ONE, "size": 5}], [{**_IMAGE_ONE, "name": "x" * 65000}],
                     [{"data_url": "data:text/plain;base64,AQID"}], [{"path": "local.png"}], "bad"):
         assert post(turn, attachments=invalid)[0] == 400
     assert store.steering_receipt(session_id, "adjust-one") is None
-    assert post(turn, attachments=[_IMAGE_ONE])[0] == 200
+    assert post(turn, attachments=[_IMAGE_ONE] * 20)[0] == 200
 
 
 def test_steering_recovers_only_matching_image_content_after_lost_ack(conversation, monkeypatch):

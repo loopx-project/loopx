@@ -8,6 +8,7 @@ import {
 } from "../runtime/receipt_log_snapshot.ts";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { compactPythonWhitespace } from "../coordination/python_whitespace.ts";
 import { monitorScopeGeneration, normalizeMonitorChangeScope } from "./monitor_scope.ts";
 import {
   jsonObject,
@@ -248,8 +249,24 @@ function requireResumeWhen(value: unknown, label: string): ResumeSpec {
 
 /** Project only a typed Todo dependency; a monitor scope is never part of its identity. */
 export function todoResumeDependencyId(value: unknown): string | null {
-  const spec = parseResumeWhen(value);
+  return dependencyId(parseResumeWhen(value));
+}
+
+function dependencyId(spec: ResumeSpec | null): string | null {
   return spec?.kind === "todo_done" || spec?.kind === "monitor_changed" ? spec.target : null;
+}
+
+/** A shareable dependency locator, without monitor scope or ambiguous PR numbers. */
+export function todoResumeDependency(value: unknown): JsonObject | null {
+  const spec = parseResumeWhen(value);
+  if (!spec) return null;
+  if (spec.kind === "pr_merged") {
+    const pr = normalizedPrRef(spec.target);
+    if (!pr?.repo || pr.repo.split("/").some(part => part === "." || part === "..")) return null;
+    return {kind: spec.kind, target: pr.normalized};
+  }
+  const target = dependencyId(spec);
+  return target ? {kind: spec.kind, target} : null;
 }
 
 /** The Todo whose completion this condition awaits, in any stored spelling. */
@@ -269,6 +286,19 @@ export function normalizeTodoResumeWhen(value: unknown): string | null {
 /** Persisted wire tokens, including historical kinds the evaluator does not ship. */
 export function todoResumeWhenMatchesWireGrammar(lowered: string): boolean {
   return Boolean(lowered) && !lowered.startsWith("resume_at:") && RESUME_PATTERN.test(lowered);
+}
+
+/** Normalize a persisted public-safe resume token, including historical grammar values. */
+export function normalizePersistedTodoResumeWhen(value: unknown): string | null {
+  if (value === null || value === undefined || value === false) return null;
+  const candidate = compactPythonWhitespace(value === true ? "True" : String(value));
+  const resumeAt = parsedResumeAt(candidate);
+  if (resumeAt) return `resume_at:${resumeAt.iso}`;
+  const lowered = candidate.toLowerCase();
+  if (!lowered || lowered.startsWith("resume_at:")) return null;
+  return PR_RESUME_PATTERN.test(lowered) || todoResumeWhenMatchesWireGrammar(lowered)
+    ? lowered
+    : null;
 }
 
 interface PrRef {

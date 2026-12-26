@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import {planStewardReport} from "../../loopx/control_plane/collaboration/steward_reports.ts";
-import {admitManagedSessionIdentity, admitManagedSessionTurn, admitStewardManagedTurn, bindStewardManagedActor, observeManagedWork} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {admitStewardManagedTurn, bindStewardManagedActor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {admitManagedSessionIdentity, admitManagedSessionTurn, observeManagedWork} from "../../loopx/control_plane/collaboration/managed_session_admission.ts";
 import {resolveConversationScope} from "../../loopx/control_plane/collaboration/conversation_scope.ts";
 
 test("an executor handoff keeps the same registered conversation and requires the receiving access", () => {
@@ -84,6 +85,26 @@ test("a managed work identity is registration-bound and never chosen from the ex
   assert.equal(linked.workspace_path, path);
   assert.equal(linked.goal_workspace_path, goal.workspace_path);
   assert.throws(() => admitManagedSessionTurn({...scoped, request: {...scoped.request, goal_workspace_path: path}}));
+  const inspection = {...scoped.request, todo_id: "todo_review"};
+  const workspaceProof = {todo_id: inspection.todo_id, requirement: "not_required"};
+  const answering = {...scoped.session, managed_worktree_registration: "3".repeat(64),
+    continue_goal: true, active_turn_id: "current"};
+  const live = {turn_id: "current", session_id: session.session_id, status: "running",
+    origin: "native_loopx", loopx_execution: true, loopx_request: inspection};
+  const returned = {...params, request: inspection, session: answering, turn: live, absent_checkout: path,
+    workspace_contract: workspaceProof, returned_workspace_contract: workspaceProof};
+  // The receipt check grants neither a working directory nor a fresh launch.
+  assert.deepEqual(admitManagedSessionTurn(returned), {result_only: true});
+  for (const mismatch of [{turn: null}, {turn: {...live, status: "starting"}},
+    {turn: {...live, turn_id: "other"}}, {turn: {...live, loopx_request: request}},
+    {session: {...answering, continue_goal: false}}, {goal_active: false},
+    {goal: {...goal, goal_instance_id: "later"}}, {observed_worktree: path},
+    {workspace_contract: {...workspaceProof, requirement: "required"}},
+    {returned_workspace_contract: {...workspaceProof, requirement: "unknown"}},
+    {returned_workspace_contract: {...workspaceProof, todo_id: "todo_other"}},
+    {returned_workspace_contract: undefined}]) {
+    assert.throws(() => admitManagedSessionTurn({...returned, ...mismatch}));
+  }
   const repair = {...params, registered_repository: "git:example.test/org/project",
     workspace_repair: {should_run: true, effective_action: "agent_workspace_repair", workspace_repair_allowed: true,
       workspace_guard: {agent_id: request.actor.agent_id, action: "move_to_independent_worktree",
@@ -1125,6 +1146,12 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
       selection_event: selection, ...change},
   }).retry_allowed;
   assert.equal(resume(), true);
+  const stoppedSelection = {...selection, error_code: "interrupted"};
+  assert.equal(resume({}, {}, {selection_event: stoppedSelection}), true);
+  assert.equal(resume({}, {status: "completed", response: {native_loopx: stoppedSelection}},
+    {selection_event: stoppedSelection}), false);
+  assert.equal(resume({upstream_context_history: []}, {}, {selection_event: stoppedSelection}), false);
+  assert.equal(resume({}, {}, {selection_event: {...selection, error_code: "unknown_failure"}}), false);
   assert.throws(() => resume({active_turn_id: "busy"}), /busy/u);
   for (const patch of [{upstream_context_history: []}, {upstream_thread_id: "native"},
       {upstream_context_history: [{...predecessor, handoff_at: started}]}]) assert.equal(resume(patch), false);
@@ -1159,7 +1186,7 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   }
   for (const source of [undefined, {...cut, ...oar}, {...cut, origin: "operator"}, {...cut, session_id: "other"},
       {...cut, client_turn_id: second.client_turn_id}, {...cut, completed_at: nextStart},
-      {...cut, loopx_request: {...original, advancement_choices: {}}}]) {
+      {...cut, response: {}}, {...cut, loopx_request: {...original, advancement_choices: {}}}]) {
     assert.equal(retryReceiver({selection_source: source}), false);
   }
   for (const patch of [{cooled: false}, {journal: "unknown"}, {selection_event: {...selection, receipt: {}}}]) {
@@ -1191,9 +1218,20 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     assert.equal(afterBoth({}, {}, change), false);
   }
   for (const change of [{receipt: {}}, {agent_selection: {host_invoked: true, todo_id: "todo_a"}},
-      {effects: {...selection.effects, quota_spent: true}}, {effects: {...selection.effects, scheduler_acknowledged: null}}]) {
+      {effects: {...selection.effects, quota_spent: true}}, {effects: {...selection.effects, scheduler_acknowledged: null}},
+      {error_code: "quota_exhausted"},
+      {turn_start_capability_hook_dispatch: {schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+        phase: "turn_start", invoked_count: 1, registered_count: 1, failures: [], uncertain_local_effects: true,
+        results: [{local_private_state_mutated: false, external_writes_performed: false}]}}]) {
     assert.equal(afterBoth({}, {}, {}, {...selection, ...change}), false);
   }
+  // Quota-exhausted unbound selection with unexplained state_written=true still fails closed,
+  // including legacy error_code=undefined payloads carrying selection_quota_recovery=true.
+  assert.equal(afterBoth({selection_quota_recovery: true}), false);
+  assert.equal(afterBoth({}, {}, {}, {
+    ...selection, error_code: "action_selection_required", selection_required: true,
+    turn_instance_id: firstReceiver.turn_instance_id,
+  }), true);
   const migrated = (priorChange = {}, change = {}, sessionChange = {}) => admitManagedSessionTurn({
     goal, session: {...moved, ...sessionChange}, goal_active: true, queued_turn_count: 0, observed_worktree: path,
     request: {...original, actor: {...actor, workspace_path: path}},

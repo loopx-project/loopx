@@ -498,3 +498,287 @@ def test_partial_terminalization_finishes_on_the_next_read(ordinary, monkeypatch
         server.server_close()
         serving.join(2)
         runtime.close()
+
+
+def _hold_execution_lock(lock_path_str: str, ready: object) -> None:
+    from loopx.file_lock import exclusive_file_lock
+
+    with exclusive_file_lock(
+        Path(lock_path_str),
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+        policy="single_flight",
+        timeout_seconds=5.0,
+    ):
+        ready.set()  # type: ignore[attr-defined]
+        time.sleep(60)
+
+
+def _create_managed_running_orphan(
+    store: ChatSessionStore, *, workspace: Path, agent_id: str, client_turn_id: str,
+) -> tuple[str, str]:
+    session = store.create_session(
+        goal_id="goal-orphan-recovery",
+        agent_id="codex-app",
+        adapter_kind="codex-app-server",
+        upstream_thread_id=f"thread-{agent_id}",
+        channel_id=f"agent.{agent_id}",
+        managed_agent_id=agent_id,
+        managed_workspace_path=str(workspace.resolve()),
+    )
+    store.update_session(session["session_id"], continue_goal=True)
+    turn, created = store.create_turn(
+        session["session_id"],
+        message="Advance the currently admitted native LoopX work.",
+        origin="native_loopx",
+        client_turn_id=client_turn_id,
+    )
+    assert created
+    tid = str(turn["turn_id"])
+    store.update_turn(session["session_id"], tid, status="running", upstream_turn_id=f"up-{agent_id}")
+    store.update_session(session["session_id"], status="busy", active_turn_id=tid)
+    return str(session["session_id"]), tid
+
+
+def test_managed_orphan_dead_pid_recovered_on_startup_and_idle_poll_without_touching_live_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.managed_runtime import session_poll
+
+    store = ChatSessionStore(tmp_path / "chat")
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    monkeypatch.setattr(session_poll, "reconcile_inbox", lambda *_a, **_kw: None)
+
+    sid_poll, tid_poll = _create_managed_running_orphan(store, workspace=tmp_path, agent_id="worker-poll", client_turn_id="c-poll")
+    sid_boot, tid_boot = _create_managed_running_orphan(store, workspace=tmp_path, agent_id="worker-boot", client_turn_id="c-boot")
+    sid_live, tid_live = _create_managed_running_orphan(store, workspace=tmp_path, agent_id="worker-live", client_turn_id="c-live")
+
+    ctx = multiprocessing.get_context("spawn")
+    children: list[multiprocessing.Process] = []
+    try:
+        for sid, tid in ((sid_poll, tid_poll), (sid_boot, tid_boot), (sid_live, tid_live)):
+            ready = ctx.Event()
+            lock_path = store.turn_execution_lock_path(sid, tid)
+            proc = ctx.Process(target=_hold_execution_lock, args=(str(lock_path), ready))
+            proc.start()
+            children.append(proc)
+            assert ready.wait(10)
+
+        # While all PIDs are alive, neither startup sweep nor idle_for_poll touches any running turn.
+        assert runtime.recover_dead_execution_turns() == 0
+        for sid, tid in ((sid_poll, tid_poll), (sid_boot, tid_boot), (sid_live, tid_live)):
+            sess = store.load_session(sid)
+            assert sess is not None and sess["active_turn_id"] == tid
+            assert session_poll.idle_for_poll(runtime, sess, {}) is False
+            assert store.load_turn(sid, tid)["status"] == "running"
+
+        # Kill only the poll and boot workers; keep sid_live alive.
+        for proc in children[:2]:
+            proc.kill()
+            proc.join(5)
+
+        # 1) idle_for_poll recovers the dead-PID orphan and immediately yields idle=True.
+        poll_sess = store.load_session(sid_poll)
+        assert poll_sess is not None
+        assert session_poll.idle_for_poll(runtime, poll_sess, {}) is True
+        poll_after = store.load_session(sid_poll)
+        poll_turn = store.load_turn(sid_poll, tid_poll)
+        assert poll_after is not None and poll_after["active_turn_id"] is None and poll_after["status"] == "ready"
+        assert poll_turn is not None and poll_turn["status"] == "failed" and poll_turn["error_code"] == "server_restarted"
+
+        # 2) Startup sweep recovers sid_boot while leaving sid_live untouched.
+        assert runtime.recover_dead_execution_turns() == 1
+        boot_after = store.load_session(sid_boot)
+        boot_turn = store.load_turn(sid_boot, tid_boot)
+        assert boot_after is not None and boot_after["active_turn_id"] is None and boot_after["status"] == "ready"
+        assert boot_turn is not None and boot_turn["status"] == "failed" and boot_turn["error_code"] == "server_restarted"
+
+        live_after = store.load_session(sid_live)
+        live_turn = store.load_turn(sid_live, tid_live)
+        assert live_after is not None and live_after["active_turn_id"] == tid_live and live_after["status"] == "busy"
+        assert live_turn is not None and live_turn["status"] == "running"
+    finally:
+        for proc in children:
+            if proc.is_alive():
+                proc.kill()
+            proc.join(5)
+        runtime.close()
+
+
+def test_event_compaction_preserves_unstarted_failed_monitor_turn_phases() -> None:
+    from loopx.chat.event_cache import _preserve_native_preparation
+
+    failed_monitor = {
+        "status": "failed",
+        "origin": "native_loopx",
+        "response": None,
+        "upstream_turn_id": None,
+        "delta_count": 0,
+        "loopx_request": {"operation": "native_turn", "work_kind": "monitor"},
+    }
+    assert _preserve_native_preparation(failed_monitor) is True
+    assert _preserve_native_preparation({**failed_monitor, "status": "completed"}) is False
+    assert _preserve_native_preparation({**failed_monitor, "delta_count": 1}) is False
+    assert _preserve_native_preparation({**failed_monitor, "upstream_turn_id": "up-1"}) is False
+    assert _preserve_native_preparation({**failed_monitor, "loopx_request": {"work_kind": "native_turn"}}) is False
+
+
+def test_ts_effect_lock_blocks_python_execution_and_recovery(tmp_path: Path) -> None:
+    """A live TS `.ts-effect.lock` must block Python `_run_turn` and `recover_exited_turn`."""
+    from types import SimpleNamespace
+
+    from loopx.file_lock import LockAcquisitionPolicy, exclusive_mutation_file_lock
+
+    store = ChatSessionStore(tmp_path)
+    sid, tid = session_and_turn(store)
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    lock_path = store.turn_execution_lock_path(sid, tid)
+    try:
+        with exclusive_mutation_file_lock(
+            lock_path,
+            policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+            timeout_seconds=0.0,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ):
+            before = store.load_turn(sid, tid)
+            assert before is not None and before["status"] == "queued"
+            # Both execution and recovery must yield immediately without mutating turn state.
+            runtime._run_turn(
+                session_id=sid,
+                turn_id=tid,
+                message="blocked by ts lock",
+                attachments=[],
+                adapter=SimpleNamespace(healthcheck=lambda: True),  # type: ignore[arg-type]
+            )
+            runtime.recover_exited_turn(sid, tid)
+            after = store.load_turn(sid, tid)
+            assert after is not None and after["status"] == "queued"
+    finally:
+        runtime.close()
+
+
+def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_contention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Body LockAcquireTimeoutError must propagate untouched (no double-yield) and release locks."""
+    from loopx.chat import runtime as chat_runtime_mod
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    lock_path = tmp_path / "turn.lock"
+
+    # 1) Exception raised inside the with-body propagates as the exact exception and releases locks.
+    body_err = LockAcquireTimeoutError(
+        incident={"holder": {"pid": 12345}},
+        incident_recorded=False,
+        incident_channel="test",
+    )
+    with pytest.raises(LockAcquireTimeoutError) as exc_info:
+        with chat_runtime_mod._try_execution_file_lock(
+            lock_path,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ) as ownership:
+            assert ownership is not None
+            raise body_err
+    assert exc_info.value is body_err
+
+    # Locks were released cleanly: a subsequent acquire succeeds immediately.
+    with chat_runtime_mod._try_execution_file_lock(
+        lock_path,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ) as ownership:
+        assert ownership is not None
+
+    # 2) Contention on the outer marker lock yields None cleanly.
+    from loopx.file_lock import LockAcquisitionPolicy, exclusive_mutation_file_lock
+
+    with exclusive_mutation_file_lock(
+        lock_path,
+        policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+        timeout_seconds=0.0,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ):
+        with chat_runtime_mod._try_execution_file_lock(
+            lock_path,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ) as ownership:
+            assert ownership is None
+
+    # 3) Contention on the inner kernel lock yields None AND releases the outer marker lock.
+    @contextmanager
+    def busy_kernel_lock(*_args, **_kwargs):
+        raise LockAcquireTimeoutError(
+            incident={"holder": {"pid": 99999}},
+            incident_recorded=False,
+            incident_channel="test",
+        )
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", busy_kernel_lock)
+    with chat_runtime_mod._try_execution_file_lock(
+        lock_path,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ) as ownership:
+        assert ownership is None
+
+    # Verify outer marker lock is NOT held after inner acquisition failed.
+    with exclusive_mutation_file_lock(
+        lock_path,
+        policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+        timeout_seconds=0.0,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ):
+        pass
+
+    # 4) Inner acquisition raising a non-timeout OSError propagates AND releases outer marker lock.
+    @contextmanager
+    def failing_kernel_lock(*_args, **_kwargs):
+        raise OSError("inner failure")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", failing_kernel_lock)
+    with pytest.raises(OSError, match="inner failure"):
+        with chat_runtime_mod._try_execution_file_lock(
+            lock_path,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ):
+            pytest.fail("body must not execute when inner lock acquisition raises")
+
+    with exclusive_mutation_file_lock(
+        lock_path,
+        policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+        timeout_seconds=0.0,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ):
+        pass
+
+    # 5) Real kernel contention (try_exclusive_file_lock yielding None) releases outer marker lock
+    #    BEFORE yielding None to the caller's body.
+    @contextmanager
+    def contended_kernel_lock(*_args, **_kwargs):
+        yield None
+
+    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", contended_kernel_lock)
+    with chat_runtime_mod._try_execution_file_lock(
+        lock_path,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ) as ownership:
+        assert ownership is None
+        with exclusive_mutation_file_lock(
+            lock_path,
+            policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+            timeout_seconds=0.0,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ):
+            pass

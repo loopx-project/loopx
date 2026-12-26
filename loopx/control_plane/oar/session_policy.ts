@@ -19,10 +19,33 @@ import type {
   Runtime,
 } from "@botiverse/oar/capabilities";
 import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
-import type { McpServer, SessionFork, SessionOptions } from "@botiverse/oar";
+import { ModelConfirmationError, type McpServer, type Session, type SessionFork, type SessionOptions } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { isStrippedOarSecretKey } from "./runtime_loader.ts";
+
+// OAR rejects a model setter when ACP returns no selectors, even if the
+// original thread can report its current settings. Only this pre-prompt
+// failure permits readback without setters on the same thread.
+export function resumeReadbackOptions(runtimeId: string, options: SessionOptions, error: unknown): SessionOptions {
+  if (runtimeId !== "antigravity" || !options.resume || options.fork || !options.model ||
+      !(error instanceof ModelConfirmationError) || error.requested !== options.model ||
+      error.catalogSelectorIds?.length !== 0 || (error.reported !== null && error.reported !== options.model)) {
+    throw error;
+  }
+  const { model: _model, effort: _effort, ...resume } = options;
+  return resume;
+}
+
+export function assertLiveSelection(session: Session, model?: string, effort?: string): void {
+  if ((model !== undefined && session.model().value !== model) ||
+      (effort !== undefined && session.effort().value !== effort)) {
+    throw new EffectRuntimeRequestError(
+      "OAR could not confirm the requested model or reasoning effort before dispatch",
+      "oar_model_confirmation_failed",
+    );
+  }
+}
 
 export type LoopxPermissionMode =
   | "read_only"
@@ -36,6 +59,7 @@ export interface LoopxOarSessionRequest {
   readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
+  readonly maxTokens?: number;
   readonly serviceTier?: string;
   readonly resume?: string;
   readonly fork?: SessionFork;
@@ -675,6 +699,7 @@ export function buildLoopxSessionOptions(
   if (request.systemPrompt !== undefined) rejectIfRefused(refused, "systemPrompt", runtime.id);
   if (request.appendSystemPrompt !== undefined) rejectIfRefused(refused, "appendSystemPrompt", runtime.id);
   if (request.serviceTier !== undefined) rejectIfRefused(refused, "serviceTier", runtime.id);
+  if (request.maxTokens !== undefined) rejectIfRefused(refused, "maxTokens", runtime.id);
   if (request.name !== undefined) rejectIfRefused(refused, "name", runtime.id);
   if (request.mcpServers && request.mcpServers.length > 0) {
     rejectIfRefused(refused, "mcpServers", runtime.id);
@@ -711,6 +736,7 @@ export function buildLoopxSessionOptions(
     retainedBytes,
     ...(model !== undefined ? { model } : {}),
     ...(request.effort !== undefined ? { effort: request.effort } : {}),
+    ...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
     ...(request.serviceTier !== undefined ? { serviceTier: request.serviceTier } : {}),
     ...(request.resume !== undefined ? { resume: request.resume } : {}),
     ...(request.fork !== undefined ? { fork: request.fork } : {}),

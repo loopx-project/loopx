@@ -6,11 +6,6 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.goals.first_party_host_admission import (
-    capture_first_party_host_goal_ref,
-)
-from ..control_plane.goals.source_session_registry_state import exact_goal_ref
-
 
 def configure_checkpoint_context_parser(
     context_parser: argparse.ArgumentParser,
@@ -49,6 +44,10 @@ def handle_checkpoint_context_command(
         read_checkpoint_context,
         render_checkpoint_context,
     )
+    from ..control_plane.goals.first_party_host_admission import (
+        capture_first_party_host_goal_ref,
+    )
+    from ..control_plane.goals.source_session_registry_state import exact_goal_ref
 
     try:
         goal_instance_id = str(getattr(args, "goal_instance_id", None) or "").strip()

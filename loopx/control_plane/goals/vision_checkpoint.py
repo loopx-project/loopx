@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import json
 import re
 from typing import Any, NoReturn
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..runtime.time import chronology_key
+from .goal_vision_read_model import latest_agent_vision_from_runs
 
 VISION_CHECKPOINT_SCHEMA_VERSION = "vision_checkpoint_v0"
 VISION_REFRESH_REQUEST_SCHEMA = "loopx_vision_refresh_request_v0"
@@ -67,6 +70,34 @@ def _raise_rejection(exc: EffectRuntimeRejected) -> NoReturn:
                 message=message,
             ) from None
     raise ValueError(message) from None
+
+
+def vision_writeback_history(
+    runs: Sequence[Mapping[str, object]], *, goal_id: str, agent_id: str, goal_ref: Mapping[str, object] | None,
+) -> tuple[list[dict[str, object]], dict[str, Any] | None]:
+    """Use the same source order and ownership for the read and the refresh.
+
+    Other refresh consumers still need the complete history. Only a Vision
+    owned by this lifetime and Agent can be merged or reused for writeback.
+    """
+    newest = [dict(row) for _, row in sorted(
+        enumerate(runs), key=lambda item: (*chronology_key(item[1].get("generated_at")), item[0]), reverse=True,
+    )]
+    for row in newest:
+        if row.get("goal_ref") != goal_ref or (goal_ref is None and "goal_ref" in row):
+            continue
+        vision = row.get("agent_vision")
+        if not isinstance(vision, dict):
+            continue
+        if any(source.get("goal_id", goal_id) != goal_id for source in (row, vision)):
+            continue
+        actors = [source.get("agent_id") for source in (row, vision) if source.get("agent_id") is not None]
+        if not actors or any(actor != agent_id for actor in actors):
+            continue
+        baseline = latest_agent_vision_from_runs([row], goal_id=goal_id, agent_id=agent_id)
+        if baseline is not None:
+            return newest, baseline
+    return newest, None
 
 
 def prepare_vision_refresh(

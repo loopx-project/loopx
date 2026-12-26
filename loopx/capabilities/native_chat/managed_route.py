@@ -1,33 +1,30 @@
-"""Read existing pre-migration segment identities. Never issue a new segment."""
+"""Verify reviewed work against settled replans without issuing new segment identities."""
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
-from ...control_plane.goals.goal_vision_read_model import parse_vision_todo_delta_entries
 from ...control_plane.runtime.time import parse_timestamp
-from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
-from ...control_plane.turn_driver.loop_controller import reviewed_work
-from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
-from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
-from .managed_history import ManagedHistory, managed_history
-from .managed_retry import (
-    ADVANCEMENT_PROGRESS_STEP_PREFIX, _owned_execution, choice_operation, completed_native_execution,
-    replan_operation,
-)
-from .steward_commands import native_goal_source
-from .steward_monitor_turns import is_advancement_attempt_suffix
+
+if TYPE_CHECKING:
+    from .managed_history import ManagedHistory
 
 # Historical sessions wrote .progress.7 followed by a hashed revision.
 # This is a decoder for those receipts, not a limit on current work.
 _LEGACY_LENGTH = 8
-_LAST = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{_LEGACY_LENGTH - 1}"
+
+
+def _legacy_last() -> str:
+    from .managed_retry import ADVANCEMENT_PROGRESS_STEP_PREFIX
+
+    return f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{_LEGACY_LENGTH - 1}"
 
 
 def owns_replan(actor: dict[str, Any], turn: dict[str, Any], obligation: str) -> bool:
+    from .managed_retry import _owned_execution, replan_operation
+
     client = turn.get("client_turn_id")
     if not isinstance(client, str):
         return False
@@ -47,6 +44,14 @@ def _reviewed_work(
 ) -> set[str]:
     """Read the original, settled replan. A Chat reply alone has no planning authority."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
+    from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+    from ...control_plane.goals.goal_vision_read_model import parse_vision_todo_delta_entries
+    from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+    from ...control_plane.turn_driver.loop_controller import reviewed_work
+    from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
+    from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
+    from .managed_retry import completed_native_execution
+    from .steward_commands import native_goal_source
 
     request = turn["loopx_request"]
     execution = completed_native_execution(turn)
@@ -114,16 +119,47 @@ def _reviewed_work(
     )
 
 
+def _reviewed_targets(store: Any, controller: Any, actor: dict[str, Any],
+                      review: Mapping[str, Any], todo: str) -> tuple[set[str], datetime] | None:
+    # The discovery index only locates the original review.
+    row = store.load_turn(actor["session_id"], review["id"])
+    completed = parse_timestamp(row["completed_at"])
+    if (not completed or completed < review["start"] or parse_timestamp(row["created_at"]) != review["start"]
+            or row["turn_id"] != review["id"]):
+        return None
+    targets = _reviewed_work(controller, actor, row, target=todo)
+    return (targets, completed) if targets else None
+
+
+def reviewed_after_wait(
+    store: Any, controller: Any, actor: dict[str, Any], index: ManagedHistory | None,
+    turn: Mapping[str, Any], todo: str,
+) -> bool:
+    """Only consult the latest review. Never scan past a superseding plan."""
+    if not index or not index.replans:
+        return False
+    review = index.replans[-1]
+    try:
+        ended = parse_timestamp(turn.get("completed_at"))
+        if not ended or review["start"] <= ended:
+            return False
+        plan = _reviewed_targets(store, controller, actor, review, todo)
+        return plan is not None and todo in plan[0]
+    except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
 def _verified_legacy_end(store: Any, controller: Any, actor: dict[str, Any], turn: dict[str, Any],
                todo: str, revision: str, index: ManagedHistory) -> bool:
     """Require the existing controller's entire history, including any recovered final receipt."""
     from .managed_goal_continuation import _next_advancement
+    from .managed_retry import _owned_execution, choice_operation, completed_native_execution
 
     choices = turn["loopx_request"].get("advancement_choices")
     if choices is not None and (not isinstance(choices, dict) or choices.get(todo) != revision):
         return False
     base = choice_operation(choices) if choices else revision
-    if not _owned_execution(actor, turn, base + _LAST, choices, todo_id=None if choices else todo):
+    if not _owned_execution(actor, turn, base + _legacy_last(), choices, todo_id=None if choices else todo):
         return False
     matched = False
 
@@ -146,8 +182,10 @@ def _legacy_successor(revision: str) -> str:
 
 
 def _last_slot(ref: Mapping[str, Any]) -> bool:
+    from .steward_monitor_turns import is_advancement_attempt_suffix
+
     client = str(ref["client"])
-    _, marker, suffix = client.partition(_LAST)
+    _, marker, suffix = client.partition(_legacy_last())
     return bool(marker) and is_advancement_attempt_suffix(suffix)
 
 
@@ -164,6 +202,8 @@ def persisted_revisions(
         return {}
     sid = actor["session_id"]
     if index is None:
+        from .managed_history import managed_history
+
         index = managed_history(store, sid, revisions)
     plans: dict[str, tuple[set[str], datetime]] = {}
 
@@ -182,14 +222,10 @@ def persisted_revisions(
             if replan["start"] >= started:
                 continue
             if key not in plans:
-                row = store.load_turn(sid, key)
-                completed = parse_timestamp(row["completed_at"])
-                if not completed or completed < replan["start"]:
+                plan = _reviewed_targets(store, controller, actor, replan, todo)
+                if not plan:
                     continue
-                linked = _reviewed_work(controller, actor, row, target=todo)
-                if not linked:
-                    continue
-                plans[key] = linked, completed
+                plans[key] = plan
             targets, completed = plans[key]
             if todo in targets and completed < started:
                 return _verified_legacy_end(store, controller, actor, limit, todo, revision, index)

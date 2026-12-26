@@ -3,28 +3,67 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..control_plane.capability_hooks import (
-    TurnContextHookRegistration,
-    dispatch_turn_context_hooks,
-)
-from ..control_plane.turn_driver.post_settlement import (
-    PostSettlement,
-    PostSettlementHookRegistration,
-    registered_post_settlement,
-)
-from ..control_plane.runtime.status_projection_cache import (
-    resolve_status_projection_cache_runtime_root,
-)
-from .anti_entropy.turn_context import anti_entropy_context_registration
-from .context_strategy import resolve_context_strategy_config
-from .reward_memory.turn_hooks import (
-    memory_context_registration,
-    memory_settlement_registration,
-)
-from .turn_execution_config import read_turn_goal_policy, resolve_turn_execution_config_for_goal
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import TurnContextHookRegistration
+    from ..control_plane.turn_driver.post_settlement import (
+        PostSettlement,
+        PostSettlementHookRegistration,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "TurnContextHookRegistration": ("loopx.control_plane.capability_hooks", "TurnContextHookRegistration"),
+    "dispatch_turn_context_hooks": ("loopx.control_plane.capability_hooks", "dispatch_turn_context_hooks"),
+    "PostSettlement": ("loopx.control_plane.turn_driver.post_settlement", "PostSettlement"),
+    "PostSettlementHookRegistration": (
+        "loopx.control_plane.turn_driver.post_settlement",
+        "PostSettlementHookRegistration",
+    ),
+    "registered_post_settlement": ("loopx.control_plane.turn_driver.post_settlement", "registered_post_settlement"),
+    "resolve_status_projection_cache_runtime_root": (
+        "loopx.control_plane.runtime.status_projection_cache",
+        "resolve_status_projection_cache_runtime_root",
+    ),
+    "anti_entropy_context_registration": (
+        "loopx.capabilities.anti_entropy.turn_context",
+        "anti_entropy_context_registration",
+    ),
+    "resolve_context_strategy_config": (
+        "loopx.capabilities.context_strategy",
+        "resolve_context_strategy_config",
+    ),
+    "memory_context_registration": ("loopx.capabilities.reward_memory.turn_hooks", "memory_context_registration"),
+    "memory_settlement_registration": (
+        "loopx.capabilities.reward_memory.turn_hooks",
+        "memory_settlement_registration",
+    ),
+    "read_turn_goal_policy": ("loopx.capabilities.turn_execution_config", "read_turn_goal_policy"),
+    "resolve_turn_execution_config_for_goal": (
+        "loopx.capabilities.turn_execution_config",
+        "resolve_turn_execution_config_for_goal",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _resolve_hook_configs(
@@ -34,13 +73,13 @@ def _resolve_hook_configs(
     """Resolve missing hook settings from one policy read per phase."""
     if isinstance(strategy, Mapping) and isinstance(research, Mapping):
         return dict(strategy), dict(research)
-    policy = read_turn_goal_policy(registry_path, goal_id)
+    policy = _resolve("read_turn_goal_policy")(registry_path, goal_id)
     if not isinstance(strategy, Mapping):
-        strategy = resolve_context_strategy_config(
+        strategy = _resolve("resolve_context_strategy_config")(
             goal_policy=policy or {}, decision=decision if policy is not None else None,
         )
     if not isinstance(research, Mapping):
-        research = resolve_turn_execution_config_for_goal(goal_policy=policy or {}).get("research_mode")
+        research = _resolve("resolve_turn_execution_config_for_goal")(goal_policy=policy or {}).get("research_mode")
     return dict(strategy), dict(research) if isinstance(research, Mapping) else {}
 
 
@@ -61,7 +100,7 @@ def attach_turn_context(
     resolved_strategy, resolved_research = _resolve_hook_configs(
         registry_path, goal_id, decision, context_strategy_config, research_mode_config,
     )
-    memory = memory_context_registration(
+    memory = _resolve("memory_context_registration")(
         payload,
         registry_path=registry_path,
         goal_id=goal_id,
@@ -69,7 +108,7 @@ def attach_turn_context(
         decision=decision,
         turn_instance_id=turn_instance_id,
     )
-    anti_entropy = anti_entropy_context_registration(
+    anti_entropy = _resolve("anti_entropy_context_registration")(
         payload,
         registry_path=registry_path,
         goal_id=goal_id,
@@ -104,7 +143,7 @@ def attach_turn_context(
         resolved_runtime_root = (
             runtime_root
             if runtime_root is not None
-            else resolve_status_projection_cache_runtime_root(
+            else _resolve("resolve_status_projection_cache_runtime_root")(
                 registry_path=registry_path, runtime_root_override=None,
             )
         )
@@ -132,7 +171,7 @@ def attach_turn_context(
         )
         if research_hook.readback_slots:
             registrations.append(research_hook)
-    dispatch_turn_context_hooks(payload, tuple(registrations))
+    _resolve("dispatch_turn_context_hooks")(payload, tuple(registrations))
 
 
 def configured_post_settlement(
@@ -153,7 +192,7 @@ def configured_post_settlement(
         context_strategy_config, research_mode_config,
     )
     registrations: list[PostSettlementHookRegistration] = []
-    memory_reg = memory_settlement_registration(
+    memory_reg = _resolve("memory_settlement_registration")(
         payload,
         registry_path=registry_path,
         goal_id=goal_id,
@@ -177,7 +216,7 @@ def configured_post_settlement(
         resolved_runtime_root = (
             runtime_root
             if runtime_root is not None
-            else resolve_status_projection_cache_runtime_root(
+            else _resolve("resolve_status_projection_cache_runtime_root")(
                 registry_path=registry_path, runtime_root_override=None,
             )
         )
@@ -207,4 +246,4 @@ def configured_post_settlement(
         )
         if research_reg is not None:
             registrations.append(research_reg)
-    return registered_post_settlement(tuple(registrations))
+    return _resolve("registered_post_settlement")(tuple(registrations))
