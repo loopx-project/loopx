@@ -1044,23 +1044,56 @@ export async function updateAsyncSubagentCallback(params: JsonObject): Promise<J
           ? currentMeta.settled_callback_watermark
           : null;
       if (nextSettled.length > ASYNC_SUBAGENT_MAX_SETTLED_TURNS) {
+        const nonEmpty = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+        const turnTs = (turn: JsonObject): string =>
+          nonEmpty(turn.completed_at) || nonEmpty(turn.last_activity_at) || nonEmpty(turn.created_at);
+        const cmpKey = (aTs: string, aId: string, bTs: string, bId: string): number => {
+          const ka = chronologyKey(aTs);
+          const kb = chronologyKey(bTs);
+          if (ka[0] !== kb[0]) return ka[0] - kb[0];
+          if (ka[1] !== kb[1]) return ka[1] < kb[1] ? -1 : 1;
+          if (ka[2] !== kb[2]) return ka[2] < kb[2] ? -1 : 1;
+          return aId < bId ? -1 : aId > bId ? 1 : 0;
+        };
+        const parseWm = (wm: string | null): readonly [string, string] | null => {
+          if (wm === null) return null;
+          const sepIdx = wm.lastIndexOf("|");
+          if (sepIdx < 0) return null;
+          const wmTs = wm.slice(0, sepIdx).trim();
+          const wmId = wm.slice(sepIdx + 1);
+          if (!wmTs || chronologyKey(wmTs)[0] !== 1) return null;
+          return [wmTs, wmId];
+        };
+        const initialWm = parseWm(nextWatermark);
         const overflow = nextSettled.splice(0, nextSettled.length - ASYNC_SUBAGENT_MAX_SETTLED_TURNS);
+        const trackedSet = new Set<string>([...nextSettled, ...overflow]);
+        const turnsDir = dirname(turnPath(paths, sessionId, overflow[0]));
+        const unsettledTerminal: Array<{ ts: string; id: string }> = [];
+        for (const entry of await listDirEntriesSafe(turnsDir)) {
+          if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+          const tid = entry.name.slice(0, -5);
+          if (trackedSet.has(tid)) continue;
+          const tParsed = await loadTurnFromPath(join(turnsDir, entry.name), paths);
+          if (tParsed === null) continue;
+          const status = typeof tParsed.value.status === "string" ? tParsed.value.status : "";
+          if (!TERMINAL_TURN_STATES.has(status)) continue;
+          const ts = turnTs(tParsed.value);
+          if (!ts || chronologyKey(ts)[0] !== 1) continue;
+          if (initialWm !== null && cmpKey(ts, tid, initialWm[0], initialWm[1]) <= 0) continue;
+          unsettledTerminal.push({ ts, id: tid });
+        }
         for (const evictedId of overflow) {
           const evictedParsed = await loadTurnFromPath(turnPath(paths, sessionId, evictedId), paths);
           if (evictedParsed === null) continue;
-          const evictedTurn = evictedParsed.value;
-          const evictedTs = String(
-            evictedTurn.completed_at ?? evictedTurn.last_activity_at ?? evictedTurn.created_at ?? "",
-          );
-          if (nextWatermark === null) {
+          const evictedTs = turnTs(evictedParsed.value);
+          if (!evictedTs || chronologyKey(evictedTs)[0] !== 1) continue;
+          // Do not jump the watermark past an earlier unsettled terminal turn still on disk.
+          if (unsettledTerminal.some((u) => cmpKey(u.ts, u.id, evictedTs, evictedId) < 0)) {
+            continue;
+          }
+          const curWm = parseWm(nextWatermark);
+          if (curWm === null || cmpKey(evictedTs, evictedId, curWm[0], curWm[1]) > 0) {
             nextWatermark = `${evictedTs}|${evictedId}`;
-          } else {
-            const sepIdx = nextWatermark.lastIndexOf("|");
-            const wmTs = sepIdx >= 0 ? nextWatermark.slice(0, sepIdx) : "";
-            const wmId = sepIdx >= 0 ? nextWatermark.slice(sepIdx + 1) : nextWatermark;
-            if (evictedTs > wmTs || (evictedTs === wmTs && evictedId > wmId)) {
-              nextWatermark = `${evictedTs}|${evictedId}`;
-            }
           }
         }
       }

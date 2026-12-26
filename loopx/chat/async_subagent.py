@@ -28,6 +28,7 @@ from ..control_plane.effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_result,
 )
+from ..control_plane.runtime.time import chronology_key
 from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
 from .store import (
     CHAT_SESSION_MODE_MANAGED,
@@ -543,6 +544,21 @@ def _latest_turn_for_session(store: Any, session: Mapping[str, Any]) -> dict[str
     return best
 
 
+def _turn_timestamp(turn: Mapping[str, Any] | None) -> str:
+    if not isinstance(turn, Mapping):
+        return ""
+    for field in ("completed_at", "last_activity_at", "created_at"):
+        raw = turn.get(field)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def _turn_sort_key(turn: Mapping[str, Any] | None, turn_id: str) -> tuple[int, Any, str]:
+    c_key = chronology_key(_turn_timestamp(turn))
+    return (c_key[0], c_key[1], turn_id)
+
+
 def _terminal_turns_for_session(store: Any, session: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Return all terminal turns for a session in deterministic chronological order."""
     session_id = str(session.get("session_id") or "")
@@ -551,7 +567,7 @@ def _terminal_turns_for_session(store: Any, session: Mapping[str, Any]) -> list[
     turns_dir = store._session_dir(session_id) / "turns"
     if not turns_dir.is_dir():
         return []
-    found: list[tuple[tuple[str, str], dict[str, Any]]] = []
+    found: list[tuple[tuple[int, Any, str], dict[str, Any]]] = []
     for path in turns_dir.glob("*.json"):
         try:
             turn = store.load_turn(session_id, path.stem)
@@ -562,20 +578,9 @@ def _terminal_turns_for_session(store: Any, session: Mapping[str, Any]) -> list[
         if turn.get("status") not in TERMINAL_TURN_STATES:
             continue
         turn_id = str(turn.get("turn_id") or path.stem)
-        key = (
-            str(turn.get("completed_at") or turn.get("last_activity_at") or turn.get("created_at") or ""),
-            turn_id,
-        )
-        found.append((key, turn))
+        found.append((_turn_sort_key(turn, turn_id), turn))
     found.sort(key=lambda item: item[0])
     return [turn for _, turn in found]
-
-
-def _turn_sort_key(turn: Mapping[str, Any] | None, turn_id: str) -> tuple[str, str]:
-    if not isinstance(turn, Mapping):
-        return ("", turn_id)
-    ts = str(turn.get("completed_at") or turn.get("last_activity_at") or turn.get("created_at") or "")
-    return (ts, turn_id)
 
 
 def _turn_is_already_settled(
@@ -587,9 +592,12 @@ def _turn_is_already_settled(
     if isinstance(raw_settled, list) and turn_id in raw_settled:
         return True
     watermark = meta.get("settled_callback_watermark")
-    if isinstance(watermark, str) and "|" in watermark:
+    turn_ts = _turn_timestamp(turn)
+    if turn_ts and isinstance(watermark, str) and "|" in watermark:
         wm_ts, wm_id = watermark.rsplit("|", 1)
-        if _turn_sort_key(turn, turn_id) <= (wm_ts, wm_id):
+        t_key = chronology_key(turn_ts)
+        w_key = chronology_key(wm_ts.strip())
+        if t_key[0] == 1 and w_key[0] == 1 and (t_key[1], turn_id) <= (w_key[1], wm_id):
             return True
     if isinstance(raw_settled, list):
         return False
@@ -678,7 +686,7 @@ def _parent_status_for_callback(store: Any, parent: Mapping[str, Any] | None) ->
 
 
 def _resolve_explicit_session_workspace(controller: Any, parent: Mapping[str, Any]) -> Path | None:
-    """Resolve an explicit parent workspace without ever falling back to Path.cwd()."""
+    """Resolve an explicit absolute parent workspace without ever falling back to Path.cwd()."""
     for candidate in (
         parent.get("managed_workspace_path"),
         (parent.get("async_subagent") or {}).get("workspace_path")
@@ -689,27 +697,31 @@ def _resolve_explicit_session_workspace(controller: Any, parent: Mapping[str, An
         else None,
         parent.get("cwd"),
     ):
-        if isinstance(candidate, str) and candidate.strip():
-            return Path(candidate.strip()).expanduser().resolve()
-
-    from .session_open import session_context
+        if isinstance(candidate, str):
+            text = candidate.strip()
+            if text and "\x00" not in text:
+                path = Path(text).expanduser()
+                if path.is_absolute():
+                    return path.resolve()
 
     registry_path = getattr(controller, "registry_path", None)
-    if parent.get("goal_id") and registry_path is not None and Path(registry_path).is_file():
-        def _goal_context(goal_id: str) -> dict[str, object]:
-            from .server import _goal_public_context, _load_registry_and_goal
-
-            return _goal_public_context(*_load_registry_and_goal(Path(registry_path), goal_id))
-
+    goal_id = parent.get("goal_id")
+    if isinstance(goal_id, str) and goal_id.strip() and registry_path is not None and Path(registry_path).is_file():
         try:
-            ctx = session_context(controller, dict(parent), _goal_context)
-            project = ctx.get("project")
-            if isinstance(project, Path):
-                return project.expanduser().resolve()
-            if isinstance(project, str) and project.strip():
-                return Path(project.strip()).expanduser().resolve()
-        except Exception:  # noqa: BLE001 - fail closed below when goal workspace cannot be resolved.
+            from .server import _load_registry_and_goal
+
+            _registry, goal = _load_registry_and_goal(Path(registry_path), goal_id.strip())
+        except Exception:  # noqa: BLE001 - fail closed below when goal cannot be loaded.
             return None
+        repo = goal.get("repo") if isinstance(goal, Mapping) else None
+        if isinstance(repo, str):
+            repo_text = repo.strip()
+            if repo_text and "\x00" not in repo_text:
+                repo_path = Path(repo_text).expanduser()
+                if repo_path.is_absolute():
+                    resolved = repo_path.resolve()
+                    if resolved.is_dir():
+                        return resolved
     return None
 
 

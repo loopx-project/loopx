@@ -643,6 +643,100 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
         assert st_no_ws == 403
         assert body_no_ws["error_code"] == "workspace_authorization_unavailable"
 
+        # P1 #2: relative workspace metadata (".") and empty Goal repo both fail closed with 403 (never Path.cwd()).
+        rel_ws_parent = store.create_async_subagent_session(
+            session_id="rel-ws-parent",
+            goal_id="goal-rel-ws",
+            agent_id="codex",
+            adapter_kind="codex_app_server",
+            upstream_thread_id="rel-ws-thread",
+            channel_id="subagent.rel-ws-parent",
+            session_mode=CHAT_SESSION_MODE_MANAGED,
+            async_subagent={
+                "schema_version": "loopx_async_subagent_meta_v0",
+                "parent_session_id": parent_id,
+                "parent_turn_id": None,
+                "role": "Rel WS",
+                "depth": 1,
+                "callback_mode": "auto_wake",
+                "callback_state": "pending",
+                "callback_reason": None,
+                "callback_turn_id": None,
+                "delivered_at": None,
+                "workspace_path": "/tmp/placeholder-rel",
+            },
+        )
+        # Mutate raw session.json to simulate legacy relative workspace_path "." on disk.
+        rel_path = store._session_path(rel_ws_parent["session_id"])
+        rel_doc = json.loads(rel_path.read_text("utf-8"))
+        rel_doc["async_subagent"]["workspace_path"] = "."
+        rel_path.write_text(json.dumps(rel_doc), encoding="utf-8")
+        rel_owner_tok = issue_subagent_capability_token(
+            store_root=store.root,
+            parent_session_id=rel_ws_parent["session_id"],
+            goal_id=None,
+            workspace_root=None,
+            scope="owner",
+        )
+        st_rel, body_rel = _http_json(
+            base_url,
+            "POST",
+            f"/api/chat/sessions/{rel_ws_parent['session_id']}/subagents",
+            body={"role": "Child", "prompt": "hi"},
+            headers={SUBAGENT_TOKEN_HEADER: rel_owner_tok},
+        )
+        assert st_rel == 403
+        assert body_rel["error_code"] == "workspace_authorization_unavailable"
+
+        empty_repo_reg = tmp_path / "empty-repo-reg.json"
+        empty_repo_reg.write_text(
+            json.dumps(
+                {
+                    "common_runtime_root": str(tmp_path / "runtime"),
+                    "goals": [
+                        {
+                            "id": "goal-empty-repo",
+                            "domain": "engineering",
+                            "status": "active",
+                            "repo": "",
+                            "state_file": "state.md",
+                            "adapter": {"kind": "engineering", "status": "connected-read-only"},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        orig_reg = controller.registry_path
+        controller.registry_path = empty_repo_reg
+        try:
+            er_parent = store.create_session(
+                goal_id="goal-empty-repo",
+                agent_id="codex",
+                adapter_kind="codex_app_server",
+                upstream_thread_id="er-thread",
+                channel_id="goal.goal-empty-repo",
+                session_mode=CHAT_SESSION_MODE_MANAGED,
+            )
+            er_owner_tok = issue_subagent_capability_token(
+                store_root=store.root,
+                parent_session_id=er_parent["session_id"],
+                goal_id=None,
+                workspace_root=None,
+                scope="owner",
+            )
+            st_er, body_er = _http_json(
+                base_url,
+                "POST",
+                f"/api/chat/sessions/{er_parent['session_id']}/subagents",
+                body={"role": "Child", "prompt": "hi"},
+                headers={SUBAGENT_TOKEN_HEADER: er_owner_tok},
+            )
+            assert st_er == 403
+            assert body_er["error_code"] == "workspace_authorization_unavailable"
+        finally:
+            controller.registry_path = orig_reg
+
         # P2 #1: atomic .async-subagent-secret publish leaves no leftover .tmp files.
         assert list(store.root.glob(f"{SUBAGENT_SECRET_FILENAME}.*.tmp")) == []
 
@@ -734,6 +828,20 @@ def test_async_subagent_cancel_and_restart_recovery_idempotent(tmp_path: Path) -
         assert len(churn_meta["settled_callback_turn_ids"]) == 64
         assert isinstance(churn_meta.get("settled_callback_watermark"), str)
         assert recover_pending_async_subagent_callbacks(controller) == 0
+
+        # P1 #3: mixed ISO precision and empty-timestamp turns handled strictly via chronology_key.
+        from loopx.chat.async_subagent import _turn_is_already_settled
+
+        wm_meta = {
+            "callback_state": "delivered",
+            "settled_callback_turn_ids": [],
+            "settled_callback_watermark": "2026-12-26T10:00:00.500Z|turn-mid",
+        }
+        assert _turn_is_already_settled(wm_meta, "turn-whole", {"completed_at": "2026-12-26T10:00:00Z"}) is True
+        assert _turn_is_already_settled(wm_meta, "turn-later-ms", {"completed_at": "2026-12-26T10:00:00.999Z"}) is False
+        assert _turn_is_already_settled(wm_meta, "turn-later-us", {"completed_at": "2026-12-26T10:00:00.500100Z"}) is False
+        assert _turn_is_already_settled(wm_meta, "turn-no-ts", {"completed_at": "", "last_activity_at": "", "created_at": ""}) is False
+        assert _turn_is_already_settled(wm_meta, "turn-none", None) is False
 
         # CLI loopback guard rejects non-loopback URLs, paths, queries, fragments, @, and redirects.
         with pytest.raises(ValueError, match="loopback"):
@@ -998,11 +1106,22 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         assert "LOOPX_WORKBENCH_SECRET" not in unk_env
         assert "LOOPX_SESSION_TOKEN" not in unk_env
 
-    # P1 #3: fresh open_session pre-allocates session_id and injects LOOPX_SUBAGENT_TOKEN on first launch.
-    from loopx.hosts.oar_client import _client_environment as _oar_client_env
+    # P0 #1: ambient LOOPX_SUBAGENT_TOKEN is stripped when environ=None / client_environment=None,
+    # while explicit per-session LOOPX_SUBAGENT_TOKEN is preserved end-to-end through OarSessionClient.open_session.
+    from loopx.hosts.oar_client import OarSessionClient, _client_environment as _oar_client_env
 
-    stripped_env = _oar_client_env({"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "stale-host-token"})
-    assert "LOOPX_SUBAGENT_TOKEN" not in stripped_env
+    ambient_stripped = _oar_client_env()
+    assert "LOOPX_SUBAGENT_TOKEN" not in ambient_stripped
+    explicit_kept = _oar_client_env({"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "minted-tok"})
+    assert explicit_kept["LOOPX_SUBAGENT_TOKEN"] == "minted-tok"
+
+    captured_rpc_calls: list[tuple[str, dict[str, object]]] = []
+    fake_client = object.__new__(OarSessionClient)
+    fake_client.call = lambda method, params, **_kw: (captured_rpc_calls.append((method, params)) or {"ok": True})  # type: ignore[method-assign]
+    fake_client.open_session({"runtime_id": "agy-cli"}, client_environment=None)
+    assert "LOOPX_SUBAGENT_TOKEN" not in captured_rpc_calls[-1][1]["clientEnvironment"]  # type: ignore[operator]
+    fake_client.open_session({"runtime_id": "agy-cli"}, client_environment={"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "minted-rpc"})
+    assert captured_rpc_calls[-1][1]["clientEnvironment"]["LOOPX_SUBAGENT_TOKEN"] == "minted-rpc"  # type: ignore[index]
 
     monkeypatch.setattr(
         controller,

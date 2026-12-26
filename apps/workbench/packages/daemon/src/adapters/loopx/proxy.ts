@@ -2,7 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { isWithinWorkdirs } from '../../workdirs.js';
 
 /**
@@ -124,20 +124,22 @@ function b64urlEncode(data: Buffer): string {
   return data.toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 
-/** Resolve Core's runtime root consistently with Core and LoopXService, never falling back when explicitly supplied. */
+function nonEmptyString(value: string | undefined): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Resolve Core's runtime root consistently with Core and core.ts, never falling back when explicitly supplied. */
 function resolveSubagentRuntimeRoot(options?: ProxyToCoreOptions): string {
   if (options?.runtimeRoot !== undefined) {
     return options.runtimeRoot.trim();
   }
-  const envRoot = (
-    process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT
-    ?? process.env.LOOCHAT_LOOPX_RUNTIME_ROOT
-    ?? process.env.LOOPX_RUNTIME_ROOT
-    ?? ''
-  ).trim();
+  const envRoot =
+    nonEmptyString(process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT)
+    || nonEmptyString(process.env.LOOCHAT_LOOPX_RUNTIME_ROOT)
+    || nonEmptyString(process.env.LOOPX_RUNTIME_ROOT);
   if (envRoot) return envRoot;
-  const registry = (options?.registryPath ?? process.env.LOOPX_REGISTRY ?? '').trim();
-  if (registry) return dirname(registry);
+  const registry = nonEmptyString(options?.registryPath) || nonEmptyString(process.env.LOOPX_REGISTRY);
+  if (registry && basename(registry) === 'registry.global.json') return dirname(registry);
   return join(homedir(), '.loopx');
 }
 

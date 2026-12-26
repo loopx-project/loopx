@@ -412,6 +412,20 @@ function maskSecretEnvKeys(env: Record<string, string | null>): void {
       env[key] = null;
     }
   }
+  const hasExplicitSubagentToken =
+    typeof env.LOOPX_SUBAGENT_TOKEN === "string" && env.LOOPX_SUBAGENT_TOKEN.trim().length > 0;
+  if (!hasExplicitSubagentToken) {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "LOOPX_SUBAGENT_TOKEN") {
+        env[key] = null;
+      }
+    }
+    for (const key of Object.keys(process.env)) {
+      if (key.toUpperCase() === "LOOPX_SUBAGENT_TOKEN") {
+        env[key] = null;
+      }
+    }
+  }
 }
 
 function rejectPermissionOverrides(runtimeId: string, args: readonly string[]): void {

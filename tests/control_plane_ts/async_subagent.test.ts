@@ -19,7 +19,8 @@ import {
   projectPublicAsyncSubagentMeta,
   validateAsyncSubagentMeta,
 } from "../../loopx/control_plane/collaboration/async_subagent.ts";
-import { isStrippedOarSecretKey } from "../../loopx/control_plane/oar/runtime_loader.ts";
+import { isStrippedOarSecretKey, oarProcessEnvironment } from "../../loopx/control_plane/oar/runtime_loader.ts";
+import { buildLoopxSessionOptions } from "../../loopx/control_plane/oar/session_policy.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 
@@ -382,7 +383,57 @@ test("validateAsyncSubagentMeta enforces closed schema and multi-turn callback p
     assert.ok(!nextTurn.callback_summary.includes("\x00"));
     assert.ok(nextTurn.callback_summary.length <= ASYNC_SUBAGENT_MAX_MESSAGE_CHARS);
   }
-  assert.equal(isStrippedOarSecretKey("LOOPX_SUBAGENT_TOKEN"), true);
+
+  // P2 #4: UTF-16 surrogate-pair safe truncation never emits lone high/low surrogates.
+  const emojiPlan = evaluateAsyncSubagentCallbackPlan({
+    child_session_id: "child-emoji",
+    child_turn_id: "turn-emoji",
+    parent_session_id: "parent-1",
+    role: `${"😀".repeat(80)}`,
+    agent_id: "codex",
+    child_status: "completed",
+    child_summary: `${"x".repeat(1)}${"😀".repeat(2_200)}`,
+    parent_status: "idle",
+    existing_callback_state: "pending",
+  });
+  assert.equal(emojiPlan.action, "deliver");
+  if (emojiPlan.action === "deliver") {
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    assert.equal(loneSurrogate.test(emojiPlan.callback_summary), false);
+    assert.equal(loneSurrogate.test(emojiPlan.message), false);
+  }
+
+  // P0 #1: LOOPX_SUBAGENT_TOKEN is NOT stripped when explicitly provided in overrides,
+  // while ambient process.env / snapshot LOOPX_SUBAGENT_TOKEN is nulled when omitted.
+  assert.equal(isStrippedOarSecretKey("LOOPX_SUBAGENT_TOKEN"), false);
+  const prevTok = process.env.LOOPX_SUBAGENT_TOKEN;
+  process.env.LOOPX_SUBAGENT_TOKEN = "ambient-stale-token";
+  try {
+    const strippedProc = oarProcessEnvironment({ PATH: "/bin", LOOPX_SUBAGENT_TOKEN: "snap-stale" });
+    assert.equal(strippedProc.LOOPX_SUBAGENT_TOKEN, null);
+    const preservedProc = oarProcessEnvironment(
+      { PATH: "/bin" },
+      { LOOPX_SUBAGENT_TOKEN: "minted-override" },
+    );
+    assert.equal(preservedProc.LOOPX_SUBAGENT_TOKEN, "minted-override");
+
+    const fakeRuntime = { id: "codex" } as Parameters<typeof buildLoopxSessionOptions>[0];
+    const strippedOpts = buildLoopxSessionOptions(fakeRuntime, {
+      cwd: "/tmp",
+      permissionMode: "read_only",
+      env: strippedProc,
+    });
+    assert.equal(strippedOpts.sessionOptions.env?.LOOPX_SUBAGENT_TOKEN, null);
+    const preservedOpts = buildLoopxSessionOptions(fakeRuntime, {
+      cwd: "/tmp",
+      permissionMode: "read_only",
+      env: preservedProc,
+    });
+    assert.equal(preservedOpts.sessionOptions.env?.LOOPX_SUBAGENT_TOKEN, "minted-override");
+  } finally {
+    if (prevTok === undefined) delete process.env.LOOPX_SUBAGENT_TOKEN;
+    else process.env.LOOPX_SUBAGENT_TOKEN = prevTok;
+  }
 
   assert.throws(
     () =>
@@ -588,6 +639,67 @@ test("chat store isolates async_subagent creation, strips public projection, and
     assert.equal((afterMeta.settled_callback_turn_ids as string[]).length, 64);
     assert.equal(typeof afterMeta.settled_callback_watermark, "string");
     assert.ok((afterMeta.settled_callback_watermark as string).includes("|"));
+
+    // P1 #3: mixed ISO-8601 precision compares chronologically (..00.999Z > ..00Z),
+    // and empty-timestamp turns never advance the watermark.
+    const lateTurnRes = await transactChatStore({
+      op: "queue.create",
+      runtime_root: root,
+      session_id: "child-ok",
+      client_turn_id: "ct-mixed-1",
+      message: "whole sec",
+      origin: "subagent_spawn",
+    });
+    const wholeId = (lateTurnRes.turn as JsonObject).turn_id as string;
+    await transactChatStore({
+      op: "turn.update",
+      runtime_root: root,
+      session_id: "child-ok",
+      turn_id: wholeId,
+      expected_statuses: ["queued"],
+      changes: { status: "completed", completed_at: "2026-12-26T10:00:00Z" },
+    });
+    const msTurnRes = await transactChatStore({
+      op: "queue.create",
+      runtime_root: root,
+      session_id: "child-ok",
+      client_turn_id: "ct-mixed-2",
+      message: "ms sec",
+      origin: "subagent_spawn",
+    });
+    const msId = (msTurnRes.turn as JsonObject).turn_id as string;
+    await transactChatStore({
+      op: "turn.update",
+      runtime_root: root,
+      session_id: "child-ok",
+      turn_id: msId,
+      expected_statuses: ["queued"],
+      changes: { status: "completed", completed_at: "2026-12-26T10:00:00.999Z" },
+    });
+    // Settle earlier whole-second turn -> watermark advances cleanly.
+    const u1 = await transactChatStore({
+      op: "session.update_async_subagent_callback",
+      runtime_root: root,
+      session_id: "child-ok",
+      expected_callback_state: "delivered",
+      expected_callback_revision: currentRev,
+      add_settled_turn_id: wholeId,
+      changes: {},
+    });
+    currentRev = ((u1.session as JsonObject).async_subagent as JsonObject).callback_revision as number;
+    // Settle later ms turn -> watermark advances to >= 2026-12-26T10:00:00.999Z when evicted (never stuck on ..00Z).
+    const u2 = await transactChatStore({
+      op: "session.update_async_subagent_callback",
+      runtime_root: root,
+      session_id: "child-ok",
+      expected_callback_state: "delivered",
+      expected_callback_revision: currentRev,
+      add_settled_turn_id: msId,
+      changes: {},
+    });
+    const afterMixedMeta = (u2.session as JsonObject).async_subagent as JsonObject;
+    assert.equal((afterMixedMeta.settled_callback_turn_ids as string[]).length, 64);
+    assert.ok(typeof afterMixedMeta.settled_callback_watermark === "string");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

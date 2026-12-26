@@ -1077,12 +1077,27 @@ export class OarSessionHub {
           : await this.resolveRuntime(params.runtimeId, params.clientEnvironment);
       openSignal.throwIfAborted();
       const snapshot = params.workbenchEnvironment ? params.env : params.clientEnvironment;
+      // Python _client_environment strips ambient LOOPX_SUBAGENT_TOKEN when
+      // client_environment is None and only includes it when Core minted one.
+      // Promote an explicit token into overrides so oarProcessEnvironment keeps it.
+      const explicitSubagentToken =
+        typeof params.env?.LOOPX_SUBAGENT_TOKEN === "string" && params.env.LOOPX_SUBAGENT_TOKEN.trim().length > 0
+          ? params.env.LOOPX_SUBAGENT_TOKEN.trim()
+          : !params.workbenchEnvironment &&
+              typeof params.clientEnvironment?.LOOPX_SUBAGENT_TOKEN === "string" &&
+              params.clientEnvironment.LOOPX_SUBAGENT_TOKEN.trim().length > 0
+            ? params.clientEnvironment.LOOPX_SUBAGENT_TOKEN.trim()
+            : undefined;
+      const effectiveOverrides =
+        explicitSubagentToken !== undefined
+          ? { ...(params.env ?? {}), LOOPX_SUBAGENT_TOKEN: explicitSubagentToken }
+          : params.env;
       const processEnv = runtime.execution === "process"
         ? snapshot
-          ? oarProcessEnvironment(snapshot, params.env)
-          : { ...(params.env ?? {}), ...oarSecretDenyOverlay(params.env) }
+          ? oarProcessEnvironment(snapshot, effectiveOverrides)
+          : { ...(effectiveOverrides ?? {}), ...oarSecretDenyOverlay(effectiveOverrides) }
         : undefined;
-      const sessionEnv = processEnv ?? (params.env ? { ...params.env, ...oarSecretDenyOverlay(params.env) } : undefined);
+      const sessionEnv = processEnv ?? (effectiveOverrides ? { ...effectiveOverrides, ...oarSecretDenyOverlay(effectiveOverrides) } : undefined);
       const installation = await resolveRuntimeInstallation(runtime, params.executablePath, processEnv);
       openSignal.throwIfAborted();
 

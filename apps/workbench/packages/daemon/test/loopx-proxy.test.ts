@@ -458,6 +458,34 @@ test('async subagent reads forward openly while spawn and cancel require local o
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
     })).status, 200);
+
+    // P2 #5: empty-string env var falls through to LOOCHAT_LOOPX_RUNTIME_ROOT / LOOPX_RUNTIME_ROOT.
+    process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT = '';
+    process.env.LOOCHAT_LOOPX_RUNTIME_ROOT = '   ';
+    process.env.LOOPX_RUNTIME_ROOT = runtimeDir;
+    assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })).status, 200);
+    delete process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT;
+    delete process.env.LOOCHAT_LOOPX_RUNTIME_ROOT;
+    delete process.env.LOOPX_RUNTIME_ROOT;
+
+    // P2 #5: non-global registry filename ignores dirname(registry) and falls back to HOME/.loopx.
+    const decDir = mkdtempSync(join(tmpdir(), 'lx-subagent-nonglobal-'));
+    try {
+      process.env.LOOPX_REGISTRY = join(decDir, 'registry.json');
+      process.env.HOME = fakeHome;
+      assert.equal((await fetch(`${base}/api/loopx/api/chat/sessions/p1/subagents/c1/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })).status, 200);
+    } finally {
+      delete process.env.LOOPX_REGISTRY;
+      rmSync(decDir, { recursive: true, force: true });
+    }
   } finally {
     if (savedWb === undefined) delete process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT; else process.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT = savedWb;
     if (savedLegacy === undefined) delete process.env.LOOCHAT_LOOPX_RUNTIME_ROOT; else process.env.LOOCHAT_LOOPX_RUNTIME_ROOT = savedLegacy;

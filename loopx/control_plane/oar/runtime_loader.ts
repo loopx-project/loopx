@@ -369,7 +369,6 @@ const STRIPPED_OAR_SECRET_KEYS = new Set<string>([
   "CALLI_HUB_TOKEN",
   "LOOCHAT_TOKEN",
   "CALLI_TOKEN",
-  "LOOPX_SUBAGENT_TOKEN",
 ]);
 const STRIPPED_OAR_SECRET_PREFIXES = [
   "LOOPX_WORKBENCH_OAR_CORE_",
@@ -409,12 +408,29 @@ export function oarSecretDenyOverlay(
   return denied;
 }
 
-/** OAR overlays child environments on the host. Mask keys missing from the caller's snapshot. */
+/** OAR overlays child environments on the host. Mask keys missing from the caller's snapshot and strip ambient LOOPX_SUBAGENT_TOKEN unless explicitly provided in overrides. */
 export function oarProcessEnvironment(snapshot: OarEnvironment, overrides?: OarEnvironment): OarEnvironment {
+  const hasExplicitSubagentToken = Boolean(
+    overrides &&
+      typeof overrides.LOOPX_SUBAGENT_TOKEN === "string" &&
+      overrides.LOOPX_SUBAGENT_TOKEN.trim().length > 0,
+  );
+  const subagentOverlay: Record<string, null> = {};
+  if (!hasExplicitSubagentToken) {
+    for (const source of [process.env, snapshot, overrides]) {
+      if (!source) continue;
+      for (const key of Object.keys(source)) {
+        if (key.toUpperCase() === "LOOPX_SUBAGENT_TOKEN") {
+          subagentOverlay[key] = null;
+        }
+      }
+    }
+  }
   return {
     ...Object.fromEntries(Object.keys(process.env).map((key) => [key, null])),
     ...snapshot,
     ...overrides,
+    ...subagentOverlay,
     ...oarSecretDenyOverlay(snapshot, overrides),
   };
 }

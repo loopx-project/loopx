@@ -154,16 +154,27 @@ function requireNonNegativeInt(value: unknown, label: string): number {
   return value;
 }
 
+function sliceUtf16Safe(value: string, maxUnits: number): string {
+  if (maxUnits <= 0) return "";
+  if (value.length <= maxUnits) return value;
+  let end = maxUnits;
+  const last = value.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function sanitizeLineText(value: string, maxLen: number): string {
   const cleaned = value.replace(/[\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
   if (cleaned.length <= maxLen) return cleaned;
-  return `${cleaned.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  return `${sliceUtf16Safe(cleaned, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
 function sanitizeBoundedText(value: string, maxLen: number): string {
   const cleaned = value.replace(/\x00/g, "").replace(/\r\n/g, "\n").trim();
   if (cleaned.length <= maxLen) return cleaned;
-  return `${cleaned.slice(0, Math.max(0, maxLen - 14)).trimEnd()}\n…[truncated]`;
+  return `${sliceUtf16Safe(cleaned, Math.max(0, maxLen - 14)).trimEnd()}\n…[truncated]`;
 }
 
 function normalizeCallbackMode(value: unknown): AsyncSubagentCallbackMode {
@@ -750,7 +761,7 @@ export function evaluateAsyncSubagentCallbackPlan(params: JsonObject): AsyncSuba
           ? "(timed out before producing a summary)"
           : "(failed before producing a summary)";
 
-  const message = `${header}\n${summary}`.slice(0, ASYNC_SUBAGENT_MAX_MESSAGE_CHARS);
+  const message = sliceUtf16Safe(`${header}\n${summary}`, ASYNC_SUBAGENT_MAX_MESSAGE_CHARS);
   const callbackId = `subagent_cb_${childSessionId}_${childTurnId}`;
   return {
     action: "deliver",
