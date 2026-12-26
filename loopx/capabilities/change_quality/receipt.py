@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ...history import validate_goal_id_path_segment
 from ...file_lock import exclusive_file_lock
-from ...registry import read_json, registry_goals
+from ...registry import registry_goals
 from ...control_plane.projects.registry_codec import load_registry
+from .change_quality_regular_file_io import (
+    atomic_write_regular_bytes,
+    lstat_regular_file,
+    path_exists_or_symlink,
+    read_regular_bytes,
+    read_regular_json,
+    reject_symlink_or_non_regular_if_exists,
+)
 from .context import build_change_quality_repository_context
 from .policy import change_quality_goal_policy
 from .result import (
@@ -133,34 +139,35 @@ def _receipt_path(
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
+    atomic_write_regular_bytes(
+        path,
+        payload,
+        mode=0o600,
+        reject_existing_symlink=True,
+        reject_existing_hardlinks=True,
+        fsync_directory=True,
     )
-    temporary_path = Path(temporary)
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
 
 
 def _write_receipt(path: Path, receipt: dict[str, Any]) -> Path | None:
     # Keep original failures (including malformed bytes) before replacing the
     # current-scope read pointer. Concurrent writers archive under one lock.
     with exclusive_file_lock(path):
-        previous = path.read_bytes() if path.exists() else None
+        previous = (
+            read_regular_bytes(path, reject_hardlinks=True)
+            if path_exists_or_symlink(path)
+            else None
+        )
         history = None
         if previous is not None:
             history = path.parent / "history" / (
                 f"{path.stem}-{hashlib.sha256(previous).hexdigest()}.json"
             )
-            if not history.exists():
+            if path_exists_or_symlink(history):
+                reject_symlink_or_non_regular_if_exists(
+                    history, reject_hardlinks=True
+                )
+            else:
                 _atomic_write_bytes(history, previous)
         content = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         _atomic_write_bytes(path, content)
@@ -292,7 +299,7 @@ def record_change_quality_receipt(
         changed_files=list(scope["changed_files"]),
     )
     result = normalize_change_quality_result(
-        json.loads(result_path.expanduser().read_text(encoding="utf-8")),
+        read_regular_json(result_path.expanduser(), reject_hardlinks=False),
         expected_fingerprint=str(scope["scope_fingerprint"]),
         safe_fix_allowed=bool(policy["safe_fix"]),
         expected_changed_files=list(scope["changed_files"]),
@@ -379,8 +386,8 @@ def _stored_receipt_is_valid(
 def _read_first_receipt(paths: list[Path]) -> dict[str, Any] | None:
     for path in paths:
         try:
-            receipt = read_json(path)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            receipt = read_regular_json(path, reject_hardlinks=True)
+        except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
             continue
         if isinstance(receipt, dict):
             return receipt
@@ -484,7 +491,7 @@ def verify_change_quality_receipt(
         repo_path=repo_path,
         changed_files=list(scope["changed_files"]),
     )
-    if path.exists():
+    if path_exists_or_symlink(path):
         receipt = _read_first_receipt([path])
     receipt_valid = _stored_receipt_is_valid(
         receipt,
@@ -497,14 +504,22 @@ def verify_change_quality_receipt(
     previous_receipt = None
     if receipt_valid:
         status = "valid"
-    elif path.exists():
+    elif path_exists_or_symlink(path):
         status = "invalid_receipt"
     else:
-        repo_receipts = sorted(
-            path.parent.glob(f"{_repo_key(repo_path)}-*.json"),
-            key=lambda candidate: candidate.stat().st_mtime,
-            reverse=True,
-        )
+        regular_candidates: list[tuple[float, Path]] = []
+        if path.parent.is_dir():
+            for candidate in path.parent.glob(f"{_repo_key(repo_path)}-*.json"):
+                info = lstat_regular_file(
+                    candidate,
+                    allow_missing=True,
+                    reject_hardlinks=True,
+                    raise_on_invalid=False,
+                )
+                if info is not None:
+                    regular_candidates.append((info.st_mtime, candidate))
+        regular_candidates.sort(key=lambda item: item[0], reverse=True)
+        repo_receipts = [candidate for _, candidate in regular_candidates]
         status = "stale_receipt" if repo_receipts else "receipt_missing"
         previous_receipt = _read_first_receipt(repo_receipts)
     strict = bool(policy["strict_receipt"])
