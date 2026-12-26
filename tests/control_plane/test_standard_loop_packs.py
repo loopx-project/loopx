@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from loopx.control_plane.domain_pack_manifest import (
     qualify_domain_pack_execution,
     validate_domain_pack_manifest,
@@ -258,3 +260,87 @@ def test_bilingual_standard_loop_pack_guides_declare_node24_and_stay_neutral() -
     assert "--live-byoc" in zh_guide
     assert "live_host_probe" in en_guide
     assert "live_host_probe" in zh_guide
+
+
+def test_standard_loop_pack_runner_rejects_hard_links_and_symlinked_parents(
+    tmp_path: Path,
+) -> None:
+    valid_manifest = PACKS_ROOT / "issue-fix" / "manifest.json"
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    copied = real_dir / "manifest.json"
+    copied.write_text(valid_manifest.read_text(encoding="utf-8"), encoding="utf-8")
+
+    hard_link = tmp_path / "manifest-hardlink.json"
+    os.link(copied, hard_link)
+    hl_proc = subprocess.run(
+        [sys.executable, str(RUNNER), "--manifest", str(hard_link), "--format", "json"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert hl_proc.returncode == 1
+    hl_payload = json.loads(hl_proc.stdout)
+    assert hl_payload["ok"] is False
+    assert hl_payload["packs"][0]["stage"] == "manifest_read"
+    assert "hard link" in hl_payload["packs"][0]["error"].lower()
+
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh_manifest = fresh_dir / "manifest.json"
+    fresh_manifest.write_text(valid_manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    link_dir = tmp_path / "symlink-parent"
+    link_dir.symlink_to(fresh_dir)
+    sym_proc = subprocess.run(
+        [
+            sys.executable,
+            str(RUNNER),
+            "--manifest",
+            str(link_dir / "manifest.json"),
+            "--format",
+            "json",
+        ],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert sym_proc.returncode == 1
+    sym_payload = json.loads(sym_proc.stdout)
+    assert sym_payload["ok"] is False
+    assert sym_payload["packs"][0]["stage"] == "manifest_read"
+    assert "symlink" in sym_payload["packs"][0]["error"].lower()
+
+
+def test_standard_loop_pack_runner_does_not_forward_env_secrets_or_self_certify_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_standard_packs_mod", RUNNER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    captured: list[dict[str, object]] = []
+    original_qualify = mod.qualify_domain_pack_execution
+
+    def _spy_qualify(*args: object, **kwargs: object) -> dict[str, object]:
+        captured.append(dict(kwargs))
+        return original_qualify(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "qualify_domain_pack_execution", _spy_qualify)
+    monkeypatch.setenv("LOOPX_TEST_SECRET_TOKEN", "do-not-forward")
+    monkeypatch.delenv("LOOPX_BYOC_ZERO_EGRESS", raising=False)
+
+    res = mod.verify_manifest_file(
+        PACKS_ROOT / "exact-head-pr-review" / "manifest.json",
+        slug="exact-head-pr-review",
+        live_byoc=True,
+    )
+    assert res["ok"] is False
+    assert captured
+    assert "env" not in captured[-1]
+    assert "available_capabilities" not in captured[-1]

@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKS_DIR = Path(__file__).resolve().parent
 MAX_MANIFEST_BYTES = 262_144
 SMOKE_TIMEOUT_SECONDS = 120
+_OS_ROOT_SYMLINK_ALIASES = frozenset({"/tmp", "/var", "/etc"})
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -76,10 +77,24 @@ def _isolated_smoke_env(temp_home: Path) -> dict[str, str]:
     return env
 
 
+def _ensure_no_symlinked_parents(path: Path) -> None:
+    abs_path = Path(os.path.abspath(path))
+    for ancestor in abs_path.parents:
+        if ancestor == ancestor.parent:
+            break
+        if ancestor.is_symlink():
+            if len(ancestor.parts) == 2 and ancestor.as_posix() in _OS_ROOT_SYMLINK_ALIASES:
+                continue
+            raise ValueError("manifest parent must not traverse a symlink")
+        if ancestor.exists() and not ancestor.is_dir():
+            raise ValueError("manifest parent exists and is not a directory")
+
+
 def _load_manifest_regular_file(
     path: Path, *, max_bytes: int = MAX_MANIFEST_BYTES
 ) -> dict[str, Any]:
-    """Read a manifest JSON object fail-closed (no symlinks, FIFOs, or oversized files)."""
+    """Read a manifest JSON object fail-closed (no symlinks, hard links, FIFOs, or oversized files)."""
+    _ensure_no_symlinked_parents(path)
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -95,6 +110,8 @@ def _load_manifest_regular_file(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("manifest path must be a regular file")
+        if st.st_nlink > 1:
+            raise ValueError("manifest path must not be a hard link")
         if st.st_size > max_bytes:
             raise ValueError(
                 f"manifest file exceeds the {max_bytes}-byte size ceiling"
@@ -156,7 +173,6 @@ def verify_manifest_file(
         }
 
     manifest = validation["manifest"]
-    capability_ids = [cap["capability_id"] for cap in manifest["capabilities"]]
     if check_repo_entrypoints:
         missing_entrypoints = [
             cap["entrypoint"]
@@ -172,12 +188,11 @@ def verify_manifest_file(
                 "missing_entrypoints": missing_entrypoints,
             }
 
+    # Never forward arbitrary os.environ secrets or self-certify manifest capabilities.
     if live_byoc:
         qualification = qualify_domain_pack_execution(
             raw_manifest,
-            env=dict(os.environ),
             mounted_verify_tree_packs=[],
-            available_capabilities=capability_ids,
         )
     else:
         qualification = qualify_domain_pack_execution(
@@ -189,7 +204,6 @@ def verify_manifest_file(
                 "telemetry_suppressed": True,
             },
             mounted_verify_tree_packs=[],
-            available_capabilities=capability_ids,
         )
     if not qualification.get("qualified"):
         return {
