@@ -17,7 +17,7 @@ import zlib
 import pytest
 
 from loopx.chat.runtime import ChatRuntimeController
-from loopx.chat.attachments import CHAT_TURN_MAX_BODY_BYTES
+from loopx.chat.attachments import CHAT_IMAGE_MAX_COUNT, CHAT_TURN_MAX_BODY_BYTES
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.chat.store import ChatSessionStore
 
@@ -165,7 +165,7 @@ def test_http_screenshot_reaches_codex_once_and_survives_readback(image_conversa
         {
             "message": "Inspect",
             "client_turn_id": "count",
-            "attachments": [screenshot_attachment()] * 5,
+            "attachments": [screenshot_attachment()] * (CHAT_IMAGE_MAX_COUNT + 1),
         },
         {
             "message": "Inspect",
