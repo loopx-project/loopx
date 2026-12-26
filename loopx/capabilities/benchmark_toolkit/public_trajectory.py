@@ -7,6 +7,7 @@ runner, whose compact receipt already contains the lifecycle counters needed her
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -273,6 +274,64 @@ def _join_codes(value: object) -> str:
     return ", ".join(str(item) for item in _as_list(value)) or "none"
 
 
+_ACTIVE_CLOCK_OVERHEAD_KEYS = (
+    "active_compute_ms",
+    "excluded_non_active_ms",
+    "control_plane_wall_overhead_ratio",
+    "control_plane_context_overhead_ratio",
+    "control_plane_tool_overhead_ratio",
+)
+_EIGHT_HOURS_MS = 28_800_000
+_CONTROL_PLANE_OVERHEAD_MAX_RATIO = 0.05
+
+
+def _as_non_neg_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) and parsed >= 0.0 else None
+
+
+def _active_clock_and_overhead_rows(runs: Sequence[object]) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for raw_row in runs:
+        if not isinstance(raw_row, Mapping):
+            continue
+        row = _as_map(raw_row)
+        effort = _as_map(row.get("effort"))
+        if not any(effort.get(key) is not None for key in _ACTIVE_CLOCK_OVERHEAD_KEYS):
+            continue
+        active_ms = _as_non_neg_number(effort.get("active_compute_ms"))
+        excluded_ms = _as_non_neg_number(effort.get("excluded_non_active_ms"))
+        wall_r = _as_non_neg_number(effort.get("control_plane_wall_overhead_ratio"))
+        ctx_r = _as_non_neg_number(effort.get("control_plane_context_overhead_ratio"))
+        tool_r = _as_non_neg_number(effort.get("control_plane_tool_overhead_ratio"))
+        ratios = [r for r in (wall_r, ctx_r, tool_r) if r is not None]
+        if not ratios:
+            cp_gate = "n/a"
+        elif max(ratios) >= _CONTROL_PLANE_OVERHEAD_MAX_RATIO:
+            cp_gate = "fail"
+        elif len(ratios) < 3:
+            cp_gate = "incomplete"
+        else:
+            cp_gate = "pass"
+        rows.append(
+            [
+                str(row.get("case_id")),
+                str(row.get("arm_role")),
+                str(row.get("arm_id")),
+                "n/a" if active_ms is None else f"{active_ms / 3_600_000:.2f}h",
+                "n/a" if excluded_ms is None else f"{excluded_ms / 3_600_000:.2f}h",
+                "n/a" if active_ms is None else ("pass" if active_ms >= _EIGHT_HOURS_MS else "fail"),
+                "n/a" if wall_r is None else f"{wall_r * 100:.2f}%",
+                "n/a" if ctx_r is None else f"{ctx_r * 100:.2f}%",
+                "n/a" if tool_r is None else f"{tool_r * 100:.2f}%",
+                cp_gate,
+            ]
+        )
+    return rows
+
+
 def _render_table_section(
     title: str,
     headers: Sequence[str],
@@ -355,6 +414,20 @@ def render_benchmark_experiment_board_markdown(payload: PayloadView) -> str:
         )
     )
 
+    active_clock_rows = _active_clock_and_overhead_rows(_as_list(payload.get("runs")))
+    if active_clock_rows:
+        lines.extend(
+            _render_table_section(
+                "Active-Clock & Control-Plane Overhead",
+                [
+                    "Case", "Role", "Arm", "Active (h)", "Excluded (h)",
+                    "8h Gate", "CP Wall", "CP Context", "CP Tool", "CP <5%",
+                ],
+                ["---", "---", "---", "---:", "---:", "---", "---:", "---:", "---:", "---"],
+                active_clock_rows,
+            )
+        )
+
     comparison_rows: list[list[str]] = []
     for raw_item in _as_list(payload.get("comparisons")):
         if not isinstance(raw_item, Mapping):
@@ -402,10 +475,16 @@ def render_benchmark_experiment_board_markdown(payload: PayloadView) -> str:
         interaction_value: object = "n/a"
         if isinstance(primary, Mapping):
             rate = primary.get("difference_in_differences_rate")
-            if isinstance(rate, (int, float)) and not isinstance(rate, bool):
-                interaction_value = f"{rate * 100:g} pp"
+            if isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)):
+                interaction_value = f"{float(rate) * 100:g} pp"
             else:
-                interaction_value = primary.get("difference_in_differences", "n/a")
+                raw_did = primary.get("difference_in_differences")
+                if isinstance(raw_did, (int, float)) and not isinstance(raw_did, bool):
+                    interaction_value = raw_did if math.isfinite(float(raw_did)) else "n/a"
+                elif raw_did is None:
+                    interaction_value = "n/a"
+                else:
+                    interaction_value = raw_did
         contrast_rows.append(
             [
                 str(item.get("case_id")),
