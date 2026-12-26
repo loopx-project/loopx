@@ -3,12 +3,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, openSync, closeSync, writeFileSync, lstatSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, closeSync, lstatSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
-import { WorkbenchAutostart, privateWrite } from './workbench_autostart.ts';
+import { WorkbenchAutostart, createExclusiveRegularFile, openRegularAppendLog, pathPresent, privateWrite, readRegularTextFile } from './workbench_autostart.ts';
 import { isSupportedNodeVersion } from './node_version.ts';
 
 export type Options = { action: 'start' | 'status' | 'stop'; stateDir?: string; appDir?: string;
@@ -78,9 +78,9 @@ async function probeCoreHealth(baseUrl: string): Promise<boolean> {
 
 function readCoreRecord(state: string): CoreRecord | null {
   const file = join(state, 'core.json');
-  if (!existsSync(file)) return null;
+  if (!pathPresent(file)) return null;
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<CoreRecord>;
+    const raw = JSON.parse(readRegularTextFile(file)) as Partial<CoreRecord>;
     if (
       raw.managed === true &&
       typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 1 &&
@@ -127,15 +127,15 @@ function configuredCoreUrl(state: string, options: Options): string {
   if (record) return new URL(record.url).origin;
   const savedPath = join(state, 'launch.json');
   let envPath = options.envFile ? resolve(options.envFile) : join(state, '.env');
-  if (!options.envFile && existsSync(savedPath)) {
+  if (!options.envFile && pathPresent(savedPath)) {
     try {
-      const saved = JSON.parse(readFileSync(savedPath, 'utf8')) as Partial<Options>;
+      const saved = JSON.parse(readRegularTextFile(savedPath)) as Partial<Options>;
       if (saved.envFile) envPath = resolve(saved.envFile);
     } catch { /* ignore unreadable launch.json during read-only probe */ }
   }
-  if (existsSync(envPath)) {
+  if (pathPresent(envPath)) {
     try {
-      const cfg = parseEnv(readFileSync(envPath, 'utf8'));
+      const cfg = parseEnv(readRegularTextFile(envPath));
       const raw = cfg.LOOPX_WORKBENCH_LOOPX_CORE_URL || cfg.LOOCHAT_LOOPX_CORE_URL || cfg.CALLI_LOOPX_CORE_URL;
       if (raw) return new URL(raw).origin;
     } catch { /* ignore */ }
@@ -245,7 +245,7 @@ async function ensureManagedCore(
   else delete coreEnv.LOOPX_REGISTRY;
   for (const key of OAR_HOST_ENV_KEYS) coreEnv[key] = launch.oarHostEnv[key];
   const coreLog = join(state, 'core.log');
-  const fd = openSync(coreLog, 'a', 0o600);
+  const fd = openRegularAppendLog(coreLog);
   let child: ReturnType<typeof spawn>;
   try {
     child = spawn(options.pythonExecutable || 'python3', args, {
@@ -507,9 +507,9 @@ function projectDirectory(path: string): string {
 
 function readSavedLaunch(state: string): SavedLaunch {
   const savedPath = join(state, 'launch.json');
-  if (!existsSync(savedPath)) return {};
+  if (!pathPresent(savedPath)) return {};
   try {
-    const parsed = JSON.parse(readFileSync(savedPath, 'utf8'));
+    const parsed = JSON.parse(readRegularTextFile(savedPath));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as SavedLaunch : {};
   } catch {
     return {};
@@ -522,11 +522,11 @@ export async function prepareLaunch(state: string, options: Options, initialize 
   const oarHostEnv = oarHostEnvironment(options.oarHostEnv ?? process.env);
   const entry = await builtEntry(app, options.sourceRoot, oarHostEnv);
   const envFile = resolve(options.envFile || saved.envFile || join(state, '.env'));
-  if (!existsSync(envFile)) {
+  if (!pathPresent(envFile)) {
     if (!initialize || options.envFile) throw new Error('The selected Workbench environment file does not exist.');
-    writeFileSync(envFile, `LOOPX_WORKBENCH_TOKEN=${randomBytes(24).toString('hex')}\n`, { mode: 0o600, flag: 'wx' });
+    createExclusiveRegularFile(envFile, `LOOPX_WORKBENCH_TOKEN=${randomBytes(24).toString('hex')}\n`);
   }
-  const config = parseEnv(readFileSync(envFile, 'utf8'));
+  const config = parseEnv(readRegularTextFile(envFile));
   const { adoptLegacyEnv } = await import(pathToFileURL(join(app, 'packages/daemon/dist/config.js')).href);
   adoptLegacyEnv(config);
   const port = options.port ?? Number(process.env.WORKBENCH_PORT || saved.port || config.LOOPX_WORKBENCH_PORT || config.LOOCHAT_PORT || 8796);
@@ -633,7 +633,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
       throw new Error('An independently managed Workbench uses this state. Use its original launcher/service; it has not been stopped or replaced.');
   };
   const current = await observed();
-  if (!current && options.action !== 'start' && existsSync(join(state, 'lifecycle.lock')))
+  if (!current && options.action !== 'start' && pathPresent(join(state, 'lifecycle.lock')))
     return { ok: false, state: 'unverified', state_dir: state, error: 'A startup lock exists; wait for startup or inspect daemon.log before recovering a stale lock.' };
   if (options.action === 'status') {
     if (!current) await legacy();
@@ -772,7 +772,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
     // Check configured data too, before recovery can touch live threads.
     if (await socketAlive(join(env.LOOPX_WORKBENCH_DATA_DIR!, 'coordination/calli.sock')))
       throw new Error('The selected data directory is already in use; no action taken.');
-    if (existsSync(socket)) {
+    if (pathPresent(socket)) {
       if (!lstatSync(socket).isSocket()) throw new Error('Lifecycle socket path contains a non-socket file; no action taken.');
       rmSync(socket);
     }
@@ -802,7 +802,7 @@ export async function workbench(options: Options, deps: WorkbenchDeps = {}): Pro
       }
       throw new Error('The registered service has not become ready; inspect its status and daemon.log. Registration is retained for recovery.');
     }
-    const fd = openSync(log, 'a', 0o600);
+    const fd = openRegularAppendLog(log);
     try {
       child = spawn(process.execPath, [entry], { cwd: join(app, 'packages/daemon'), env,
         detached: true, stdio: ['ignore', fd, fd] });

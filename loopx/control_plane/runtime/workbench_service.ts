@@ -1,9 +1,10 @@
 /** Foreground native-service worker. The OS, not this process, owns restarting. */
 import { spawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { localCoreUrl, oarHostEnvironment, prepareLaunch, socketAlive, type Options } from './workbench.ts';
+import { appendRegularLog, openRegularAppendLog, readRegularTextFile } from './workbench_autostart.ts';
 
 // Resolve the Core source root and OAR host environment directly in Node — no
 // Python bridge probe is needed now that Workbench connects directly to
@@ -37,7 +38,7 @@ function serviceCore(saved: Partial<Options>) {
 const state = process.argv[2];
 try {
   if (!state) throw new Error('Workbench service requires its state directory.');
-  const saved = JSON.parse(readFileSync(join(state, 'launch.json'), 'utf8')) as Partial<Options>;
+  const saved = JSON.parse(readRegularTextFile(join(state, 'launch.json'))) as Partial<Options>;
   const launch = await prepareLaunch(state, { ...serviceCore(saved), action: 'start', appDir: saved.appDir,
     envFile: saved.envFile, port: saved.port });
   // Both legacy and current native jobs already pin the service executable in their registered argv.
@@ -48,7 +49,7 @@ try {
   }
   if (await socketAlive(join(state, 'daemon.sock')) || await socketAlive(join(launch.env.LOOPX_WORKBENCH_DATA_DIR!, 'coordination/calli.sock')))
     throw new Error('Another daemon already uses this state; no process was stopped.');
-  const fd = openSync(join(state, 'daemon.log'), 'a', 0o600);
+  const fd = openRegularAppendLog(join(state, 'daemon.log'));
   const child = spawn(process.execPath, [launch.entry], { cwd: join(launch.app, 'packages/daemon'),
     env: launch.env, stdio: ['ignore', fd, fd] });
   closeSync(fd);
@@ -60,7 +61,7 @@ try {
   });
 } catch (error) {
   const message = `Workbench service: ${(error as Error).message}\n`;
-  if (state) { try { appendFileSync(join(state, 'daemon.log'), message, { mode: 0o600 }); } catch { /* Native manager still retains stderr. */ } }
+  if (state) { try { appendRegularLog(join(state, 'daemon.log'), message); } catch { /* Native manager still retains stderr. */ } }
   console.error(message.trim());
   process.exitCode = 1;
 }

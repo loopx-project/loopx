@@ -285,14 +285,16 @@ def test_latest_promotion_readiness_degrades_on_mid_stream_oserror(
             except StopIteration as exc:
                 raise OSError("simulated mid-stream read interruption") from exc
 
-    real_open = Path.open
+    from loopx.control_plane.runtime import promotion_readiness as readiness
 
-    def _patched_open(self: Path, *args, **kwargs):
-        if self == runtime_index:
+    real_open = readiness.open_regular_binary_read
+
+    def _patched_open(path: Path, *args, **kwargs):
+        if path == runtime_index:
             return _InterruptingRuntimeReader()
-        return real_open(self, *args, **kwargs)
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", _patched_open)
+    monkeypatch.setattr(readiness, "open_regular_binary_read", _patched_open)
 
     result = latest_promotion_readiness_event(tmp_path)
     assert result["available"] is True

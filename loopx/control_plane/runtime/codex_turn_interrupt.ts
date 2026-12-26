@@ -11,7 +11,8 @@
  *
  * Message content, local paths, and thread identifiers are never returned.
  */
-import {open, realpath} from "node:fs/promises";
+import {constants as fsConstants} from "node:fs";
+import {lstat, open, realpath} from "node:fs/promises";
 import {isAbsolute, relative} from "node:path";
 
 export type CodexHeartbeatInterruptObservation =
@@ -175,9 +176,17 @@ export async function readCodexHeartbeatInterruptObservation(
     ) {
       return unavailable("source_outside_home");
     }
-    const file = await open(source, "r");
+    const leaf = await lstat(path);
+    if (leaf.isSymbolicLink()) return unavailable("host_record_unavailable");
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    const file = await open(source, openFlags);
     try {
       const start = await file.stat();
+      if (!start.isFile()) return unavailable("host_record_unavailable");
+      const entry = await lstat(source);
+      if (entry.isSymbolicLink() || !entry.isFile() || entry.dev !== start.dev || entry.ino !== start.ino) {
+        return unavailable("host_record_unavailable");
+      }
       const header = Buffer.alloc(Math.min(start.size, MAX_HEADER_BYTES));
       const read = await file.read(header, 0, header.length, 0);
       const opening = header.subarray(0, read.bytesRead);

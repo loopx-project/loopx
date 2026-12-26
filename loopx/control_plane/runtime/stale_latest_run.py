@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .runtime_regular_file_io import path_present, read_regular_text
+
+_MAX_ACTIVE_STATE_BYTES = 16 * 1024 * 1024
+
 
 PathResolver = Callable[[Any, dict[str, Any]], Optional[Path]]
 FrontmatterParser = Callable[[str], dict[str, str]]
@@ -98,11 +102,11 @@ def stale_latest_run_projection_warning(
     if not isinstance(goal, dict) or not goal.get("registry_member") or not isinstance(current_run, dict):
         return None
     state_path = resolve_goal_local_path(goal.get("state_file"), goal)
-    if state_path is None or not state_path.exists():
+    if state_path is None or not path_present(state_path):
         return None
     try:
-        state_text = state_path.read_text(encoding="utf-8")
-    except OSError:
+        state_text = read_regular_text(state_path, max_bytes=_MAX_ACTIVE_STATE_BYTES)
+    except (OSError, UnicodeDecodeError):
         return None
 
     frontmatter = parse_state_frontmatter(state_text)

@@ -3,11 +3,18 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-import os
-import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from .runtime_regular_file_io import (
+    atomic_write_regular_bytes,
+    open_regular_binary_read,
+    path_present,
+    read_regular_text,
+)
+
+_MAX_STATUS_PROJECTION_CACHE_BYTES = 32 * 1024 * 1024
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "load_registry": ("...history", "load_registry"),
@@ -143,7 +150,7 @@ def cached_goal_run_index_is_current(
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
     digest = hashlib.sha256()
     try:
-        with index_path.open("rb") as stream:
+        with open_regular_binary_read(index_path) as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
     except FileNotFoundError:
@@ -219,11 +226,17 @@ def load_status_projection_cache(
     if max_age_seconds < 0:
         metadata["miss_reason"] = "disabled"
         return None, metadata
-    if not path.exists():
+    if not path_present(path):
         metadata["miss_reason"] = "missing"
         return None, metadata
     try:
-        cache_record = json.loads(path.read_text(encoding="utf-8"))
+        cache_record = json.loads(
+            read_regular_text(
+                path,
+                max_bytes=_MAX_STATUS_PROJECTION_CACHE_BYTES,
+                require_single_link=True,
+            )
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         metadata["miss_reason"] = "unreadable"
         metadata["error"] = str(exc)
@@ -291,7 +304,6 @@ def write_status_projection_cache(
         include_presentation_projections=include_presentation_projections,
     )
     path = Path(str(metadata["path"]))
-    path.parent.mkdir(parents=True, exist_ok=True)
     stored_payload = dict(payload)
     stored_payload.pop("projection_cache", None)
     record = {
@@ -299,18 +311,10 @@ def write_status_projection_cache(
         "generated_at": now_utc_iso(),
         "payload": stored_payload,
     }
-    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    try:
-        temp_path.write_text(
-            json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        temp_path.replace(path)
-    finally:
-        try:
-            temp_path.unlink()
-        except FileNotFoundError:
-            pass
+    encoded = (
+        json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    atomic_write_regular_bytes(path, encoded, mode=0o600, require_single_link=True)
     metadata.update(
         {
             "hit": False,

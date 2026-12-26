@@ -40,7 +40,9 @@ def next_run_artifact_paths(
             suffix,
             index,
         )
-        if not candidate.exists() and not markdown_candidate.exists():
+        if not _markdown_name_occupied(candidate) and not _markdown_name_occupied(
+            markdown_candidate
+        ):
             return candidate, markdown_candidate
         index += 1
 
@@ -137,14 +139,21 @@ def reserve_run_artifact_paths(
             suffix,
             index,
         )
-        if _markdown_name_occupied(markdown_candidate):
+        if _markdown_name_occupied(candidate) or _markdown_name_occupied(
+            markdown_candidate
+        ):
             index += 1
             continue
         try:
-            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            index += 1
-            continue
+            fd = os.open(
+                candidate,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except (FileExistsError, OSError) as exc:
+            if isinstance(exc, FileExistsError) or exc.errno in (errno.EEXIST, errno.ELOOP):
+                index += 1
+                continue
+            raise
         else:
             os.close(fd)
             return candidate, markdown_candidate

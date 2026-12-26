@@ -1,7 +1,7 @@
 /** User-login service registration for one Workbench state directory. */
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,11 +26,123 @@ const validateText = (text: unknown): string => {
   if (typeof text !== 'string' || !text || /[\0\r\n]/.test(text)) throw new Error('Invalid service path or environment value.');
   return text;
 };
+const MAX_WORKBENCH_TEXT_BYTES = 1024 * 1024;
+
+export function pathPresent(file: string): boolean {
+  try {
+    lstatSync(file);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw error;
+  }
+}
+
+function rejectUnsafeTarget(file: string): void {
+  let entry;
+  try {
+    entry = lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (entry.isSymbolicLink()) throw new Error(`Refusing symlink path: ${file}`);
+  if (!entry.isFile()) throw new Error(`Refusing non-regular file path: ${file}`);
+  if (entry.nlink > 1) throw new Error(`Refusing hard-linked file path: ${file}`);
+}
+
+function verifyOpenedRegularFile(file: string, fd: number, requireSingleLink = true): { size: number } {
+  const opened = fstatSync(fd);
+  const entry = lstatSync(file);
+  if (entry.isSymbolicLink()) throw new Error(`Refusing symlink path: ${file}`);
+  if (!opened.isFile() || !entry.isFile()) throw new Error(`Refusing non-regular file path: ${file}`);
+  if (opened.dev !== entry.dev || opened.ino !== entry.ino) throw new Error(`File changed while opening: ${file}`);
+  if (requireSingleLink && (opened.nlink !== 1 || entry.nlink !== 1)) {
+    throw new Error(`Refusing hard-linked file path: ${file}`);
+  }
+  return { size: opened.size };
+}
+
+function writeAllSync(fd: number, payload: Buffer): void {
+  let offset = 0;
+  while (offset < payload.length) {
+    const written = writeSync(fd, payload, offset, payload.length - offset);
+    if (written <= 0) throw new Error('Short write while persisting runtime file.');
+    offset += written;
+  }
+}
+
+export function readRegularTextFile(file: string, maxBytes = MAX_WORKBENCH_TEXT_BYTES): string {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(file, flags);
+  try {
+    const { size } = verifyOpenedRegularFile(file, fd, true);
+    if (size > maxBytes) throw new Error(`Runtime file exceeds maximum size (${maxBytes} bytes): ${file}`);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(Math.min(65536, Math.max(1, maxBytes + 1)));
+    while (true) {
+      const read = readSync(fd, buffer, 0, buffer.length, null);
+      if (read <= 0) break;
+      total += read;
+      if (total > maxBytes) throw new Error(`Runtime file exceeds maximum size (${maxBytes} bytes): ${file}`);
+      chunks.push(Buffer.from(buffer.subarray(0, read)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function createExclusiveRegularFile(file: string, content: string): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  if (pathPresent(file)) throw new Error(`Refusing to overwrite existing path: ${file}`);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = openSync(file, flags, 0o600);
+  try {
+    verifyOpenedRegularFile(file, fd, true);
+    writeAllSync(fd, Buffer.from(content, 'utf8'));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function openRegularAppendLog(file: string): number {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  rejectUnsafeTarget(file);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND
+    | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(file, flags, 0o600);
+  try {
+    verifyOpenedRegularFile(file, fd, true);
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+export function appendRegularLog(file: string, content: string): void {
+  const fd = openRegularAppendLog(file);
+  try {
+    writeAllSync(fd, Buffer.from(content, 'utf8'));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function privateWrite(file: string, content: string): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  rejectUnsafeTarget(file);
   const temporary = `${file}.${randomUUID()}.tmp`;
-  try { writeFileSync(temporary, content, { mode: 0o600, flag: 'wx' }); renameSync(temporary, file); }
-  finally { rmSync(temporary, { force: true }); }
+  try {
+    createExclusiveRegularFile(temporary, content);
+    rejectUnsafeTarget(file);
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
 export function servicePlan(state: string, options: { platform?: string; arch?: string; home?: string; configHome?: string;
@@ -91,7 +203,7 @@ export class WorkbenchAutostart {
     this.state = state; this.options = options; this.execute = options.run ?? run; this.uid = options.uid ?? process.getuid!();
   }
   private recordFile() { return join(this.state, 'autostart.json'); }
-  registered() { return existsSync(this.recordFile()); }
+  registered() { return pathPresent(this.recordFile()); }
   plan(host?: string) { return servicePlan(this.state, { ...this.options, host }); }
   private target(plan: ServicePlan) { return `gui/${this.uid}/${plan.label}`; }
   private async checked(command: string, args: string[]) {
@@ -104,7 +216,7 @@ export class WorkbenchAutostart {
     if (this.registered()) {
       const state = await this.inspect(); if (state.error) throw new Error(state.error);
     }
-    else if (existsSync(plan.file)) throw new Error('An unowned native service file already exists; no service changed.');
+    else if (pathPresent(plan.file)) throw new Error('An unowned native service file already exists; no service changed.');
     await this.checked(plan.platform === 'darwin' ? 'launchctl' : 'systemctl', plan.platform === 'darwin'
       ? ['print', `gui/${this.uid}`] : ['--user', 'show', '--property=Version', '--value']);
     if (plan.platform === 'linux') {
@@ -122,7 +234,7 @@ export class WorkbenchAutostart {
   }
   private owned(): ServicePlan | null {
     if (!this.registered()) return null;
-    const record = JSON.parse(readFileSync(this.recordFile(), 'utf8')) as ServicePlan;
+    const record = JSON.parse(readRegularTextFile(this.recordFile())) as ServicePlan;
     if (!Array.isArray(record.args) || record.args.length < 5 || !record.environment) throw new Error('Autostart registration is unreadable; no service changed.');
     const runner = record.args[record.args.length - 2];
     const expected = servicePlan(this.state, { ...this.options, node: record.args[0], runner,
@@ -130,7 +242,7 @@ export class WorkbenchAutostart {
     const location = this.plan();
     if (record.file !== location.file || record.label !== location.label || record.platform !== location.platform ||
         JSON.stringify(record) !== JSON.stringify(expected)) throw new Error('Autostart registration no longer matches this instance; no service changed.');
-    if (!existsSync(record.file) || readFileSync(record.file, 'utf8') !== record.content)
+    if (!pathPresent(record.file) || readRegularTextFile(record.file) !== record.content)
       throw new Error('The native service file is missing or was changed outside LoopX; no service changed.');
     return record;
   }
@@ -174,7 +286,7 @@ export class WorkbenchAutostart {
     await this.preflight();
     if (this.registered()) { this.owned(); return; }
     const plan = this.plan(host);
-    if (existsSync(plan.file)) throw new Error('An unowned native service file already exists; no service changed.');
+    if (pathPresent(plan.file)) throw new Error('An unowned native service file already exists; no service changed.');
     privateWrite(plan.file, plan.content);
     privateWrite(this.recordFile(), JSON.stringify(plan));
   }
