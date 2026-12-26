@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AgentInfo, Api } from '../api';
+import type { AgentInfo, Api, RuntimeInfo } from '../api';
 import { copyText } from '../clipboard';
 import { compactLabel, durationLabel, numberLabel, type AgentDiagnostic, type UsageReport, type UsageSample } from '../observability';
 import { Popover } from './Popover';
@@ -133,6 +133,74 @@ function DiagnosticRow({ api, agent, onResult }: { api: Api; agent: AgentInfo; o
   </article>;
 }
 
+export function RuntimeCard({ api }: { api: Api }) {
+  const [data, setData] = useState<RuntimeInfo | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [refresh, setRefresh] = useState(0);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setError('');
+    setCopied(false);
+    void api.runtimeInfo().then(value => {
+      if (alive) setData(value);
+    }).catch(() => {
+      if (alive) setError(t('diag.runtime.loadFailed'));
+    }).finally(() => {
+      if (alive) setLoading(false);
+    });
+    return () => { alive = false; };
+  }, [api, refresh]);
+
+  const wb = data?.workbench;
+  const core = data?.core;
+  const revisionText = wb
+    ? [
+        wb.version,
+        wb.gitShortSha,
+        wb.gitDirty === true ? t('diag.runtime.dirty') : null,
+      ].filter(Boolean).join(' · ')
+    : t('diag.runtime.unknown');
+  const coreText = !core
+    ? t('diag.runtime.unknown')
+    : !core.configured
+      ? t('diag.runtime.notConfigured')
+      : !core.reachable
+        ? t('diag.runtime.unreachable')
+        : [
+            t('diag.runtime.ready'),
+            core.packageVersion,
+            core.sourceShortRevision ?? core.releaseId,
+          ].filter(Boolean).join(' · ');
+  const summaryText = loading
+    ? t('diag.checking')
+    : wb
+      ? [wb.gitBranch, wb.gitShortSha ?? wb.version].filter(Boolean).join(' · ')
+      : t('diag.notRead');
+
+  return <article className="obs-diagnostic" data-testid="runtime-version-card">
+    <header>
+      <div><h3>{t('diag.runtime.title')}</h3><span>{summaryText}</span></div>
+      <div className="obs-actions">
+        <button type="button" className="icon-btn" aria-label={t('diag.runtime.refresh')} disabled={loading} onClick={() => setRefresh(n => n + 1)}><IconRefresh size={16} /></button>
+        <button type="button" className="icon-btn" aria-label={t('diag.runtime.copy')} disabled={!data} onClick={async () => setCopied(await copyText(JSON.stringify(data, null, 2)))}>{copied ? <IconCheck size={16} /> : <IconCopy size={16} />}</button>
+      </div>
+    </header>
+    {error && <p className="obs-error" role="alert">{error}</p>}
+    {data && (
+      <dl className="obs-details">
+        <div><dt>{t('diag.runtime.workbench')}</dt><dd title={wb?.gitSha ?? undefined}>{revisionText}</dd></div>
+        <div><dt>{t('diag.runtime.branch')}</dt><dd>{wb?.gitBranch ?? t('diag.runtime.unknown')}</dd></div>
+        <div><dt>{t('diag.runtime.startedAt')}</dt><dd>{time(data.workbench.startedAt)}</dd></div>
+        <div><dt>{t('diag.runtime.core')}</dt><dd title={core?.sourceRevision ?? undefined}>{coreText}</dd></div>
+      </dl>
+    )}
+  </article>;
+}
+
 export function ObservabilityPage({ api, agents, initial = 'usage', focusAgent, onResult }: { api: Api; agents: AgentInfo[]; initial?: 'usage' | 'diagnostics'; focusAgent?: string; onResult?: (data: AgentDiagnostic) => void }) {
   const [tab, setTab] = useState(initial);
   const ordered = [...agents].sort((a, b) => Number(b.id === focusAgent) - Number(a.id === focusAgent));
@@ -140,6 +208,7 @@ export function ObservabilityPage({ api, agents, initial = 'usage', focusAgent, 
     <h1>{t('obs.title')}</h1>
     <nav className="obs-tabs" aria-label={t('obs.tabs')}>{([['usage', t('obs.tab.usage')], ['diagnostics', t('obs.tab.diagnostics')]] as const).map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} aria-pressed={tab === id} onClick={() => setTab(id)}>{label}</button>)}</nav>
     <div className="obs-body">{tab === 'usage' ? <UsageView api={api} agents={agents} /> : <>
+      <RuntimeCard api={api} />
       <p className="obs-note">{t('diag.note')}</p>
       {ordered.map(agent => <DiagnosticRow key={agent.id} api={api} agent={agent} onResult={onResult} />)}
     </>}</div>

@@ -6,7 +6,9 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { captureWorkbenchRuntime, readRuntimeInfo, type WorkbenchRuntimeSnapshot } from './runtime-info.js';
 import type { ApprovalDecision } from './adapters/types.js';
 import type { AgentRegistry } from './agents.js';
 import type { StoredEvent } from './events.js';
@@ -103,6 +105,8 @@ export interface HttpDeps {
   token: string;
   webDir: string | null;
   version: string;
+  /** Optional frozen Workbench runtime revision snapshot; captured once at server creation by default. */
+  runtime?: WorkbenchRuntimeSnapshot;
   /**
    * The port previews are served on. The iframe needs an origin of its own: on the app's port it
    * would be either opaque (and the browser would block its subresources) or same-origin with
@@ -447,6 +451,10 @@ const streamClients = new WeakMap<ProductLoopsService, Map<string, number>>();
 
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
+  const runtimeSnapshot = deps.runtime ?? captureWorkbenchRuntime({
+    version,
+    sourceDir: dirname(fileURLToPath(import.meta.url)),
+  });
   const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
   const pets = deps.pets ?? new PetService();
   // Per daemon, permanent owner only. No completed responses or action reads.
@@ -544,6 +552,11 @@ export function createHttpServer(deps: HttpDeps): Server {
           : null,
         allowedOrigins: previewAllowedOrigins,
       });
+    }
+    // Public-safe running revision snapshot for Workbench and LoopX Core (frozen at startup).
+    if (path === '/api/runtime' && method === 'GET') {
+      const endpoint = deps.loopx?.coreEndpoint ?? deps.coreUrl ?? null;
+      return sendJson(res, 200, await readRuntimeInfo(runtimeSnapshot, endpoint));
     }
     // Issuing, listing and revoking link tokens is the permanent token's alone: a link must not
     // extend its own life or mint siblings.
