@@ -598,6 +598,20 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
         return [row for line in index.read_text().splitlines()
                 if (row := json.loads(line))["classification"] == "quota_slot_spent"]
 
+    # The first release can lose the same writer fence as settlement. The
+    # committed result must free its own slot before another dispatch.
+    lost_release = loss in {"reply-and-probe", "interval"}
+    native = commands.native_command
+
+    def busy_release(controller, argv, **kwargs):
+        if lost_release and argv[:2] == ["task-lease", "release"]:
+            raise OSError("writer unavailable")
+        return native(controller, argv, **kwargs)
+
+    def held():
+        return native(runtime, ["task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", tid])["active"]
+
+    monkeypatch.setattr(commands, "native_command", busy_release)
     monkeypatch.setattr(spend_commit, "effect_runtime_result", lose_response)
     operation = "lost-response"
     choices = sibling = None
@@ -613,15 +627,18 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
         if loss == "interval":
             cli(runtime, "automation-cadence", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
                 "--min-interval-minutes", "720", "--expected-revision", "0", "--owner-reference", "owner", "--execute")
-    elif displaced:
+    elif displaced or lost_release:
         row = next(item for item in commands.native_agent_todos(runtime, actor) if item["todo_id"] == tid)
         operation = continuation.advancement_turn_id(row)
     accepted, created = service.submit(
         sid, agent_id=actor["agent_id"], operation_id=operation, todo_id=None if loss == "implicit" or choices else tid,
-        _automatic=displaced, _advancement_choices=choices,
+        _automatic=displaced or lost_release, _advancement_choices=choices,
     )
     assert created
     turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    monkeypatch.setattr(commands, "native_command", native)
+    if lost_release:
+        assert held()
     original = turn["response"]["native_loopx"]
     assert attempts == verifications == ["quota.spend.commit"]
     saved = capture.read_bytes()
@@ -643,6 +660,7 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
             recovered = progress.recovered_progress(store, turn, controller=runtime)
             assert recovered and recovered["replayed"] and not any(recovered["effects"].values())
             assert progress.settle_idle_progress(service, actor)
+            assert not held()
             assert continuation.advance_idle_session(service, actor) is None
             assert len(charges()) == 1 and index.read_bytes() == before and saved == capture.read_bytes()
             return
@@ -770,7 +788,31 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
                 assert not progress.recovered_progress(store, turn)
             finally:
                 artifact.write_bytes(snapshot)
-        assert progress.settle_idle_progress(service, actor)
+        if lost_release:
+            with monkeypatch.context() as busy:
+                busy.setattr(commands, "native_command", busy_release)
+                assert progress.settle_idle_progress(service, actor)
+            assert held()
+            # A same-owner lease alone is not permission to displace a live
+            # executor or a later generation.
+            from loopx.control_plane.turn_driver.lane_fence import agent_lane_lock
+
+            with agent_lane_lock(runtime_root=root, goal_id=actor["goal_id"], agent_id=actor["agent_id"]) as (_, lane):
+                assert lane
+                assert not progress.release_settled_holds(service, actor, {tid})
+                assert held()
+            observed = native(runtime, ["task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", tid])
+            for field in ("version", "lease_epoch"):
+                successor = {**observed["lease"], field: observed["lease"][field] + 1}
+                with pytest.raises(ValueError, match="generation"):
+                    progress._committed_progress(runtime, turn, original, held=successor)
+            # A fresh scheduler pass must do this without a new execution or a debit.
+            with monkeypatch.context() as guard:
+                guard.setattr(service, "submit", lambda *a, **kw: (None, False))
+                continuation.advance_idle_session(service, actor)
+            assert not held()
+        else:
+            assert progress.settle_idle_progress(service, actor)
         result = progress.recovered_progress(store, turn)
         assert result and result["replayed"] and not any(result["effects"].values())
         assert not progress.settle_idle_progress(service, actor)

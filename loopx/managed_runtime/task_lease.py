@@ -13,6 +13,22 @@ from typing import Any
 from ..capabilities.native_chat.steward_turn_common import as_dict, as_mapping, as_optional_dict
 
 
+def _matching_lease(
+    controller: Any, request: Mapping[str, object], lease: Mapping[str, object] | None,
+) -> dict[str, Any] | None:
+    from ..capabilities.native_chat.steward_commands import native_command
+
+    actor = as_mapping(request["actor"])
+    observed = as_optional_dict(native_command(controller, [
+        "task-lease", "inspect", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"]),
+    ]).get("lease"))
+    if not observed or not lease or any(
+        observed.get(key) != lease.get(key) for key in ("owner", "idempotency_key", "lease_epoch", "version")
+    ):
+        return None
+    return observed
+
+
 def task_lease_proof(
     controller: Any,
     request: Mapping[str, object],
@@ -25,19 +41,8 @@ def task_lease_proof(
     actor = as_mapping(request["actor"])
     goal_id = str(actor["goal_id"])
     todo_id = str(request["todo_id"])
-    observed = as_optional_dict(
-        as_mapping(
-            native_command(
-                controller,
-                ["task-lease", "inspect", "--goal-id", goal_id, "--todo-id", todo_id],
-            )
-        ).get("lease")
-    )
-    if (
-        not lease
-        or not observed
-        or any(observed.get(key) != lease.get(key) for key in ("owner", "idempotency_key", "lease_epoch", "version"))
-    ):
+    observed = _matching_lease(controller, request, lease)
+    if not observed:
         raise ValueError("the original task execution lease changed")
     status = observed.get("status")
     if status != "active":
@@ -76,10 +81,8 @@ def task_execution_lease(
     retain_for_retry: Callable[[], bool] | None = None,
 ) -> Iterator[dict[str, object]]:
     """Both generation and cached validation use the original Todo owner."""
-    from ..capabilities.native_chat.steward_commands import acquire_steward_task_lease, native_command
+    from ..capabilities.native_chat.steward_commands import acquire_steward_task_lease
 
-    actor = as_mapping(request["actor"])
-    goal_id = str(actor["goal_id"])
     lease = as_dict(
         acquire_steward_task_lease(
             controller,
@@ -95,30 +98,28 @@ def task_execution_lease(
         yield lease
     finally:
         if retain_for_retry is None or not retain_for_retry():
-            try:
-                retained = as_optional_dict(
-                    as_mapping(
-                        native_command(
-                            controller,
-                            ["task-lease", "inspect", "--goal-id", goal_id, "--todo-id", str(request["todo_id"])],
-                        )
-                    ).get("lease")
-                )
-                if retained and retained.get("status") == "active":
-                    proof = task_lease_proof(controller, request, lease)
-                    native_command(
-                        controller,
-                        [
-                            "task-lease", "release", "--goal-id", goal_id, "--todo-id", str(request["todo_id"]),
-                            "--owner", str(actor["agent_id"]),
-                            "--idempotency-key", str(proof["task_lease_idempotency_key"]),
-                            "--expected-version", str(proof["task_lease_expected_version"]),
-                        ],
-                    )
-            except (OSError, ValueError, RuntimeError):
-                controller.store.append_event(
-                    str(actor["session_id"]),
-                    turn_id,
-                    kind="native_loopx.task_lease_release_unconfirmed",
-                    payload={"todo_id": request["todo_id"], "lease_epoch": lease["lease_epoch"]},
-                )
+            release_execution_lease(controller, request, turn_id, lease)
+
+
+def release_execution_lease(
+    controller: Any, request: Mapping[str, object], turn_id: str, lease: Mapping[str, object],
+) -> bool:
+    """Close only the observed generation through the TS lifecycle's atomic version check."""
+    from ..capabilities.native_chat.steward_commands import native_command
+
+    actor = as_mapping(request["actor"])
+    try:
+        retained = _matching_lease(controller, request, lease)
+        if retained and retained.get("status") == "active":
+            native_command(controller, [
+                "task-lease", "release", "--goal-id", str(actor["goal_id"]), "--todo-id", str(request["todo_id"]),
+                "--owner", str(actor["agent_id"]), "--idempotency-key", str(retained["idempotency_key"]),
+                "--expected-version", str(retained["version"]),
+            ])
+            return True
+    except (OSError, ValueError, RuntimeError):
+        controller.store.append_event(
+            str(actor["session_id"]), turn_id, kind="native_loopx.task_lease_release_unconfirmed",
+            payload={"todo_id": request["todo_id"], "lease_epoch": lease["lease_epoch"]},
+        )
+    return False

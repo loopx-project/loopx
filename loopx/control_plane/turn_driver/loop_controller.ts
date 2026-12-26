@@ -4,6 +4,7 @@ import { repeatableTurnStart, turnStartHookMutation } from "../capability_hooks.
 import { isDeepStrictEqual } from "node:util";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { settlementIdentityFromPlan } from "../effect_program.ts";
+import {isKnownReadyLeasePreparation} from "../work_items/execution_preparation.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
@@ -1136,6 +1137,18 @@ export function controllerRequest(params: JsonObject): JsonObject {
           const task = object(params.original_task);
           requireThat(matchesOriginalTask(object(value.lineage).todo_id, object(task.request), task, task.automatic),
             "Turn settlement does not match the original task selection");
+        }
+        if (has(params, "retirement")) {
+          const {preparation, lease, turn_instance_id} = object(params.retirement);
+          const {agent_id, todo_id} = object(value.lineage), proof = object(object(preparation).lease_proof);
+          const held = object(lease);
+          requireThat(value.status === "committed" && value.result_kind === "validated_progress"
+            && typeof todo_id === "string" && isKnownReadyLeasePreparation(preparation, agent_id, todo_id)
+            && held.todo_id === todo_id && held.owner === agent_id && held.goal_id === object(value.lineage).goal_id
+            && held.status === "active" && held.idempotency_key === turn_instance_id
+            && proof.idempotency_key === turn_instance_id && proof.expected_version === held.version
+            && object(preparation).lease_epoch === held.lease_epoch,
+          "committed progress does not own the held task generation");
         }
         if (has(params, "interrupted")) requireThat(
           repairedInvocation(object(params.execution), object(params.interrupted), object(value.lineage)),
