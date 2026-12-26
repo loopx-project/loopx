@@ -224,11 +224,11 @@ def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_pa
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("interrupted_phase", ["durable_writeback", "quota_spend"])
+@pytest.mark.parametrize("interrupted_phase", ["durable_writeback", "quota_spend", "scheduler_apply"])
 def test_interrupted_recovery_resumes_only_outstanding_scheduler(
     steward, tmp_path, monkeypatch, provider, interrupted_phase,
 ):
-    """VT-TURN-DRIVER-03: the second interruption must not pin the first phase."""
+    """VT-TURN-DRIVER-03: first or repeated contention must not pin a paid Turn."""
     from loopx.control_plane.quota import execution_preparation, spend_commit
     from loopx.file_lock import LockAcquireTimeoutError
 
@@ -237,6 +237,13 @@ def test_interrupted_recovery_resumes_only_outstanding_scheduler(
     _, root = commands.native_goal_source(runtime, actor["goal_id"])
     acquire = execution_preparation.exclusive_mutation_file_lock
     commit = spend_commit.effect_runtime_result
+
+    read = turn_run_once.build_live_quota_should_run_decision
+
+    def contended_scheduler(status, **kwargs):
+        if kwargs.get("route_source") == "loopx_turn_run_once":
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
+        return read(status, **kwargs)
 
     def contended(path, **kwargs):
         if kwargs.get("operation") == "refresh-state-execution":
@@ -251,6 +258,8 @@ def test_interrupted_recovery_resumes_only_outstanding_scheduler(
     with monkeypatch.context() as patch:
         if interrupted_phase == "durable_writeback":
             patch.setattr(execution_preparation, "exclusive_mutation_file_lock", contended)
+        elif interrupted_phase == "scheduler_apply":
+            patch.setattr(turn_run_once, "build_live_quota_should_run_decision", contended_scheduler)
         else:
             patch.setattr(spend_commit, "effect_runtime_result", busy)
         turn = _submit_progress(service, runtime, sid, actor, task)
@@ -259,7 +268,6 @@ def test_interrupted_recovery_resumes_only_outstanding_scheduler(
     assert original["error_code"] == "lock_acquire_timeout"
     assert original["journal_observation"]["recovery_decision"]["resume_from"] == interrupted_phase
     saved = capture.read_bytes()
-    read = turn_run_once.build_live_quota_should_run_decision
 
     def stale(status, **kwargs):
         if kwargs.get("route_source") == "loopx_turn_run_once":
@@ -287,9 +295,21 @@ def test_interrupted_recovery_resumes_only_outstanding_scheduler(
         changed = deepcopy(facts)
         changed[group][field] = value
         assert not service.admit(request, progress_settlement=changed)["resume_progress"]
+    if interrupted_phase == "scheduler_apply":
+        changed = deepcopy(facts)
+        changed["failure"]["journal_observation"]["recorded_effects"]["quota_spent"] = None
+        assert not service.admit(request, progress_settlement=changed)["resume_progress"]
     assert progress.settle_idle_progress(service, actor)
     result = progress.recovered_progress(store, turn)
     assert result and result["replayed"] and not any(result["effects"].values())
     assert ValidatedTurnReceipt.from_execution(result, interrupted=original).turn_key == original["resume_turn_key"]
+    if interrupted_phase == "scheduler_apply":
+        bad = deepcopy(turn)
+        bad["response"]["native_loopx"]["error_code"] = "unrelated"
+        assert progress.recovered_progress(store, bad) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "events_after", lambda *_: [])
+            assert progress.recovered_progress(store, turn, controller=runtime) == result
+            assert progress.recovered_progress(store, bad, controller=runtime) is None
     assert not progress.settle_idle_progress(service, actor)
     assert (capture.read_bytes(), index.read_bytes()) == (saved, snapshot)
