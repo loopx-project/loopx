@@ -29,8 +29,23 @@ const SUBAGENT_REFRESH_TOOLS = new Set([
   'interrupt_agent', 'interruptAgent', 'list_agents', 'listAgents',
 ]);
 
+/**
+ * Normalize a tool name across namespace separators (`ns/tool`, `prefix:tool`, `ctx · tool`).
+ * Mirrors Python `_oar_subagent_conversation_id`'s namespace stripping.
+ */
+export function normalizeSubagentToolName(tool: unknown): string {
+  if (typeof tool !== 'string') return '';
+  const dotParts = tool.trim().split(/\s*·\s*/);
+  const segment = (dotParts[dotParts.length - 1] ?? tool).trim();
+  const slashIdx = segment.lastIndexOf('/');
+  const afterSlash = slashIdx >= 0 ? segment.slice(slashIdx + 1) : segment;
+  const colonIdx = afterSlash.lastIndexOf(':');
+  return (colonIdx >= 0 ? afterSlash.slice(colonIdx + 1) : afterSlash).trim().toLowerCase();
+}
+
 export function isSubagentSpawnTool(tool: unknown): boolean {
-  return tool === 'invoke_subagent' || tool === 'spawn_agent' || tool === 'spawnAgent';
+  const name = normalizeSubagentToolName(tool);
+  return name === 'invoke_subagent' || name === 'spawn_agent' || name === 'spawnagent';
 }
 
 export function isSubagentRefreshTool(tool: unknown): boolean {

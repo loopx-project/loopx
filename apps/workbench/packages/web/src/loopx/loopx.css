@@ -3510,6 +3510,220 @@ button.goal-distance-chip:hover {
   background: var(--surface);
 }
 
+/* Inline clickable Antigravity / Codex subagent card inside managed conversations. */
+.managed-subagent-card-item {
+  list-style: none;
+  margin: 4px 0;
+}
+
+.managed-subagent-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+@media (hover: hover) {
+  .managed-subagent-card:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-2);
+  }
+}
+
+.managed-subagent-card-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.managed-subagent-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.managed-subagent-card-icon.is-running {
+  color: var(--loopx-blue);
+  background: var(--loopx-blue-soft);
+  border-color: transparent;
+}
+
+.managed-subagent-card-icon.is-failed {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: transparent;
+}
+
+.managed-subagent-card-icon.is-completed {
+  color: var(--positive);
+  background: var(--positive-bg);
+  border-color: transparent;
+}
+
+.managed-subagent-card-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.managed-subagent-card-role {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.managed-subagent-card-meta {
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.managed-subagent-card-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.managed-subagent-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.managed-subagent-card-status.is-running {
+  color: var(--loopx-blue);
+  background: var(--loopx-blue-soft);
+  border-color: transparent;
+}
+
+.managed-subagent-card-status.is-completed {
+  color: var(--positive);
+  background: var(--positive-bg);
+  border-color: transparent;
+}
+
+.managed-subagent-card-status.is-failed {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: transparent;
+}
+
+.managed-subagent-card-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  animation: managedSubagentPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes managedSubagentPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.managed-subagent-card-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.managed-subagent-card-action:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+
+.managed-subagent-card-action:focus-visible,
+.managed-subagent-card-detail-toggle:focus-visible {
+  outline: 2px solid var(--loop-kbd-focus);
+  outline-offset: 2px;
+}
+
+.managed-subagent-card-detail-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.managed-subagent-card-detail-toggle:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.managed-subagent-card-detail {
+  margin-top: 6px;
+  margin-left: 0;
+}
+
+@media (max-width: 640px) {
+  .managed-subagent-card {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    padding: 9px 10px;
+    gap: 8px;
+  }
+  .managed-subagent-card-side {
+    width: 100%;
+    justify-content: space-between;
+    padding-left: 35px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .managed-subagent-card-dot { animation: none; opacity: 0.78; }
+  .managed-subagent-card,
+  .managed-subagent-card-action { transition: none; }
+}
+
 /* Keep composer/sent note numbering strictly >= 12px inside Steward views */
 .steward-chat .note-num {
   font-size: 12px;

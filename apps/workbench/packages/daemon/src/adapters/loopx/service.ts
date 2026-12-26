@@ -19,6 +19,7 @@ import { ManagedSessions, type ManagedAddress, type ManagedInitialAttachment, ty
 import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
 import { ManagedOperatorService } from './managed-operators.js';
+import { isValidManagedSubagentId, ManagedSessionSubagents } from './managed-subagents.js';
 import { attachedHandoff, coreUrl, localCore } from './proxy.js';
 import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
@@ -202,6 +203,7 @@ export class LoopxService implements LoopxHooks {
   private readonly states: GoalStateCache;
   readonly handoffs: AgentHandoff;
   readonly attached: AttachedSessions;
+  private readonly managedSubagents: ManagedSessionSubagents;
   private manager: ThreadManager | null = null;
   private readonly core: URL;
   private readonly sessions: ManagedSessions;
@@ -251,6 +253,11 @@ export class LoopxService implements LoopxHooks {
       () => this.manager,
       (goalId) => this.inlineTurns.changed(goalId),
     );
+    this.managedSubagents = new ManagedSessionSubagents({
+      core: this.core,
+      adapters: deps.adapters,
+      bindings: () => this.bindings.entries(),
+    });
   }
 
   attach(manager: ThreadManager): void { this.manager = manager; }
@@ -2185,6 +2192,31 @@ export class LoopxService implements LoopxHooks {
       return true;
     }
     if (path === '/api/loopx/health' && method === 'GET') { send(res, 200, await this.health()); return true; }
+    if (path === '/api/loopx/managed-sessions/subagents' && method === 'GET') {
+      const rawIds = url.searchParams.get('sessionIds');
+      const ids = rawIds === null ? undefined : rawIds.split(',').map(id => id.trim()).filter(Boolean).slice(0, 64);
+      send(res, 200, await this.managedSubagents.list(ids));
+      return true;
+    }
+    const managedSubagentHistory = /^\/api\/loopx\/managed-sessions\/([^/]+)\/subagents\/([^/]+)\/history$/.exec(path);
+    if (managedSubagentHistory && method === 'GET') {
+      let coreSessionId: string;
+      let conversationId: string;
+      try {
+        coreSessionId = decodeURIComponent(managedSubagentHistory[1]!);
+        conversationId = decodeURIComponent(managedSubagentHistory[2]!);
+      } catch {
+        throw new HttpError(400, 'invalid managed subagent identifier');
+      }
+      if (!isValidManagedSubagentId(coreSessionId)) {
+        throw new HttpError(400, 'invalid managed session id');
+      }
+      if (!isValidManagedSubagentId(conversationId)) {
+        throw new HttpError(400, 'invalid subagent conversation id');
+      }
+      send(res, 200, await this.managedSubagents.history(coreSessionId, conversationId));
+      return true;
+    }
     if (path === '/api/loopx/capabilities' && method === 'GET') {
       const goal = url.searchParams.get('joinGoalId');
       send(res, 200, goal !== null ? await this.joinCapabilities(asText(goal, 'joinGoalId', 200))
