@@ -567,7 +567,12 @@ def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
     assert manifest["compute_boundary"]["local_subscription_only"] is True
     assert manifest["fault_only_stop_policy"]["abort_on_plateau"] is False
     assert len(manifest["stepped_milestones"]) == 3
-    for task_id in ("grid_turing_robot", "vliw_kernel_optimization", "ffmpeg_deterministic_opt"):
+    for task_id in (
+        "ad_placement_optimization",
+        "grid_turing_robot",
+        "vliw_kernel_optimization",
+        "ffmpeg_deterministic_opt",
+    ):
         req = build_one_click_capture_request(task_id=task_id)
         assert req["trigger"] == "fresh_replan"
         assert req["controller_handoff"] is True
@@ -734,3 +739,140 @@ def test_embedded_worker_journals_and_dual_replay(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(bench_ckpt, "assert_not_historical_effect_replay", drop_last_attached)
     with pytest.raises(RuntimeError, match="replay was not rejected"):
         qualify_local_bundle(checkpoint, sealed["checkpoint_sha256"], tmp_path / "qualify")
+
+
+def test_ckpt_ablation_lossless_resume_min_active_hours_and_plan_guard(tmp_path: Path) -> None:
+    fx = _build_fixture_run(tmp_path / "resume-src")
+    ckpt_dir = (tmp_path / "resume-ckpt").resolve()
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="ad_placement_optimization",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+    out_dir = tmp_path / "ablation-resume-out"
+    arms = ("arm0_baseline", "arm1_auto_fold")
+    invoked: list[tuple[int, str]] = []
+
+    def flaky_driver(slot: dict[str, object], clone_info: dict[str, object], ckpt: dict[str, object]) -> dict[str, object]:
+        invoked.append((slot["slot_index"], slot["abba_position"]))
+        if slot["slot_index"] == 3 and len(invoked) == 3:
+            raise RuntimeError("simulated interruption at slot 3")
+        base = float(ckpt["score"])
+        gain = 2.0 if slot["arm_id"] != "arm0_baseline" else 0.5
+        return {
+            "peak_score": base + gain,
+            "final_score": base + gain,
+            "effective_turns": 10,
+            "control_plane_seconds": 10.0,
+            "total_wall_seconds": 1000.0,
+            "active_compute_hours": 8.05,
+            "peak_context_tokens": 12000,
+            "cold_prefill_tokens": 2000,
+            "cached_input_tokens": 9000,
+            "uncached_input_tokens": 1000,
+            "output_tokens": 500,
+            "attempted_fingerprints": ["ok-1"],
+            "billing_usd": "unknown",
+            "stop_reason": "active_target_met",
+            "anomalies": [],
+        }
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        run_ckpt_ablation(
+            checkpoint_root=ckpt_dir,
+            expected_sha256=packed["checkpoint_sha256"],
+            output_dir=out_dir,
+            arm_ids=arms,
+            blocks=1,
+            arm_driver=flaky_driver,
+            evidence_tier="long_horizon_real_subscription",
+            min_active_hours_per_slot=8.0,
+            env={},
+        )
+    assert invoked == [(1, "A1"), (2, "B1"), (3, "B2")]
+
+    # Mismatched arm schedule fails closed on resume.
+    with pytest.raises(ValueError, match="existing ablation-plan.json does not match"):
+        run_ckpt_ablation(
+            checkpoint_root=ckpt_dir,
+            expected_sha256=packed["checkpoint_sha256"],
+            output_dir=out_dir,
+            arm_ids=("arm0_baseline", "arm3a_stride_only"),
+            blocks=1,
+            arm_driver=flaky_driver,
+            evidence_tier="long_horizon_real_subscription",
+            resume=True,
+            min_active_hours_per_slot=8.0,
+            env={},
+        )
+
+    # Corrupt slot 2's active_compute_hours below the 8.0h target so resume must rerun slot 2 too.
+    slot2_summary_path = out_dir / "slot-02-arm1_auto_fold-B1" / "slot-summary.json"
+    slot2_data = json.loads(slot2_summary_path.read_text(encoding="utf-8"))
+    slot2_data["active_compute_hours"] = 3.5
+    slot2_data["active_target_met"] = False
+    slot2_summary_path.write_text(json.dumps(slot2_data, indent=2) + "\n", encoding="utf-8")
+
+    invoked.clear()
+    summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=out_dir,
+        arm_ids=arms,
+        blocks=1,
+        arm_driver=flaky_driver,
+        evidence_tier="long_horizon_real_subscription",
+        resume=True,
+        min_active_hours_per_slot=8.0,
+        env={},
+    )
+    # Slot 1 was reused (skipped); slot 2 (short-stopped) + slots 3 & 4 were executed.
+    assert invoked == [(2, "B1"), (3, "B2"), (4, "A2")]
+    assert summary["resume_used"] is True
+    assert summary["resumed_slot_count"] == 1
+    assert summary["min_active_hours_per_slot"] == 8.0
+    assert summary["all_slots_active_target_met"] is True
+
+
+def test_quarantine_shared_tmp_paths_fail_closed_and_concurrent_quarantine(tmp_path: Path) -> None:
+    from benchmark.runtime.ckpt_ablation import quarantine_shared_tmp_paths
+
+    watched_dir = tmp_path / "sentinel-dir"
+    watched_file = tmp_path / "sentinel.py"
+    watched_dir.mkdir()
+    (watched_dir / "stray.py").write_text("x = 1\n", encoding="utf-8")
+    watched_file.write_text("y = 2\n", encoding="utf-8")
+
+    # Default (quarantine_dir=None) fails closed without moving anything.
+    with pytest.raises(RuntimeError, match="Contamination sentinel failed"):
+        quarantine_shared_tmp_paths([watched_dir, watched_file])
+    assert watched_dir.exists() and watched_file.exists()
+
+    # With quarantine_dir, relocates atomically and writes public-safe JSONL (zero local absolute paths).
+    qdir = tmp_path / "quarantine"
+    audit = tmp_path / "tmp-quarantine.jsonl"
+    res = quarantine_shared_tmp_paths(
+        [watched_dir, watched_file],
+        quarantine_dir=qdir,
+        audit_log_path=audit,
+        slot_id="slot-01-B1",
+    )
+    assert res["clean"] is True
+    assert res["quarantined_count"] == 2
+    assert not watched_dir.exists() and not watched_file.exists()
+    lines = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert {r["entry_name"] for r in lines} == {"sentinel-dir", "sentinel.py"}
+    for line in audit.read_text(encoding="utf-8").splitlines():
+        assert str(tmp_path) not in line
+    # Subsequent check is clean no-op.
+    clean = quarantine_shared_tmp_paths([watched_dir, watched_file], quarantine_dir=qdir, audit_log_path=audit)
+    assert clean == {"clean": True, "quarantined_count": 0, "quarantined_entries": []}

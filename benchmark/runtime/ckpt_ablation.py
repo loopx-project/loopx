@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import statistics
 import time
 from typing import Any, Callable
@@ -30,6 +32,8 @@ from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES
 
 CKPT_ABLATION_PLAN_SCHEMA = "ckpt_ablation_plan_v0"
 CKPT_ABLATION_SUMMARY_SCHEMA = "ckpt_ablation_summary_v0"
+CKPT_ABLATION_SLOT_SUMMARY_SCHEMA = "ckpt_ablation_slot_summary_v0"
+TMP_QUARANTINE_RECORD_SCHEMA = "ckpt_ablation_tmp_quarantine_v0"
 
 FOLD_MODES = ("off", "high_watermark")
 SESSION_RETRIEVAL_MODES = ("off", "t_gated")
@@ -750,6 +754,130 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def quarantine_shared_tmp_paths(
+    watched_paths: list[Path] | tuple[Path, ...],
+    *,
+    quarantine_dir: Path | None = None,
+    audit_log_path: Path | None = None,
+    slot_id: str = "shared",
+) -> dict[str, Any]:
+    """Check watched shared /tmp sentinel paths; optionally quarantine stray entries atomically.
+
+    When ``quarantine_dir`` is ``None`` (fail-closed default), any existing watched
+    path raises ``RuntimeError`` without modifying the filesystem. When
+    ``quarantine_dir`` is provided, stray entries are atomically relocated into a
+    slot-scoped quarantine folder while tolerating concurrent sibling races
+    (``FileNotFoundError``), a public-safe JSONL audit record (basenames only, no
+    local absolute paths) is appended when ``audit_log_path`` is set, and the
+    watched paths are re-verified fail-closed afterwards.
+    """
+    watched = [Path(p) for p in watched_paths]
+    present = [p for p in watched if p.exists() or p.is_symlink()]
+    if not present:
+        return {"clean": True, "quarantined_count": 0, "quarantined_entries": []}
+    if quarantine_dir is None:
+        names = [p.name for p in present]
+        raise RuntimeError(f"Contamination sentinel failed: stale shared tmp entries present: {names}")
+
+    qdir = Path(quarantine_dir).resolve()
+    qdir.mkdir(parents=True, exist_ok=True)
+    quarantined_entries: list[dict[str, Any]] = []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    safe_slot = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in slot_id) or "shared"
+
+    for idx, src in enumerate(present):
+        dest_name = f"{stamp}-{safe_slot}-{idx:02d}-{src.name}"
+        dest = qdir / dest_name
+        try:
+            os.replace(src, dest)
+        except FileNotFoundError:
+            # A concurrent sibling runner already quarantined this entry.
+            continue
+        except OSError:
+            try:
+                shutil.move(str(src), str(dest))
+            except FileNotFoundError:
+                continue
+        record = {
+            "schema_version": TMP_QUARANTINE_RECORD_SCHEMA,
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "slot_id": slot_id,
+            "entry_name": src.name,
+            "quarantined_name": dest_name,
+            "action": "quarantined",
+        }
+        quarantined_entries.append(record)
+        if audit_log_path is not None:
+            audit_path = Path(audit_log_path)
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+    remaining = [p.name for p in watched if p.exists() or p.is_symlink()]
+    if remaining:
+        raise RuntimeError(
+            f"Contamination sentinel failed after quarantine: remaining shared tmp entries: {remaining}"
+        )
+    return {
+        "clean": True,
+        "quarantined_count": len(quarantined_entries),
+        "quarantined_entries": quarantined_entries,
+    }
+
+
+def _slot_meets_active_target(
+    record: dict[str, Any],
+    *,
+    min_active_hours_per_slot: float | None,
+) -> bool:
+    if min_active_hours_per_slot is None:
+        return True
+    active_hours = record.get("active_compute_hours")
+    if active_hours is None and isinstance(record.get("active_compute_seconds"), (int, float)):
+        active_hours = float(record["active_compute_seconds"]) / 3600.0
+    if not isinstance(active_hours, (int, float)) or not math.isfinite(float(active_hours)):
+        return False
+    if record.get("active_target_met") is False:
+        return False
+    return float(active_hours) >= float(min_active_hours_per_slot)
+
+
+def _load_resumable_slot_result(
+    slot_summary_path: Path,
+    *,
+    slot: dict[str, Any],
+    expected_sha256: str,
+    min_active_hours_per_slot: float | None,
+) -> dict[str, Any] | None:
+    if not slot_summary_path.is_file():
+        return None
+    try:
+        saved = json.loads(slot_summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    if saved.get("status") != "finished":
+        return None
+    if (
+        saved.get("slot_index") != slot["slot_index"]
+        or saved.get("arm_id") != slot["arm_id"]
+        or saved.get("abba_position") != slot["abba_position"]
+        or saved.get("pair_id") != slot["pair_id"]
+        or saved.get("checkpoint_sha256") != expected_sha256
+    ):
+        return None
+    if not _slot_meets_active_target(saved, min_active_hours_per_slot=min_active_hours_per_slot):
+        return None
+    return saved
+
+
 def run_ckpt_ablation(
     *,
     checkpoint_root: Path,
@@ -762,8 +890,19 @@ def run_ckpt_ablation(
     env: dict[str, str] | None = None,
     arm_driver: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
     evidence_tier: str = "deterministic_smoke",
+    resume: bool = False,
+    min_active_hours_per_slot: float | None = None,
+    watched_tmp_paths: list[Path] | tuple[Path, ...] | None = None,
+    tmp_quarantine_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Verify checkpoint, enforce compute boundary, derive ABBA clones, run, and summarize."""
+    if min_active_hours_per_slot is not None and (
+        not isinstance(min_active_hours_per_slot, (int, float))
+        or isinstance(min_active_hours_per_slot, bool)
+        or not math.isfinite(float(min_active_hours_per_slot))
+        or float(min_active_hours_per_slot) <= 0.0
+    ):
+        raise ValueError("min_active_hours_per_slot must be a finite positive number when provided")
     driver, driver_kind, driver_name = _resolve_arm_driver(arm_driver)
     _validate_driver_evidence_tier(
         evidence_tier=evidence_tier,
@@ -782,16 +921,60 @@ def run_ckpt_ablation(
         restore_mode=restore_mode,
     )
     output_dir = Path(output_dir).resolve()
+    plan_path = output_dir / "ablation-plan.json"
     if output_dir.exists():
-        raise ValueError(f"Ablation output directory already exists: {output_dir}")
-    output_dir.mkdir(parents=True, mode=0o700)
-    (output_dir / "ablation-plan.json").write_text(
-        json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+        if not resume:
+            raise ValueError(f"Ablation output directory already exists: {output_dir}")
+        if plan_path.is_file():
+            existing_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            if (
+                existing_plan.get("checkpoint_sha256") != plan["checkpoint_sha256"]
+                or existing_plan.get("plan_sha256") != plan["plan_sha256"]
+                or existing_plan.get("baseline_arm_id") != plan["baseline_arm_id"]
+                or existing_plan.get("treatment_arm_ids") != plan["treatment_arm_ids"]
+                or existing_plan.get("blocks") != plan["blocks"]
+                or existing_plan.get("restore_mode") != plan["restore_mode"]
+            ):
+                raise ValueError(
+                    "Cannot resume ablation output directory: existing ablation-plan.json does not match "
+                    "requested checkpoint_sha256/arms/blocks/restore_mode"
+                )
+    else:
+        output_dir.mkdir(parents=True, mode=0o700)
+    if not plan_path.exists():
+        _atomic_write_json(plan_path, plan)
 
+    audit_log_path = output_dir / "tmp-quarantine.jsonl" if tmp_quarantine_dir is not None else None
+    quarantine_events_total = 0
+    resumed_slot_count = 0
     slot_results: list[dict[str, Any]] = []
     for slot in plan["slots"]:
-        clone_dir = output_dir / f"slot-{slot['slot_index']:02d}-{slot['arm_id']}-{slot['abba_position']}"
+        slot_dirname = f"slot-{slot['slot_index']:02d}-{slot['arm_id']}-{slot['abba_position']}"
+        clone_dir = output_dir / slot_dirname
+        slot_summary_path = clone_dir / "slot-summary.json"
+        if resume:
+            reused = _load_resumable_slot_result(
+                slot_summary_path,
+                slot=slot,
+                expected_sha256=expected_sha256,
+                min_active_hours_per_slot=min_active_hours_per_slot,
+            )
+            if reused is not None:
+                resumed_slot_count += 1
+                slot_results.append(reused)
+                continue
+            if clone_dir.exists():
+                shutil.rmtree(clone_dir)
+
+        if watched_tmp_paths:
+            qres = quarantine_shared_tmp_paths(
+                watched_tmp_paths,
+                quarantine_dir=tmp_quarantine_dir,
+                audit_log_path=audit_log_path,
+                slot_id=slot_dirname,
+            )
+            quarantine_events_total += int(qres["quarantined_count"])
+
         clone_info = restore_bench_ckpt(
             checkpoint_root=checkpoint_root,
             expected_sha256=expected_sha256,
@@ -801,7 +984,10 @@ def run_ckpt_ablation(
         )
         with clone_exclusive_lock(clone_dir):
             run_result = driver(slot, clone_info, verified)
-        slot_results.append({
+        slot_record: dict[str, Any] = {
+            "schema_version": CKPT_ABLATION_SLOT_SUMMARY_SCHEMA,
+            "status": "finished",
+            "checkpoint_sha256": expected_sha256,
             "slot_index": slot["slot_index"],
             "pair_id": slot["pair_id"],
             "abba_position": slot["abba_position"],
@@ -812,7 +998,19 @@ def run_ckpt_ablation(
             "driver_kind": driver_kind,
             "driver_name": driver_name,
             **run_result,
-        })
+        }
+        if min_active_hours_per_slot is not None:
+            active_hours = slot_record.get("active_compute_hours")
+            if active_hours is None and isinstance(slot_record.get("active_compute_seconds"), (int, float)):
+                active_hours = round(float(slot_record["active_compute_seconds"]) / 3600.0, 6)
+                slot_record["active_compute_hours"] = active_hours
+            slot_record["active_target_hours"] = float(min_active_hours_per_slot)
+            slot_record["active_target_met"] = _slot_meets_active_target(
+                slot_record,
+                min_active_hours_per_slot=min_active_hours_per_slot,
+            )
+        _atomic_write_json(slot_summary_path, slot_record)
+        slot_results.append(slot_record)
 
     summary = summarize_ablation_results(
         plan=plan,
@@ -823,9 +1021,15 @@ def run_ckpt_ablation(
         driver_name=driver_name,
     )
     summary["compute_boundary_check"] = compute_check
-    (output_dir / "ablation-summary.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    summary["resume_used"] = bool(resume)
+    summary["resumed_slot_count"] = resumed_slot_count
+    summary["tmp_quarantine_events_count"] = quarantine_events_total
+    if min_active_hours_per_slot is not None:
+        summary["min_active_hours_per_slot"] = float(min_active_hours_per_slot)
+        summary["all_slots_active_target_met"] = all(
+            bool(s.get("active_target_met")) for s in slot_results
+        )
+    _atomic_write_json(output_dir / "ablation-summary.json", summary)
     (output_dir / "ablation-summary.md").write_text(
         render_ablation_markdown(summary), encoding="utf-8"
     )
@@ -849,6 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
     p_smoke.add_argument("--arm", action="append", dest="arms", default=None)
     p_smoke.add_argument("--blocks", type=int, default=1)
     p_smoke.add_argument("--restore-mode", choices=BENCH_CKPT_RESTORE_MODES, default="managed_runtime")
+    p_smoke.add_argument("--resume", action="store_true", help="Resume an interrupted ablation output directory losslessly")
+    p_smoke.add_argument("--min-active-hours-per-slot", type=float, default=None)
 
     args = parser.parse_args(argv)
     arms = tuple(args.arms) if args.arms else DEFAULT_FOUR_ARM_IDS
@@ -869,6 +1075,8 @@ def main(argv: list[str] | None = None) -> int:
             restore_mode=args.restore_mode,
             local_subscription_only=True,
             evidence_tier="deterministic_smoke",
+            resume=bool(args.resume),
+            min_active_hours_per_slot=args.min_active_hours_per_slot,
         )
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0
