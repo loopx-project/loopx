@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-import errno
 import json
 from pathlib import Path
 import sys
@@ -208,16 +207,40 @@ def run(scenario: str, root: Path) -> int:
                 original = path, path.read_bytes(), store.messages(session_id)
                 store.__dict__.pop("_terminal_turn_discovery", None)
                 store._forget_client_turn_hint(session_id, "recoverable-request")
-                read_text = Path.read_text
+                original_bytes = original[1]
+                original_accept_managed_turn = store.accept_managed_turn
+                original_create_queued_turn = store.create_queued_turn
 
-                def fail_once(candidate: Path, *args: Any, **kwargs: Any) -> str:
-                    nonlocal failed
-                    if candidate == path and not failed:
-                        failed = True
-                        raise OSError(errno.EIO, "private Turn read fault detail")
-                    return read_text(candidate, *args, **kwargs)
+                def fail_readback_once(
+                    original_fn: Callable[..., Any],
+                ) -> Callable[..., Any]:
+                    def wrapped(*args: Any, **kwargs: Any) -> Any:
+                        nonlocal failed
+                        if not failed:
+                            failed = True
+                            path.write_bytes(b"{")
+                            try:
+                                return original_fn(*args, **kwargs)
+                            finally:
+                                path.write_bytes(original_bytes)
+                        return original_fn(*args, **kwargs)
 
-                fault.enter_context(patch.object(Path, "read_text", fail_once))
+                    return wrapped
+
+                fault.enter_context(
+                    patch.object(
+                        store,
+                        "accept_managed_turn",
+                        fail_readback_once(original_accept_managed_turn),
+                    )
+                )
+                fault.enter_context(
+                    patch.object(
+                        store,
+                        "create_queued_turn",
+                        fail_readback_once(original_create_queued_turn),
+                    )
+                )
                 print(json.dumps({"armed": True}), flush=True)
 
             if sys.stdin.readline().strip() != "inspect":
