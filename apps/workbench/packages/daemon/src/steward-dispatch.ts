@@ -2677,15 +2677,20 @@ export class StewardDispatchService {
     const id = planOrTaskId.trim();
     if (!id) throw new HttpError(400, 'missing_plan_or_task_id');
     const now = new Date().toISOString();
-    return this.deps.store.transaction(() => {
+    const cancelled = this.deps.store.transaction(() => {
       if (detailVersion !== undefined) this.pendingPlanTasks(id, detailVersion);
-      const res = this.deps.store.db.prepare(
+      const rows = this.deps.store.db.prepare(
         `UPDATE steward_tasks SET status = 'cancelled', error_message = ?, settled_at = ?, updated_at = ?
-         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL`,
-      ).run(reason?.trim() || 'rejected_by_owner', now, now, id, id);
-      if (!res.changes) throw new HttpError(404, 'pending_plan_not_found');
-      return { id, cancelledCount: Number(res.changes) };
+         WHERE (plan_id = ? OR id = ?) AND status = 'awaiting_approval' AND supervision_fenced = 0 AND promoted_goal_id IS NULL
+         RETURNING parent_goal_id`,
+      ).all(reason?.trim() || 'rejected_by_owner', now, now, id, id) as Array<{ parent_goal_id: string | null }>;
+      if (!rows.length) throw new HttpError(404, 'pending_plan_not_found');
+      return rows;
     });
+    for (const goalId of new Set(cancelled.map(row => row.parent_goal_id))) {
+      if (goalId) this.deps.loopx?.inlineTurns?.changed(goalId);
+    }
+    return { id, cancelledCount: cancelled.length };
   }
 
   /**

@@ -1365,6 +1365,26 @@ for (const decision of ['approve', 'reject'] as const) {
   });
 }
 
+test('a rejection refreshes the owning Goal once per committed decision and never on conflict', async (t) => {
+  const h = await createHandoffIsolationHarness({ supervisionEnabled: false });
+  t.after(() => h.close());
+  const { dispatch, inbox } = h.ledger;
+  const { planId, tasks } = await pendingPlan(h, 3, { goalId: 'owner' });
+  const shown = inbox.readApprovalPlan(planId);
+  const updates: string[] = [];
+  const unsubscribe = h.loopx.inlineTurns.subscribe(goalId => {
+    updates.push(goalId);
+    assert.equal(dispatch.getTask(tasks[0]!.id)?.status, 'cancelled');
+  });
+  t.after(() => { unsubscribe(); });
+  dispatch.rejectPlan(tasks[0]!.id);
+  assert.throws(() => dispatch.rejectPlan(planId, undefined, shown.detailVersion), /pending_plan_changed/);
+  assert.deepEqual(updates, ['owner']);
+  const fresh = inbox.readApprovalPlan(planId);
+  assert.equal(dispatch.rejectPlan(planId, undefined, fresh.detailVersion).cancelledCount, 2);
+  assert.deepEqual(updates, ['owner', 'owner']);
+});
+
 test('a version changes while approval overrides resolve even with the same members', async (t) => {
   const h = await createHandoffIsolationHarness({ supervisionEnabled: false });
   t.after(() => h.close());
