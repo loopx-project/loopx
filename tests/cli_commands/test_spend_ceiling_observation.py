@@ -575,8 +575,16 @@ def test_settled_run_outside_the_rule_window_releases_its_hold(tmp_path: Path) -
     _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
     assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-next"]
 
-def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
-    tmp_path: Path,
+
+@pytest.mark.parametrize(("owner", "bound_owner", "release"), [
+    ("agent-a", None, True),
+    (None, None, True),  # Legacy host-native usage identifies only the run.
+    ("agent-b", None, False),
+    (None, "agent-b", False),
+    ("agent-a", "agent-b", False),
+])
+def test_goal_read_respects_agent_ownership_of_settled_usage(
+    tmp_path: Path, owner: str | None, bound_owner: str | None, release: bool,
 ) -> None:
     rows = [_run("prior", ago=timedelta(hours=2), usage=_usage(input_tokens=0))]
     root = _runtime(tmp_path, rows)
@@ -599,18 +607,19 @@ def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
     assert rc == 0, settled
     assert settled["reservation"]["usage_visible"] is False
 
-    # The row lands after settlement. The Goal read measures the same 60 and
-    # its observation covers every run, so it releases the agent's hold even
-    # though this request never measured the agent rule itself.
+    # A Goal read sees every agent's spend. Only the matching run may replace
+    # the hold, even when another agent reports the same run ID and amount.
     index = root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    row = _run("run-agent", ago=timedelta(0), agent_id=owner, usage=_usage(input_tokens=60))
+    if bound_owner:
+        row["settlement_identity"] = {"agent_id": bound_owner, "turn_instance_id": row.pop("run_id")}
     with index.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(_run(
-            "run-agent", ago=timedelta(0), agent_id="agent-a",
-            usage=_usage(input_tokens=60))) + "\n")
+        handle.write(json.dumps(row) + "\n")
 
     rc, preview = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID, "--preview"])
     assert rc == 0, preview
-    assert preview["decision"]["headroom_before"] == 40
+    assert preview["decision"]["observed"] == 60
+    assert preview["decision"]["headroom_before"] == (40 if release else 0)
 
     rc, follow_up = _cli(tmp_path, root, [
         "spend-ceiling", "--goal-id", GOAL_ID, "--admit", "--request-id", "req-goal",
@@ -618,6 +627,19 @@ def test_goal_read_releases_a_settled_agent_hold_the_goal_total_counts(
         "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-2",
     ])
     assert rc == 0, follow_up
-    assert follow_up["decision"]["decision"] == "admit", follow_up["decision"]
     _, readback = _cli(tmp_path, root, ["spend-ceiling", "--goal-id", GOAL_ID])
-    assert [r["request_id"] for r in readback["outstanding_reserved"]] == ["req-goal"]
+    held = [r["request_id"] for r in readback["outstanding_reserved"]]
+    assert follow_up["decision"]["decision"] == ("admit" if release else "deny")
+    assert held == (["req-goal"] if release else ["req-agent"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguous_run_usage_cannot_mix_agent_amounts_and_windows(tmp_path: Path, reverse: bool) -> None:
+    from loopx.control_plane.quota.spend_observation import _visible_run_usage
+
+    rows = [
+        _run("same", ago=timedelta(hours=1), agent_id="agent-a", usage=_usage(input_tokens=20)),
+        _run("same", ago=timedelta(days=2), agent_id="agent-b", usage=_usage(input_tokens=30)),
+    ]
+    root = _runtime(tmp_path, rows[::-1] if reverse else rows)
+    assert _visible_run_usage(root, GOAL_ID, {"same": {"tokens"}}) == {}

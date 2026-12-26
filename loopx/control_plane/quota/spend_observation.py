@@ -242,6 +242,7 @@ def _visible_from_snapshot(
         for window in windows
     }
     visible: dict[str, dict[str, Any]] = {}
+    ambiguous: set[str] = set()
     for record in snapshot.records:
         # State-refresh rows carry the Turn identity as ``turn_instance_id``;
         # older/host-native rows use ``run_id``. Both identify the usage row a
@@ -258,7 +259,21 @@ def _visible_from_snapshot(
             continue
         if sample is None:
             continue
-        amounts: dict[str, Any] = visible.setdefault(run_id, {})
+        # Keep the owner and amount on the same observation. A run ID used
+        # by different agents cannot identify a single settlement receipt.
+        agent_id = record.get("agent_id")
+        if isinstance(settlement_identity, Mapping):
+            bound_agent = settlement_identity.get("agent_id")
+            if agent_id is None:
+                agent_id = bound_agent
+            elif bound_agent is not None and agent_id != bound_agent:
+                ambiguous.add(run_id)
+        if run_id in visible and visible[run_id].get("agent_id") != agent_id:
+            ambiguous.add(run_id)
+        amounts: dict[str, Any] = {}
+        visible[run_id] = amounts
+        if agent_id is not None:
+            amounts["agent_id"] = agent_id
         if "tokens" in tracked[run_id]:
             amounts["tokens"] = float(sample.input_tokens + sample.output_tokens)
         if "usd" in tracked[run_id] and sample.cost_usd is not None:
@@ -271,6 +286,8 @@ def _visible_from_snapshot(
                 window: generated_at >= cutoff
                 for window, cutoff in cutoffs.items()
             }
+    for run_id in ambiguous:
+        visible.pop(run_id, None)
     return visible
 
 
