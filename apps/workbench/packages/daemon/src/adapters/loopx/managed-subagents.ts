@@ -253,13 +253,16 @@ export class ManagedSessionSubagents {
       if (requestedIds.length === 0) return empty;
     }
 
-    let sessions: Map<string, ManagedUpstreamSessionMeta>;
+    let fetched: { sessions: Map<string, ManagedUpstreamSessionMeta>; complete: boolean };
     try {
-      const fetched = await this.fetchMetadata(false);
-      sessions = fetched.sessions;
+      fetched = await this.fetchMetadata(false);
     } catch {
-      if (this.cache) sessions = this.cache.sessions;
+      if (this.cache) fetched = { sessions: this.cache.sessions, complete: true };
       else return empty;
+    }
+    const sessions = fetched.sessions;
+    if (!fetched.complete && (requestedIds === undefined || requestedIds.some(id => !sessions.has(id)))) {
+      throw new HttpError(503, 'LoopX Core session scan incomplete');
     }
 
     const selected = requestedIds
@@ -358,8 +361,13 @@ export class ManagedSessionSubagents {
     }
 
     const cwd = this.resolveWorkspaceCwd(meta);
-    const observed = await adapter.observeSubagents(meta.upstreamSessionId, cwd);
-    const subagent = observed.rows.find(row => row.conversationId === conversationId);
+    let subagent: ObservedHostSubagent | null = null;
+    if (adapter.findSubagent) {
+      subagent = await adapter.findSubagent(meta.upstreamSessionId, cwd, conversationId);
+    } else {
+      const observed = await adapter.observeSubagents(meta.upstreamSessionId, cwd);
+      subagent = observed.rows.find(row => row.conversationId === conversationId) ?? null;
+    }
     if (!subagent) {
       throw new HttpError(404, 'subagent not found for managed session');
     }

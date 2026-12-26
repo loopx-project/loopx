@@ -398,8 +398,14 @@ const KNOWN_TOOL_KEYS: ReadonlyArray<[RegExp, () => string, string, boolean, Wor
   [/(?:^|[_.-])memory[_.-]recall$/i, () => t('loopx.workSteps.toolMemoryRecall'), 'tool:memory_recall', true, 'search'],
 ];
 
+export interface FormatWorkStepOptions {
+  /** Keep consecutive subagent spawn steps unmerged when rendering inline subagent cards. */
+  keepSubagentStepsSeparate?: boolean;
+}
+
 function formatToolStep(
   rawTitle: string,
+  opts?: FormatWorkStepOptions,
 ): { title: string; groupKey: string; mergeable: boolean; activityKind: WorkStepActivityKind } {
   const parts = rawTitle.split(/\s*·\s*|\//).map(s => s.trim()).filter(Boolean);
   const toolName = parts[parts.length - 1] ?? rawTitle.trim();
@@ -412,7 +418,7 @@ function formatToolStep(
     const fallback = t('loopx.workSteps.untitled');
     return { title: fallback, groupKey: `tool:${fallback}`, mergeable: true, activityKind: 'tool' };
   }
-  if (isSubagentSpawnTool(toolName)) {
+  if (opts?.keepSubagentStepsSeparate && isSubagentSpawnTool(toolName)) {
     return {
       title: t('loopx.workSteps.actionToolCall', toolName),
       groupKey: `subagent:${toolName.toLowerCase()}`,
@@ -443,7 +449,11 @@ function normalizeRoots(roots?: readonly string[]): string[] {
 }
 
 /** Transforms a raw Core ManagerWorkStep into a scannable single-line label plus expandable detail. */
-export function formatWorkStepDisplay(step: ManagerWorkStep, roots?: readonly string[]): FormattedWorkStep {
+export function formatWorkStepDisplay(
+  step: ManagerWorkStep,
+  roots?: readonly string[],
+  opts?: FormatWorkStepOptions,
+): FormattedWorkStep {
   const rawTitle = step.title.trim();
   const explicitDetail = step.detail?.trim() || null;
   const rootList = normalizeRoots(roots);
@@ -455,7 +465,7 @@ export function formatWorkStepDisplay(step: ManagerWorkStep, roots?: readonly st
   const isShellCommand = step.kind === 'command';
 
   if (step.kind === 'tool') {
-    const formatted = formatToolStep(rawTitle);
+    const formatted = formatToolStep(rawTitle, opts);
     displayTitle = formatted.title;
     groupKey = formatted.groupKey;
     mergeable = formatted.mergeable;
@@ -559,10 +569,11 @@ export function groupStewardWorkSteps(
   steps: readonly ManagerWorkStep[],
   live: boolean,
   roots?: readonly string[],
+  opts?: FormatWorkStepOptions,
 ): StewardWorkStepGroup[] {
   const groups: StewardWorkStepGroup[] = [];
   for (const step of steps) {
-    const formatted = formatWorkStepDisplay(step, roots);
+    const formatted = formatWorkStepDisplay(step, roots, opts);
     const state = visualStateOf(step, live);
     const prev = groups[groups.length - 1];
     const canMerge =

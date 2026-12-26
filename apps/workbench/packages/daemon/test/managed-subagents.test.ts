@@ -10,6 +10,7 @@ import {
   daemonSubagentAdapterId,
   isValidManagedSubagentId,
 } from '../src/adapters/loopx/managed-subagents.js';
+import { isSubagentSpawnTool, normalizeSubagentToolName } from '../src/subagent-tool.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
@@ -386,25 +387,232 @@ test('managed-sessions does not cache incomplete scans and returns 503 for missi
   const authHeaders = { Authorization: `Bearer ${token}` };
 
   try {
+    // P1-1: Incomplete scan without requested session MUST fail closed with 503 on list() (never 200 empty).
+    const listMissing = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/subagents?sessionIds=${encodeURIComponent(coreSessionId)}`,
+      { headers: authHeaders },
+    );
+    assert.equal(listMissing.status, 503);
+    assert.equal(calls, 1);
+
+    // Unfiltered list() also fails closed with 503 when scan is incomplete and is NOT cached.
+    const listAllIncomplete = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents`, { headers: authHeaders });
+    assert.equal(listAllIncomplete.status, 503);
+    assert.equal(calls, 2);
+
     // Incomplete scan returns 503 (never false 404) and is NOT cached.
     const r1 = await fetch(
       `${baseUrl}/api/loopx/managed-sessions/${encodeURIComponent(coreSessionId)}/subagents/${encodeURIComponent(childConvId)}/history`,
       { headers: authHeaders },
     );
     assert.equal(r1.status, 503);
-    assert.equal(calls, 2); // initial fetch + forced refresh both ran because incomplete wasn't cached.
+    assert.equal(calls, 4); // initial fetch + forced refresh both ran because incomplete wasn't cached.
 
-    // Next list() must refetch (not serve cached incomplete snapshot) and see the recovered session.
+    // Next list() must refetch (not serve cached incomplete snapshot), succeed, and cache.
     complete = true;
     const r2 = await fetch(`${baseUrl}/api/loopx/managed-sessions/subagents`, { headers: authHeaders });
     assert.equal(r2.status, 200);
-    assert.equal(calls, 3);
+    assert.equal(calls, 5);
     const body = await r2.json() as { sessionMeta: Record<string, { goalId: string | null }> };
     assert.equal(body.sessionMeta[coreSessionId]?.goalId, 'goal-managed-agy');
+
+    // Subsequent call within cache TTL reuses cached complete snapshot.
+    const r3 = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/subagents?sessionIds=${encodeURIComponent(coreSessionId)}`,
+      { headers: authHeaders },
+    );
+    assert.equal(r3.status, 200);
+    assert.equal(calls, 5);
   } finally {
     await closeServer(httpServer);
     await closeServer(coreServer);
     store.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('managed-sessions history() reads older finished subagents past the 16-row list cap while keeping foreign 404', async () => {
+  clearAgySubagentObserverCache();
+  const root = mkdtempSync(join(tmpdir(), 'loopx-managed-17-finished-'));
+  const home = join(root, 'home');
+  const dataDir = join(root, 'data');
+  const workdir = join(root, 'workspace');
+  const brainDir = join(home, '.gemini', 'antigravity-cli', 'brain');
+  const parentLogs = join(brainDir, parentUpstreamId, '.system_generated', 'logs');
+  mkdirSync(parentLogs, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  const childIds = Array.from({ length: 17 }, (_, i) => `44444444-4444-4444-8444-${String(i + 1).padStart(12, '0')}`);
+  const oldestChildId = childIds[0]!;
+  const newestChildId = childIds[childIds.length - 1]!;
+
+  const parentRecords: unknown[] = [];
+  let stepIndex = 1;
+  for (let i = 0; i < childIds.length; i++) {
+    const cid = childIds[i]!;
+    const tCall = stamp(i * 10 + 1);
+    const tCreate = stamp(i * 10 + 2);
+    const tDone = stamp(i * 10 + 5);
+    parentRecords.push(
+      {
+        step_index: stepIndex++,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: tCall,
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: JSON.stringify(`Worker ${i + 1}`), TypeName: JSON.stringify('research') } }],
+      },
+      {
+        step_index: stepIndex++,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: tCreate,
+        content: `Created At: ${tCall}\nCompleted At: ${tCreate}\nCreated the following subagent:\n{\n  "conversationId": "${cid}"\n}\n${creationNotice}`,
+      },
+      {
+        step_index: stepIndex++,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: tDone,
+        content: `[Message] timestamp=${tDone} sender=${cid} priority=MESSAGE_PRIORITY_HIGH content=completed task ${i + 1}`,
+      },
+    );
+    const childLogs = join(brainDir, cid, '.system_generated', 'logs');
+    mkdirSync(childLogs, { recursive: true });
+    writeRecords(join(childLogs, 'transcript.jsonl'), [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: tCreate,
+        content: `<USER_REQUEST>Task ${i + 1}</USER_REQUEST>`,
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: tDone,
+        content: `Result from worker ${i + 1}.`,
+      },
+    ]);
+  }
+  writeRecords(join(parentLogs, 'transcript.jsonl'), parentRecords);
+
+  // Foreign child exists on disk but does NOT belong to this parent session.
+  const foreignLogs = join(brainDir, foreignChildConvId, '.system_generated', 'logs');
+  mkdirSync(foreignLogs, { recursive: true });
+  writeRecords(join(foreignLogs, 'transcript.jsonl'), [
+    { step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: stamp(1), content: 'FOREIGN_SECRET' },
+  ]);
+
+  const coreServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/attached-sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        bindings: [],
+        managed_upstream_complete: true,
+        managed_upstream_sessions: [{
+          session_id: parentUpstreamId,
+          core_session_id: coreSessionId,
+          goal_id: 'goal-managed-agy',
+          managed_agent_id: 'agy-cli',
+          executor_endpoint_id: 'agy-cli',
+          adapter_kind: 'oar_runtime',
+        }],
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const coreUrl = new URL(await listen(coreServer));
+  const store = new Store(dataDir);
+  const workdirs = new Workdirs([workdir], join(dataDir, 'workdirs.json'), join(dataDir, 'scratch'));
+  const adapters = new Map([['agy', new AgyAdapter(['agy'], { LOOPX_WORKBENCH_AGY_HOME: join(home, '.gemini', 'antigravity-cli') })]]);
+  const loopx = new LoopxService({ dataDir, adapters, dirs: workdirs, core: coreUrl });
+  const manager = new ThreadManager(store, adapters, workdirs, new AttachmentStore(dataDir));
+  loopx.attach(manager);
+  const token = 'synthetic-token-17';
+  const httpServer = createHttpServer({
+    manager,
+    token,
+    linkTokens: new LinkTokens(dataDir),
+    loopx,
+    coreUrl,
+    webDir: null,
+    version: 'test',
+  });
+  const baseUrl = await listen(httpServer);
+  const authHeaders = { Authorization: `Bearer ${token}` };
+
+  try {
+    // List projection remains bounded to 16 terminal rows (excluding oldest).
+    const listRes = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/subagents?sessionIds=${encodeURIComponent(coreSessionId)}`,
+      { headers: authHeaders },
+    );
+    assert.equal(listRes.status, 200);
+    const listBody = await listRes.json() as { bySession: Record<string, Array<{ conversationId?: string }>> };
+    const listed = listBody.bySession[coreSessionId] ?? [];
+    assert.equal(listed.length, 16);
+    assert.equal(listed.some(row => row.conversationId === newestChildId), true);
+    assert.equal(listed.some(row => row.conversationId === oldestChildId), false);
+
+    // Newest finished subagent history succeeds.
+    const newestRes = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/${encodeURIComponent(coreSessionId)}/subagents/${encodeURIComponent(newestChildId)}/history`,
+      { headers: authHeaders },
+    );
+    assert.equal(newestRes.status, 200);
+    const newestBody = await newestRes.json() as { events: Array<{ data: Record<string, unknown> }> };
+    assert.ok(newestBody.events.some(ev => String(ev.data.text ?? '').includes('Result from worker 17.')));
+
+    // Oldest finished subagent history ALSO succeeds (not blocked by 16-row list cap).
+    const oldestRes = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/${encodeURIComponent(coreSessionId)}/subagents/${encodeURIComponent(oldestChildId)}/history`,
+      { headers: authHeaders },
+    );
+    assert.equal(oldestRes.status, 200);
+    const oldestBody = await oldestRes.json() as { events: Array<{ data: Record<string, unknown> }> };
+    assert.ok(oldestBody.events.some(ev => String(ev.data.text ?? '').includes('Result from worker 1.')));
+
+    // Unrelated foreign conversationId STILL fails closed with 404.
+    const foreignRes = await fetch(
+      `${baseUrl}/api/loopx/managed-sessions/${encodeURIComponent(coreSessionId)}/subagents/${encodeURIComponent(foreignChildConvId)}/history`,
+      { headers: authHeaders },
+    );
+    assert.equal(foreignRes.status, 404);
+  } finally {
+    clearAgySubagentObserverCache();
+    await closeServer(httpServer);
+    await closeServer(coreServer);
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('normalizeSubagentToolName matches namespaced spawn tool variants consistently with Core Python', () => {
+  const cases: Array<[string, string, boolean]> = [
+    ['invoke_subagent', 'invoke_subagent', true],
+    ['spawn_agent', 'spawn_agent', true],
+    ['spawnAgent', 'spawnagent', true],
+    ['default_api:invoke_subagent', 'invoke_subagent', true],
+    ['ns/spawn_agent', 'spawn_agent', true],
+    ['ns/default_api:spawnAgent', 'spawnagent', true],
+    ['agy · default_api:invoke_subagent', 'invoke_subagent', true],
+    ['default_api:ns/invoke_subagent', 'invoke_subagent', true],
+    ['invoke_subagent/', '', false],
+    ['default_api:read_file', 'read_file', false],
+    ['wait', 'wait', false],
+  ];
+  for (const [input, normalized, isSpawn] of cases) {
+    assert.equal(normalizeSubagentToolName(input), normalized, input);
+    assert.equal(isSubagentSpawnTool(input), isSpawn, input);
   }
 });

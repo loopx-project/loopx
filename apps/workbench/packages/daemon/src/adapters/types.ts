@@ -569,6 +569,8 @@ export interface AgentAdapter {
   loadHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
   /** Read a native host's subagent lifecycle without starting or changing its session. */
   observeSubagents?(agentSessionId: string, cwd: string): Promise<SubagentObservation>;
+  /** Check whether a specific subagent belongs to a parent session without the terminal display cap. */
+  findSubagent?(agentSessionId: string, cwd: string, conversationId: string): Promise<ObservedHostSubagent | null>;
   /** Read a bounded, read-only transcript of an observed host subagent without mutating or starting anything. */
   readSubagentHistory?(
     conversationId: string,

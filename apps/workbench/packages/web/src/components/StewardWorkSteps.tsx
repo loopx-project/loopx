@@ -285,7 +285,7 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({
   }
   const rows = (items: typeof steps) => (
     <StepList
-      groups={groupStewardWorkSteps(items, live, roots)}
+      groups={groupStewardWorkSteps(items, live, roots, subagentContext ? { keepSubagentStepsSeparate: true } : undefined)}
       live={live}
       roots={roots}
       onOpenFile={onOpenFile}

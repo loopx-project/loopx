@@ -97,6 +97,7 @@ export function useManagedSessionSubagents(
     let pending = false;
     let again = false;
     let childRunning = false;
+    let failures = 0;
     const read = async () => {
       if (document.hidden || owner.signal.aborted) return;
       if (pending) { again = true; return; }
@@ -106,16 +107,21 @@ export function useManagedSessionSubagents(
         const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(600_000)]);
         const result = await scope.api.managedSessionSubagents(scope.ids, signal);
         signal.throwIfAborted();
+        failures = 0;
         childRunning = Object.values(result.bySession).some(rows => rows.some(row => row.status === 'running'));
         setSnapshot({ scope, result });
-      } catch { /* A missed observation does not establish that native work ended. */ }
+      } catch {
+        // Keep last valid snapshot and back off on incomplete scans or transient errors.
+        failures += 1;
+      }
       if (owner.signal.aborted) return;
       pending = false;
       if (again) {
         again = false;
         void read();
       } else if (parentRunning.current || childRunning) {
-        timer = setTimeout(read, 3000);
+        const delayMs = failures === 0 ? 3_000 : failures === 1 ? 8_000 : failures === 2 ? 15_000 : 30_000;
+        timer = setTimeout(read, delayMs);
       }
     };
     refresh.current = read;

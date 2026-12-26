@@ -2,6 +2,7 @@ import {
   conversationIdOf,
   isAsyncSubagentHost,
   isSubagentSpawnTool,
+  normalizeSubagentToolName,
   sanitizeSubagentLabel,
   type ObservedHostSubagent,
   type ObservedHostSubagentStatus,
@@ -48,15 +49,19 @@ export function isAsyncSubagentManagedSession(
   return isAsyncIdentifier(session.executorId) || isAsyncIdentifier(session.agentId);
 }
 
-/** Extract the final tool segment from a TurnStep title (e.g. "ns · invoke_subagent" -> "invoke_subagent"). */
+/** Extract the final tool segment from a TurnStep title (e.g. "ns · default_api:invoke_subagent" -> "invoke_subagent"). */
 export function stepToolName(title: string): string {
-  const parts = title.trim().split(/\s*·\s*|\//).map(s => s.trim()).filter(Boolean);
-  return parts[parts.length - 1] ?? title.trim();
+  const dotParts = title.trim().split(/\s*·\s*/);
+  const segment = (dotParts[dotParts.length - 1] ?? title).trim();
+  const slashIdx = segment.lastIndexOf('/');
+  const afterSlash = slashIdx >= 0 ? segment.slice(slashIdx + 1) : segment;
+  const colonIdx = afterSlash.lastIndexOf(':');
+  return (colonIdx >= 0 ? afterSlash.slice(colonIdx + 1) : afterSlash).trim();
 }
 
 export function isSubagentSpawnStep(step: Pick<ManagerWorkStep, 'kind' | 'title'>): boolean {
   if (step.kind !== 'tool') return false;
-  return isSubagentSpawnTool(stepToolName(step.title));
+  return isSubagentSpawnTool(normalizeSubagentToolName(step.title));
 }
 
 function cleanModelLabel(value: unknown): string | undefined {
@@ -180,8 +185,11 @@ export function matchSubagentSteps(
     }
   }
 
-  // 3. Unique unmatched role fallback (prevents cross-matching duplicate sibling roles).
-  const unmatchedSteps = spawnSteps.filter(step => !matched.has(step.id));
+  // 3. Unique unmatched role fallback (prevents cross-matching duplicate sibling roles
+  //    and never rebinds a step that already carries a resolved conversationId).
+  const unmatchedSteps = spawnSteps.filter(
+    step => !matched.has(step.id) && !parsedByStep.get(step.id)?.conversationId,
+  );
   const stepRoleCounts = new Map<string, number>();
   for (const step of unmatchedSteps) {
     const roleKey = normalizeMatchKey(parsedByStep.get(step.id)?.role);

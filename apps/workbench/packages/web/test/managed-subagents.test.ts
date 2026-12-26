@@ -13,6 +13,7 @@ import {
   matchSubagentSteps,
   parseSubagentStepDetail,
   resolveInlineSubagentStatus,
+  stepToolName,
 } from '../src/loopx/managed-subagents.js';
 import type { ManagerWorkStep } from '../src/loopx/manager-steps.js';
 import { groupStewardWorkSteps } from '../src/loopx/steward-work-steps.js';
@@ -154,6 +155,23 @@ test('matchSubagentSteps uses exact callId and safe unique-role fallback without
     { startedAt: '2026-12-20T08:10:00.000Z', endedAt: '2026-12-20T08:12:00.000Z' },
   );
   assert.equal(crossTurn.get('oar-call-t2'), undefined);
+
+  // P2-1: A step that already carries a resolved conversationId (...201) MUST NOT fall back by role to ...202.
+  const wrongIdFallback = matchSubagentSteps(
+    [{ id: 'oar-call-201', kind: 'tool', title: 'invoke_subagent', detail: `Role: Researcher\nConversationId: ${childA}` }],
+    [{ callId: 'agy-step-202', conversationId: childB, role: 'Researcher', status: 'completed' }],
+  );
+  assert.equal(wrongIdFallback.get('oar-call-201'), undefined);
+});
+
+test('isSubagentSpawnStep and stepToolName normalize namespaced tool names', () => {
+  assert.equal(stepToolName('default_api:invoke_subagent'), 'invoke_subagent');
+  assert.equal(stepToolName('ns/spawn_agent'), 'spawn_agent');
+  assert.equal(stepToolName('agy · default_api:spawnAgent'), 'spawnAgent');
+  assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'default_api:invoke_subagent' }), true);
+  assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'ns/spawn_agent' }), true);
+  assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'ns/default_api:spawnAgent' }), true);
+  assert.equal(isSubagentSpawnStep({ kind: 'tool', title: 'default_api:read_file' }), false);
 });
 
 test('resolveInlineSubagentStatus stays honest when unobserved and respects observed statuses', () => {
@@ -173,14 +191,17 @@ test('resolveInlineSubagentStatus stays honest when unobserved and respects obse
   );
 });
 
-test('groupStewardWorkSteps keeps consecutive invoke_subagent calls unmerged', () => {
+test('groupStewardWorkSteps keeps consecutive invoke_subagent calls merged by default and unmerged for inline subagent cards', () => {
   const steps: ManagerWorkStep[] = [
     { id: 's1', kind: 'tool', state: 'completed', title: 'invoke_subagent', detail: 'Role: A' },
     { id: 's2', kind: 'tool', state: 'completed', title: 'invoke_subagent', detail: 'Role: B' },
   ];
   assert.equal(isSubagentSpawnStep(steps[0]!), true);
-  const groups = groupStewardWorkSteps(steps, false);
-  assert.equal(groups.length, 2);
+  // Base parity when option is off / omitted.
+  assert.equal(groupStewardWorkSteps(steps, false).length, 1);
+  assert.equal(groupStewardWorkSteps(steps, false, undefined, { keepSubagentStepsSeparate: false }).length, 1);
+  // Inline subagent card context keeps consecutive spawn steps unmerged.
+  assert.equal(groupStewardWorkSteps(steps, false, undefined, { keepSubagentStepsSeparate: true }).length, 2);
 });
 
 test('buildManagedSubagentEntries groups observed rows by goalId with managed_session target', () => {
