@@ -1366,9 +1366,9 @@ export async function bindManagedWorktree(params: JsonObject): Promise<JsonObjec
     const row = parsed?.value;
     const sibling = restored && typeof row?.managed_worktree === "string"
       && typeof row.managed_workspace_path === "string" && source !== null
-      && row.managed_worktree_source === source && /^[a-f0-9]{64}$/.test(source)
+      && row.managed_worktree_source === source && BARE_SHA256_PATTERN.test(source)
       && typeof row.managed_worktree_registration === "string" && registration !== row.managed_worktree_registration
-      && /^[a-f0-9]{64}$/.test(registration) && basename(dirname(row.managed_worktree)) === "loopx-" + sid
+      && BARE_SHA256_PATTERN.test(registration) && basename(dirname(row.managed_worktree)) === "loopx-" + sid
       && basename(row.managed_worktree) === basename(row.managed_workspace_path)
       && target === row.managed_worktree + ".recovered";
     if (
