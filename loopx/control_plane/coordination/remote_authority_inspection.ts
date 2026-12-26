@@ -1,7 +1,7 @@
 /** Read-only operator inspection. No remote content or execution authority escapes. */
-import {open} from "node:fs/promises";
 import {isAbsolute} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
+import {ARCHIVE_MAX_METADATA_BYTES, readExclusiveRegularFile} from "./archive_regular_file_io.ts";
 import {canonicalAuthorityObject} from "./authority_store_codec.ts";
 import {decodeRemoteAuthorityRequest, REMOTE_AUTHORITY_REQUEST} from "./remote_authority_contract.ts";
 import {observeRemoteAuthorityCall, remoteAuthorityOrigin, validateRemoteAuthorityCredential} from "./remote_authority_http.ts";
@@ -45,14 +45,12 @@ export function remoteAuthorityInspectionResult(reason: keyof typeof diagnostics
 export async function readRemoteAuthorityCa(path: unknown): Promise<Buffer | undefined> {
   if (path === null || path === undefined) return undefined;
   if (typeof path !== "string" || !isAbsolute(path)) throw new TypeError("Invalid CA path");
-  const file = await open(path, "r");
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size === 0 || info.size > 64 * 1024) throw new TypeError("Invalid CA file");
-    const bytes = Buffer.alloc(info.size);
-    if ((await file.read(bytes, 0, bytes.length, 0)).bytesRead !== bytes.length) throw new TypeError("Incomplete CA file");
-    return bytes;
-  } finally {await file.close();}
+  const bytes = await readExclusiveRegularFile(path, {
+    maxBytes: ARCHIVE_MAX_METADATA_BYTES,
+    allowHardLinks: true,
+  });
+  if (bytes === null || bytes.length === 0) throw new TypeError("Invalid CA file");
+  return bytes;
 }
 
 /** Only the private bridge supplies registration evidence. Caller configuration

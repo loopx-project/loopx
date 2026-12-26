@@ -1,8 +1,14 @@
 /** Explicit physical upgrade. Legacy parsing never participates in business reads. */
-import {mkdir, readFile} from "node:fs/promises";
+import {mkdir} from "node:fs/promises";
 import {join, dirname, basename} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {withFileMutationLock} from "../effect_runtime_io.ts";
+import {
+  ARCHIVE_MAX_METADATA_BYTES,
+  ARCHIVE_MAX_STORE_DOCUMENT_BYTES,
+  readExclusiveRegularFile,
+  readExclusiveRegularText,
+} from "./archive_regular_file_io.ts";
 import {canonicalAuthorityBytes, canonicalAuthoritySha256, hasExactAuthorityKeys,
   isAuthorityJsonObject} from "./authority_store_codec.ts";
 import {decodeRetainedAuthorityJournal} from "./authority_store_transactions.ts";
@@ -28,12 +34,16 @@ export async function migrateFileAuthorityStore(directory: string, goal: string,
     throw new Error("Invalid File rollback document path");
   }
   const readSource = async () => {
-    let source: Buffer;
-    try { source = await readFile(sourcePath); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-    const identity = await readFile(store.identityPath, "utf8");
-    if (!/^file:[0-9a-f]{32}$/.test(identity)) throw new Error("Invalid file store identity");
-    const value: unknown = JSON.parse(source.toString("utf8"));
+    const source = await readExclusiveRegularFile(sourcePath, {
+      maxBytes: ARCHIVE_MAX_STORE_DOCUMENT_BYTES,
+      optional: true,
+    });
+    if (source === null) return null;
+    const identity = await readExclusiveRegularText(store.identityPath, {
+      maxBytes: ARCHIVE_MAX_METADATA_BYTES,
+    });
+    if (identity === null || !/^file:[0-9a-f]{32}$/.test(identity)) throw new Error("Invalid file store identity");
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(source));
     if (!isAuthorityJsonObject(value)) throw new Error("Invalid authority document");
     return {source, identity, value};
   };
@@ -83,12 +93,16 @@ export async function migrateFileAuthorityStore(directory: string, goal: string,
     // backup stops the upgrade instead of silently replacing its evidence.
     for (const [name, bytes] of [["source.json", source], ["store-identity", Buffer.from(identity)]] as const) {
       const path = join(backup, name);
-      let existing: Buffer | undefined;
-      try { existing = await readFile(path); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-      if (existing && !existing.equals(bytes)) throw new Error("Existing migration backup is corrupt");
-      if (!existing) await replaceFileAuthorityDurably(path, bytes);
-      if (!(await readFile(path)).equals(bytes)) throw new Error("Migration backup readback mismatch");
+      const existing = await readExclusiveRegularFile(path, {
+        maxBytes: ARCHIVE_MAX_STORE_DOCUMENT_BYTES,
+        optional: true,
+      });
+      if (existing !== null && !existing.equals(bytes)) throw new Error("Existing migration backup is corrupt");
+      if (existing === null) await replaceFileAuthorityDurably(path, bytes);
+      const verified = await readExclusiveRegularFile(path, {
+        maxBytes: ARCHIVE_MAX_STORE_DOCUMENT_BYTES,
+      });
+      if (verified === null || !verified.equals(bytes)) throw new Error("Migration backup readback mismatch");
     }
     // Sync the newly created directory entries as well as their file contents.
     await syncAuthorityDirectory(join(directory, "format-backups"));
@@ -98,7 +112,10 @@ export async function migrateFileAuthorityStore(directory: string, goal: string,
     await effects.beforePublish?.();
     await replaceFileAuthorityDurably(sourcePath, target);
     await effects.afterPublish?.();
-    if (!(await readFile(sourcePath)).equals(target)) throw new Error("Migration publication readback mismatch");
+    const published = await readExclusiveRegularFile(sourcePath, {
+      maxBytes: ARCHIVE_MAX_STORE_DOCUMENT_BYTES,
+    });
+    if (published === null || !published.equals(target)) throw new Error("Migration publication readback mismatch");
     return {status: "migrated", ...facts};
     // No mutable 'done' flag: source/target digests and the actual store are the
     // recovery proof. A crash after rename is already_current on retry.

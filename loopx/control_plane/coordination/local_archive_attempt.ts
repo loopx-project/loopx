@@ -1,8 +1,11 @@
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
 import { durableWriteJson } from "../effect_runtime_io.ts";
+import {
+  ARCHIVE_MAX_METADATA_BYTES,
+  readExclusiveRegularText,
+} from "./archive_regular_file_io.ts";
 import { uncheckedAuthoritySource, type AuthoritySourceCheck } from "./authority_source.ts";
 import type { AuthorityStore } from "./authority_store.ts";
 import {
@@ -37,13 +40,12 @@ function attemptPath(root: string, goalId: string, role: Role): string {
 }
 
 async function readAttempt(root: string, goalId: string, role: Role): Promise<ArchiveAttempt | null> {
-  let value: unknown;
-  try {
-    value = JSON.parse(await readFile(attemptPath(root, goalId, role), "utf8"));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
+  const raw = await readExclusiveRegularText(attemptPath(root, goalId, role), {
+    maxBytes: ARCHIVE_MAX_METADATA_BYTES,
+    optional: true,
+  });
+  if (raw === null) return null;
+  const value: unknown = JSON.parse(raw);
   const slot = canonicalAuthorityObject(value, "archive attempt slot");
   if (!hasExactAuthorityKeys(slot, ["schema_version", "goal_id", "role", "attempt"]) ||
       slot.schema_version !== ATTEMPT_SCHEMA || slot.goal_id !== goalId || slot.role !== role) {
