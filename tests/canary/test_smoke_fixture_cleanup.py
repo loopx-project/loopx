@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from pathlib import Path
 import os
-import runpy
 import shutil
 import stat
 import sys
@@ -10,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from examples.fixture_support import remove_install_fixture
 from loopx.canary import runner
 from loopx.extensions.process_runtime import remove_owned_tree
 
@@ -214,8 +214,6 @@ def test_missing_interpreter_preserves_launch_and_cleanup_results(
 def test_install_fixture_cleanup_stays_within_owned_dependencies(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    script = Path(__file__).resolve().parents[2] / "examples" / "install-local-smoke.py"
-    remove_install_fixture = runpy.run_path(str(script))["_remove_install_fixture"]
     root = tmp_path / "fixture"
     releases = root / "home/.local/share/loopx/releases"
     modules = releases / "installed/apps/workbench/node_modules"
@@ -236,6 +234,8 @@ def test_install_fixture_cleanup_stays_within_owned_dependencies(
     marker = external_package / "marker"
     marker.write_text("external", encoding="utf-8")
     marker.chmod(0o444)
+    (root / "loopx/.git").mkdir(parents=True)
+    (root / "loopx/link").symlink_to(external, target_is_directory=True)
     (releases / "linked-release").symlink_to(external, target_is_directory=True)
     (modules / "@linked-scope").symlink_to(external_modules, target_is_directory=True)
     (modules / "@scope/linked-package").symlink_to(external_package, target_is_directory=True)
@@ -255,7 +255,7 @@ def test_install_fixture_cleanup_stays_within_owned_dependencies(
     monkeypatch.setattr(shutil, "rmtree", observe)
     remove_install_fixture(root)
 
-    assert sorted(deleted) == ["chat", "dist", "docs", "package", "runtime", "site", "tool"]
+    assert sorted(deleted) == [".git", "chat", "dist", "docs", "package", "runtime", "site", "tool"]
     assert not root.exists()
     assert marker.read_text(encoding="utf-8") == "external"
     assert stat.S_IMODE(marker.stat().st_mode) == 0o444
@@ -265,8 +265,6 @@ def test_install_fixture_cleanup_stays_within_owned_dependencies(
 def test_install_fixture_reports_failed_subtree_before_final_cleanup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    script = Path(__file__).resolve().parents[2] / "examples" / "install-local-smoke.py"
-    remove = runpy.run_path(str(script))["_remove_install_fixture"]
     root = tmp_path / "fixture"
     release = root / "home/.local/share/loopx/releases/installed"
     (release / "docs").mkdir(parents=True)
@@ -281,6 +279,6 @@ def test_install_fixture_reports_failed_subtree_before_final_cleanup(
     fail_docs.avoids_symlink_attacks = rmtree.avoids_symlink_attacks
     monkeypatch.setattr(shutil, "rmtree", fail_docs)
     with pytest.raises(OSError, match="busy docs"):
-        remove(root)
+        remove_install_fixture(root)
     assert (release / "docs").is_dir()
     assert not (release / "skills").exists()

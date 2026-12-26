@@ -20,11 +20,15 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from loopx.canary.runner import smoke_runtime_fixture  # noqa: E402
+
 INSTALL_SH = REPO_ROOT / "scripts" / "install-local.sh"
 INSTALLER = REPO_ROOT / "loopx" / "hosts" / "claude_goal_mode" / "scripts" / "install.py"
 
@@ -37,9 +41,13 @@ def _install_py(args, **kw):
     return _run([sys.executable, str(INSTALLER), *args], **kw)
 
 
-def _isolated_host_env(home: Path) -> dict[str, str]:
+def _isolated_host_env(home: Path, *, temp_root: Path) -> dict[str, str]:
     env = {
         "HOME": str(home),
+        # Without a writable temp root Python can publish a runtime in the checkout.
+        "TMPDIR": str(temp_root),
+        "TEMP": str(temp_root),
+        "TMP": str(temp_root),
         "PATH": os.environ.get("PATH", os.defpath),
         "SHELL": "/bin/zsh",
         # Rebuilding the environment must not restore telemetry in synthetic runs.
@@ -63,11 +71,11 @@ def _isolated_host_env(home: Path) -> dict[str, str]:
 
 def main() -> int:
     # --- 1) default install only writes lightweight slash skills --------------
-    with tempfile.TemporaryDirectory(prefix="loopx-claude-optin-smoke-") as tmp:
-        home = Path(tmp) / "home"
+    with smoke_runtime_fixture() as root:
+        home = root / "home"
         bin_dir = home / ".local" / "bin"
         bin_dir.mkdir(parents=True)
-        outside_host_root = Path(tmp) / "outside-host-root"
+        outside_host_root = root / "outside-host-root"
         outside_host_root.mkdir()
         sentinel = outside_host_root / "keep.txt"
         sentinel.write_text("outside fixture must stay unchanged\n", encoding="utf-8")
@@ -82,7 +90,7 @@ def main() -> int:
         }
         with patch.dict(os.environ, inherited_roots):
             env = {
-                **_isolated_host_env(home),
+                **_isolated_host_env(home, temp_root=root),
                 "LOOPX_BIN_DIR": str(bin_dir),
                 "LOOPX_SHELL_PROFILE": str(home / ".zshrc"),
                 "LOOPX_INSTALL_DESKTOP_APP": "0",
@@ -113,14 +121,13 @@ def main() -> int:
         assert "skipped (opt-in" in r.stdout, f"summary should mark the adapter opt-in:\n{r.stdout}"
 
     # --- 2) install.py requires an explicit scope; project scope is isolated ---
-    r = _install_py(["--skip-mcp"])  # no --scope
-    assert r.returncode != 0, "install.py must require an explicit --scope"
-
-    with tempfile.TemporaryDirectory(prefix="loopx-proj-") as d:
-        proj, other_home = Path(d) / "proj", Path(d) / "home"
+    with smoke_runtime_fixture() as root:
+        proj, other_home = root / "proj", root / "home"
         proj.mkdir()
         other_home.mkdir()
-        env = _isolated_host_env(other_home)  # prove it doesn't touch ~/.claude
+        env = _isolated_host_env(other_home, temp_root=root)  # prove it doesn't touch ~/.claude
+        r = _install_py(["--skip-mcp"], env=env)
+        assert r.returncode != 0, "install.py must require an explicit --scope"
         # dry-run writes nothing
         r = _install_py(["--scope", "project", "--project", str(proj), "--skip-mcp", "--dry-run"], env=env)
         assert r.returncode == 0, f"dry-run failed:\n{r.stdout}\n{r.stderr}"
@@ -133,17 +140,23 @@ def main() -> int:
         assert not (other_home / ".claude").exists(), "project-scope install must not touch ~/.claude"
 
     # --- 2b) hooks are opt-in (--harden) and project-scoped --------------------
-    with tempfile.TemporaryDirectory(prefix="loopx-harden-") as d:
-        proj = Path(d)
-        r = _install_py(["--scope", "project", "--project", str(proj), "--harden", "--skip-mcp"])
+    with smoke_runtime_fixture() as root:
+        proj = root / "proj"
+        proj.mkdir()
+        home = root / "home"
+        home.mkdir()
+        r = _install_py(
+            ["--scope", "project", "--project", str(proj), "--harden", "--skip-mcp"],
+            env=_isolated_host_env(home, temp_root=root),
+        )
         assert r.returncode == 0, f"--harden failed:\n{r.stdout}\n{r.stderr}"
         cfg = json.loads((proj / ".claude" / "settings.json").read_text())
         cmds = [h.get("command", "") for g in cfg.get("hooks", {}).get("PreToolUse", []) for h in g.get("hooks", [])]
         assert any("goal_policy.py" in c for c in cmds), "--harden should install the PreToolUse should_run gate"
 
     # --- 3) install never mutates existing permission rules -------------------
-    with tempfile.TemporaryDirectory(prefix="loopx-perms-") as d:
-        home = Path(d)
+    with smoke_runtime_fixture() as root:
+        home = root / "home"
         settings = home / ".claude" / "settings.json"
         settings.parent.mkdir(parents=True)
         seed = {
@@ -152,7 +165,7 @@ def main() -> int:
                 {"type": "command", "command": "echo user-owned-hook"}]}]},
         }
         settings.write_text(json.dumps(seed), encoding="utf-8")
-        env = _isolated_host_env(home)
+        env = _isolated_host_env(home, temp_root=root)
         # default (no --harden): does not touch settings.json, prints a suggestion
         r = _install_py(["--scope", "user", "--skip-mcp"], env=env)
         assert r.returncode == 0, f"user install failed:\n{r.stdout}\n{r.stderr}"
