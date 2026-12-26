@@ -1079,3 +1079,44 @@ test("P2 #3/#4/#5: action kinds, trailing-dot timestamp, resume_when message, de
   assert.equal(verdicts[0].status, "stale");
   assert.equal(verdicts[1].unchanged, true);
 });
+
+test("Opus P2 #1: pythonStrOrEmpty and pythonRepr preserve source_number_tokens", () => {
+  const numText = normalizeChatAction({
+    action_kind: "todo.create",
+    parameters: { goal_id: "g1", text: 10 },
+    host_facts: {},
+    source_number_tokens: [[["parameters", "text"], "10.0"]],
+  });
+  assert.equal(numText.outcome, "normalized");
+  assert.equal(numText.parameters.text, "10.0");
+
+  const bigText = normalizeChatAction({
+    action_kind: "todo.create",
+    parameters: { goal_id: "g1", text: 9007199254740993 },
+    host_facts: {},
+    source_number_tokens: [[["parameters", "text"], "9007199254740993"]],
+  });
+  assert.equal(bigText.outcome, "normalized");
+  assert.equal(bigText.parameters.text, "9007199254740993");
+
+  const nestedMsg = normalizeChatAction({
+    action_kind: "run.correct",
+    parameters: {
+      goal_id: "g1",
+      session_id: "s1",
+      message: { amount: 10, neg: -0, big: 9007199254740993, list: [2] },
+    },
+    host_facts: {},
+    source_number_tokens: [
+      [["parameters", "message", "amount"], "10.0"],
+      [["parameters", "message", "neg"], "-0.0"],
+      [["parameters", "message", "big"], "9007199254740993"],
+      [["parameters", "message", "list", 0], "2.0"],
+    ],
+  });
+  assert.equal(nestedMsg.outcome, "normalized");
+  assert.equal(
+    nestedMsg.parameters.message,
+    "{'amount': 10.0, 'neg': -0.0, 'big': 9007199254740993, 'list': [2.0]}",
+  );
+});

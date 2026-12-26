@@ -242,7 +242,11 @@ function pythonTruthy(value: unknown): boolean {
   return Boolean(value);
 }
 
-function pythonRepr(value: unknown): string {
+function pythonRepr(
+  value: unknown,
+  tokenMap?: NumberTokenMap,
+  path?: (string | number)[],
+): string {
   if (value === null || value === undefined) return "None";
   if (value === true) return "True";
   if (value === false) return "False";
@@ -250,29 +254,60 @@ function pythonRepr(value: unknown): string {
     const escaped = value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     return `'${escaped}'`;
   }
-  if (typeof value === "number") return String(value);
-  if (Array.isArray(value)) return `[${value.map(pythonRepr).join(", ")}]`;
+  if (typeof value === "number") {
+    const token = tokenMap && path ? tokenMap.get(JSON.stringify(path)) : undefined;
+    if (token !== undefined) return token;
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value
+      .map((item, index) => pythonRepr(item, tokenMap, path ? [...path, index] : undefined))
+      .join(", ")}]`;
+  }
   if (typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>);
-    return `{${entries.map(([k, v]) => `${pythonRepr(k)}: ${pythonRepr(v)}`).join(", ")}}`;
+    return `{${entries
+      .map(
+        ([k, v]) =>
+          `${pythonRepr(k)}: ${pythonRepr(v, tokenMap, path ? [...path, k] : undefined)}`,
+      )
+      .join(", ")}}`;
   }
   return String(value);
 }
 
-function pythonStrOrEmpty(value: unknown): string {
+function pythonStrOrEmpty(
+  value: unknown,
+  tokenMap?: NumberTokenMap,
+  path?: (string | number)[],
+): string {
   if (!pythonTruthy(value)) return "";
   if (typeof value === "string") return value;
   if (value === true) return "True";
-  if (Array.isArray(value) || typeof value === "object") return pythonRepr(value);
+  if (typeof value === "number") {
+    const token = tokenMap && path ? tokenMap.get(JSON.stringify(path)) : undefined;
+    if (token !== undefined) return token;
+    return String(value);
+  }
+  if (Array.isArray(value) || typeof value === "object") return pythonRepr(value, tokenMap, path);
   return String(value);
 }
 
-function pythonStr(value: unknown): string {
+function pythonStr(
+  value: unknown,
+  tokenMap?: NumberTokenMap,
+  path?: (string | number)[],
+): string {
   if (value === null || value === undefined) return "None";
   if (value === true) return "True";
   if (value === false) return "False";
   if (typeof value === "string") return value;
-  if (Array.isArray(value) || typeof value === "object") return pythonRepr(value);
+  if (typeof value === "number") {
+    const token = tokenMap && path ? tokenMap.get(JSON.stringify(path)) : undefined;
+    if (token !== undefined) return token;
+    return String(value);
+  }
+  if (Array.isArray(value) || typeof value === "object") return pythonRepr(value, tokenMap, path);
   return String(value);
 }
 
@@ -292,16 +327,27 @@ function fail(message: string): never {
   throw new EffectRuntimeRequestError(message);
 }
 
-function opaque(value: unknown, field: string): string {
-  const token = stripPythonWhitespace(pythonStrOrEmpty(value));
+function opaque(
+  value: unknown,
+  field: string,
+  tokenMap?: NumberTokenMap,
+  path?: (string | number)[],
+): string {
+  const token = stripPythonWhitespace(pythonStrOrEmpty(value, tokenMap, path));
   if (!OPAQUE_ID_PATTERN.test(token)) {
     fail(`${field} must be a compact opaque id`);
   }
   return token;
 }
 
-function text(value: unknown, field: string, limit = 1000): string {
-  const compacted = compactPythonWhitespace(pythonStrOrEmpty(value));
+function text(
+  value: unknown,
+  field: string,
+  limit = 1000,
+  tokenMap?: NumberTokenMap,
+  path?: (string | number)[],
+): string {
+  const compacted = compactPythonWhitespace(pythonStrOrEmpty(value, tokenMap, path));
   if (!compacted || compactPythonTextLength(compacted) > limit) {
     fail(`${field} must be bounded visible text`);
   }
@@ -520,10 +566,10 @@ function normalizeOperationExecute(
   }
   const normalizedProjection: JsonObject = {
     schema_version: "loopx_operation_projection_v0",
-    title: text(projectionValues.title, "projection.title", 80),
-    subtitle: text(projectionValues.subtitle, "projection.subtitle", 120),
-    focus: text(projectionValues.focus, "projection.focus", 120),
-    warning: text(projectionValues.warning, "projection.warning", 300),
+    title: text(projectionValues.title, "projection.title", 80, tokenMap, ["parameters", "projection", "title"]),
+    subtitle: text(projectionValues.subtitle, "projection.subtitle", 120, tokenMap, ["parameters", "projection", "subtitle"]),
+    focus: text(projectionValues.focus, "projection.focus", 120, tokenMap, ["parameters", "projection", "focus"]),
+    warning: text(projectionValues.warning, "projection.warning", 300, tokenMap, ["parameters", "projection", "warning"]),
   };
   if (typeof projectionValues.simulated !== "boolean") {
     fail("operation projection simulated must be true or false");
@@ -543,8 +589,8 @@ function normalizeOperationExecute(
       fail(`operation projection field ${index + 1} is invalid`);
     }
     return {
-      label: text(fieldObj.label, `projection.fields[${index}].label`, 40),
-      value: text(fieldObj.value, `projection.fields[${index}].value`, 120),
+      label: text(fieldObj.label, `projection.fields[${index}].label`, 40, tokenMap, ["parameters", "projection", "fields", index, "label"]),
+      value: text(fieldObj.value, `projection.fields[${index}].value`, 120, tokenMap, ["parameters", "projection", "fields", index, "value"]),
     };
   });
   normalizedProjection.fields = normalizedFields;
@@ -656,6 +702,7 @@ function normalizeOperationExecute(
 function normalizeTodoCreate(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
@@ -665,22 +712,22 @@ function normalizeTodoCreate(
     "endpoint_id",
     "start_execution",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const result: JsonObject = {
     goal_id: goalId,
-    text: text(values.text, "text", 400),
+    text: text(values.text, "text", 400, tokenMap, ["parameters", "text"]),
   };
   if (Object.hasOwn(values, "priority")) {
     result.priority = values.priority;
   }
   let postHostChecks: JsonObject | undefined;
   if (pythonTruthy(values.endpoint_id)) {
-    const endpointId = opaque(values.endpoint_id, "endpoint_id");
+    const endpointId = opaque(values.endpoint_id, "endpoint_id", tokenMap, ["parameters", "endpoint_id"]);
     result.endpoint_id = endpointId;
     postHostChecks = { resolve_endpoint_agent: { goal_id: goalId, endpoint_id: endpointId } };
   } else if (pythonTruthy(values.agent_id)) {
-    const agentId = opaque(values.agent_id, "agent_id");
+    const agentId = opaque(values.agent_id, "agent_id", tokenMap, ["parameters", "agent_id"]);
     if (!registeredAgentSet(hostFacts).has(agentId)) {
       return gate("agent.bind", {
         kind: "agent_binding_required",
@@ -733,11 +780,11 @@ function normalizeTodoUpdate(
     "task_lease_expected_version",
     "review_basis",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const result: JsonObject = {
     goal_id: goalId,
-    todo_id: opaque(values.todo_id, "todo_id"),
+    todo_id: opaque(values.todo_id, "todo_id", tokenMap, ["parameters", "todo_id"]),
   };
   const operation = stripPythonWhitespace(
     pythonTruthy(values.operation) ? pythonStr(values.operation) : "edit",
@@ -789,38 +836,40 @@ function normalizeTodoUpdate(
       values.text,
       "text",
       Object.hasOwn(result, "review_basis") ? 8000 : 400,
+      tokenMap,
+      ["parameters", "text"],
     );
   }
   if (pythonTruthy(values.status)) {
-    const status = stripPythonWhitespace(pythonStr(values.status)).toLowerCase();
+    const status = stripPythonWhitespace(pythonStr(values.status, tokenMap, ["parameters", "status"])).toLowerCase();
     if (!TODO_UPDATE_STATUSES.has(status)) {
       fail("todo.update status must be open, blocked, or deferred");
     }
     result.status = status;
   }
   if (pythonTruthy(values.note)) {
-    result.note = text(values.note, "note", 600);
+    result.note = text(values.note, "note", 600, tokenMap, ["parameters", "note"]);
   }
   if (pythonTruthy(values.evidence)) {
     if (operation !== "complete") {
       fail("todo.update evidence requires operation=complete");
     }
-    result.evidence = text(values.evidence, "evidence", 600);
+    result.evidence = text(values.evidence, "evidence", 600, tokenMap, ["parameters", "evidence"]);
   }
   if (Object.hasOwn(values, "priority")) {
     result.priority = values.priority;
   }
   let postHostChecks: JsonObject | undefined;
   if (pythonTruthy(values.endpoint_id)) {
-    const endpointId = opaque(values.endpoint_id, "endpoint_id");
+    const endpointId = opaque(values.endpoint_id, "endpoint_id", tokenMap, ["parameters", "endpoint_id"]);
     result.endpoint_id = endpointId;
     postHostChecks = { resolve_endpoint_agent: { goal_id: goalId, endpoint_id: endpointId } };
   } else if (pythonTruthy(values.agent_id)) {
-    result.agent_id = opaque(values.agent_id, "agent_id");
+    result.agent_id = opaque(values.agent_id, "agent_id", tokenMap, ["parameters", "agent_id"]);
   }
   if (pythonTruthy(values.resume_when)) {
     result.resume_when = requireSupportedResumeWhen(
-      text(values.resume_when, "resume_when", 240),
+      text(values.resume_when, "resume_when", 240, tokenMap, ["parameters", "resume_when"]),
     );
   }
   if (values.successor_todo_ids !== undefined && values.successor_todo_ids !== null) {
@@ -829,7 +878,7 @@ function normalizeTodoUpdate(
     }
     result.successor_todo_ids = values.successor_todo_ids
       .slice(0, 20)
-      .map((item) => opaque(item, "successor_todo_ids"));
+      .map((item, idx) => opaque(item, "successor_todo_ids", tokenMap, ["parameters", "successor_todo_ids", idx]));
   }
   if (values.no_followup !== undefined && values.no_followup !== null) {
     if (typeof values.no_followup !== "boolean") {
@@ -904,6 +953,7 @@ function normalizeTodoUpdate(
 function normalizeRunCorrect(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
@@ -911,16 +961,16 @@ function normalizeRunCorrect(
     "message",
     "client_turn_id",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
-  const sessionId = opaque(values.session_id, "session_id");
+  const sessionId = opaque(values.session_id, "session_id", tokenMap, ["parameters", "session_id"]);
   const normalized: JsonObject = {
     goal_id: goalId,
     session_id: sessionId,
-    message: text(values.message, "message", 4000),
+    message: text(values.message, "message", 4000, tokenMap, ["parameters", "message"]),
   };
   if (pythonTruthy(values.client_turn_id)) {
-    normalized.client_turn_id = opaque(values.client_turn_id, "client_turn_id");
+    normalized.client_turn_id = opaque(values.client_turn_id, "client_turn_id", tokenMap, ["parameters", "client_turn_id"]);
   }
   return ok(normalized);
 }
@@ -956,7 +1006,7 @@ function normalizeGoalCreate(
   }
   const result: JsonObject = {
     goal_id: goalId,
-    title: text(values.title, "title", 200),
+    title: text(values.title, "title", 200, tokenMap, ["parameters", "title"]),
   };
   if (Object.hasOwn(values, "open_session")) {
     if (typeof values.open_session !== "boolean") {
@@ -990,7 +1040,7 @@ function normalizeGoalCreate(
     "stop_condition",
   ] as const) {
     if (pythonTruthy(values[field])) {
-      result[field] = text(values[field], field, 1000);
+      result[field] = text(values[field], field, 1000, tokenMap, ["parameters", field]);
     }
   }
   if (
@@ -1129,6 +1179,8 @@ function normalizeGoalCreate(
         heartbeat.timezone,
         "heartbeat.timezone",
         80,
+        tokenMap,
+        ["parameters", "heartbeat", "timezone"],
       );
     }
     result.heartbeat = normalizedHeartbeat;
@@ -1139,7 +1191,7 @@ function normalizeGoalCreate(
     }
     result.initial_todos = values.initial_todos
       .slice(0, 20)
-      .map((item) => text(item, "initial_todos", 400));
+      .map((item, idx) => text(item, "initial_todos", 400, tokenMap, ["parameters", "initial_todos", idx]));
   }
   return ok(result);
 }
@@ -1147,6 +1199,7 @@ function normalizeGoalCreate(
 function normalizeGoalUpdate(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   if (
     Object.hasOwn(parameters, "reason") ||
@@ -1160,7 +1213,7 @@ function normalizeGoalUpdate(
       "source_ref",
       "prepared_by",
     ]);
-    const goalId = opaque(values.goal_id, "goal_id");
+    const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
     requireHostGoal(hostFacts);
     const actor = values.prepared_by === undefined ? null : values.prepared_by;
     if (actor !== null) {
@@ -1171,9 +1224,9 @@ function normalizeGoalUpdate(
     }
     return ok({
       goal_id: goalId,
-      objective: text(values.objective, "objective", 4096),
-      reason: text(values.reason, "reason", 1024),
-      source_ref: text(values.source_ref, "source_ref", 256),
+      objective: text(values.objective, "objective", 4096, tokenMap, ["parameters", "objective"]),
+      reason: text(values.reason, "reason", 1024, tokenMap, ["parameters", "reason"]),
+      source_ref: text(values.source_ref, "source_ref", 256, tokenMap, ["parameters", "source_ref"]),
       prepared_by: actor,
     });
   }
@@ -1184,11 +1237,11 @@ function normalizeGoalUpdate(
     "status",
     "write_scope",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const keys = Object.keys(values);
   if (keys.length === 2 && keys.includes("goal_id") && keys.includes("title")) {
-    const title = text(values.title, "title", 200);
+    const title = text(values.title, "title", 200, tokenMap, ["parameters", "title"]);
     if (typeof values.title !== "string") {
       fail("title must be bounded visible text");
     }
@@ -1199,7 +1252,7 @@ function normalizeGoalUpdate(
   for (const field of ["title", "objective", "status"] as const) {
     if (Object.hasOwn(values, field)) {
       result[field] = pythonTruthy(values[field])
-        ? text(values[field], field, 1000)
+        ? text(values[field], field, 1000, tokenMap, ["parameters", field])
         : null;
     }
   }
@@ -1211,7 +1264,7 @@ function normalizeGoalUpdate(
     }
     result.write_scope = values.write_scope
       .slice(0, 20)
-      .map((item) => text(item, "write_scope", 160));
+      .map((item, idx) => text(item, "write_scope", 160, tokenMap, ["parameters", "write_scope", idx]));
   }
   if (Object.keys(result).length === 1) {
     fail("goal.update requires at least one change");
@@ -1222,6 +1275,7 @@ function normalizeGoalUpdate(
 function normalizeGoalLifecycle(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
@@ -1229,10 +1283,10 @@ function normalizeGoalLifecycle(
     "reason",
     "expected_state_fingerprint",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const operation = stripPythonWhitespace(
-    pythonStrOrEmpty(values.operation),
+    pythonStrOrEmpty(values.operation, tokenMap, ["parameters", "operation"]),
   ).toLowerCase();
   if (!GOAL_LIFECYCLE_OPERATIONS.has(operation)) {
     fail("goal.lifecycle operation must be stop, resume, or delete");
@@ -1242,7 +1296,7 @@ function normalizeGoalLifecycle(
   }
   const result: JsonObject = { goal_id: goalId, operation };
   if (pythonTruthy(values.reason)) {
-    result.reason = text(values.reason, "reason", 600);
+    result.reason = text(values.reason, "reason", 600, tokenMap, ["parameters", "reason"]);
   }
   if (Object.hasOwn(values, "expected_state_fingerprint")) {
     const fingerprint = values.expected_state_fingerprint;
@@ -1263,17 +1317,19 @@ function normalizeGoalLifecycle(
 function normalizeAgentBind(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, ["goal_id", "agent_id"]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
-  const agentId = opaque(values.agent_id, "agent_id");
+  const agentId = opaque(values.agent_id, "agent_id", tokenMap, ["parameters", "agent_id"]);
   return ok({ goal_id: goalId, agent_id: agentId });
 }
 
 function normalizeHeartbeatBind(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
@@ -1284,15 +1340,15 @@ function normalizeHeartbeatBind(
     "notification_policy",
     "operation",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const operation = stripPythonWhitespace(
-    pythonTruthy(values.operation) ? pythonStr(values.operation) : "bind",
+    pythonTruthy(values.operation) ? pythonStr(values.operation, tokenMap, ["parameters", "operation"]) : "bind",
   ).toLowerCase();
   if (!HEARTBEAT_OPERATIONS.has(operation)) {
     fail("heartbeat operation must be bind, edit, pause, resume, or stop");
   }
-  const agentId = opaque(values.agent_id, "agent_id");
+  const agentId = opaque(values.agent_id, "agent_id", tokenMap, ["parameters", "agent_id"]);
   const result: JsonObject = {
     goal_id: goalId,
     agent_id: agentId,
@@ -1302,19 +1358,23 @@ function normalizeHeartbeatBind(
     result.cadence = normalizeCadence(values.cadence);
   }
   if (pythonTruthy(values.timezone)) {
-    result.timezone = text(values.timezone, "timezone", 80);
+    result.timezone = text(values.timezone, "timezone", 80, tokenMap, ["parameters", "timezone"]);
   }
   if (pythonTruthy(values.stop_condition)) {
     result.stop_condition = text(
       values.stop_condition,
       "stop_condition",
       160,
+      tokenMap,
+      ["parameters", "stop_condition"],
     ).toLowerCase();
   }
   if (pythonTruthy(values.notification_policy)) {
     result.notification_policy = opaque(
       values.notification_policy,
       "notification_policy",
+      tokenMap,
+      ["parameters", "notification_policy"],
     );
   }
   if (
@@ -1334,19 +1394,20 @@ function normalizeHeartbeatBind(
 function normalizeTeamPlan(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
     "plan",
     "requested_by",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const plan = jsonObject(values.plan);
   if (plan === null) {
     fail("team.plan requires the validated plan object");
   }
-  if (pythonStrOrEmpty(plan.goal_id) !== goalId) {
+  if (pythonStrOrEmpty(plan.goal_id, tokenMap, ["parameters", "plan", "goal_id"]) !== goalId) {
     fail("team.plan Goal must match the plan's own Goal");
   }
   const supportedActionKinds = Array.isArray(hostFacts.supported_action_kinds)
@@ -1365,26 +1426,35 @@ function normalizeTeamPlan(
     requested_by: opaque(
       pythonTruthy(values.requested_by) ? values.requested_by : "owner",
       "requested_by",
+      tokenMap,
+      ["parameters", "requested_by"],
     ),
   });
 }
 
-function normalizeStopCondition(raw: unknown): string {
-  const rawText = text(raw, "stop_condition", 160);
+function normalizeStopCondition(
+  raw: unknown,
+  tokenMap: NumberTokenMap,
+): string {
+  const rawText = text(raw, "stop_condition", 160, tokenMap, ["parameters", "stop_condition"]);
   const parsedMicros = parseTimestampMicros(rawText);
   return parsedMicros !== null
     ? utcIsoformatFromMicros(parsedMicros)
     : rawText.toLowerCase();
 }
 
-function normalizeTaskRepository(raw: unknown): string {
-  const repo = text(raw, "task_repository", 200);
+function normalizeTaskRepository(
+  raw: unknown,
+  tokenMap: NumberTokenMap,
+): string {
+  const repo = text(raw, "task_repository", 200, tokenMap, ["parameters", "task_repository"]);
   return REPO_PATTERN.test(repo) ? `git:github.com/${repo}` : repo;
 }
 
 function normalizeMonitorCreate(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
@@ -1398,15 +1468,15 @@ function normalizeMonitorCreate(
     "notification_rule",
     "signal_scope",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const result: JsonObject = {
     goal_id: goalId,
-    agent_id: opaque(values.agent_id, "agent_id"),
-    target: text(values.target, "target", 400),
-    target_key: opaque(values.target_key, "target_key"),
+    agent_id: opaque(values.agent_id, "agent_id", tokenMap, ["parameters", "agent_id"]),
+    target: text(values.target, "target", 400, tokenMap, ["parameters", "target"]),
+    target_key: opaque(values.target_key, "target_key", tokenMap, ["parameters", "target_key"]),
     cadence: normalizeCadence(values.cadence),
-    timezone: text(values.timezone, "timezone", 80),
+    timezone: text(values.timezone, "timezone", 80, tokenMap, ["parameters", "timezone"]),
   };
   if (values.signal_scope !== undefined && values.signal_scope !== null) {
     if (jsonObject(values.signal_scope) === null) {
@@ -1417,16 +1487,18 @@ function normalizeMonitorCreate(
     );
   }
   if (pythonTruthy(values.task_repository)) {
-    result.task_repository = normalizeTaskRepository(values.task_repository);
+    result.task_repository = normalizeTaskRepository(values.task_repository, tokenMap);
   }
   if (pythonTruthy(values.stop_condition)) {
-    result.stop_condition = normalizeStopCondition(values.stop_condition);
+    result.stop_condition = normalizeStopCondition(values.stop_condition, tokenMap);
   }
   if (pythonTruthy(values.notification_rule)) {
     result.notification_rule = text(
       values.notification_rule,
       "notification_rule",
       400,
+      tokenMap,
+      ["parameters", "notification_rule"],
     );
   }
   return ok(result);
@@ -1435,6 +1507,7 @@ function normalizeMonitorCreate(
 function normalizeMonitorUpdate(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
@@ -1451,10 +1524,10 @@ function normalizeMonitorUpdate(
     "signal_scope",
     "claim_operation_id",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const operation = stripPythonWhitespace(
-    pythonStrOrEmpty(values.operation),
+    pythonStrOrEmpty(values.operation, tokenMap, ["parameters", "operation"]),
   ).toLowerCase();
   if (!MONITOR_UPDATE_OPERATIONS.has(operation)) {
     fail(
@@ -1463,8 +1536,8 @@ function normalizeMonitorUpdate(
   }
   const result: JsonObject = {
     goal_id: goalId,
-    todo_id: opaque(values.todo_id, "todo_id"),
-    agent_id: opaque(values.agent_id, "agent_id"),
+    todo_id: opaque(values.todo_id, "todo_id", tokenMap, ["parameters", "todo_id"]),
+    agent_id: opaque(values.agent_id, "agent_id", tokenMap, ["parameters", "agent_id"]),
     operation,
   };
   if (values.signal_scope !== undefined && values.signal_scope !== null) {
@@ -1477,27 +1550,27 @@ function normalizeMonitorUpdate(
   }
   let postHostChecks: JsonObject | undefined;
   if (pythonTruthy(values.endpoint_id)) {
-    const endpointId = opaque(values.endpoint_id, "endpoint_id");
+    const endpointId = opaque(values.endpoint_id, "endpoint_id", tokenMap, ["parameters", "endpoint_id"]);
     result.endpoint_id = endpointId;
     postHostChecks = { resolve_endpoint_agent: { goal_id: goalId, endpoint_id: endpointId } };
   }
   if (pythonTruthy(values.target)) {
-    result.target = text(values.target, "target", 400);
+    result.target = text(values.target, "target", 400, tokenMap, ["parameters", "target"]);
   }
   if (pythonTruthy(values.target_key)) {
-    result.target_key = opaque(values.target_key, "target_key");
+    result.target_key = opaque(values.target_key, "target_key", tokenMap, ["parameters", "target_key"]);
   }
   if (pythonTruthy(values.task_repository)) {
-    result.task_repository = normalizeTaskRepository(values.task_repository);
+    result.task_repository = normalizeTaskRepository(values.task_repository, tokenMap);
   }
   if (pythonTruthy(values.cadence)) {
     result.cadence = normalizeCadence(values.cadence);
   }
   if (pythonTruthy(values.stop_condition)) {
-    result.stop_condition = normalizeStopCondition(values.stop_condition);
+    result.stop_condition = normalizeStopCondition(values.stop_condition, tokenMap);
   }
   if (pythonTruthy(values.session_id)) {
-    result.session_id = opaque(values.session_id, "session_id");
+    result.session_id = opaque(values.session_id, "session_id", tokenMap, ["parameters", "session_id"]);
   }
   if (operation === "edit" && Object.keys(result).length === 4) {
     fail(
@@ -1511,7 +1584,7 @@ function normalizeMonitorUpdate(
         "claim_operation_id requires a monitor edit and an opaque claim reference",
       );
     }
-    result.claim_operation_id = opaque(claim, "claim_operation_id");
+    result.claim_operation_id = opaque(claim, "claim_operation_id", tokenMap, ["parameters", "claim_operation_id"]);
   }
   return ok(result, postHostChecks);
 }
@@ -1531,7 +1604,7 @@ function normalizePrMerge(
     "approval_review",
     "bypassed_gates",
   ]);
-  const repository = stripPythonWhitespace(pythonStrOrEmpty(values.repository));
+  const repository = stripPythonWhitespace(pythonStrOrEmpty(values.repository, tokenMap, ["parameters", "repository"]));
   if (!REPO_PATTERN.test(repository)) {
     fail("pr.merge repository must be <owner>/<repo>");
   }
@@ -1543,7 +1616,7 @@ function normalizePrMerge(
     fail("pr.merge pr_number must be a positive integer");
   }
   const method = stripPythonWhitespace(
-    pythonTruthy(values.merge_method) ? pythonStr(values.merge_method) : "squash",
+    pythonTruthy(values.merge_method) ? pythonStr(values.merge_method, tokenMap, ["parameters", "merge_method"]) : "squash",
   ).toLowerCase();
   if (!PR_MERGE_METHODS.has(method)) {
     fail("pr.merge merge_method must be squash, merge, or rebase");
@@ -1566,7 +1639,7 @@ function normalizePrMerge(
     ["pr_url", 300],
   ] as const) {
     if (values[field] !== undefined && values[field] !== null) {
-      result[field] = text(values[field], field, limit);
+      result[field] = text(values[field], field, limit, tokenMap, ["parameters", field]);
     }
   }
   if (values.approval_review !== undefined && values.approval_review !== null) {
@@ -1593,6 +1666,7 @@ function normalizePrMerge(
 function normalizeGateResolve(
   parameters: JsonObject,
   hostFacts: JsonObject,
+  tokenMap: NumberTokenMap,
 ): NormalizationResult {
   const values = allowedParameters(parameters, [
     "goal_id",
@@ -1601,24 +1675,24 @@ function normalizeGateResolve(
     "note",
     "agent_id",
   ]);
-  const goalId = opaque(values.goal_id, "goal_id");
+  const goalId = opaque(values.goal_id, "goal_id", tokenMap, ["parameters", "goal_id"]);
   requireHostGoal(hostFacts);
   const decision = stripPythonWhitespace(
-    pythonStrOrEmpty(values.decision),
+    pythonStrOrEmpty(values.decision, tokenMap, ["parameters", "decision"]),
   ).toLowerCase();
   if (!GATE_DECISIONS.has(decision)) {
     fail("gate decision must be approve, reject, cancel, or defer");
   }
   const result: JsonObject = {
     goal_id: goalId,
-    todo_id: opaque(values.todo_id, "todo_id"),
+    todo_id: opaque(values.todo_id, "todo_id", tokenMap, ["parameters", "todo_id"]),
     decision,
   };
   if (pythonTruthy(values.note)) {
-    result.note = text(values.note, "note", 600);
+    result.note = text(values.note, "note", 600, tokenMap, ["parameters", "note"]);
   }
   if (pythonTruthy(values.agent_id)) {
-    result.agent_id = opaque(values.agent_id, "agent_id");
+    result.agent_id = opaque(values.agent_id, "agent_id", tokenMap, ["parameters", "agent_id"]);
   }
   return ok(result);
 }
@@ -1636,31 +1710,31 @@ export function normalizeChatAction(params: JsonObject): NormalizationResult {
     case "operation.execute":
       return normalizeOperationExecute(parameters, hostFacts, tokenMap);
     case "todo.create":
-      return normalizeTodoCreate(parameters, hostFacts);
+      return normalizeTodoCreate(parameters, hostFacts, tokenMap);
     case "todo.update":
       return normalizeTodoUpdate(parameters, hostFacts, tokenMap);
     case "run.correct":
-      return normalizeRunCorrect(parameters, hostFacts);
+      return normalizeRunCorrect(parameters, hostFacts, tokenMap);
     case "goal.create":
       return normalizeGoalCreate(parameters, hostFacts, tokenMap);
     case "goal.update":
-      return normalizeGoalUpdate(parameters, hostFacts);
+      return normalizeGoalUpdate(parameters, hostFacts, tokenMap);
     case "goal.lifecycle":
-      return normalizeGoalLifecycle(parameters, hostFacts);
+      return normalizeGoalLifecycle(parameters, hostFacts, tokenMap);
     case "agent.bind":
-      return normalizeAgentBind(parameters, hostFacts);
+      return normalizeAgentBind(parameters, hostFacts, tokenMap);
     case "heartbeat.bind":
-      return normalizeHeartbeatBind(parameters, hostFacts);
+      return normalizeHeartbeatBind(parameters, hostFacts, tokenMap);
     case "team.plan":
-      return normalizeTeamPlan(parameters, hostFacts);
+      return normalizeTeamPlan(parameters, hostFacts, tokenMap);
     case "monitor.create":
-      return normalizeMonitorCreate(parameters, hostFacts);
+      return normalizeMonitorCreate(parameters, hostFacts, tokenMap);
     case "monitor.update":
-      return normalizeMonitorUpdate(parameters, hostFacts);
+      return normalizeMonitorUpdate(parameters, hostFacts, tokenMap);
     case "pr.merge":
       return normalizePrMerge(parameters, tokenMap);
     case "gate.resolve":
-      return normalizeGateResolve(parameters, hostFacts);
+      return normalizeGateResolve(parameters, hostFacts, tokenMap);
     default:
       fail(`unsupported action_kind: ${actionKind}`);
   }

@@ -19,7 +19,13 @@ from loopx.control_plane.collaboration.action_store import ACTION_KINDS, ChatAct
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
 )
-from loopx.control_plane.effect_runtime import EffectRuntimeNodeProbeError, EffectRuntimeRejected
+from loopx.control_plane.effect_runtime import (
+    EffectRuntimeHostPermissionError,
+    EffectRuntimeNodeProbeError,
+    EffectRuntimeRejected,
+    EffectRuntimeResponseAmbiguous,
+    EffectRuntimeStartupError,
+)
 from loopx.control_plane.runtime.time import utc_isoformat
 
 _REF_MONITOR_SEMANTIC_CONFIG_FIELDS = (
@@ -562,3 +568,277 @@ def test_r2_p1_operation_omits_origin_goal_ref_when_scope_ref_is_none(
         ),
     )
     assert "origin_goal_ref" not in normalized
+
+
+# =========================================================================
+# Claude Opus review P1 / P2 regression tests
+# =========================================================================
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: EffectRuntimeNodeProbeError("node missing", diagnostic_code="node_missing"),
+        lambda: EffectRuntimeStartupError("startup failed", diagnostic_code="startup_failed"),
+        lambda: EffectRuntimeHostPermissionError(),
+    ],
+)
+def test_opus_p1_effect_runtime_errors_return_503_and_preserve_preview_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: object,
+) -> None:
+    service = _make_service(tmp_path)
+    proposal = service.store.create_preview(
+        action_kind="todo.create",
+        summary="Keep preview_ready on runtime failure",
+        normalized_parameters={"goal_id": "g1", "text": "Keep me ready"},
+        context={"kind": "goal", "goal_id": "g1"},
+        expected_state_fingerprint="a" * 64,
+        permission_classification="workspace_write",
+        validation_evidence=["synthetic test"],
+        available_transitions=["apply", "cancel"],
+        idempotency_key=f"rt-err-{id(exc_factory)}",
+    )
+    proposal_id = str(proposal["proposal_id"])
+
+    def _fail(*args: object, **kwargs: object) -> object:
+        raise exc_factory()  # type: ignore[operator]
+
+    monkeypatch.setattr(proposal_freshness, "effect_runtime_result", _fail)
+
+    captured: dict[str, object] = {}
+
+    class _FakeHandler(action_api.ChatActionRequestMixin):
+        path = "/api/actions"
+        server = SimpleNamespace(action_service=service, action_store=service.store)
+
+        def _read_json(self) -> dict[str, object]:
+            return {}
+
+        def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+            captured.update({"message": message, "status": status, "error_code": error_code})
+
+        def _send_json(self, payload: dict[str, object], *, status: int = 200) -> None:
+            captured.update({"payload": payload, "status": status})
+
+    handler = _FakeHandler()
+
+    # apply must return 503 and NOT call _mark_action_failed
+    captured.clear()
+    handler._action_apply(proposal_id)
+    assert captured["status"] == 503
+    assert captured["error_code"] == "effect_runtime_unavailable"
+    assert service.store.load(proposal_id)["status"] == "preview_ready"
+
+    # snapshot must return 503
+    captured.clear()
+    handler._action_snapshot(proposal_id)
+    assert captured["status"] == 503
+    assert captured["error_code"] == "effect_runtime_unavailable"
+
+    # list must return 503
+    captured.clear()
+    handler._action_list()
+    assert captured["status"] == 503
+    assert captured["error_code"] == "effect_runtime_unavailable"
+
+    # transition (regenerate) must return 503
+    captured.clear()
+    handler._action_transition(proposal_id, "regenerate")
+    assert captured["status"] == 503
+    assert captured["error_code"] == "effect_runtime_unavailable"
+
+    # cancel mutation path also maps runtime errors to 503
+    monkeypatch.setattr(service, "cancel", _fail)
+    captured.clear()
+    handler._action_cancel(proposal_id)
+    assert captured["status"] == 503
+    assert captured["error_code"] == "effect_runtime_unavailable"
+
+
+def test_ambiguous_response_is_never_mapped_to_503_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _make_service(tmp_path)
+    proposal = service.store.create_preview(
+        action_kind="todo.create",
+        summary="Ambiguous response check",
+        normalized_parameters={"goal_id": "g1", "text": "Check ambiguous"},
+        context={"kind": "goal", "goal_id": "g1"},
+        expected_state_fingerprint="b" * 64,
+        permission_classification="workspace_write",
+        validation_evidence=["synthetic test"],
+        available_transitions=["apply", "cancel"],
+        idempotency_key="ambiguous-rt-1",
+    )
+    proposal_id = str(proposal["proposal_id"])
+
+    def _ambiguous(*args: object, **kwargs: object) -> object:
+        raise EffectRuntimeResponseAmbiguous("chat.proposal.project_freshness", timeout=10.0)
+
+    monkeypatch.setattr(proposal_freshness, "effect_runtime_result", _ambiguous)
+    captured: dict[str, object] = {}
+
+    class _FakeHandler(action_api.ChatActionRequestMixin):
+        path = "/api/actions"
+        server = SimpleNamespace(action_service=service, action_store=service.store)
+
+        def _read_json(self) -> dict[str, object]:
+            return {}
+
+        def _send_error(self, message: str, *, status: int, error_code: str) -> None:
+            captured.update({"message": message, "status": status, "error_code": error_code})
+
+        def _send_json(self, payload: dict[str, object], *, status: int = 200) -> None:
+            captured.update({"payload": payload, "status": status})
+
+    handler = _FakeHandler()
+
+    # snapshot / list / cancel must propagate EffectRuntimeResponseAmbiguous, NOT 503
+    with pytest.raises(EffectRuntimeResponseAmbiguous):
+        handler._action_snapshot(proposal_id)
+    with pytest.raises(EffectRuntimeResponseAmbiguous):
+        handler._action_list()
+    orig_cancel = service.cancel
+    monkeypatch.setattr(service, "cancel", _ambiguous)
+    with pytest.raises(EffectRuntimeResponseAmbiguous):
+        handler._action_cancel(proposal_id)
+    monkeypatch.setattr(service, "cancel", orig_cancel)
+
+    # apply must hit the durable 424 failure path and mark failed, NEVER 503
+    handler._action_apply(proposal_id)
+    assert captured["status"] == 424
+    assert captured["payload"]["error_code"] == "canonical_action_failed"
+    assert service.store.load(proposal_id)["status"] == "failed"
+
+    # preview must NOT return 503 (keeps origin/main 400 action_preview_failed)
+    monkeypatch.setattr(action_normalization, "effect_runtime_result", _ambiguous)
+    captured.clear()
+
+    class _PreviewHandler(_FakeHandler):
+        def _read_json(self) -> dict[str, object]:
+            return {
+                "action_kind": "agent.bind",
+                "summary": "Bind",
+                "idempotency_key": "ambiguous-preview-1",
+                "context": {"kind": "goal", "goal_id": "g1"},
+                "normalized_parameters": {"goal_id": "g1", "agent_id": "a1"},
+            }
+
+    _PreviewHandler()._action_preview()
+    assert captured["status"] == 400
+    assert captured["error_code"] == "action_preview_failed"
+
+
+def test_opus_p2_1_text_and_repr_preserve_exact_python_numbers(tmp_path: Path) -> None:
+    service = _make_service(tmp_path)
+
+    todo_float = service._normalize("todo.create", {"goal_id": "g1", "text": 10.0})
+    assert todo_float["text"] == "10.0"
+
+    todo_big = service._normalize("todo.create", {"goal_id": "g1", "text": 9007199254740993})
+    assert todo_big["text"] == "9007199254740993"
+
+    nested = {"amount": 10.0, "neg": -0.0, "big": 9007199254740993, "items": [2.0, 9007199254740995]}
+    msg = service._normalize(
+        "run.correct",
+        {"goal_id": "g1", "session_id": "s1", "message": nested},
+    )
+    assert msg["message"] == str(nested)
+
+    updated = service._normalize(
+        "todo.update",
+        {"goal_id": "g1", "todo_id": "todo_1", "operation": "edit", "note": [10.0, -0.0, 9007199254740993]},
+    )
+    assert updated["note"] == str([10.0, -0.0, 9007199254740993])
+
+    goal_upd = service._normalize(
+        "goal.update",
+        {"goal_id": "g1", "objective": {"v": 10.0, "big": 9007199254740993}},
+    )
+    assert goal_upd["objective"] == str({"v": 10.0, "big": 9007199254740993})
+
+    mon = service._normalize(
+        "monitor.create",
+        {
+            "goal_id": "g1",
+            "agent_id": "a1",
+            "target": 10.0,
+            "target_key": "k1",
+            "cadence": "1h",
+            "timezone": "UTC",
+        },
+    )
+    assert mon["target"] == "10.0"
+
+    gate = service._normalize(
+        "gate.resolve",
+        {"goal_id": "g1", "todo_id": "todo_1", "decision": "approve", "note": 9007199254740993},
+    )
+    assert gate["note"] == "9007199254740993"
+
+
+def test_opus_p2_2_single_proposal_with_over_5mib_payload_stays_compact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    huge_payload = {"blob": "y" * (5 * 1024 * 1024 + 1024)}
+    proposal = {
+        "proposal_id": "p-huge-single",
+        "status": "preview_ready",
+        "action_kind": "operation.execute",
+        "created_at": "2026-12-26T00:00:00Z",
+        "context": {"goal_id": "g-1", "expires_at": "2099-01-01T00:00:00Z"},
+        "normalized_parameters": {"goal_id": "g-1", "payload": huge_payload},
+    }
+    observed_sizes: list[int] = []
+    real_effect = proposal_freshness.effect_runtime_result
+
+    def _spy(method: str, payload: dict[str, object]) -> object:
+        observed_sizes.append(len(json.dumps(payload, separators=(",", ":")).encode("utf-8")))
+        return real_effect(method, payload)
+
+    monkeypatch.setattr(proposal_freshness, "effect_runtime_result", _spy)
+    host = SimpleNamespace(store=SimpleNamespace(list=lambda **kwargs: [proposal]))
+    projected = proposal_freshness.list_proposals_with_freshness(
+        host,
+        goal_id=None,
+        context_kind=None,
+        status=None,
+        project_recovery=lambda p: p,
+    )
+    assert len(observed_sizes) == 1
+    assert observed_sizes[0] < 4096
+    assert len(projected) == 1
+    assert projected[0]["status"] == "preview_ready"
+    assert projected[0]["normalized_parameters"]["payload"]["blob"] == huge_payload["blob"]
+
+
+def test_opus_p2_3_remaining_ts_as_const_sets_match_python_definitions() -> None:
+    from loopx.control_plane.todos.contract import (
+        TODO_DECISION_OUTCOME_VALUES,
+        TODO_STATUS_DONE,
+        TODO_STATUS_VALUES,
+    )
+
+    ts_path = (
+        Path(__file__).resolve().parents[1]
+        / "loopx/control_plane/collaboration/chat_action_normalization.ts"
+    )
+    source = ts_path.read_text(encoding="utf-8")
+
+    def _extract(name: str) -> set[str]:
+        match = re.search(rf"export const {name} = \[(.*?)\] as const;", source, re.S)
+        assert match is not None, f"missing {name}"
+        return set(re.findall(r'"([^"]+)"', match.group(1)))
+
+    assert _extract("TODO_UPDATE_STATUS_VALUES") == set(TODO_STATUS_VALUES) - {TODO_STATUS_DONE}
+    assert _extract("GATE_DECISION_VALUES") == set(TODO_DECISION_OUTCOME_VALUES) | {"defer"}
+    assert _extract("GOAL_LIFECYCLE_OPERATION_VALUES") == {"stop", "resume", "delete"}
+    assert _extract("PR_MERGE_METHOD_VALUES") == {"squash", "merge", "rebase"}
+    assert _extract("TODO_UPDATE_ROLE_VALUES") == {"agent", "user"}
+    assert _extract("HEARTBEAT_OPERATION_VALUES") == {"bind", "edit", "pause", "resume", "stop"}
+    assert _extract("MONITOR_UPDATE_OPERATION_VALUES") == {"pause", "resume", "stop", "run_now", "edit"}
+    assert _extract("TODO_UPDATE_OPERATION_VALUES") == {
+        "edit", "reassign", "block", "defer", "complete", "supersede", "successor", "archive",
+    }
