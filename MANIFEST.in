@@ -1,5 +1,5 @@
 graft loopx/web/chat
 include package.json package-lock.json
-include packages/loopx-lark/src/*.ts
+recursive-include packages/loopx-lark/src *.ts *.mjs *.mts *.json
 exclude loopx/semantics/project_registry_io_manifest_v1.json
 recursive-include scripts/vendor/fold_meter *.py *.md *.txt

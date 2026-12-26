@@ -1,3 +1,12 @@
+import {
+  renderTableElements,
+  resolveButtonLayoutMode,
+  type TableColumnSpec,
+} from "./vendor/agent-lark-ui/index.mjs";
+
+export { renderTableElements };
+export type { TableColumnSpec };
+
 export const FEISHU_CARD_MAX_BYTES = 28 * 1024;
 export const FEISHU_CARD_MAX_COMPONENTS = 200;
 export const FALLBACK_MARKDOWN_MAX_CHARS = 20_000;
@@ -317,16 +326,22 @@ export const noteElement = (content: string): Record<string, unknown> => ({
   content: `<font color='grey'>${maskFeishuEmails(content)}</font>`,
 });
 
+export function hrElement(): Record<string, unknown> {
+  return { tag: "hr" };
+}
+
 export function callbackButton(
   label: string,
   value: Record<string, string>,
   type: "primary_filled" | "default" | "danger" = "default",
+  width?: "default" | "fill",
 ): Record<string, unknown> {
   return {
     tag: "button",
     text: { tag: "plain_text", content: clipRunes(oneLine(maskFeishuEmails(label)), 40) },
     type,
     size: "small",
+    ...(width ? { width } : {}),
     behaviors: [{ type: "callback", value }],
   };
 }
@@ -350,10 +365,339 @@ export function buttonRow(buttons: Array<Record<string, unknown>>): Record<strin
   if (buttons.length === 1) return buttons[0]!;
   return {
     tag: "column_set",
+    flex_mode: "flow",
+    horizontal_align: "left",
+    horizontal_spacing: "8px",
+    columns: buttons.map((btn) => ({ tag: "column", width: "auto", vertical_align: "center", elements: [btn] })),
+  };
+}
+
+export function metricColumnSet(items: ReadonlyArray<{ label: string; value: string }>): Record<string, unknown> {
+  const flexMode = items.length === 2 ? "bisect" : items.length === 3 ? "trisect" : "none";
+  return {
+    tag: "column_set",
+    flex_mode: flexMode,
+    horizontal_spacing: "8px",
+    columns: items.map((item) => ({
+      tag: "column",
+      width: "weighted",
+      weight: 1,
+      vertical_align: "top",
+      elements: [mdElement(`<font color='grey'>${item.label}</font>\n**${item.value}**`)],
+    })),
+  };
+}
+
+export function rowSplitColumnSet(leftMarkdown: string, rightElement: Record<string, unknown>): Record<string, unknown> {
+  return {
+    tag: "column_set",
     flex_mode: "none",
     horizontal_spacing: "8px",
-    columns: buttons.map((btn) => ({ tag: "column", width: "auto", elements: [btn] })),
+    horizontal_align: "left",
+    columns: [
+      {
+        tag: "column",
+        width: "weighted",
+        weight: 4,
+        vertical_align: "center",
+        elements: [mdElement(leftMarkdown)],
+      },
+      {
+        tag: "column",
+        width: "auto",
+        vertical_align: "center",
+        elements: [rightElement],
+      },
+    ],
   };
+}
+
+export interface AdaptiveActionOption {
+  label: string;
+  description?: string;
+  value: Record<string, string>;
+  type: "primary_filled" | "default" | "danger";
+  rowSplitButtonLabel?: string;
+}
+
+const ROW_SPLIT_INDEX_LABELS = ["①", "②", "③", "④", "⑤", "⑥"] as const;
+
+/**
+ * Renders action buttons using agent-lark-ui's 3-tier Desktop + Mobile adaptive layout
+ * (`horizontal` | `vertical` | `row_split`) while emitting LoopX's native callback values directly.
+ */
+export function adaptiveActionButtons(options: readonly AdaptiveActionOption[]): Array<Record<string, unknown>> {
+  if (options.length === 0) return [];
+  const mode = resolveButtonLayoutMode(
+    options.map((opt) => ({ label: opt.label, description: opt.description })),
+  );
+  if (mode === "horizontal") {
+    const row = buttonRow(options.map((opt) => callbackButton(opt.label, opt.value, opt.type, "default")));
+    return row ? [row] : [];
+  }
+  if (mode === "vertical") {
+    return options.map((opt) => callbackButton(opt.label, opt.value, opt.type, "fill"));
+  }
+  // Pattern A1 row_split: multi-line left description + compact right button, separated by native hr.
+  const elements: Array<Record<string, unknown>> = [];
+  options.forEach((opt, idx) => {
+    const num = ROW_SPLIT_INDEX_LABELS[idx] ?? String(idx + 1);
+    const safeLabel = clipRunes(oneLine(maskFeishuEmails(opt.label)), 80);
+    const safeDesc = opt.description ? clipRunes(oneLine(maskFeishuEmails(opt.description)), 160) : "";
+    const leftMd = safeDesc
+      ? `**${num} ${safeLabel}**\n<font color='grey'>${safeDesc}</font>`
+      : `**${num}** ${safeLabel}`;
+    const btnLabel = opt.rowSplitButtonLabel ?? `选 ${num}`;
+    elements.push(hrElement());
+    elements.push(rowSplitColumnSet(leftMd, callbackButton(btnLabel, opt.value, opt.type, "default")));
+  });
+  return elements;
+}
+
+const TABLE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+// CommonMark thematic break: up to three spaces of indent; `---`, `***` or `___` (spaces/tabs allowed).
+const HR_LINE_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+// A run of `=` or `-` at top level directly under a paragraph is a setext heading underline, not an hr.
+const SETEXT_UNDERLINE_RE = /^ {0,3}(?:=+|-+)[ \t]*$/;
+// Four leading columns of indent (spaces, or 0-3 spaces followed by a tab to a 4-column
+// tab stop) open a CommonMark indented code block, never a top-level table / hr.
+const INDENTED_CODE_RE = /^(?: {4}| {0,3}\t)/;
+const NON_PARAGRAPH_PREFIX_RE = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-+*]|\d{1,9}[.)])[ \t])/;
+
+function isIndentedCodeLine(line: string): boolean {
+  return INDENTED_CODE_RE.test(line);
+}
+
+function isTopLevelParagraphLine(line: string): boolean {
+  if (!line.trim()) return false;
+  if (isIndentedCodeLine(line)) return false;
+  if (FENCE_LINE_RE.test(line) || HR_LINE_RE.test(line)) return false;
+  return !NON_PARAGRAPH_PREFIX_RE.test(line);
+}
+
+function parseGfmPipeRow(line: string): string[] | null {
+  if (!line.includes("|")) return null;
+  let trimmed = line.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let current = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells.length >= 2 ? cells : null;
+}
+
+function parseGfmDelimiterRow(line: string, expectedCols: number): Array<"left" | "center" | "right"> | null {
+  const cells = parseGfmPipeRow(line);
+  if (!cells || cells.length !== expectedCols) return null;
+  const aligns: Array<"left" | "center" | "right"> = [];
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell)) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    aligns.push(left && right ? "center" : right ? "right" : "left");
+  }
+  return aligns;
+}
+
+function sanitizeTableCell(text: string): string {
+  return maskFeishuEmails(text).replace(TABLE_CONTROL_CHAR_RE, "").trim();
+}
+
+interface MarkdownContainerState {
+  listContentIndents: number[];
+  blockquoteActive: boolean;
+}
+
+const LIST_MARKER_LINE_RE = /^( *)([-+*]|\d{1,9}[.)])([ \t]+|$)/;
+
+function leadingMarkdownIndentColumns(line: string): number {
+  let cols = 0;
+  for (const ch of line) {
+    if (ch === " ") cols += 1;
+    else if (ch === "\t") cols += 4 - (cols % 4);
+    else break;
+  }
+  return cols;
+}
+
+function stripBlockquotePrefix(line: string): { quoted: boolean; content: string } {
+  let content = line;
+  let quoted = false;
+  for (;;) {
+    const match = /^ {0,3}> ?/.exec(content);
+    if (!match) break;
+    quoted = true;
+    content = content.slice(match[0].length);
+  }
+  return { quoted, content };
+}
+
+function updateMarkdownContainerContext(
+  state: MarkdownContainerState,
+  line: string,
+): { inList: boolean; inBlockquote: boolean } {
+  if (!line.trim()) {
+    state.blockquoteActive = false;
+    return { inList: false, inBlockquote: false };
+  }
+  const { quoted, content } = stripBlockquotePrefix(line);
+  if (quoted) state.blockquoteActive = true;
+  else if (state.blockquoteActive && leadingMarkdownIndentColumns(line) === 0) state.blockquoteActive = false;
+  const marker = LIST_MARKER_LINE_RE.exec(content);
+  if (marker) {
+    const markerIndent = leadingMarkdownIndentColumns(marker[1]!);
+    const afterMarker = markerIndent + marker[2]!.length;
+    const spacing = marker[3] ?? "";
+    let spacingColumns = 0;
+    for (const ch of spacing) {
+      spacingColumns += ch === " " ? 1 : 4 - ((afterMarker + spacingColumns) % 4);
+    }
+    const contentIndent = afterMarker + (!spacing ? 1 : spacingColumns >= 5 ? 1 : spacingColumns);
+    while (
+      state.listContentIndents.length > 0 &&
+      state.listContentIndents[state.listContentIndents.length - 1]! > markerIndent
+    ) {
+      state.listContentIndents.pop();
+    }
+    state.listContentIndents.push(contentIndent);
+  } else {
+    const indent = leadingMarkdownIndentColumns(content);
+    while (
+      state.listContentIndents.length > 0 &&
+      indent < state.listContentIndents[state.listContentIndents.length - 1]!
+    ) {
+      state.listContentIndents.pop();
+    }
+  }
+  return {
+    inList: state.listContentIndents.length > 0,
+    inBlockquote: state.blockquoteActive,
+  };
+}
+
+/**
+ * Minimal-adaptation Markdown → native Card 2.0 converter.
+ * Leaves ordinary Markdown (and everything inside fenced code blocks) intact as Card 2.0 `markdown`,
+ * converting only GFM tables via `renderTableElements` (native `table` / `kv_cards` / `wide_fallback`)
+ * and top-level horizontal rules into native `hr` elements.
+ */
+export function renderMarkdownElements(markdown: string): Array<Record<string, unknown>> {
+  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const elements: Array<Record<string, unknown>> = [];
+  let mdBuffer: string[] = [];
+  let openFence: FenceState | null = null;
+  const containerState: MarkdownContainerState = { listContentIndents: [], blockquoteActive: false };
+
+  const flushMd = () => {
+    const text = mdBuffer.join("\n").trim();
+    mdBuffer = [];
+    if (text) elements.push(mdElement(text));
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const prevFence = openFence;
+    openFence = nextFenceState(line, openFence);
+    if (prevFence || openFence) {
+      mdBuffer.push(line);
+      continue;
+    }
+
+    const indentedCode = isIndentedCodeLine(line);
+    const containerContext = updateMarkdownContainerContext(containerState, line);
+
+    // Top-level horizontal rule -> native Card 2.0 hr (avoid leading/duplicate hr).
+    // `---` directly under a paragraph is a setext heading underline, not an hr; a rule
+    // inside a list item or blockquote container is likewise not a top-level hr.
+    const previousLine = mdBuffer.length > 0 ? mdBuffer[mdBuffer.length - 1]! : "";
+    const setextUnderline = SETEXT_UNDERLINE_RE.test(line) && isTopLevelParagraphLine(previousLine);
+    if (
+      !indentedCode &&
+      !containerContext.inList &&
+      !containerContext.inBlockquote &&
+      !setextUnderline &&
+      HR_LINE_RE.test(line)
+    ) {
+      flushMd();
+      if (elements.length > 0 && elements[elements.length - 1]!.tag !== "hr") {
+        elements.push(hrElement());
+      }
+      continue;
+    }
+
+    // GFM Markdown table -> native Card 2.0 adaptive table elements.
+    // 4-space-indented lines are code blocks, not top-level table rows.
+    if (!indentedCode && i + 2 < lines.length && !isIndentedCodeLine(lines[i + 1]!)) {
+      const headerCells = parseGfmPipeRow(line);
+      const aligns = headerCells ? parseGfmDelimiterRow(lines[i + 1]!, headerCells.length) : null;
+      if (headerCells && aligns && headerCells.some((cell) => cell.trim() !== "")) {
+        const bodyRows: string[][] = [];
+        let j = i + 2;
+        while (j < lines.length) {
+          const rowLine = lines[j]!;
+          if (!rowLine.trim() || nextFenceState(rowLine, null) || isIndentedCodeLine(rowLine)) break;
+          const parsedRow = parseGfmPipeRow(rowLine);
+          if (!parsedRow) break;
+          bodyRows.push(parsedRow);
+          j += 1;
+        }
+        if (bodyRows.length > 0) {
+          const columns: TableColumnSpec[] = headerCells.map((cell, colIdx) => ({
+            name: `c${colIdx}`,
+            display_name: clipRunes(oneLine(sanitizeTableCell(cell)) || `列${colIdx + 1}`, 60),
+            data_type: "text",
+            horizontal_align: aligns[colIdx],
+          }));
+          const rows = bodyRows.map((row) => {
+            const record: Record<string, string> = {};
+            columns.forEach((col, colIdx) => {
+              record[col.name] = sanitizeTableCell(row[colIdx] ?? "");
+            });
+            return record;
+          });
+          try {
+            const tableElements = renderTableElements({
+              columns,
+              rows,
+              page_size: Math.min(10, Math.max(1, rows.length)),
+              row_height: "low",
+            });
+            flushMd();
+            elements.push(...tableElements);
+            i = j - 1;
+            continue;
+          } catch {
+            // Fall back to plain markdown when a table violates Card 2.0 constraints.
+          }
+        }
+      }
+    }
+
+    mdBuffer.push(line);
+  }
+
+  flushMd();
+  // Drop trailing hr if nothing follows it.
+  while (elements.length > 0 && elements[elements.length - 1]!.tag === "hr") {
+    elements.pop();
+  }
+  return elements.length > 0 ? elements : [mdElement(markdown)];
 }
 
 export function collapsiblePanel(title: string, elements: Array<Record<string, unknown>>, expanded = false): Record<string, unknown> {
