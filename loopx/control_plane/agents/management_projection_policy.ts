@@ -592,6 +592,8 @@ function buildTodoRow(todo: JsonObject): JsonObject {
     task_domain: compact(todo.task_domain, 100),
     claimed_by: normalizeTodoClaimedBy(todo.claimed_by),
   };
+  const refs = todoRecordRefs(todo, normalizeTodoId(todo.todo_id));
+  if (refs.length) row.record_refs = refs.slice(0, MAX_REFS);
   for (const key of TODO_ROW_PASSTHROUGH_KEYS) {
     const val = todo[key];
     if (val !== undefined && !isEmptyJsonValue(val)) {
@@ -687,6 +689,17 @@ function staleClaimHint(
   };
 }
 
+function todoRecordRefs(todo: JsonObject, todoId: string | null): string[] {
+  const evidenceRefs: string[] = [];
+  if (isPythonTruthy(todo.evidence) && todoId) {
+    evidenceRefs.push(`todo:${todoId}:evidence`);
+  }
+  if (isPythonTruthy(todo.note) && todoId) {
+    evidenceRefs.push(`todo:${todoId}:note`);
+  }
+  return evidenceRefs;
+}
+
 function refsFromTodo(todo: JsonObject): [string[], string[]] {
   const evidenceRefs: string[] = [];
   const handoffRefs: string[] = [];
@@ -696,12 +709,7 @@ function refsFromTodo(todo: JsonObject): [string[], string[]] {
     appendUnique(evidenceRefs, compact(rawRef, 180));
   }
   const todoId = normalizeTodoId(todo.todo_id);
-  if (isPythonTruthy(todo.evidence) && todoId) {
-    evidenceRefs.push(`todo:${todoId}:evidence`);
-  }
-  if (isPythonTruthy(todo.note) && todoId) {
-    evidenceRefs.push(`todo:${todoId}:note`);
-  }
+  evidenceRefs.push(...todoRecordRefs(todo, todoId));
   const latestEventKind = compact(todo.latest_event_kind, 80);
   if (latestEventKind && todoId) {
     evidenceRefs.push(`rollout_event:${latestEventKind}:${todoId}`);
