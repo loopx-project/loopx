@@ -75,10 +75,16 @@ function capDiff(text: string, truncated: boolean): { text: string; truncated: b
 export function gitWorktreeRoot(cwd: string): string | null {
   let dir: string;
   try { dir = realpathSync(cwd); } catch { return null; }
+  const ceilings = new Set(
+    (process.env.GIT_CEILING_DIRECTORIES ?? '')
+      .split(process.platform === 'win32' ? ';' : ':')
+      .filter(Boolean)
+      .map(entry => { try { return realpathSync(entry); } catch { return resolve(entry); } }),
+  );
   for (;;) {
     if (existsSync(join(dir, '.git'))) return dir;
     const parent = dirname(dir);
-    if (parent === dir) return null;
+    if (parent === dir || ceilings.has(parent)) return null;
     dir = parent;
   }
 }
@@ -235,7 +241,12 @@ export class GitManager {
     const repo = await this.repoForDir(baseCwd, authorize);
     if (!repo) fail('not_repo');
     const all = await this.parseWorktrees(repo!.root, authorize);
-    const hit = all.find((w) => w.path === wanted || (w.relPath && w.relPath === wanted) || (wanted === '.' && w.main));
+    let hit = all.find((w) => w.path === wanted || (w.relPath && w.relPath === wanted) || (wanted === '.' && w.main));
+    if (!hit) {
+      // Core emits directory basenames for linked worktrees located outside the main checkout.
+      const byName = all.filter((w) => w.name === wanted);
+      if (byName.length === 1) hit = byName[0];
+    }
     if (!hit) fail('invalid_path', 403);
     return hit!.path;
   }

@@ -39,3 +39,83 @@ def test_python_bridge_calls_ts_git_turn_snapshot_handlers(tmp_path: Path) -> No
     assert changes["added"] == 1
     assert changes["removed"] == 0
     assert str(tmp_path) not in json.dumps(changes)
+
+
+def test_runtime_captures_git_changes_from_adapter_session_work_dir(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "app.txt").write_text("line1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+
+    class _SessionOnlyWorkDirAdapter:
+        upstream_thread_id = "codex-thread-fixture"
+
+        def __init__(self, checkout: Path) -> None:
+            # Mirrors CodexAppServerAdapter: checkout lives on adapter.session.work_dir, not adapter.work_dir.
+            self.session = SimpleNamespace(work_dir=checkout)
+
+        def healthcheck(self) -> bool:
+            return True
+
+        def start_turn(self, message: str, event_sink) -> dict[str, object]:
+            del message
+            event_sink("turn.started", {"upstream_turn_id": "turn-fixture"})
+            (self.session.work_dir / "app.txt").write_text("line1\nline2-from-codex\n", encoding="utf-8")
+            return {"message": "Updated app.txt."}
+
+        def close_session(self) -> None:
+            pass
+
+    adapter = _SessionOnlyWorkDirAdapter(repo)
+    assert not hasattr(adapter, "work_dir")
+    assert adapter.session.work_dir == repo
+
+    store = ChatSessionStore(tmp_path / "chat-store")
+    session_id = store.create_session(
+        goal_id="goal-fixture",
+        agent_id="codex",
+        adapter_kind="codex_app_server",
+        upstream_thread_id="codex-thread-fixture",
+        upstream_mode="managed",
+    )["session_id"]
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    monkeypatch.delenv("LOOPX_DISABLE_GIT_TURN_SNAPSHOT", raising=False)
+    monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **k: adapter)
+    runtime.adapters[session_id] = adapter  # type: ignore[assignment]
+    try:
+        turn, created = runtime.submit_turn(
+            session_id=session_id,
+            client_turn_id="session-workdir-git-turn",
+            message="edit app.txt",
+            work_dir=repo,
+            objective="verify git_changes capture",
+        )
+        assert created is True
+        completed = runtime.wait_for_turn(session_id=session_id, turn_id=turn["turn_id"], timeout_sec=15)
+        assert completed["status"] == "completed", completed
+
+        agent_messages = [m for m in store.messages(session_id) if m["role"] == "agent"]
+        assert len(agent_messages) == 1
+        changes = agent_messages[0].get("git_changes")
+        assert isinstance(changes, dict), agent_messages[0]
+        assert changes["branch"] == "main"
+        assert changes["total_files"] == 1
+        assert changes["added"] == 1
+        assert changes["removed"] == 0
+        assert changes["files"][0]["path"] == "app.txt"
+
+        events = store.events_after(session_id, turn["turn_id"], None)
+        git_events = [e for e in events if e.get("kind") == "git.changes"]
+        assert len(git_events) == 1, events
+        assert git_events[0]["payload"]["files"][0]["path"] == "app.txt"
+    finally:
+        runtime.close()

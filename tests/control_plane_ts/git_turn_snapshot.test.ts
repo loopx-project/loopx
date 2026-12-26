@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
 
 import {
@@ -36,23 +36,35 @@ function initRepo(dir: string): string {
 
 test("non-git directory and clean no-op turn return null", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
   try {
+    const parent = dirname(tmp);
+    const ceilings = Array.from(new Set([parent, realpathSync(parent)])).join(delimiter);
+    process.env.GIT_CEILING_DIRECTORIES = ceilings;
+
     const nonGit = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
       work_dir: tmp,
     }) as Record<string, unknown>;
     assert.equal(nonGit.baseline, null);
 
+    if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+
     const repo = initRepo(tmp);
     const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
       work_dir: repo,
-    }) as Record<string, unknown>;
+    }) as Record<string, any>;
     assert.ok(base.baseline);
+    assert.equal(base.baseline.scan_complete, true);
+    assert.ok(typeof base.baseline.turn_root === "string" && base.baseline.turn_root.length > 0);
 
     const noop = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
       baseline: base.baseline,
     }) as Record<string, unknown>;
     assert.equal(noop.git_changes, null);
   } finally {
+    if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
     rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -153,6 +165,135 @@ test("linked worktree baseline excludes nested sibling gitlinks and preserves ma
     assert.deepEqual(changes.files, [{ path: "guard.ts", status: "A", added: 1, removed: 0 }]);
     assert.equal("other_worktrees" in changes, false);
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("35 live worktrees prioritize turn checkout so only this turn edit is reported", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  try {
+    const repo = initRepo(tmp);
+    const wtRoot = join(tmp, "wts");
+    mkdirSync(wtRoot, { recursive: true });
+    let lastWt = repo;
+    for (let i = 0; i < 34; i += 1) {
+      const wt = join(wtRoot, `wt-${String(i).padStart(2, "0")}`);
+      git(repo, "worktree", "add", "-b", `codex/wt-${i}`, wt, "main");
+      lastWt = wt;
+    }
+
+    // Add a pre-existing commit on the last worktree before the turn starts.
+    writeFileSync(join(lastWt, "earlier.txt"), "earlier\ncommit\nlines\n");
+    git(lastWt, "add", "earlier.txt");
+    git(lastWt, "commit", "-m", "earlier commit before turn");
+
+    const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: lastWt,
+    }) as Record<string, any>;
+    assert.ok(base.baseline);
+    assert.equal(base.baseline.scan_complete, false);
+    assert.equal(base.baseline.turn_root, realpathSync(lastWt));
+    assert.ok(realpathSync(lastWt) in base.baseline.worktrees);
+
+    // Now make a single-line edit during the turn.
+    writeFileSync(join(lastWt, "turn_edit.txt"), "this turn only\n");
+
+    const res = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base.baseline,
+    }) as Record<string, any>;
+    const changes = res.git_changes;
+    assert.ok(changes, "turn checkout must not be dropped by MAX_WORKTREES");
+    assert.equal(changes.branch, "codex/wt-33");
+    assert.equal(changes.worktree_rel, "wt-33");
+    assert.equal(changes.total_files, 1);
+    assert.deepEqual(changes.files, [{ path: "turn_edit.txt", status: "A", added: 1, removed: 0 }]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("incomplete baseline deadline skips merge-base attribution for unscanned pre-existing worktrees", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  const prevPath = process.env.PATH;
+  try {
+    const repo = initRepo(tmp);
+    const slowWt = join(tmp, "slow-wt");
+    git(repo, "worktree", "add", "-b", "codex/slow-wt", slowWt, "main");
+    writeFileSync(join(slowWt, "preexisting.txt"), "old1\nold2\nold3\n");
+    git(slowWt, "add", "preexisting.txt");
+    git(slowWt, "commit", "-m", "preexisting commit");
+
+    // Wrap git so baseline status on slow-wt stalls past timeout_ms and leaves baseline incomplete.
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const binDir = join(tmp, "fake-bin");
+    mkdirSync(binDir, { recursive: true });
+    const marker = join(tmp, "slow-mode");
+    writeFileSync(marker, "1");
+    const wrapper = join(binDir, "git");
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ -f "${marker}" ]; then
+  case "$*" in
+    *"slow-wt"*"status"*)
+      sleep 0.35
+      ;;
+  esac
+fi
+exec "${realGit}" "$@"
+`,
+    );
+    chmodSync(wrapper, 0o755);
+    process.env.PATH = `${binDir}${delimiter}${prevPath ?? ""}`;
+
+    const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: repo,
+      timeout_ms: 250,
+    }) as Record<string, any>;
+    assert.ok(base.baseline);
+    assert.equal(base.baseline.scan_complete, false);
+    assert.ok(!(realpathSync(slowWt) in base.baseline.worktrees));
+
+    // Lift slow mode before post-turn scan so slowWt IS scanned in afterStates.
+    rmSync(marker, { force: true });
+
+    const res = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base.baseline,
+      timeout_ms: 2000,
+    }) as Record<string, any>;
+    assert.equal(res.git_changes, null, "unscanned pre-existing worktree commits must not be credited to this turn");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("LOOPX_DISABLE_GIT_TURN_SNAPSHOT=1 returns null without spawning git", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "loopx-git-snap-ts-"));
+  const prevPath = process.env.PATH;
+  const prevDisable = process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT;
+  try {
+    const repo = initRepo(tmp);
+    const binDir = join(tmp, "no-git-bin");
+    mkdirSync(binDir, { recursive: true });
+    const marker = join(tmp, "git-was-called");
+    const wrapper = join(binDir, "git");
+    writeFileSync(wrapper, `#!/bin/sh\necho called > "${marker}"\nexit 1\n`);
+    chmodSync(wrapper, 0o755);
+    process.env.PATH = binDir;
+    process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT = "1";
+
+    const base = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: repo,
+    }) as Record<string, unknown>;
+    assert.equal(base.baseline, null);
+    assert.equal(existsSync(marker), false, "git must not be spawned when snapshot is disabled");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevDisable === undefined) delete process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT;
+    else process.env.LOOPX_DISABLE_GIT_TURN_SNAPSHOT = prevDisable;
     rmSync(tmp, { recursive: true, force: true });
   }
 });

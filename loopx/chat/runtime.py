@@ -1403,7 +1403,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
                 git_baseline = None
-                work_dir = getattr(adapter, "work_dir", None)
+                work_dir = getattr(adapter, "work_dir", None) or getattr(
+                    getattr(adapter, "session", None), "work_dir", None
+                )
                 if work_dir and os.environ.get("LOOPX_DISABLE_GIT_TURN_SNAPSHOT") != "1":
                     try:
                         from ..control_plane.effect_runtime import effect_runtime_result

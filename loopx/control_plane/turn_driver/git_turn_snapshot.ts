@@ -15,6 +15,14 @@ const MAX_FILES_PER_SNAPSHOT = 100;
 const MAX_SECONDARY_FILES = 25;
 const DEFAULT_BASE_CANDIDATES = ["origin/main", "main", "origin/master", "master"] as const;
 
+type GitFileStatus = "A" | "M" | "D" | "R" | "C" | "T" | "U" | "?";
+
+const GIT_FILE_STATUSES = new Set<string>(["A", "M", "D", "R", "C", "T", "U", "?"]);
+
+function normalizeGitStatus(raw: string | undefined): GitFileStatus {
+  return raw && GIT_FILE_STATUSES.has(raw) ? (raw as GitFileStatus) : "?";
+}
+
 interface WorktreeState {
   path: string;
   rel_path: string;
@@ -148,10 +156,11 @@ async function worktreeTreeSha(wtPath: string, head: string | null, timeoutMs: n
 async function scanWorktrees(
   repoRoot: string,
   timeoutMs: number,
-): Promise<{ mainRoot: string; states: Record<string, WorktreeState> }> {
+  priorityRoot?: string,
+): Promise<{ mainRoot: string; states: Record<string, WorktreeState>; scanComplete: boolean }> {
   const deadline = Date.now() + Math.max(timeoutMs, 200);
   const proc = await runGit(repoRoot, ["worktree", "list", "--porcelain"], timeoutMs);
-  if (!proc || proc.code !== 0) return { mainRoot: repoRoot, states: {} };
+  if (!proc || proc.code !== 0) return { mainRoot: repoRoot, states: {}, scanComplete: false };
 
   const entries: Array<Record<string, string>> = [];
   let current: Record<string, string> = {};
@@ -170,27 +179,38 @@ async function scanWorktrees(
   }
   if (current.worktree) entries.push(current);
 
-  let mainRoot = repoRoot;
-  for (const item of entries) {
-    if (item.bare !== "1" && !item.prunable && item.worktree && existsSync(item.worktree)) {
-      mainRoot = safeRealpath(item.worktree);
+  const eligible = entries.filter(
+    (item) => item.bare !== "1" && !item.prunable && item.worktree && existsSync(item.worktree),
+  );
+  const mainRoot = eligible[0]?.worktree ? safeRealpath(eligible[0].worktree) : repoRoot;
+
+  // Always scan the turn's own checkout first so MAX_WORKTREES or deadline pressure never drops it.
+  const ordered = priorityRoot
+    ? [
+        ...eligible.filter((item) => safeRealpath(item.worktree!) === priorityRoot),
+        ...eligible.filter((item) => safeRealpath(item.worktree!) !== priorityRoot),
+      ]
+    : eligible;
+
+  let scanComplete = ordered.length <= MAX_WORKTREES;
+  const states: Record<string, WorktreeState> = {};
+  for (const item of ordered.slice(0, MAX_WORKTREES)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 50) {
+      scanComplete = false;
       break;
     }
-  }
-
-  const states: Record<string, WorktreeState> = {};
-  for (const item of entries.slice(0, MAX_WORKTREES)) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 50) break;
-    if (item.bare === "1" || item.prunable || !item.worktree || !existsSync(item.worktree)) continue;
-    const resolved = safeRealpath(item.worktree);
+    const resolved = safeRealpath(item.worktree!);
     const rawBranch = item.branch ?? "";
     const branch = rawBranch.startsWith("refs/heads/")
       ? rawBranch.slice("refs/heads/".length)
       : (rawBranch || null);
     const head = item.HEAD && item.HEAD.length >= 40 ? item.HEAD : null;
     const tree = await worktreeTreeSha(resolved, head, Math.min(timeoutMs, remaining));
-    if (!tree) continue;
+    if (!tree) {
+      scanComplete = false;
+      continue;
+    }
     states[resolved] = {
       path: resolved,
       rel_path: relWorktreeLabel(resolved, mainRoot),
@@ -199,7 +219,7 @@ async function scanWorktrees(
       tree,
     };
   }
-  return { mainRoot, states };
+  return { mainRoot, states, scanComplete };
 }
 
 async function mergeBaseForNewWorktree(
@@ -237,13 +257,13 @@ async function diffTreeSummary(
     return { files: [], added: 0, removed: 0, totalFiles: 0, truncated: false };
   }
 
-  const statuses = new Map<string, string>();
+  const statuses = new Map<string, GitFileStatus>();
   if (namestatus && namestatus.code === 0) {
     const parts = namestatus.stdout.split("\0");
     for (let i = 0; i + 1 < parts.length; i += 2) {
       const code = parts[i]?.trim();
       const fpath = parts[i + 1];
-      if (code && fpath) statuses.set(fpath, code[0]!);
+      if (code && fpath) statuses.set(fpath, normalizeGitStatus(code[0]));
     }
   }
 
@@ -267,7 +287,7 @@ async function diffTreeSummary(
     totalRemoved += removed;
     files.push({
       path: fpath,
-      status: statuses.get(fpath) ?? "M",
+      status: statuses.get(fpath) ?? "?",
       added,
       removed,
       ...(binary ? { binary: true } : {}),
@@ -302,14 +322,16 @@ export async function captureGitTurnBaseline(params: JsonObject): Promise<JsonOb
   if (!top || top.code !== 0) {
     return { baseline: null };
   }
-  const repoRoot = safeRealpath(top.stdout.trim());
-  const { mainRoot, states } = await scanWorktrees(repoRoot, timeoutMs);
+  const turnRoot = safeRealpath(top.stdout.trim());
+  const { mainRoot, states, scanComplete } = await scanWorktrees(turnRoot, timeoutMs, turnRoot);
   if (Object.keys(states).length === 0) {
     return { baseline: null };
   }
   return {
     baseline: {
       repo_root: mainRoot,
+      turn_root: turnRoot,
+      scan_complete: scanComplete,
       worktrees: states as unknown as JsonObject,
     },
   };
@@ -322,10 +344,14 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
   }
   const baseline = requireJsonObject(params.baseline, "baseline");
   const repoRoot = requireNonEmptyString(baseline.repo_root, "baseline.repo_root");
+  const turnRoot = typeof baseline.turn_root === "string" && baseline.turn_root.trim()
+    ? baseline.turn_root.trim()
+    : repoRoot;
+  const baselineScanComplete = baseline.scan_complete === true;
   const beforeWorktrees = requireJsonObject(baseline.worktrees, "baseline.worktrees");
   const timeoutMs = readTimeoutMs(params.timeout_ms, 2000);
 
-  const { states: afterStates } = await scanWorktrees(repoRoot, timeoutMs);
+  const { states: afterStates } = await scanWorktrees(repoRoot, timeoutMs, turnRoot);
   if (Object.keys(afterStates).length === 0) {
     return { git_changes: null };
   }
@@ -370,6 +396,11 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
       }
       beforeRef = beforeTree || EMPTY_TREE_SHA;
     } else {
+      // Only attribute merge-base diff to an unseen worktree when baseline scanned every live worktree;
+      // otherwise an unscanned pre-existing worktree would falsely credit older commits to this turn.
+      if (!baselineScanComplete) {
+        continue;
+      }
       beforeRef = await mergeBaseForNewWorktree(after.path, after.head, timeoutMs);
     }
 

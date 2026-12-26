@@ -59,6 +59,13 @@ test('parseManagerTurnChanges and manager history/events parse valid snapshots a
   assert.equal(parsed.otherWorktrees?.length, 1);
 
   assert.equal(parseManagerTurnChanges({ ...raw, before_ref: 'not-a-hash' }), undefined);
+  assert.equal(parseManagerTurnChanges({ ...raw, schema_version: 'unknown_v999' }), undefined);
+  const unknownStatus = parseManagerTurnChanges({
+    ...raw,
+    schema_version: 'git_turn_changes_v0',
+    files: [{ path: 'src/app.ts', status: 'Z', added: 1, removed: 0 }],
+  });
+  assert.equal(unknownStatus?.files[0]?.status, '?');
 
   const history = parseManagerHistory([
     { message_id: 'm1', role: 'agent', text: 'Done.', turn_id: 't1', git_changes: raw },
@@ -183,7 +190,7 @@ test('TurnGitChangesCard lazily loads hash-range diff and handles snapshot_unava
     branch: 'codex/slice-a',
     beforeRef: HASH_A,
     afterRef: HASH_B,
-    files: [{ path: 'src/demo.ts', status: 'M', added: 4, removed: 1 }],
+    files: [{ path: 'src/demo.ts', status: 'M' as const, added: 4, removed: 1 }],
     added: 4,
     removed: 1,
     totalFiles: 1,
@@ -246,4 +253,57 @@ test('TurnGitChangesCard lazily loads hash-range diff and handles snapshot_unava
   const alertNode = tree.root.find(n => n.props.role === 'alert');
   assert.ok(textOf(alertNode).length > 0);
   await act(async () => { tree.unmount(); });
+});
+
+test('GitPanel normalizes outside-checkout basename initialWorktree to relPath so pill renders selected', async t => {
+  installWindowStub(t);
+  const worktrees: GitWorktree[] = [
+    { path: '/repo', relPath: '', name: 'repo', branch: 'main', head: HASH_A, main: true, dirtyCount: 0, baseBranch: 'main', aheadOfBase: 0 },
+    { path: '/outside/sibling-wt', relPath: '/outside/sibling-wt', name: 'sibling-wt', branch: 'codex/sibling', head: HASH_B, main: false, dirtyCount: 1, baseBranch: 'main', aheadOfBase: 1 },
+  ];
+  const api = {
+    gitWorktrees: async () => ({ worktrees }),
+    gitStatus: async (_target: string | GitTarget, _signal?: AbortSignal, worktree?: string | null): Promise<GitStatus> => ({
+      isRepo: true,
+      root: worktree === 'sibling-wt' || worktree === '/outside/sibling-wt' ? '/outside/sibling-wt' : '/repo',
+      branch: worktree === 'sibling-wt' || worktree === '/outside/sibling-wt' ? 'codex/sibling' : 'main',
+      upstream: null,
+      ahead: null,
+      behind: null,
+      head: worktree === 'sibling-wt' || worktree === '/outside/sibling-wt' ? HASH_B : HASH_A,
+      operation: false,
+      files: [],
+      agentBusy: false,
+      fetchedAt: null,
+    }),
+    gitBranchDiff: async (): Promise<GitBranchDiff> => ({
+      baseRef: 'main',
+      mergeBase: HASH_A,
+      head: HASH_B,
+      files: [],
+      added: 0,
+      removed: 0,
+      truncated: false,
+    }),
+  } as unknown as Api;
+
+  let panel!: ReturnType<typeof create>;
+  await act(async () => {
+    panel = create(React.createElement(GitPanel, {
+      api,
+      target: { kind: 'goal', goalId: 'goal-outside' },
+      initialWorktree: 'sibling-wt',
+      initialTab: 'branch',
+      phone: false,
+      running: false,
+      onClose: () => {},
+    }));
+  });
+  const switcher = panel.root.find(n => n.props['data-git-worktrees'] === 'true');
+  const wtButtons = switcher.findAllByType('button');
+  assert.equal(wtButtons.length, 2);
+  assert.equal(wtButtons[0]!.props['aria-selected'], false);
+  assert.equal(wtButtons[1]!.props['aria-selected'], true);
+  assert.match(wtButtons[1]!.props.className, /is-active/);
+  await act(async () => { panel.unmount(); });
 });

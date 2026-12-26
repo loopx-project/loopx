@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { GitManager } from '../src/git.js';
@@ -87,7 +87,16 @@ test('Git rejects traversal, symlinks escaping the checkout, invalid revisions a
     await assert.rejects(h.service.commitFiles('t', '--all'), refusal('invalid_commit'));
     await assert.rejects(h.service.log('t', null, -1), refusal('invalid_page'));
     await assert.rejects(h.service.diff('t', 'absent'), refusal('file_changed'));
-    const plain = new GitManager(() => h.dir, () => {}, () => false); assert.equal((await plain.status('t')).isRepo, false);
+    const prevCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    try {
+      const parent = dirname(h.dir);
+      process.env.GIT_CEILING_DIRECTORIES = Array.from(new Set([parent, realpathSync(parent)])).join(delimiter);
+      const plain = new GitManager(() => h.dir, () => {}, () => false);
+      assert.equal((await plain.status('t')).isRepo, false);
+    } finally {
+      if (prevCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = prevCeiling;
+    }
   } finally { h.cleanup(); }
 });
 
@@ -283,6 +292,43 @@ test('Goal-scoped Git HTTP endpoints list worktrees, branch diffs, and range dif
     await manager.shutdown();
     await new Promise<void>(r => server.close(() => r()));
     store.close();
+    h.cleanup();
+  }
+});
+
+test('outside-checkout linked worktree resolves by unique basename and rejects ambiguous duplicates', async () => {
+  const h = setup();
+  try {
+    writeFileSync(join(h.repo, 'base.txt'), 'base\n');
+    commit(h.repo, 'initial');
+
+    const parentA = join(h.dir, 'parent-a');
+    const siblingWt = join(parentA, 'sibling-wt');
+    mkdirSync(parentA, { recursive: true });
+    run(h.repo, 'worktree', 'add', '-b', 'codex/sibling-a', siblingWt, 'main');
+    const beforeRef = run(siblingWt, 'rev-parse', 'HEAD');
+    writeFileSync(join(siblingWt, 'outside.ts'), 'export const outside = true;\n');
+    run(siblingWt, 'add', 'outside.ts');
+    run(siblingWt, 'commit', '-m', 'outside edit');
+    const afterRef = run(siblingWt, 'rev-parse', 'HEAD');
+
+    const service = new GitManager(() => h.repo, () => {}, () => false);
+    const status = await service.status('t1', 'sibling-wt');
+    assert.equal(status.isRepo, true);
+    assert.equal(status.branch, 'codex/sibling-a');
+
+    const diff = await service.diff('t1', 'outside.ts', false, null, { worktree: 'sibling-wt', fromRef: beforeRef, toRef: afterRef });
+    assert.match(diff.text, /\+export const outside = true;/);
+
+    // Adding a second outside worktree with the same basename makes basename resolution ambiguous.
+    const parentB = join(h.dir, 'parent-b');
+    const dupWt = join(parentB, 'sibling-wt');
+    mkdirSync(parentB, { recursive: true });
+    run(h.repo, 'worktree', 'add', '-b', 'codex/sibling-b', dupWt, 'main');
+
+    await assert.rejects(service.status('t1', 'sibling-wt'), refusal('invalid_path'));
+    await assert.rejects(service.diff('t1', 'outside.ts', false, null, { worktree: 'sibling-wt', fromRef: beforeRef, toRef: afterRef }), refusal('invalid_path'));
+  } finally {
     h.cleanup();
   }
 });

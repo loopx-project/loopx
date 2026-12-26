@@ -30,9 +30,11 @@ export interface ChatUpload {
   download_url: string;
 }
 
+export type GitFileStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U' | '?';
+
 export interface ManagerTurnChangedFile {
   path: string;
-  status: string;
+  status: GitFileStatus;
   added: number;
   removed: number;
   binary?: boolean;
@@ -1185,9 +1187,11 @@ export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[
 }
 
 const GIT_HASH_RE = /^[0-9a-f]{40,64}$/;
+const GIT_FILE_STATUS_SET = new Set<string>(['A', 'M', 'D', 'R', 'C', 'T', 'U', '?']);
 
 function parseTurnWorktreeSummary(raw: unknown): ManagerTurnWorktreeSummary | undefined {
   const row = objectRow(raw);
+  if (row.schema_version !== undefined && row.schema_version !== 'git_turn_changes_v0') return undefined;
   const beforeRef = typeof row.before_ref === 'string' ? row.before_ref : '';
   const afterRef = typeof row.after_ref === 'string' ? row.after_ref : '';
   if (!GIT_HASH_RE.test(beforeRef) || !GIT_HASH_RE.test(afterRef)) return undefined;
@@ -1196,9 +1200,11 @@ function parseTurnWorktreeSummary(raw: unknown): ManagerTurnWorktreeSummary | un
   for (const item of row.files) {
     const file = objectRow(item);
     if (typeof file.path !== 'string' || !file.path) continue;
+    const rawStatus = typeof file.status === 'string' ? file.status : '';
+    const status: GitFileStatus = GIT_FILE_STATUS_SET.has(rawStatus) ? (rawStatus as GitFileStatus) : '?';
     files.push({
       path: file.path,
-      status: typeof file.status === 'string' && file.status ? file.status : 'M',
+      status,
       added: typeof file.added === 'number' && Number.isFinite(file.added) && file.added >= 0 ? Math.floor(file.added) : 0,
       removed: typeof file.removed === 'number' && Number.isFinite(file.removed) && file.removed >= 0 ? Math.floor(file.removed) : 0,
       ...(file.binary === true ? { binary: true } : {}),
