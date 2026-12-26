@@ -72,7 +72,7 @@ LoopX 的目标是让人在 Workbench 或飞书中提出、修订和验收复杂
 
 ### 一个工作台，两种执行方式
 
-[Workbench 工作台](../../../apps/workbench/README.md) 是 LoopX.app 默认打开的界面。用户在同一处跟进目标、查看执行过程、处理审批和核对交付证据。旧版 Dashboard 尚待迁移的能力见[工作台路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)。
+[Workbench 工作台](../../../apps/workbench/README.md) 是 LoopX.app 默认打开的界面。用户在同一处跟进目标、查看执行过程、处理审批和核对交付证据。从[八项用户任务](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md#按用户任务打磨体验)选择下一处需要改进的体验。
 
 | 用户选择 | 当前由谁驱动执行 | 后续扩展要验证什么 |
 | --- | --- | --- |
@@ -285,12 +285,11 @@ managed 与 attached 的工作对话都应能持续在 LoopX 中进行：沿用�
 `apps/workbench`：`LoopX.app` 现默认打开 `apps/workbench`（保留显式 `LOOPX_DESKTOP_SURFACE=legacy`
 应急回退开关），且 `scripts/install-local.sh` 在 macOS 上自动构建/复用并安装 `LoopX.app`；采取“先切再融能力”策略，
 跨 `F1`–`F6` 逐步分析吸收旧 `deprecated/dashboard` 剩余治理与研究视图，随后完成 `C2` 多余 HTTP 服务退役，同时保持 `loopx-core` 的单写者权威。
-[数字员工工作台、前端底座融合与飞书协作全景路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)
-串联六种核心“人 × Agent”交互场景（双轨闲聊+受管 Turn、`Stop`/`Steer`/`Queue` 运行中干预、多角色入群三级通道绑定、忙时并发 `0-Token Fork -> Merge`、Controller 异步 HTML 战报与渐进式托管升级）与五条端到端验证路径：[原生飞书桥接快速接入](../../integrations/feishu-native-bridge.md)
-（[#9899](https://github.com/loopx-project/loopx/pull/9899)）、单仓多 `loop` 目标（[#10072](https://github.com/loopx-project/loopx/pull/10072)）与普通群默认主群平铺三点静默发声及双 `@` 防重、
-同一 `(Goal, Agent)` 原会话上的日常对话与受管 `native_turn`／`continuous_monitor`／`/stop` 闭环、
-独立 Origin 异步 HTML 战报审阅与只读 `Explore` 多臂实验对比，
-以及既有本机会话与 Attached Goal 的零拷贝迁入，并严格区分已合入基线与在审候选 PR。
+[工作台与飞书路线图](../../product/roadmaps/digital-worker-workbench-feishu-paths.zh-CN.md)
+把八项用户任务映射到五条端到端验证路径，保留六种交互场景和 F1–F6 迁移退出条件。
+先验证一个 Loop 从启动到返修验收，再核对管家能否把纠偏交回原负责人、
+小团队能否实际采用修订。最后扩展到多个 Loop、飞书和跨机工作。
+优先级决定先测什么，里程碑仍按第 3 节验收。
 
 ## 2. 全领域工作流：目标、缺口与执行切片
 
@@ -536,8 +535,10 @@ Muse 设计页在浏览器超时，其文章通过网页检索读取。本次调
 
 #### 一条首次使用路径，一个标志性成果
 
-1. 沿现有安装 owner 安装发行包，打开 `loopx dashboard`。在原处诊断 Python/Node、
-   宿主登录、所选模型/profile 和工具就绪；安装成功不能直接显示 Agent 已就绪。
+1. 按[安装指南](../../guides/installing-loopx.md)安装发行包，
+   [打开 Workbench](../../guides/getting-started.md#open-workbench)。
+   在原处检查 Python/Node、宿主登录、所选模型与配置、工具可用性。
+   分别展示安装状态、Core 连通性和 Agent 就绪状态。
 2. 显式引导配置可用运行时、模型账户、工具、预算与权限。以用户明确意图为约束，
    Agent 在范围内自主选择和分配。锁定管家/Chat profile 时必须遵守；授权灵活资源池
    时可自主选路。Codex 与 Ark 都是配置方案，不是统一偏好。展示有效选择，不复制
