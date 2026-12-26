@@ -227,11 +227,16 @@ try {
     assert.equal(await dialog.getByRole('button', {name: '加载下一页', exact: true}).getAttribute('aria-disabled'), 'true');
     // Changing the filter must not turn the same missing source into a new
     // empty workspace, nor may an unsuccessful retry lose that distinction.
-    await search('builder'); await settled(); await dialog.getByRole('alert').waitFor();
-    await dialog.getByRole('button', {name: '重试', exact: true}).click(); await settled();
-    await dialog.getByRole('alert').waitFor(); await rows(0);
+    const retry = dialog.getByRole('button', {name: '重试', exact: true});
+    for (const request of [() => search('builder'), () => retry.click()]) {
+      // The previous alert can still be visible before the next read starts.
+      const previous = await retry.elementHandle();
+      await request();
+      await previous.waitForElementState('hidden');
+      await dialog.getByRole('alert').waitFor(); await rows(0);
+    }
     await fixture('local-source-recover');
-    await dialog.getByRole('button', {name: '重试', exact: true}).click(); await settled(); await rows(9);
+    await retry.click(); await rows(9);
     await search('reviewer'); await rows(4);
     assert.equal((await fixture('inspect')).source_unchanged, true);
     await fixture('deliver'); await search('复核迁移说明中的示例'); await settled();
