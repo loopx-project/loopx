@@ -1178,3 +1178,37 @@ def test_lost_turn_reply_with_damaged_history_never_restarts_host(sqlite_service
     runner.execute("analysis-recovery")
     assert runner.read("analysis-recovery")["status"] == "accepted"
     assert count.read_text() == "1"
+
+
+def test_committed_member_todo_uses_its_exact_settled_receipt(monkeypatch, tmp_path):
+    """A closed worker Todo can return without a second writeback or spend."""
+    from types import SimpleNamespace
+
+    from loopx.control_plane.collaboration import delegation_validation as validation
+    from test_loop_turn_loop_controller import LoopXTurnResultKind, _execution
+
+    execution = _execution(result_kind=LoopXTurnResultKind.VALIDATED_COMPLETION)
+    receipt = execution["receipt"]
+    key = receipt["turn_key"]
+    lineage = receipt["lineage"]
+    service = SimpleNamespace(root=tmp_path, goal_id=lineage["goal_id"])
+    binding = {"agent_id": lineage["agent_id"], "todo_id": lineage["todo_id"]}
+    result = {"status": "committed", "result_kind": "validated_completion", "resume_turn_key": key}
+    row = {"turn_key": key, "turn_result": result}
+    journal = dict(execution, turn_key=key, plan={"transaction": {"turn_key": key}},
+                   completed_phases=receipt["completed_phases"], task_validation={"ok": True, "status": "passed"},
+                   writeback={"completion": execution["todo_completion"]})
+    monkeypatch.setattr(validation, "matching_turn_key", lambda *_: key)
+    monkeypatch.setattr(validation, "load_turn_journal", lambda _: journal)
+    check = validation.committed_todo_completion
+    assert check(service, row, binding)
+    for patch in ({"agent_id": "another"}, {"todo_id": "another"}, {"todo_id": None}):
+        assert not check(service, row, {**binding, **patch})
+    assert not check(service, {**row, "turn_key": "another"}, binding)
+    assert not check(service, {**row, "turn_result": {**result, "status": "failed"}}, binding)
+    journal["task_validation"]["ok"] = False
+    assert not check(service, row, binding)
+    journal["task_validation"]["ok"] = True
+    journal["settlement_result"]["receipts"].pop()
+    with pytest.raises(ValueError, match="ordered validation"):
+        check(service, row, binding)
