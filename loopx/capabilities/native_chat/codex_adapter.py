@@ -895,8 +895,10 @@ def _read_validated_turn(
 
 
 def completed_work_readback(session: CodexChatAgentSession, turn_id: str, *, known_turn_ids: set[str] | None = None) -> JsonDict | None:
-    """Read stable settled work, including history correlated by its Core owner."""
+    """Only the original transport can attest that its effects have stopped."""
     from ...chat import parse_agent_response
+    if not session.owns_unfinished_work(turn_id):
+        return None
     deadline = time.monotonic() + min(session.response_timeout_sec, 5.0)
     try:
         validated = _read_validated_turn(
@@ -1029,7 +1031,7 @@ class CodexAppServerAdapter:
         """Read live effects through the adapter that owns the original thread."""
         # Upstream @botiverse/oar does not expose Codex thread/turns/list,
         # thread/items/list, or thread/backgroundTerminals/list readback RPCs.
-        if self.uses_oar_backend or self.upstream_thread_id not in thread_ids or not self.healthcheck():
+        if self.uses_oar_backend or self.upstream_thread_id not in thread_ids:
             return None
         return completed_work_readback(self.session, turn_id, known_turn_ids=known_turn_ids)
 
