@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from loopx.control_plane.quota.ledger_readback import (
     QUOTA_EVENT_UNREADABLE_ARTIFACT_INVALID_JSON,
     QUOTA_EVENT_UNREADABLE_ARTIFACT_MISSING,
@@ -767,3 +769,120 @@ def test_direct_child_artifact_fast_path_rejects_symlinks_hardlinks_and_dirs(
     )
     assert reason_trav is None
     assert obs_trav is not None and obs_trav[2] == 2
+
+
+@pytest.mark.parametrize(
+    "generated_at",
+    [None, "", "not-a-timestamp", "2026-03-01T24:00:00Z"],
+)
+def test_unparseable_spend_timestamp_is_unreadable_instead_of_zero_spend(
+    tmp_path: Path, generated_at: str | None,
+) -> None:
+    """A spend whose window stamp cannot be read is unknown quota, not zero."""
+
+    artifact = tmp_path / "runs" / "spend.json"
+    _write_artifact(artifact, _spend_event(NOW - timedelta(minutes=10), slots=2))
+    row = _spend_row(artifact, generated_at=NOW - timedelta(minutes=10), slots=2)
+    if generated_at is None:
+        row.pop("generated_at")
+    else:
+        row["generated_at"] = generated_at
+
+    ledger = _ledger(tmp_path, [row])
+
+    assert ledger["spent_slots"] == 0
+    assert ledger["spend_event_count"] == 0
+    assert ledger["unreadable_event_count"] == 1
+    assert ledger["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
+
+    status = quota_status(
+        {**_goal(), "quota": {**_goal()["quota"], **ledger}},
+        waiting_on="codex",
+    )
+    assert status["state"] == "blocked_health"
+    assert status["blocked_action_scope"] == "automatic_agent_turns"
+
+
+def test_unparseable_void_timestamp_is_unreadable_instead_of_ignored(
+    tmp_path: Path,
+) -> None:
+    spend_artifact = tmp_path / "runs" / "spend.json"
+    void_artifact = tmp_path / "runs" / "void.json"
+    spend_at = NOW - timedelta(minutes=20)
+    _write_artifact(spend_artifact, _spend_event(spend_at, slots=2))
+    _write_artifact(
+        void_artifact,
+        {
+            "event_type": "quota_slot_voided",
+            "slots": 2,
+            "voided_run_generated_at": spend_at.isoformat(),
+        },
+    )
+    rows = [
+        _spend_row(spend_artifact, generated_at=spend_at, slots=2),
+        {
+            "generated_at": "not-a-timestamp",
+            "goal_id": GOAL_ID,
+            "classification": "quota_slot_voided",
+            "json_path": str(void_artifact),
+        },
+    ]
+
+    ledger = _ledger(tmp_path, rows)
+
+    assert ledger["spent_slots"] == 2
+    assert ledger["unreadable_event_count"] == 1
+    assert ledger["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
+
+
+@pytest.mark.parametrize(
+    "generated_at",
+    [None, "", "not-a-timestamp", "2026-03-01T24:00:00Z"],
+)
+def test_unparseable_zero_slot_timestamp_stays_a_legal_zero(
+    tmp_path: Path, generated_at: str | None,
+) -> None:
+    """A readable zero spend does not become unreadable just because its stamp is bad."""
+
+    artifact = tmp_path / "runs" / "zero.json"
+    _write_artifact(artifact, _spend_event(NOW - timedelta(minutes=10), slots=0))
+    row = _spend_row(artifact, generated_at=NOW - timedelta(minutes=10), slots=0)
+    if generated_at is None:
+        row.pop("generated_at")
+    else:
+        row["generated_at"] = generated_at
+
+    observation, reason = quota_slot_observation(row)
+    assert observation is None
+    assert reason is None
+
+    ledger = _ledger(tmp_path, [row])
+    assert ledger["spent_slots"] == 0
+    assert ledger.get("unreadable_event_count", 0) == 0
+
+    status = quota_status(
+        {**_goal(), "quota": {**_goal()["quota"], **ledger}},
+        waiting_on="codex",
+    )
+    assert status["state"] == "eligible"
+
+
+def test_unparseable_non_quota_timestamp_still_does_not_block_the_ledger(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "runs" / "spend.json"
+    spend_at = NOW - timedelta(minutes=10)
+    _write_artifact(artifact, _spend_event(spend_at, slots=1))
+    rows = [
+        _spend_row(artifact, generated_at=spend_at, slots=1),
+        {
+            "generated_at": "not-a-timestamp",
+            "goal_id": GOAL_ID,
+            "classification": "validated_progress",
+        },
+    ]
+
+    ledger = _ledger(tmp_path, rows)
+
+    assert ledger["spent_slots"] == 1
+    assert ledger.get("unreadable_event_count", 0) == 0

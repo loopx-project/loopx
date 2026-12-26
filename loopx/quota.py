@@ -29,7 +29,7 @@ from .control_plane.quota.ledger_readback import (
     QUOTA_SLOT_VOIDED_CLASSIFICATION,
     net_quota_slot_spend,
     quota_slot_contribution,  # noqa: F401
-    quota_slot_observation,
+    quota_slot_observation, note_unparseable_quota_stamp as _note_unparseable_quota_stamp,
 )
 from .control_plane.quota.monitor_poll import (
     build_quota_monitor_poll_event as build_quota_monitor_poll_event,
@@ -407,6 +407,7 @@ def goal_quota_with_spend_ledger(
         elif run_goal_ref is not None:
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
+        unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
         if generated_at is None or generated_at < window_start or generated_at > current_time:
             continue
         contribution, unreadable_reason = quota_slot_observation(

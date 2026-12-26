@@ -8,7 +8,11 @@ from typing import Any
 
 from ...paths import validate_goal_id_path_segment
 from ..runtime.time import now_utc
-from .ledger_readback import net_quota_slot_spend, quota_slot_observation
+from .ledger_readback import (
+    net_quota_slot_spend,
+    note_unparseable_quota_stamp,
+    quota_slot_observation,
+)
 from .spend_sources import VISIBLE_GOAL_SLOT_SPEND_SOURCE
 from .usage_collector import UsageRowError, UsageSample, collect_usage_for_run
 
@@ -200,9 +204,21 @@ def build_usage_summary(
             continue
         sample_count += 1
         generated_at = parse_timestamp(run.get("generated_at"))
-        if generated_at is None:
-            continue
         goal_id = str(run.get("goal_id") or "unknown-goal")
+        if generated_at is None:
+            unreadable = note_unparseable_quota_stamp(
+                run,
+                generated_at,
+                runs_dir=_usage_runs_dir(runtime_root, str(run.get("goal_id") or "")),
+                goal_id=str(run.get("goal_id") or "") or None,
+            )
+            if unreadable:
+                goal = goals.setdefault(goal_id, blank_usage_goal(goal_id))
+                for window in ("7d", "24h"):
+                    key = f"unreadable_event_count_{window}"
+                    totals[key] = totals.get(key, 0) + unreadable
+                    goal[key] = goal.get(key, 0) + unreadable
+            continue
         goal = goals.setdefault(goal_id, blank_usage_goal(goal_id))
         slot_contribution, unreadable_reason = quota_slot_observation(
             run,
