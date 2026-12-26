@@ -497,9 +497,36 @@
   padding: 7px 10px;
 }
 
+.compact .ssb-section[data-testid='steward-section-dispatched'] .ssb-head {
+  box-sizing: border-box;
+  min-height: 36px;
+}
+
 .compact .ssb-filter-btn {
   min-height: 32px;
   padding: 4px 8px;
+}
+
+.compact .ssb-inline-retry {
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+@media (max-width: 640px) {
+  .ssb-section[data-testid='steward-section-dispatched'] .ssb-head {
+    box-sizing: border-box;
+    min-height: 36px;
+  }
+
+  .ssb-filter-btn {
+    min-height: 32px;
+    padding: 4px 8px;
+  }
+
+  .ssb-inline-retry {
+    min-height: 32px;
+    padding: 4px 8px;
+  }
 }
 
 .compact .ssb-disclosure {

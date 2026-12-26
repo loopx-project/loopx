@@ -5521,6 +5521,8 @@ export const zh = {
   'sidebar.stewardNav.filterAll': '全',
   'sidebar.stewardNav.filterRunning': (n: number | null) => (n === null ? '跑 —' : `跑 ${n}`),
   'sidebar.stewardNav.filterReview': (n: number | null) => (n === null ? '验 —' : `验 ${n}`),
+  'sidebar.stewardNav.filterBlocked': (n: number) => `阻 ${n}`,
+  'sidebar.stewardNav.searchPlaceholder': '筛选管家、待拍板或任务标题',
   'sidebar.stewardNav.quietDispatched': '无运行中或待复核派工',
   'sidebar.stewardNav.staleHint': '部分状态可能已过期',
   'sidebar.stewardNav.unavailableHint': '部分来源暂不可用',

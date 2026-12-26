@@ -5519,6 +5519,8 @@ export const ja: Messages = {
   'sidebar.stewardNav.filterAll': '全',
   'sidebar.stewardNav.filterRunning': (n: number | null) => (n === null ? '実行 —' : `実行 ${n}`),
   'sidebar.stewardNav.filterReview': (n: number | null) => (n === null ? '確認 —' : `確認 ${n}`),
+  'sidebar.stewardNav.filterBlocked': (n: number) => `停 ${n}`,
+  'sidebar.stewardNav.searchPlaceholder': '管家・判断待ち・タスクを絞り込む',
   'sidebar.stewardNav.quietDispatched': '実行中・確認待ちのタスクはありません',
   'sidebar.stewardNav.staleHint': '一部の状態が古い可能性があります',
   'sidebar.stewardNav.unavailableHint': '一部のソースは利用できません',

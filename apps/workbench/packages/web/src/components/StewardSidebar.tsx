@@ -44,8 +44,14 @@ export function StewardSidebar({
   const showGlobalRow = model.showGlobalRow;
   const runningLabel = t('sidebar.stewardNav.filterRunning', model.runningCount);
   const reviewLabel = t('sidebar.stewardNav.filterReview', model.reviewCount);
-  const hasFilterCounts = (model.runningCount ?? 0) > 0 || (model.reviewCount ?? 0) > 0;
+  const blockedLabel = t('sidebar.stewardNav.filterBlocked', model.blockedCount);
+  const showBlockedFilter = model.blockedCount > 0;
+  const activeFilter: StewardSidebarDispatchFilter =
+    dispatchFilter === 'blocked' && !showBlockedFilter ? 'all' : dispatchFilter;
+  const hasFilterCounts =
+    (model.runningCount ?? 0) > 0 || (model.reviewCount ?? 0) > 0 || showBlockedFilter;
   const showDispatchedList = model.filteredDispatched.length > 0;
+  const showDispatchedEmpty = !showDispatchedList && model.dispatchedState === 'ready';
   const showGoalSection =
     showGlobalRow || model.shownGoals.length > 0 || model.corePending || Boolean(model.coreFailure);
 
@@ -201,31 +207,42 @@ export function StewardSidebar({
             >
               <button
                 type="button"
-                className={`ssb-filter-btn${dispatchFilter === 'all' ? ' active' : ''}`}
+                className={`ssb-filter-btn${activeFilter === 'all' ? ' active' : ''}`}
                 data-testid="steward-filter-all"
-                aria-pressed={dispatchFilter === 'all'}
+                aria-pressed={activeFilter === 'all'}
                 onClick={() => onDispatchFilterChange('all')}
               >
                 {t('sidebar.stewardNav.filterAll')}
               </button>
               <button
                 type="button"
-                className={`ssb-filter-btn${dispatchFilter === 'running' ? ' active' : ''}`}
+                className={`ssb-filter-btn${activeFilter === 'running' ? ' active' : ''}`}
                 data-testid="steward-filter-running"
-                aria-pressed={dispatchFilter === 'running'}
+                aria-pressed={activeFilter === 'running'}
                 onClick={() => onDispatchFilterChange('running')}
               >
                 {runningLabel}
               </button>
               <button
                 type="button"
-                className={`ssb-filter-btn${dispatchFilter === 'review' ? ' active' : ''}`}
+                className={`ssb-filter-btn${activeFilter === 'review' ? ' active' : ''}`}
                 data-testid="steward-filter-review"
-                aria-pressed={dispatchFilter === 'review'}
+                aria-pressed={activeFilter === 'review'}
                 onClick={() => onDispatchFilterChange('review')}
               >
                 {reviewLabel}
               </button>
+              {showBlockedFilter && (
+                <button
+                  type="button"
+                  className={`ssb-filter-btn${activeFilter === 'blocked' ? ' active' : ''}`}
+                  data-testid="steward-filter-blocked"
+                  aria-pressed={activeFilter === 'blocked'}
+                  onClick={() => onDispatchFilterChange('blocked')}
+                >
+                  {blockedLabel}
+                </button>
+              )}
             </span>
           )}
         </div>
@@ -293,7 +310,7 @@ export function StewardSidebar({
             </button>
           ))}
 
-        {!showDispatchedList && model.dispatchedState === 'ready' && (
+        {showDispatchedEmpty && (
           <p className="ssb-quiet-note" data-testid="steward-dispatched-empty">
             {model.isSearching ? t('sidebar.noMatch') : t('sidebar.stewardNav.quietDispatched')}
           </p>
@@ -301,7 +318,8 @@ export function StewardSidebar({
 
         {!model.isSearching &&
           model.staleBacklogCount > 0 &&
-          dispatchFilter !== 'running' &&
+          activeFilter !== 'running' &&
+          activeFilter !== 'blocked' &&
           onOpenReviewLane && (
             <button
               type="button"
@@ -315,7 +333,7 @@ export function StewardSidebar({
           )}
       </section>
 
-      {model.isSearching && !model.hasAnySearchMatch && (
+      {model.isSearching && !model.hasAnySearchMatch && !showDispatchedEmpty && (
         <p className="ssb-empty" role="status">
           {t('sidebar.noMatch')}
         </p>

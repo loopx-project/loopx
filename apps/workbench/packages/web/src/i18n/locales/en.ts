@@ -5523,6 +5523,8 @@ export const en: Messages = {
   'sidebar.stewardNav.filterAll': 'All',
   'sidebar.stewardNav.filterRunning': (n: number | null) => (n === null ? 'Run —' : `Run ${n}`),
   'sidebar.stewardNav.filterReview': (n: number | null) => (n === null ? 'Rev —' : `Rev ${n}`),
+  'sidebar.stewardNav.filterBlocked': (n: number) => `Blk ${n}`,
+  'sidebar.stewardNav.searchPlaceholder': 'Filter stewards, decisions, or tasks',
   'sidebar.stewardNav.quietDispatched': 'No running or review items',
   'sidebar.stewardNav.staleHint': 'Some status may be stale',
   'sidebar.stewardNav.unavailableHint': 'Some sources are unavailable',

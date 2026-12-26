@@ -5,6 +5,7 @@ import type {
   StewardSourceHealthEntry,
 } from '../api';
 import { t } from '../i18n';
+import { isGoalPaused } from './goals-page';
 import { isBridgeListenerLive, type LarkBridgeSnapshot } from './lark-bridge';
 import type { LoopxAttention, LoopxGoal } from './status';
 import {
@@ -19,7 +20,7 @@ import { cleanCardDisplayText, redactRawPathsInText } from './supervision';
 /** Maximum Goal Steward rows shown before collapsing the rest behind a disclosure toggle. */
 export const DEFAULT_VISIBLE_GOAL_STEWARDS = 3;
 
-export type StewardSidebarDispatchFilter = 'all' | 'running' | 'review';
+export type StewardSidebarDispatchFilter = 'all' | 'running' | 'review' | 'blocked';
 
 export type StewardSidebarGoalInput = Pick<
   LoopxGoal,
@@ -95,6 +96,7 @@ export interface StewardSidebarModel {
   filteredDispatched: StewardSidebarDispatchEntry[];
   runningCount: number | null;
   reviewCount: number | null;
+  blockedCount: number;
   staleBacklogCount: number;
   dispatchedState: 'loading' | 'error' | 'stale' | 'unknown' | 'ready';
   coreFailure: string | null;
@@ -360,10 +362,6 @@ function isActiveDispatchSelected(
   );
 }
 
-function isStoppedGoal(goal: StewardSidebarGoalInput): boolean {
-  return goal.activationState === 'stopped' || goal.status === 'stopped';
-}
-
 function buildDispatchFromSurface(
   entry: StewardInProgressEntry,
   nowMs: number,
@@ -491,7 +489,7 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
 
   // Partition needs-you ownership strictly from boardModel.needsYou so counts always conserve
   // with rendered rows: globalPendingCount + sum(goal.pendingCount) === boardModel.counts.needsYouCount.
-  const knownActiveGoals = goals.filter((goal) => !isStoppedGoal(goal) || goal.goalId === activeGoalId);
+  const knownActiveGoals = goals.filter((goal) => !isGoalPaused(goal) || goal.goalId === activeGoalId);
   const knownGoalIds = new Set(knownActiveGoals.map((goal) => goal.goalId));
 
   const pendingByGoal = new Map<string, number>();
@@ -625,12 +623,16 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
   const reviewItems = allReviews.filter(matchDispatch);
   const blockedItems = allBlocked.filter(matchDispatch);
 
+  const effectiveDispatchFilter: StewardSidebarDispatchFilter =
+    dispatchFilter === 'blocked' && allBlocked.length === 0 ? 'all' : dispatchFilter;
   const filteredDispatched =
-    dispatchFilter === 'running'
+    effectiveDispatchFilter === 'running'
       ? runningItems
-      : dispatchFilter === 'review'
+      : effectiveDispatchFilter === 'review'
         ? reviewItems
-        : [...runningItems, ...reviewItems, ...blockedItems];
+        : effectiveDispatchFilter === 'blocked'
+          ? blockedItems
+          : [...runningItems, ...reviewItems, ...blockedItems];
 
   // Add Core attention monitor summaries to footer monitor list so monitorCount strictly equals rendered rows.
   let hasAttentionMonitor = false;
@@ -734,6 +736,7 @@ export function buildStewardSidebarModel(input: BuildStewardSidebarInput): Stewa
     filteredDispatched,
     runningCount,
     reviewCount,
+    blockedCount: blockedItems.length,
     staleBacklogCount: boardModel.counts.pendingReviewBacklogCount,
     dispatchedState,
     coreFailure: coreFailure || null,

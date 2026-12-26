@@ -156,6 +156,7 @@ import { GoalsPage } from './components/GoalsPage';
 import {
   directoryNeedsYouIds,
   goalReaderHash,
+  isGoalPaused,
   syncGoalReaderSection,
   type GoalsPageFilter,
 } from './loopx/goals-page';
@@ -4165,7 +4166,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const stewardWaitingGoals = useMemo(
     () =>
       (loopxStatus?.goals ?? [])
-        .filter((goal) => goal.activationState !== 'stopped' && goal.status !== 'stopped' && loopxNeedsYou.has(goal.goalId))
+        .filter((goal) => !isGoalPaused(goal) && loopxNeedsYou.has(goal.goalId))
         .map((goal) => {
           const att = loopxStatus?.attention.find((item) => item.goalId === goal.goalId);
           return {
@@ -4548,6 +4549,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     />
   );
 
+  const openStewardLane = (lane: StewardBoardLaneId, needId: string | null = null) =>
+    navigate(() => {
+      setStewardActiveNeedId(needId);
+      setDrawer(false);
+      if (inGoalSteward) {
+        setGoalOrigin(null);
+        setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
+        setSelectedId(null); setView('steward');
+      }
+      if (desktop === 'open' || sideOpen) clearOverviewPanels();
+      setGoalPanel(null); setEntityDetail(null); setEntityFromStewardBoard(false);
+      setStewardBoardLane(lane);
+      setStewardBoardLaneSeq((n) => n + 1);
+      setStewardOverviewOpen(true);
+    });
+
   return (
     <ObserveManagedActivity.Provider value={observe}>
     <ManagedHandoffOwner.Provider value={ownerView}>
@@ -4742,22 +4759,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               setStewardActiveNeedId(null);
               openGoalDetailReader(goalId, 'steward');
             },
-            onSelectNeed: (entry) => {
-              navigate(() => {
-                setStewardActiveNeedId(entry.id);
-                setDrawer(false);
-                if (inGoalSteward) {
-                  setGoalOrigin(null);
-                  setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
-                  setSelectedId(null); setView('steward');
-                }
-                if (desktop === 'open' || sideOpen) clearOverviewPanels();
-                setGoalPanel(null); setEntityDetail(null); setEntityFromStewardBoard(false);
-                setStewardBoardLane('needs_you');
-                setStewardBoardLaneSeq((n) => n + 1);
-                setStewardOverviewOpen(true);
-              });
-            },
+            onSelectNeed: (entry) => openStewardLane('needs_you', entry.id),
             onSelectDispatch: (entry) => {
               setStewardActiveNeedId(null);
               setDrawer(false);
@@ -4771,34 +4773,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 openGoalDetailReader(entry.goalId, 'steward');
               }
             },
-            onOpenReviewLane: () => navigate(() => {
-              setStewardActiveNeedId(null);
-              setDrawer(false);
-              if (inGoalSteward) {
-                setGoalOrigin(null);
-                setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
-                setSelectedId(null); setView('steward');
-              }
-              if (desktop === 'open' || sideOpen) clearOverviewPanels();
-              setGoalPanel(null); setEntityDetail(null); setEntityFromStewardBoard(false);
-              setStewardBoardLane('pending_review');
-              setStewardBoardLaneSeq((n) => n + 1);
-              setStewardOverviewOpen(true);
-            }),
-            onOpenMonitors: () => navigate(() => {
-              setStewardActiveNeedId(null);
-              setDrawer(false);
-              if (inGoalSteward) {
-                setGoalOrigin(null);
-                setGoalRequest(null); setGoalDetailFocus(null); setThreadLink(null);
-                setSelectedId(null); setView('steward');
-              }
-              if (desktop === 'open' || sideOpen) clearOverviewPanels();
-              setGoalPanel(null); setEntityDetail(null); setEntityFromStewardBoard(false);
-              setStewardBoardLane('ledger_monitors');
-              setStewardBoardLaneSeq((n) => n + 1);
-              setStewardOverviewOpen(true);
-            }),
+            onOpenReviewLane: () => openStewardLane('pending_review'),
+            onOpenMonitors: () => openStewardLane('ledger_monitors'),
             onOpenLarkBridge: () => {
               setDrawer(false);
               openSettings('feishu-integrations/bridge');

@@ -847,3 +847,244 @@ test('sidebar.stewardNav keys exist in zh, en, and ja locales', () => {
     assert.ok(key in ja, `missing ja key: ${key}`);
   }
 });
+
+test('F1: multi-host merged view with stewardActive and undefined steward falls back to cross-host threads', async () => {
+  setLocale('zh');
+  const restore = setupMemoryStorage();
+  try {
+    globalThis.localStorage.setItem('calli.sidebar.kindFilter', 'ordinary');
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        createElement(Sidebar, {
+          threads: [],
+          agents: [],
+          sections: [],
+          selectedId: null,
+          stewardActive: true,
+          steward: undefined,
+          merged: [
+            {
+              hostId: null,
+              label: 'Local',
+              state: 'live',
+              at: new Date(NOW_MS).toISOString(),
+              threads: [makeThread('local-1', '/repo/a', false)],
+              agents: [],
+            },
+            {
+              hostId: 'remote-1',
+              label: 'Remote',
+              state: 'live',
+              at: new Date(NOW_MS).toISOString(),
+              threads: [makeThread('remote-1', '/repo/b', false)],
+              agents: [],
+            },
+          ],
+          onOpenSteward() {},
+          onLeaveSteward() {},
+          onSelect() {},
+          onNew() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+    });
+
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'steward-sidebar' }).length, 0);
+    const threadRows = renderer.root.findAll((n) => typeof n.props?.['data-thread-id'] === 'string');
+    assert.deepEqual(
+      threadRows.map((n) => n.props['data-thread-id']).sort(),
+      ['local-1', 'remote-1'],
+    );
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    restore();
+  }
+});
+
+test('F2 & F3: Steward search renders noMatch once, uses Steward placeholder, and never calls onSearch', async () => {
+  setLocale('zh');
+  const restore = setupMemoryStorage();
+  try {
+    const goal = makeGoal('g1', 'Checkout P95');
+    const boardModel = buildStewardBoardModel({ surface: makeSurface(), goals: [goal], nowMs: NOW_MS });
+    let searchCalls = 0;
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        createElement(Sidebar, {
+          threads: [makeThread('chat-a', '/code/alpha', false)],
+          agents: [],
+          sections: [],
+          selectedId: null,
+          stewardActive: true,
+          onSearch: async () => {
+            searchCalls += 1;
+            return [];
+          },
+          steward: {
+            goals: [goal],
+            boardModel,
+            surfaceLoaded: true,
+            onOpenGlobalSteward() {},
+            onOpenGoalSteward() {},
+            onSelectNeed() {},
+            onSelectDispatch() {},
+          },
+          onOpenSteward() {},
+          onLeaveSteward() {},
+          onSelect() {},
+          onNew() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+    });
+
+    const searchBtn = renderer.root.findByProps({ 'aria-label': t('sidebar.search') });
+    assert.equal(searchBtn.props.title, t('sidebar.stewardNav.searchPlaceholder'));
+    await act(async () => { searchBtn.props.onClick(); });
+
+    const input = renderer.root.findByProps({ className: 'sidebar-search' });
+    assert.equal(input.props.placeholder, t('sidebar.stewardNav.searchPlaceholder'));
+
+    await act(async () => {
+      input.props.onChange({ target: { value: 'zzzz-no-match-xyz' } });
+    });
+    // Wait past the 220ms full-text search debounce to prove onSearch is never invoked.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+    });
+    assert.equal(searchCalls, 0, 'onSearch must not be invoked in Steward mode');
+
+    const fullText = textContent(renderer.root.findByProps({ 'data-testid': 'steward-sidebar' }));
+    const occurrences = fullText.split(t('sidebar.noMatch')).length - 1;
+    assert.equal(occurrences, 1, `expected sidebar.noMatch exactly once, got ${occurrences}`);
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    restore();
+  }
+});
+
+test('F9: blocked dispatched items expose a conditional filter pill without inflating runningCount', async () => {
+  setLocale('zh');
+  const restore = setupMemoryStorage();
+  try {
+    const surface = makeSurface({
+      inProgress: [
+        {
+          id: 'ip-1',
+          taskId: 't-run-1',
+          threadId: 'th-run-1',
+          title: 'Active task',
+          summary: 'Running',
+          cwd: '/repo',
+          status: 'running',
+          updatedAt: isoMinsAgo(5),
+        } as unknown as StewardSurfaceSnapshot['inProgress'][number],
+      ],
+    });
+    const boardModel = buildStewardBoardModel({ surface, goals: [], nowMs: NOW_MS });
+    const ledger = makeLedger([
+      makeLedgerItem({ id: 'blocked-1', phase: 'blocked', title: 'Blocked task', jumpTarget: { kind: 'thread', threadId: 'th-blocked-1' } }),
+    ]);
+
+    const modelBlocked = buildStewardSidebarModel({
+      goals: [],
+      boardModel,
+      ledger,
+      surfaceLoaded: true,
+      dispatchFilter: 'blocked',
+      nowMs: NOW_MS,
+    });
+    assert.equal(modelBlocked.runningCount, 1);
+    assert.equal(modelBlocked.blockedCount, 1);
+    assert.deepEqual(
+      modelBlocked.filteredDispatched.map((i) => [i.bucket, i.title]),
+      [['blocked', 'Blocked task']],
+    );
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        createElement(Sidebar, {
+          threads: [],
+          agents: [],
+          sections: [],
+          selectedId: null,
+          stewardActive: true,
+          steward: {
+            goals: [],
+            boardModel,
+            ledger,
+            surfaceLoaded: true,
+            onOpenGlobalSteward() {},
+            onOpenGoalSteward() {},
+            onSelectNeed() {},
+            onSelectDispatch() {},
+          },
+          onOpenSteward() {},
+          onLeaveSteward() {},
+          onSelect() {},
+          onNew() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+    });
+
+    const blockedBtn = renderer.root.findByProps({ 'data-testid': 'steward-filter-blocked' });
+    assert.match(textContent(blockedBtn), /阻 1/);
+    await act(async () => { blockedBtn.props.onClick(); });
+    const rows = renderer.root.findAllByProps({ 'data-testid': 'steward-dispatch-row' });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.props['data-dispatch-bucket'], 'blocked');
+
+    // When blocked count drops to 0, the pill hides and view falls back to all items.
+    await act(async () => {
+      renderer.update(
+        createElement(Sidebar, {
+          threads: [],
+          agents: [],
+          sections: [],
+          selectedId: null,
+          stewardActive: true,
+          steward: {
+            goals: [],
+            boardModel,
+            ledger: makeLedger([]),
+            surfaceLoaded: true,
+            onOpenGlobalSteward() {},
+            onOpenGoalSteward() {},
+            onSelectNeed() {},
+            onSelectDispatch() {},
+          },
+          onOpenSteward() {},
+          onLeaveSteward() {},
+          onSelect() {},
+          onNew() {},
+          onNewIn() {},
+          onThreadMenu() {},
+          onSectionMenu() {},
+          onNewSection() {},
+          onOpenSettings() {},
+        }),
+      );
+    });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'steward-filter-blocked' }).length, 0);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'steward-dispatch-row' }).length, 1);
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    restore();
+  }
+});

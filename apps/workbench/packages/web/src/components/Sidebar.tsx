@@ -296,19 +296,20 @@ export function Sidebar({
   onLoadMoreExternal,
   draftKeys,
 }: Props) {
+  const stewardPane = Boolean(stewardActive && steward);
   const [search, setSearch] = useState('');
   // What was said, looked up a moment after the typing stops. `for` is the search the hits answer.
   const [found, setFound] = useState<{ for: string; hits: SearchHit[] } | null>(null);
   const query = search.trim();
   useEffect(() => {
-    if (!onSearch || query.length < SEARCH_MIN) { setFound(null); return; }
+    if (!onSearch || stewardPane || query.length < SEARCH_MIN) { setFound(null); return; }
     let stale = false;
     const timer = setTimeout(() => {
       onSearch(query).then((hits) => { if (!stale) setFound({ for: query, hits }); }).catch(() => { if (!stale) setFound({ for: query, hits: [] }); });
     }, 220);
     return () => { stale = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query]);
+  }, [query, stewardPane]);
   // The search field is put away behind a button until it is asked for.
   const [searching, setSearching] = useState(false);
   // Where the nav's "more" pages menu opened from; null when closed.
@@ -435,7 +436,7 @@ export function Sidebar({
     members,
     forks,
   });
-  const showWsChips = !stewardActive && workspaceChips.length >= 2;
+  const showWsChips = !stewardPane && workspaceChips.length >= 2;
   const activeWsFilter = !search.trim() && showWsChips && workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
   const wsPrimaryCount = workspaceChips.filter((c) => c.primary).length;
   const wsSlots = compact ? 5 : (wsPrimaryCount > 3 || workspaceChips.length > wsPrimaryCount ? 2 : 3);
@@ -486,6 +487,8 @@ export function Sidebar({
   const waitingOnYou = threads.filter((thread) => !thread.doneAt && thread.waiting).length + waitingDispatched + waitingForks + waitingMembers + needsYouGoals.size;
   // The machine on screen being down hides its list, unless every machine is listed.
   const down = hostDown && !mergedModel;
+  // Single truth condition: Steward mode is only active when its config is present and the host is reachable.
+  const stewardMode = stewardPane && !down;
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
@@ -980,7 +983,7 @@ export function Sidebar({
       </section>
     );
 
-  const directory = !merged && !down && !stewardActive
+  const directory = !merged && !down && !stewardPane
     && activeKindFilter !== 'ordinary' ? coreDirectory : undefined;
   const showGoalsEntry = Boolean(directory && !query && effectiveKind === 'main');
   const goalsEntryTotal = directory?.goals.length ?? 0;
@@ -1509,11 +1512,16 @@ export function Sidebar({
   ];
   const { shown: pagesShown, hidden: pagesHidden } = navOverflow(pages);
 
+  const searchTitle = stewardMode
+    ? t('sidebar.stewardNav.searchPlaceholder')
+    : onSearch
+      ? t('sidebar.searchAll')
+      : t('sidebar.search');
   const searchInput = (
     <input
       type="search"
       className="sidebar-search"
-      placeholder={onSearch ? t('sidebar.searchAll') : t('sidebar.search')}
+      placeholder={searchTitle}
       value={search}
       onChange={(e) => setSearch(e.target.value)}
       aria-label={t('sidebar.search')}
@@ -1530,31 +1538,28 @@ export function Sidebar({
     </button>
   );
 
-  const stewardModel = useMemo(
-    () =>
-      stewardActive && steward
-        ? buildStewardSidebarModel({
-            goals: steward.goals,
-            boardModel: steward.boardModel,
-            attention: steward.attention,
-            ledger: steward.ledger,
-            bridgeSnap: steward.bridgeSnap,
-            surfaceLoading: steward.surfaceLoading,
-            surfaceLoaded: steward.surfaceLoaded,
-            surfaceError: steward.surfaceError,
-            coreFailure: steward.coreFailure,
-            corePending: steward.corePending,
-            query,
-            dispatchFilter: stewardDispatchFilter,
-            activeGoalId: steward.activeGoalId ?? null,
-            activeNeedId: steward.activeNeedId ?? null,
-            activeDispatchId: steward.activeDispatchId ?? null,
-            goalsExpanded: stewardGoalsExpanded,
-          })
-        : null,
-    [stewardActive, steward, query, stewardDispatchFilter, stewardGoalsExpanded],
-  );
-  const showStewardFooter = Boolean(stewardActive && !down && stewardModel && steward);
+  const stewardModel =
+    stewardMode && steward
+      ? buildStewardSidebarModel({
+          goals: steward.goals,
+          boardModel: steward.boardModel,
+          attention: steward.attention,
+          ledger: steward.ledger,
+          bridgeSnap: steward.bridgeSnap,
+          surfaceLoading: steward.surfaceLoading,
+          surfaceLoaded: steward.surfaceLoaded,
+          surfaceError: steward.surfaceError,
+          coreFailure: steward.coreFailure,
+          corePending: steward.corePending,
+          query,
+          dispatchFilter: stewardDispatchFilter,
+          activeGoalId: steward.activeGoalId ?? null,
+          activeNeedId: steward.activeNeedId ?? null,
+          activeDispatchId: steward.activeDispatchId ?? null,
+          goalsExpanded: stewardGoalsExpanded,
+        })
+      : null;
+  const showStewardFooter = Boolean(stewardMode && stewardModel && steward);
   const stewardTabWaiting = steward
     ? steward.boardModel.counts.needsYouCount > 0
       || (Boolean(steward.surfaceLoading && !steward.surfaceLoaded) && needsYouGoals.size > 0)
@@ -1593,7 +1598,7 @@ export function Sidebar({
             <span className="sidebar-top-actions">
               {/* The bell switches the list between the time order (the default) and the folders,
                   and its dot says something waits on the person. The same bell in both orders. */}
-              {!down && !byGoal && !stewardActive && (
+              {!down && !byGoal && !stewardMode && (
                 <button
                   type="button"
                   className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
@@ -1611,7 +1616,7 @@ export function Sidebar({
                   {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
                 </button>
               )}
-              <button className="round-btn" aria-label={t('sidebar.search')} title={onSearch ? t('sidebar.searchAll') : t('sidebar.search')} onClick={() => setSearching(true)}>
+              <button className="round-btn" aria-label={t('sidebar.search')} title={searchTitle} onClick={() => setSearching(true)}>
                 <IconSearch size={compact ? 19 : 15} />
               </button>
               {!down && (
@@ -1879,23 +1884,21 @@ export function Sidebar({
             )}
           </div>
         )}
-        {stewardActive && !down ? (
-          stewardModel && steward ? (
-            <StewardSidebar
-              model={stewardModel}
-              dispatchFilter={stewardDispatchFilter}
-              onDispatchFilterChange={setStewardDispatchFilter}
-              goalsExpanded={stewardGoalsExpanded}
-              onToggleGoalsExpanded={() => setStewardGoalsExpanded((prev) => !prev)}
-              onOpenGlobalSteward={steward.onOpenGlobalSteward}
-              onOpenGoalSteward={steward.onOpenGoalSteward}
-              onSelectNeed={steward.onSelectNeed}
-              onSelectDispatch={steward.onSelectDispatch}
-              onOpenReviewLane={steward.onOpenReviewLane}
-              onRetryCore={steward.onRetryCore}
-              onRetrySurface={steward.onRetrySurface}
-            />
-          ) : null
+        {stewardMode && stewardModel && steward ? (
+          <StewardSidebar
+            model={stewardModel}
+            dispatchFilter={stewardDispatchFilter}
+            onDispatchFilterChange={setStewardDispatchFilter}
+            goalsExpanded={stewardGoalsExpanded}
+            onToggleGoalsExpanded={() => setStewardGoalsExpanded((prev) => !prev)}
+            onOpenGlobalSteward={steward.onOpenGlobalSteward}
+            onOpenGoalSteward={steward.onOpenGoalSteward}
+            onSelectNeed={steward.onSelectNeed}
+            onSelectDispatch={steward.onSelectDispatch}
+            onOpenReviewLane={steward.onOpenReviewLane}
+            onRetryCore={steward.onRetryCore}
+            onRetrySurface={steward.onRetrySurface}
+          />
         ) : (
         <>
         {searchedCoreGoals.length > 0 && directory && (
