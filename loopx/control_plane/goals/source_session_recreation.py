@@ -20,6 +20,7 @@ from ..projects.registry_codec import (
     load_project_registry,
     source_session_registry_transaction,
 )
+from ..regular_file_io import read_regular_file_text
 from ..runtime.time import now_local_iso
 from .acceptance import transition_goal_acceptance_lifecycle
 from .source_session_registry_state import (
@@ -133,10 +134,20 @@ def _recreation_journal_path(
     return recreation_journal_directory(registry_path, goal_id) / f"{operation_digest}.json"
 
 
+_MAX_RECREATION_JOURNAL_BYTES = 1 * 1024 * 1024
+
+
 def _read_recreation_journal(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
+    raw = read_regular_file_text(
+        path,
+        max_bytes=_MAX_RECREATION_JOURNAL_BYTES,
+        label="Goal recreation journal",
+        allow_hard_links=False,
+        missing_ok=True,
+    )
+    if raw is None:
         return None
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError("Goal recreation journal must be a JSON object")
     required = {

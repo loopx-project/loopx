@@ -4,7 +4,10 @@ import hashlib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .regular_file_io import read_regular_file_bytes
+
 BINDING_SCHEMA_VERSION = "operator_inbox_binding_v0"
+_MAX_PRIVATE_CONFIG_BYTES = 1 * 1024 * 1024
 
 
 def local_private_config_digest(
@@ -28,7 +31,12 @@ def local_private_config_snapshot(
     try:
         path = (root / Path(*relative.parts)).resolve()
         path.relative_to(root)
-        content = path.read_bytes()
+        content = read_regular_file_bytes(
+            path,
+            max_bytes=_MAX_PRIVATE_CONFIG_BYTES,
+            label="operator inbox private config",
+            allow_hard_links=True,
+        )
     except (OSError, ValueError, RuntimeError):
         return None
     return content, f"sha256:{hashlib.sha256(content).hexdigest()}"

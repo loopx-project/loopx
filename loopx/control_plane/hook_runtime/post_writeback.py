@@ -19,6 +19,7 @@ from ..effect_runtime import (
     EffectRuntimeStartupError,
     effect_runtime_result,
 )
+from ..regular_file_io import read_regular_file_bytes
 from .contracts import (
     LEGACY_LOCK_SAFE_SEGMENT_RE,
     POST_WRITEBACK_DISPATCH_ID_RE,
@@ -118,12 +119,20 @@ def legacy_post_writeback_lock_target(
     )
 
 
+_MAX_POST_WRITEBACK_RECEIPT_BYTES = 4 * 1024 * 1024
+
+
 def post_writeback_receipt_snapshot(path: Path) -> str:
     """Return the content-addressed digest of an existing receipt or `'missing'`."""
 
-    try:
-        encoded = path.read_bytes()
-    except FileNotFoundError:
+    encoded = read_regular_file_bytes(
+        path,
+        max_bytes=_MAX_POST_WRITEBACK_RECEIPT_BYTES,
+        label="post-writeback receipt",
+        allow_hard_links=False,
+        missing_ok=True,
+    )
+    if encoded is None:
         return "missing"
     return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 

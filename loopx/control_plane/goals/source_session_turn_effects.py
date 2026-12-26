@@ -18,6 +18,7 @@ from ..projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
     load_project_registry,
 )
+from ..regular_file_io import read_regular_file_text
 from ..runtime.document_io import fsync_state_directory
 from .source_session_registry_state import (
     canonical_digest,
@@ -30,6 +31,7 @@ from .source_session_registry_state import (
 
 _GATE_SCHEMA = "loopx_source_turn_effect_gate_v1"
 _ADMISSION_SCHEMA = "loopx_source_turn_effect_admission_v1"
+_MAX_SOURCE_TURN_EFFECT_BYTES = 1 * 1024 * 1024
 SOURCE_TURN_EFFECT_HOLD_SCHEMA_VERSION = "loopx_source_turn_effect_hold_v1"
 _PENDING_RECOVERY_ACTIONS = {
     "executor_active": "Wait for this Turn to finish, then retry recreate-goal.",
@@ -102,24 +104,36 @@ def _admission_path(
 
 
 def _read_object(path: Path, *, label: str) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = read_regular_file_text(
+            path,
+            max_bytes=_MAX_SOURCE_TURN_EFFECT_BYTES,
+            label=label,
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        if raw is None:
+            return None
+        value = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{label} is unreadable") from exc
     if not isinstance(value, dict):
         raise ValueError(f"{label} must be a JSON object")
     return value
 
 
-def _read_gate(registry_path: Path, goal_id: str) -> dict[str, Any] | None:
+def read_source_turn_effect_gate(
+    registry_path: Path,
+    goal_id: str,
+) -> dict[str, Any] | None:
     return _read_object(
         source_turn_effect_gate_path(registry_path, goal_id),
         label="source Turn effect gate",
     )
+
+
+def _read_gate(registry_path: Path, goal_id: str) -> dict[str, Any] | None:
+    return read_source_turn_effect_gate(registry_path, goal_id)
 
 
 def _read_admission(
@@ -417,6 +431,8 @@ def write_source_turn_effect_gate_locked(
 
 def _admission_paths(registry_path: Path, goal_id: str) -> list[Path]:
     directory = _admission_directory(registry_path, goal_id)
+    if directory.is_symlink():
+        raise ValueError("source Turn effect admissions path must not be a symbolic link")
     if not directory.exists():
         return []
     if not directory.is_dir():

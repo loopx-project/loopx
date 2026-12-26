@@ -28,6 +28,7 @@ from ...registry_writability import probe_registry_write_path
 from ..actor_identity import OwnerControllerActorKind, normalize_owner_controller_actor
 from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import effect_runtime_result
+from ..regular_file_io import read_regular_file_bytes
 from ..projects.registry_codec import (
     activation_upgrade_registry_transaction,
     project_registry_transaction,
@@ -51,6 +52,7 @@ GOAL_ACTIVATION_SOURCE_FINGERPRINT_SCHEMA_VERSION = (
 GOAL_ACTIVATION_AUTHORITY_ROUTE_SCHEMA_VERSION = (
     "loopx_goal_activation_authority_route_v1"
 )
+_MAX_REGISTRY_BYTES = 16 * 1024 * 1024
 
 
 class GoalActivationAuthorityRouteMode(str, Enum):
@@ -378,7 +380,12 @@ def set_goal_activation_state(
         if registries_are_distinct
         else source_identity
     )
-    source_bytes = source_registry.read_bytes()
+    source_bytes = read_regular_file_bytes(
+        source_registry,
+        max_bytes=_MAX_REGISTRY_BYTES,
+        label="Goal source registry",
+        allow_hard_links=True,
+    )
     source_goal = _goal(load_registry(source_registry), normalized_goal_id)
     normalized_fingerprint = str(expected_state_fingerprint or "").strip() or None
     if normalized_fingerprint is not None and not BARE_SHA256_PATTERN.fullmatch(
@@ -524,7 +531,12 @@ def set_goal_activation_state(
             locked_fingerprint = goal_activation_source_fingerprint(
                 goal_id=normalized_goal_id,
                 source_registry=source_registry,
-                source_bytes=source_registry.read_bytes(),
+                source_bytes=read_regular_file_bytes(
+                    source_registry,
+                    max_bytes=_MAX_REGISTRY_BYTES,
+                    label="Goal source registry",
+                    allow_hard_links=True,
+                ),
             )
             if (
                 normalized_fingerprint is not None

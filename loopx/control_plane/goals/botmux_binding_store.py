@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import cast
 
 from ...file_lock import LockAcquireTimeoutError, lock_timeout_error_fields
+from ..regular_file_io import read_regular_file_text
 
 BOTMUX_RUNTIME_BINDING_SCHEMA_VERSION = "loopx_goal_channel_botmux_binding_v0"
+_MAX_BOTMUX_BINDING_BYTES = 4 * 1024 * 1024
 BOTMUX_RUNTIME_OPERATION_SCHEMA_VERSION = "loopx_goal_channel_runtime_operation_v0"
 BOTMUX_PROVIDER = "botmux"
 BOTMUX_DEFAULT_ENDPOINT = "http://127.0.0.1:7891"
@@ -189,12 +191,19 @@ def default_botmux_runtime_binding_path(registry_path: Path) -> Path:
 def read_botmux_runtime_binding(path: Path) -> Payload:
     """Read and validate the local-private botmux runtime binding file."""
     binding_path = path.expanduser()
-    if not binding_path.exists():
+    raw_text = read_regular_file_text(
+        binding_path,
+        max_bytes=_MAX_BOTMUX_BINDING_BYTES,
+        label="botmux runtime binding",
+        allow_hard_links=False,
+        missing_ok=True,
+    )
+    if raw_text is None:
         return {
             "schema_version": BOTMUX_RUNTIME_BINDING_SCHEMA_VERSION,
             "bindings": {},
         }
-    raw_payload = cast(object, json.loads(binding_path.read_text(encoding="utf-8")))
+    raw_payload = cast(object, json.loads(raw_text))
     payload = _as_string_dict(raw_payload)
     if (
         payload is None

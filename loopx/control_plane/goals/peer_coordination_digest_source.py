@@ -21,6 +21,7 @@ from ..quota.decision_summary import quota_decision_agent_id
 from ..quota.effective_action import EffectiveAction
 from ..quota.effect_program import ReceiptBoundReplayPhase
 from ..quota.goal_boundary import registry_goal_by_id
+from ..regular_file_io import read_regular_file_text
 from ..runtime.read_scope_cache import (
     active_portfolio_read_cache,
     shared_work_source_cache_key,
@@ -77,6 +78,7 @@ def peer_coordination_cursor_path(
 
 
 _MAX_DELIVERED_TURN_IDS = 32
+_MAX_PEER_CURSOR_BYTES = 256 * 1024
 
 
 def _normalize_opportunity_ids(values: Sequence[str] | Any) -> list[str]:
@@ -117,7 +119,15 @@ def read_peer_coordination_cursor_state(
         path = peer_coordination_cursor_path(
             runtime_root, goal_id=goal_id, agent_id=agent_id
         )
-        raw = path.read_text(encoding="utf-8")
+        raw = read_regular_file_text(
+            path,
+            max_bytes=_MAX_PEER_CURSOR_BYTES,
+            label="peer coordination cursor",
+            allow_hard_links=False,
+            missing_ok=True,
+        )
+        if raw is None:
+            return [], []
         payload = json.loads(raw)
     except (OSError, ValueError):
         return [], []

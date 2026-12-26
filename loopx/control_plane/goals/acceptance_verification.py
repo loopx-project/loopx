@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from ..effect_runtime import effect_runtime_request_scope, effect_runtime_result
+from ..regular_file_io import read_regular_file_bytes
 from ..todos.completion_validation import (
     _resolve_completion_validation_workspace,
     run_declared_completion_validation_effect,
@@ -21,6 +22,7 @@ from .acceptance_oracle_io import oracle_versions, run_snapshot_oracle
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
+_MAX_VERIFIER_PIN_BYTES = 16 * 1024 * 1024
 
 
 def _oracle_dict(oracle: object) -> Payload:
@@ -214,7 +216,13 @@ def _acceptance_pins_match(pins: object, workspace: Path | None) -> bool:
                 candidate = candidate / part
                 if candidate.is_symlink():
                     return False
-            if not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != pin.get("sha256"):
+            content = read_regular_file_bytes(
+                candidate,
+                max_bytes=_MAX_VERIFIER_PIN_BYTES,
+                label="acceptance verifier file",
+                allow_hard_links=True,
+            )
+            if hashlib.sha256(content).hexdigest() != pin.get("sha256"):
                 return False
         except OSError:
             return False
