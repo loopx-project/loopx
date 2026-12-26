@@ -4316,6 +4316,7 @@ export const zh = {
   'loopx.goal.boundaryHint': '比如：只改 docs/ 目录',
   'loopx.goal.agent': 'Agent',
   'loopx.goal.newChat': '新建对话',
+  'loopx.goal.findChat': '搜索对话标题或智能体',
   'loopx.goal.conversations': (count: number) => `相关对话 (${count})`,
   'loopx.newChat.title': '在 Goal 下新建对话',
   'loopx.newChat.goalLabel': '所属 Goal',
