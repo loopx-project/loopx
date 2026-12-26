@@ -15,3 +15,12 @@ test("direct transport access is restricted to its declared owner and API", () =
   assert.deepEqual(lintExternalTransports(owner, "await fetch(url)"), []);
   assert.equal(lintExternalTransports(owner, 'require("node:http")').length, 1);
 });
+
+test("Chat gateway alone owns its loopback HTTP transport", () => {
+  const gateway = "loopx/control_plane/chat/http_gateway.ts";
+  const useHttp = 'import http from "node:http"';
+  assert.deepEqual(lintExternalTransports(gateway, useHttp), []);
+  assert.equal(lintExternalTransports(gateway, 'import https from "node:https"').length, 1);
+  assert.equal(lintExternalTransports(gateway, "fetch(url)").length, 1);
+  assert.equal(lintExternalTransports("loopx/control_plane/chat/http_gateway_server.ts", useHttp).length, 1);
+});
