@@ -9,6 +9,7 @@ import pytest
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
     managed_module_sqlite_runtime,
+    run_json_cli_inprocess,
 )
 from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -29,7 +30,7 @@ def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
         yield
 
 
-def _quota_goal(tmp_path, todos, provider):
+def _quota_goal(tmp_path, todos, provider, *, retain_display=False):
     """Todo cutover retains the separately declared Goal definition source."""
     runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
     prose = "---\nstatus: active\n---\n# Goal\n## Objective\nBuild a checked change.\n\n"
@@ -46,8 +47,19 @@ def _quota_goal(tmp_path, todos, provider):
             goal_id="goal-a", todos=fields["agent_todos"]["items"], handoff_mode="soft_claim",
         )
         initialize_canonical_authority(runtime, "goal-a", projection, state_path=state, provider=provider)
-        state.write_text(prose, encoding="utf-8")
+        if not retain_display:
+            state.write_text(prose, encoding="utf-8")
     return runtime, registry, state
+
+
+def _quota_probe(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
+    # Inspect the raw policy here. Separate processes below exercise source
+    # restoration and capability changes across successive CLI invocations.
+    return run_json_cli_inprocess(
+        "quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
+        *args, registry_path=registry, runtime_root=runtime,
+        env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
+    )
 
 
 def waiting(todo_id: str, **fields: object) -> dict:
@@ -187,6 +199,7 @@ def test_invalid_deferred_condition_cannot_reuse_a_stale_ready_flag() -> None:
     [
         (None, "todo_done"),
         ("file", "todo_done"),
+        ("sqlite", "todo_done"),
         ("sqlite", "monitor_changed"),
         ("file", "monitor_changed"),
     ],
@@ -204,8 +217,7 @@ def test_public_quota_distinguishes_monitor_repair_from_generation_wait(
     )
     before = state.read_bytes()
     assert (b"## Agent Todo" in before) == (provider is None)
-    code, packet = run_json_cli_result("quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
-        "--include-detail", "agent-todos",  registry_path=registry, runtime_root=runtime)
+    code, packet = _quota_probe(registry, runtime, "--include-detail", "agent-todos")
     if provider is None:
         assert code == 1 and packet["error_code"] == "canonical_authority_required", packet
         assert packet["should_run"] is False
@@ -222,6 +234,7 @@ def test_public_quota_distinguishes_monitor_repair_from_generation_wait(
         assert packet["work_lane_contract"]["selected_todo_id"] == "todo_waiting"
     else:
         assert not summary.get("monitor_blocked_resume_count")
+        assert packet["work_lane_contract"]["obligation"] != "repair_resume_gate_or_close_standing_monitor"
         assert condition["baseline_generation"] == 3
         assert condition["material_change_generation"] == 3
     assert state.read_bytes() == before
@@ -246,6 +259,7 @@ def test_ready_deferred_lanes_keep_full_counts_before_truncation() -> None:
     [
         ("legacy", False),
         ("file", False),
+        ("sqlite", False),
         ("sqlite", True),
         ("file", True),
     ],
@@ -253,29 +267,19 @@ def test_ready_deferred_lanes_keep_full_counts_before_truncation() -> None:
 def test_public_quota_replans_completion_cycles_without_reassigning_work(
     tmp_path: Path, provider: str, independent: bool,
 ) -> None:
-    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
-    state.write_text(
-        "---\nstatus: active\n---\n# Goal\n## Objective\nDeliver checked work.\n\n## Agent Todo\n"
+    runtime, registry, state = _quota_goal(
+        tmp_path,
         "- [ ] [P1] Complete the first task.\n"
         "  <!-- loopx:todo todo_id=todo_alpha role=agent task_class=advancement_task status=open claimed_by=agent-a resume_when=todo_done:todo_bravo -->\n"
         "- [ ] [P1] Complete the second task.\n"
         "  <!-- loopx:todo todo_id=todo_bravo role=agent task_class=advancement_task status=open claimed_by=agent-b resume_when=todo_done:todo_alpha -->\n"
         + ("- [ ] [P2] Deliver independent work.\n"
            "  <!-- loopx:todo todo_id=todo_independent role=agent task_class=advancement_task status=open claimed_by=agent-a -->\n" if independent else ""),
-        encoding="utf-8",
+        None if provider == "legacy" else provider,
+        retain_display=True,
     )
-    write_fixture_registry(project=tmp_path, runtime_root=runtime, registry_path=registry,
-        goal_id="goal-a", domain="resume-planning", adapter_kind="generic_project_goal_v0",
-        state_file=str(state), registered_agents=["agent-a", "agent-b"], quota_allowed_slots=None)
-    if provider != "legacy":
-        goal = json.loads(registry.read_text())["goals"][0]
-        fields = parse_active_state_todos(state.read_text(), goal=goal, item_limit=None)
-        initialize_canonical_authority(runtime, "goal-a", build_todo_runtime_shadow_projection(
-            goal_id="goal-a", todos=fields["agent_todos"]["items"], handoff_mode="soft_claim"),
-            state_path=state, provider=provider)
     before = state.read_bytes()
-    code, packet = run_json_cli_result("quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
-        "--include-detail", "agent-todos",  registry_path=registry, runtime_root=runtime)
+    code, packet = _quota_probe(registry, runtime, "--include-detail", "agent-todos")
     if provider == "legacy":
         assert code == 1 and packet["error_code"] == "canonical_authority_required", packet
         assert packet["should_run"] is False
@@ -294,6 +298,9 @@ def test_public_quota_replans_completion_cycles_without_reassigning_work(
     assert {row["todo_id"] for row in blocked_items} == {"todo_alpha", "todo_bravo"}
     blocked = next(row for row in blocked_items if row["todo_id"] == "todo_alpha")
     assert blocked["resume_condition"]["invalid_state"] == "dependency_cycle"
+    assert {row["todo_id"]: row["claimed_by"] for row in blocked_items} == {
+        "todo_alpha": "agent-a", "todo_bravo": "agent-b",
+    }
     if independent:
         assert packet["selected_todo"]["todo_id"] == "todo_independent"
     else:
@@ -358,21 +365,25 @@ def test_public_quota_capacity_wait_uses_provider_after_cutover_without_display_
     )
     before = state.read_bytes()
     assert (b"## Agent Todo" in before) == (provider is None)
-    for capabilities, count in [((), 0), (("--available-capability", "compiler"), 1)]:
-        code, packet = run_json_cli_result(
-            "quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
-             *capabilities, registry_path=registry, runtime_root=runtime,
-        )
+
+    def check(code: int, packet: dict, count: int) -> None:
+        assert state.read_bytes() == before
         if provider is None:
             assert code == 1 and packet["error_code"] == "canonical_authority_required", packet
             assert packet["should_run"] is False
-            assert state.read_bytes() == before
-            continue
+            return
         assert code == 0, packet
         assert packet["agent_todo_summary"]["current_agent_deferred_resume_count"] == count
-        if count:
-            assert packet["effective_action"] == "successor_replan_required"
-        assert state.read_bytes() == before
+        assert (packet["effective_action"] == "successor_replan_required") == bool(count)
+
+    # Start cold, then grant and withdraw capacity in one worker to catch stale readiness.
+    cold = run_json_cli_result(
+        "quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
+        registry_path=registry, runtime_root=runtime,
+    )
+    check(*cold, count=0)
+    check(*_quota_probe(registry, runtime, "--available-capability", "compiler"), count=1)
+    check(*_quota_probe(registry, runtime), count=0)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
