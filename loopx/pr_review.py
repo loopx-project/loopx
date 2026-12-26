@@ -1196,7 +1196,10 @@ def _normalize_pr(
     author_approved_families = conclusion.pop("author_exact_head_approved_families", None)
     selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
-    from .capabilities.pr_review_queue.approval_closeout import classify_risk_lane
+    from .capabilities.pr_review_queue.approval_closeout import (
+        classify_risk_lane,
+        evaluate_anti_entropy_shadow,
+    )
     escalation_texts: list[str] = [str(pr.get("body") or "")]
     for rev in _as_list(pr.get("reviews")):
         if isinstance(rev, Mapping) and isinstance(rev.get("body"), str):
@@ -1205,14 +1208,39 @@ def _normalize_pr(
         if isinstance(cmt, Mapping) and isinstance(cmt.get("body"), str):
             escalation_texts.append(str(cmt["body"]))
     overlap_rows = [dict(row) for row in in_flight_overlaps]
+    previous_paths = [
+        str(entry.get("previous_path") or entry.get("previous_filename") or "")
+        for entry in files
+        if entry.get("previous_path") or entry.get("previous_filename")
+    ]
     risk_lane_info = classify_risk_lane({
         "changed_files": int(pr.get("changedFiles") or len(files) or 0),
         "additions": int(pr.get("additions") or 0),
         "deletions": int(pr.get("deletions") or 0),
         "paths": [str(entry.get("path") or "") for entry in files],
+        "previous_paths": previous_paths,
         "in_flight_overlaps": overlap_rows,
         "escalation_texts": escalation_texts,
         "anti_entropy_review": anti_entropy_review,
+    })
+    shadow_files = [
+        {
+            "path": str(entry.get("path") or ""),
+            **(
+                {"previous_path": str(entry.get("previous_path") or entry.get("previous_filename"))}
+                if entry.get("previous_path") or entry.get("previous_filename")
+                else {}
+            ),
+            "additions": max(0, int(entry.get("additions") or 0)),
+            "deletions": max(0, int(entry.get("deletions") or 0)),
+        }
+        for entry in files
+        if str(entry.get("path") or "").strip()
+    ]
+    anti_entropy_shadow = evaluate_anti_entropy_shadow({
+        "files": shadow_files,
+        "in_flight_overlaps": overlap_rows,
+        "escalation_texts": escalation_texts,
     })
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
@@ -1265,6 +1293,7 @@ def _normalize_pr(
         **({"independent_review": independent} if independent else {}),
         **({"author_exact_head_approved_families": author_approved_families} if author_approved_families else {}),
         "risk_lane": risk_lane_info,
+        "anti_entropy_shadow": anti_entropy_shadow,
         **({"in_flight_overlaps": overlap_rows} if overlap_rows else {}),
         "merge_state": str(
             pr.get("mergeStateStatus") or pr.get("mergeable") or "UNKNOWN"

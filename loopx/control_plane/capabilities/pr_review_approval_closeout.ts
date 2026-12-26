@@ -616,6 +616,10 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const paths = Array.isArray(request.paths)
     ? request.paths.filter((p): p is string => typeof p === "string" && p.trim() !== "")
     : [];
+  const previousPaths = Array.isArray(request.previous_paths)
+    ? request.previous_paths.filter((p): p is string => typeof p === "string" && p.trim() !== "")
+    : [];
+  const allPaths = Array.from(new Set([...paths, ...previousPaths]));
   const overlaps = Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [];
   const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
   const antiEntropyReview = request.anti_entropy_review === true;
@@ -624,7 +628,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const delAddRatio = additions > 0 ? Number((deletions / additions).toFixed(4)) : 1;
   const architectureBloat = additions > ARCHITECTURE_BLOAT_MIN_ADDITIONS
     && delAddRatio < ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO;
-  const redlinePaths = paths.filter(isRedlineReviewPath);
+  const redlinePaths = allPaths.filter(isRedlineReviewPath);
   const explicitEscalation = parseReviewEscalationMarker(escalationTexts);
   const inFlightCollision = overlaps.length > 0;
 
