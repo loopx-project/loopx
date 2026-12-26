@@ -1,15 +1,13 @@
-"""Fail-closed durability and epoch-rotation tests for epoch_prefetch and quiet_turn stores."""
+"""Fail-closed File + SQLite corrupt/symlink/oversized durability tests for epoch_prefetch and quiet_turn stores."""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
-from typing import Any
 
 import pytest
 
-from loopx.control_plane.turn_driver import codex_context, epoch_prefetch, quiet_turn_store
-from loopx.control_plane.turn_driver.decision_capture import write_decision_capture
+from loopx.control_plane.turn_driver import quiet_turn_store
 from loopx.control_plane.turn_driver.epoch_prefetch_io import (
     _record_identity_key,
     lookup_or_heal_epoch_prefetch_record,
@@ -24,81 +22,6 @@ from loopx.control_plane.turn_driver.quiet_turn_store import (
     read_regular_json_file,
     resolve_quiet_turn_metadata,
 )
-
-
-@pytest.mark.skipif(os.name != "posix", reason="codex_context lock requires POSIX")
-def test_direct_session_start_compact_binds_epoch_prefetch_to_rotated_epoch_and_replays_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Direct SessionStart(compact) rotating context_epoch must stamp and replay under the NEW epoch."""
-    ctx_dir = tmp_path / "ctx"
-    ctx_dir.mkdir(mode=0o700)
-    cwd = tmp_path / "repo"
-    cwd.mkdir()
-    capture_file = tmp_path / "capture.json"
-    capture_sha = write_decision_capture(capture_file, {"big_payload": "data " * 500})
-
-    codex_context._save(
-        ctx_dir,
-        {
-            "session_id": "s-direct-compact",
-            "cwd": str(cwd),
-            "context_epoch": "epoch-old",
-            "goal_id": "goal-direct",
-            "agent_id": "agent-direct",
-            "candidate": {"capture_bytes_verified": True},
-            "recovery": {
-                "path": str(capture_file),
-                "sha256": capture_sha,
-                "command": f"read {capture_file}",
-            },
-        },
-    )
-
-    runs = 0
-    real_run = epoch_prefetch.run_bounded_prefetch_subprocess
-
-    def counted_run(*args: Any, **kwargs: Any) -> epoch_prefetch.BoundedPrefetchRunResult:
-        nonlocal runs
-        runs += 1
-        return real_run(*args, **kwargs)
-
-    monkeypatch.setattr(epoch_prefetch, "run_bounded_prefetch_subprocess", counted_run)
-    cfg = {
-        "enabled": True,
-        "initiator": "hook",
-        "prefetch_command": ["pwd"],
-        "timeout_ms": 5000,
-        "max_output_bytes": 4096,
-        "min_net_savings_tokens": 1,
-    }
-    event = {
-        "session_id": "s-direct-compact",
-        "cwd": str(cwd),
-        "hook_event_name": "SessionStart",
-        "source": "compact",
-        "epoch_prefetch": cfg,
-    }
-
-    res1 = codex_context.codex_context_hook(str(ctx_dir), event)
-    ep1 = res1["hookSpecificOutput"]["epochPrefetch"]
-    saved = codex_context._state(ctx_dir)
-    rotated_epoch = saved["context_epoch"]
-    assert rotated_epoch != "epoch-old"
-    assert ep1["context_epoch"] == rotated_epoch
-    assert saved["epoch_prefetch"]["context_epoch"] == rotated_epoch
-    assert ep1["replayed"] is False
-    assert ep1["executed"] is True
-    assert runs == 1
-
-    # Second SessionStart(compact) in the same rotated epoch must replay without re-executing.
-    res2 = codex_context.codex_context_hook(str(ctx_dir), event)
-    ep2 = res2["hookSpecificOutput"]["epochPrefetch"]
-    assert ep2["context_epoch"] == rotated_epoch
-    assert ep2["replayed"] is True
-    assert ep2["executed"] is False
-    assert runs == 1
 
 
 def test_epoch_prefetch_io_fails_closed_on_corrupt_and_symlinked_mirrors(

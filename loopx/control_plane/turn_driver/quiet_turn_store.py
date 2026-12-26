@@ -17,9 +17,8 @@ from pathlib import Path
 import sqlite3
 import stat
 from typing import Any
-import uuid
 
-from ...file_lock import exclusive_file_lock
+from ...file_lock import exclusive_file_lock, write_json_atomic
 from ..quota.turn_envelope import compute_quiet_turn_state_digest, evaluate_quiet_turn
 from .journal_store import TURN_KEY_RE
 
@@ -93,7 +92,7 @@ def validate_regular_sqlite_path(
         return False
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{label} must be a regular file")
-    return True if allow_missing else True
+    return True
 
 
 def validate_regular_json_write_path(path: Path, *, label: str) -> None:
@@ -106,25 +105,7 @@ def validate_regular_json_write_path(path: Path, *, label: str) -> None:
 
 def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     validate_regular_json_write_path(path, label="JSON state file")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (
-        json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, indent=2)
-        + "\n"
-    ).encode("utf-8")
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(temporary, flags, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            descriptor = -1
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
+    write_json_atomic(path, payload, mode=0o600, indent=2, sort_keys=True)
 
 
 def init_turn_prefetch_sqlite_db(connection: sqlite3.Connection) -> None:
