@@ -12,7 +12,13 @@ from .cost_attribution import (
     aggregate_cost_attribution_effort,
     compute_paired_metric_cost_efficiency,
 )
-from .experiment_board import _as_map, benchmark_run_status_is_terminal
+from .experiment_board import (
+    ACTIVE_CLOCK_EFFORT_INT_FIELDS,
+    CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS,
+    CONTROL_PLANE_OVERHEAD_MAX_RATIO,
+    _as_map,
+    benchmark_run_status_is_terminal,
+)
 from .experiment_identity import experiment_run_key
 from .factorial_contrast import benchmark_metric_comparison_value
 from .token_capacity import aggregate_context_policy_effort
@@ -56,6 +62,40 @@ def aggregate_selected_effort(rows: Sequence[PayloadView]) -> Payload:
         }
     output.update(aggregate_context_policy_effort(rows))
     output.update(aggregate_cost_attribution_effort(rows))
+    for field in ACTIVE_CLOCK_EFFORT_INT_FIELDS:
+        values = [
+            float(value)
+            for value in _reported_effort_values(rows, field)
+            if math.isfinite(float(value)) and float(value) >= 0.0
+        ]
+        if values:
+            output[field] = {
+                "denominator": len(values),
+                "mean": statistics.fmean(values),
+                "median": statistics.median(values),
+            }
+    total_rows = len(rows)
+    for field in CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS:
+        values = [
+            float(value)
+            for value in _reported_effort_values(rows, field)
+            if math.isfinite(float(value)) and float(value) >= 0.0
+        ]
+        if values:
+            max_val = max(values)
+            if max_val >= CONTROL_PLANE_OVERHEAD_MAX_RATIO:
+                under_5pct: bool | None = False
+            elif len(values) < total_rows:
+                under_5pct = None
+            else:
+                under_5pct = True
+            output[field] = {
+                "denominator": len(values),
+                "mean": statistics.fmean(values),
+                "median": statistics.median(values),
+                "max": max_val,
+                "under_5pct": under_5pct,
+            }
     return output
 
 
@@ -67,6 +107,23 @@ def aggregate_terminal_effort(rows: Sequence[PayloadView]) -> Payload:
             total = sum(values)
             # JSON numbers must remain finite when the dashboard reads them.
             observed_sum = total if values and math.isfinite(total) else None
+        except OverflowError:
+            observed_sum = None
+        output[field] = {
+            "measured_run_count": len(values),
+            "observed_sum": observed_sum,
+        }
+    for field in ACTIVE_CLOCK_EFFORT_INT_FIELDS:
+        values = [
+            value
+            for value in _reported_effort_values(rows, field)
+            if math.isfinite(float(value)) and float(value) >= 0.0
+        ]
+        if not values:
+            continue
+        try:
+            total = sum(values)
+            observed_sum = total if math.isfinite(total) else None
         except OverflowError:
             observed_sum = None
         output[field] = {
