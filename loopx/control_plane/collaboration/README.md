@@ -19,6 +19,22 @@ manager's conversation return adapter.
 | Source context authorization | `source_grants.ts`, `source_grant_observation.py`, `peer_context.ts` | Typed sender/Goal/recipient rules, provider observations and peer admission; no execution authority |
 | Owner conversation and external audience | `capabilities/manager_context` | Intent extraction, Chat/Lark routing and display; no peer scheduling |
 
+### Goal session execution acceptance
+
+A local owner can configure a coordinator and inspect its bound members before
+starting a run. The Workbench proxy must reject remote session controls before
+forwarding them to Core. If collaboration guidance exceeds the native objective
+limit, deliver it once to the first bound Turn. Keep the operator’s objective
+in the native Goal. A returning member whose exact Todo completion is already
+committed must pass the original journal, binding and artifact checks without a
+second writeback. A mismatched receipt cannot establish completion.
+
+Verify the session controls with the [local delegation tests](../../../tests/test_local_delegation.py)
+and [proxy checks](../../../apps/workbench/packages/daemon/test/managed-handoff.test.ts).
+In Workbench, requesting evidence must preserve the ordinary draft and its
+attachments. Cancelling or confirming the request restores that draft. A
+changed recipient or stale delivery prevents submission.
+
 The existing `manager-context` capability lifecycle, `manager-inbox` CLI and
 `.local/manager-context` record address are retained for compatibility. They do
 not make the manager an execution authority. Old Python entrypoints re-export
