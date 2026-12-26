@@ -20,6 +20,11 @@ from .pending_intent import (
     _attempt_dir, _build_authored_source, _build_editorial_request,
     _canonical_digest, _load_editorial_response,
 )
+from .periodic_report_regular_file_io import (
+    atomic_write_regular_bytes,
+    read_regular_bytes,
+    read_regular_json,
+)
 
 
 _SOURCE_NARRATIVE_REQUIREMENTS = (
@@ -35,7 +40,7 @@ def attempt_directory(root: Path, window: dict[str, Any]) -> Path:
 
 
 def _read(path: Path) -> dict[str, Any]:
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = read_regular_json(path)
     if not isinstance(value, dict):
         raise ValueError("report artifact must be an object")
     return value
@@ -113,8 +118,11 @@ def prepare_private_report(*, root: Path, window: dict[str, Any], read,
     folder = attempt_directory(root, window)
     with exclusive_file_lock(folder / "generation.lock", operation="prepare_private_report"):
         path = folder / "editorial-request.json"
-        if path.exists():
+        try:
             request = _read(path)
+        except FileNotFoundError:
+            request = None
+        if request is not None:
             if (request.get("authorization_scope_id") != authorization_scope_id
                     or request.get("intent_digest") != _canonical_digest(cadence_intent(window))
                     or request.get("request_digest") != _canonical_digest(
@@ -232,8 +240,11 @@ def prepare_session_report(*, root: Path, window: dict[str, Any], actor: dict[st
     folder = attempt_directory(root, window)
     with exclusive_file_lock(folder / "generation.lock", operation="prepare_session_report"):
         path = folder / "editorial-request.json"
-        if path.exists():
+        try:
             frozen = _read(path)
+        except FileNotFoundError:
+            frozen = None
+        if frozen is not None:
             if (frozen.get("managed_session_actor") != actor
                     or frozen.get("intent_digest") != _canonical_digest(cadence_intent(window))
                     or frozen.get("request_digest") != _canonical_digest(
@@ -316,7 +327,11 @@ def freeze_private_report(*, root: Path, window: dict[str, Any], response: dict[
         request = _read(folder / "editorial-request.json")
         _verify_source_facts(request, _read(folder / "source.json"))
         response_path = folder / "editorial-response.json"
-        if response_path.exists() and _read(response_path) != response:
+        try:
+            existing_response = _read(response_path)
+        except FileNotFoundError:
+            existing_response = None
+        if existing_response is not None and existing_response != response:
             raise ValueError("a report window already has a different authored response")
         # Persist an invalid response as counterevidence too. A failed/unknown
         # model attempt never becomes permission to regenerate it automatically.
@@ -333,7 +348,14 @@ def freeze_private_report(*, root: Path, window: dict[str, Any], response: dict[
         atomic_write_json(folder / "generation-bundle.json", bundle)
         body = str(markdown["content"])
         report_bytes = body.encode("utf-8")
-        (folder / "report.md").write_bytes(report_bytes)
+        atomic_write_regular_bytes(
+            folder / "report.md",
+            report_bytes,
+            mode=0o600,
+            reject_existing_symlink=True,
+            reject_existing_hardlinks=True,
+            fsync_directory=True,
+        )
         cursor = read_periodic_report_publication_cursor(runtime_root=root,
             goal_id=window["goal_id"], agent_id=window["agent_id"])
         candidate = build_periodic_report_publication_candidate(goal_id=window["goal_id"],
@@ -444,7 +466,7 @@ def validate_private_generation(folder: Path) -> dict[str, Any]:
         agent_id=window["agent_id"], generation_id=bundle["generation_receipt"]["generation_id"],
         trigger_receipt=document["trigger_receipt"], facts=request["facts"],
         baseline=candidate.get("incremental_baseline"))
-    report_bytes = (folder / "report.md").read_bytes()
+    report_bytes = read_regular_bytes(folder / "report.md")
     if (receipt["bundle_sha256"] != _canonical_digest(bundle)
             or receipt["window_id"] != window["window_id"]
             or receipt["generation_id"] != bundle["generation_receipt"]["generation_id"]
