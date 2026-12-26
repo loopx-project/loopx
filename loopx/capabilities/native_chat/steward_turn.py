@@ -22,7 +22,6 @@ from .turn_release import guard_submission, session_owner
 from .report_failure_proof import (
     build_report_quota_request,
     build_report_timeout_request,
-    is_report_failure_contradicted,
     observe_report_failure,
     verify_report_window_failure,
 )
@@ -47,7 +46,6 @@ from .steward_turn_common import (
     _REPORT_VALIDATOR_PREFIX as _REPORT_VALIDATOR_PREFIX,
     _USER_ACTION_DEDUPE_KEY as _USER_ACTION_DEDUPE_KEY,
     _WORKER_EXITED_ERROR as _WORKER_EXITED_ERROR,
-    append_bounded_ellipsis,
     as_dict,
     as_dict_list,
     as_mapping,
@@ -61,8 +59,6 @@ from .steward_turn_common import (
     report_turn as report_turn,
     steward_monitor_for,
     same_report_validator_command as _same_report_validator_command,
-    split_bounded_evidence_items,
-    split_evidence_text_chunks,
 )
 
 from .steward_turn_context import (
@@ -89,10 +85,6 @@ from .steward_turn_recovery import (
     settle_stopped_report_candidate,
     stopped_report_candidate_recovery,
 )
-
-_append_bounded_ellipsis = append_bounded_ellipsis
-_split_bounded_evidence_items = split_bounded_evidence_items
-_split_evidence_text_chunks = split_evidence_text_chunks
 
 
 class StewardTurnHost:
@@ -371,13 +363,6 @@ class StewardTurnHost:
                 generation_locked=generation_locked, runtime_root=root,
             )
         )
-
-    def report_failure_contradicted(self, original: Mapping[str, object], window: dict[str, object]) -> bool:
-        """Return True when a prior live observation contradicted this Turn's failure proof."""
-        from .steward_commands import native_goal_source
-
-        _, root = native_goal_source(self.controller, str(window["goal_id"]))
-        return bool(is_report_failure_contradicted(root, original, window))
 
     def report_quota_request(
         self, original: Mapping[str, object], *, report_window: dict[str, object] | None = None

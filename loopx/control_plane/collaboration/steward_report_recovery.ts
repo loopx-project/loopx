@@ -4,7 +4,7 @@ import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { readTurnSelectionRejection } from "../turn_driver/selection_rejection.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import {isQuotaExhaustedHostFailure} from "../quota/run_decision.ts";

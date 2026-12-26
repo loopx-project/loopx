@@ -33,6 +33,66 @@ export {
 
 export type TaskState = 'open' | 'blocked' | 'deferred' | 'done';
 
+export interface DecisionScope {
+  kind: string;
+  granularity: string;
+  scopeKey: string;
+}
+
+export type CoreTodoSuperviseLane =
+  | 'direct_typed_resolve'
+  | 'agent_supervise'
+  | 'hard_gate_hold'
+  | 'deferred_or_blocked';
+
+export interface CoreTodoSuperviseRecommendation {
+  schemaVersion: string;
+  action: 'complete' | 'delegate';
+  summary: string;
+  reversible: boolean;
+  note?: string;
+}
+
+export interface CoreTodoSupervisePlanItem {
+  todoId: string;
+  title: string;
+  priority: string | null;
+  status: string;
+  lane: CoreTodoSuperviseLane;
+  eligible: boolean;
+  blocking: boolean;
+  taskClass: string | null;
+  boundAgent: string | null;
+  blocksAgent: string | null;
+  superviseRecommendation?: CoreTodoSuperviseRecommendation;
+}
+
+export interface CoreTodoSupervisePlan {
+  schemaVersion: string;
+  goalId: string;
+  openCount: number;
+  total: number;
+  truncated: boolean;
+  blockingCount: number;
+  directResolveIds: string[];
+  agentSuperviseIds: string[];
+  hardGateHoldIds: string[];
+  deferredOrBlockedIds: string[];
+  items: CoreTodoSupervisePlanItem[];
+}
+
+export interface GoalSuperviseExecuteReceipt {
+  ok: boolean;
+  goalId: string;
+  executed: boolean;
+  completedTodoIds: string[];
+  unblockedTodoIds: string[];
+  failedTodos: Array<{ todoId: string; error: string }>;
+  agentSuperviseIds: string[];
+  hardGateHoldIds: string[];
+  deferredOrBlockedIds: string[];
+}
+
 export interface Task {
   id: string;
   role: TaskRole;
@@ -49,6 +109,8 @@ export interface Task {
   taskClass: string | null;
   actionKind: string | null;
   taskDomain: string | null;
+  decisionScope?: DecisionScope | null;
+  decisionScopeMalformed?: boolean;
   archived: boolean;
   updatedAt: string | null;
   completedAt: string | null;
@@ -206,6 +268,28 @@ function resumeTodoDependency(resumeWhen: string | null): string | null {
   return id || null;
 }
 
+function hasRawDecisionScope(raw: unknown): boolean {
+  if (raw === null || raw === undefined) return false;
+  if (typeof raw === 'string') return raw.trim().length > 0;
+  return true;
+}
+
+export function parseDecisionScope(raw: unknown): DecisionScope | null {
+  if (typeof raw === 'string') {
+    const parts = raw.trim().toLowerCase().split(':', 3);
+    if (parts.length !== 3) return null;
+    const [kind, granularity, scopeKey] = parts;
+    if (!kind || !granularity || !scopeKey) return null;
+    return { kind, granularity, scopeKey };
+  }
+  const obj = rec(raw);
+  const kind = str(obj.kind)?.trim().toLowerCase() ?? null;
+  const granularity = str(obj.granularity)?.trim().toLowerCase() ?? null;
+  const scopeKey = str(obj.scope_key ?? obj.scopeKey)?.trim().toLowerCase() ?? null;
+  if (!kind || !granularity || !scopeKey) return null;
+  return { kind, granularity, scopeKey };
+}
+
 export function isTaskDone(status: string | null) {
   return status === 'done' || status === 'completed' || status === 'verified';
 }
@@ -231,6 +315,8 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
   const blockedBy = uniqueIds([...strList(r.blocked_by), depFromResume]);
   const blocks = uniqueIds([...strList(r.blocks), ...successorTodoIds, unblocksTodoId]);
   const archiveState = str(r.archive_state);
+  const decisionScope = parseDecisionScope(r.decision_scope);
+  const decisionScopeMalformed = !decisionScope && hasRawDecisionScope(r.decision_scope);
   return {
     id, role, state, priority, status: status ?? undefined,
     reviewMaterials: parseReviewMaterials(r.review_materials),
@@ -242,6 +328,8 @@ function parseTask(raw: unknown, fallbackRole: TaskRole): Task | null {
     taskClass: str(r.task_class),
     actionKind: str(r.action_kind),
     taskDomain: str(r.task_domain),
+    ...(decisionScope ? { decisionScope } : {}),
+    ...(decisionScopeMalformed ? { decisionScopeMalformed: true } : {}),
     archived: archiveState !== null && archiveState !== 'active',
     updatedAt: str(r.updated_at),
     completedAt: str(r.completed_at),
@@ -328,6 +416,284 @@ export async function fetchGoalTasks(token: string | undefined, goalId: string, 
   if (!res.ok) throw new LoopxStatusError('unavailable', `status answered ${res.status}`);
   try { return parseGoalTasks(await res.json(), goalId); }
   catch (error) { throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error)); }
+}
+
+const CORE_SUPERVISE_LANES = new Set<CoreTodoSuperviseLane>([
+  'direct_typed_resolve',
+  'agent_supervise',
+  'hard_gate_hold',
+  'deferred_or_blocked',
+]);
+
+function requirePlanIdList(raw: unknown, field: string): string[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`Core todo supervise plan payload is missing a valid ${field} array`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new Error(`Core todo supervise plan ${field}[${i}] must be a non-empty string`);
+    }
+    const id = entry.trim();
+    if (seen.has(id)) {
+      throw new Error(`Core todo supervise plan ${field} contains duplicate todo_id ${id}`);
+    }
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function isPlainRecord(value: unknown): value is Raw {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function parsePlanRecommendation(raw: unknown, index: number): CoreTodoSuperviseRecommendation | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Core todo supervise plan items[${index}].supervise_recommendation must be a JSON object`);
+  }
+  const recAction = str(raw.action)?.trim();
+  const summary = str(raw.summary)?.trim();
+  if ((recAction !== 'complete' && recAction !== 'delegate') || typeof raw.reversible !== 'boolean' || !summary) {
+    throw new Error(`Core todo supervise plan items[${index}].supervise_recommendation is invalid`);
+  }
+  if (raw.note !== undefined && raw.note !== null && typeof raw.note !== 'string') {
+    throw new Error(`Core todo supervise plan items[${index}].supervise_recommendation.note must be a string`);
+  }
+  const note = str(raw.note)?.trim();
+  return {
+    schemaVersion: str(raw.schema_version) ?? 'todo_supervise_recommendation_v0',
+    action: recAction,
+    summary,
+    reversible: raw.reversible,
+    ...(note ? { note } : {}),
+  };
+}
+
+function validateLaneIds(
+  ids: readonly string[],
+  field: string,
+  expectedLane: CoreTodoSuperviseLane,
+  itemById: ReadonlyMap<string, CoreTodoSupervisePlanItem>,
+): void {
+  const expectedCount = [...itemById.values()].filter(item => item.lane === expectedLane).length;
+  for (const id of ids) {
+    const item = itemById.get(id);
+    if (!item || item.lane !== expectedLane) {
+      throw new Error(`Core todo supervise plan ${field} disagrees with items for ${id}`);
+    }
+  }
+  if (ids.length !== expectedCount) {
+    throw new Error(`Core todo supervise plan ${field} count (${ids.length}) disagrees with items (${expectedCount})`);
+  }
+}
+
+function parseCoreSupervisePlan(raw: unknown, fallbackGoalId: string): CoreTodoSupervisePlan {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Core todo supervise plan response must be a JSON object');
+  }
+  const envelope = raw;
+  const rawPlan = Object.hasOwn(envelope, 'plan') ? envelope.plan : envelope;
+  if (!isPlainRecord(rawPlan)) {
+    throw new Error('Core todo supervise plan payload is missing a plan object');
+  }
+  const p = rawPlan;
+  if (envelope.goal_id !== undefined && (typeof envelope.goal_id !== 'string' || !envelope.goal_id.trim())) {
+    throw new Error('Core todo supervise plan envelope has an invalid goal_id');
+  }
+  if (p.goal_id !== undefined && (typeof p.goal_id !== 'string' || !p.goal_id.trim())) {
+    throw new Error('Core todo supervise plan payload has an invalid goal_id');
+  }
+  if (
+    typeof p.goal_id === 'string'
+    && typeof envelope.goal_id === 'string'
+    && p.goal_id.trim() !== envelope.goal_id.trim()
+  ) {
+    throw new Error('Core todo supervise plan envelope goal_id disagrees with plan goal_id');
+  }
+  const resolvedPlanGoalId = typeof p.goal_id === 'string'
+    ? p.goal_id.trim()
+    : typeof envelope.goal_id === 'string'
+      ? envelope.goal_id.trim()
+      : undefined;
+  if (resolvedPlanGoalId !== undefined && resolvedPlanGoalId !== fallbackGoalId) {
+    throw new Error(`Core todo supervise plan payload goal_id (${resolvedPlanGoalId}) does not match ${fallbackGoalId}`);
+  }
+  if (!Array.isArray(p.items)) {
+    throw new Error('Core todo supervise plan payload is missing an items array');
+  }
+  if (typeof p.open_count !== 'number' || !Number.isInteger(p.open_count) || p.open_count < 0) {
+    throw new Error('Core todo supervise plan payload is missing a valid open_count');
+  }
+  if (p.total !== undefined && (typeof p.total !== 'number' || !Number.isInteger(p.total) || p.total < p.open_count)) {
+    throw new Error('Core todo supervise plan payload has an invalid total');
+  }
+  if (p.truncated !== undefined && typeof p.truncated !== 'boolean') {
+    throw new Error('Core todo supervise plan payload has an invalid truncated flag');
+  }
+  if (p.blocking_count !== undefined && (typeof p.blocking_count !== 'number' || !Number.isInteger(p.blocking_count) || p.blocking_count < 0)) {
+    throw new Error('Core todo supervise plan payload has an invalid blocking_count');
+  }
+  const items: CoreTodoSupervisePlanItem[] = [];
+  const itemById = new Map<string, CoreTodoSupervisePlanItem>();
+  for (let i = 0; i < p.items.length; i += 1) {
+    const entry = p.items[i];
+    if (!isPlainRecord(entry)) {
+      throw new Error(`Core todo supervise plan items[${i}] must be a JSON object`);
+    }
+    const todoId = str(entry.todo_id)?.trim();
+    if (!todoId) {
+      throw new Error(`Core todo supervise plan items[${i}] is missing a valid todo_id`);
+    }
+    if (itemById.has(todoId)) {
+      throw new Error(`Core todo supervise plan items contains duplicate todo_id ${todoId}`);
+    }
+    const rawLane = str(entry.lane)?.trim() as CoreTodoSuperviseLane | undefined;
+    if (!rawLane || !CORE_SUPERVISE_LANES.has(rawLane)) {
+      throw new Error(`Core todo supervise plan items[${i}] has invalid lane`);
+    }
+    if (typeof entry.eligible !== 'boolean') {
+      throw new Error(`Core todo supervise plan items[${i}].eligible must be a boolean`);
+    }
+    const expectedEligible = rawLane === 'direct_typed_resolve' || rawLane === 'agent_supervise';
+    if (entry.eligible !== expectedEligible) {
+      throw new Error(`Core todo supervise plan items[${i}].eligible (${String(entry.eligible)}) disagrees with lane ${rawLane}`);
+    }
+    if (typeof entry.blocking_downstream !== 'boolean') {
+      throw new Error(`Core todo supervise plan items[${i}].blocking_downstream must be a boolean`);
+    }
+    const superviseRecommendation = parsePlanRecommendation(entry.supervise_recommendation, i);
+    const parsedItem: CoreTodoSupervisePlanItem = {
+      todoId,
+      title: str(entry.title) ?? todoId,
+      priority: str(entry.priority),
+      status: str(entry.status) ?? 'open',
+      lane: rawLane,
+      eligible: entry.eligible,
+      blocking: entry.blocking_downstream,
+      taskClass: str(entry.task_class),
+      boundAgent: str(entry.bound_agent),
+      blocksAgent: str(entry.blocks_agent),
+      ...(superviseRecommendation ? { superviseRecommendation } : {}),
+    };
+    items.push(parsedItem);
+    itemById.set(todoId, parsedItem);
+  }
+  if (p.open_count < items.length) {
+    throw new Error(`Core todo supervise plan open_count (${p.open_count}) is smaller than items length (${items.length})`);
+  }
+  if (p.truncated === false && p.open_count !== items.length) {
+    throw new Error(`Core todo supervise plan open_count (${p.open_count}) disagrees with untruncated items length (${items.length})`);
+  }
+  const directResolveIds = requirePlanIdList(p.direct_resolve_ids, 'direct_resolve_ids');
+  const agentSuperviseIds = requirePlanIdList(p.agent_supervise_ids, 'agent_supervise_ids');
+  const hardGateHoldIds = requirePlanIdList(p.hard_gate_hold_ids, 'hard_gate_hold_ids');
+  const deferredOrBlockedIds = requirePlanIdList(p.deferred_or_blocked_ids, 'deferred_or_blocked_ids');
+  validateLaneIds(directResolveIds, 'direct_resolve_ids', 'direct_typed_resolve', itemById);
+  validateLaneIds(agentSuperviseIds, 'agent_supervise_ids', 'agent_supervise', itemById);
+  validateLaneIds(hardGateHoldIds, 'hard_gate_hold_ids', 'hard_gate_hold', itemById);
+  validateLaneIds(deferredOrBlockedIds, 'deferred_or_blocked_ids', 'deferred_or_blocked', itemById);
+  const total = typeof p.total === 'number' ? p.total : p.open_count;
+  const truncated = p.truncated === true || p.open_count > items.length;
+  return {
+    schemaVersion: str(p.schema_version) ?? 'todo_supervise_plan_v0',
+    goalId: resolvedPlanGoalId ?? fallbackGoalId,
+    openCount: p.open_count,
+    total,
+    truncated,
+    blockingCount: int(p.blocking_count) ?? items.filter(i => i.blocking).length,
+    directResolveIds,
+    agentSuperviseIds,
+    hardGateHoldIds,
+    deferredOrBlockedIds,
+    items,
+  };
+}
+
+/** Read the single Core-owned Goal User Todo supervision plan without fetching full `status.json`. */
+export async function fetchGoalSupervisePlan(
+  token: string | undefined,
+  goalId: string,
+  signal?: AbortSignal,
+  hostId?: string | null,
+): Promise<CoreTodoSupervisePlan> {
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const path = `/api/loopx/api/chat/goals/${encodeURIComponent(goalId)}/todo-supervise`;
+  const res = await fetch(loopxApiPath(path, hostId), { method: 'GET', signal, headers });
+  if (res.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
+  if (res.status === 502) {
+    const json = await res.json().catch(() => null);
+    const msg = json && typeof json === 'object' && 'error' in json ? String((json as { error: unknown }).error) : 'the LoopX core service is down';
+    throw new LoopxStatusError('unavailable', msg);
+  }
+  if (!res.ok) {
+    const json = await res.json().catch(() => null);
+    const obj = rec(json);
+    const code = str(obj.error_code) ?? `http_${res.status}`;
+    const message = str(obj.error) ?? `HTTP ${res.status}`;
+    throw new TodoApiError(res.status, code, message);
+  }
+  let json: unknown;
+  try {
+    json = await res.json();
+  } catch (error) {
+    throw new LoopxStatusError(
+      'bad-data',
+      error instanceof Error && error.message.trim() ? error.message.trim() : 'invalid JSON in todo supervise plan response',
+    );
+  }
+  try {
+    return parseCoreSupervisePlan(json, goalId);
+  } catch (error) {
+    throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
+  }
+}
+
+function parseGoalSuperviseReceipt(raw: Raw, fallbackGoalId: string): GoalSuperviseExecuteReceipt {
+  const failedRaw = Array.isArray(raw.failed_todos) ? raw.failed_todos : [];
+  return {
+    ok: raw.ok === true,
+    goalId: str(raw.goal_id) ?? fallbackGoalId,
+    executed: raw.executed === true,
+    completedTodoIds: strList(raw.completed_todo_ids),
+    unblockedTodoIds: strList(raw.unblocked_todo_ids),
+    failedTodos: failedRaw.flatMap(entry => {
+      const item = rec(entry);
+      const todoId = str(item.todo_id);
+      const error = str(item.error);
+      return todoId && error ? [{ todoId, error }] : [];
+    }),
+    agentSuperviseIds: strList(raw.agent_supervise_ids),
+    hardGateHoldIds: strList(raw.hard_gate_hold_ids),
+    deferredOrBlockedIds: strList(raw.deferred_or_blocked_ids),
+  };
+}
+
+/** Execute ONLY Core-approved deterministic `direct_typed_resolve` user todos. */
+export async function executeGoalSuperviseCore(
+  token: string | undefined,
+  goalId: string,
+  signal?: AbortSignal,
+  hostId?: string | null,
+): Promise<GoalSuperviseExecuteReceipt> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const path = `/api/loopx/api/chat/goals/${encodeURIComponent(goalId)}/todo-supervise`;
+  const res = await fetch(loopxApiPath(path, hostId), { method: 'POST', signal, headers, body: '{}' });
+  const json = await res.json().catch(() => ({})) as Raw;
+  if (res.status === 409 && Array.isArray(json.completed_todo_ids) && Array.isArray(json.failed_todos)) {
+    return parseGoalSuperviseReceipt(json, goalId);
+  }
+  if (!res.ok) {
+    const code = str(json.error_code) ?? `http_${res.status}`;
+    const message = str(json.error) ?? `HTTP ${res.status}`;
+    throw new TodoApiError(res.status, code, message);
+  }
+  return parseGoalSuperviseReceipt(json, goalId);
 }
 
 // ---------------------------------------------------------------- todo APIs

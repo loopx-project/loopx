@@ -2,8 +2,7 @@
  *
  * Pure Managed LoopX session identity, turn admission, retry, and sandbox policy
  * live in ./managed_session_admission.ts; PR signal monitoring lives in
- * ./steward_signal_monitor.ts. Compatibility re-exports are retained below while
- * callers migrate to the owning modules.
+ * ./steward_signal_monitor.ts.
  */
 import { createHash } from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
@@ -19,10 +18,8 @@ import {
 } from "./conversation_scope.ts";
 import {
   planStewardMonitorPresets,
-  projectStewardMonitorPresets,
   STEWARD_MONITOR_MAX_CADENCE_MINUTES,
   STEWARD_MONITOR_MIN_CADENCE_MINUTES,
-  STEWARD_STANDARD_MONITOR_PRESETS,
 } from "./steward_monitor_presets.ts";
 import { monitorObservation } from "./monitor_observation_hash.ts";
 import {
@@ -33,30 +30,7 @@ import {
   reportSettlementOnly,
   sameReportRequestField,
 } from "./steward_report_recovery.ts";
-import {
-  admitManagedSessionIdentity,
-  admitManagedSessionTurn,
-  canonicalNativeTaskSandboxPolicy,
-  managedSessionHostForSession,
-  observeManagedWork,
-} from "./managed_session_admission.ts";
-import {
-  detectStewardPrArchitectureAlerts,
-  normalizeStewardSignalMonitorScope,
-  observeStewardSignalMonitor,
-} from "./steward_signal_monitor.ts";
-
-export {
-  admitManagedSessionIdentity,
-  admitManagedSessionTurn,
-  canonicalNativeTaskSandboxPolicy,
-  detectStewardPrArchitectureAlerts,
-  normalizeStewardSignalMonitorScope,
-  observeManagedWork,
-  observeStewardSignalMonitor,
-  projectStewardMonitorPresets,
-  STEWARD_STANDARD_MONITOR_PRESETS,
-};
+import { managedSessionHostForSession } from "./managed_session_admission.ts";
 
 export const STEWARD_MANAGED_ACTOR_SCHEMA = "loopx_steward_managed_actor_v0";
 export const STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background.";

@@ -3,8 +3,9 @@ import test, { type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance } from 'react-test-renderer';
 import { OriginalConversations, resolveLatestErrorRetryAction } from '../src/components/OriginalConversations';
+import { ManagedHandoffOwner } from '../src/components/ManagedExecutorHandoff';
 import { t } from '../src/i18n';
-import type { ManagerMessage } from '../src/loopx/manager';
+import { isOarResumeCwdErrorCode, type ManagerMessage } from '../src/loopx/manager';
 
 const textOf = (node: ReactTestInstance | string): string =>
   typeof node === 'string' ? node : node.children.map(textOf).join('');
@@ -128,41 +129,96 @@ async function mountConversation(ctx: TestContext, options: {
   messages: Array<Record<string, unknown>>;
   available?: boolean;
   controlError?: boolean;
-  permissionMode?: 'workspace_write' | 'read_only';
+  permissionMode?: 'workspace_write' | 'read_only' | 'unrestricted_explicit';
   activeTurnId?: string | null;
   holdPost?: boolean;
   inputImages?: boolean;
   postError?: string;
+  handoffOwner?: boolean;
+  sessionAgentId?: string;
+  sessionStatus?: string;
+  lastErrorCode?: string | null;
+  capabilities?: Array<Record<string, unknown>>;
+  models?: Array<{ id: string; label: string; efforts?: string[] }>;
 }) {
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
   Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://localhost/') });
+  if (!oldDocument) {
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { addEventListener() {}, removeEventListener() {} },
+    });
+  }
   Object.assign(globalThis, { React });
-  ctx.after(() => {
-    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
-    else Reflect.deleteProperty(globalThis, 'location');
-  });
 
   const nativePosts: Array<Record<string, unknown>> = [];
+  const handoffPosts: Array<Record<string, unknown>> = [];
   let releasePost: (() => void) | undefined;
   let postGate: Promise<void> | undefined;
+  const executor = options.sessionAgentId ?? 'codex';
+  const defaultPermission = executor === 'codex' ? 'workspace_write' : 'unrestricted_explicit';
   const session = {
-    session_id: 's1', goal_id: 'g1', managed_agent_id: 'reviewer', agent_id: 'codex',
-    executor_endpoint_id: 'codex', goal_instance_id: 'inst-1', channel_id: 'agent.reviewer',
-    session_mode: 'managed_runtime', status: 'ready', updated_at: '2026-12-20T00:00:00Z',
-    transcript_revision: 'r1', input_images: options.inputImages ?? true,
+    session_id: 's1', goal_id: 'g1', managed_agent_id: 'reviewer', agent_id: executor,
+    executor_endpoint_id: executor, goal_instance_id: 'inst-1', channel_id: 'agent.reviewer',
+    session_mode: 'managed_runtime', status: options.sessionStatus ?? 'ready', updated_at: '2026-12-20T00:00:00Z',
+    last_error_code: options.lastErrorCode, transcript_revision: 'r1', input_images: options.inputImages ?? true,
     active_turn_id: options.activeTurnId ?? null,
     managed_permission: {
-      required_mode: options.permissionMode ?? 'workspace_write',
-      adapter_mode: options.permissionMode ?? 'workspace_write',
+      required_mode: options.permissionMode ?? defaultPermission,
+      adapter_mode: options.permissionMode ?? defaultPermission,
     },
   };
   const prefix = '/api/loopx/api/chat/sessions';
   const nativePath = `${prefix}/s1/native-turn`;
+  const handoffPath = `${prefix}/s1/managed-handoff`;
   const encoder = new TextEncoder();
 
   ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
     const url = new URL(String(input), location.href);
     const path = url.pathname;
+    if (init?.method === 'POST' && path === handoffPath) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      handoffPosts.push(body);
+      return Response.json({
+        ok: true,
+        session: {
+          ...session,
+          status: 'ready',
+          agent_id: body.executor,
+          executor_endpoint_id: body.executor,
+          agent_model_id: body.agent_model_id,
+          agent_reasoning_effort: body.agent_reasoning_effort,
+          updated_at: '2026-12-20T00:00:01Z',
+          managed_permission: { required_mode: body.if_permission_mode, adapter_mode: body.if_permission_mode },
+        },
+      });
+    }
+    if (path.endsWith('/chat/capabilities')) {
+      const adapters = options.capabilities ?? [
+        {
+          agent_id: 'codex', display_name: 'Codex', source: 'builtin', adapter_kind: 'codex_app_server',
+          available: true, trust_scope: 'read_only', managed_session_supported: true,
+          managed_handoff_supported: true, managed_handoff_permission: 'workspace_write',
+          managed_handoff_permissions: ['workspace_write'], tool_calls: true,
+        },
+        {
+          agent_id: 'agy-cli', display_name: 'Antigravity CLI', source: 'builtin_oar',
+          adapter_kind: 'oar_runtime', oar_runtime_id: 'antigravity', available: false,
+          unavailable_reason: 'oar_read_only_unavailable', managed_unrestricted_available: true,
+          trust_scope: 'unrestricted_native', managed_session_supported: true,
+          managed_handoff_supported: true, managed_handoff_permission: 'unrestricted_explicit',
+          managed_handoff_permissions: ['unrestricted_explicit'], tool_calls: true,
+        },
+      ];
+      return Response.json({ ok: true, adapters });
+    }
+    if (path.startsWith('/api/agents/') && path.endsWith('/models') || path.includes('/model-options')) {
+      const models = options.models ?? [{ id: 'gpt-test', label: 'GPT Test', efforts: ['high'] }];
+      return Response.json(path.includes('/model-options')
+        ? { ok: true, supported: true, model: { options: models.map(m => ({ value: m.id, label: m.label, reasoning_efforts: m.efforts ?? [] })) } }
+        : models);
+    }
     if (init?.method === 'POST' && path === nativePath) {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       nativePosts.push(body);
@@ -246,15 +302,23 @@ async function mountConversation(ctx: TestContext, options: {
       await new Promise<void>(resolve => setImmediate(resolve));
     });
   };
-  await act(async () => {
-    ui = create(React.createElement(OriginalConversations, {
-      goalId: 'g1', agents: ['reviewer'], token: 'tok', directReader: true, active: true,
-    }));
+  const conversation = React.createElement(OriginalConversations, {
+    goalId: 'g1', agents: ['reviewer'], token: 'tok', directReader: true, active: true,
   });
-  ctx.after(() => act(() => ui.unmount()));
+  await act(async () => {
+    ui = create(options.handoffOwner
+      ? React.createElement(ManagedHandoffOwner.Provider, { value: true }, conversation)
+      : conversation);
+  });
+  ctx.after(() => {
+    act(() => ui.unmount());
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+    if (!oldDocument) Reflect.deleteProperty(globalThis, 'document');
+  });
   await flush();
   await flush();
-  return { ui, nativePosts, flush, releasePost: () => releasePost?.() };
+  return { ui, nativePosts, handoffPosts, flush, releasePost: () => releasePost?.() };
 }
 
 test('failed human text instruction retries via instruct even when control.available is false', async ctx => {
@@ -489,4 +553,96 @@ test('failed sendManagedInstruction surfaces controlError alert', async ctx => {
   assert.equal(h.nativePosts.length, 1);
   const alerts = h.ui.root.findAllByProps({ role: 'alert' }).map(textOf);
   assert.ok(alerts.includes('Session permission changed'), `expected controlError alert in ${JSON.stringify(alerts)}`);
+});
+
+test('typed oar_resume_cwd_mismatch hides dead-end retry, opens review dialog on in-place target without silent transfer, and works on resume_failed status', async ctx => {
+  assert.equal(isOarResumeCwdErrorCode('oar_resume_cwd_mismatch'), true);
+  assert.equal(isOarResumeCwdErrorCode('oar_resume_cwd_unlisted'), true);
+  assert.equal(isOarResumeCwdErrorCode('oar_resume_cwd_unverified'), true);
+  assert.equal(isOarResumeCwdErrorCode('resume_failed'), false);
+
+  const h = await mountConversation(ctx, {
+    handoffOwner: true,
+    sessionAgentId: 'agy-cli',
+    sessionStatus: 'resume_failed',
+    messages: [
+      { role: 'user', text: 'Check PR merge status', origin: 'web', message_id: 'u-1', turn_id: 't-1' },
+      {
+        role: 'error',
+        error_code: 'oar_resume_cwd_mismatch',
+        text: 'Raw English fallback must be replaced by localized copy.',
+        message_id: 'e-1',
+        turn_id: 't-1',
+      },
+    ],
+  });
+  const card = h.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(textOf(card.findByProps({ className: 'goal-failure' })), t('loopx.original.resumeCwdMismatch'));
+  assert.equal(card.findAllByType('button').some(b => textOf(b).includes(t('common.retry'))), false);
+  const handoffBtn = card.findAllByType('button').find(b => String(b.props['data-resume-handoff']) === 'true');
+  assert.ok(handoffBtn, 'expected Handoff action button on resume_cwd mismatch card');
+  assert.ok(textOf(handoffBtn!).includes(t('actions.handoffContinue')));
+
+  await act(async () => { handoffBtn!.props.onClick(); });
+  await h.flush();
+  // Must open the explicit confirmation dialog rather than silently switching executors.
+  assert.equal(h.handoffPosts.length, 0);
+  const dialog = h.ui.root.findByProps({ role: 'dialog' });
+  const inPlaceOption = dialog.findAllByType('button').find(b => b.props['aria-pressed'] === true);
+  assert.ok(inPlaceOption && textOf(inPlaceOption).includes('Antigravity CLI'),
+    `expected in-place executor pre-selected, got ${inPlaceOption ? textOf(inPlaceOption) : 'none'}`);
+});
+
+test('typed oar_resume_cwd_unverified offers both Handoff and Retry, while untyped prose never misclassifies', async ctx => {
+  const unverified = await mountConversation(ctx, {
+    handoffOwner: true,
+    sessionAgentId: 'agy-cli',
+    messages: [
+      { role: 'user', text: 'Check PR merge status', origin: 'web', message_id: 'u-1', turn_id: 't-1' },
+      { role: 'error', error_code: 'oar_resume_cwd_unverified', text: 'raw', message_id: 'e-1', turn_id: 't-1' },
+    ],
+  });
+  const unverifiedCard = unverified.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(textOf(unverifiedCard.findByProps({ className: 'goal-failure' })), t('loopx.original.resumeCwdUnverified'));
+  assert.ok(unverifiedCard.findAllByType('button').some(b => String(b.props['data-resume-handoff']) === 'true'));
+  assert.ok(unverifiedCard.findAllByType('button').some(b => textOf(b) === t('common.retry')));
+
+  // Untyped English prose must NOT trigger resume-cwd classification in the frontend.
+  const prose = await mountConversation(ctx, {
+    handoffOwner: true,
+    sessionAgentId: 'agy-cli',
+    messages: [
+      { role: 'user', text: 'Check PR merge status', origin: 'web', message_id: 'u-1', turn_id: 't-1' },
+      {
+        role: 'error',
+        text: 'The previous Agent conversation could not be restored. saved directory',
+        message_id: 'e-1',
+        turn_id: 't-1',
+      },
+    ],
+  });
+  const proseCard = prose.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(proseCard.findAllByType('button').some(b => String(b.props['data-resume-handoff']) === 'true'), false);
+  assert.ok(proseCard.findAllByType('button').some(b => textOf(b) === t('common.retry')));
+});
+
+test('legacy resume failure retains retry and handoff without inventing a directory mismatch', async ctx => {
+  const messages = [
+    { role: 'user', text: 'Review changes', message_id: 'u', turn_id: 'turn' },
+    { role: 'error', text: 'Recovery failed', message_id: 'e', turn_id: 'turn' },
+  ];
+  const options = { handoffOwner: true, sessionAgentId: 'agy-cli', messages };
+  const legacy = await mountConversation(ctx, { ...options, lastErrorCode: 'resume_failed' });
+  const card = legacy.ui.root.findByProps({ className: 'original-fail-card' });
+  assert.equal(textOf(card.findByProps({ className: 'goal-failure' })), 'Recovery failed');
+  assert.ok(card.findAllByType('button').some(b => b.props['data-resume-handoff']));
+  assert.ok(card.findAllByType('button').some(b => textOf(b) === t('common.retry')));
+  const recovered = await mountConversation(ctx, {
+    ...options, lastErrorCode: null, sessionStatus: 'ready',
+    messages: [messages[0], { ...messages[1], error_code: 'oar_resume_cwd_mismatch' }],
+  });
+  const buttons = recovered.ui.root.findByProps({ className: 'original-fail-card' }).findAllByType('button');
+  assert.ok(!buttons.some(b => b.props['data-resume-handoff']));
+  assert.ok(buttons.some(b => textOf(b) === t('common.retry')));
+  assert.equal(recovered.nativePosts.length + recovered.handoffPosts.length, 0);
 });

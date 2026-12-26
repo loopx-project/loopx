@@ -827,10 +827,10 @@ function reconcileInFlightDispatchFromStream(
       const persistence = (page as { readonly persistence?: { readonly degraded?: boolean | null } }).persistence;
       if (persistence?.degraded === true) persistenceDegraded = true;
       records.push(...page.records);
-      const lastRead = page.records.at(-1)?.seq;
-      if (lastRead === undefined || lastRead >= page.last_seq) break;
-      if (lastRead <= afterSeq) return "uncertain";
-      afterSeq = lastRead;
+      const nextAfterSeq = page.next_after_seq;
+      if (nextAfterSeq === null || nextAfterSeq === undefined) break;
+      if (nextAfterSeq <= afterSeq) return "uncertain";
+      afterSeq = nextAfterSeq;
     }
   } catch {
     return "uncertain";

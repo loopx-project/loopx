@@ -868,3 +868,57 @@ def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
     reads.clear()
     assert len(read()) == 1
     assert reads == [path]
+
+
+def test_turn_history_rechecks_retry_clock_and_isolates_filtered_reads(tmp_path, monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as policy
+    from loopx.control_plane.runtime.run_index_source import TurnHistorySource
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    start, due = "2026-12-20T12:00:00Z", "2026-12-20T12:10:00Z"
+    waiting = {
+        "generated_at": start, "agent_id": "agent-a", "todo_id": "todo_retry1",
+        "turn_instance_id": "turn-1", "delivery_outcome": "outcome_gap",
+        "progress_observation": {"result_class": "blocked"},
+        "blocked_retry": {
+            "schema_version": "quota_blocked_retry_v0", "source": "turn_settlement",
+            "todo_id": "todo_retry1", "observed_at": start, "due_at": due, "resume_when": f"resume_at:{due}",
+        },
+    }
+    peer = {"generated_at": due, "agent_id": "agent-b", "human_reward": {"score": 1}}
+    _write_run_index(root, goal, [waiting, peer])
+    source = TurnHistorySource()
+    batches = []
+    evaluate = policy._evaluate
+
+    def observe(operation, payload):
+        if operation == "select_semantic_history":
+            batches.append(len(payload["runs"]))
+        return evaluate(operation, payload)
+
+    monkeypatch.setattr(policy, "_evaluate", observe)
+
+    def read(at, **filters):
+        monkeypatch.setattr(policy, "now_utc_iso", lambda: at)
+        return collect_history(
+            registry_path=registry, runtime_root=root, goal_id=goal, limit=1,
+            _turn_source=source, index_observer=lambda *_: None, **filters,
+        )["goals"][0]["semantic_history"]
+
+    expired = read(due)
+    assert expired["active_blocked_retry_runs"] == []
+    expired["latest_owner_correction_run"]["human_reward"]["score"] = 0
+    live = read(start, agent_lane_id="agent-b")
+    assert live["latest_owner_correction_run"]["human_reward"]["score"] == 1
+    assert [row["turn_instance_id"] for row in live["active_blocked_retry_runs"]] == ["turn-1"]
+    assert read(due)["active_blocked_retry_runs"] == []
+    assert batches == [2]
+    assert read(start, scoped_agent_id="agent-b")["active_blocked_retry_runs"] == []
+    assert read(start, since=due)["active_blocked_retry_runs"] == []
+    assert read(start) == live
+    assert batches == [2, 1, 1, 2]
+    progress = {"generated_at": "2026-12-20T12:11:00Z", "agent_id": "agent-a", "todo_id": waiting["todo_id"]}
+    _write_run_index(root, goal, [waiting, peer, progress])
+    assert read(start)["active_blocked_retry_runs"] == []
+    assert batches[-1] == 3

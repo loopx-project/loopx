@@ -1,7 +1,8 @@
 """Scope-isolated configuration for loopx-supermemory (Phase 1 recall-only).
 
 Binds each (goal_id, goal_instance_id, agent_id) tuple to an immutable SHA-256
-container tag so two Goals in the same repository never share or leak memories.
+Supermemory v5 namespace (``^[a-zA-Z0-9_:-]{1,100}$``) so two Goals in the same
+repository never share or leak memories.
 
 Auth credentials are read from the extension's private data directory
 (``LOOPX_EXTENSION_DATA``) so restricted host subprocesses do not need widened
@@ -13,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ PROFILE_SCHEMA = "loopx_supermemory_profile_v1"
 DEFAULT_MAX_ITEMS = 5
 PROTOCOL_MAX_ITEMS = 5
 DEFAULT_MAX_TOKENS = 400
+V5_NAMESPACE_RE = re.compile(r"^[a-zA-Z0-9_:-]{1,100}$")
 
 
 @dataclass(frozen=True)
@@ -57,7 +60,10 @@ def derive_namespace(goal_id: str, goal_instance_id: str | None, agent_id: str) 
         separators=(",", ":"),
     )
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
-    return f"lx-sm-{digest}"
+    ns = f"lx-sm-{digest}"
+    if not V5_NAMESPACE_RE.fullmatch(ns):
+        raise ValueError("derived namespace violates Supermemory v5 path pattern")
+    return ns
 
 
 def _read_config_file(directory: Path) -> dict[str, Any]:

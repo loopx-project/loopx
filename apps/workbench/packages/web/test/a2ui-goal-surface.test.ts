@@ -2735,3 +2735,167 @@ test('DiffPreview distinguishes attached PR without diff from missing PR and loc
   }));
   assert.ok(says(withLines.root).includes(t('a2ui.pr.stats', 2, 18, 4)), 'localizes file/line stats');
 });
+
+test('Slice 5: missing acceptance_tree after POST surfaces unconfirmed error with read-only recheck without resending POST', async testCtx => {
+  testCtx.after(unmountAll);
+  const pendingTree = {
+    schemaVersion: 'loopx_goal_acceptance_tree_v0',
+    revision: 3,
+    objective: 'Keep P95 under 180ms',
+    firstScreenMode: 'compact_gates' as const,
+    activeTier: 'owner_gated' as const,
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: 'awaiting_owner_gate',
+    gates: [
+      { id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated' as const, verdict: 'failed' as const, thresholdLabel: '<= 180ms', counterexampleRef: null, sealedHoldout: true, externalPackId: null, addedBy: 'owner' as const },
+    ],
+    metrics: [],
+    pendingOwnerGate: {
+      gateId: 'gate-p95',
+      requestedBy: 'codex',
+      requestedAt: '2026-12-22T08:00:00Z',
+      reason: 'Agent asks to relax P95 threshold.',
+      violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
+    },
+    turnGuidance: null,
+  };
+  const overviewGoal: LoopxGoal = {
+    goalId: 'g-missing-tree', title: 'Keep P95 under 180ms', status: 'pending_approval', activationState: 'active',
+    objective: 'Keep P95 under 180ms', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
+  };
+  const api = new Api('');
+  testCtx.mock.method(api, 'getGoalDetail', async () => detail({ goalId: 'g-missing-tree', title: 'Keep P95 under 180ms', status: 'pending_approval', waitingOn: 'owner' }));
+  testCtx.mock.method(api, 'listStitchLoops', async () => []);
+  testCtx.mock.method(api, 'getGoalSurface', async () => ({
+    ...stageEnvelope('g-missing-tree', 'explore', valid()),
+    source: 'synthesized',
+    dataModel: { goal: { id: 'g-missing-tree', title: 'Keep P95 under 180ms', status: 'pending_approval' }, acceptanceTree: pendingTree, evidence: [] },
+  }));
+
+  const calls: Array<{ method: string; body?: Record<string, unknown> }> = [];
+  let getCount = 0;
+  let returnResolvedOnRecheck = false;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    calls.push({ method, body });
+    if (method === 'GET') {
+      getCount += 1;
+      if (getCount === 1) {
+        return new Response(JSON.stringify({
+          ok: true,
+          goal_id: 'g-missing-tree',
+          provider_revision: 'rev-3',
+          goal_acceptance_contract: {
+            lifecycle_state: 'active',
+            outcomes: [],
+            checks: null,
+            acceptance_tree: {
+              schema_version: 'loopx_goal_acceptance_tree_v0',
+              revision: 3,
+              objective: 'Keep P95 under 180ms',
+              first_screen_mode: 'compact_gates',
+              active_tier: 'owner_gated',
+              paired_abba_active: false,
+              out_of_tree_seal_active: false,
+              l4_branching_active: false,
+              milestone_status: 'awaiting_owner_gate',
+              gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed', threshold: { operator: '<=', value: 180, unit: 'ms' }, counterexample_ref: null, sealed_holdout_ref: 'sealed:p95', external_pack_id: null, added_by: 'owner' }],
+              metrics: [],
+              pending_owner_gate: {
+                gate_id: 'gate-p95',
+                requested_by_agent_id: 'codex',
+                requested_at: '2026-12-22T08:00:00Z',
+                reason: 'Agent asks to relax P95 threshold.',
+                violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
+              },
+              turn_guidance: null,
+            },
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (!returnResolvedOnRecheck) {
+        // Valid outer envelope with null acceptance_tree on follow-up readback.
+        return new Response(JSON.stringify({
+          ok: true,
+          goal_id: 'g-missing-tree',
+          provider_revision: 'rev-4',
+          goal_acceptance_contract: { lifecycle_state: 'active', outcomes: [], checks: null, acceptance_tree: null },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        goal_id: 'g-missing-tree',
+        provider_revision: 'rev-4',
+        goal_acceptance_contract: {
+          lifecycle_state: 'active',
+          outcomes: [],
+          checks: null,
+          acceptance_tree: {
+            schema_version: 'loopx_goal_acceptance_tree_v0',
+            revision: 4,
+            objective: 'Keep P95 under 180ms',
+            first_screen_mode: 'compact_gates',
+            active_tier: 'default_on',
+            paired_abba_active: false,
+            out_of_tree_seal_active: false,
+            l4_branching_active: false,
+            milestone_status: 'in_progress',
+            gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed', threshold: { operator: '<=', value: 180, unit: 'ms' }, counterexample_ref: null, sealed_holdout_ref: 'sealed:p95', external_pack_id: null, added_by: 'owner' }],
+            metrics: [],
+            pending_owner_gate: null,
+            turn_guidance: null,
+          },
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    // POST returns valid outer envelope without acceptance_tree.
+    return new Response(JSON.stringify({
+      ok: true,
+      goal_id: 'g-missing-tree',
+      provider_revision: 'rev-4',
+      goal_acceptance_contract: { lifecycle_state: 'active', outcomes: [], checks: null, acceptance_tree: null },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    let changedCount = 0;
+    const renderer = await render(React.createElement(GoalSurfaceRenderer, {
+      api,
+      hostId: 'local',
+      token: 'tok-owner',
+      goalId: 'g-missing-tree',
+      reader: { goal: overviewGoal, tree: pendingTree, writable: true, onOpen() {} },
+      onClassic() {},
+      onChanged() { changedCount += 1; },
+    }));
+    await settle();
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'gs-decision-reject' }).props.onClick();
+    });
+    await settle();
+
+    assert.equal(calls.filter(c => c.method === 'POST').length, 1, 'sends exactly one POST without retrying');
+    assert.equal(changedCount, 0, 'does not claim resolved/changed before tree readback confirms');
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 0);
+    const errEl = renderer.root.findByProps({ 'data-testid': 'gs-decision-error' });
+    assert.ok(says(errEl).includes(t('loopx.accept.unconfirmed')), 'surfaces unconfirmed notice when tree is missing');
+
+    // Clicking the read-only recheck button re-reads the tree without posting again and settles cleanly.
+    returnResolvedOnRecheck = true;
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'gs-decision-recheck' }).props.onClick();
+    });
+    await settle();
+    assert.equal(calls.filter(c => c.method === 'POST').length, 1, 'recheck must stay strictly read-only');
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0);
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 1);
+    assert.equal(changedCount, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

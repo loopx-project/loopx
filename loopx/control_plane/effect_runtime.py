@@ -1662,12 +1662,6 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_stdio_runtime_after_fork)
 
 
-@atexit.register
-def _close_stdio_runtime_at_exit() -> None:
-    if _stdio_runtime is not None:
-        _stdio_runtime.pipe.close(wait_seconds=0.2)
-
-
 def _start_stdio_runtime(fingerprint: str) -> _StdioRuntime:
     token = secrets.token_urlsafe(32)
     try:

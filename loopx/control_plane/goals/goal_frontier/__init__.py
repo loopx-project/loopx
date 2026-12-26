@@ -48,9 +48,9 @@ from .acceptance import (
     acceptance_gaps_from_agent_profile_requirement as acceptance_gaps_from_agent_profile_requirement,
     acceptance_gaps_from_held_goal_binding,
     acceptance_gaps_from_outcomes,
-    executor_handoff_replan_obligation,
     incoming_delegation_gap,
     project_legacy_acceptance_hold_ack,
+    resolve_active_unblocked_replan_fallback,
 )
 from .ack_policy import (
     _replan_evidence_acknowledged as _replan_evidence_acknowledged,
@@ -877,13 +877,17 @@ def build_goal_frontier_projection_context_from_status(
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
-    if (
-        frontier_replan_obligation is None and replan_obligation is None
-        and goal_status == "active" and agent_id
-        and not _blocking_user_open_count(user_todo_summary)
-        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
-    ):
-        frontier_replan_obligation = executor_handoff_replan_obligation(status_payload, agent_id=agent_id)
+    if frontier_replan_obligation is None and replan_obligation is None:
+        frontier_replan_obligation = resolve_active_unblocked_replan_fallback(
+            status_payload, goal_status=goal_status, agent_id=agent_id, items=agent_todo_source_items,
+            user_open_count=_open_todo_count(user_todo_summary),
+            blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
+            blocking_handoff_gate_count=_blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id),
+            bypass_satisfied=lambda ob: obligation_satisfied_by_ack(
+                ob, effective_replan_ack, acceptance_gaps=source_acceptance_gaps,
+                todo_succession_gap_open=todo_succession_gap_open,
+            ),
+        )
     if (
         frontier_replan_obligation is None and replan_obligation is None
         and goal_status == "active" and agent_id and agent_todo_source_items

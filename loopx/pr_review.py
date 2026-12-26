@@ -157,7 +157,6 @@ def resolve_current_github_repository(*, cwd: Path | None = None) -> str | None:
     return str(payload.get("nameWithOwner") or "") or None
 
 
-
 def resolve_current_github_login(*, cwd: Path | None = None) -> str | None:
     try:
         payload = _run_gh_json(["api", "user"], cwd=cwd)
@@ -548,10 +547,6 @@ def _area_phrase(areas: dict[str, Any]) -> str:
         label = AREA_LABELS.get(str(area), str(area))
         parts.append(f"{label} {count}")
     return _join_short(parts, limit=4, fallback="未知区域")
-
-
-def _top_file_phrase(files: list[dict[str, Any]], *, limit: int = 3) -> str:
-    return _join_short([str(item.get("path") or "") for item in files if item.get("path")], limit=limit, fallback="未返回关键文件")
 
 
 def _int_or_zero(value: object) -> int:

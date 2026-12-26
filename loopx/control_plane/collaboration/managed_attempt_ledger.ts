@@ -137,13 +137,15 @@ export function isManagedPreDispatchFailure(turn: JsonObject): boolean {
     && PRE_DISPATCH_ERROR_CODES.has(turn.error_code);
 }
 
-/** True when Chat restarted mid-turn before emitting any output or response.
+/** True when Chat restarted or interrupted mid-turn before emitting any output or response.
  * Recovery still requires separate journal proof that zero state or quota committed. */
 export function isManagedRestartInterruptedTurn(turn: JsonObject): boolean {
-  return turn.status === "failed"
-    && turn.response === null
-    && turn.error_code === "server_restarted"
-    && turn.delta_count === 0;
+  return turn.response === null
+    && turn.delta_count === 0
+    && (
+      (turn.status === "failed" && turn.error_code === "server_restarted")
+      || (turn.status === "interrupted" && turn.error_code == null)
+    );
 }
 
 /** True when a non-quota native execution failed before starting any host turn or writing state. */
@@ -153,10 +155,9 @@ export function isManagedPreHostZeroEffectFailure(
   effects: JsonObject,
   journal: unknown,
 ): boolean {
-  return prior.status === "completed"
+  if (!(prior.status === "completed"
     && prior.error_code == null
     && prior.has_error !== true
-    && prior.upstream_turn_id === null
     && prior.delta_count === 0
     && result.schema_version === "loopx_turn_execution_v0"
     && result.mode === "run_once"
@@ -167,11 +168,21 @@ export function isManagedPreHostZeroEffectFailure(
     && result.status == null
     && result.result_kind == null
     && result.receipt == null
-    && effects.host_invoked === false
-    && effects.state_written === false
-    && effects.quota_spent === false
-    && effects.scheduler_acknowledged === false
-    && journal === "absent";
+    && journal === "absent")) {
+    return false;
+  }
+  if (prior.upstream_turn_id === null
+      && effects.host_invoked === false
+      && effects.state_written === false
+      && effects.quota_spent === false
+      && effects.scheduler_acknowledged === false) {
+    return true;
+  }
+  return result.error_code === "lock_acquire_timeout"
+    && effects.state_written !== true
+    && effects.quota_spent !== true
+    && effects.scheduler_acknowledged !== true
+    && repeatableTurnStart(result);
 }
 
 export function isManagedRepeatableFailure(prior: JsonObject, result: JsonObject): boolean {

@@ -67,6 +67,7 @@ from .live_decision_turn_reads import (
     _fresh_operator_inbox_read_required as _fresh_operator_inbox_read_required,
     _fresh_read_covers_all_pending_material as _fresh_read_covers_all_pending_material,
     _fresh_read_covers_pending_count,
+    held_frontier_bypass_request,
     manager_planning_request,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
@@ -320,7 +321,7 @@ def build_live_quota_should_run_decision(
     progress_review_context_reader: ProgressReviewContextReader | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
-    requires_separate_replan: bool = False,
+    native_validation_scope: str | None = None,
     receipt_bound_replan_obligation_id: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     turn_instance_id: str | None = None,
@@ -419,6 +420,11 @@ def build_live_quota_should_run_decision(
     )
     if handoff_request:
         decision_status_payload["executor_handoff_replan_request"] = handoff_request
+    bypass_request = held_frontier_bypass_request(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, unbound=unbound_turn,
+    )
+    if bypass_request:
+        decision_status_payload["held_frontier_bypass_request"] = bypass_request
     app_scheduler_state: dict[str, object] | None = None
 
     def observe_app_scheduler_state(readback: Mapping[str, object]) -> None:
@@ -443,7 +449,7 @@ def build_live_quota_should_run_decision(
             else operator_inbox_urgency_projector
         ),
         receipt_bound_todo_id=receipt_bound_todo_id,
-        requires_separate_replan=requires_separate_replan,
+        native_validation_scope=native_validation_scope,
         requested_action_todo_id=requested_action_todo_id,
         retained_action_selection_todo_id=retained_action_selection_todo_id,
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,

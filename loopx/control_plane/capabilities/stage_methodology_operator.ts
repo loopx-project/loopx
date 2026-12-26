@@ -243,24 +243,6 @@ export function requireOpaqueMethodologyRef(value: unknown, label: string, maxCh
   return trimmed;
 }
 
-/** Shared bounded unique reference array validator. */
-export function requireUniqueOpaqueRefs(
-  value: unknown,
-  label: string,
-  maxCount = 8,
-  options: {sort?: boolean; requireDistinctInput?: boolean} = {},
-): string[] {
-  if (!Array.isArray(value) || value.length > maxCount) {
-    throw new EffectRuntimeRequestError(`${label} requires at most ${maxCount} references`);
-  }
-  const normalized = value.map(item => requireOpaqueMethodologyRef(item, label));
-  const unique = [...new Set(normalized)];
-  if (options.requireDistinctInput && unique.length !== normalized.length) {
-    throw new EffectRuntimeRequestError(`${label} requires distinct opaque references`);
-  }
-  return options.sort === false ? unique : unique.sort();
-}
-
 /** Shared nullable finite number validator (never coerces null/undefined to 0). */
 export function optionalFiniteNumber(
   value: unknown,

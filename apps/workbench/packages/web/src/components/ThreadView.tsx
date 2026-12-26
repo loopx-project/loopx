@@ -261,6 +261,21 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     setLightbox(null);
     release();
   }, []);
+  const openSentImage = useCallback(
+    async (images: readonly ImageRef[], index: number) => {
+      const target = images[index];
+      if (!target) return;
+      try {
+        const url = URL.createObjectURL(await loadImage(target.id));
+        release();
+        fetched.current = url;
+        setLightbox({ url, quoteImage: { kind: 'attachment', id: target.id } });
+      } catch {
+        // Ignore missing/unreadable attachments.
+      }
+    },
+    [loadImage],
+  );
   const openPicture = useCallback(
     async (path: string) => {
       const url = await pictureUrl(await loadFile(path));
@@ -437,7 +452,16 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                 </div>
               )}
               <ReferenceChips references={draft.references} />
-              {draft.notes.length > 0 && <SentNotes notes={draft.notes} loadFile={loadFile} loadImage={loadImage} onOpen={show} />}
+              {draft.notes.length > 0 && (
+                <SentNotes
+                  notes={draft.notes}
+                  images={item.images.map((img) => ({ name: img.id }))}
+                  loadFile={loadFile}
+                  loadImage={loadImage}
+                  onOpen={show}
+                  onOpenImage={item.images.length ? (imgIdx) => void openSentImage(item.images, imgIdx) : undefined}
+                />
+              )}
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>

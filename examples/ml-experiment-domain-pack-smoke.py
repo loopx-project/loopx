@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from loopx.ml_experiment import (  # noqa: E402
+from loopx.domain_packs.ml_experiment import (  # noqa: E402
     DATASET_WINDOW_CONTRACT_SCHEMA_VERSION,
     EXPERIMENT_REPLAN_SCHEMA_VERSION,
     HYPOTHESIS_LEDGER_SCHEMA_VERSION,

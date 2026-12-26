@@ -6,7 +6,8 @@ import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
 import { readAcceptance, resolveTreeOwnerGate, type AcceptanceTreeView } from '../loopx/acceptance';
-import type { LoopxGoalDetail } from '../loopx/goal-detail';
+import type { LoopxGoalDetail, LoopxTodoItem } from '../loopx/goal-detail';
+import { isTaskDone } from '../loopx/tasks';
 import { goalHome, goalPulse, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
 import { executionNext, executionSummary, goalDisplayTitle, progressSegments, selectGoalSummary } from '../loopx/goal-summary';
 import { formatWakeLabel } from '../loopx/next-wake';
@@ -60,8 +61,72 @@ export interface GoalSurfaceReader extends GoalConversationActions, GoalDispatch
   tree: AcceptanceTreeView | null;
   turns?: GoalTurns;
   writable?: boolean;
+  openUserTodoCount?: number;
   cadence?: CadenceContext & { machineAvailable?: boolean };
   onOpen: (section: HomeDestination, target?: HomeTarget) => void;
+}
+
+export function pendingUserTodosOf(
+  detail?: LoopxGoalDetail,
+  fallbackOpenCount?: number,
+): { openCount: number; items: LoopxTodoItem[] } {
+  const openCount = detail ? Math.max(0, detail.userTodos.open) : Math.max(0, fallbackOpenCount ?? 0);
+  if (openCount <= 0) return { openCount: 0, items: [] };
+  const items = (detail?.userTodos.items ?? []).filter(
+    item => !isTaskDone(item.status) && item.status !== 'deferred' && item.status !== 'cancelled' && item.status !== 'archived',
+  );
+  return { openCount, items };
+}
+
+/** Quiet when 0 open user todos; keeps pending user todos visible on Goal overview even when a custom surface omits Checklist. */
+export function GoalPendingUserTodos({
+  detail,
+  fallbackOpenCount,
+  onOpen,
+}: {
+  detail?: LoopxGoalDetail;
+  fallbackOpenCount?: number;
+  onOpen: GoalSurfaceReader['onOpen'];
+}) {
+  const { openCount, items } = pendingUserTodosOf(detail, fallbackOpenCount);
+  if (openCount <= 0) return null;
+  const shown = items.slice(0, 3);
+  return (
+    <section className="gs-user-todos" data-testid="goal-surface-user-todos" aria-label={t('loopx.tasks.lane.needsYou')}>
+      <div className="gs-user-todos-head">
+        <span className="gs-user-todos-title">
+          <span className="gs-user-todos-count" aria-hidden="true">{openCount > 9 ? '9+' : openCount}</span>
+          <strong>{t('loopx.todoDock.summary', openCount)}</strong>
+        </span>
+        <button
+          type="button"
+          className="gs-user-todos-all"
+          data-testid="goal-surface-user-todos-open"
+          onClick={() => onOpen('tasks')}
+        >
+          <span>{t('loopx.tabTasks')}</span>
+          <IconChevron size={12} open={false} />
+        </button>
+      </div>
+      {shown.length > 0 && (
+        <ul className="gs-user-todos-list">
+          {shown.map(item => (
+            <li key={item.id}>
+              <button
+                type="button"
+                className="gs-user-todos-row"
+                data-testid={`goal-surface-user-todo-${item.id}`}
+                onClick={() => onOpen('tasks', { task: { todoId: item.id, role: 'user' } })}
+              >
+                <span className="gs-user-todos-text">{goalDisplayTitle(item.text)}</span>
+                <IconChevron size={12} open={false} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
 }
 
 export function CoreSummary({ turns }: { turns: GoalTurns }) {
@@ -399,10 +464,49 @@ export function GoalSurfaceOverview({
       if (scopeRef.current !== targetScope) return;
       const nextTree = resolved.contract?.acceptanceTree ?? (await readAcceptance(token, targetGoalId)).contract?.acceptanceTree ?? null;
       if (scopeRef.current !== targetScope) return;
-      if (nextTree) {
-        setLiveTree({ goalId: targetGoalId, tree: nextTree });
+      if (!nextTree) {
+        setGateResolved(false);
+        setGateError(t('loopx.accept.unconfirmed'));
+        return;
       }
-      setGateResolved(true);
+      setLiveTree({ goalId: targetGoalId, tree: nextTree });
+      if (nextTree.pendingOwnerGate?.gateId === expectedGateId) {
+        setGateResolved(false);
+        setGateError(t('loopx.accept.unconfirmed'));
+      } else {
+        setGateResolved(true);
+      }
+      onChanged?.();
+    } catch {
+      if (scopeRef.current === targetScope) setGateError(t('loopx.accept.unconfirmed'));
+    } finally {
+      if (scopeRef.current === targetScope) {
+        gateFlight.current = false;
+        setGateBusy(false);
+      }
+    }
+  };
+
+  const handleRecheckOwnerGate = async () => {
+    if (gateFlight.current || !token) return;
+    const targetGoalId = goal.goalId;
+    const targetScope = scopeRef.current;
+    const expectedGateId = decision?.gateId ?? null;
+    gateFlight.current = true;
+    setGateBusy(true);
+    try {
+      const readback = await readAcceptance(token, targetGoalId);
+      if (scopeRef.current !== targetScope) return;
+      const nextTree = readback.contract?.acceptanceTree ?? null;
+      if (!nextTree) {
+        setGateError(t('loopx.accept.unconfirmed'));
+        return;
+      }
+      setLiveTree({ goalId: targetGoalId, tree: nextTree });
+      setGateError('');
+      if (expectedGateId && nextTree.pendingOwnerGate?.gateId !== expectedGateId) {
+        setGateResolved(true);
+      }
       onChanged?.();
     } catch {
       if (scopeRef.current === targetScope) setGateError(t('loopx.accept.unconfirmed'));
@@ -453,6 +557,7 @@ export function GoalSurfaceOverview({
     </header>
     {sinceChanges && sinceChanges.items.length > 0 && <SinceLastViewStrip {...sinceChanges} />}
     <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
+    <GoalPendingUserTodos detail={detail} fallbackOpenCount={reader.openUserTodoCount} onOpen={onOpen} />
     {gateResolved && !decision && (
       <p className="gs-decision-resolved" data-testid="gs-decision-resolved" role="status">
         <IconCheckCircle size={15} />
@@ -488,7 +593,22 @@ export function GoalSurfaceOverview({
               {decision.violations.map((v, idx) => <code key={`${v.code}-${v.subject}-${idx}`}>{v.code} · {v.subject}</code>)}
             </div>
           </details>
-          {gateError && <p className="gs-decision-error" data-testid="gs-decision-error" role="alert">{gateError}</p>}
+          {gateError && (
+            <div className="gs-decision-error" data-testid="gs-decision-error" role="alert">
+              <span>{gateError}</span>
+              {token && (
+                <button
+                  type="button"
+                  className="gs-decision-open"
+                  data-testid="gs-decision-recheck"
+                  disabled={gateBusy}
+                  onClick={() => void handleRecheckOwnerGate()}
+                >
+                  {t('common.retry')}
+                </button>
+              )}
+            </div>
+          )}
           <div className="gs-decision-actions">
             {canResolveGate && (
               <>

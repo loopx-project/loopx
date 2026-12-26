@@ -338,6 +338,7 @@ test("manual periodic writeback carries only the admitted Todo lease", () => {
   assert.equal((projected.ordered_steps as Record<string, unknown>[])[1].command_template, "writeback" + proof);
   for (const changed of [
     {heartbeat_receipt: {...receipt, semantic_replan_obligation_id: "other"}},
+    {autonomous_replan_obligation: {...source.autonomous_replan_obligation, trigger_count: 2}},
     {autonomous_replan_obligation: {obligation_id: "due", triggers: [{kind: "long_todo_chain"}]}},
     {normal_delivery_allowed: false},
   ]) assert.equal(completeCliSettlementChannel({...source, ...changed}), cli);

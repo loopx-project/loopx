@@ -11,6 +11,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from typing import Any, cast
 
 from ..content_digest import BARE_SHA256_PATTERN
@@ -744,47 +745,108 @@ def _repair_minor_json_delimiters(raw: str) -> str | None:
     return "".join(out)
 
 
+def _looks_like_turn_result(candidate: Mapping[str, Any]) -> bool:
+    """Distinguish a wrapped LoopX Turn result from incidental prose JSON."""
+    return "result_kind" in candidate or candidate.get("schema_version") == LOOPX_TURN_RESULT_SCHEMA
+
+
+def _try_parse_json_object(raw: str) -> dict[str, Any] | None:
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(raw)
+    except json.JSONDecodeError:
+        pass
+    else:
+        if not isinstance(parsed, dict):
+            return None
+        if end == len(raw):
+            return parsed
+        # A host can repeat its final answer after a background tool exits.
+        # Consume only exact copies of the entire Turn, never pick a winner.
+        if _looks_like_turn_result(parsed):
+            gaps = raw.split(raw[:end])
+            if all(not gap.strip(" \t\r\n") for gap in gaps):
+                return parsed
+    repaired = _repair_minor_json_delimiters(raw)
+    if repaired is None:
+        return None
+    try:
+        parsed = json.loads(repaired)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _unwrap_single_fence(value: str) -> str | None:
+    lines = value.splitlines()
+    if len(lines) < 2 or not lines[0].strip().startswith("```") or lines[-1].strip() != "```":
+        return None
+    inner_lines = lines[1:-1]
+    if any(line.strip().startswith("```") for line in inner_lines):
+        return None
+    return "\n".join(inner_lines).strip()
+
+
 def parse_model_json(text: str) -> dict[str, Any] | None:
     """Parse the host final assistant message as one JSON object.
 
-    Prefer exact JSON; fall back to the outermost object so a model that wraps
-    the result in prose or a code fence still produces a typed candidate.
+    Exact JSON and single-fence replies are parsed verbatim so explicit
+    contract errors remain diagnosable. When JSON is embedded in prose,
+    ignore incidental inline snippets and select the last Turn result object.
     """
-
     value = text.strip()
     if not value:
         return None
-    try:
-        parsed = json.loads(value)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
 
-    # Strip a Markdown code fence if present.
-    lines = value.splitlines()
-    if lines and lines[0].strip().startswith("```"):
-        lines = lines[1:]
-    if lines and lines[-1].strip().startswith("```"):
-        lines = lines[:-1]
-    value = "\n".join(lines).strip()
+    # Tier 1: whole-message JSON or a single fenced JSON block.
+    if value.startswith("{"):
+        return _try_parse_json_object(value)
+    fenced = _unwrap_single_fence(value)
+    if fenced is not None:
+        return _try_parse_json_object(fenced) if fenced.startswith("{") else None
 
+    # Tier 2: prose wrapping a Turn result JSON object (raw or fenced).
+    decoder = json.JSONDecoder()
+    matches: list[dict[str, Any]] = []
+    idx = 0
+    n = len(value)
+    while idx < n:
+        pos = value.find("{", idx)
+        if pos == -1:
+            break
+        # Skip inline backtick-quoted examples inside technical prose.
+        if pos > 0 and value[pos - 1] == "`":
+            idx = pos + 1
+            continue
+        try:
+            parsed, end_pos = decoder.raw_decode(value, pos)
+        except json.JSONDecodeError:
+            idx = pos + 1
+            continue
+        # Reject trailing stray closers (e.g. "}}}") so malformed JSON fails closed.
+        if end_pos < n and value[end_pos] in "}]":
+            idx = end_pos + 1
+            continue
+        if isinstance(parsed, dict) and _looks_like_turn_result(parsed):
+            matches.append(parsed)
+        idx = end_pos
+    if matches:
+        return matches[-1]
+
+    # Fallback: minor delimiter repair on the last fenced block or outermost
+    # object, still requiring Turn-result shape so prose snippets stay prose.
+    for block in reversed(re.findall(r"```[^\n]*\n(.*?)```", value, flags=re.DOTALL)):
+        body = block.strip()
+        if body.startswith("{"):
+            parsed = _try_parse_json_object(body)
+            if parsed is not None and _looks_like_turn_result(parsed):
+                return parsed
     start = value.find("{")
     end = value.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    candidate = value[start : end + 1]
-    try:
-        parsed = json.loads(candidate)
-    except json.JSONDecodeError:
-        repaired = _repair_minor_json_delimiters(candidate)
-        if repaired is None:
-            return None
-        try:
-            parsed = json.loads(repaired)
-        except json.JSONDecodeError:
-            return None
-    return parsed if isinstance(parsed, dict) else None
+    if start != -1 and end > start and not (start > 0 and value[start - 1] == "`"):
+        parsed = _try_parse_json_object(value[start : end + 1])
+        if parsed is not None and _looks_like_turn_result(parsed):
+            return parsed
+    return None
 
 
 def _complete_material_fields(
@@ -1080,47 +1142,64 @@ def _bound_evidence_chunks(
     return bounded
 
 
-def split_bounded_evidence_items(
-    raw: object, *, field: str = "evidence", recovery_sha256: str | None = None,
-    max_items: int = 8, max_item_chars: int = 240, max_total_chars: int = 1_200,
-) -> object:
-    prepared = _prepare_public_safe_evidence_chunks(raw, field=field, max_items=max_items, max_item_chars=max_item_chars)
-    return raw if prepared is None else _bound_evidence_chunks(
-        prepared[1], max_items=max_items, max_item_chars=max_item_chars,
-        max_total_chars=max_total_chars, recovery_sha256=recovery_sha256,
-    )
+def _pin_turn_evidence(
+    fields: dict[str, list[str]], turn_key: str, resolve: Callable[[], Path | None] | None,
+) -> str | None:
+    if not fields or resolve is None or (root := resolve()) is None:
+        return None
+    from .decision_capture import capture_context_recovery
+
+    digest = capture_context_recovery(
+        {"turn_key": turn_key, "evidence": fields}, runtime_root=root, index_and_select=False,
+    ).get("sha256")
+    return digest if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest) else None
 
 
 def normalize_turn_evidence_candidate(
     candidate: Mapping[str, object], *, turn_key: str = "",
     runtime_root_resolver: Callable[[], Path | None] | None = None,
-    max_items: int = 8, max_item_chars: int = 240, max_total_chars: int = 1_200,
 ) -> dict[str, object]:
-    """Split over-limit evidence items and pin overflow privately by SHA-256 across all Turn hosts."""
+    """Canonicalize fresh evidence before kernel validation. Never reinterpret receipts."""
     normalized = dict(candidate)
-    if normalized.get("result_kind") not in {"validated_progress", "validated_completion", "replan_required"}:
+    kind = normalized.get("result_kind")
+    if (kind == "wait" and isinstance(turn_key, str) and TURN_KEY_RE.fullmatch(turn_key)
+            and normalized.get("turn_key", turn_key) == turn_key):
+        # A separate resumption condition can stand alone. Keep it intact and
+        # pin the complete explanation before replacing any optional prose.
+        from ...authority import validate_public_safe_text
+
+        summary, action = normalized.get("summary"), normalized.get("next_action")
+        if (isinstance(summary, str) and len(summary.strip()) > TEXT_LIMITS["summary"]
+                and isinstance(action, str) and 0 < len(action.strip()) <= TEXT_LIMITS["next_action"]):
+            try:
+                validate_public_safe_text("host_result.summary", summary)
+                validate_public_safe_text("host_result.next_action", action)
+            except ValueError:
+                return normalized
+            digest = _pin_turn_evidence({"summary": [summary]}, turn_key, runtime_root_resolver)
+            if digest:
+                normalized["summary"] = f"sha256:{digest}"
+        return normalized
+    if not isinstance(kind, str) or (kind not in MATERIAL_KINDS and kind != "validated_completion"):
         return normalized
     prepared_by_field: dict[str, tuple[list[str], list[str]]] = {}
     overflow_fields: dict[str, list[str]] = {}
-    for field in HOST_RESULT_EVIDENCE_LIMITS:
-        if field in normalized and (
-            prepared := _prepare_public_safe_evidence_chunks(
-                normalized[field], field=field, max_items=max_items, max_item_chars=max_item_chars,
-            )
-        ) is not None:
+    for field, (max_items, max_item_chars, max_total_chars) in HOST_RESULT_EVIDENCE_LIMITS.items():
+        raw = normalized.get(field)
+        # One paragraph carries the same evidence as a one-item list. Validate
+        # it in full before splitting so a private tail cannot be hidden.
+        prepared = _prepare_public_safe_evidence_chunks(
+            [raw] if isinstance(raw, str) else raw, field=field, max_items=max_items, max_item_chars=max_item_chars,
+        )
+        if prepared is not None:
             prepared_by_field[field] = prepared
             if len(prepared[1]) > max_items or sum(len(c) for c in prepared[1][:max_items]) > max_total_chars:
                 overflow_fields[field] = prepared[0]
-    recovery_sha256: str | None = None
-    if overflow_fields and runtime_root_resolver is not None and (runtime_root := runtime_root_resolver()) is not None:
-        from .decision_capture import capture_context_recovery
-
-        digest = capture_context_recovery(
-            {"turn_key": turn_key, "evidence": overflow_fields}, runtime_root=runtime_root, index_and_select=False,
-        ).get("sha256")
-        if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest):
-            recovery_sha256 = digest
+    recovery_sha256 = _pin_turn_evidence(overflow_fields, turn_key, runtime_root_resolver)
     for field, (_, chunks) in prepared_by_field.items():
+        if field in overflow_fields and not recovery_sha256 and isinstance(normalized[field], str):
+            continue  # Leave unpinned scalar overflow for strict kernel validation.
+        max_items, max_item_chars, max_total_chars = HOST_RESULT_EVIDENCE_LIMITS[field]
         normalized[field] = _bound_evidence_chunks(
             chunks, max_items=max_items, max_item_chars=max_item_chars, max_total_chars=max_total_chars,
             recovery_sha256=recovery_sha256 if field in overflow_fields else None,

@@ -130,3 +130,53 @@ test('Composer keeps a single queued item expanded and auto-expands failed queue
     }
   });
 });
+
+test('Composer renders queue drag handles for multiple items and commits keyboard reorder', async () => {
+  await withDesktopEnv(async () => {
+    const reordered: string[][] = [];
+    let resolveReorder!: () => void;
+    const queued = [
+      makeQueued('q1', 'First queued follow-up message'),
+      makeQueued('q2', 'Second queued follow-up message'),
+    ];
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = create(createElement(Composer, {
+          ...baseProps(queued),
+          onReorderQueued: (ids: string[]) => new Promise<void>((resolve) => {
+            reordered.push(ids);
+            resolveReorder = resolve;
+          }),
+        }), {
+          createNodeMock: () => ({ style: {}, focus() {}, contains: () => false, getBoundingClientRect: () => ({ height: 0 }) }),
+        });
+      });
+      await act(async () => { renderer!.root.findByProps({ className: 'queue-summary' }).props.onClick(); });
+      const grips = renderer!.root.findAllByProps({ className: 'queue-grip' });
+      assert.equal(grips.length, 2);
+      await act(async () => {
+        grips[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+      });
+      assert.deepEqual(reordered, [['q2', 'q1']]);
+      // While the reorder request is in flight, the optimistic overlay shows the new order.
+      assert.deepEqual(
+        renderer!.root.findAll(n => typeof n.props?.['data-queue-drag-id'] === 'string').map(n => n.props['data-queue-drag-id']),
+        ['q2', 'q1'],
+      );
+      await act(async () => {
+        renderer!.update(createElement(Composer, {
+          ...baseProps([queued[1]!, queued[0]!]),
+          onReorderQueued: async () => {},
+        }));
+        resolveReorder();
+      });
+      assert.deepEqual(
+        renderer!.root.findAll(n => typeof n.props?.['data-queue-drag-id'] === 'string').map(n => n.props['data-queue-drag-id']),
+        ['q2', 'q1'],
+      );
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
+  });
+});

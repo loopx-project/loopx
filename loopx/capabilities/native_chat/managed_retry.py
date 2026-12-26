@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from functools import lru_cache
 from itertools import islice
@@ -20,7 +21,8 @@ from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
 from ...hosts.codex_rollout_file import codex_thread_idle_during
 from ...turn_identity import MANAGED_OPERATION_ID_RE
-from .steward_commands import native_goal_source
+from . import steward_monitor_turns
+from .project_context import native_goal_source
 from .steward_followup_reconcile import (
     _inspect_turn_native_journals,
     classify_native_payload_effects,
@@ -28,7 +30,6 @@ from .steward_followup_reconcile import (
 )
 from .steward_monitor_turns import (
     ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
-    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
     ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES,
@@ -93,14 +94,33 @@ def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
     )
 
 
-def _executor_handoffs(session: Mapping[str, Any]) -> Iterator[tuple[str, str, object]]:
+def _executor_handoffs(
+    session: Mapping[str, Any], *, for_window: bool = False,
+) -> Iterator[tuple[str, str, object]]:
     """Adjacent recorded executors, newest first, without skipping unknown bindings."""
+    from ...control_plane.collaboration.source_chat_observation import _OPAQUE_ID
     from .steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
 
+    history = session.get("upstream_context_history") or []
     successor = session.get("agent_id")
-    for entry in reversed(session.get("upstream_context_history") or []):
+    active = session.get("upstream_thread_id")
+    # Only Core's timestamped receipt windows may span a thread rotation.
+    # Immediate retry and cooldown checks still need adjacent executor records.
+    if for_window:
+        threads = Counter(row["thread_id"] for row in history
+                          if isinstance(row, Mapping) and isinstance(row.get("thread_id"), str))
+    for entry in reversed(history):
         if not isinstance(entry, Mapping):
             return
+        # rotated_thread_history_changes appends context provenance only.
+        # Missing timestamps alone cannot distinguish an incomplete handoff.
+        if for_window and entry.keys() == {"thread_id", "manager_context_version"}:
+            thread, version = entry["thread_id"], entry["manager_context_version"]
+            if (isinstance(active, str) and _OPAQUE_ID.fullmatch(active)
+                    and isinstance(thread, str) and _OPAQUE_ID.fullmatch(thread)
+                    and not threads[active] and threads[thread] == 1
+                    and (version is None or type(version) is int and version >= 0)):
+                continue
         source = entry.get("agent_id")
         yield (MANAGED_SESSION_EXECUTOR_HOSTS.get(source, ""),
                MANAGED_SESSION_EXECUTOR_HOSTS.get(successor, ""), entry.get("handoff_at"))
@@ -168,7 +188,9 @@ def retry_candidate(
 ) -> tuple[str | None, Mapping[str, Any]]:
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
-    preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
+    preparing = prior.get("status") == "failed" and prior.get("error_code") in {
+        "model_auth_unavailable", "runtime_error",
+    }
     selecting = _unbound_choice(operation, prior)
     if not preparing and not selecting and (prior.get("status") != "completed" or native.get("ok") is not False
             or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
@@ -254,6 +276,18 @@ def retry_candidate(
             # Bounded pre-commit/admission retries hit quota or an unbound selection refusal;
             # hand the verified unbound attempt to numbered .quota-retry.<N> recovery.
             return None, existing
+        if (suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+                and operation.startswith("advancement.")
+                and existing.get("_automatic_continuation") is True
+                and (
+                    (existing.get("status") == "failed"
+                     and existing.get("error_code") in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES)
+                    or (not operation.startswith("advancement.choice.")
+                        and (existing_native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+                             or _is_quota_exhausted_native(existing_native)))
+                )):
+            # Let numbered .quota-retry.<N> recovery decide backoff/eligibility with Core journal proof.
+            return None, existing
         if existing.get("status") in {"failed", "interrupted"} or (
                 existing.get("status") == "completed"
                 and ((existing.get("response") or {}).get("native_loopx") or {}).get("ok") is not True):
@@ -274,6 +308,11 @@ def _zero_write_hook_rows(native: Mapping[str, Any]) -> bool:
     )
 
 
+def _intact_opening(events: list[Any]) -> bool:
+    return all(row.get("sequence") == i and row.get("event_id") == str(i)
+               and "step_outcomes" not in row for i, row in enumerate(events, 1))
+
+
 def _preparation_trace(events: list[Any], tail: list[str], result: Mapping[str, Any]) -> bool:
     """Require an intact Core opening or the complete persisted manager opening."""
     kinds = [row.get("kind") for row in events]
@@ -286,9 +325,7 @@ def _preparation_trace(events: list[Any], tail: list[str], result: Mapping[str, 
             return False
     else:
         return False
-    return (events[-2].get("payload") == result
-            and all(row.get("sequence") == i and row.get("event_id") == str(i)
-                    and "step_outcomes" not in row for i, row in enumerate(events, 1)))
+    return events[-2].get("payload") == result and _intact_opening(events)
 
 
 def _only_selection_or_preparation(
@@ -505,8 +542,9 @@ def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], turns:
 
 
 def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
-    return (prior.get("response") is None
+    return (prior.get("response") is None and "execution_dispatch" not in prior
             and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
+            and _intact_opening(events) and events[0].get("payload") == {}
             and isinstance(events[-1].get("payload"), Mapping)
             and events[-1]["payload"].get("error_code") == prior.get("error_code"))
 
@@ -515,6 +553,7 @@ def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
     obligation: str | None = None, evidence: dict[str, str] | None = None,
+    bypass: dict[str, str] | None = None,
 ) -> Recover:
     """The adapter observes the existing records. Managed admission decides whether to proceed."""
     def probe(operation: str, prior: Mapping[str, Any]) -> bool:
@@ -529,7 +568,8 @@ def recovery_probe(
             if watch is None:
                 record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
             return False
-        if (not timestamp_age_at_least(prior.get("completed_at"), ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, now=None)
+        cooldown = steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
+        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
                 or has_steward_delivery_output(prior) or not prior.get("turn_id")):
             return False
         request = service._request(sid, actor["agent_id"], operation, todo_id)
@@ -539,6 +579,8 @@ def recovery_probe(
             request["advancement_choices"] = choices
         if evidence is not None:
             request["idle_delegation"] = evidence
+        if bypass is not None:
+            request["held_frontier_bypass"] = bypass
         if actor != request["actor"]:
             return False
         submitted = prior.get("loopx_request")
@@ -663,7 +705,7 @@ def recovery_probe(
                 if not isinstance(key, str) or not key:
                     return False
                 source = _retry_observation(first, _retry_result(failed, quota_worker=True))
-                source["journal"] = _selection_journal(root, first["loopx_request"], first, key)
+                source["journal"] = _attempt_journal(root, first["loopx_request"], first, key)
                 source["inspection"] = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
                 )
@@ -682,9 +724,8 @@ def recovery_probe(
 
 def _is_prehost_zero_effect_native(prior: Mapping[str, Any], native: Mapping[str, Any]) -> bool:
     effects = native.get("effects")
-    return (
+    if not (
         prior.get("status") == "completed"
-        and prior.get("upstream_turn_id") is None
         and prior.get("delta_count") == 0
         and native.get("ok") is False
         and native.get("schema_version") == "loopx_turn_execution_v0"
@@ -694,10 +735,21 @@ def _is_prehost_zero_effect_native(prior: Mapping[str, Any], native: Mapping[str
         and native.get("result_kind") is None
         and native.get("receipt") is None
         and isinstance(effects, Mapping)
+    ):
+        return False
+    if (
+        prior.get("upstream_turn_id") is None
         and effects.get("host_invoked") is False
         and effects.get("state_written") is False
         and effects.get("quota_spent") is False
         and effects.get("scheduler_acknowledged") is False
+    ):
+        return True
+    return (
+        native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+        and effects.get("state_written") is not True
+        and effects.get("quota_spent") is not True
+        and effects.get("scheduler_acknowledged") is not True
     )
 
 
@@ -712,21 +764,18 @@ def quota_recovery_probe(
         sid = actor["session_id"]
         if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
             return None
-        pre_dispatch = _is_zero_effect_pre_dispatch_failed_turn(prior)
-        restart_interrupted = (
-            not pre_dispatch
-            and prior.get("status") == "failed"
-            and prior.get("error_code") == "server_restarted"
-            and prior.get("response") is None
-            and prior.get("delta_count") == 0
+        # Route possible interruptions to Core without inferring retry permission from silence.
+        restart_probe = prior.get("response") is None and prior.get("delta_count") == 0 and (
+            prior.get("status") == "interrupted" or prior.get("error_code") == "server_restarted"
         )
+        pre_dispatch = not restart_probe and _is_zero_effect_pre_dispatch_failed_turn(prior)
         native = completed_native_execution(prior)
         transient_prehost = bool(native and _is_prehost_zero_effect_native(prior, native))
         selection_quota = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
         selection_rejected = bool(choices and _selection_rejected_unbound_choice(operation, prior))
         if operation == slot and pre_dispatch:
             return None  # Initial preparation failures use the existing bounded retry.
-        if (not pre_dispatch and not restart_interrupted and not transient_prehost
+        if (not pre_dispatch and not restart_probe and not transient_prehost
                 and not selection_rejected and (not native or not _is_quota_exhausted_native(native))):
             return None
         request = service._request(sid, actor["agent_id"], operation, todo_id)
@@ -739,7 +788,8 @@ def quota_recovery_probe(
         if root is None:
             return None
         source = None
-        if pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+        if (pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
+                and prior.get("error_code") == "resume_failed"):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
             tail = service.store.previous_reply_turns(sid, errors_only=True)
@@ -756,26 +806,22 @@ def quota_recovery_probe(
         native = native or {}
         key = native.get("resume_turn_key")
         inspection = None
-        if restart_interrupted:
-            found_key = find_loopx_turn_key_by_instance(
-                root,
-                goal_id=actor["goal_id"],
-                agent_id=actor["agent_id"],
-                turn_instance_id=request["turn_instance_id"],
+        if restart_probe:
+            events = service.store.recovery_events(
+                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
             )
-            if found_key is None:
-                journal = "absent"
-            else:
+            if not events or events[0].get("kind") != "turn.queued":
+                return None
+            found_key = find_loopx_turn_key_by_instance(
+                root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_instance_id=request["turn_instance_id"],
+            )
+            journal = "absent" if found_key is None else "present"
+            if found_key is not None:
                 try:
                     inspection = inspect_loopx_turn_journal(
                         root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=found_key,
                     )
                 except (OSError, ValueError, RuntimeError):
-                    return None
-                if (inspection.get("journal_status") == "in_progress"
-                        and inspection.get("completed_phases") == []):
-                    journal = "in_progress_unspent"
-                else:
                     return None
         else:
             journal = _inspect_turn_native_journals(
@@ -794,11 +840,13 @@ def quota_recovery_probe(
             elif journal != "absent":
                 return None
         projected = _retry_result(native, quota_worker=not (selection_only or transient_prehost))
-        if not (pre_dispatch or restart_interrupted or transient_prehost):
+        if not (pre_dispatch or restart_probe or transient_prehost):
             reset = _quota_reset_seconds(native)
             if reset is not None:
                 projected["quota_reset_seconds"] = reset
-        observed = _retry_observation(prior, None if (pre_dispatch or restart_interrupted) else projected)
+        observed = _retry_observation(prior, None if (pre_dispatch or restart_probe) else projected)
+        if restart_probe:
+            observed["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
         selection_facts = (
             {"selection_event": projected, "selection_quota_exhausted": True}
             if selection_quota
@@ -809,7 +857,6 @@ def quota_recovery_probe(
         candidate, due = _delayed_retry(
             service, request, slot, observed, journal, now_ms=time.time_ns() // 1_000_000,
             pre_dispatch_recovery=pre_dispatch,
-            restart_recovery=restart_interrupted,
             transient_prehost_recovery=transient_prehost,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
@@ -817,7 +864,7 @@ def quota_recovery_probe(
         )
         if due is not None:
             wait_reason = (
-                "server_restarted" if restart_interrupted
+                "server_restarted" if restart_probe
                 else "transient_prehost" if transient_prehost
                 else "pre_dispatch_recovery" if pre_dispatch
                 else "selection_rejected" if selection_rejected
@@ -877,19 +924,22 @@ def automatic_advancement(turn: Mapping[str, Any]) -> bool:
 def retained_choice_owner(
     store: Any, row: Mapping[str, Any], actor: Mapping[str, Any], turn: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    """Recognize a prior project binding for historical reads only. Never replay it."""
+    """Use a verified Session's former workspace for history only, never for execution."""
     from .managed_worktree import observed_worktree
 
     request = turn.get("loopx_request")
     prior = request.get("actor") if isinstance(request, Mapping) else None
-    if (row.get("managed_worktree") and actor.get("workspace_path") == row.get("managed_workspace_path")
-            and row.get("session_id") == actor.get("session_id")
-            and prior == {**actor, "workspace_path": row["managed_worktree"]}):
+    project, bound = row.get("managed_workspace_path"), row.get("managed_worktree")
+    if (not bound or not isinstance(prior, Mapping) or prior == actor
+            or row.get("session_id") != actor.get("session_id")
+            or prior != {**actor, "workspace_path": prior.get("workspace_path")}):
+        return actor
+    here, then = actor.get("workspace_path"), prior.get("workspace_path")
+    if here == project and then == bound:
         return prior
-    if (isinstance(prior, Mapping) and row.get("managed_worktree")
-            and row.get("session_id") == actor.get("session_id")
-            and prior == {**actor, "workspace_path": row.get("managed_workspace_path")}
-            and str(observed_worktree(store, row)) == actor.get("workspace_path")):
+    if here == bound and isinstance(project, str) and (
+        then == project or then == str(Path(bound).with_name(Path(project).name))
+    ) and str(observed_worktree(store, row)) == here:
         return prior
     return actor
 
@@ -899,29 +949,69 @@ def progress_after_failed_start(
     first: Mapping[str, Any], retry: Mapping[str, Any], following: Mapping[str, Any] | None,
 ) -> Mapping[str, Any] | None:
     """Only later direct work can advance past two failed preparations. Never replenish retries."""
+    if (first.get("error_code") not in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES
+            or not _is_zero_effect_pre_dispatch_failed_turn(first)
+            or not _failed_retry(store, actor, todo_id, operation, first, retry)):
+        return None
+    return direct_progress_in_gap(store, actor, todo_id, retry, following)
+
+
+def reviewed_worker(
+    store: Any, controller: Any, actor: dict[str, Any], todo_id: str, operation: str,
+    first: Mapping[str, Any], retry: Mapping[str, Any], following: Mapping[str, Any] | None,
+    index: ManagedHistory | None,
+) -> Mapping[str, Any] | None:
+    """Recover the original worker evidence hidden by a retry that never launched."""
+    from .managed_route import reviewed_after_wait
+
+    run = completed_native_execution(first)
+    if (not run or run.get("result_kind") != "host_failure"
+            or not _failed_retry(store, actor, todo_id, operation, first, retry)
+            or not reviewed_after_wait(store, controller, actor, index, retry, todo_id, following=following)):
+        return None
+    events = store.recovery_events(
+        actor["session_id"], retry["turn_id"], compaction_revision=retry.get("event_compaction_revision"),
+    )
+    if not _preparation_failure(retry, events):
+        return None
+    _, root = native_goal_source(controller, actor["goal_id"])
+    if root and _attempt_journal(root, retry["loopx_request"], retry, None) == "absent":
+        return run
+    return None
+
+
+def _failed_retry(
+    store: Any, actor: Mapping[str, Any], todo_id: str, operation: str,
+    first: Mapping[str, Any], retry: Mapping[str, Any],
+) -> bool:
     sid = actor.get("session_id")
     if not sid or actor.get("schema_version") != "loopx_managed_session_actor_v0" or not todo_id:
-        return None
+        return False
     # Unlike a single retry, advancing the chain must never depend on legacy error text.
     retry_key = operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
     for turn, key in ((first, operation), (retry, retry_key)):
         if (turn.get("session_id") != sid or turn.get("client_turn_id") != "managed." + key
                 or turn.get("_automatic_continuation") is not True
-                or turn.get("error_code") not in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES
-                or not _is_zero_effect_pre_dispatch_failed_turn(turn)):
-            return None
+                or has_steward_delivery_output(turn)):
+            return False
+    if (retry.get("error_code") not in _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES
+            or not _is_zero_effect_pre_dispatch_failed_turn(retry)):
+        return False
     original = first.get("loopx_request")
-    if (not isinstance(original, Mapping) or original.get("todo_id") != todo_id
+    if not isinstance(original, Mapping):
+        return False
+    row = store.load_session(sid) or {}
+    owner = retained_choice_owner(store, row, actor, retry)
+    if (original.get("actor") != retained_choice_owner(store, row, actor, first)
+            or original.get("todo_id") != todo_id
             or original.get("turn_instance_id") != "managed-session." + operation
             or original.get("work_kind") != "native_turn" or original.get("operation") != "native_turn"
             or not original.get("host") or any(k in original for k in ("advancement_choices", "creation_request", "registered_watch"))
-            or retry.get("loopx_request") != {**original, "turn_instance_id": "managed-session." + retry_key}):
-        return None
+            or retry.get("loopx_request") != {**original, "actor": owner, "turn_instance_id": "managed-session." + retry_key}):
+        return False
     end = parse_timestamp(first.get("completed_at"))
     start, stop = parse_timestamp(retry.get("created_at")), parse_timestamp(retry.get("completed_at"))
-    if not end or not start or not stop or not end < start <= stop:
-        return None
-    return direct_progress_in_gap(store, actor, todo_id, retry, following)
+    return bool(end and start and stop and end < start <= stop)
 
 
 def direct_progress_in_gap(
@@ -1004,7 +1094,7 @@ def _qualify_progress(
         return None
     handoffs = ()
     if retained_stop and runtime_root is not None and row.get("session_id") == actor["session_id"]:
-        handoffs = tuple(_executor_handoffs(row))
+        handoffs = tuple(_executor_handoffs(row, for_window=True))
     check = None
     if retained_stop:
         execution = completed_native_execution(prior) or {}
@@ -1158,13 +1248,13 @@ def progress_after_failed_choice(
     if not _settled_selection_events(store, turn, failed, following=following,
                                      actor=actor, choices=choices, root=root):
         return None
-    return progress if _selection_journal(root, request, turn, key) == "absent" else None
+    return progress if _attempt_journal(root, request, turn, key) == "absent" else None
 
 
-def _selection_journal(root: Path, request: Mapping[str, Any], turn: Mapping[str, Any], key: str) -> str:
+def _attempt_journal(root: Path, request: Mapping[str, Any], turn: Mapping[str, Any], key: str | None) -> str:
     return _inspect_turn_native_journals(
         root, actor=request["actor"], turn=turn, attempt_turn_instance_id=request["turn_instance_id"],
-        primary_resume_keys=[key], replan_resume_keys=[], exact_attempt=True,
+        primary_resume_keys=[key] if key else [], replan_resume_keys=[], exact_attempt=True,
     )
 
 
@@ -1180,10 +1270,11 @@ def needs_settlement_journal(execution: Mapping[str, Any]) -> bool:
 def task_stop_observation(
     controller: Any, session: Mapping[str, Any], actor: Mapping[str, Any],
     turn: Mapping[str, Any], execution: Mapping[str, Any],
-    *, latest: bool = False,
+    *, latest: bool = False, following: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
-    needs_window = (_choice_needs_progress(execution) or execution.get("result_kind") == "wait"
+    needs_window = (_choice_needs_progress(execution)
+                    or execution.get("result_kind") in ("wait", "user_action_required", "host_failure")
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
@@ -1194,9 +1285,9 @@ def task_stop_observation(
         # Historical windows never need another scan of the ingress ledger.
         if latest and execution.get("result_kind") == "wait" and steered_wait(controller.store, turn):
             proof["delivered_live_steer"] = True
-        if execution.get("result_kind") == "repair_required" and execution.get("replayed") is True:
+        if needs_settlement_journal(execution) and execution.get("replayed") is True:
             proof.update(_interrupted_facts(completed_native_execution(turn)))
-        proof.update(_executor_window(session, turn), observed_at_ms=time.time_ns() // 1_000_000,
+        proof.update(_executor_window(session, turn, following), observed_at_ms=time.time_ns() // 1_000_000,
                      poll_interval_ms=int(_DEFAULT_POLL_INTERVAL_SECONDS * 1000),
                      automatic=turn.get("_automatic_continuation"), bound_todo=request.get("todo_id"))
     return proof
@@ -1394,11 +1485,11 @@ def _review_retry(
 
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
-    evidence: dict[str, str] | None = None,
+    evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
     """Recheck each wait, rejection or interrupted review under one current Quota snapshot."""
     base = replan_operation(obligation)
-    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence)
+    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence, bypass=bypass)
     attempt = 0
     while True:
         # Bound transport size independently of the number of prior waits.
@@ -1433,7 +1524,7 @@ def next_replan_attempt(
             candidate, previous = retry_candidate(
                 service.store, actor, operation, prior, recover, observe_client=observe,
             )
-            if (previous.get("status") == "failed" and not candidate and evidence is None
+            if (previous.get("status") == "failed" and not candidate and evidence is None and bypass is None
                     and (guard.get("replan_action_packet") or {}).get("obligation_id") == obligation):
                 source = prior if previous is not prior else None
                 if source is not None and (previous.get("error_code") != "resume_failed" or not recover(operation, source)):
@@ -1599,12 +1690,20 @@ def advancement_operation(client: object, base: str) -> str | None:
     return base if step == "0" else base + ADVANCEMENT_PROGRESS_STEP_PREFIX + step
 
 
-def _executor_window(session: Mapping[str, Any], turn: Mapping[str, Any]) -> dict[str, Any]:
+def _executor_window(
+    session: Mapping[str, Any], turn: Mapping[str, Any], following: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """A closed gap ends at its actual successor, independent of later handoffs."""
     from .steward_managed_mode import managed_session_host_for_session
 
-    return executor_window(turn["loopx_request"].get("host"), managed_session_host_for_session(session),
-                           tuple(_executor_handoffs(session)), turn.get("completed_at"),
-                           session.get("last_activity_at"))
+    if following is None:
+        target, start = managed_session_host_for_session(session), session.get("last_activity_at")
+    else:
+        request = following.get("loopx_request")
+        target = request.get("host") if isinstance(request, Mapping) else None
+        start = following.get("created_at")
+    return executor_window(turn["loopx_request"].get("host"), target, tuple(_executor_handoffs(session, for_window=True)),
+                           turn.get("completed_at"), start)
 
 
 def _selection_observation(
@@ -1625,45 +1724,63 @@ def _selection_observation(
         choices=request["advancement_choices"], root=root,
     ):
         return None
-    return dict(selection_only=True, journal=_selection_journal(root, request, turn, key),
+    return dict(selection_only=True, journal=_attempt_journal(root, request, turn, key),
                 **_executor_window(session, turn))
+
+
+def superseded_stop(
+    execution: Mapping[str, Any], owner_wake: bool, index: ManagedHistory | None, stopped: Any,
+) -> bool:
+    """New input may reopen an ordinary stop, never an unresolved local effect or provider limit."""
+    hook = execution.get("turn_start_capability_hook_dispatch")
+    if (execution.get("status") != "stopped" or execution.get("result_kind") not in ("wait", "user_action_required")
+            or (isinstance(hook, Mapping) and hook.get("uncertain_local_effects") is True)
+            or _is_quota_exhausted_native(execution)):
+        return False
+    newer = getattr(index, "latest_stop_superseder", None)
+    return owner_wake or (newer is not None and (end := parse_timestamp(stopped)) is not None and end < newer)
+
+
+def selected_choice_attempt(
+    turn: Mapping[str, Any], execution: Mapping[str, Any], revisions: Mapping[str, str],
+) -> tuple[str, str, dict[str, str]] | None:
+    """Locate a selected revision. Admission still verifies ownership and receipts."""
+    choices = turn["loopx_request"].get("advancement_choices")
+    selection = execution.get("agent_selection")
+    if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        return None
+    tid = selection.get("todo_id")
+    if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
+            or not all(isinstance(item, str) for item in choices.values())):
+        return None
+    operation = advancement_operation(turn.get("client_turn_id"), choice_operation(choices))
+    return (tid, operation, choices) if operation else None
 
 
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, index: ManagedHistory | None = None,
-    renewed: set[str] | None = None,
+    renewed: set[str] | None = None, owner_wake: bool = False,
+    user_action_held: set[str] | None = None,
 ) -> set[str]:
     """Only a selected task revision can retain a stop. Chat ordering is irrelevant."""
     from .managed_history import managed_history
 
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
-    for turn in index.earlier_choices(store, actor["session_id"], revisions, []):
+    user_action_tids: set[str] = set()
+    for turn in index.earlier_choices(store, actor["session_id"], revisions):
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:
             continue
-        choices, selection = request.get("advancement_choices"), execution.get("agent_selection")
-        if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        selected = selected_choice_attempt(turn, execution, revisions)
+        if not selected:
             continue
-        tid = selection.get("todo_id")
-        if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
-                or not all(isinstance(item, str) for item in choices.values())):
-            continue
-        base = choice_operation(choices)
+        tid, operation, choices = selected
         owner = retained_choice_owner(store, session, actor, turn)
-        operation = advancement_operation(turn.get("client_turn_id"), base)
-        if not operation or not _owned_execution(owner, turn, operation, choices):
+        if not _owned_execution(owner, turn, operation, choices):
             continue
-        # A newer committed autonomous replan or completed owner input in this
-        # session supersedes stale non-quota choice stops so canonical Quota
-        # remains the single authority for whether the Todo is still runnable.
-        if (
-            index.latest_stop_superseder is not None
-            and not _is_quota_exhausted_native(execution)
-            and (stopped_at := parse_timestamp(turn.get("completed_at"))) is not None
-            and stopped_at < index.latest_stop_superseder
-        ):
+        if superseded_stop(execution, owner_wake, index, turn.get("completed_at")):
             continue
         if (controller is not None and _choice_needs_progress(execution)
                 and _indexed_progress(store, actor, tid, turn, None, controller, index, revision=choices[tid])):
@@ -1676,6 +1793,8 @@ def held_choice_ids(
             proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
             if proof and execution.get("status") == "failed" and (reset := _quota_reset_seconds(execution)):
                 execution = {**execution, "quota_reset_seconds": reset}
+            if execution.get("status") == "stopped" and execution.get("result_kind") == "user_action_required":
+                user_action_tids.add(tid)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
         elif controller is not None and "status" not in execution:
             proof = _selection_observation(controller, session, turn, execution)
@@ -1684,4 +1803,7 @@ def held_choice_ids(
     outcomes = scheduled_turn_followups(guard, stopped, actor=actor)
     if renewed is not None:
         renewed.update(item["resume_todo_id"] for item in outcomes if "resume_todo_id" in item)
-    return {item["exclude_todo_id"] for item in outcomes if "exclude_todo_id" in item}
+    excluded = {item["exclude_todo_id"] for item in outcomes if "exclude_todo_id" in item}
+    if user_action_held is not None:
+        user_action_held.update(excluded & user_action_tids)
+    return excluded

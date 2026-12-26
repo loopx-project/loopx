@@ -10,7 +10,7 @@ import {
   planPrReviewApprovalCloseout,
   selectPrReviewConclusion,
 } from "../../loopx/control_plane/capabilities/pr_review_approval_closeout.ts";
-import {observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_signal_monitor.ts";
 
 const HEAD = "a".repeat(40);
 const OLD = "b".repeat(40);
