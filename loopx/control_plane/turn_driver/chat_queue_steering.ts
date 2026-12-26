@@ -237,6 +237,14 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
     ? "confirmed" : "unresolved"};
 }
 
+function isMutableWebTurn(turn: JsonObject): boolean {
+  return turn.origin === "web" &&
+    turn.has_collaboration_request !== true &&
+    turn.has_external_agent_target !== true &&
+    turn.loopx_execution !== true &&
+    turn.has_acceptance !== true;
+}
+
 /** Pending input changes share the queue consumer's Session/Turn fence.
  * The pending receipt excludes dispatch until transcript/event IO is finished.
  * Retried operation identities describe the same request, even after a claim.
@@ -257,8 +265,7 @@ export function planQueuedChatMutation(input: JsonObject): JsonObject {
       request.action === "cancel" && "message" in request) throw new Error("Invalid queued message");
   const reject = (error_code: string): JsonObject => ({action: "reject", error_code});
   if (session.status === "closed") return reject("session_closed");
-  if (turn.origin !== "web" || turn.has_collaboration_request === true ||
-      turn.has_external_agent_target === true || turn.loopx_execution === true || turn.has_acceptance === true) {
+  if (!isMutableWebTurn(turn)) {
     return reject("queue_mutation_source_unavailable");
   }
   const pending = mutation(turn.mutation);
@@ -317,6 +324,7 @@ export function planQueuedChatReorder(input: JsonObject): JsonObject {
     if (!turn || turn.status !== "queued" || session.active_turn_id === id) {
       return reject("queue_turn_already_started");
     }
+    if (!isMutableWebTurn(turn)) return reject("queue_mutation_source_unavailable");
     if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
     if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
   }

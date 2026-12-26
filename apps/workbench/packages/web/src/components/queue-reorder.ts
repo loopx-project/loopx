@@ -67,31 +67,25 @@ export function useQueueDragReorder({
   const [dropTarget, setDropTarget] = useState<QueueDropIndicator | null>(null);
   const [pendingOrder, setPendingOrder] = useState<string[] | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
-  const latestRef = useRef({ ids, enabled, onReorder });
-  latestRef.current = { ids, enabled, onReorder };
-
-  const idsKey = useMemo(() => ids.join('\0'), [ids]);
-  useEffect(() => {
-    setPendingOrder((current) => {
-      if (!current) return null;
-      const serverIds = idsKey ? idsKey.split('\0') : [];
-      if (current.length === serverIds.length && current.every((id, index) => id === serverIds[index])) {
-        return null;
-      }
-      return current;
-    });
-  }, [idsKey]);
+  const commitSeqRef = useRef(0);
+  const displayedIds = useMemo(
+    () => applyQueueOrder(ids, (id) => id, pendingOrder),
+    [ids, pendingOrder],
+  );
+  const latestRef = useRef({ ids: displayedIds, enabled, onReorder });
+  latestRef.current = { ids: displayedIds, enabled, onReorder };
 
   useEffect(() => () => { cleanupRef.current?.(); }, []);
 
   const commit = (nextIds: string[] | null) => {
     const { enabled: canMove, onReorder: handler } = latestRef.current;
     if (!nextIds || !canMove || !handler) return;
+    const seq = ++commitSeqRef.current;
     setPendingOrder(nextIds);
-    void Promise.resolve(handler(nextIds)).then((ok) => {
-      if (ok === false) setPendingOrder(null);
+    void Promise.resolve(handler(nextIds)).then(() => {
+      if (commitSeqRef.current === seq) setPendingOrder(null);
     }).catch(() => {
-      setPendingOrder(null);
+      if (commitSeqRef.current === seq) setPendingOrder(null);
     });
   };
 

@@ -7503,11 +7503,6 @@ div.file-card:hover { background: var(--surface); }
     height: 36px;
   }
 
-  .queue-grip {
-    width: 24px;
-    min-height: 36px;
-  }
-
   /* Two buttons do not fit beside a title on a phone, so they go on their own line. One button does. */
   .panel-row:not(.single) {
     flex-wrap: wrap;
@@ -7792,6 +7787,17 @@ div.file-card:hover { background: var(--surface); }
 .queue-grip:disabled {
   opacity: 0.35;
   cursor: default;
+}
+
+@media (max-width: 640px) {
+  .queue-grip {
+    width: auto;
+    height: auto;
+    min-width: 32px;
+    min-height: 36px;
+    padding: 6px;
+    margin-left: -6px;
+  }
 }
 
 .queue-badge {

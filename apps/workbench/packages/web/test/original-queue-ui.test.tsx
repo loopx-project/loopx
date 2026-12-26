@@ -323,22 +323,55 @@ test('agy-cli enables live insertion and the split steer menu instead of strict 
   assert.equal(env.posts.filter(post => post.url.includes(`/turns/${activeTurnId}/steer`)).length, 0);
 });
 
-test('an explicit steering:false agy-cli session stays strict FIFO', async ctx => {
+test('an explicit steering:false agy-cli session stays queue-only and hides strict-FIFO when reorderable', async ctx => {
   const env = await mountConversation(ctx, { executor: 'agy-cli', steering: false });
-  // The fallback already enables agy-cli; wait for the resolved explicit false
-  // capability to refine the verdict back to strict queue-only.
+  // Wait for the resolved explicit false capability to disable live steering.
   for (let i = 0; i < 8; i += 1) {
     await env.act(async () => { await env.flush(); });
-    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+    if (env.ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' }).length === 0
+      && env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length === 0) break;
   }
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length, 0);
-  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
+  // Two web queued items are reorderable, so the contradictory "strict FIFO" note is omitted.
+  assert.equal(env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length, 0);
   const textarea = env.ui.root.findByType('textarea');
   await env.act(async () => {
     textarea.props.onChange({ target: { value: 'Strict capability follow-up' } });
   });
   assert.equal(env.ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' }).length, 0);
   assert.equal(env.ui.root.findByProps({ 'data-split-send': 'true' }).props['data-send-mode'], 'queue');
+});
+
+test('non-reorderable steering:false session still shows the strict-FIFO note', async ctx => {
+  const env = await mountConversation(ctx, {
+    executor: 'agy-cli',
+    steering: false,
+    queue: [queueRow('q-1', 'Only queued task', 0)],
+  });
+  for (let i = 0; i < 8; i += 1) {
+    await env.act(async () => { await env.flush(); });
+    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+  }
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
+});
+
+test('mixed non-web origin queue hides drag handles and shows strict-FIFO when steering is disabled', async ctx => {
+  const env = await mountConversation(ctx, {
+    executor: 'agy-cli',
+    steering: false,
+    queue: [
+      queueRow('q-1', 'Web queued task', 0),
+      { ...queueRow('q-2', 'Lark queued task', 0), origin: 'lark', input_mutation_allowed: false },
+    ],
+  });
+  for (let i = 0; i < 8; i += 1) {
+    await env.act(async () => { await env.flush(); });
+    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+  }
+  await env.expandQueue();
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
 });
 
 test('a newly queued composer submission enters the tray immediately and never appears as delivered chat', async ctx => {

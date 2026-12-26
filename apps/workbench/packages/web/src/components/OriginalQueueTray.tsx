@@ -252,10 +252,10 @@ export function OriginalQueueTray({
   const cancelEdit = () => { inputRead.current?.abort(); setEditingId(null); setEditingTurn(null); };
   useEffect(() => () => inputRead.current?.abort(), []);
   const [saving, setSaving] = useState(false);
-  const reorderable = Boolean(!readOnly && onReorder && turns.length > 1 && !editingId);
+  const canReorder = Boolean(!readOnly && onReorder && turns.length > 1 && turns.every((turn) => turn.origin === 'web'));
   const drag = useQueueDragReorder({
     ids: turns.map((turn) => turn.turnId),
-    enabled: reorderable && !busyTurnId && !saving,
+    enabled: canReorder && !editingId && !busyTurnId && !saving,
     onReorder,
   });
   const orderedTurns = applyQueueOrder(turns, (turn) => turn.turnId, drag.pendingOrder);
@@ -326,7 +326,7 @@ export function OriginalQueueTray({
         className={`queue-entry${editing ? ' editing' : ''}${isDragging ? ' dragging' : ''}${dropBefore ? ' drop-before' : ''}${dropAfter ? ' drop-after' : ''}`}
         key={turn.turnId} data-queue-turn={turn.turnId} data-queue-drag-id={turn.turnId}>
         <div className="queue-item" data-queue-item={turn.turnId}>
-          {!readOnly && onReorder && orderedTurns.length > 1 && !editing && (
+          {canReorder && !editing && (
             <button
               type="button"
               className="queue-grip"
@@ -401,7 +401,7 @@ export function OriginalQueueTray({
         </p>}
       </div>;
     })}
-    {activeTurnId && !steeringSupported && !readOnly && <p className="queue-strict-note" data-queue-strict-fifo="true">
+    {activeTurnId && !steeringSupported && !readOnly && !canReorder && <p className="queue-strict-note" data-queue-strict-fifo="true">
       {t('loopx.original.queueStrictFifo')}
     </p>}
     {error && <p role="alert" className="goal-failure original-queue-error">{error}</p>}

@@ -349,7 +349,7 @@ def plan_queued_chat_reorder(
     decoded = _as_object_dict(
         effect_runtime_result("chat.queue.reorder", {
             "session": _session_projection(session),
-            "turns": [_queued_turn_base(turn) for turn in turns],
+            "turns": [{**_queued_turn_base(turn), "has_acceptance": "_acceptance" in turn} for turn in turns],
             "request": request if isinstance(request, dict) else _as_object_dict(request, label="request"),
         }),
         label="chat queued reorder",

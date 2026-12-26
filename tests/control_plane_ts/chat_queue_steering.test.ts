@@ -310,6 +310,35 @@ test("queued chat reorder validates membership, preserves concurrent arrivals, a
     }),
     {action: "reject", error_code: "queue_mutation_in_progress"},
   );
+  // Non-web origins and non-mutable turn flags cannot be reordered by web clients.
+  for (const extra of [
+    {origin: "external"},
+    {origin: "lark"},
+    {origin: "peer"},
+    {origin: "native_loopx"},
+    {has_collaboration_request: true},
+    {has_external_agent_target: true},
+    {loopx_execution: true},
+    {has_acceptance: true},
+  ]) {
+    assert.deepEqual(
+      planQueuedChatReorder({
+        session,
+        turns: [{...turns[0], ...extra}, turns[1]],
+        request: {turn_ids: ["q-2", "q-1"]},
+      }),
+      {action: "reject", error_code: "queue_mutation_source_unavailable"},
+    );
+  }
+  // Concurrent non-web arrival not in request.turn_ids is preserved untouched at the tail.
+  assert.deepEqual(
+    planQueuedChatReorder({
+      session,
+      turns: [turns[0], turns[1], {turn_id: "lark-3", status: "queued", origin: "lark", reservation: null, mutation: null}],
+      request: {turn_ids: ["q-2", "q-1"]},
+    }),
+    {action: "apply", turn_ids: ["q-2", "q-1", "lark-3"]},
+  );
   assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: []}}));
   assert.throws(() => planQueuedChatReorder({session, turns, request: {turn_ids: ["q-1", "q-1"]}}));
 });
