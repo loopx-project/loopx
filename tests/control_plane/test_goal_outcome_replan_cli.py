@@ -19,8 +19,8 @@ GOAL = "goal-acceptance"
 AGENT = "agent-a"
 
 
-def _decision(run, *, turn=None):
-    args = ["quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT]
+def _decision(run, *, turn=None, agent=AGENT):
+    args = ["quota", "should-run", "--goal-id", GOAL, "--agent-id", agent]
     if turn:
         args.extend(["--codex-app", "--turn-instance-id", turn,
             "--codex-app-current-rrule", "FREQ=MINUTELY;INTERVAL=3"])
@@ -40,16 +40,16 @@ def _complete(run, todo_id="todo_export"):
     assert code == 0, result
 
 
-def _record_blocker(project, run, decision, *, turn, source="heartbeat"):
+def _record_blocker(project, run, decision, *, turn, source="heartbeat", agent=AGENT):
     obligation = decision["autonomous_replan_obligation"]["obligation_id"]
     document = project / "blocked-outcome-vision.json"
-    document.write_text(json.dumps({"goal_id": GOAL, "agent_id": AGENT, "state": "vision_patch_proposed",
+    document.write_text(json.dumps({"goal_id": GOAL, "agent_id": agent, "state": "vision_patch_proposed",
         "vision_patch": {"acceptance_summary": "Retain the original tour requirements while its owner evidence is unavailable."},
         "path_delta": {"outcome": "no_change", "prior_assumption": "The introduction could be checked now",
             "observed_reality": "The required owner evidence is pending",
             "retained": ["Original objective and every retained requirement"],
             "evidence_refs": ["owner-review:pending"]}}))
-    code, written = run("refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
+    code, written = run("refresh-state", "--goal-id", GOAL, "--agent-id", agent,
         "--turn-instance-id", turn, "--replan-obligation-id", obligation,
         "--classification", "bounded_replan_progress", "--delivery-batch-scale", "single_surface",
         "--delivery-outcome", "outcome_gap", "--progress-result-class", "blocked",
@@ -60,7 +60,7 @@ def _record_blocker(project, run, decision, *, turn, source="heartbeat"):
     assert ack, written
     assert ack["recorded"] and ack["semantic_delta"]["accepted"], written
     assert "new_concrete_blocker" in ack["semantic_delta"]["satisfying_outcomes"]
-    code, spent = run("quota", "spend-slot", "--goal-id", GOAL, "--agent-id", AGENT,
+    code, spent = run("quota", "spend-slot", "--goal-id", GOAL, "--agent-id", agent,
         "--slots", "1", "--source", source, "--execute",
         "--turn-instance-id", turn, "--replan-obligation-id", obligation)
     assert code == 0, json.dumps(spent, indent=2)
@@ -297,3 +297,80 @@ def test_pr_wait_reviews_unmet_scope_and_resumes_only_on_matching_evidence(accep
     assert not _gaps(resumed) and resumed["normal_delivery_allowed"] is True
     assert resumed["selected_todo"]["todo_id"] == "todo_export"
     assert resumed["selected_todo"]["resume_condition"]["matched_pr_ref"] == "fixture/project#42"
+
+
+def test_handoff_reviews_a_stranded_claim_without_taking_it(acceptance_goal):
+    from loopx.cli_commands.goal_acceptance import render_goal_acceptance
+    from loopx.control_plane.todos.list_readback import list_goal_todos
+    from loopx.control_plane.work_items.recommendation_source_io import load_refresh_planning_source
+    from loopx.status import active_state_todo_fields
+
+    project, document, cli, run = acceptance_goal
+    item = refinement([{"id": "export", "description": "The tour exports"}], "message:tour")
+    item["review"] = [{"id": "export", "conclusion": "uncertain", "note": "Check the export",
+                       "evidence_refs": ["artifact:tour"]}]
+    assert record(project, cli, item, "declare-tour")[0][0] == 0
+    initial = cli("inspect")[1]
+    [original] = initial["goal_acceptance_contract"]["outcome_requirements"]["outcomes"]
+    registry = project.parent / "registry.json"
+    source = json.loads(registry.read_text())
+
+    def roster(*agents):
+        source["goals"][0]["coordination"]["registered_agents"] = list(agents)
+        registry.write_text(json.dumps(source))
+
+    roster("receiver", "peer")
+    document.write_text(json.dumps({"from_agent_id": AGENT, "to_agent_id": "receiver",
+        "outcomes": [{"id": "tour", "revision": original["revision"]}]}))
+    code, moved = cli("handoff", "--document", str(document), "--expected-provider-revision",
+        initial["provider_revision"], "--operation-id", "transfer", "--execute")
+    assert code == 0, moved
+
+    def inspect():
+        code, snapshot = cli("inspect")
+        assert code == 0 and snapshot["provider_revision"] == moved["provider_revision"]
+        return snapshot["goal_acceptance_contract"]["outcome_requirements"], render_goal_acceptance(snapshot)
+
+    observed, rendered = inspect()
+    assert "todo_export remains claimed by agent-a (unregistered)" in rendered
+    [gap] = observed["acceptance_gaps"]
+    assert gap["agent_id"] == "receiver" and gap["requirement_ids"] == ["export"]
+    decision = _decision(run, agent="receiver", turn="stranded")
+    assert _gaps(decision) == [gap]
+    assert decision["autonomous_replan_obligation"]
+    assert not _gaps(_decision(run, agent="peer"))
+    [received] = observed["outcomes"]
+    assert received["work"] == original["work"]
+    assert received["requirements"][0]["agent_review"]["recorded_for_agent_id"] == AGENT
+    assert received["handoff_claims"] == [
+        {"todo_id": "todo_export", "claimed_by": AGENT, "owner_registration_missing": True}]
+    assert not observed["execution_authority_granted"]
+
+    listing = list_goal_todos(registry_path=registry, goal_id=GOAL, agent_id="receiver", role="agent")
+    assert not listing["todos"]
+    assert listing["agent_todos"]["goal_acceptance_contract"]["outcome_requirements"] == observed
+    # A shared registry can still list the departed contributor.
+    runtime = project.parent / "runtime"
+    mirror = project.parent / "mirror.json"
+    stale = {**source["goals"][0], "source_registry": str(registry),
+             "coordination": {"registered_agents": [AGENT, "receiver"]}}
+    mirror.write_text(json.dumps({"registry_role": "global-local", "common_runtime_root": str(runtime), "goals": [stale]}))
+    status = active_state_todo_fields(stale, registry_path=mirror, runtime_root=runtime)
+    planning = load_refresh_planning_source(runtime, GOAL, project / "state.md", registry_path=mirror, require_display=True)
+    for fields in [status, planning.todo_fields]:
+        assert fields["agent_todos"]["goal_acceptance_contract"]["outcome_requirements"] == observed
+
+    _record_blocker(project, run, decision, turn="stranded", agent="receiver")
+    quiet = _decision(run, agent="receiver")
+    assert _gaps(quiet) == [gap] and not quiet.get("autonomous_replan_obligation")
+    assert quiet["normal_delivery_allowed"] is False
+    assert "unregistered" in quiet["recommended_action"] and "wait for agent-a" not in quiet["recommended_action"]
+
+    # Restoring the contributor changes coverage without a Todo or outcome write.
+    roster("receiver", "peer", AGENT)
+    visible, rendered = inspect()
+    assert not visible["acceptance_gaps"] and "(unregistered)" not in rendered
+    restored = _decision(run, agent="receiver")
+    assert not _gaps(restored) and "unregistered" not in restored["recommended_action"]
+    code, readback = run("todo", "list", "--goal-id", GOAL, "--todo-id", "todo_export")
+    assert code == 0 and readback["todo"]["claimed_by"] == AGENT

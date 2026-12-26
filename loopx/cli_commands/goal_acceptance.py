@@ -228,6 +228,10 @@ def render_goal_acceptance(payload: dict[str, Any]) -> str:
         lines.append(f"- outcome {outcome['id']}: {outcome['objective']} ({owner})")
         if original := outcome.get("declaration_owner_agent_id"):
             lines.append(f"  original declaration: {original}")
+        for claim in outcome.get("handoff_claims", []):
+            if claim.get("owner_registration_missing"):
+                lines.append(f"  {claim['todo_id']} remains claimed by {claim['claimed_by']} "
+                             "(unregistered). Outcome transfer leaves the Todo claim unchanged.")
         for requirement in outcome["requirements"]:
             lines.append(f"  - {requirement['id']}: {requirement['description']} [{requirement['status']}]")
             review = requirement.get("agent_review")

@@ -9,6 +9,7 @@ import {decodeOutcomeRecords, encodeOutcomeRecords, OUTCOME_RECORDS_SCHEMA} from
 
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {goalAcceptanceTodoDigest} from "./acceptance_work_basis.ts";
+import {normalizeTodoAgent} from "../coordination/todo_agents.ts";
 import {projectRelations, todoRef} from "../work_items/planning_relations.ts";
 import {evaluateTodoResumeConditions, normalizeTodoResumeWhen, todoResumeDependencyId,
   TODO_RESUME_EVALUATION_REQUEST_SCHEMA_VERSION, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "../todos/resume_condition.ts";
@@ -327,7 +328,7 @@ export function handoffGoalOutcomes(head: JsonObject, goalId: string, goalRef: W
   const transfer = canonicalAuthorityObject(document, "outcome handoff");
   keys(transfer, ["from_agent_id", "to_agent_id", "outcomes"]);
   const from = id(transfer.from_agent_id, "previous Agent"), to = id(transfer.to_agent_id, "receiving Agent");
-  requireValue(Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
+  requireValue(hasOutcomeRoster(registeredAgents)
     && !registeredAgents.includes(from) && registeredAgents.includes(to),
     "handoff requires a retired source and registered receiver in this Goal");
   const selected = new Map<string, number>();
@@ -423,6 +424,10 @@ export function observeOutcomePrWaits(acceptance: JsonObject, items: JsonObject[
   return changed ? {...acceptance, outcome_requirements: observeOutcomeRequirements({...declaration, outcomes}, acceptance)} : acceptance;
 }
 
+function hasOutcomeRoster(agents: unknown): agents is string[] {
+  return Array.isArray(agents) && agents.every(agent => typeof agent === "string");
+}
+
 /** Only the existing acceptance projection supplies check results. A matched
  * description alone is not evidence; work coverage and freshness also matter. */
 export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance: JsonObject, registeredAgents?: unknown): JsonObject | null {
@@ -432,7 +437,7 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
     : lifecycle.state === "active" && state.goal_ref !== null && sameExactGoalRef(lifecycle.goal_ref, state.goal_ref);
   // A receipt replay may lack a roster, and a later Goal lifetime has a different
   // roster. Neither observation can establish that an outcome owner is missing.
-  const roster = current && Array.isArray(registeredAgents) && registeredAgents.every(agent => typeof agent === "string")
+  const roster = current && hasOutcomeRoster(registeredAgents)
     ? new Set(registeredAgents) : null;
   const work = indexCoordinationProjectionTodos(head, goalId).todos;
   const waiting = (row: JsonObject) => waitingForTodoDependency(row, work);
@@ -440,7 +445,16 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
     ...(roster && state.outcomes.some(outcome => !roster.has(outcome.owner_agent_id)) ? {handoff_receivers: [...roster]} : {}),
     outcomes: state.outcomes.map(o => {
       const basis = reviewBasis(o, work);
-      return {...o,
+      // Outcome transfer never transfers the linked Todo. Keep only the
+      // outstanding foreign claims from this complete snapshot, before any
+      // Agent filter. The original declarant need not be today's claimant.
+      const claims = current && o.declaration_owner_agent_id ? o.todo_ids.flatMap(todo_id => {
+        const row = work.get(todo_id);
+        if (row?.status !== "open" || !isAdvancementClass(row.task_class) || !row.claimed_by) return [];
+        const claimed_by = normalizeTodoAgent(row.claimed_by, "todo.claimed_by");
+        return claimed_by === o.owner_agent_id ? [] : [{todo_id, claimed_by}];
+      }) : [];
+      return {...o, ...(claims.length ? {handoff_claims: claims} : {}),
       ...(roster && !roster.has(o.owner_agent_id) ? {owner_registration_missing: true} : {}),
       ...(o.review ? {review: {...o.review, items: o.review.items.map(item => ({...item,
         ...(o.declaration_owner_agent_id ? {recorded_for_agent_id: item.recorded_for_agent_id ?? o.declaration_owner_agent_id} : {}),
@@ -463,7 +477,7 @@ export function projectGoalOutcomes(head: JsonObject, goalId: string, acceptance
           ...(todo && isAdvancementClass(todo.task_class) && (awaiting || todo.status === "blocked" || todo.status === "deferred")
             ? waitEvidence(todo) : {})};
       })}; }),
-    execution_authority_granted: false, goal_completion_assessed: false}, acceptance);
+    execution_authority_granted: false, goal_completion_assessed: false}, acceptance, [], registeredAgents);
 }
 
 /** Structural first-plan readback, not evidence of comprehension or acceptance.
@@ -599,14 +613,23 @@ export function outcomeContextNavigation(head: JsonObject, goalId: string, agent
 /** Re-use after the host observes oracle freshness; raw stored evidence cannot
  * become a current passing result without those observations. No state writes. */
 export function observeOutcomeRequirements(declaration: JsonObject, acceptance: JsonObject,
-  oracleObservations: JsonObject[] = []): JsonObject {
+  oracleObservations: JsonObject[] = [], registeredAgents?: unknown): JsonObject {
   const current = declaration.current_lifetime === true;
   const allCriteria = (acceptance.criteria ?? []) as JsonObject[], tasks = (acceptance.tasks ?? []) as JsonObject[];
   const goalScope = (acceptance.scope as JsonObject | undefined)?.kind === "goal";
   const criteriaForOutcome = (outcomeId: string): JsonObject[] =>
     acceptance.outcome_id === outcomeId || (acceptance.outcome_id === undefined && !goalScope)
       ? allCriteria : [];
-  const outcomes = (declaration.outcomes as (Outcome & {basis_digest?: string; review_basis_current: boolean; work: {todo_id: string; status: string; task_class?: string; waiting_without_successor?: boolean}[]})[]).map(o => ({...o,
+  type ObservedOutcome = Outcome & {
+    basis_digest?: string;
+    review_basis_current: boolean;
+    work: {todo_id: string; status: string; task_class?: string; waiting_without_successor?: boolean}[];
+    handoff_claims?: {todo_id: string; claimed_by: string; owner_registration_missing?: boolean}[];
+  };
+  const outcomes = (declaration.outcomes as ObservedOutcome[]).map(o => ({...o,
+    ...(current && o.handoff_claims && hasOutcomeRoster(registeredAgents) ? {handoff_claims: o.handoff_claims.map(({todo_id, claimed_by}) => ({
+      todo_id, claimed_by, ...(!registeredAgents.includes(claimed_by) ? {owner_registration_missing: true} : {}),
+    }))} : {}),
     requirements: o.requirements.map(r => {
       const criteria = criteriaForOutcome(o.id);
       const criterion = criteria.find(c => c.id === r.id && c.description === r.description);
@@ -627,8 +650,12 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
   }));
   const uncovered = current ? outcomes.flatMap(outcome => {
     const unmet = outcome.requirements.filter(r => !r.planning_satisfied).map(r => r.id);
+    if (!unmet.length) return [];
     const remaining = outcome.work.filter(w => isAdvancementClass(w.task_class) && w.status !== "done" && w.status !== "missing");
-    if (!unmet.length || remaining.some(w => w.status !== "blocked" && w.status !== "deferred" && !w.waiting_without_successor)) return [];
+    const stranded = outcome.handoff_claims?.filter(claim => claim.owner_registration_missing) ?? [];
+    const held = stranded.length ? new Set(stranded.map(claim => claim.todo_id)) : null;
+    if (remaining.some(w => w.status !== "blocked" && w.status !== "deferred"
+      && !w.waiting_without_successor && !held?.has(w.todo_id))) return [];
     // A whole-outcome link does not establish that every unmet requirement
     // shares a Todo's wait. The existing revision-bound ACK records that review.
     const waitingOnLinkedWork = remaining.length > 0;
@@ -636,6 +663,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
       .filter(criterion => outcome.requirements.some(requirement => requirement.id === criterion.id));
     const receipt = acceptance.verification as JsonObject | null | undefined;
     const basis = {outcome_id: outcome.id, basis_digest: outcome.basis_digest ?? null, work: outcome.work,
+      ...(stranded.length ? {handoff_claims: stranded} : {}),
       requirements: outcome.requirements.map(({id, status, planning_satisfied, agent_review}) => ({id, status, planning_satisfied,
         ...(agent_review ? {agent_review: {conclusion: agent_review.conclusion,
           evidence_refs: [...new Set(agent_review.evidence_refs)].sort(), basis_current: agent_review.basis_current}} : {})})),
@@ -645,7 +673,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
             .map(result => ({...result, ...(result.oracle_evidence ? {oracle_evidence: Object.fromEntries(
               Object.entries(result.oracle_evidence as JsonObject).filter(([key]) => key !== "checked_at"))} : {})}))} : null,
         observations: oracleObservations.filter(row => criteria.some(c => c.id === row.criterion_id))} : null};
-    return [{outcome, unmet, basis, waitingOnLinkedWork}];
+    return [{outcome, unmet, basis, waitingOnLinkedWork, stranded}];
   }) : [];
   // One scoped source checkpoint covers the complete uncovered set, including
   // outcomes beyond the three detailed replan triggers. This remains an ACK
@@ -654,11 +682,13 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     canonicalAuthoritySha256(uncovered.filter(row => row.outcome.owner_agent_id === agent)
       .sort((left, right) => left.outcome.id < right.outcome.id ? -1 : left.outcome.id > right.outcome.id ? 1 : 0)
       .map(row => row.basis))]));
-  const gaps = uncovered.map(({outcome, unmet, waitingOnLinkedWork}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
+  const gaps = uncovered.map(({outcome, unmet, waitingOnLinkedWork, stranded}) => ({kind: "goal_outcome_uncovered", source: "goal_acceptance_contract", agent_id: outcome.owner_agent_id,
       outcome_id: outcome.id, requirement_ids: unmet, frontier_revision: revisions.get(outcome.owner_agent_id)!,
-      replan_trigger_summary: waitingOnLinkedWork
-        ? `All remaining advancement work linked to outcome ${outcome.id} is waiting. Check which unmet requirements can proceed independently and record the scope of any necessary wait.`
-        : `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
+      replan_trigger_summary: stranded.length
+        ? `Outcome ${outcome.id} has open work claimed by an unregistered Agent after handoff. Inspect handoff_claims and check what can proceed without taking over a claim.`
+        : waitingOnLinkedWork
+          ? `All remaining advancement work linked to outcome ${outcome.id} is waiting. Check which unmet requirements can proceed independently and record the scope of any necessary wait.`
+          : `Outcome ${outcome.id} still has unmet requirements without active linked work.`,
       acceptance_summary: outcome.objective, vision_todo_ids: [],
       resolution_hint: "Read goal-acceptance inspect; preserve its original objective and cumulative requirements. " +
         "Link concrete existing or successor work with goal-acceptance refine, or record the actual acceptance/owner blocker. " +

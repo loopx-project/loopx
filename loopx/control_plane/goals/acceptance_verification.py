@@ -40,6 +40,7 @@ def observe_goal_acceptance_oracles(
     task_repository: str | None = None,
     delivery_workspace: PayloadView | None = None,
     validation_workspace_path: Path | None = None,
+    registered_agents: list[str] | None = None,
 ) -> Payload:
     """Observe pinned refs supplied by one canonical read, without another read.
 
@@ -72,12 +73,13 @@ def observe_goal_acceptance_oracles(
                 **(versions or {}),
             }
         )
-    if observations:
+    if observations or registered_agents is not None:
         return cast(
             Payload,
             effect_runtime_result(
                 "goal.acceptance.oracle.observe",
-                {"contract": dict(contract), "observations": observations},
+                {"contract": dict(contract), "observations": observations,
+                 **({"registered_agents": registered_agents} if registered_agents is not None else {})},
             ),
         )
     return dict(contract)
@@ -88,6 +90,7 @@ def observe_canonical_goal_acceptance(
     *,
     registry_path: Path | None,
     goal_id: str,
+    source_goal: PayloadView | None = None,
 ) -> Payload | None:
     """Add current host observations to this exact canonical planning read.
 
@@ -96,22 +99,43 @@ def observe_canonical_goal_acceptance(
     """
     acceptance = canonical.get("goal_acceptance_contract")
     oracle_basis = canonical.get("goal_acceptance_oracle_observation_basis")
-    if oracle_basis is None:
-        if acceptance is None:
-            return None
-        return dict(cast(PayloadView, acceptance)) if isinstance(acceptance, Mapping) else cast(Payload, acceptance)
-    if (
+    if oracle_basis is not None and (
         not isinstance(acceptance, Mapping)
         or not isinstance(oracle_basis, Mapping)
         or any(oracle_basis.get(key) != acceptance.get(key) for key in ("revision", "digest"))
         or not isinstance(oracle_basis.get("criteria"), list)
     ):
         raise ValueError("oracle observation basis does not match the canonical acceptance snapshot")
+    if not isinstance(acceptance, Mapping):
+        return cast(Payload | None, acceptance)
+
+    roster = None
+    declaration = acceptance.get("outcome_requirements")
+    if registry_path and isinstance(declaration, Mapping) and any(
+        row.get("handoff_claims") for row in declaration.get("outcomes", [])
+    ):
+        from ...agent_registry import registered_agent_ids_for_goal
+        from ..work_items.recommendation_source_io import load_recommendation_source_goal
+
+        # Use the source Goal, never a mirrored registry or the handoff's
+        # historical participants. An unavailable roster proves no absence.
+        if source_goal is None:
+            registry_path, source_goal = load_recommendation_source_goal(registry_path, goal_id)
+        if source_goal is not None and source_goal.get("id") == goal_id:
+            from .goal_ref_validation import exact_goal_ref
+
+            instance = source_goal.get("goal_instance_id")
+            ref = exact_goal_ref(goal_id, str(instance)) if instance is not None else None
+            if ref == acceptance.get("goal_ref"):
+                roster = registered_agent_ids_for_goal(dict(source_goal))
+    if oracle_basis is None and roster is None:
+        return dict(acceptance)
     return observe_goal_acceptance_oracles(
         registry_path=registry_path,
         goal_id=goal_id,
         contract=acceptance,
-        criteria=cast(list[PayloadView], oracle_basis["criteria"]),
+        criteria=cast(list[PayloadView], oracle_basis["criteria"]) if isinstance(oracle_basis, Mapping) else [],
+        registered_agents=roster,
     )
 
 

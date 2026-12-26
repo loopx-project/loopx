@@ -7,7 +7,8 @@ import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {FileAuthorityStore} from "../../loopx/control_plane/coordination/file_authority_store.ts";
 import {SqliteAuthorityStore} from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
 import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
-import {refineGoalOutcome, projectGoalOutcomes} from "../../loopx/control_plane/goals/outcome_requirements.ts";
+import {observeAcceptanceOracles} from "../../loopx/control_plane/goals/acceptance_oracle.ts";
+import {handoffGoalOutcomes, refineGoalOutcome, projectGoalOutcomes} from "../../loopx/control_plane/goals/outcome_requirements.ts";
 import {refineGoalAcceptanceOutcome, inspectGoalAcceptance} from "../../loopx/control_plane/goals/acceptance_authority.ts";
 import {appendTodoExploreReferences} from "../../loopx/control_plane/todos/work_requirements.ts";
 import {planTodoFieldUpdate, TODO_FIELD_UPDATE_REQUEST_SCHEMA} from "../../loopx/control_plane/todos/field_update.ts";
@@ -147,4 +148,40 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: exact CAS
   assert.deepEqual(await open().loadAuthority(), final);
   const contract = (await inspectGoalAcceptance(open(), goal)).goal_acceptance_contract as JsonObject;
   assert.equal((contract.outcome_requirements as JsonObject).revision, 2);
+});
+
+test("handoff coverage uses the current claimant and roster, preserving other usable work", () => {
+  const base = fixture();
+  const moved = {...base, goal_outcomes: handoffGoalOutcomes(base, goal, null, {
+    from_agent_id: "author", to_agent_id: "receiver", outcomes: [{id: "export", revision: 1}],
+  }, ["receiver", "peer"])};
+  const retained = structuredClone(moved);
+  const project = (head: JsonObject, agents?: string[], checks: JsonObject = {}) =>
+    projectGoalOutcomes(head, goal, checks, agents)!;
+  const gaps = (value: JsonObject) => value.acceptance_gaps as JsonObject[];
+  assert.deepEqual(gaps(project(moved)), [], "historical reads cannot infer non-registration");
+  assert.deepEqual(gaps(project(moved, ["receiver", "author"])), []);
+  assert.deepEqual(gaps(project(base, ["receiver"])), [], "no transfer to this receiver");
+  const stranded = project(moved, ["receiver"]);
+  const [gap] = gaps(stranded);
+  assert.equal(gap.agent_id, "receiver");
+  assert.deepEqual(gap.requirement_ids, ["content"]);
+  assert.deepEqual(gaps(project(moved, ["receiver", "unrelated"])), [gap]);
+  const changeClaim = (claimed_by: string | null) =>
+    withTodos(moved, row => row.todo_id === todoId ? {...row, claimed_by} : row);
+  for (const agent of ["peer", "receiver", null]) {
+    assert.deepEqual(gaps(project(changeClaim(agent), ["receiver", "peer"])), [],
+      "a registered contributor, receiver or unclaimed work prevents a redundant review");
+  }
+  const different = gaps(project(changeClaim("former-peer"), ["receiver"]))[0];
+  assert.notEqual(different.frontier_revision, gap.frontier_revision);
+  const checks = {enabled: true, scope: {kind: "goal"}, outcome_id: "export", status: "accepted",
+    criteria: [{...declaration.requirements[0], oracle: {state: "recorded"}}]};
+  const raw = project(moved, undefined, checks);
+  const observed = observeAcceptanceOracles({contract: {...checks, outcome_requirements: raw},
+    registered_agents: ["receiver"], observations: [{criterion_id: "content", available: false}]});
+  assert.equal(gaps(observed.outcome_requirements as JsonObject).length, 1);
+  assert.deepEqual(gaps(project(moved, ["receiver"], {...checks, criteria: declaration.requirements})), [],
+    "accepted requirements do not need a review even when a claim is stranded");
+  assert.deepEqual(moved, retained);
 });

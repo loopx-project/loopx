@@ -125,7 +125,7 @@ def active_state_todo_fields(
         rollout_events=resume_rollout_events,
     )
     fields = observe_todo_acceptance(base_fields, canonical,
-        registry_path=source_registry, goal_id=goal_id)
+        registry_path=source_registry, goal_id=goal_id, source_goal=admission_goal)
     # Execution guidance must use the same canonical policy as the Todo read,
     # never the historical Markdown frontmatter or a registry default.
     fields["handoff_mode"] = canonical.get("handoff_mode")

@@ -154,10 +154,10 @@ def list_goal_todos(
     payload: dict[str, Any] = result["payload"]
     if full_text and payload.get("full_text") is not True:
         raise ValueError("Complete Todo body delivery is unsupported by this runtime")
-    if include_acceptance and "canonical_acceptance" in result:
+    if include_acceptance:
         from .goal_todo_projection import observe_todo_acceptance
-        payload = observe_todo_acceptance(payload, result["canonical_acceptance"],
-            registry_path=source_registry, goal_id=goal_id)
+        payload = observe_todo_acceptance(payload, result.get("canonical_acceptance", {}),
+            registry_path=source_registry, goal_id=goal_id, source_goal=goal)
     item = payload.get("todo")
     if normalized_todo_id and isinstance(item, dict) and item.get("role") == "agent":
         from ..work_items.replan_context_codec import read_todo_stride_meta_goal
