@@ -2251,6 +2251,31 @@ test('Slice 2: Watch MetricCard delta suppression, integer TrendChart ticks, and
   assert.equal(deltaEl.children.join(''), '5 -> 3 (-2)');
   assert.equal(deltaEl.props['data-improved'], true);
   assert.equal(neutralRendered.root.findByProps({ className: 'gs-chart-svg' }).props['data-tone'], 'neutral');
+
+  // Same-cycle reflection improvement must NOT override a live regression on /metric/history,
+  // while a TrendChart bound to /metric/watchHistory keeps the reflection window's positive verdict.
+  const splitWatchSpec = spec([
+    { id: 'root', type: 'Stack', children: ['m', 'tCurrent', 'tWatch'] },
+    { id: 'm', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), unit: bind('/metric/unit'), target: bind('/metric/target'), direction: bind('/metric/direction'), freshness: bind('/metric/freshness'), sparkline: bind('/metric/history') },
+    { id: 'tCurrent', type: 'TrendChart', title: 'Live latency history', points: bind('/metric/history'), target: bind('/metric/target'), unit: bind('/metric/unit'), direction: bind('/metric/direction'), freshness: bind('/metric/freshness') },
+    { id: 'tWatch', type: 'TrendChart', title: 'Reflection window', points: bind('/metric/watchHistory'), target: bind('/metric/target'), unit: bind('/metric/unit'), direction: bind('/metric/direction'), freshness: bind('/metric/freshness') },
+  ]);
+  const splitData: GoalSurfaceDocument['dataModel'] = {
+    ...dataModel({
+      label: 'Latency', current: 120, unit: 'ms', target: 80, direction: 'lower_is_better',
+      freshness: 'fresh', history: [42, 120],
+      watchHistory: [186, 42],
+      watch: { cycleId: 'cyc-live', beforeValue: 186, afterValue: 42, verdict: 'improved', freshness: 'fresh' },
+    }),
+    loop: { id: 'l1', template: 'custom', autonomyMode: 'propose', state: 'watching', cycleId: 'cyc-live', cycleStage: 'reflecting' },
+  };
+  const splitRendered = await render(canvas({ surface: splitWatchSpec, ctx: context(splitData), fallback: null }));
+  const splitSpark = splitRendered.root.findByProps({ className: 'gs-spark' });
+  assert.equal(splitSpark.props['data-tone'], 'danger', 'MetricCard sparkline on /metric/history marks regression as danger');
+  const splitCharts = splitRendered.root.findAllByProps({ className: 'gs-chart-svg' });
+  assert.equal(splitCharts.length, 2);
+  assert.equal(splitCharts[0].props['data-tone'], 'danger', 'TrendChart on /metric/history must not be overridden by reflection improved verdict');
+  assert.equal(splitCharts[1].props['data-tone'], 'positive', 'TrendChart on /metric/watchHistory preserves reflection improved verdict');
 });
 
 test('since-last-view stays quiet on first visit or unchanged state, surfaces concrete diffs, and recedes on mark-read', async context => {

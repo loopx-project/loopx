@@ -320,11 +320,12 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
   const difference = change
     ? (change < 0 ? '↓ ' : '↑ ') + formatNumber(Math.abs(change), { style: 'percent', maximumFractionDigits: 1 })
     : formattedDelta?.text ?? null;
+  const sparkBind = isA2UIBinding(component.sparkline) ? component.sparkline.$bind : undefined;
   const trendTone = metricTrendTone({
     points: spark,
     direction,
     target,
-    watchVerdict: ownsWatch ? watch?.verdict : null,
+    watchVerdict: ownsWatch && (sparkBind === undefined || sparkBind === '/metric/watchHistory') ? watch?.verdict : null,
   });
   const observedAt = moment(resolve(component.observedAt));
   const note = text(resolve(component.note));
@@ -372,11 +373,14 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
   const target = numeric(resolve(component.target));
   const direction = oneOf(resolve(component.direction), DIRECTIONS);
   // A layout cannot upgrade an unavailable owner; literal series have no metric owner.
-  const source = isA2UIBinding(component.points) ? component.points.$bind.match(/^(.*)\/[^/]+$/)?.[1] : undefined;
+  const pointsBind = isA2UIBinding(component.points) ? component.points.$bind : undefined;
+  const source = pointsBind?.match(/^(.*)\/[^/]+$/)?.[1];
   const owned = source !== undefined ? oneOf(resolveBinding(bind(`${source}/freshness`), ctx.data), FRESHNESS) : null;
   const state = owned === 'unavailable' ? owned : oneOf(resolve(component.freshness), FRESHNESS) ?? owned ?? historyTailState(points, null);
   const note = text(resolve(component.note));
-  const watch = source === '/metric' ? ctx.data.metric?.watch : null;
+  // Only a series explicitly bound to the reflection window (/metric/watchHistory) represents
+  // the reflection verdict; /metric/history is live current history and must follow its own points.
+  const watch = pointsBind === '/metric/watchHistory' ? ctx.data.metric?.watch : null;
   const ownsWatch = Boolean(watch && watch.cycleId === ctx.data.loop?.cycleId && watch.freshness === 'fresh' && state === 'fresh');
   const tone = metricTrendTone({
     points,
