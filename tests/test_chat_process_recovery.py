@@ -656,3 +656,83 @@ def test_ts_effect_lock_blocks_python_execution_and_recovery(tmp_path: Path) -> 
             assert after is not None and after["status"] == "queued"
     finally:
         runtime.close()
+
+
+def test_try_execution_file_lock_propagates_body_timeout_and_releases_on_contention(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Body LockAcquireTimeoutError must propagate untouched (no double-yield) and release locks."""
+    from loopx.chat import runtime as chat_runtime_mod
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    lock_path = tmp_path / "turn.lock"
+
+    # 1) Exception raised inside the with-body propagates as the exact exception and releases locks.
+    body_err = LockAcquireTimeoutError(
+        incident={"holder": {"pid": 12345}},
+        incident_recorded=False,
+        incident_channel="test",
+    )
+    with pytest.raises(LockAcquireTimeoutError) as exc_info:
+        with chat_runtime_mod._try_execution_file_lock(
+            lock_path,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ) as ownership:
+            assert ownership is not None
+            raise body_err
+    assert exc_info.value is body_err
+
+    # Locks were released cleanly: a subsequent acquire succeeds immediately.
+    with chat_runtime_mod._try_execution_file_lock(
+        lock_path,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ) as ownership:
+        assert ownership is not None
+
+    # 2) Contention on the outer marker lock yields None cleanly.
+    from loopx.file_lock import LockAcquisitionPolicy, exclusive_mutation_file_lock
+
+    with exclusive_mutation_file_lock(
+        lock_path,
+        policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+        timeout_seconds=0.0,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ):
+        with chat_runtime_mod._try_execution_file_lock(
+            lock_path,
+            agent_id="loopx-chat",
+            operation="execute_chat_turn",
+        ) as ownership:
+            assert ownership is None
+
+    # 3) Contention on the inner kernel lock yields None AND releases the outer marker lock.
+    @contextmanager
+    def busy_kernel_lock(*_args, **_kwargs):
+        raise LockAcquireTimeoutError(
+            incident={"holder": {"pid": 99999}},
+            incident_recorded=False,
+            incident_channel="test",
+        )
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_runtime_mod, "try_exclusive_file_lock", busy_kernel_lock)
+    with chat_runtime_mod._try_execution_file_lock(
+        lock_path,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ) as ownership:
+        assert ownership is None
+
+    # Verify outer marker lock is NOT held after inner acquisition failed.
+    with exclusive_mutation_file_lock(
+        lock_path,
+        policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+        timeout_seconds=0.0,
+        agent_id="loopx-chat",
+        operation="execute_chat_turn",
+    ):
+        pass

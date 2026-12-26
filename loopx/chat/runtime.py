@@ -269,23 +269,37 @@ def _try_execution_file_lock(
     operation: str | None = None,
 ) -> Iterator[Path | None]:
     """Acquire ``.ts-effect.lock`` before kernel ``.lock`` to match TS execution locking."""
+    stack = ExitStack()
     try:
-        with exclusive_mutation_file_lock(
-            path,
-            policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
-            timeout_seconds=0.0,
-            agent_id=agent_id,
-            operation=operation,
-        ):
-            with try_exclusive_file_lock(
+        stack.enter_context(
+            exclusive_mutation_file_lock(
+                path,
+                policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+                timeout_seconds=0.0,
+                agent_id=agent_id,
+                operation=operation,
+            )
+        )
+        ownership = stack.enter_context(
+            try_exclusive_file_lock(
                 path,
                 preserve_holder=preserve_holder,
                 agent_id=agent_id,
                 operation=operation,
-            ) as ownership:
-                yield ownership
+            )
+        )
     except LockAcquireTimeoutError:
+        stack.close()
+        acquired = False
+    else:
+        acquired = True
+    if not acquired:
         yield None
+        return
+    try:
+        yield ownership
+    finally:
+        stack.close()
 
 
 class ChatRuntimeController(ChatSessionLifecycleMixin):

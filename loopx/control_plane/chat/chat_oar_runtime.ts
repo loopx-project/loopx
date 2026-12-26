@@ -1208,13 +1208,17 @@ export class TsChatOarRuntime {
       bound.activeUpstreamTurnId = upstreamTurnId;
 
       // Record upstream_turn_id even if interrupt won the race (never revives interrupting).
-      await updateTurn({
-        runtime_root: this.runtimeRoot,
-        session_id: sessionId,
-        turn_id: turnId,
-        expected_statuses: ["starting", "running", "interrupting"],
-        changes: { upstream_turn_id: upstreamTurnId },
-      });
+      await this.persistUpstreamTurnId(sessionId, turnId, upstreamTurnId);
+
+      // Re-check cancellation/claim after updateTurn before emitting or dispatching upstream.
+      if (await executionEnded()) {
+        if (bound.activeTurnId === turnId && bound.unconfirmedTurnId === null) {
+          bound.activeTurnId = null;
+          bound.activeUpstreamTurnId = null;
+        }
+        await buffer.close();
+        return await this.loadTurnRecord(sessionId, turnId);
+      }
 
       const activeBuffer = buffer;
       let emitChain: Promise<void> = Promise.resolve();
@@ -2369,5 +2373,19 @@ export class TsChatOarRuntime {
       turn_id: turnId,
     });
     return isRecord(res.turn) ? res.turn : null;
+  }
+
+  private async persistUpstreamTurnId(
+    sessionId: string,
+    turnId: string,
+    upstreamTurnId: string,
+  ): Promise<void> {
+    await updateTurn({
+      runtime_root: this.runtimeRoot,
+      session_id: sessionId,
+      turn_id: turnId,
+      expected_statuses: ["starting", "running", "interrupting"],
+      changes: { upstream_turn_id: upstreamTurnId },
+    });
   }
 }

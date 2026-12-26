@@ -1318,3 +1318,109 @@ test("review regressions P0/P1/P2: lock inode/fail-closed, recovery lock_id/pid,
     assert.equal(uwRes.unfinished_work, undefined);
   });
 });
+
+test("interruptTurn during updateTurn before sendPrompt succeeds with zero upstream dispatch", async () => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const hub = new OarSessionHub();
+    const runtime = new TsChatOarRuntime({
+      runtimeRoot: root,
+      hub,
+      eventFlushIntervalMs: 10,
+      metadataCheckpointIntervalMs: 25,
+    });
+    try {
+      const sObj = await createManagedSession(root, workDir, {
+        session_id: "sess-update-turn-race",
+      });
+      const sessionId = String(sObj.session_id);
+      const bound = await runtime.openOrResumeSession(sessionId, {
+        runtimeId: "scripted",
+        cwd: workDir,
+        scriptedTurns: [{ text: "must not dispatch" }],
+      });
+
+      let sendPromptCalls = 0;
+      const origSend = hub.sendPrompt.bind(hub);
+      hub.sendPrompt = async (params, onEvent) => {
+        sendPromptCalls += 1;
+        return await origSend(params, onEvent);
+      };
+
+      const abortOutcomes: unknown[] = [];
+      const origAbort = hub.abortTurn.bind(hub);
+      hub.abortTurn = async (sessionKey, expectedTurnId) => {
+        const res = await origAbort(sessionKey, expectedTurnId);
+        abortOutcomes.push(res.outcome);
+        return res;
+      };
+
+      let enteredUpdate!: () => void;
+      let releaseUpdate!: () => void;
+      const updateEnteredP = new Promise<void>((r) => { enteredUpdate = r; });
+      const updateGateP = new Promise<void>((r) => { releaseUpdate = r; });
+
+      const runtimeInternal = runtime as unknown as {
+        persistUpstreamTurnId: (
+          sessionId: string,
+          turnId: string,
+          upstreamTurnId: string,
+        ) => Promise<void>;
+      };
+      const origPersist = runtimeInternal.persistUpstreamTurnId.bind(runtime);
+      runtimeInternal.persistUpstreamTurnId = async (sid, tid, upstreamId) => {
+        enteredUpdate();
+        await updateGateP;
+        await origPersist(sid, tid, upstreamId);
+      };
+
+      const sub = await runtime.submitTurn(sessionId, {
+        clientTurnId: "ct-update-race",
+        message: "Cancel while recording upstream_turn_id",
+        openOptions: {
+          runtimeId: "scripted",
+          cwd: workDir,
+          scriptedTurns: [{ text: "must not dispatch" }],
+        },
+      });
+      const turnId = String(sub.turn.turn_id);
+      await updateEnteredP;
+
+      // Bound turn ids are set, but hub has not received sendPrompt yet (no_active_turn).
+      assert.equal(bound.activeTurnId, turnId);
+      assert.ok(bound.activeUpstreamTurnId);
+
+      const intPromise = runtime.interruptTurn(sessionId, turnId, { timeoutMs: 2000 });
+      for (let i = 0; i < 100; i += 1) {
+        const cur = (await loadTurn({ runtime_root: root, session_id: sessionId, turn_id: turnId })).turn as JsonObject;
+        if (cur?.status === "interrupting" && abortOutcomes.length > 0) break;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(abortOutcomes.length, 1);
+      assert.equal((abortOutcomes[0] as JsonObject).code, "no_active_turn");
+
+      // Release updateTurn; runtime must re-check cancellation and skip sendPrompt.
+      releaseUpdate();
+      const intResult = await intPromise;
+      const execResult = await sub.completion;
+
+      assert.equal(intResult.status, "interrupted");
+      assert.ok(execResult?.status === "interrupting" || execResult?.status === "interrupted");
+      assert.equal(sendPromptCalls, 0);
+      assert.equal(bound.activeTurnId, null);
+      assert.equal(bound.activeUpstreamTurnId, null);
+
+      const reloadedSession = (await loadSession({ runtime_root: root, session_id: sessionId })).session as JsonObject;
+      assert.equal(reloadedSession.active_turn_id, null);
+      const reloadedTurn = (await loadTurn({ runtime_root: root, session_id: sessionId, turn_id: turnId })).turn as JsonObject;
+      assert.equal(reloadedTurn.status, "interrupted");
+      assert.ok(reloadedTurn.upstream_turn_id);
+
+      const turnEvents = await eventsAfter(chatStorePaths(root), sessionId, turnId, null);
+      assert.equal(turnEvents.some((e) => e.kind === "turn.started"), false);
+      assert.equal(turnEvents.some((e) => e.kind === "turn.interrupted"), true);
+    } finally {
+      await runtime.close().catch(() => {});
+      await hub.disposeAll().catch(() => {});
+    }
+  });
+});
