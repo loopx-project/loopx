@@ -15,16 +15,21 @@ from loopx.hosts.claude_goal_mode.statusline import goal_status
 from loopx.hosts.claude_goal_mode.hooks import goal_policy
 from loopx.control_plane.host_adapter_settlement import HostTodoSettlementRequest, _prepare
 from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_context_machine_configuration import configure
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _initialize_fixture_authority, _spend_run_count, _write_fixture,
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "machine-guard-ctx-rt-"):
+        yield
+
+
 @pytest.fixture(params=["off", "on"])
 def machine(request, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     monkeypatch.delenv("LOOPX_EXECUTION_MODE", raising=False)
     monkeypatch.setenv("CODEX_THREAD_ID", "machine-guard-fixture")

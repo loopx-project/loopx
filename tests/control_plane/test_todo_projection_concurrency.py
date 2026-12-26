@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
@@ -17,9 +17,14 @@ from loopx.control_plane.todos import provider_projection
 REPO = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "todo-proj-conc-rt-"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def canonical_projection(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def canonical_projection(tmp_path, request):
     runtime, state, registry = (
         tmp_path / "runtime",
         tmp_path / "state.md",
