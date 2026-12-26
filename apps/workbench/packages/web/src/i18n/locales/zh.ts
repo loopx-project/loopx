@@ -4335,6 +4335,8 @@ export const zh = {
   'loopx.newChat.workspaceLabel': '工作目录',
   'loopx.newChat.agentLabel': '选择 Agent',
   'loopx.newChat.registered': '已登记',
+  'loopx.newChat.notRegisteredShort': '未登记',
+  'loopx.newChat.noRegisteredAgent': '当前 Agent 均未登记到此 Goal，请先在 Goal 详情中登记。',
   'loopx.newChat.promptLabel': '首条消息（可选）',
   'loopx.newChat.promptPlaceholder': '留空将直接打开该 Goal 下的空白对话',
   'loopx.newChat.submit': '新建对话',
