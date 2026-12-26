@@ -176,6 +176,22 @@ def record_native_claim_source(
         _write_native_claim_source(root, session or active_session, digest)
 
 
+def initialize_bound_codex_context_session(directory: str, *, session: str) -> None:
+    """Seed an empty session journal for a registry-bound Codex App thread.
+
+    Codex App SSH threads run their first guard before a native SessionStart
+    hook can create the journal. The caller must verify the thread binding
+    first; an existing journal is never replaced.
+    """
+    if not session or not private_capture_supported():
+        return
+    with _locked(directory) as root:
+        if _state(root):
+            return
+        _save(root, {"session_id": session, "context_epoch": uuid.uuid4().hex,
+                     "cwd": str(Path.cwd())})
+
+
 def _original_native_claim_source(
     root: Path, session: str, digest: object, *, bind_unattached: bool = False,
 ) -> dict[str, Any] | None:

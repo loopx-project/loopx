@@ -399,7 +399,8 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
                                  capture_directory: Path, capture_id: str, decision_identity: tuple[str, str],
                                  progressive_enabled: bool, reader_argv: list[str] | None,
                                  captured_file_host: str | None = None,
-                                 max_page_output_bytes: int | None = None) -> dict[str, Any]:
+                                 max_page_output_bytes: int | None = None,
+                                 registry_path: Path | None = None) -> dict[str, Any]:
     """Prepare one already-decided native view; callers retain receipt failures."""
     from .quota_request import quota_detail_sections_from_args
     from ..control_plane.turn_driver.codex_context import (
@@ -426,6 +427,30 @@ def project_native_quota_context(payload: dict[str, Any], args: argparse.Namespa
                 root=getattr(args, "codex_context_root", None), create=True)
         except NativeContextSessionUnavailable:
             pass
+    if (
+        directory is not None
+        and registry_path is not None
+        and getattr(args, "begin_turn", False)
+        and all(decision_identity)
+        and native_context_activation(args).get("scenario") == "codex_app_ssh_goal"
+    ):
+        session = os.environ.get("CODEX_THREAD_ID")
+        if isinstance(session, str) and session:
+            from ..thread_agent_binding import resolve_registry_thread_agent_binding
+            from ..control_plane.turn_driver.codex_context import (
+                initialize_bound_codex_context_session,
+            )
+
+            try:
+                binding = resolve_registry_thread_agent_binding(
+                    registry_path=registry_path, host_surface="codex-app", thread_id=session,
+                )
+            except (OSError, ValueError):
+                binding = {}
+            if (binding.get("status"), binding.get("goal_id"), binding.get("agent_id")) == (
+                "bound", decision_identity[0], decision_identity[1],
+            ):
+                initialize_bound_codex_context_session(directory, session=session)
     detail_sections = quota_detail_sections_from_args(args)
     decision_ref = (
         _saved_decision_reference(capture_directory, expected_sha256=capture_id)
