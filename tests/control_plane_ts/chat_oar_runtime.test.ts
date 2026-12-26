@@ -434,7 +434,8 @@ test("TsChatOarRuntime: full streaming turn, activity steps, usage restore on Tu
       // Status & healthcheck & closeSession.
       const status = await runtime.getSessionOarStatus(sessionId);
       assert.ok(status);
-      assert.equal((status.status as JsonObject).kind, "idle");
+      assert.equal(status.kind, "idle");
+      assert.equal("session_key" in status, false);
       assert.equal(await runtime.healthcheckSession(sessionId), true);
       assert.equal(await runtime.closeSession(sessionId), true);
       assert.equal(await runtime.getSessionOarStatus(sessionId), null);
