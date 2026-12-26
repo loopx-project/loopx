@@ -51,7 +51,7 @@ def _reviewed_work(
     from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
     from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
     from .managed_retry import completed_native_execution
-    from .steward_commands import native_goal_source
+    from .project_context import native_goal_source
 
     request = turn["loopx_request"]
     execution = completed_native_execution(turn)
@@ -119,14 +119,19 @@ def _reviewed_work(
     )
 
 
+def _indexed_turn(store: Any, sid: str, ref: Mapping[str, Any]) -> tuple[dict[str, Any], datetime]:
+    """The history index locates a receipt. Recheck the original attempt before using it."""
+    row = store.load_turn(sid, ref["id"])
+    completed = parse_timestamp(row["completed_at"])
+    if (not completed or completed < ref["start"] or parse_timestamp(row["created_at"]) != ref["start"]
+            or row["turn_id"] != ref["id"] or row["client_turn_id"] != ref["client"]):
+        raise ValueError("managed turn history changed during review")
+    return row, completed
+
+
 def _reviewed_targets(store: Any, controller: Any, actor: dict[str, Any],
                       review: Mapping[str, Any], todo: str) -> tuple[set[str], datetime] | None:
-    # The discovery index only locates the original review.
-    row = store.load_turn(actor["session_id"], review["id"])
-    completed = parse_timestamp(row["completed_at"])
-    if (not completed or completed < review["start"] or parse_timestamp(row["created_at"]) != review["start"]
-            or row["turn_id"] != review["id"]):
-        return None
+    row, completed = _indexed_turn(store, actor["session_id"], review)
     targets = _reviewed_work(controller, actor, row, target=todo)
     return (targets, completed) if targets else None
 
@@ -149,44 +154,9 @@ def reviewed_after_wait(
         return False
 
 
-def _verified_legacy_end(store: Any, controller: Any, actor: dict[str, Any], turn: dict[str, Any],
-               todo: str, revision: str, index: ManagedHistory) -> bool:
-    """Require the existing controller's entire history, including any recovered final receipt."""
-    from .managed_goal_continuation import _next_advancement
-    from .managed_retry import _owned_execution, choice_operation, completed_native_execution
-
-    choices = turn["loopx_request"].get("advancement_choices")
-    if choices is not None and (not isinstance(choices, dict) or choices.get(todo) != revision):
-        return False
-    base = choice_operation(choices) if choices else revision
-    if not _owned_execution(actor, turn, base + _legacy_last(), choices, todo_id=None if choices else todo):
-        return False
-    matched = False
-
-    def retained(_operation: str, original: Mapping[str, Any], exhausted: bool, recovery: Mapping[str, Any] | None) -> None:
-        nonlocal matched
-        result = recovery or completed_native_execution(original) or {}
-        matched = (exhausted and original["turn_id"] == turn["turn_id"]
-                   and result["receipt"]["lineage"]["todo_id"] == todo)
-
-    _next_advancement(
-        store, actor, base=base, todo_ids=set(choices) if choices else {todo}, controller=controller,
-        choices=choices, on_retained=retained, max_turns=_LEGACY_LENGTH, decision_for=lambda *_: None, index=index,
-    )
-    return matched
-
-
 def _legacy_successor(revision: str) -> str:
     # At most one successor per exhausted segment, even across multiple replans.
     return "advancement." + hashlib.sha256((revision + ".reviewed").encode()).hexdigest()[:40]
-
-
-def _last_slot(ref: Mapping[str, Any]) -> bool:
-    from .steward_monitor_turns import is_advancement_attempt_suffix
-
-    client = str(ref["client"])
-    _, marker, suffix = client.partition(_legacy_last())
-    return bool(marker) and is_advancement_attempt_suffix(suffix)
 
 
 def persisted_revisions(
@@ -207,14 +177,7 @@ def persisted_revisions(
         index = managed_history(store, sid, revisions)
     plans: dict[str, tuple[set[str], datetime]] = {}
 
-    def confirmed(todo: str, revision: str, started: datetime) -> bool:
-        last = index.last.get((todo, revision))
-        if not last or not _last_slot(last):
-            return False
-        limit = store.load_turn(sid, last["id"])
-        ended = parse_timestamp(limit["completed_at"])
-        if not ended:
-            return False
+    def reviewed_between(todo: str, ended: datetime, started: datetime) -> bool:
         for replan in reversed(index.replans):
             if replan["start"] <= ended:
                 break
@@ -228,8 +191,38 @@ def persisted_revisions(
                 plans[key] = plan
             targets, completed = plans[key]
             if todo in targets and completed < started:
-                return _verified_legacy_end(store, controller, actor, limit, todo, revision, index)
+                return True
         return False
+
+    def confirmed(todo: str, revision: str, started: datetime) -> bool:
+        from .managed_goal_continuation import _next_advancement
+        from .managed_retry import _owned_execution, choice_operation, completed_native_execution
+
+        last = index.last.get((todo, revision))
+        if not last:
+            return False
+        turn, ended = _indexed_turn(store, sid, last)
+        choices = turn["loopx_request"].get("advancement_choices")
+        if choices is not None and (not isinstance(choices, dict) or choices.get(todo) != revision):
+            return False
+        base = choice_operation(choices) if choices else revision
+        if not _owned_execution(actor, turn, base + _legacy_last(), choices, todo_id=None if choices else todo):
+            return False
+        if not reviewed_between(todo, ended, started):
+            return False
+        matched = False
+
+        def retained(_operation: str, original: Mapping[str, Any], exhausted: bool, recovery: Mapping[str, Any] | None) -> None:
+            nonlocal matched
+            result = recovery or completed_native_execution(original) or {}
+            matched = (exhausted and original["turn_id"] == turn["turn_id"]
+                       and result["receipt"]["lineage"]["todo_id"] == todo)
+
+        _next_advancement(
+            store, actor, base=base, todo_ids=set(choices) if choices else {todo}, controller=controller,
+            choices=choices, on_retained=retained, max_turns=_LEGACY_LENGTH, decision_for=lambda *_: None, index=index,
+        )
+        return matched
 
     result = {}
     for todo, revision in revisions.items():
