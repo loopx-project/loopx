@@ -49,7 +49,11 @@ class ChatTurnCompletionMixin:
         """Private provider facts, outside public Turn/event projections."""
         from ..control_plane.collaboration.source_chat_observation import _opaque_id, _read_json
 
-        return _read_json(self._session_dir(session_id) / "native-results" / f"{_opaque_id(turn_id, field='turn_id')}.json")
+        session = self._session_dir(session_id)
+        path = session / "native-results" / f"{_opaque_id(turn_id, field='turn_id')}.json"
+        if session.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+            return {}
+        return _read_json(path)
 
     def retain_native_result(
         self, session_id: str, turn_id: str, result: dict[str, Any], *, completed_turn: dict[str, Any] | None = None,

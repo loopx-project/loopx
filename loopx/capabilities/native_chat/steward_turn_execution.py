@@ -955,12 +955,26 @@ def execute_steward_turn(
                         )
                     if initial.get("attachments"):
                         options["attachments"] = initial["attachments"]
-                if (managed_todo_execution and isinstance(native_request, NativeFoldRequest)
-                        and isinstance(adapter, CodexAppServerAdapter)
-                        and not adapter.uses_oar_backend and original_thread == adapter.upstream_thread_id):
+                direct_codex = (isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend
+                                and original_thread == adapter.upstream_thread_id)
+                if managed_todo_execution and isinstance(native_request, NativeFoldRequest) and direct_codex:
                     from .codex_task_fold import prepare_codex_task_fold
 
                     prompt, options["on_task_completed"] = prepare_codex_task_fold(adapter.session, native_request, prompt)
+                elif (managed_native and dispatch_governance and direct_codex and original_thread
+                      and turn.get("_automatic_continuation") is True and not intake and not bypass):
+                    # Private invocation identity only. Core owns the result and decides whether it can resume.
+                    def retain_review(upstream: str, _usage: object) -> None:
+                        try:
+                            host.store.retain_native_result(session_id, turn_id, {
+                                "session_id": session_id, "turn_id": turn_id, "upstream_turn_id": upstream,
+                                "upstream_thread_id": original_thread, "turn_key": native_request.get("turn_key"),
+                            })
+                        except (OSError, RuntimeError, ValueError):
+                            # Missing proof must block recovery, never discard an in-hand response.
+                            return
+
+                    options["on_task_completed"] = retain_review
                 response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy, **options))
                 if initial:
                     host.store.mark_initial_input_consumed(session_id, turn_id)
