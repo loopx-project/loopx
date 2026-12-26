@@ -642,7 +642,7 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("obstruction", [False, True])
+@pytest.mark.parametrize("obstruction", ["missing", "empty", "occupied"])
 def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
     steward, tmp_path, monkeypatch, provider, obstruction,
 ):
@@ -701,8 +701,9 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
         assert _legacy_branch_matches(service, request, repo, ref, head)
         assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
-    if obstruction:
+    if obstruction != "missing":
         checkout.mkdir()
+    if obstruction == "occupied":
         foreign = checkout / "unfinished"
         foreign.write_text("keep")
         # Neither a caller-selected directory nor a busy fallback may be used.
@@ -723,7 +724,7 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
     monkeypatch.setattr(continuation, "advance_idle_session", check_only)
     pump_managed_session_monitors(runtime)
     current = store.load_session(sid)
-    if obstruction:
+    if obstruction == "occupied":
         assert list(checkout.iterdir()) == [foreign] and foreign.read_text() == "keep"
         # A closed window still belongs to this Session after the checkout moves.
         active = service._request(sid, agent, "preview")["actor"]

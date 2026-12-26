@@ -61,6 +61,7 @@ export interface StewardBoardProps {
   onOpenStewardNotify?: () => void;
   workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   onClose: () => void;
+  onLaneChange?: (lane: 'all' | StewardBoardLaneId) => void;
   onRefresh: () => void;
   onChanged: () => void;
   onOpenEntity?: (target: EntityTarget) => void;
@@ -111,6 +112,7 @@ export function StewardBoard({
   onOpenStewardNotify,
   workerReview,
   onClose,
+  onLaneChange,
   onRefresh,
   onChanged,
   onOpenEntity,
@@ -183,6 +185,7 @@ export function StewardBoard({
 
   const selectFilter = (target: BoardFilter) => {
     setActiveFilter(target);
+    onLaneChange?.(target);
     bodyRef.current?.scrollTo?.({ top: 0, behavior: 'auto' });
   };
 

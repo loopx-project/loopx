@@ -20,12 +20,20 @@ const requirements = (obligation, admitted = true) => projectReplanSemantics({
 const {base_facts} = JSON.parse(readFileSync(
   new URL("../../tests/control_plane_ts/fixtures/quota_run_decision.json", import.meta.url), "utf8"));
 const routes = [];
-for (const [name, triggers, separate, exhausted, expected] of [
-  ["ordinary", [], false, false, "normal_run"],
-  ["cadence", [due], false, false, "normal_run"],
-  ["separate", [due], true, false, "autonomous_replan_required"],
-  ["mixed", [due, stall], false, false, "autonomous_replan_required"],
-  ["exhausted", [due], false, true, "throttled_skip"],
+const selected = {native_validation_scope: "selected_todo", completion_validation_required: true};
+const launch = {bound: todo, phase: "open", receipt_action: "turn_run_once", receipt_delivery: true,
+  receipt_replan_obligation_id: point.obligation_id};
+for (const [name, triggers, facts, exhausted, expected] of [
+  ["ordinary", [], {}, false, "normal_run"],
+  ["cadence", [due], {}, false, "normal_run"],
+  ["selected", [due], selected, false, "normal_run"],
+  ["launch", [due], {...selected, ...launch}, false, "normal_run"],
+  ["no-grant", [due], {...selected, ...launch, receipt_delivery: false}, false, "autonomous_replan_required"],
+  ["undeclared", [due], {...selected, completion_validation_required: false}, false, "autonomous_replan_required"],
+  ["separate", [due], {...selected, native_validation_scope: "all"}, false, "autonomous_replan_required"],
+  ["truncated", [due], {...selected, trigger_count: 2}, false, "autonomous_replan_required"],
+  ["mixed", [due, stall], selected, false, "autonomous_replan_required"],
+  ["exhausted", [due], selected, true, "throttled_skip"],
 ]) {
   const route = resolveQuotaRunDecision({...base_facts,
     quota_allowed_slots: "1", quota_spent_slots: exhausted ? "1" : "0",
@@ -33,16 +41,16 @@ for (const [name, triggers, separate, exhausted, expected] of [
     periodic_replan_work: triggers.length ? {
       requested: todo, bound: null, phase: null, binding: null, receipt_action: null,
       candidate: {todo_id: todo, task_class: "advancement_task", status: "open"},
-      lane: "advancement_task", monitor_only: false, triggers: triggers.map(t => t.kind),
-      requires_separate_replan: separate, replan_obligation_id: point.obligation_id,
+      lane: "advancement_task", monitor_only: false, triggers, ...facts,
+      replan_obligation_id: point.obligation_id,
     } : null});
   assert.equal(route.effective_action, expected, name);
   assert.equal(route.normal_delivery_allowed, expected === "normal_run", name);
   assert.equal(route.should_run, !exhausted, name);
   const offer = triggers.length && route.should_run
-    ? requirements({...point, triggers}, route.normal_delivery_allowed).writeback_contract.periodic_review
+    ? requirements({...point, triggers, ...facts}, route.normal_delivery_allowed).writeback_contract.periodic_review
     : undefined;
-  assert.equal(Boolean(offer), name === "cadence", name);
+  assert.equal(Boolean(offer), ["cadence", "selected", "launch"].includes(name), name);
   routes.push({name, action: route.effective_action, offered: Boolean(offer)});
 }
 

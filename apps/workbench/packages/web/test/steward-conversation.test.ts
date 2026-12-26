@@ -3453,3 +3453,107 @@ test('P1-1 & P1-2: Steward preserves clientTurnId on retry of image-attached not
     await act(async () => ui?.unmount());
   }
 });
+
+test('StewardConversation preserves text and images on real payload-less turn.steered and avoids stray status note when SSE beats POST', async ctx => {
+  const bus = eventBus();
+  const saved = globalThis.fetch;
+  let ui!: ReactTestRenderer;
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let resolveSteerPost!: (res: Response) => void;
+  const steerPostGate = new Promise<Response>(resolve => { resolveSteerPost = resolve; });
+  let capturedIngress = '';
+  const encoder = new TextEncoder();
+  ctx.after(async () => {
+    if (streamController) { try { streamController.close(); } catch { /* closed */ } }
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    bus.restore();
+  });
+
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const session = {
+    session_id: 'sess-steer', channel_id: 'manager', goal_id: 'loopx-manager',
+    agent_id: 'codex', executor_endpoint_id: 'codex',
+    status: 'busy', active_turn_id: 'turn-s1',
+    steering: true, steering_images: true, input_images: true,
+  };
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (path.endsWith('/turns/turn-s1/events')) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          controller.enqueue(encoder.encode(
+            `id: 1\nevent: answer.delta\ndata: ${JSON.stringify({ kind: 'answer.delta', payload: { text: 'Steward before steer.' } })}\n\n`,
+          ));
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (path.endsWith('/turns/turn-s1/steer') && init?.method === 'POST') {
+      capturedIngress = String(body.client_ingress_id ?? '');
+      return steerPostGate;
+    }
+    if (path.endsWith('/queue')) {
+      return json({ ok: true, session_id: 'sess-steer', turns: [] });
+    }
+    if (path.endsWith('/api/chat/sessions') && init?.method === 'POST') {
+      return json({ session_id: 'sess-steer' });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-steer')) {
+      return json({
+        session,
+        messages: [{ message_id: 'm1', role: 'user', text: 'Check status', turn_id: 'turn-s1' }],
+        active_turn: { turn_id: 'turn-s1', status: 'running', events_url: '/api/chat/sessions/sess-steer/turns/turn-s1/events' },
+      });
+    }
+    if (path.endsWith('/api/chat/capabilities')) {
+      return json({ ok: true, selected_agent_id: 'codex', adapters: [{ agent_id: 'codex', available: true, steering: true }] });
+    }
+    return json({ adapters: [] });
+  };
+
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null }));
+    for (let i = 0; i < 8; i++) await tick();
+  });
+
+  // Switch active composer to steer mode and send a text message.
+  const toggle = ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' });
+  if (toggle.length) {
+    await act(async () => { toggle[0]!.props.onClick(); });
+    await act(async () => { ui.root.findByProps({ 'data-split-send-option': 'steer' }).props.onClick(); });
+  }
+  const textarea = ui.root.findByType('textarea');
+  await act(async () => { textarea.props.onChange({ target: { value: 'Steward live steer text' } }); });
+  await act(async () => {
+    textarea.props.onKeyDown({
+      key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false,
+      nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {},
+    });
+    for (let i = 0; i < 4; i++) await tick();
+  });
+  assert.ok(capturedIngress.length > 0, 'steer POST should carry client_ingress_id');
+
+  // SSE turn.steered arrives BEFORE POST resolves, with NO payload.message (real Core contract).
+  await act(async () => {
+    streamController!.enqueue(encoder.encode(
+      `id: 2\nevent: turn.steered\ndata: ${JSON.stringify({ kind: 'turn.steered', payload: { client_ingress_id: capturedIngress } })}\n\n`
+      + `id: 3\nevent: answer.delta\ndata: ${JSON.stringify({ kind: 'answer.delta', payload: { text: 'Steward after steer.' } })}\n\n`,
+    ));
+    for (let i = 0; i < 4; i++) await tick();
+  });
+  // Now resolve the delayed steer POST — it must NOT leave a stray bottom steerSent note.
+  await act(async () => {
+    resolveSteerPost(json({ ok: true, status: 'delivered', client_ingress_id: capturedIngress }));
+    for (let i = 0; i < 4; i++) await tick();
+  });
+
+  const steeredBubbles = ui.root.findAllByProps({ 'data-original-steered': 'true' });
+  assert.equal(steeredBubbles.length, 1);
+  assert.match(JSON.stringify(ui.toJSON()), /Steward live steer text/);
+  const statusNotes = ui.root.findAllByProps({ role: 'status' }).filter(n =>
+    String(n.children?.join?.('') ?? '').includes('已插入') || String(n.children?.join?.('') ?? '').includes('Steered'));
+  assert.equal(statusNotes.length, 0, 'no stray bottom steerSent status note when SSE already claimed steer');
+  assert.ok(tinyPng.startsWith('data:image/png;base64,'));
+});

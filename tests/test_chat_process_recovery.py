@@ -605,10 +605,16 @@ def test_managed_orphan_dead_pid_recovered_on_startup_and_idle_poll_without_touc
         runtime.close()
 
 
-def test_event_compaction_preserves_unstarted_failed_monitor_turn_phases() -> None:
-    from loopx.chat.event_cache import _preserve_native_preparation
+@pytest.mark.parametrize("change", [
+    {}, {"status": "completed"}, {"delta_count": 1}, {"upstream_turn_id": "up-1"},
+    {"loopx_request": {"work_kind": "native_turn"}},
+])
+def test_event_compaction_preserves_unstarted_failed_monitor_turn_phases(tmp_path: Path, change) -> None:
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION
 
     failed_monitor = {
+        "schema_version": CHAT_TURN_SCHEMA_VERSION, "session_id": "s", "turn_id": "t",
+        "completed_at": "2020-01-01T00:00:00Z",
         "status": "failed",
         "origin": "native_loopx",
         "response": None,
@@ -616,11 +622,15 @@ def test_event_compaction_preserves_unstarted_failed_monitor_turn_phases() -> No
         "delta_count": 0,
         "loopx_request": {"operation": "native_turn", "work_kind": "monitor"},
     }
-    assert _preserve_native_preparation(failed_monitor) is True
-    assert _preserve_native_preparation({**failed_monitor, "status": "completed"}) is False
-    assert _preserve_native_preparation({**failed_monitor, "delta_count": 1}) is False
-    assert _preserve_native_preparation({**failed_monitor, "upstream_turn_id": "up-1"}) is False
-    assert _preserve_native_preparation({**failed_monitor, "loopx_request": {"work_kind": "native_turn"}}) is False
+    path = tmp_path / "chat/sessions/s/turns/t.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({**failed_monitor, **change}))
+    events = path.with_name("t.events.jsonl")
+    phase = json.dumps({"sequence": 1, "event_id": "1", "kind": "agent.phase"}) + "\n"
+    events.write_text(phase)
+    store = ChatSessionStore(tmp_path, compact_on_init=False)
+    assert store.compact_completed_events(older_than_hours=0) == int(bool(change))
+    assert events.read_text() == ("" if change else phase)
 
 
 def test_ts_effect_lock_blocks_python_execution_and_recovery(tmp_path: Path) -> None:

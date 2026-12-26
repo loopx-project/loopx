@@ -30,6 +30,7 @@ import {
   type TaskState,
   type TurnTextPart,
 } from "@botiverse/oar/observe";
+import { ResumeCwdError } from "@botiverse/oar";
 import type {
   CompactionOutcome,
   ControlOutcome,
@@ -1159,11 +1160,27 @@ export class OarSessionHub {
         throw error;
       }
 
-      openSignal.throwIfAborted();
       const options = built.sessionOptions;
+      // ACP checks cwd before resume. Recheck incomplete evidence once per
+      // open, including model readback, without replaying a prompt.
+      let recheckedDirectory = false;
+      const open = async (attempt: typeof options) => {
+        openSignal.throwIfAborted();
+        try {
+          return await runtime.session(installation, attempt);
+        } catch (error) {
+          if (recheckedDirectory || !attempt.resume || attempt.fork ||
+              !(error instanceof ResumeCwdError) || error.sessionId !== attempt.resume ||
+              error.requestedCwd !== attempt.cwd ||
+              (error.reason !== "listing_unavailable" && error.reason !== "cwd_unreported")) throw error;
+          recheckedDirectory = true;
+          openSignal.throwIfAborted();
+          return runtime.session(installation, attempt);
+        }
+      };
       let readbackOnly = false;
       try {
-        openedSession = await runtime.session(installation, options);
+        openedSession = await open(options);
       } catch (error) {
         if (dshMaxTokens !== undefined && isDshMaxTokensUnsupportedError(error)) {
           throw new EffectRuntimeRequestError(
@@ -1172,8 +1189,7 @@ export class OarSessionHub {
           );
         }
         const resume = resumeReadbackOptions(runtime.id, options, error);
-        openSignal.throwIfAborted();
-        openedSession = await runtime.session(installation, resume);
+        openedSession = await open(resume);
         // A transient configuration fetch failure can leave an otherwise
         // restored ACP session entirely blank. Reconnect once before any
         // prompt or archive claim. Partial or conflicting values are final.
@@ -1182,8 +1198,7 @@ export class OarSessionHub {
             && openedSession.effort().value === null) {
           await openedSession.dispose();
           openedSession = null;
-          openSignal.throwIfAborted();
-          openedSession = await runtime.session(installation, resume);
+          openedSession = await open(resume);
         }
         readbackOnly = true;
       }
@@ -1385,7 +1400,7 @@ export class OarSessionHub {
         this.sessionFlushHandlers.delete(sessionKey);
       }
       try { await mcpBridge?.close(); } catch { /* preserve the opening failure */ }
-      throw normalizeOarError(error);
+      throw normalizeOarError(error, params);
     } finally {
       this.pendingSessionKeys.delete(sessionKey);
     }
