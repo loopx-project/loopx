@@ -13,8 +13,14 @@ from types import SimpleNamespace
 import pytest
 
 from benchmark.runtime.research_probe import run_probe
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 import test_quota_settlement_cli as fixture
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="research-exec-loop-rt-"):
+        yield
 
 
 def probe(tmp_path, monkeypatch, *, source=None, **options):
@@ -329,7 +335,6 @@ else:
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_requested_followup_uses_ordinary_todos_and_execution_reaches_next_replan(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     configuration = json.loads(registry.read_text())
     configuration["goals"][0]["quota"]["allowed_slots"] = 12
@@ -487,7 +492,6 @@ def test_ordinary_entry_observes_an_existing_candidate_with_stride_off_and_prese
         explore_result_log_path, load_explore_result_events_strict, explore_history_rows,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     task = "Validate the supplied candidate once against the original correctness and resource requirements."
     state = project / f".codex/goals/{fixture.GOAL_ID}/ACTIVE_GOAL_STATE.md"
