@@ -1341,3 +1341,155 @@ test('typed tool bridge exposes exactly seven tools, gates writes, and scopes Go
   assert.equal((call as any).result.isError, false);
   assert.ok((call as any).result.structuredContent);
 });
+
+test('ingestSignal and buildGoalSurfaceDataModel project evidenceLevel, category, fallback timestamp, and authority_sources', async () => {
+  const h = harness();
+  const loop = await createLoop(h);
+  await h.service.runProbe(loop.id);
+
+  await h.service.ingestSignal(loop.id, {
+    source: 'github-issues',
+    severity: 'medium',
+    evidenceLevel: 'community',
+    category: 'community',
+    title: 'Mobile queue overlaps CTA on 390px',
+    detail: 'Reported in issue #401',
+    url: 'https://example.com/issues/401',
+  });
+  await h.service.ingestSignal(loop.id, {
+    source: 'oss-notes',
+    severity: 'low',
+    evidenceLevel: 'teardown',
+    title: 'Declarative surface schema pattern',
+    detail: 'Extracted from public OSS reference',
+    observedAt: '2026-12-22T07:30:00Z',
+  });
+  await h.service.ingestSignal(loop.id, {
+    source: 'webhook-raw',
+    title: 'Unclassified external alert',
+    detail: 'Defaults to observed without inflating to verified',
+  });
+
+  const model = h.service.buildGoalSurfaceDataModel('goal-1', {
+    goal_id: 'goal-1',
+    authority_sources: [
+      {
+        id: 'doc-1',
+        title: 'A2UI v0.9 Protocol Spec',
+        source: 'doc-registry',
+        summary: 'Bounded declarative component catalog contract',
+        url: 'https://example.com/a2ui-v09',
+        updated_at: '2026-12-22T06:00:00Z',
+        primary: true,
+      },
+      {
+        id: 'doc-retired',
+        title: 'Obsolete Spec',
+        status: 'retired',
+        url: 'https://example.com/old',
+      },
+      {
+        id: 'doc-unsafe',
+        title: 'Unsafe Link Source',
+        url: 'javascript:alert(1)',
+        summary: 'Must drop non-http URL',
+      },
+    ],
+  });
+
+  const probeItem = model.evidence.find(item => item.source === 'local-probe' || item.category === 'metric');
+  assert.ok(probeItem);
+  assert.equal(probeItem!.evidenceLevel, 'verified');
+
+  const communityItem = model.evidence.find(item => item.source === 'github-issues');
+  assert.ok(communityItem);
+  assert.equal(communityItem!.evidenceLevel, 'community');
+  assert.equal(communityItem!.category, 'community');
+  assert.ok(communityItem!.observedAt, 'falls back to receivedAt when observedAt is omitted');
+
+  const teardownItem = model.evidence.find(item => item.source === 'oss-notes');
+  assert.ok(teardownItem);
+  assert.equal(teardownItem!.evidenceLevel, 'teardown');
+  assert.equal(teardownItem!.category, 'oss_teardown');
+  assert.equal(teardownItem!.observedAt, '2026-12-22T07:30:00Z');
+
+  const rawItem = model.evidence.find(item => item.source === 'webhook-raw');
+  assert.ok(rawItem);
+  assert.equal(rawItem!.evidenceLevel, 'observed');
+
+  const authDoc = model.evidence.find(item => item.id === 'doc-1');
+  assert.ok(authDoc);
+  assert.equal(authDoc!.category, 'doc_registry');
+  assert.equal(authDoc!.evidenceLevel, 'verified');
+  assert.equal(authDoc!.url, 'https://example.com/a2ui-v09');
+  assert.equal(authDoc!.observedAt, '2026-12-22T06:00:00Z');
+
+  assert.equal(model.evidence.some(item => item.id === 'doc-retired'), false, 'retired authority sources are excluded');
+  const unsafeDoc = model.evidence.find(item => item.id === 'doc-unsafe');
+  assert.ok(unsafeDoc);
+  assert.equal(unsafeDoc!.url, undefined, 'javascript: URLs must be rejected');
+});
+
+test('authority source collection skips empty candidates, merges by priority, dedupes identities, and bounds output', () => {
+  const h = harness();
+  const evidenceFor = (detail: Record<string, unknown>) => h.service
+    .buildGoalSurfaceDataModel('goal-1', { goal_id: 'goal-1', ...detail }).evidence;
+  const registry = {
+    items: [
+      { id: 'guide', title: 'Guide', summary: 'Registry guide' },
+      { id: 'registry-only', title: 'Registry Only', summary: 'Supplements explicit sources' },
+    ],
+  };
+
+  const omitted = evidenceFor({ doc_registry: registry });
+  assert.equal(omitted.find(item => item.id === 'guide')?.title, 'Guide');
+
+  const emptyExplicit = evidenceFor({
+    authority_sources: [],
+    authoritySources: { sources: [] },
+    goal: { authority_sources: [] },
+    doc_registry: registry,
+  });
+  assert.equal(emptyExplicit.filter(item => item.id === 'guide').length, 1,
+    'empty explicit collections must not hide doc_registry items');
+
+  const emptyRegistry = evidenceFor({
+    authority_sources: [],
+    doc_registry: { items: [] },
+    external_evidence: { items: [{ id: 'external-guide', title: 'External Guide' }] },
+  });
+  assert.equal(emptyRegistry.find(item => item.id === 'external-guide')?.title, 'External Guide',
+    'an empty doc_registry must not hide secondary evidence');
+
+  const mixed = evidenceFor({
+    authority_sources: [
+      { id: 'guide', title: 'Explicit Guide', summary: 'Explicit source wins', primary: true },
+      { id: 'guide', title: 'Duplicate Explicit Guide' },
+      { id: 'retired-shared', title: 'Stale active copy' },
+    ],
+    doc_registry: {
+      items: [
+        { id: 'guide', title: 'Registry Guide', summary: 'Duplicate from registry' },
+        { id: 'registry-only', title: 'Registry Only' },
+        { id: 'retired-shared', title: 'Retired shared copy', status: 'retired' },
+        { id: 'inactive-doc', title: 'Inactive doc', status: 'inactive' },
+        { id: 'deleted-doc', title: 'Deleted doc', status: 'deleted' },
+        { id: 'archived-doc', title: 'Archived doc', status: 'archived' },
+        ...Array.from({ length: 60 }, (_, index) => ({ id: `registry-${index}`, title: `Registry ${index}` })),
+      ],
+    },
+  });
+
+  assert.equal(mixed.length, 40, 'merged authority evidence is bounded at the existing evidence limit');
+  assert.equal(mixed[0]?.id, 'guide');
+  assert.equal(mixed[0]?.title, 'Explicit Guide', 'first explicit source wins over registry duplicates');
+  assert.equal(mixed.filter(item => item.id === 'guide').length, 1);
+  assert.equal(mixed.filter(item => item.id === 'registry-only').length, 1,
+    'registry entries supplement non-empty explicit sources');
+  assert.ok(mixed.findIndex(item => item.id === 'registry-only') > 0);
+  for (const id of ['retired-shared', 'inactive-doc', 'deleted-doc', 'archived-doc']) {
+    assert.equal(mixed.some(item => item.id === id), false, `${id} must stay excluded across sources`);
+  }
+  const identities = mixed.map(item => item.id ?? `${item.source}\0${item.title}\0${item.detail}`);
+  assert.equal(new Set(identities).size, identities.length, 'duplicate identities appear only once');
+});

@@ -376,8 +376,10 @@ test('validator preserves exact version, component, graph depth and JSON nesting
 const richCases: Array<{ type: string; field: string; pointer: string; literal: unknown; invalid: unknown[] }> = [
   {
     type: 'EvidenceList', field: 'items', pointer: '/evidence',
-    literal: [{ source: 'probe', severity: 'high', title: 'Finding', detail: 'Grounded', observedAt: null, url: null }],
+    literal: [{ source: 'probe', severity: 'high', evidenceLevel: 'verified', category: 'metric', title: 'Finding', detail: 'Grounded', observedAt: null, url: null }],
     invalid: [null, [{}], [{ ...dataModel.evidence[0], severity: 'critical' }],
+      [{ ...dataModel.evidence[0], evidenceLevel: 'rumor' }],
+      [{ ...dataModel.evidence[0], category: 'unknown' }],
       [{ ...dataModel.evidence[0], detail: { $bind: '/goal/title' } }], [{ ...dataModel.evidence[0], id: null }]],
   },
   {
@@ -782,6 +784,20 @@ test('briefing fields, live metric bindings and banner tones have identical clos
     for (const items of [[], Array(max + 1).fill(item), bind, [null]]) check(type, { title, items }, false);
     check(type, { title, items: [item], onClick: 'run' }, false);
     check(type, { title, items: [item], props: { items: [] } }, false);
+  }
+});
+
+test('goal surfaces keep registry evidence when explicit authority sources are omitted or empty', () => {
+  const docRegistry = { items: [{ id: 'guide', title: 'Guide' }] };
+  for (const detail of [
+    { doc_registry: docRegistry },
+    { authority_sources: [], doc_registry: docRegistry },
+  ]) {
+    const model = loops.buildGoalSurfaceDataModel('authority-registry', { goal_id: 'authority-registry', ...detail });
+    assert.equal(model.evidence.filter(item => item.id === 'guide').length, 1);
+    const surface = synthesizeGoalSurface('authority-registry', 'explore', model);
+    assert.equal(surface.components.find(component => component.id === 'ev')?.type, 'EvidenceList');
+    assert.equal(validateA2UISurface(surface).ok, true);
   }
 });
 

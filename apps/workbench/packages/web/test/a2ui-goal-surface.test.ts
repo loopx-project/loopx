@@ -2090,6 +2090,74 @@ test('briefing takes precedence over exploration, rebinds live counts and only d
   assert.doesNotMatch(says(canvas()), /Discuss rollout/);
 });
 
+test('EvidenceList renders Suggestions opportunity cards with source, category, evidenceLevel, timestamp and honest unknown-time fallback', async testCtx => {
+  testCtx.after(unmountAll);
+  const surface = spec([
+    { id: 'root', type: 'Stack', children: ['ev'] },
+    { id: 'ev', type: 'EvidenceList', title: 'Suggestions', items: bind('/evidence') },
+  ]);
+  const data = {
+    ...dataModel({}),
+    evidence: [
+      {
+        id: 'ev-metric',
+        source: 'local-probe',
+        severity: 'high' as const,
+        evidenceLevel: 'verified' as const,
+        category: 'metric' as const,
+        title: 'P95 latency regressed above budget',
+        detail: 'Measured 186 ms on checkout flow',
+        observedAt: '2026-12-22T09:10:00Z',
+        url: 'https://example.com/metrics/p95',
+      },
+      {
+        id: 'ev-community',
+        source: 'github-issues',
+        severity: 'medium' as const,
+        evidenceLevel: 'community' as const,
+        category: 'community' as const,
+        title: 'Mobile drawer covers CTA on 390px screens',
+        detail: 'Reported by 3 users after release',
+        observedAt: null,
+        url: 'javascript:alert(1)',
+      },
+      {
+        id: 'ev-oss',
+        source: 'stitch-loop-teardown',
+        severity: 'low' as const,
+        evidenceLevel: 'teardown' as const,
+        category: 'oss_teardown' as const,
+        title: 'Recede unchanged summary strip after readback',
+        detail: 'Pattern from external loop workbench teardown',
+        observedAt: '2026-12-22T08:00:00Z',
+      },
+    ],
+  };
+  const view = await render(canvas({ surface, ctx: context(data) }));
+  const metas = view.root.findAllByProps({ 'data-testid': 'gs-evidence-meta' });
+  assert.equal(metas.length, 3);
+
+  const metricRow = view.root.findByProps({ 'data-evidence-category': 'metric', 'data-evidence-level': 'verified' });
+  assert.match(says(metricRow), new RegExp(t('a2ui.evidence.category.metric')));
+  assert.match(says(metricRow), new RegExp(t('a2ui.evidence.level.verified')));
+  assert.match(says(metricRow), /local-probe/);
+  assert.equal(metricRow.findAllByType('a').length, 1);
+
+  const communityRow = view.root.findByProps({ 'data-evidence-category': 'community', 'data-evidence-level': 'community' });
+  assert.match(says(communityRow), new RegExp(t('a2ui.evidence.timeUnknown')));
+  assert.equal(communityRow.findAllByType('a').length, 0, 'javascript: URLs must be stripped');
+
+  const ossRow = view.root.findByProps({ 'data-evidence-category': 'oss_teardown', 'data-evidence-level': 'teardown' });
+  assert.match(says(ossRow), new RegExp(t('a2ui.evidence.category.oss_teardown')));
+  assert.match(says(ossRow), new RegExp(t('a2ui.evidence.level.teardown')));
+
+  const badSurface = spec([
+    { id: 'root', type: 'Stack', children: ['ev'] },
+    { id: 'ev', type: 'EvidenceList', items: [{ source: 'x', severity: 'low', evidenceLevel: 'rumor' as any, title: 'T', detail: 'D' }] },
+  ]);
+  assert.ok(validateA2UISurface(badSurface).length > 0);
+});
+
 test('since-last-view stays quiet on first visit or unchanged state, surfaces concrete diffs, and recedes on mark-read', async context => {
   context.after(unmountAll);
   const store = new Map<string, string>();

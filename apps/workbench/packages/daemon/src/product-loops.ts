@@ -7,6 +7,9 @@ import type { AgentAdapter } from './adapters/types.js';
 import {
   GoalSurfaceStore,
   GOAL_SURFACE_STAGES,
+  type EvidenceCategory,
+  type EvidenceLevel,
+  type EvidenceSeverity,
   type GoalChecklistItem,
   type GoalEvidence,
   type GoalHypothesis,
@@ -148,6 +151,8 @@ export interface LoopSignal {
   id: string;
   source: string;
   severity: 'high' | 'medium' | 'low';
+  evidenceLevel?: EvidenceLevel;
+  category?: EvidenceCategory;
   title: string;
   detail: string;
   observedAt?: string;
@@ -1169,19 +1174,29 @@ export class ProductLoopsService {
       throw new HttpError(413, `signal payload exceeds ${MAX_JSON_SIGNAL_BYTES} bytes`);
     }
     const source = boundedString(payload.source, 120) ?? 'external';
-    const severity = payload.severity === 'high' || payload.severity === 'low' || payload.severity === 'medium'
+    const severity: EvidenceSeverity = payload.severity === 'high' || payload.severity === 'low' || payload.severity === 'medium'
       ? payload.severity : 'medium';
+    const evidenceLevel = coerceEvidenceLevel(payload.evidenceLevel ?? payload.evidence_level) ?? 'observed';
+    const metricRaw = isRecord(payload.metric) ? payload.metric : payload;
+    const hasMetricReading = finiteNumber(metricRaw.value ?? metricRaw.current ?? metricRaw.metricValue) !== null;
+    const category = coerceEvidenceCategory(payload.category ?? payload.sourceKind ?? payload.source_kind)
+      ?? (evidenceLevel === 'community' ? 'community'
+        : evidenceLevel === 'teardown' ? 'oss_teardown'
+          : hasMetricReading ? 'metric' : undefined);
     const title = boundedString(payload.title, 500) ?? boundedString(payload.event, 500) ?? 'External telemetry signal';
     const detail = boundedString(payload.detail, 4000) ?? boundedString(payload.message, 4000) ?? bounded.slice(0, 4000);
-    const observedAt = boundedString(payload.observedAt, 80);
+    const observedAt = boundedString(payload.observedAt ?? payload.observed_at, 80);
     const url = validateHttpUrl(payload.url);
+    const receivedAt = nowIso();
     const signal: LoopSignal = {
       id: `sig-${randomUUID().slice(0, 10)}`,
       source,
       severity,
+      evidenceLevel,
+      ...(category ? { category } : {}),
       title,
       detail,
-      receivedAt: nowIso(),
+      receivedAt,
       ...(observedAt ? { observedAt } : {}),
       ...(url ? { url } : {}),
       data: payload,
@@ -1209,12 +1224,13 @@ export class ProductLoopsService {
       id: signal.id,
       source,
       severity,
+      evidenceLevel,
+      ...(category ? { category } : {}),
       title,
       detail,
-      receivedAt: undefined,
-      observedAt,
+      observedAt: observedAt ?? receivedAt,
       ...(url ? { url } : {}),
-    } as GoalEvidence].slice(-MAX_EVIDENCE);
+    }].slice(-MAX_EVIDENCE);
     cycle.updatedAt = timestamp;
 
     // Structured telemetry updates the metric only with explicit freshness. Missing values never
@@ -2045,6 +2061,7 @@ function normalizeGoalDetail(goalId: string, raw: unknown): Record<string, unkno
   table?: GoalTable;
   hypotheses?: GoalHypothesis[];
   memory?: unknown[];
+  authoritySources?: GoalEvidence[];
 } {
   if (!isRecord(raw)) return {};
   if (typeof raw.goal_filter === 'string' && raw.goal_filter !== goalId) return {};
@@ -2098,7 +2115,166 @@ function normalizeGoalDetail(goalId: string, raw: unknown): Record<string, unkno
     table: coerceTable(merged.table),
     hypotheses: Array.isArray(merged.hypotheses) ? merged.hypotheses.filter(isRecord).map(coerceHypothesis).filter((item): item is GoalHypothesis => item !== null) : undefined,
     memory: Array.isArray(merged.memory) ? merged.memory : undefined,
+    authoritySources: coerceAuthoritySources([
+      // Keep explicit sources first, but never let an empty collection short-circuit the
+      // registry/secondary fallbacks. All candidates are merged and de-duplicated in order.
+      merged.authority_sources,
+      merged.authoritySources,
+      goal.authority_sources,
+      merged.doc_registry,
+      merged.external_evidence,
+    ]),
   };
+}
+
+function coerceEvidenceLevel(value: unknown): EvidenceLevel | undefined {
+  if (typeof value !== 'string') return undefined;
+  const key = value.trim().toLowerCase();
+  if (key === 'verified' || key === 'observed' || key === 'community' || key === 'teardown') return key;
+  if (key === 'primary' || key === 'authoritative' || key === 'measured') return 'verified';
+  if (key === 'oss_teardown' || key === 'benchmark') return 'teardown';
+  return undefined;
+}
+
+function coerceEvidenceCategory(value: unknown): EvidenceCategory | undefined {
+  if (typeof value !== 'string') return undefined;
+  const key = value.trim().toLowerCase();
+  if (key === 'metric' || key === 'community' || key === 'oss_teardown' || key === 'doc_registry' || key === 'acceptance') {
+    return key;
+  }
+  if (key === 'external_metric' || key === 'telemetry') return 'metric';
+  if (key === 'community_feedback' || key === 'feedback') return 'community';
+  if (key === 'teardown' || key === 'oss') return 'oss_teardown';
+  if (key === 'authority' || key === 'authority_source' || key === 'external_evidence') return 'doc_registry';
+  return undefined;
+}
+
+function optionalHttpUrl(value: unknown): string | undefined {
+  try {
+    return validateHttpUrl(value);
+  } catch {
+    return undefined;
+  }
+}
+
+const INACTIVE_AUTHORITY_STATUSES = new Set(['retired', 'archived', 'deleted', 'inactive', 'disabled']);
+
+function authoritySourceEntries(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (!isRecord(raw)) return [];
+  // Some payloads expose both aliases; an empty `sources` array must not hide `items`.
+  return [
+    ...(Array.isArray(raw.sources) ? raw.sources : []),
+    ...(Array.isArray(raw.items) ? raw.items : []),
+  ];
+}
+
+function authorityEntryIsInactive(entry: unknown): boolean {
+  if (!isRecord(entry)) return false;
+  const status = boundedString(entry.status ?? entry.state ?? entry.lifecycle_status, 80)?.toLowerCase();
+  if (status && INACTIVE_AUTHORITY_STATUSES.has(status)) return true;
+  return entry.retired === true || entry.archived === true || entry.deleted === true
+    || entry.inactive === true || entry.active === false || entry.enabled === false;
+}
+
+/** Stable identity aliases used to merge the same document across source collections. */
+function authorityEntryKeys(entry: unknown): string[] {
+  if (typeof entry === 'string') {
+    const value = boundedString(entry, 300);
+    if (!value) return [];
+    const url = optionalHttpUrl(value);
+    return [url ? `url:${url}` : `title:${value.toLowerCase()}`];
+  }
+  if (!isRecord(entry)) return [];
+  const keys: string[] = [];
+  const id = boundedString(entry.id ?? entry.source_id, 120);
+  if (id) keys.push(`id:${id}`);
+  const url = optionalHttpUrl(entry.url ?? entry.uri ?? entry.href);
+  if (url) keys.push(`url:${url}`);
+  const path = boundedString(entry.path, 500);
+  if (path) keys.push(`path:${path}`);
+  if (!keys.length) {
+    const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id, 300);
+    if (title) keys.push(`title:${title.toLowerCase()}`);
+  }
+  return keys;
+}
+
+function coerceAuthoritySource(entry: unknown, index: number): GoalEvidence | null {
+  if (typeof entry === 'string') {
+    const url = optionalHttpUrl(entry);
+    const label = boundedString(entry, 300);
+    if (!label) return null;
+    return {
+      id: `auth-${index + 1}`,
+      source: 'doc-registry',
+      severity: 'low',
+      evidenceLevel: 'observed',
+      category: 'doc_registry',
+      title: url ? new URL(url).hostname : label,
+      detail: label,
+      ...(url ? { url } : {}),
+    };
+  }
+  if (!isRecord(entry) || authorityEntryIsInactive(entry)) return null;
+  const url = optionalHttpUrl(entry.url ?? entry.uri ?? entry.href);
+  const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id, 300)
+    ?? (url ? new URL(url).hostname : undefined);
+  if (!title) return null;
+  const source = boundedString(entry.source ?? entry.provider ?? entry.origin ?? entry.kind, 120) ?? 'doc-registry';
+  const detail = boundedString(entry.summary ?? entry.detail ?? entry.description ?? entry.notes, 1000) ?? title;
+  const observedAt = boundedString(entry.observedAt ?? entry.observed_at ?? entry.updated_at ?? entry.updatedAt ?? entry.verified_at, 80);
+  const evidenceLevel = coerceEvidenceLevel(entry.evidenceLevel ?? entry.evidence_level ?? entry.trust_level ?? entry.authority_tier)
+    ?? (entry.primary === true || entry.verified === true ? 'verified' : 'observed');
+  const category = coerceEvidenceCategory(entry.category ?? entry.source_kind ?? entry.kind) ?? 'doc_registry';
+  const severity: EvidenceSeverity = entry.severity === 'high' || entry.severity === 'medium' || entry.severity === 'low' ? entry.severity : 'low';
+  return {
+    id: boundedString(entry.id ?? entry.source_id, 120) ?? `auth-${index + 1}`,
+    source,
+    severity,
+    evidenceLevel,
+    category,
+    title,
+    detail,
+    ...(observedAt ? { observedAt } : {}),
+    ...(url ? { url } : {}),
+  };
+}
+
+function coerceAuthoritySources(candidates: readonly unknown[]): GoalEvidence[] | undefined {
+  const entries = candidates.flatMap(authoritySourceEntries);
+  if (!entries.length) return undefined;
+
+  // A retired/inactive/deleted identity stays suppressed if another collection carries a stale
+  // active copy. Aliases from a matched entry are propagated so a later URL/id variant cannot
+  // resurrect it either.
+  const blocked = new Set<string>();
+  for (const entry of entries) {
+    if (!authorityEntryIsInactive(entry)) continue;
+    for (const key of authorityEntryKeys(entry)) blocked.add(key);
+  }
+
+  const seen = new Set<string>();
+  const out: GoalEvidence[] = [];
+  for (const entry of entries) {
+    if (out.length >= MAX_EVIDENCE) break;
+    if (authorityEntryIsInactive(entry)) continue;
+    const keys = authorityEntryKeys(entry);
+    if (keys.some(key => blocked.has(key))) {
+      for (const key of keys) blocked.add(key);
+      continue;
+    }
+    if (keys.some(key => seen.has(key))) {
+      // Preserve all aliases from duplicate entries as well; first source wins for presentation.
+      for (const key of keys) seen.add(key);
+      continue;
+    }
+    const item = coerceAuthoritySource(entry, out.length);
+    if (!item) continue;
+    for (const key of keys) seen.add(key);
+    out.push(item);
+  }
+  return out.length ? out : undefined;
 }
 
 function metricFromLoopOrDetail(loop: ProductLoopRecord | null, detail: ReturnType<typeof normalizeGoalDetail>): GoalMetric {
@@ -2215,6 +2391,8 @@ function collectEvidence(loop: ProductLoopRecord | null, detail: ReturnType<type
       id: finding.id,
       source: finding.source ?? 'local-probe',
       severity: finding.severity,
+      evidenceLevel: 'verified',
+      category: 'metric',
       title: finding.title,
       detail: [finding.detail, finding.file ? `${finding.file}${finding.line ? `:${finding.line}` : ''}` : ''].filter(Boolean).join(' · '),
       observedAt: finding.observedAt,
@@ -2222,7 +2400,17 @@ function collectEvidence(loop: ProductLoopRecord | null, detail: ReturnType<type
     });
   }
   for (const signal of loop?.cycle?.signals ?? []) {
-    add({ id: signal.id, source: signal.source, severity: signal.severity, title: signal.title, detail: signal.detail, observedAt: signal.observedAt, url: signal.url });
+    add({
+      id: signal.id,
+      source: signal.source,
+      severity: signal.severity,
+      evidenceLevel: signal.evidenceLevel ?? 'observed',
+      ...(signal.category ? { category: signal.category } : {}),
+      title: signal.title,
+      detail: signal.detail,
+      observedAt: signal.observedAt ?? signal.receivedAt,
+      ...(signal.url ? { url: signal.url } : {}),
+    });
   }
   for (const item of loop?.cycle?.evidence ?? []) add(item);
   const acceptance = detail.acceptance;
@@ -2233,6 +2421,8 @@ function collectEvidence(loop: ProductLoopRecord | null, detail: ReturnType<type
       add({
         source: 'loopx-acceptance',
         severity: 'high',
+        evidenceLevel: 'verified',
+        category: 'acceptance',
         title: reason,
         detail: [gap.resolutionHint, gap.evidenceRequired ? `Evidence required: ${gap.evidenceRequired}` : null].filter((value): value is string => typeof value === 'string').join(' · ') || reason,
       });
@@ -2242,14 +2432,26 @@ function collectEvidence(loop: ProductLoopRecord | null, detail: ReturnType<type
       add({
         source: 'loopx-guard',
         severity: 'medium',
+        evidenceLevel: 'verified',
+        category: 'acceptance',
         title: boundedString(guard.reason, 500) ?? 'Acceptance guard',
         detail: [guard.scope, guard.evidenceRequired ? `Evidence required: ${guard.evidenceRequired}` : null].filter((value): value is string => typeof value === 'string').join(' · ') || 'Guard requires evidence before acceptance.',
       });
     }
     for (const missing of Array.isArray(acceptance.missingSources) ? acceptance.missingSources : []) {
-      if (typeof missing === 'string') add({ source: 'loopx-acceptance', severity: 'medium', title: 'Missing evidence source', detail: missing });
+      if (typeof missing === 'string') {
+        add({
+          source: 'loopx-acceptance',
+          severity: 'medium',
+          evidenceLevel: 'verified',
+          category: 'acceptance',
+          title: 'Missing evidence source',
+          detail: missing,
+        });
+      }
     }
   }
+  for (const sourceItem of detail.authoritySources ?? []) add(sourceItem);
   return evidence;
 }
 
