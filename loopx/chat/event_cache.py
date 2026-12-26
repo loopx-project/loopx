@@ -262,7 +262,12 @@ def peek_turn_status(path: Path, *, max_bytes: int = 1024) -> str | None:
     except OSError:
         return None
     text, dec = raw.decode("utf-8", errors="ignore"), json.JSONDecoder()
-    skip = lambda i: len(text) - len(text[i:].lstrip(" \t\r\n"))
+
+    def skip(i: int) -> int:
+        while i < len(text) and text[i] in " \t\r\n":
+            i += 1
+        return i
+
     idx = skip(0)
     if idx >= len(text) or text[idx] != "{":
         return None
