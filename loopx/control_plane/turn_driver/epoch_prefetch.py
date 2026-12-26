@@ -1060,20 +1060,21 @@ def prepare_turn_epoch_context(
             goal_state_root=goal_state_root,
             effective_quiet=effective_quiet,
         )
-        # Never commit digest before Turn settlement succeeds; inspect read-only here.
-        quiet_meta = resolve_quiet_turn_metadata(
-            scope_key=target.scope_key,
-            file_path=target.file_path,
-            sqlite_path=target.sqlite_path,
-            enabled=True,
-            quiet_noop_allowed=target.quiet_noop_allowed,
-            must_attempt=target.must_attempt,
-            state_changed=target.state_changed,
-            current_state_digest=target.state_digest,
-            record_if_changed=False,
-            work_contract=target.work_contract,
-            turn_envelope=target.turn_envelope,
-        )
+        # Never commit digest before Turn settlement succeeds; inspect read-only under lock.
+        with exclusive_file_lock(target.file_path):
+            quiet_meta = resolve_quiet_turn_metadata(
+                scope_key=target.scope_key,
+                file_path=target.file_path,
+                sqlite_path=target.sqlite_path,
+                enabled=True,
+                quiet_noop_allowed=target.quiet_noop_allowed,
+                must_attempt=target.must_attempt,
+                state_changed=target.state_changed,
+                current_state_digest=target.state_digest,
+                record_if_changed=False,
+                work_contract=target.work_contract,
+                turn_envelope=target.turn_envelope,
+            )
 
     prefetch_receipt: dict[str, Any] | None = None
     updated_request = dict(request)
@@ -1400,6 +1401,21 @@ def reset_failed_turn_journal_with_epoch_metadata(
     attach_epoch_metadata_to_journal(journal, epoch_metadata)
 
 
+def _recovery_source_identity(
+    recovery: Any,
+) -> tuple[str | None, str | None, str | None]:
+    if not isinstance(recovery, Mapping):
+        return None, None, None
+    path = recovery.get("path")
+    sha256 = recovery.get("sha256")
+    command = recovery.get("command")
+    return (
+        path if isinstance(path, str) and path else None,
+        sha256 if isinstance(sha256, str) and sha256 else None,
+        command if isinstance(command, str) and command else None,
+    )
+
+
 def resolve_codex_context_epoch_prefetch_hook(
     *,
     directory: str,
@@ -1412,6 +1428,7 @@ def resolve_codex_context_epoch_prefetch_hook(
     save_state_fn: Callable[[Path, dict[str, Any]], None],
     continuation_text: str,
     raw_recovery_text: str,
+    raw_recovery_text_builder: Callable[[Mapping[str, Any]], str] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve Stage-then-Swap EpochReset or KeepRaw output for SessionStart hooks."""
     cfg = (
@@ -1423,9 +1440,10 @@ def resolve_codex_context_epoch_prefetch_hook(
     )
     if not (isinstance(cfg, Mapping) and cfg.get("enabled") is True):
         return None
+    expected_path, expected_sha256, expected_command = _recovery_source_identity(recovery)
     source_ref = (
-        {"path": str(recovery["path"]), "sha256": str(recovery["sha256"])}
-        if isinstance(recovery.get("path"), str) and isinstance(recovery.get("sha256"), str)
+        {"path": expected_path, "sha256": expected_sha256}
+        if expected_path is not None and expected_sha256 is not None
         else None
     )
     baseline_bytes = cfg.get("baseline_bytes")
@@ -1453,6 +1471,30 @@ def resolve_codex_context_epoch_prefetch_hook(
                 and current_state.get("cwd") != event_cwd)
         ):
             # A concurrent discard or session replacement invalidated this journal; fail closed.
+            return None
+        current_recovery = current_state.get("recovery")
+        current_path, current_sha256, current_command = _recovery_source_identity(current_recovery)
+        source_mismatch = (
+            current_path != expected_path
+            or current_sha256 != expected_sha256
+            or (expected_command is not None and current_command != expected_command)
+        )
+        if source_mismatch:
+            # Same-session recovery source changed or retired between locks.
+            # Never execute stale prefetch or attach a stale receipt to the newer epoch;
+            # regenerate raw recovery instructions from the current valid recovery record.
+            if (
+                raw_recovery_text_builder is not None
+                and isinstance(current_recovery, Mapping)
+                and current_command is not None
+                and (source_ref is None or (current_path is not None and current_sha256 is not None))
+            ):
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": hook_name,
+                        "additionalContext": raw_recovery_text_builder(current_recovery),
+                    }
+                }
             return None
         goal_label = str(current_state.get("goal_id") or state.get("goal_id") or event.get("goal_id") or "default")
         agent_label = str(current_state.get("agent_id") or state.get("agent_id") or event.get("agent_id") or "default")

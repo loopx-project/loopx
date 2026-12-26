@@ -2450,7 +2450,7 @@ def test_resolve_codex_context_epoch_prefetch_hook_uses_locked_state_and_rejects
         "baseline_bytes": 5000,
     }
 
-    # Case 1: On-disk journal already moved to epoch-locked while caller snapshot holds stale epoch-old.
+    # Case 1: On-disk journal already moved to epoch-locked for the SAME recovery source.
     codex_context._save(
         ctx_dir,
         {
@@ -2459,6 +2459,7 @@ def test_resolve_codex_context_epoch_prefetch_hook_uses_locked_state_and_rejects
             "context_epoch": "epoch-locked",
             "goal_id": "goal-a",
             "agent_id": "agent-a",
+            "recovery": recovery,
         },
     )
     out = ep_mod.resolve_codex_context_epoch_prefetch_hook(
@@ -2509,6 +2510,255 @@ def test_resolve_codex_context_epoch_prefetch_hook_uses_locked_state_and_rejects
     s2_disk = codex_context._state(ctx_dir)
     assert s2_disk["session_id"] == "s2"
     assert "epoch_prefetch" not in s2_disk
+
+    # Case 3: Same session & cwd retired recovery between locks -> fail closed without writing receipt.
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s1",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-retired",
+            "goal_id": "goal-a",
+            "agent_id": "agent-a",
+        },
+    )
+    retired = ep_mod.resolve_codex_context_epoch_prefetch_hook(
+        directory=str(ctx_dir),
+        hook_name="SessionStart",
+        state={"session_id": "s1", "cwd": str(tmp_path), "context_epoch": "epoch-locked", "goal_id": "goal-a", "agent_id": "agent-a"},
+        event={"session_id": "s1", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": "compact", "epoch_prefetch": cfg},
+        recovery=recovery,
+        lock_ctx=codex_context._locked,
+        read_state_fn=codex_context._state,
+        save_state_fn=codex_context._save,
+        continuation_text=f"read {capture_file}",
+        raw_recovery_text=f"raw {capture_file}",
+    )
+    assert retired is None
+    retired_disk = codex_context._state(ctx_dir)
+    assert retired_disk["context_epoch"] == "epoch-retired"
+    assert "epoch_prefetch" not in retired_disk
+
+
+@pytest.mark.parametrize("session_source", ["compact", "clear"])
+def test_codex_context_hook_two_snapshot_race_skips_stale_prefetch_and_regenerates_current_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_source: str,
+) -> None:
+    """If same session+cwd advances epoch & capture between locks, never emit stale summary or receipt."""
+    from contextlib import contextmanager
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+
+    ctx_dir = tmp_path / "codex-ctx"
+    ctx_dir.mkdir(mode=0o700)
+    raw_history = [{"turn": idx, "log": f"verbose exploratory tool output row {idx} " * 4} for idx in range(60)]
+
+    capture_file_1 = tmp_path / "capture-1.json"
+    capture_sha_1 = write_decision_capture(
+        capture_file_1,
+        {"ok": True, "summary": {"next_probe": "STALE CAPTURE 1 SUMMARY"}, "exploratory_history": raw_history},
+    )
+    capture_file_2 = tmp_path / "capture-2.json"
+    capture_sha_2 = write_decision_capture(
+        capture_file_2,
+        {"ok": True, "summary": {"next_probe": "FRESH CAPTURE 2 SUMMARY"}, "exploratory_history": raw_history},
+    )
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s1",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-1",
+            "goal_id": "goal-a",
+            "agent_id": "agent-a",
+            "candidate": {"capture_bytes_verified": True},
+            "recovery": {
+                "path": str(capture_file_1),
+                "sha256": capture_sha_1,
+                "command": f"read-capture-1 {capture_file_1}",
+            },
+        },
+    )
+
+    orig_locked = codex_context._locked
+    lock_entries = 0
+
+    @contextmanager
+    def racing_locked(directory: str):
+        nonlocal lock_entries
+        lock_entries += 1
+        if lock_entries == 2:
+            # Simulate another writer advancing the SAME session+cwd to a new epoch & second capture
+            # between Lock 1 (lifecycle update) and Lock 2 (epoch prefetch resolution).
+            with orig_locked(directory) as root:
+                current = codex_context._state(root)
+                current["context_epoch"] = "epoch-concurrent-2"
+                current["recovery"] = {
+                    "path": str(capture_file_2),
+                    "sha256": capture_sha_2,
+                    "command": f"read-capture-2 {capture_file_2}",
+                }
+                codex_context._save(root, current)
+        with orig_locked(directory) as root:
+            yield root
+
+    executed_commands: list[list[str]] = []
+
+    def spy_prefetch(argv, **kwargs):
+        executed_commands.append(list(argv))
+        raise AssertionError("stale prefetch_command must not execute after recovery source changed")
+
+    monkeypatch.setattr(codex_context, "_locked", racing_locked)
+    monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", spy_prefetch)
+
+    event = {
+        "session_id": "s1",
+        "cwd": str(tmp_path),
+        "hook_event_name": "SessionStart",
+        "source": session_source,
+        "epoch_prefetch": {
+            "enabled": True,
+            "initiator": "turn_driver",
+            "timeout_ms": 10000,
+            "max_output_bytes": 4096,
+            "prefetch_command": [
+                sys.executable,
+                "-m",
+                "loopx.cli",
+                "--format",
+                "json",
+                "quota",
+                "context-read",
+                "--capture-file",
+                str(capture_file_1),
+                "--capture-sha256",
+                capture_sha_1,
+                "--select",
+                "/summary",
+            ],
+            "reclaimed_turns": 25,
+            "dropped_failures": 1,
+            "failure_facts": ["fact-1"],
+            "open_obligations": ["ob-1"],
+        },
+    }
+
+    res = codex_context.codex_context_hook(str(ctx_dir), event)
+    hook_out = res["hookSpecificOutput"]
+    assert lock_entries == 2
+    assert executed_commands == []
+    assert "epochPrefetch" not in hook_out
+    assert "STALE CAPTURE 1 SUMMARY" not in hook_out["additionalContext"]
+    assert f"read-capture-1 {capture_file_1}" not in hook_out["additionalContext"]
+    assert f"read-capture-2 {capture_file_2}" in hook_out["additionalContext"]
+
+    disk_after = codex_context._state(ctx_dir)
+    assert disk_after["context_epoch"] == "epoch-concurrent-2"
+    assert disk_after["recovery"]["path"] == str(capture_file_2)
+    assert disk_after["recovery"]["sha256"] == capture_sha_2
+    assert "epoch_prefetch" not in disk_after
+    assert not (ctx_dir / "epoch_prefetch").exists()
+    assert not (ctx_dir / "epoch_prefetch.sqlite").exists()
+
+
+def test_quiet_turn_dual_store_serialization_and_unique_atomic_temp_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Quiet-Turn File+SQLite reads/writes must acquire exclusive_file_lock and stay conflict-free under concurrency."""
+    from contextlib import contextmanager
+    import threading
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+    from loopx.control_plane.turn_driver import quiet_turn_store as qts
+
+    goal_root = tmp_path / "goals" / "goal-a"
+    journal_path = goal_root / "turns" / "turn-1.json"
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    plan = {
+        "goal_id": "goal-a",
+        "transaction": {"agent_id": "agent-a", "turn_key": "sha256:" + "a" * 64},
+        "route": {"kind": "wait", "would_invoke_host": False},
+        "work_contract": {"must_attempt": False, "quiet_noop_allowed": True},
+    }
+    settled = {"ok": True, "status": "committed"}
+
+    locked_paths: list[Path] = []
+    orig_lock = qts.exclusive_file_lock
+
+    @contextmanager
+    def spy_lock(path: Path, *args, **kwargs):
+        locked_paths.append(Path(path))
+        with orig_lock(path, *args, **kwargs):
+            yield
+
+    monkeypatch.setattr(qts, "exclusive_file_lock", spy_lock)
+    monkeypatch.setattr(ep_mod, "exclusive_file_lock", spy_lock)
+
+    qts.commit_turn_quiet_state_after_success(
+        settled=settled,
+        epoch_metadata={"quiet_turn": {"enabled": True, "skipped": False}},
+        plan=plan,
+        journal_path=journal_path,
+        goal_id="goal-a",
+        settlement_lineage={"agent_id": "agent-a"},
+        options={"quiet_turn": {"enabled": True, "current_state_digest": "digest-init"}},
+    )
+    assert any(p.parent == goal_root / "quiet_turn" for p in locked_paths)
+
+    locked_paths.clear()
+    _ep, quiet_meta, _req = ep_mod.prepare_turn_epoch_context(
+        plan=plan,
+        request={"turn_key": "sha256:" + "a" * 64},
+        journal_path=journal_path,
+        goal_id="goal-a",
+        agent_id="agent-a",
+        turn_key="sha256:" + "a" * 64,
+        project=tmp_path,
+        quiet_turn={"enabled": True, "current_state_digest": "digest-init"},
+    )
+    assert quiet_meta is not None and quiet_meta.get("state_conflict") is not True
+    assert any(p.parent == goal_root / "quiet_turn" for p in locked_paths)
+
+    # Restore real lock before multi-threaded stress check.
+    monkeypatch.setattr(qts, "exclusive_file_lock", orig_lock)
+    hook_dir = tmp_path / "hook-dir"
+    hook_dir.mkdir(mode=0o700)
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            for step in range(8):
+                qts.resolve_codex_context_quiet_turn_hook(
+                    hook_name="Stop",
+                    state={"goal_id": "goal-a", "agent_id": "agent-a"},
+                    event={
+                        "quiet_turn": {
+                            "enabled": True,
+                            "quiet_noop_allowed": True,
+                            "must_attempt": False,
+                            "current_state_digest": f"digest-{idx}-{step}",
+                        }
+                    },
+                    recovery=None,
+                    root_dir=hook_dir,
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    final_meta = qts.resolve_quiet_turn_metadata(
+        scope_key="codex_context:goal-a:agent-a",
+        file_path=hook_dir / "quiet_turn_state.json",
+        sqlite_path=hook_dir / "epoch_prefetch.sqlite",
+        enabled=True,
+        current_state_digest="digest-final",
+        record_if_changed=False,
+    )
+    assert final_meta.get("state_conflict") is not True
+    assert final_meta.get("state_corrupt") is not True
 
 
 def test_codex_context_hook_session_switch_passes_post_transition_state_to_quiet_turn(

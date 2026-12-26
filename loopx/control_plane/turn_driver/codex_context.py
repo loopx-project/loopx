@@ -598,6 +598,18 @@ def _ready_preparation_page_confirmed(page: Mapping[str, Any], consumed: Any) ->
     )
 
 
+def _build_codex_context_raw_recovery_texts(command: str) -> tuple[str, str]:
+    continuation_text = _context_continuation_instructions(command)
+    raw_recovery_text = (
+        "LoopX model-context baseline invalidated. Saved files remain available. "
+        + continuation_text
+        + CONTEXT_CAPTURE_SELECTION_GUIDANCE
+        + NATIVE_CONTEXT_OUTPUT_GUIDANCE
+        + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE
+    )
+    return continuation_text, raw_recovery_text
+
+
 def _resolve_codex_context_hook_output(
     *,
     directory: str,
@@ -614,14 +626,7 @@ def _resolve_codex_context_hook_output(
     from .semantic_unit_hook import merge_semantic_unit_hook_output
 
     if name == "SessionStart" and recovery_needed and isinstance(recovery, dict) and recovery.get("command"):
-        continuation_text = _context_continuation_instructions(recovery["command"])
-        raw_recovery_text = (
-            "LoopX model-context baseline invalidated. Saved files remain available. "
-            + continuation_text
-            + CONTEXT_CAPTURE_SELECTION_GUIDANCE
-            + NATIVE_CONTEXT_OUTPUT_GUIDANCE
-            + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE
-        )
+        continuation_text, raw_recovery_text = _build_codex_context_raw_recovery_texts(str(recovery["command"]))
         prefetch_hook: dict[str, Any] | None = None
         if lifecycle_ok:
             try:
@@ -636,6 +641,9 @@ def _resolve_codex_context_hook_output(
                     save_state_fn=_save,
                     continuation_text=continuation_text,
                     raw_recovery_text=raw_recovery_text,
+                    raw_recovery_text_builder=lambda rec: _build_codex_context_raw_recovery_texts(
+                        str(rec["command"]),
+                    )[1],
                 )
             except EffectRuntimeRejected:
                 # An invalid optional prefetch must leave raw recovery reachable.
