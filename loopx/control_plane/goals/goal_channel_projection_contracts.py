@@ -97,19 +97,6 @@ def _text(value: object, *, limit: int = 180) -> str | None:
     return compact_goal_channel_text(value, limit=limit)
 
 
-def _copy_compact_text_fields(
-    target: dict[str, object],
-    source: Mapping[str, object],
-    keys: tuple[str, ...],
-    *,
-    limit: int,
-) -> None:
-    for key in keys:
-        value = _text(source.get(key), limit=limit)
-        if value is not None:
-            target[key] = value
-
-
 def _raw_material_keys(*values: object) -> list[str]:
     keys: set[str] = set()
 

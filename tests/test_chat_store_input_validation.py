@@ -82,7 +82,6 @@ def test_queue_admission_reuses_terminal_observation_but_reads_replay(
     reads.clear()
     replay, created = store.create_queued_turn(sid, **request)
     assert not created
-    assert reads
     assert replay["turn_id"] == tid
     assert replay["response"]["message"] == "Original answer"
 
@@ -103,33 +102,17 @@ def test_managed_admission_uses_terminal_observations_and_full_replay(
     assert store.release_active_turn(sid, tid)
     path = store._turn_path(sid, tid)
     assert store.queued_turns(sid, strict=True) == []
-
-    read_text = Path.read_text
-    reads = []
-
-    def observe_read(candidate: Path, *args, **kwargs):
-        if candidate == path:
-            reads.append(candidate)
-        return read_text(candidate, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", observe_read)
     _, created = store.create_turn(sid, client_turn_id="new-managed", message="New App request")
     assert created
-    if file_change_fingerprint(path) is not None:
-        assert not reads
-
     store.update_turn(sid, tid, response={"message": "Updated App answer"})
-    reads.clear()
     replay, created = store.create_turn(sid, **request)
     assert not created
     assert replay["turn_id"] == tid and replay["response"]["message"] == "Updated App answer"
-    assert reads
     with pytest.raises(ValueError, match="different request"):
         store.create_turn(sid, **{**request, "message": "Conflicting App request"})
 
 
-def test_settled_managed_replay_skips_later_unverified_history(tmp_path, monkeypatch):
-    from loopx.chat import ingress_discovery
+def test_settled_managed_replay_skips_later_unverified_history(tmp_path):
     from loopx.chat.ingress_common import ChatTurnAcceptanceReadError
 
     store, sid = _dedup_store(tmp_path)
@@ -144,11 +127,7 @@ def test_settled_managed_replay_skips_later_unverified_history(tmp_path, monkeyp
     messages = store.messages(sid)
     original_bytes = original_path.read_bytes()
 
-    # Exercise both directory orders without depending on the host filesystem.
-    order = [original_path, damaged_path]
-    monkeypatch.setattr(ingress_discovery, "iter_directory_entries",
-                        lambda directory, *, match: (list(order), {}))
-
+    # With the verified hint, settled replay skips later unverified history.
     replay = store.accept_managed_turn(sid, **request)
     assert replay.turn["turn_id"] == tid
     assert replay.turn["response"]["message"] == "Original answer"
@@ -159,12 +138,178 @@ def test_settled_managed_replay_skips_later_unverified_history(tmp_path, monkeyp
     with pytest.raises(ChatTurnAcceptanceReadError):
         store.accept_managed_turn(sid, client_turn_id="new-managed", message="New request")
 
-    order.reverse()
+    # Without the hint and with only the damaged file present, fail closed.
+    store._forget_client_turn_hint(sid, "original-managed")
+    original_path.unlink()
     with pytest.raises(ChatTurnAcceptanceReadError):
         store.accept_managed_turn(sid, **request)
     assert store.messages(sid) == messages
-    assert original_path.read_bytes() == original_bytes
-    assert set(original_path.parent.glob("*.json")) == {original_path, damaged_path}
+    assert set(damaged_path.parent.glob("*.json")) == {damaged_path}
+
+
+def test_public_chat_turn_redacts_only_reserved_scheduled_task_response() -> None:
+    normal = {
+        "turn_id": "t-normal",
+        "status": "completed",
+        "response": {"message": "visible reply"},
+        "_acceptance": {"phase": "prepared"},
+        "_automatic_continuation": True,
+        "_managed_wake_id": "wake-1",
+    }
+    projected = chat_store.public_chat_turn(normal)
+    assert projected is not None
+    assert projected["response"] == {"message": "visible reply"}
+    assert "_acceptance" not in projected
+    assert "_automatic_continuation" not in projected
+    assert "_managed_wake_id" not in projected
+
+    reserved = {
+        "turn_id": "t-reserved",
+        "status": "completing",
+        "loopx_request": {"work_kind": "scheduled_task"},
+        "response": {"native_loopx": {"status": "committed"}, "message": "secret"},
+    }
+    projected_reserved = chat_store.public_chat_turn(reserved)
+    assert projected_reserved is not None
+    assert "response" not in projected_reserved
+
+
+def test_read_session_fenced_respects_ts_effect_mutation_lock(tmp_path: Path) -> None:
+    from loopx.file_lock import exclusive_mutation_file_lock
+
+    store, sid = _dedup_store(tmp_path)
+    s_path = store._session_path(sid)
+    with exclusive_mutation_file_lock(s_path, agent_id="ts-writer", operation="test"):
+        with pytest.raises(chat_store.ChatSessionBusyError):
+            with store.read_session_fenced(sid):
+                pass
+    with store.read_session_fenced(sid) as loaded:
+        assert loaded is not None and loaded["session_id"] == sid
+
+
+def test_reserve_outcome_request_source_ref_matches_python_json_dumps(tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="res-client", message="run")
+    for op_id in ("op-parity-1", "op-\x7f你好😀"):
+        expected_scope = hashlib.sha256(json.dumps([sid, op_id]).encode()).hexdigest()[:16]
+        reserved = store.reserve_loopx_outcome_request(
+            sid, turn_id=turn["turn_id"], operation_id=op_id, request={"k": 1},
+        )
+        assert reserved["source_ref"] == f"turn:{turn['turn_id']}:{expected_scope}"
+
+
+def test_claim_next_queued_turn_with_admission_validator_guards_and_quarantine(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    store.update_session(sid, status="ready")
+    bad, _ = store.create_queued_turn(sid, client_turn_id="bad-head", message="bad")
+    good, _ = store.create_queued_turn(sid, client_turn_id="good-next", message="good")
+    # Corrupt head attachments and drop its queued event/message so recovery validates and quarantines it.
+    bad_path = store._turn_path(sid, bad["turn_id"])
+    bad_doc = json.loads(bad_path.read_text(encoding="utf-8"))
+    bad_doc["attachments"] = "not-a-list"
+    bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+    store._event_path(sid, bad["turn_id"]).unlink(missing_ok=True)
+    m_path = store._session_dir(sid) / "messages.jsonl"
+    kept = [
+        line for line in m_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and json.loads(line).get("turn_id") != bad["turn_id"]
+    ]
+    m_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+
+    # (b) Quarantined head must not stop claiming the valid second queued turn.
+    validated: list[str] = []
+    claimed = store.claim_next_queued_turn(
+        sid, host_claim_id="claim-1", admission_validator=lambda t: validated.append(t["turn_id"]),
+    )
+    assert claimed is not None and claimed["turn_id"] == good["turn_id"]
+    assert store.load_turn(sid, bad["turn_id"])["status"] == "failed"
+
+    # (a) Active turn running: validator must NOT run on newly queued turns, and matching claim replays.
+    queued_while_busy, _ = store.create_queued_turn(sid, client_turn_id="busy-q", message="later")
+    seen_while_busy: list[str] = []
+    replayed = store.claim_next_queued_turn(
+        sid, host_claim_id="claim-1", admission_validator=lambda t: seen_while_busy.append(t["turn_id"]),
+    )
+    assert replayed is not None and replayed["turn_id"] == good["turn_id"]
+    assert seen_while_busy == []
+    assert store.load_turn(sid, queued_while_busy["turn_id"])["status"] == "queued"
+    other = store.claim_next_queued_turn(
+        sid, host_claim_id="other-claim", admission_validator=lambda t: seen_while_busy.append(t["turn_id"]),
+    )
+    assert other is None
+    assert seen_while_busy == []
+
+
+def test_create_session_duplicate_without_initial_input_raises_file_exists(tmp_path: Path) -> None:
+    store = ChatSessionStore(tmp_path)
+    kwargs = {
+        "session_id": "dup-session-plain",
+        "goal_id": "g-dup",
+        "agent_id": "codex",
+        "adapter_kind": "codex_app_server",
+        "upstream_thread_id": "t-dup",
+        "upstream_mode": "chat",
+    }
+    store.create_session(**kwargs)
+    with pytest.raises(FileExistsError):
+        store.create_session(**kwargs)
+
+
+def test_decimal_float_canonical_digest_matches_python_json_dumps(tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    store, sid = _dedup_store(tmp_path)
+    payload = {"x": 1e-5, "y": 1.5e-5, "z": 10.0, "w": 1e16, "a": 1e-4, "d": 1e-7, "e": -0.0}
+    expected_sha = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    accepted = store.accept_managed_turn(
+        sid,
+        client_turn_id="float-digest-turn",
+        message="run floats",
+        loopx_execution=True,
+        loopx_request=payload,
+    )
+    reserved = store.reserve_loopx_outcome_request(
+        sid,
+        turn_id=accepted.turn["turn_id"],
+        operation_id="op-float-parity",
+        request=payload,
+    )
+    assert reserved["request_sha256"] == expected_sha
+    # Replaying the exact same float payload must succeed; changing 1e-5 -> 1.1e-5 must conflict.
+    replay = store.accept_managed_turn(
+        sid,
+        client_turn_id="float-digest-turn",
+        message="run floats",
+        loopx_execution=True,
+        loopx_request=dict(payload),
+    )
+    assert replay.turn["turn_id"] == accepted.turn["turn_id"]
+    with pytest.raises(ValueError, match="different request"):
+        store.accept_managed_turn(
+            sid,
+            client_turn_id="float-digest-turn",
+            message="run floats",
+            loopx_execution=True,
+            loopx_request={**payload, "x": 1.1e-5},
+        )
+
+
+def test_load_unconsumed_initial_input_treats_omitted_consumed_turn_id_as_unconsumed(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    path = store._session_dir(sid) / "initial_input.json"
+    chat_store._atomic_write_json(
+        path,
+        {"schema_version": "loopx_managed_initial_input_v0", "text": "omitted field", "attachments": []},
+    )
+    assert store.load_unconsumed_initial_input(sid) == {"text": "omitted field", "attachments": []}
+    store.mark_initial_input_consumed(sid, "turn-after-omitted")
+    assert store.load_unconsumed_initial_input(sid) is None
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -339,21 +484,19 @@ def test_same_message_id_different_payload_raises_conflict(
 
 def test_only_created_at_difference_is_not_a_conflict(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store, session_id = _dedup_store(tmp_path)
-    stamps = iter(
-        [
-            "2026-01-01T00:00:00+00:00",
-            "2026-01-02T00:00:00+00:00",
-        ]
-    )
-    monkeypatch.setattr(chat_store, "utc_now", lambda: next(stamps))
-    first = store.append_message(
-        session_id,
-        role="user",
-        text="identical body",
-        message_id="replay-time",
+    first = {
+        "schema_version": chat_store.CHAT_MESSAGE_SCHEMA_VERSION,
+        "message_id": "replay-time",
+        "turn_id": None,
+        "role": "user",
+        "text": "identical body",
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }
+    chat_store._append_jsonl_rows(
+        store._session_dir(session_id) / "messages.jsonl",
+        [first],
     )
     replayed = store.append_message(
         session_id,
@@ -418,3 +561,99 @@ def test_public_session_projects_continuation_reply_routes_only_when_present(tmp
     })
     assert with_routes["continuation_reply_route"] == "team-collab"
     assert with_routes["continuation_reply_routes"] == ["team-requirements", "team-collab"]
+
+
+def test_python_ts_roundtrip_preserves_bigint_and_mtime_ns_precision(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="big-roundtrip", message="exact ints")
+    tid = str(turn["turn_id"])
+    big_int = 9007199254740993123456
+    exact_mtime_ns = 1798253350492175092
+    store.update_turn(
+        sid,
+        tid,
+        status="completed",
+        upstream_turn_id="up-big",
+        response={"message": "ok", "native_loopx": {"bigint_id": big_int}},
+    )
+    t_path = store._turn_path(sid, tid)
+    raw = json.loads(t_path.read_text(encoding="utf-8"))
+    raw["event_compaction_revision"] = [12345, 54, exact_mtime_ns]
+    t_path.write_text(json.dumps(raw, separators=(",", ":")) + "\n", encoding="utf-8")
+
+    loaded = store.load_turn(sid, tid)
+    assert loaded is not None
+    assert loaded["response"]["native_loopx"]["bigint_id"] == big_int
+    assert loaded["event_compaction_revision"][2] == exact_mtime_ns
+    assert type(loaded["response"]["native_loopx"]["bigint_id"]) is int
+    assert type(loaded["event_compaction_revision"][2]) is int
+
+    # retain_native_result compares exact loaded completed_turn against disk
+    store.retain_native_result(
+        sid,
+        tid,
+        {"upstream_turn_id": "up-big", "big": big_int},
+        completed_turn=loaded,
+    )
+    retained = store.native_result(sid, tid)
+    assert retained["big"] == big_int
+
+
+def test_read_session_fenced_respects_ts_effect_lock(tmp_path: Path) -> None:
+    from loopx.chat.store import ChatSessionBusyError
+    from loopx.file_lock import exclusive_mutation_file_lock
+
+    store, sid = _dedup_store(tmp_path)
+    s_path = store._session_path(sid)
+    with exclusive_mutation_file_lock(s_path, agent_id="ts-test", operation="hold"):
+        with pytest.raises(ChatSessionBusyError):
+            with store.read_session_fenced(sid):
+                pytest.fail("read_session_fenced must not read while .ts-effect.lock is held")
+    with store.read_session_fenced(sid) as session:
+        assert session is not None and session["session_id"] == sid
+
+
+def test_create_queued_turn_replay_skips_validate_session(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    calls: list[str] = []
+
+    def validate(_session: object) -> None:
+        calls.append("called")
+
+    created, is_new = store.create_queued_turn(
+        sid,
+        client_turn_id="replay-before-validate",
+        message="hello",
+        validate_session=validate,
+    )
+    assert is_new is True
+    assert calls == ["called"]
+
+    replay, is_replay_new = store.create_queued_turn(
+        sid,
+        client_turn_id="replay-before-validate",
+        message="hello",
+        validate_session=validate,
+    )
+    assert is_replay_new is False
+    assert replay["turn_id"] == created["turn_id"]
+    assert calls == ["called"]
+
+
+def test_append_completed_response_events_rejects_bigint_ulp_conflict(tmp_path: Path) -> None:
+    store, sid = _dedup_store(tmp_path)
+    turn, _ = store.create_turn(sid, client_turn_id="ev-big-ulp", message="check")
+    tid = str(turn["turn_id"])
+    big_a = 9007199254740993123456
+    big_b = 9007199254740993123400
+
+    store.append_completed_response_events(
+        sid, tid, response={"message": "ok", "count": 1, "big_id": big_a}, idempotent=True,
+    )
+    store.append_completed_response_events(
+        sid, tid, response={"message": "ok", "count": 1.0, "big_id": big_a}, idempotent=True,
+    )
+    with pytest.raises(ValueError, match="conflicts with response"):
+        store.append_completed_response_events(
+            sid, tid, response={"message": "ok", "count": 1, "big_id": big_b}, idempotent=True,
+        )

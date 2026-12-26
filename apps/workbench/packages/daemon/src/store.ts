@@ -177,6 +177,8 @@ export interface ScheduleRecord {
   lastFiredAt: string | null;
   /** Exclusive start of the unaccounted enabled interval. Null for paused or pre-upgrade schedules. */
   recoveryFrom?: string | null;
+  /** The one missed receipt still eligible for catch-up under this configuration. */
+  pendingCatchUpId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -325,6 +327,7 @@ interface ScheduleRow {
   run_count: number;
   last_fired_at: string | null;
   recovery_from: string | null;
+  pending_catch_up_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -360,6 +363,7 @@ const toSchedule = (r: ScheduleRow): ScheduleRecord => ({
   runCount: r.run_count ?? 0,
   lastFiredAt: r.last_fired_at,
   recoveryFrom: r.recovery_from,
+  pendingCatchUpId: r.pending_catch_up_id,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -769,6 +773,7 @@ export class Store {
       if (!schedCols.some(c => c.name === 'run_count')) this.db.exec('ALTER TABLE schedules ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0');
       // Older rows have no reliable enable time. Let the first startup establish it without replay.
       if (!schedCols.some(c => c.name === 'recovery_from')) this.db.exec('ALTER TABLE schedules ADD COLUMN recovery_from TEXT');
+      if (!schedCols.some(c => c.name === 'pending_catch_up_id')) this.db.exec('ALTER TABLE schedules ADD COLUMN pending_catch_up_id TEXT');
     });
     this.migrateLegacyHandovers();
     // What was said in each turn, whole: the user's words and the agent's. An answer is stored as
@@ -2211,9 +2216,9 @@ export class Store {
   createSchedule(s: ScheduleRecord): ScheduleRecord {
     this.db
       .prepare(
-        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count, recovery_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count, recovery_from, pending_catch_up_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0, s.recoveryFrom ?? null);
+      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0, s.recoveryFrom ?? null, s.enabled && s.catchUp ? s.pendingCatchUpId ?? null : null);
     return this.getSchedule(s.id)!;
   }
 
@@ -2223,8 +2228,8 @@ export class Store {
     const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
     const recoveryFrom = next.enabled ? next.recoveryFrom ?? null : null;
     this.db
-      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ?, recovery_from = ? WHERE id = ?')
-      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, recoveryFrom, id);
+      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ?, recovery_from = ?, pending_catch_up_id = ? WHERE id = ?')
+      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, recoveryFrom, next.enabled && next.catchUp ? next.pendingCatchUpId ?? null : null, id);
     return this.getSchedule(id);
   }
 

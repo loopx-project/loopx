@@ -181,7 +181,7 @@ def test_explicit_ordinary_goal_capture_preserves_context_without_activation(tmp
             'print("Retained counterexample used; candidates 8 and 9 completed together.")')
         pending['command'] = 'python3 -c ' + shlex.quote(script)
         def work(guard):
-            from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+            from loopx.extensions.codex_stdio import StdioNativeGoalTransport
             env = {**os.environ, 'LOOPX_REGISTRY': str(branch_registry), 'LOOPX_RUNTIME_ROOT': str(branch_root),
                 'LOOPX_GOAL_ID': 'branch', 'LOOPX_AGENT_ID': 'branch-actor'}
             with StdioNativeGoalTransport.spawn([env['CODEX_BIN'], '-c', 'features.goals=false', 'app-server', '--listen', 'stdio://'],

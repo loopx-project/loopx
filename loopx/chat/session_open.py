@@ -1590,7 +1590,18 @@ class ChatSessionLifecycleMixin:
                         "project_context_migration": legacy_project_context, "manager_profile_changed": manager_profile_changed,
                         "settings_changed": settings_changed, "executor_reallocated": model_allocation is not None,
                         "isolated_answer_review": answer_fallback})
+            from .oar_chat_adapter import OarChatAdapter, should_rotate_bloated_agy_oar_thread
+
             oar_worktree_rotated = False
+            oar_bloat_rotated = bool(
+                resume_unrestricted_oar
+                and should_rotate_bloated_agy_oar_thread(
+                    self,
+                    session=session,
+                    selected_agent=str(selected_agent),
+                    native_resume=native_resume,
+                )
+            )
             recovered_empty_oar_resume = False
             start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
@@ -1624,10 +1635,8 @@ class ChatSessionLifecycleMixin:
             def start_adapter(resume_thread_id: str | None) -> ChatRuntimeAdapter:
                 return self._start_adapter(**start_kwargs, resume_thread_id=resume_thread_id)
 
-            from .oar_chat_adapter import OarChatAdapter
-
             try:
-                adapter = start_adapter(native_resume)
+                adapter = start_adapter(None if oar_bloat_rotated else native_resume)
             except Exception as exc:
                 is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
 
@@ -1665,7 +1674,7 @@ class ChatSessionLifecycleMixin:
                 # Check the ID returned by the handshake. Recovery and relocation
                 # can explicitly start a fresh thread above.
                 if (native_resume and (resume_unrestricted_oar or refresh_oar_model)
-                        and not recovered_empty_oar_resume and not oar_worktree_rotated
+                        and not recovered_empty_oar_resume and not oar_worktree_rotated and not oar_bloat_rotated
                         and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
                     raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
                                               error_code="unsupported_configuration", gate=None)
@@ -1784,12 +1793,12 @@ class ChatSessionLifecycleMixin:
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
                 elif (conversation_scope(session)["kind"] == "owner_goal"
-                      and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE) or recovery_changes:
+                      and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE) or recovery_changes or oar_bloat_rotated:
                     goal_changes: dict[str, Any] = {}
                     if (conversation_scope(session)["kind"] == "owner_goal"
                             and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE):
                         goal_changes["coordination_context_version"] = PROJECT_CONTEXT_VERSION
-                    if oar_worktree_rotated:
+                    if oar_worktree_rotated or oar_bloat_rotated:
                         rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
                         if rotated:
                             goal_changes.update(rotated, last_error_code=None)

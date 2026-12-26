@@ -88,27 +88,6 @@ def _load_committed_replan_settlement_journal(
     return journal
 
 
-def has_committed_replan_settlement_proof(
-    *,
-    runtime_root: Path,
-    registry_path: Path | None,
-    settlement_identity: SettlementIdentity,
-    turn_key: str,
-    goal_ref: Mapping[str, object] | None,
-) -> bool:
-    """Verify both Turn journal commit status and durable settlement receipts."""
-    return (
-        _load_committed_replan_settlement_journal(
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-            settlement_identity=settlement_identity,
-            turn_key=turn_key,
-            goal_ref=goal_ref,
-        )
-        is not None
-    )
-
-
 def _source_runtime_root(
     *,
     registry_path: Path | None,

@@ -115,52 +115,12 @@ def _recovery_feedback(result: Mapping[str, object]) -> dict[str, object]:
     return {"progress_recovered": True, "text": "本轮进展已恢复。"}
 
 
-def _same_session(turn: Mapping[str, object], store: ChatSessionStore) -> bool:
-    session_id = turn.get("session_id")
-    request = turn.get("loopx_request")
-    actor = request.get("actor") if isinstance(request, Mapping) else None
-    if (not isinstance(actor, Mapping) or turn.get("status") != "completed"
-            or not isinstance(session_id, str) or actor.get("session_id") != session_id):
-        return False
-    try:
-        session = store.load_session(session_id)
-        if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
-            ("session_id", "session_id"), ("goal_id", "goal_id"),
-            ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
-        )):
-            return False
-        return True
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return False
-
-
 def _wait_feedback(
-    turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController,
+    turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController, store: ChatSessionStore,
 ) -> dict[str, object]:
-    """Only display known diagnostics from this stopped attempt. Never echo host prose."""
-    from ...control_plane.turn_driver.host_candidate import stopped_result_reason
-    from .managed_progress import _original_journal
+    from .managed_progress import stopped_wait_reason
 
-    receipt, effects = result.get("receipt"), result.get("effects")
-    if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
-            or receipt.get("status") != "stopped"
-            or receipt.get("result_kind") != "wait" or receipt.get("turn_key") != result.get("resume_turn_key")
-            or not isinstance(effects, Mapping) or effects.get("quota_spent") is not False
-            or type(result.get("quota_slot_spend_count")) is not int or result["quota_slot_spend_count"] != 0):
-        return {}
-    try:
-        matched = _original_journal(controller, turn, result, kind="wait", status="stopped")
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return {}
-    if not matched:
-        return {}
-    _, _, identity, journal = matched
-    lineage = receipt.get("lineage")
-    if (journal.get("receipt") != receipt or not isinstance(lineage, Mapping)
-            or any(lineage.get(k) != v for k, v in (
-                ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
-        return {}
-    reason = stopped_result_reason(journal, receipt)
+    reason = stopped_wait_reason(controller, store, turn, result)
     if reason is None:
         return {}
     if reason not in _WAIT_REASONS:
@@ -171,9 +131,9 @@ def _wait_feedback(
 def _recovered(
     turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
 ) -> ProgressReadback | None:
-    from .managed_progress import recovered_progress_readback
+    from .managed_progress import recovered_progress_readback, same_managed_session
 
-    if not _same_session(turn, store):
+    if not same_managed_session(turn, store):
         return None
     try:
         return recovered_progress_readback(store, turn, controller=controller)
@@ -206,10 +166,8 @@ def _feedback(
     is_interval_wait = result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait"
     if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
         return {}
-    if (store is not None and controller is not None and result.get("result_kind") == "wait"
-            and result.get("status") == "stopped"
-            and result.get("ok") is True and _same_session(turn, store)):
-        return _wait_feedback(turn, result, controller)
+    if store is not None and controller is not None and result.get("result_kind") == "wait":
+        return _wait_feedback(turn, result, controller, store)
     if store is not None and result.get("ok") is False and not is_interval_wait:
         progress = _recovered(turn, store, controller)
         if progress:

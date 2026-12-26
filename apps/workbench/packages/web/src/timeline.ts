@@ -532,6 +532,8 @@ export interface Note {
   file?: string;
   /** An image quoted out of the conversation, serialised as the 图片： line. */
   image?: NoteImage;
+  /** 1-based indices into the message's attached images bound to this note, serialised as 附图：图片 X. */
+  attachedImages?: number[];
   /** The earlier conversation of a handover chain the passage was picked out of. The agent cannot
    * see that one, so the note says where to read it; the person sees the note as any other. */
   source?: NoteSource;
@@ -545,10 +547,41 @@ export interface NoteSource { threadId: string; turnId: string; elsewhere?: bool
 const NOTE_HEAD = /^\[注释 (\d+)\]$/;
 const NOTE_FILE = '文件：';
 const NOTE_IMAGE = '图片：';
+const NOTE_ATTACHED = '附图：';
+const NOTE_ATTACHED_ITEM = /^图片\s*([1-9]\d*)$/;
+const MAX_ATTACHED_IMAGE_INDEX = 9999;
 const NOTE_COMMENT = '评论：';
 const NOTE_ELSEWHERE = '另一个会话';
 const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 (?:loopx-context|loochat|calli) history (\S+) --turn (\S+) 读$/;
 const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_ELSEWHERE : '交接前的会话'}，原文和上下文用 loopx-context history ${source.threadId} --turn ${source.turnId} 读`;
+
+function normalizeAttachedImages(indices?: readonly number[]): number[] | undefined {
+  if (!indices?.length) return undefined;
+  const unique = [...new Set(indices.filter((n) => Number.isSafeInteger(n) && n >= 1 && n <= MAX_ATTACHED_IMAGE_INDEX))].sort((a, b) => a - b);
+  return unique.length ? unique : undefined;
+}
+
+export function formatNoteAttachedImages(indices: readonly number[]): string {
+  return indices.map((n) => `图片 ${n}`).join('、');
+}
+
+export function parseNoteAttachedImages(raw: string): number[] | undefined {
+  const parts = raw.split(/[、,，]/).map((part) => part.trim());
+  if (!parts.length || parts.some((part) => !part)) return undefined;
+  const indices: number[] = [];
+  const seen = new Set<number>();
+  for (const part of parts) {
+    const match = NOTE_ATTACHED_ITEM.exec(part);
+    if (!match) return undefined;
+    const value = Number(match[1]);
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_ATTACHED_IMAGE_INDEX || seen.has(value)) {
+      return undefined;
+    }
+    seen.add(value);
+    indices.push(value);
+  }
+  return indices.sort((a, b) => a - b);
+}
 
 /**
  * A message with numbered notes in front, in plain text any agent reads and can refer back to
@@ -557,6 +590,7 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  *   [注释 1]
  *   文件：writing/题目.md
  *   图片：docs/metrics/overview-q4.png
+ *   附图：图片 1、图片 2
  *   来源：交接前的会话，原文和上下文用 loopx-context history THREAD --turn TURN 读
  *   > the passage
  *   评论：what the user says about it
@@ -573,10 +607,12 @@ export function withNotes(notes: Note[], body: string): string {
           .join('\n')
       : '';
     const comment = note.comment.trim().replace(/\s*\n\s*/g, ' ');
+    const attachedImages = normalizeAttachedImages(note.attachedImages);
     return [
       `[注释 ${i + 1}]`,
       ...(note.file ? [NOTE_FILE + note.file] : []),
       ...(note.image ? [NOTE_IMAGE + formatNoteImage(note.image)] : []),
+      ...(attachedImages ? [NOTE_ATTACHED + formatNoteAttachedImages(attachedImages)] : []),
       ...(note.source ? [sourceLine(note.source)] : []),
       ...(quoted ? [quoted] : []),
       ...(comment ? [NOTE_COMMENT + comment] : []),
@@ -600,13 +636,15 @@ export function splitNotes(text: string): { notes: Note[]; body: string } {
     if (i < lines.length && lines[i].startsWith(NOTE_FILE)) file = lines[i++].slice(NOTE_FILE.length).trim() || undefined;
     let image: NoteImage | undefined;
     if (i < lines.length && lines[i].startsWith(NOTE_IMAGE)) image = parseNoteImage(lines[i++].slice(NOTE_IMAGE.length));
+    let attachedImages: number[] | undefined;
+    if (i < lines.length && lines[i].startsWith(NOTE_ATTACHED)) attachedImages = parseNoteAttachedImages(lines[i++].slice(NOTE_ATTACHED.length));
     const found = i < lines.length ? NOTE_SOURCE_LINE.exec(lines[i]) : null;
     if (found) i += 1;
     const quoted: string[] = [];
     while (i < lines.length && lines[i].startsWith('>')) quoted.push(lines[i++].replace(/^>\s?/, ''));
     let comment = '';
     if (i < lines.length && lines[i].startsWith(NOTE_COMMENT)) comment = lines[i++].slice(NOTE_COMMENT.length).trim();
-    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
+    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(attachedImages ? { attachedImages } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
     end = i;
   }
   if (notes.length === 0) return { notes, body: text };

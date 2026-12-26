@@ -8,9 +8,21 @@ from urllib.parse import parse_qs, urlparse
 from ..control_plane.collaboration.action_store import ActionConflictError
 from ..control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
 from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
+from ..control_plane.runtime.effect_client_errors import (
+    EffectRuntimeHostPermissionError,
+    EffectRuntimeNodeProbeError,
+    EffectRuntimeResponseAmbiguous,
+    EffectRuntimeStartupError,
+)
 from . import redact_local_paths
 from .action_normalization import WorkspaceNotGranted
 from .actions import ProtectedActionGate
+
+_EFFECT_RUNTIME_UNAVAILABLE_ERRORS = (
+    EffectRuntimeNodeProbeError,
+    EffectRuntimeStartupError,
+    EffectRuntimeHostPermissionError,
+)
 
 
 def _query_text(query: Mapping[str, list[str]], key: str, *, limit: int) -> str | None:
@@ -56,6 +68,20 @@ class ChatActionRequestMixin:
         except WorkspaceNotGranted as exc:
             self._send_error(str(exc), status=400, error_code="workspace_not_granted")
             return
+        except _EFFECT_RUNTIME_UNAVAILABLE_ERRORS as exc:
+            if isinstance(exc, EffectRuntimeResponseAmbiguous):
+                self._send_error(
+                    "Typed action preview could not be created.",
+                    status=400,
+                    error_code="action_preview_failed",
+                )
+                return
+            self._send_error(
+                str(exc),
+                status=503,
+                error_code="effect_runtime_unavailable",
+            )
+            return
         except (KeyError, ValueError) as exc:
             self._send_error(str(exc), status=400, error_code="invalid_action_preview")
             return
@@ -85,6 +111,15 @@ class ChatActionRequestMixin:
     def _action_snapshot(self, proposal_id: str) -> None:
         try:
             proposal = self.server.action_service.load(proposal_id)
+        except _EFFECT_RUNTIME_UNAVAILABLE_ERRORS as exc:
+            if isinstance(exc, EffectRuntimeResponseAmbiguous):
+                raise
+            self._send_error(
+                str(exc),
+                status=503,
+                error_code="effect_runtime_unavailable",
+            )
+            return
         except ValueError as exc:
             self._send_error(str(exc), status=400, error_code="invalid_proposal_id")
             return
@@ -107,6 +142,15 @@ class ChatActionRequestMixin:
                 context_kind=_query_text(query, "context_kind", limit=200),
                 status=_query_text(query, "status", limit=80),
             )
+        except _EFFECT_RUNTIME_UNAVAILABLE_ERRORS as exc:
+            if isinstance(exc, EffectRuntimeResponseAmbiguous):
+                raise
+            self._send_error(
+                str(exc),
+                status=503,
+                error_code="effect_runtime_unavailable",
+            )
+            return
         except ValueError as exc:
             self._send_error(str(exc), status=400, error_code="invalid_action_query")
             return
@@ -145,6 +189,15 @@ class ChatActionRequestMixin:
         except ActionConflictError as exc:
             self._send_error(str(exc), status=409, error_code="action_conflict")
             return
+        except _EFFECT_RUNTIME_UNAVAILABLE_ERRORS as exc:
+            if isinstance(exc, EffectRuntimeResponseAmbiguous):
+                raise
+            self._send_error(
+                str(exc),
+                status=503,
+                error_code="effect_runtime_unavailable",
+            )
+            return
         except ValueError as exc:
             self._send_error(str(exc), status=400, error_code=invalid_code)
             return
@@ -179,6 +232,23 @@ class ChatActionRequestMixin:
             mutate=mutate,
         )
 
+    def _send_canonical_apply_failure(self, proposal_id: str) -> None:
+        proposal = self._mark_action_failed(
+            proposal_id,
+            "canonical_action_failed",
+            "Canonical LoopX service did not complete the transition.",
+        )
+        payload: dict[str, object] = {
+            "ok": False,
+            "error": "Typed action could not be applied through its canonical LoopX service.",
+            "error_code": "canonical_action_failed",
+        }
+        if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
+            # Present the original confirmation's durable facts, including
+            # when the first write succeeded and this acknowledgement failed.
+            payload["proposal"] = proposal
+        self._send_json(payload, status=424)
+
     def _action_apply(self, proposal_id: str) -> None:
         proposal: dict[str, object] | None
         try:
@@ -208,26 +278,22 @@ class ChatActionRequestMixin:
         except ActionConflictError as exc:
             self._send_error(str(exc), status=409, error_code="action_conflict")
             return
+        except _EFFECT_RUNTIME_UNAVAILABLE_ERRORS as exc:
+            if isinstance(exc, EffectRuntimeResponseAmbiguous):
+                self._send_canonical_apply_failure(proposal_id)
+                return
+            self._send_error(
+                str(exc),
+                status=503,
+                error_code="effect_runtime_unavailable",
+            )
+            return
         except ValueError as exc:
             self._mark_action_failed(proposal_id, "invalid_canonical_transition", str(exc))
             self._send_error(str(exc), status=400, error_code="invalid_action_apply")
             return
         except Exception:
-            proposal = self._mark_action_failed(
-                proposal_id,
-                "canonical_action_failed",
-                "Canonical LoopX service did not complete the transition.",
-            )
-            payload: dict[str, object] = {
-                "ok": False,
-                "error": "Typed action could not be applied through its canonical LoopX service.",
-                "error_code": "canonical_action_failed",
-            }
-            if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
-                # Present the original confirmation's durable facts, including
-                # when the first write succeeded and this acknowledgement failed.
-                payload["proposal"] = proposal
-            self._send_json(payload, status=424)
+            self._send_canonical_apply_failure(proposal_id)
             return
         proposal = result["proposal"]
         if proposal.get("status") == "stale":

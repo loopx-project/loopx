@@ -1,7 +1,7 @@
 """Shared failure-backoff witness and cache helpers for idle pump schedulers.
 
 Neutral infrastructure shared by Managed LoopX continuation scheduling
-(`managed_session_scheduler.py`) and Steward portfolio monitoring
+(`loopx/managed_runtime/scheduler.py`) and Steward portfolio monitoring
 (`steward_monitor_pump.py`).
 """
 

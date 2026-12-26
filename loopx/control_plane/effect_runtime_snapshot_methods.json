@@ -21,6 +21,7 @@
   "work_item.lifecycle.evaluate",
   "capability_hook.turn_context.project",
   "work_item.interaction_reads.project",
+  "scheduler.automation_liveness.evaluate",
   "scheduler.hint.project",
   "work_item.task_graph.goal_topology",
   "work_item.task_graph.status",
@@ -51,10 +52,12 @@
   "work_item.external_progress_review.evaluate",
   "goals.goal_channel_projection.policy",
   "goal.lifecycle_board.project",
+  "goal.orphaned_state.evaluate",
   "goal.vision_packet.compact",
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
   "agents.scope.evaluate",
   "status.diagnose_projection.project",
-  "quota.blocked_transition_notice.evaluate"
+  "quota.blocked_transition_notice.evaluate",
+  "chat.store.transact"
 ]
