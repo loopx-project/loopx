@@ -600,10 +600,10 @@ function quotaRecoveryAttempt(
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
   const retryOperation = nextManagedRetryOperation(parsed);
   const afterDelay = (seconds: number) => evaluateManagedRetryDelay(completedMicros, nowMs, seconds, retryOperation);
+  const validTarget = review || choices
+    ? request.todo_id === null
+    : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     // Stop is durable before Chat changes status. Even server_restarted can mask it.
     if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
       return {retry_allowed: false};
@@ -618,19 +618,17 @@ function quotaRecoveryAttempt(
     return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
   }
   if (transientPrehost) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || result === null || effects === null
         || !isManagedPreHostZeroEffectFailure(prior, result, effects, basis.journal)) {
       return {retry_allowed: false};
     }
+    // An attempted selection has its own receipt and retry rules.
+    if (choices && parsed.is_primary && result.error_code !== "lock_acquire_timeout"
+        && (result.agent_selection !== undefined || result.effects_scope !== "current_invocation"
+            || !repeatableTurnStart(result))) return {retry_allowed: false};
     return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
   }
   if (basis.pre_dispatch_recovery === true) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || basis.journal !== "absent"
         || (!refusedReview && !isManagedPreDispatchFailure(prior))) {
       return {retry_allowed: false};
