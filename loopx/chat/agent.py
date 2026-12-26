@@ -223,6 +223,7 @@ class CodexChatAgentSession:
         default_factory=threading.Lock, repr=False
     )
     _command_items: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    _exited_commands: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
     _command_items_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _host_model_auth: Any = field(default=None, repr=False)
     _public_source_read_context: str = field(default="", repr=False)
@@ -893,9 +894,8 @@ class CodexChatAgentSession:
                 return message
 
     def _observe_command_item(self, message: dict[str, Any]) -> None:
-        # Native history can omit an aborted command. Keep its wire identity,
-        # including completed items, until the next Turn binds. This is not an
-        # OS PID or an inference from a command string.
+        # History can omit running and aborted commands. A completed item
+        # without a recorded process exit can still own a live terminal.
         if _event_thread_id(message) != self.thread_id:
             return
         turn_id = _event_turn_id(message)
@@ -912,6 +912,10 @@ class CodexChatAgentSession:
         if isinstance(item_id, str) and item_id:
             with self._command_items_lock:
                 self._command_items.setdefault(turn_id, set()).add(item_id)
+                if (method == "item/completed" and isinstance(item, dict)
+                        and item.get("status") in ("completed", "failed") and type(item.get("exitCode")) is int
+                        and type(ended := item.get("completedAtMs")) is int and ended > 0):
+                    self._exited_commands.add((turn_id, item_id))
 
     def _check_server_gate(self, message: dict[str, Any]) -> bool:
         if message.get("id") is not None and message.get("method") == "account/chatgptAuthTokens/refresh" and self._host_model_auth is not None:
@@ -1156,13 +1160,13 @@ class CodexChatAgentSession:
             # an acknowledged interrupt alone still allows late command items.
             self._control_wait(deadline)
 
-        owned_items = self._command_item_ids(selected_turn_id, deadline)
+        terminals = self._background_terminals(deadline)
+        owners = self._command_owners(deadline, selected_turn_id)
 
-        def owned_terminals() -> list[dict[str, Any]]:
-            return [terminal for terminal in self._background_terminals(deadline)
-                    if terminal["itemId"] in owned_items]
+        def owned(terminal: dict[str, Any]) -> bool:
+            return owners.get(terminal["itemId"]) == selected_turn_id
 
-        for terminal in owned_terminals():
+        for terminal in filter(owned, terminals):
             result = self._request("thread/backgroundTerminals/terminate", {
                 "threadId": self.thread_id, "processId": terminal["processId"],
             }, deadline=deadline)
@@ -1170,7 +1174,7 @@ class CodexChatAgentSession:
                 raise self._runtime_error("Codex did not acknowledge terminal cancellation.")
         # A false receipt can mean the process exited concurrently. Only the
         # native inventory readback, never transport closure, confirms stop.
-        while owned_terminals():
+        while any(map(owned, self._background_terminals(deadline))):
             self._control_wait(deadline)
 
     def _validated_command_item_id(self, item: dict[str, Any]) -> str | None:
@@ -1190,44 +1194,35 @@ class CodexChatAgentSession:
         live_items = {terminal["itemId"] for terminal in self._background_terminals(deadline)}
         if not live_items:
             return []
-        # The native endpoint can return all items in this exact thread. Scan
-        # its complete pagination once instead of one round trip per historical
-        # Turn; newer/foreign Turns never enter the frozen candidate set.
+        owners = self._command_owners(deadline)
+        live_turns = {owners[item] for item in live_items if item in owners}
+        return [turn_id for turn_id in candidates if turn_id in live_turns]
+
+    def _command_owners(self, deadline: float, selected: str | None = None) -> dict[str, str]:
+        """One thread scan for discovery, only the selected Turn for cancellation."""
         owners: dict[str, str] = {}
-        commands: dict[str, set[str]] = {turn_id: set() for turn_id in candidates}
 
-        def record_command(turn_id: str, item_id: str, *, filter_candidates: bool) -> None:
-            if item_id in owners and owners[item_id] != turn_id:
+        def record(turn_id: str, item_id: str) -> None:
+            previous = owners.setdefault(item_id, turn_id)
+            if previous != turn_id and selected in (None, previous, turn_id):
                 raise self._runtime_error("Codex returned conflicting command ownership.")
-            owners[item_id] = turn_id
-            if not filter_candidates or turn_id in commands:
-                commands[turn_id].add(item_id)
 
-        for entry in self._control_items("thread/items/list", {}, deadline):
+        params = {"turnId": selected} if selected is not None else {}
+        for entry in self._control_items("thread/items/list", params, deadline):
             turn_id, item = entry.get("turnId"), entry.get("item")
+            if selected is not None and turn_id != selected:
+                raise self._runtime_error("Codex returned items outside the selected Turn.")
             if not isinstance(turn_id, str) or not turn_id or not isinstance(item, dict):
                 raise self._runtime_error("Codex returned an unbound thread item.")
             if (item_id := self._validated_command_item_id(item)) is not None:
-                record_command(turn_id, item_id, filter_candidates=True)
-        # RPC dispatch can observe command events omitted by native history.
-        # Keep their existing exact thread/Turn proof, within this observation.
+                record(turn_id, item_id)
+        # RPC dispatch can itself deliver command events omitted by history.
+        # Later Turns can contradict ownership but never expand the target set.
         with self._command_items_lock:
-            for turn_id in commands:
-                for item_id in self._command_items.get(turn_id, set()):
-                    record_command(turn_id, item_id, filter_candidates=False)
-        return [turn_id for turn_id in candidates if live_items & commands[turn_id]]
-
-    def _command_item_ids(self, turn_id: str, deadline: float) -> set[str]:
-        with self._command_items_lock:
-            owned_items = set(self._command_items.get(turn_id, set()))
-        for entry in self._control_items("thread/items/list", {"turnId": turn_id}, deadline):
-            item = entry.get("item")
-            if entry.get("turnId") != turn_id or not isinstance(item, dict):
-                raise self._runtime_error("Codex returned items outside the selected Turn.")
-            if (item_id := self._validated_command_item_id(item)) is not None:
-                # Completed command items can still own a background terminal.
-                owned_items.add(item_id)
-        return owned_items
+            for turn_id, items in self._command_items.items():
+                for item_id in items:
+                    record(turn_id, item_id)
+        return owners
 
     def _background_terminals(self, deadline: float) -> list[dict[str, Any]]:
         terminals = list(self._control_items("thread/backgroundTerminals/list", {}, deadline))
@@ -1468,7 +1463,14 @@ class CodexChatAgentSession:
         task_usage: Mapping[str, object] | None = None
         self.current_turn_id = turn_id
         with self._command_items_lock:
-            self._command_items = {turn_id: self._command_items.get(turn_id, set())}
+            # Keep even exited items through retry checks on the producing Turn.
+            # A later Turn retires exits only, including late events from older Turns.
+            for owner, command in self._exited_commands:
+                if owner != turn_id:
+                    self._command_items[owner].discard(command)
+                    if not self._command_items[owner]:
+                        del self._command_items[owner]
+            self._exited_commands = {pair for pair in self._exited_commands if pair[0] == turn_id}
         if on_event:
             on_event("turn.started", {"upstream_turn_id": turn_id})
         parts: list[str] = []
