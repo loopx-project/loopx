@@ -245,6 +245,12 @@ export async function appendMessage(params: JsonObject): Promise<JsonObject> {
         goalDraft,
         gitChanges,
         returnDispatchProvider,
+        queueInputRevision:
+          typeof params.queue_input_revision === "number" &&
+          Number.isSafeInteger(params.queue_input_revision) &&
+          params.queue_input_revision > 0
+            ? params.queue_input_revision
+            : null,
       },
       inputNumbers,
     );

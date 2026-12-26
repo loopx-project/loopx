@@ -676,13 +676,20 @@ dispatched. A genuinely uncertain request still retries its exact durable identi
 This does not widen project grants or authorize another Session.
 
 Pending web inputs offer **Edit** and **Cancel queued message** in the queue's
-existing actions. Editing preserves attachments and the original text in the
-message's edit history. Cancellation retains the sent history and never calls
-the active Turn's interrupt operation. External, bound, collaboration and LoopX
-execution inputs continue through their original source entry.
+existing actions. Queued web inputs stay in the Turn record while pending and
+are written to `messages.jsonl` only when claimed/dequeued (or promoted to live
+steering), so they appear chronologically after the preceding Turn's reply.
+Editing preserves attachments and the original text in the Turn record's edit
+history. Cancellation before execution start marks the queued Turn interrupted
+without calling the active Turn's interrupt operation, and pre-start cancelled
+or expired queued inputs are not appended to `messages.jsonl` history (legacy
+rows previously written with `queue_input_cancelled` remain readable). External,
+bound, collaboration and LoopX execution inputs continue through their original
+source entry.
 
 The existing paged history reader returns visible input and `queue_input_revision`
-from the same canonical user message, retaining original-source audience projection.
+from the same canonical user message (or from the pending queued Turn record on
+a turn-scoped read before dequeue), retaining original-source audience projection.
 `POST /api/chat/sessions/{session_id}/queue/{turn_id}/input` accepts an
 `action` (`edit` or `cancel`), `operation_id`, `expected_revision`, and text for
 an edit. The typed queue owner checks the revision and unclaimed Turn under the
@@ -694,8 +701,12 @@ or dispatched meanwhile. The browser retains unconfirmed operations and edit
 drafts per Session/Turn; **Check change** resolves the original operation rather
 than resending a message. A draft's revision remains fixed while editing, so a
 concurrent edit requires reconciliation instead of silently overwriting it.
-History reads show the confirmed edited text and a pre-start cancellation marker;
-Session metadata invalidates cached history without inventing worker activity.
+Pending edited inputs show the confirmed edited text and `input_revision` in the
+queue tray and turn-scoped read, and history reads show the confirmed edited
+text and `queue_input_revision` once written at execution start. Pre-start
+cancelled or expired queued inputs stay out of `messages.jsonl` history (legacy
+rows carrying `queue_input_cancelled` continue to render cleanly); Session
+metadata invalidates cached history without inventing worker activity.
 
 Queued acknowledgements do not show execution duration or completion. Short
 answers and steering instructions reconcile their canonical message identities

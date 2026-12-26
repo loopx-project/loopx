@@ -59,5 +59,6 @@
   "agents.scope.evaluate",
   "status.diagnose_projection.project",
   "quota.blocked_transition_notice.evaluate",
-  "chat.store.transact"
+  "chat.store.transact",
+  "chat.history.order_legacy_queued"
 ]

@@ -91,19 +91,22 @@ def test_edit_cancel_and_admission_retries_keep_exact_input_history_and_active_t
     assert request(path, queue_input_body(operation="stale"))[1]["error_code"] == "queue_input_revision_conflict"
     # A lost original admission ACK cannot overwrite the explicit edit.
     assert request(f"/api/chat/sessions/{sid}/turns", original)[1]["turn_id"] == queued
-    assert store.load_turn(sid, queued)["message"] == body["message"]
-    transcript = next(m for m in store.messages(sid) if m.get("turn_id") == queued)
-    assert transcript["text"] == body["message"]
-    assert transcript["queue_edit_history"] == [{"text": original["message"], "input_revision": 0, "operation_id": "input-1"}]
+    edited_turn = store.load_turn(sid, queued)
+    assert edited_turn["message"] == body["message"]
+    assert edited_turn["_queue_original_message"] == original["message"]
+    assert [op["operation_id"] for op in edited_turn["_queue_operations"]] == ["input-1"]
+    assert not any(m.get("turn_id") == queued for m in store.messages(sid))
+    queued_page = request(f"/api/chat/sessions/{sid}?turn_id={queued}&message_limit=200")[1]["messages"]
+    assert queued_page[0]["text"] == body["message"]
+    assert queued_page[0]["queue_input_revision"] == 1
     cancel = queue_input_body("cancel", 1, "cancel-1")
     result = request(path, cancel)
     assert result[0] == 200 and request(path, cancel) == result
     assert request(path, body) == (code, edited)  # receipt replay, not another edit
     assert store.load_turn(sid, queued)["status"] == "interrupted"
     snapshot = request(f"/api/chat/sessions/{sid}")[1]
-    cancelled = next(row for row in snapshot["messages"] if row.get("turn_id") == queued)
-    assert cancelled["text"] == body["message"] and cancelled["queue_input_cancelled"] is True
-    assert cancelled["queue_input_revision"] == 2
+    assert not any(row.get("turn_id") == queued for row in snapshot["messages"])
+    assert not any(row.get("turn_id") == queued for row in store.messages(sid))
     assert store.load_session(sid)["active_turn_id"] == active
     assert request(f"/api/chat/sessions/{sid}/queue")[1]["turns"] == []
     assert len([e for e in store.events_after(sid, queued, None) if e["kind"] == "turn.interrupted"]) == 1
@@ -134,7 +137,10 @@ def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopenin
     assert request(f"/api/chat/sessions/{sid}/queue/{queued}/steer", {
         "target_turn_id": active, "client_ingress_id": "do-not-send"})[1]["error_code"] == "queue_mutation_in_progress"
     assert request(path, body)[0] == 200
-    assert len(next(m for m in store.messages(sid) if m.get("turn_id") == queued)["queue_edit_history"]) == 1
+    repaired = store.load_turn(sid, queued)
+    assert repaired["message"] == body["message"] and repaired["input_revision"] == 1
+    assert [op["operation_id"] for op in repaired["_queue_operations"]] == ["input-1"]
+    assert not any(m.get("turn_id") == queued for m in store.messages(sid))
     assert len([e for e in store.events_after(sid, queued, None) if e["kind"] == "turn.input_edited"]) == 1
 
 
@@ -622,7 +628,17 @@ def test_local_queued_image_is_steered_once_without_losing_its_original_message(
     assert steer["input"] == [{"type": "text", "text": original["message"]},
                               {"type": "image", "detail": "auto", "url": image["data_url"]}]
     assert store.load_turn(sid, queued)["status"] == "completed"
-    assert [m["attachments"] for m in store.messages(sid) if m.get("attachments")] == [[image]]
+    attachment_messages = [m for m in store.messages(sid) if m.get("attachments")]
+    assert len(attachment_messages) == 1
+    assert attachment_messages[0]["turn_id"] == active
+    assert [
+        {k: v for k, v in item.items() if k != "id"}
+        for item in attachment_messages[0]["attachments"]
+    ] == [{k: v for k, v in image.items() if k != "id"}]
+    steered_events = [e for e in store.events_after(sid, active, None) if e["kind"] == "turn.steered"]
+    assert len(steered_events) == 1
+    assert steered_events[0]["payload"]["queued_turn_id"] == queued
+    assert steered_events[0]["payload"]["message_id"] == attachment_messages[0]["message_id"]
 
 
 def test_document_queue_is_preserved_when_native_steering_accepts_only_images(ordinary):  # noqa: F811
@@ -721,6 +737,10 @@ def test_browser_queue_preserves_active_turn_then_delivers_fifo_once(ordinary): 
     assert replay["turn_id"] == queued["turn_id"] and not replay["created"]
     third = request(path, {"message": "Check the third source.", "client_turn_id": "third", "delivery": "queue"})[1]
     assert third["status"] == "queued"
+    assert [row["text"] for row in store.messages(sid) if row["role"] == "user"] == ["wait for steer"]
+    assert [row["turn_id"] for row in request(f"/api/chat/sessions/{sid}/queue")[1]["turns"]] == [
+        queued["turn_id"], third["turn_id"],
+    ]
     # Release only the synthetic first worker, then observe the real FIFO owner.
     runtime.steer_active_turn(session_id=sid, expected_turn_id=first["turn_id"],
                               client_ingress_id="release-fixture", message="Complete this check.")
@@ -734,7 +754,16 @@ def test_browser_queue_preserves_active_turn_then_delivers_fifo_once(ordinary): 
     assert starts[1]["params"]["input"][0]["text"].endswith(body["message"] + CHAT_RESPONSE_EXAMPLE_SUFFIX)
     assert starts[2]["params"]["input"][0]["text"].endswith("Check the third source." + CHAT_RESPONSE_EXAMPLE_SUFFIX)
     assert [row["text"] for row in store.messages(sid) if row["role"] == "user"] == [
-        "wait for steer", body["message"], "Check the third source.", "Complete this check.",
+        "wait for steer", "Complete this check.", body["message"], "Check the third source.",
+    ]
+    assert [(row["role"], row["turn_id"]) for row in store.messages(sid)] == [
+        ("user", first["turn_id"]),
+        ("user", first["turn_id"]),
+        ("agent", first["turn_id"]),
+        ("user", queued["turn_id"]),
+        ("agent", queued["turn_id"]),
+        ("user", third["turn_id"]),
+        ("agent", third["turn_id"]),
     ]
     assert len(store.list_sessions()) == 1
 

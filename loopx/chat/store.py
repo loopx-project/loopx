@@ -371,6 +371,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         origin: str | None = None, message_id: str | None = None, goal_draft: dict[str, Any] | None = None,
         git_changes: dict[str, Any] | None = None,
         return_dispatch_provider: str | None = None, return_source_message_id: str | None = None,
+        queue_input_revision: int | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "session_id": session_id, "role": role, "text": str(text), "turn_id": turn_id,
@@ -378,6 +379,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             "origin": origin, "message_id": message_id, "goal_draft": goal_draft,
             "git_changes": git_changes,
             "return_dispatch_provider": return_dispatch_provider, "return_source_message_id": return_source_message_id,
+            "queue_input_revision": queue_input_revision,
         }
         if message_id and origin == "manager_followup":
             m_path = self._session_dir(session_id) / "messages.jsonl"
@@ -445,8 +447,21 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         reason = res.get("dispatch_reason")
         return AcceptedManagedTurn(turn=as_dict(res.get("turn")), created=bool(res.get("created")), dispatch_required=bool(res.get("dispatch_required")), dispatch_reason=str(reason) if isinstance(reason, str) else None)
 
-    def _settle_expired_queued_turns(self, session_id: str, *, now: datetime) -> list[dict[str, Any]]:
-        return settle_expired_queued_turns(self, session_id, now=now)
+    def _settle_expired_queued_turns(
+        self,
+        session_id: str,
+        *,
+        now: datetime,
+        recover_mutations: bool = False,
+        held_lock_paths: tuple[Path, ...] = (),
+    ) -> list[dict[str, Any]]:
+        return settle_expired_queued_turns(
+            self,
+            session_id,
+            now=now,
+            recover_mutations=recover_mutations,
+            held_lock_paths=held_lock_paths,
+        )
 
     def claim_next_queued_turn(self, session_id: str, *, host_claim_id: str | None = None, admitted_goal_instance_id: str | None = None, admission_validator: Any | None = None) -> dict[str, Any] | None:
         if admission_validator is None:
@@ -458,7 +473,12 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
                 return as_dict(raw_active)
             if pre.get("status") in {"closed", "active_busy"}:
                 return None
-            for turn in self._settle_expired_queued_turns(session_id, now=datetime.now(timezone.utc)):
+            for turn in self._settle_expired_queued_turns(
+                session_id,
+                now=datetime.now(timezone.utc),
+                recover_mutations=True,
+                held_lock_paths=(session_path,),
+            ):
                 turn_id = str(turn["turn_id"])
                 try:
                     admission_validator(turn)
@@ -468,7 +488,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
                 res = self._tx("session.claim_next_queued_turn", {"session_id": session_id, "host_claim_id": host_claim_id, "admitted_goal_instance_id": admitted_goal_instance_id, "turn_id": turn_id}, held_lock_paths=(session_path,))
                 if isinstance(raw := res.get("turn"), dict):
                     return as_dict(raw)
-                if res.get("status") == "quarantined":
+                if res.get("status") in {"quarantined", "skipped"}:
                     continue
                 return None
             return None

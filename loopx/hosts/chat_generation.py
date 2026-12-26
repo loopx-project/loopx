@@ -75,7 +75,13 @@ def _resume(server: ChatHTTPServer, sid: str) -> None:
         # its owner. Reconcile the original result without resubmitting it.
         server.runtime_controller.recover_exited_turn(sid, str(active))
     claim = server.chat_store.load_turn(sid, str(active)) if active else None
-    if (claim and queued_turn_unstarted(claim)) or server.chat_store.queued_turns(sid):
+    claim_work = getattr(server.chat_store, "has_queued_claim_work", None)
+    has_queued = (
+        bool(claim_work(sid))
+        if callable(claim_work)
+        else bool(server.chat_store.queued_turns(sid))
+    )
+    if (claim and queued_turn_unstarted(claim)) or has_queued:
         context = session_context(server.runtime_controller, session,
             lambda goal: _goal_public_context(*_load_registry_and_goal(server.registry_path, goal)))
         server.runtime_controller.resume_session_queue(

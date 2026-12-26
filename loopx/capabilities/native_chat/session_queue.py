@@ -542,7 +542,13 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
             # An empty observation must not take the Session writer lock:
             # opening the original steward needs its nonblocking read fence.
             # A concurrent enqueue is covered by the wakeup check below.
-            if turn is not None or controller.store.queued_turns(session_id):
+            claim_work = getattr(controller.store, "has_queued_claim_work", None)
+            has_queued = (
+                bool(claim_work(session_id))
+                if callable(claim_work)
+                else bool(controller.store.queued_turns(session_id))
+            )
+            if turn is not None or has_queued:
                 # Even a recovered reservation must wait for the old writer.
                 if claims and cold_writer_busy(controller, refreshed):
                     wakeup.wait(timeout=0.25)
