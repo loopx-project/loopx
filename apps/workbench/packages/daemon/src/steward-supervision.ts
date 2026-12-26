@@ -1499,15 +1499,14 @@ export class StewardSupervisionService {
     return Boolean(policy?.pausedReason);
   }
 
-  /** Persist per-loop opt-out (`enabled: false`) or armed standing supervision (`enabled: true`). */
-  setLoopAutoSupervision(opts: {
-    goalId?: string | null;
-    parentThreadId?: string | null;
-    enabled: boolean;
-    reason?: string;
-    source?: 'top_bar' | 'chat_input';
-    preserveStandingIntent?: boolean;
-  }): StewardLoopSupervisionPolicy {
+  private *loopTasks(scope: { goalId?: string | null; parentThreadId?: string | null }) {
+    for (const taskId of this.opts.dispatch.scopeChildren(scope).taskIds) {
+      const task = this.opts.dispatch.getTask(taskId);
+      if (task?.returnRoute?.channel === 'main_conversation') yield task;
+    }
+  }
+
+  private writeLoopPolicy(opts: Parameters<StewardSupervisionService['setLoopAutoSupervision']>[0]) {
     const resolved = this.opts.dispatch.resolveMainScope({
       goalId: opts.goalId,
       parentThreadId: opts.parentThreadId,
@@ -1546,12 +1545,25 @@ export class StewardSupervisionService {
         : `Paused automatic loop supervision (${scopeKey}, ${pausedReason})`,
       { threadId: resolved.parentThreadId },
     );
+    return { resolved, scopeKey, pausedReason, standingArmedAt, standingSource, nowIso };
+  }
+
+  /** Persist per-loop opt-out (`enabled: false`) or armed standing supervision (`enabled: true`). */
+  setLoopAutoSupervision(opts: {
+    goalId?: string | null;
+    parentThreadId?: string | null;
+    enabled: boolean;
+    reason?: string;
+    source?: 'top_bar' | 'chat_input';
+    preserveStandingIntent?: boolean;
+  }): StewardLoopSupervisionPolicy {
+    const { resolved, scopeKey, pausedReason, standingArmedAt, standingSource, nowIso } =
+      this.opts.store.transaction(() => this.writeLoopPolicy(opts));
     const grantedTaskIds: string[] = [];
     const revokedTaskIds: string[] = [];
     const skippedTasks: Array<{ taskId: string; reason: string }> = [];
-    for (const taskId of this.opts.dispatch.scopeChildren(resolved).taskIds) {
-      const task = this.opts.dispatch.getTask(taskId);
-      if (!task || task.returnRoute?.channel !== 'main_conversation') continue;
+    for (const task of this.loopTasks(resolved)) {
+      const taskId = task.id;
       if (opts.enabled) {
         const skipped = this.applyStandingGrant(task, scopeKey);
         if (skipped) skippedTasks.push({ taskId, reason: skipped });
@@ -2184,33 +2196,27 @@ export class StewardSupervisionService {
                     : `模型/认证错误无法自动续跑：${cls.reason}`;
               state.alert_detail = cls.reason;
               state.updated_at = checkedAt;
-              this.upsertState(state);
-              this.logEvent(alertKind, state.alert_summary, {
-                taskId: admitted.task.id,
-                threadId: thread.id,
-                turnId: latestTurnId,
+              // An existing alert suppresses later scans. A failed pause must roll back
+              // the alert and both events so the next tick can retry the entire write.
+              const route = admitted.task.returnRoute;
+              const summary = state.alert_summary;
+              const paused = this.opts.store.transaction(() => {
+                this.upsertState(state);
+                this.logEvent(alertKind, summary, {
+                  taskId: admitted.task.id,
+                  threadId: thread.id,
+                  turnId: latestTurnId,
+                });
+                if ((alertKind !== 'auth_expired' && alertKind !== 'usage_limit') ||
+                    route?.channel !== 'main_conversation') return null;
+                const scope = { goalId: route.goalId, parentThreadId: route.parentThreadId ?? route.originId };
+                if (this.isLoopAutoSupervisionPaused(scope)) return null;
+                return this.writeLoopPolicy({
+                  ...scope, enabled: false, reason: alertKind, preserveStandingIntent: true,
+                }).resolved;
               });
-              if (
-                (alertKind === 'auth_expired' || alertKind === 'usage_limit') &&
-                admitted.task.returnRoute?.channel === 'main_conversation'
-              ) {
-                const loopScope = {
-                  goalId: admitted.task.returnRoute.goalId ?? null,
-                  parentThreadId: admitted.task.returnRoute.parentThreadId ?? admitted.task.returnRoute.originId ?? null,
-                };
-                const existingPolicy = this.getLoopSupervisionPolicy(loopScope);
-                if (!existingPolicy?.pausedReason) {
-                  try {
-                    this.setLoopAutoSupervision({
-                      ...loopScope,
-                      enabled: false,
-                      reason: alertKind,
-                      preserveStandingIntent: true,
-                    });
-                  } catch {
-                    // Best-effort loop pause fence when scope cannot be resolved.
-                  }
-                }
+              if (paused) {
+                for (const task of this.loopTasks(paused)) this.clearTaskRecovery(task);
               }
               if (alertKind === 'permanent_error' && admitted.task.planId) {
                 this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason);
