@@ -1,3 +1,4 @@
+import { delimiter, resolve } from 'node:path';
 import type { MemoryDocument, MemoryIndex } from '@calli/extension-api';
 import type { ImageInput } from '../attachments.js';
 import type { EmittedEvent, StoredEvent } from '../events.js';
@@ -695,6 +696,26 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
       upper.startsWith('LOOPX_OAR_QUOTA_BRIDGE_')
     ) {
       env[key] = undefined;
+    }
+  }
+  // A daemon started from a managed LoopX release carries release-bootstrap Python
+  // variables in process.env. Never leak them into child agent sessions (where they
+  // can shadow a project worktree's own `loopx` checkout in `sys.path`), while still
+  // honoring explicit base/context overrides and unrelated user PYTHONPATH entries.
+  const inheritedReleaseRoot = process.env.LOOPX_RELEASE_ROOT?.trim();
+  if (inheritedReleaseRoot) {
+    const hasExplicitKey = (name: string): boolean =>
+      Object.prototype.hasOwnProperty.call(base, name) ||
+      (context !== undefined && Object.prototype.hasOwnProperty.call(context, name));
+    if (!hasExplicitKey('LOOPX_RELEASE_ROOT')) env.LOOPX_RELEASE_ROOT = undefined;
+    if (!hasExplicitKey('LOOPX_PYTHON')) env.LOOPX_PYTHON = undefined;
+    if (!hasExplicitKey('PYTHONPATH') && typeof env.PYTHONPATH === 'string') {
+      const normalizedReleaseRoot = resolve(inheritedReleaseRoot);
+      const retained = env.PYTHONPATH
+        .split(delimiter)
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0 && resolve(entry) !== normalizedReleaseRoot);
+      env.PYTHONPATH = retained.length > 0 ? retained.join(delimiter) : undefined;
     }
   }
   const binDir = context?.LOOPX_WORKBENCH_BIN_DIR ?? context?.LOOCHAT_BIN_DIR;

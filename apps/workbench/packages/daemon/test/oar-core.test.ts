@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -962,5 +962,54 @@ test('OarHostClient enforces pre-send MAX_REQUEST_BYTES, tears down on fatal req
     else process.env.loopx_workbench_hub_token = prevLower;
     if (prevMixed === undefined) delete process.env.Loopx_Oar_Quota_Bridge_Secret;
     else process.env.Loopx_Oar_Quota_Bridge_Secret = prevMixed;
+  }
+});
+
+test('sessionEnvironment strips inherited release PYTHONPATH, LOOPX_RELEASE_ROOT, and LOOPX_PYTHON while preserving user and explicit paths', () => {
+  const saved = {
+    LOOPX_RELEASE_ROOT: process.env.LOOPX_RELEASE_ROOT,
+    LOOPX_PYTHON: process.env.LOOPX_PYTHON,
+    PYTHONPATH: process.env.PYTHONPATH,
+  };
+  const releaseRoot = join(tmpdir(), 'loopx-release-snapshot-r1');
+  const userPythonPath = join(tmpdir(), 'user-custom-pythonpath');
+  const explicitPythonPath = join(tmpdir(), 'explicit-override-pythonpath');
+  try {
+    // 1. Managed daemon env: release-only PYTHONPATH, LOOPX_RELEASE_ROOT, and LOOPX_PYTHON are cleared.
+    process.env.LOOPX_RELEASE_ROOT = releaseRoot;
+    process.env.LOOPX_PYTHON = join(releaseRoot, 'bin', 'python');
+    process.env.PYTHONPATH = releaseRoot;
+    const stripped = sessionEnvironment({});
+    assert.equal(stripped.LOOPX_RELEASE_ROOT, undefined);
+    assert.equal(stripped.LOOPX_PYTHON, undefined);
+    assert.equal(stripped.PYTHONPATH, undefined);
+
+    // 2. Mixed PYTHONPATH (including trailing separator on release root) preserves unrelated user entries.
+    process.env.PYTHONPATH = [`${releaseRoot}/`, userPythonPath].join(delimiter);
+    const partial = sessionEnvironment({});
+    assert.equal(partial.PYTHONPATH, userPythonPath);
+    assert.equal(partial.LOOPX_RELEASE_ROOT, undefined);
+    assert.equal(partial.LOOPX_PYTHON, undefined);
+
+    // 3. Explicit base/context overrides win.
+    const explicitBase = sessionEnvironment({
+      PYTHONPATH: explicitPythonPath,
+      LOOPX_PYTHON: '/explicit/python',
+      LOOPX_RELEASE_ROOT: '/explicit/release',
+    });
+    assert.equal(explicitBase.PYTHONPATH, explicitPythonPath);
+    assert.equal(explicitBase.LOOPX_PYTHON, '/explicit/python');
+    assert.equal(explicitBase.LOOPX_RELEASE_ROOT, '/explicit/release');
+
+    // 4. Without inherited LOOPX_RELEASE_ROOT, user PYTHONPATH is untouched.
+    delete process.env.LOOPX_RELEASE_ROOT;
+    process.env.PYTHONPATH = userPythonPath;
+    const untouched = sessionEnvironment({});
+    assert.equal(untouched.PYTHONPATH, userPythonPath);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
