@@ -130,7 +130,15 @@ an identity.
 
 ### Finding a peer before taking action
 
-For overlap, a dependency or independent review, use
+When the peer digest first surfaces new work it may include
+`"optional":"agent-directory"`. This hint uses spare space in the 300-byte
+budget after packing facts. While a previously displayed opportunity remains
+active, follow-up pages carry only new facts. The existing digest opt-out
+also suppresses this hint. The hint adds no required read or acknowledgement.
+A display cursor deduplicates suggestions. Only the host context codec can
+establish whether a baseline is reusable.
+
+For overlap, a dependency or independent review, you can use
 `agent-directory --goal-id <goal> --agent-id <self>`. Adding `--routing-for`
 explains the caller's ranking and skips the roster. A page with another
 registered peer gives a registered caller `collaboration` guidance once.
