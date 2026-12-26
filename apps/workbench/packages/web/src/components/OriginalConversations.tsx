@@ -804,7 +804,7 @@ function AgentConversations({
   const earlierRef = useRef<((cursor: string) => void) | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [earlierError, setEarlierError] = useState(false);
-  const manualRefreshRef = useRef<(() => void) | null>(null);
+  const manualRefreshRef = useRef<((clearQueueError?: boolean) => void) | null>(null);
   const pausePollingRef = useRef<(() => void) | null>(null);
   const resumePollingRef = useRef<(() => void) | null>(null);
   const wasActiveRef = useRef(active);
@@ -1029,11 +1029,12 @@ function AgentConversations({
       setEarlierError(false);
       void read(false, cursor);
     };
-    manualRefreshRef.current = () => {
+    manualRefreshRef.current = (clearQueueError = true) => {
       if (controller.signal.aborted || stopped) return;
       clearTimeout(timer);
       consecutiveFailures = 0;
-      queue.refresh();
+      if (clearQueueError) queue.refresh();
+      else queue.reload();
       void read(true);
     };
     pausePollingRef.current = () => {
@@ -1082,15 +1083,14 @@ function AgentConversations({
         activeTurnRef.current = null;
         setActiveTurn(null);
         setLiveTurn(null);
-        queue.refresh();
-        manualRefreshRef.current?.();
+        manualRefreshRef.current?.(false);
       } catch {
         if (streamController.signal.aborted) return;
         activeTurnRef.current = null;
         setActiveTurn(null);
         setLiveTurn(null);
         setRefreshError(true);
-        queue.refresh();
+        queue.reload();
         resumePollingRef.current?.();
       }
     })();
