@@ -347,6 +347,7 @@ def collect_companion_distribution_diagnostics(
     from .capabilities.benchmark_catalog.catalog_entry import inspect_benchmark_toolkit_distribution
     from .capabilities.deep_research.catalog_entry import inspect_research_workflow_distribution
     from .capabilities.issue_fix.catalog_entry import inspect_issue_fix_workflow_distribution
+    from .capabilities.material_lifecycle.catalog_entry import inspect_material_lifecycle_distribution
     from .capabilities.pr_review_queue.catalog_entry import inspect_pull_request_review_distribution
     from .cli_runtime import inspect_workspace_distribution
 
@@ -356,6 +357,7 @@ def collect_companion_distribution_diagnostics(
         inspect_agent_turn_recall_distribution,
         inspect_pull_request_review_distribution,
         inspect_issue_fix_workflow_distribution,
+        inspect_material_lifecycle_distribution,
         inspect_research_workflow_distribution,
         inspect_cli_compatibility_distribution,
     )

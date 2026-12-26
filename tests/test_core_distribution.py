@@ -70,6 +70,7 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         f"loopx-capability-agent-turn-recall=={__version__}",
         f"loopx-capability-benchmark-toolkit=={__version__}",
         f"loopx-capability-issue-fix=={__version__}",
+        f"loopx-capability-material-lifecycle=={__version__}",
         f"loopx-capability-pull-request-review=={__version__}",
         f"loopx-capability-research=={__version__}",
         f"loopx-cli-compat=={__version__}",
@@ -735,14 +736,22 @@ def test_installed_core_lark_inbox_uses_local_provider_authority(core_python, tm
 def test_installed_core_distinguishes_entry_commands_from_provider_readiness(core_python, tmp_path):
     catalog = json.loads(_run(core_python, ["capability", "list", "--format", "json"], tmp_path).stdout)
     records = {item["id"]: item for item in catalog["capabilities"]}
-    detail = json.loads(_run(core_python, ["capability", "show", "material-lifecycle", "--format", "json"],
+    detail = json.loads(_run(core_python, ["capability", "show", "decision-context", "--format", "json"],
                              tmp_path).stdout)["capability"]
-    for item in (records["material-lifecycle"], detail, records["decision-context"]):
+    for item in (records["decision-context"], detail):
         assert item["provider_state"]["ready"] is True
         assert item["entry_command_unavailable_reason"] == "not_installed"
         assert "ordinary LoopX installation" in item["next_real_step"]
     args = shlex.split(detail["entry_command"])[1:]
     assert "standalone core" in _run(core_python, args, tmp_path, expected=2).stderr
+    material = json.loads(_run(core_python, ["capability", "show", "material-lifecycle", "--format", "json"],
+                               tmp_path).stdout)["capability"]
+    assert material["provider_id"] == "loopx-capability-material-lifecycle"
+    assert material["provider_state"] == {"declared": True, "installed": False, "enabled": False, "ready": False}
+    assert "loopx-capability-material-lifecycle" in material["next_real_step"]
+    assert "loopx-capability-material-lifecycle" in _run(
+        core_python, shlex.split(material["entry_command"])[1:], tmp_path, expected=2,
+    ).stderr
     for name in ("performance-diagnosis", "repository-change-window", "public-safe-outbound"):
         assert "entry_command_unavailable_reason" not in records[name]
     assert not list(tmp_path.iterdir())

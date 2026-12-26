@@ -190,6 +190,12 @@ uv pip uninstall --python "$LOOPX_CORE_PYTHON" \
   loopx-capability-agent-turn-recall loopx-capability-pull-request-review loopx-capability-issue-fix
 ```
 
+To add optional Material Lifecycle workflows (inventory, migration,
+ranked-entry rebuild, and bounded rerank previews), build and install the
+matching [material-lifecycle wheel](../loopx-capability-material-lifecycle/README.md).
+Core retains only the lazy package entry and catalog metadata; existing
+material stores remain intact on rollback.
+
 To add optional Explore orchestration (frontier/multi-branch planning, replay,
 external-evidence observation, and read-only citation export) alongside the
 standalone `deepresearch` evidence ledger and `external-evidence` commands, build

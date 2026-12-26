@@ -232,7 +232,7 @@ def test_external_evidence_catalog_preserves_receipt_observation_boundary() -> N
 def test_full_parser_failure_only_qualifies_the_entry_command(monkeypatch):
     from loopx.capabilities import catalog
 
-    original = build_capability_detail_packet("material-lifecycle")["capability"]
+    original = build_capability_detail_packet("decision-context")["capability"]
     assert "entry_command_unavailable_reason" not in original
     monkeypatch.setattr(catalog, "monolithic_cli_available", lambda: False)
     state = {"installed": True, "ready": False, "reason": "release_dependency_unavailable"}
@@ -240,8 +240,8 @@ def test_full_parser_failure_only_qualifies_the_entry_command(monkeypatch):
 
     listing = build_capability_catalog_packet()
     records = {item["id"]: item for item in listing["capabilities"]}
-    detail = build_capability_detail_packet("material-lifecycle")
-    for item in (records["material-lifecycle"], detail["capability"]):
+    detail = build_capability_detail_packet("decision-context")
+    for item in (records["decision-context"], detail["capability"]):
         assert item["entry_command_unavailable_reason"] == state["reason"]
         assert item["provider_state"] == original["provider_state"]
         assert item["entry_command"] == original["entry_command"]
@@ -252,7 +252,7 @@ def test_full_parser_failure_only_qualifies_the_entry_command(monkeypatch):
     assert state["reason"] in catalog.render_capability_catalog_markdown(listing)
 
     state.update(ready=True, reason=None)
-    assert build_capability_detail_packet("material-lifecycle")["capability"] == original
+    assert build_capability_detail_packet("decision-context")["capability"] == original
 
 
 def test_material_lifecycle_catalog_exposes_managed_project_skill() -> None:

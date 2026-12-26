@@ -25,7 +25,11 @@ from .issue_fix.catalog_entry import (
 )
 from .decision_context.catalog_entry import DECISION_CONTEXT_CATALOG_ENTRY
 from .project_skill_delivery.catalog_entry import PROJECT_SKILL_DELIVERY_CATALOG_ENTRY
-from .material_lifecycle.catalog_entry import MATERIAL_LIFECYCLE_CATALOG_ENTRY
+from .material_lifecycle.catalog_entry import (
+    MATERIAL_LIFECYCLE_CATALOG_ENTRY,
+    MATERIAL_LIFECYCLE_INSTALL_HINT,
+    inspect_material_lifecycle_distribution,
+)
 from .agent_turn_recall.catalog_entry import (
     AGENT_TURN_RECALL_CATALOG_ENTRY, RECALL_INSTALL_HINT, inspect_agent_turn_recall_distribution,
 )
@@ -209,6 +213,13 @@ def _record_for_installed_capability(
         state = inspect_issue_fix_workflow_distribution(builtin_cli_present=False)
         hint = ISSUE_FIX_INSTALL_HINT
         record = ISSUE_FIX_CORE_CATALOG_ENTRY
+    elif record is MATERIAL_LIFECYCLE_CATALOG_ENTRY:
+        state = inspect_material_lifecycle_distribution(builtin_cli_present=False)
+        provider_id = _register_companion_provider(registry, state)
+        updated = dict(record) | {"provider_id": provider_id}
+        if not state["ready"]:
+            updated["next_real_step"] = MATERIAL_LIFECYCLE_INSTALL_HINT
+        return updated
     else:
         return record
     if state["ready"]:
@@ -310,7 +321,6 @@ _FULL_CLI_ENTRY_IDS = frozenset(entry["id"] for entry in (
     CHANGE_QUALITY_CATALOG_ENTRY,
     DECISION_CONTEXT_CATALOG_ENTRY,
     PROJECT_SKILL_DELIVERY_CATALOG_ENTRY,
-    MATERIAL_LIFECYCLE_CATALOG_ENTRY,
     SEMANTIC_PREFERENCE_CATALOG_ENTRY,
     REWARD_MEMORY_CATALOG_ENTRY,
     PERIODIC_REPORT_CATALOG_ENTRY,
