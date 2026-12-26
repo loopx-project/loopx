@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import loopx.chat.store as chat_store
 from loopx.chat.loopx_mode import TOOL
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.store import ChatSessionStore
