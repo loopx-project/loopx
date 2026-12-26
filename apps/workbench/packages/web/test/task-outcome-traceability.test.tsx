@@ -335,7 +335,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     requestedUrls.push(url);
-    if (url.includes('/api/chat/goal-acceptance')) {
+    if (url.includes('/api/loopx/api/chat/goal-acceptance')) {
       return new Response(JSON.stringify(sampleAcceptancePayload('goal-demo')), {
         status: 200,
         headers: { 'content-type': 'application/json' },
@@ -362,7 +362,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
       mounted.push(standalone);
       await new Promise(resolve => setTimeout(resolve, 25));
     });
-    assert.equal(requestedUrls.some(u => u.includes('/api/chat/goal-acceptance')), false);
+    assert.equal(requestedUrls.some(u => u.includes('/api/loopx/api/chat/goal-acceptance')), false);
     mounted.pop()?.unmount();
 
     // 2. With acceptance wiring, initial Tasks render stays list-only (no eager acceptance fetch).
@@ -380,7 +380,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
       mounted.push(wired);
       await new Promise(resolve => setTimeout(resolve, 40));
     });
-    assert.equal(requestedUrls.some(u => u.includes('/api/chat/goal-acceptance')), false);
+    assert.equal(requestedUrls.some(u => u.includes('/api/loopx/api/chat/goal-acceptance')), false);
 
     // 3. Opening GoalTodoInspector lazily fetches acceptance once, populates task card pill, and jumps to Acceptance.
     const alphaCard = wired!.root.find((node: ReactTestInstance) => node.props['data-task-id'] === 'todo-alpha');
@@ -391,7 +391,7 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
       await new Promise(resolve => setTimeout(resolve, 60));
     });
 
-    assert.equal(requestedUrls.filter(u => u.includes('/api/chat/goal-acceptance')).length, 1);
+    assert.equal(requestedUrls.filter(u => u.includes('/api/loopx/api/chat/goal-acceptance')).length, 1);
     const pills = wired!.root.findAllByProps({ 'data-testid': 'task-linked-outcomes-pill' });
     assert.equal(pills.length, 1);
     assert.equal(pills[0].props['data-layer'], 'agent_self_review');

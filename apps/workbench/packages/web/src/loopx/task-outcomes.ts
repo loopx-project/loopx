@@ -73,7 +73,7 @@ export type TaskOutcomeIndexState =
   | { status: 'permission_restricted'; goalId: string; detail: string | null }
   | { status: 'unavailable'; goalId: string; detail: string | null };
 
-const ACCEPTANCE_ENDPOINT = '/api/chat/goal-acceptance';
+const ACCEPTANCE_ENDPOINT = '/api/loopx/api/chat/goal-acceptance';
 
 const asRecord = (value: unknown): Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
