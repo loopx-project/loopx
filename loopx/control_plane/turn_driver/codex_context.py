@@ -480,13 +480,16 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
     if name == "PostToolUse" and not pages and not semantic_unit_event_active(event):
         return {}  # ordinary tool use neither invalidates nor rewrites the journal
     state: dict[str, Any] = {}
+    effective_state: dict[str, Any] = state
     recovery = None
     semantic_unit_output: dict[str, Any] | None = None
+    lifecycle_ok = True
     with effect_runtime_request_scope():
         try:
             with _locked(directory) as root:
                 try:
                     state = _state(root)
+                    effective_state = state
                     read_state = state
                     same_session = state.get("session_id") == session
                     same = same_session and state.get("cwd") == event.get("cwd")
@@ -531,7 +534,9 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                         updated.get("compaction_fold_handoff"),
                     ) != before_semantic_state:
                         _save(root, updated)
+                    effective_state = updated
                     saved = updated.get("recovery")
+                    recovery = saved if same else None
                     current_file_epoch = (isinstance(saved, dict)
                         and saved.get("continuity_basis") == "captured_file"
                         and isinstance(saved.get("target"), dict)
@@ -546,10 +551,12 @@ def codex_context_hook(directory: str | None, event: dict[str, Any]) -> dict[str
                     raise
         except (OSError, ValueError, TypeError, RecursionError, EffectRuntimeRemoteError, EffectRuntimeStartupError):
             recovery_needed = True
+            lifecycle_ok = False
         return _resolve_codex_context_hook_output(
-            directory=directory, name=name, state=state, event=event,
+            directory=directory, name=name, state=effective_state, event=event,
             recovery=recovery, recovery_needed=recovery_needed,
             semantic_unit_output=semantic_unit_output,
+            lifecycle_ok=lifecycle_ok,
         )
 
 
@@ -591,6 +598,18 @@ def _ready_preparation_page_confirmed(page: Mapping[str, Any], consumed: Any) ->
     )
 
 
+def _build_codex_context_raw_recovery_texts(command: str) -> tuple[str, str]:
+    continuation_text = _context_continuation_instructions(command)
+    raw_recovery_text = (
+        "LoopX model-context baseline invalidated. Saved files remain available. "
+        + continuation_text
+        + CONTEXT_CAPTURE_SELECTION_GUIDANCE
+        + NATIVE_CONTEXT_OUTPUT_GUIDANCE
+        + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE
+    )
+    return continuation_text, raw_recovery_text
+
+
 def _resolve_codex_context_hook_output(
     *,
     directory: str,
@@ -600,42 +619,43 @@ def _resolve_codex_context_hook_output(
     recovery: Any,
     recovery_needed: bool,
     semantic_unit_output: dict[str, Any] | None,
+    lifecycle_ok: bool = True,
 ) -> dict[str, Any]:
     from ..effect_runtime import EffectRuntimeRejected
     from .epoch_prefetch import resolve_codex_context_epoch_prefetch_hook, resolve_codex_context_quiet_turn_hook
     from .semantic_unit_hook import merge_semantic_unit_hook_output
 
     if name == "SessionStart" and recovery_needed and isinstance(recovery, dict) and recovery.get("command"):
-        continuation_text = _context_continuation_instructions(recovery["command"])
-        raw_recovery_text = (
-            "LoopX model-context baseline invalidated. Saved files remain available. "
-            + continuation_text
-            + CONTEXT_CAPTURE_SELECTION_GUIDANCE
-            + NATIVE_CONTEXT_OUTPUT_GUIDANCE
-            + "If you choose to read an entire file: " + CONTEXT_CAPTURE_PAGE_GUIDANCE
-        )
-        try:
-            prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
-                directory=directory,
-                hook_name=name,
-                state=state,
-                event=event,
-                recovery=recovery,
-                lock_ctx=_locked,
-                read_state_fn=_state,
-                save_state_fn=_save,
-                continuation_text=continuation_text,
-                raw_recovery_text=raw_recovery_text,
-            )
-        except EffectRuntimeRejected:
-            # An invalid optional prefetch must leave raw recovery reachable.
-            prefetch_hook = None
+        continuation_text, raw_recovery_text = _build_codex_context_raw_recovery_texts(str(recovery["command"]))
+        prefetch_hook: dict[str, Any] | None = None
+        if lifecycle_ok:
+            try:
+                prefetch_hook = resolve_codex_context_epoch_prefetch_hook(
+                    directory=directory,
+                    hook_name=name,
+                    state=state,
+                    event=event,
+                    recovery=recovery,
+                    lock_ctx=_locked,
+                    read_state_fn=_state,
+                    save_state_fn=_save,
+                    continuation_text=continuation_text,
+                    raw_recovery_text=raw_recovery_text,
+                    raw_recovery_text_builder=lambda rec: _build_codex_context_raw_recovery_texts(
+                        str(rec["command"]),
+                    )[1],
+                )
+            except EffectRuntimeRejected:
+                # An invalid optional prefetch must leave raw recovery reachable.
+                prefetch_hook = None
         if prefetch_hook is not None:
             return merge_semantic_unit_hook_output(prefetch_hook, semantic_unit_output)
         fallback_out = {"hookSpecificOutput": {"hookEventName": name, "additionalContext": raw_recovery_text}}
         return merge_semantic_unit_hook_output(fallback_out, semantic_unit_output)
     if semantic_unit_output is not None:
         return semantic_unit_output
+    if not lifecycle_ok:
+        return {}
     quiet_hook = resolve_codex_context_quiet_turn_hook(
         hook_name=name, state=state, event=event, recovery=recovery, root_dir=_private_root(directory),
     )
