@@ -132,3 +132,20 @@ def test_qualify_domain_pack_execution_blocks_private_local_path_leak() -> None:
     assert any(
         item["code"] == "private_local_path_leaked" for item in receipt["violations"]
     )
+
+
+def test_read_domain_capability_catalog_exposes_converged_builtins() -> None:
+    catalog = adapter.read_domain_capability_catalog(pack_id="loopx.builtin.core")
+    assert catalog["schema_version"] == "loopx_domain_capability_catalog_v0"
+    assert catalog["capability_count"] == 6
+    ids = [item["capability_id"] for item in catalog["capabilities"]]
+    assert ids == [
+        "issue_fix",
+        "pr_review_queue",
+        "material_lifecycle",
+        "explore_scientific",
+        "periodic_report",
+        "goal_capability_organization",
+    ]
+    assert all(item["grants_goal_authority"] is False for item in catalog["capabilities"])
+    assert all(item["grants_merge_authority"] is False for item in catalog["capabilities"])

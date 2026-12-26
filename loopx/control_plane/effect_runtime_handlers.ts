@@ -580,6 +580,7 @@ export function createEffectRuntimeHandlers(
     ["capabilities.pr_review.risk_lane.classify", lazyHandler(() => import("./capabilities/pr_review_approval_closeout.ts"), ({classifyPrReviewRiskLane}) => classifyPrReviewRiskLane)],
     ["capabilities.pr_review.configuration", lazyHandler(() => import("./capabilities/pr_review_order.ts"), ({prReviewConfiguration}) => prReviewConfiguration)],
     ["capabilities.pr_review.order", lazyHandler(() => import("./capabilities/pr_review_order.ts"), ({orderPrReviewQueue}) => orderPrReviewQueue)],
+    ["capabilities.goal_capability_organization.plan", lazyHandler(() => import("./capabilities/goal_capability_organization.ts"), ({planCapabilityImprovement}) => (params) => planCapabilityImprovement(params.policy, params.observation, params.scope))],
     ["material_lifecycle.plan_wave_rerank", lazyHandler(() => import("./capabilities/material_wave_ranking.ts"), ({planMaterialWaveRerank}) => planMaterialWaveRerank)],
     ["coordination.runtime_shadow.outbox_read", lazyHandler(() => import("./coordination/local_authority_shadow.ts"), ({readLocalAuthorityShadow}) => readLocalAuthorityShadow)],
     ["coordination.runtime_shadow.drain", lazyHandler(() => import("./coordination/shadow_drain.ts"), ({drainShadowOutbox}) => drainShadowOutbox)],
@@ -1026,6 +1027,48 @@ export function createEffectRuntimeHandlers(
     [
       "domain_pack.external_event_ledger.verify",
       lazyHandler(() => import("./domain_pack/external_event_ledger.ts"), ({verifyExternalEventLedgerFromRuntime}) => verifyExternalEventLedgerFromRuntime),
+    ],
+    [
+      "domain_pack.manifest.validate",
+      lazyHandler(
+        () => import("./domain_pack/manifest.ts"),
+        ({ validateDomainPackManifest }) => (params) =>
+          validateDomainPackManifest(Object.hasOwn(params, "manifest") ? params.manifest : params),
+      ),
+    ],
+    [
+      "domain_pack.manifest.qualify",
+      lazyHandler(
+        () => import("./domain_pack/manifest.ts"),
+        ({ qualifyDomainPackExecution }) => (params) =>
+          qualifyDomainPackExecution(params as never),
+      ),
+    ],
+    [
+      "domain_capability.catalog",
+      lazyHandler(
+        () => import("./domain_pack/builtin_capabilities.ts"),
+        ({ dispatchBuiltinDomainCapabilityMethod }) =>
+          (params) => dispatchBuiltinDomainCapabilityMethod("domain_capability.catalog", params),
+      ),
+    ],
+    [
+      "domain_capability.propose_transitions",
+      lazyHandler(
+        () => import("./domain_pack/builtin_capabilities.ts"),
+        ({ dispatchBuiltinDomainCapabilityMethod }) =>
+          (params) =>
+            dispatchBuiltinDomainCapabilityMethod("domain_capability.propose_transitions", params),
+      ),
+    ],
+    [
+      "domain_capability.project_frontstage",
+      lazyHandler(
+        () => import("./domain_pack/builtin_capabilities.ts"),
+        ({ dispatchBuiltinDomainCapabilityMethod }) =>
+          (params) =>
+            dispatchBuiltinDomainCapabilityMethod("domain_capability.project_frontstage", params),
+      ),
     ],
     [
       "handoff.fragments.evaluate",
