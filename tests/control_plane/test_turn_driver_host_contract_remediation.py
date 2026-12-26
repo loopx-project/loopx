@@ -854,8 +854,21 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         return ""
 
     monkeypatch.setattr("loopx.capabilities.native_chat.managed_inbox_read.managed_inbox_read", read_inbox)
+    host = _FakeHost()
+
+    admitted_replies: list[int] = []
+
+    def admit_return(_managed, request, *, turn, returning, **_kwargs):
+        assert returning is True
+        assert request == req
+        assert turn == host.store.load_turn("s1", "t1")
+        admitted_replies.append(len(adapter_calls))
+        return host._admit(request, turn=turn)
+
+    # Managed replies now recheck admission through the session owner after each call.
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_managed_mode.ManagedSessionTurn.admit", admit_return)
     ste.execute_steward_turn(
-        _FakeHost(),  # type: ignore[arg-type]
+        host,  # type: ignore[arg-type]
         session_id="s1",
         turn_id="t1",
         adapter=_FakeCodexAdapter(),
@@ -865,6 +878,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         normalize_report=lambda x: dict(x),
         is_replan_deferral=lambda _res: False,
     )
+    assert admitted_replies == list(range(1, len(adapter_calls) + 1))
     assert len(captured_runners) == 1
     if mode in ("oar_backend", "private_offer", "initial_wrong_turn", "initial_forbidden_completion"):
         assert launch_events == ["guard:0"]
