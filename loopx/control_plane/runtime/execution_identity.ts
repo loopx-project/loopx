@@ -1,6 +1,7 @@
 /** Host-recorded identity is an observation, never authentication or a grant. */
 import {createHash} from "node:crypto";
-import {open, realpath} from "node:fs/promises";
+import {constants as fsConstants} from "node:fs";
+import {lstat, open, realpath} from "node:fs/promises";
 import {isAbsolute, relative} from "node:path";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -27,9 +28,17 @@ export async function readCodexExecutionIdentity(params: Record<string, unknown>
     const child = relative(root, source);
     if (!child || child === ".." || child.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(child))
       return unavailable("source_outside_home");
-    const file = await open(source, "r");
+    const leaf = await lstat(path);
+    if (leaf.isSymbolicLink()) return unavailable("host_record_unavailable");
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    const file = await open(source, openFlags);
     try {
       const start = await file.stat();
+      if (!start.isFile()) return unavailable("host_record_unavailable");
+      const entry = await lstat(source);
+      if (entry.isSymbolicLink() || !entry.isFile() || entry.dev !== start.dev || entry.ino !== start.ino) {
+        return unavailable("host_record_unavailable");
+      }
       // The opening record contains instructions/tools, so frame it as a full
       // bounded line. None of that content is retained or returned.
       const header = Buffer.alloc(Math.min(start.size, 2 * 1024 * 1024));

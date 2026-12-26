@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .run_index_duplicates import index_identity
+from .runtime_regular_file_io import open_regular_binary_read
 
 
 RunIndexSourceRevision = tuple[int, int, int, int, int]
@@ -41,9 +43,12 @@ def _run_index_revision(info: os.stat_result) -> RunIndexSourceRevision:
 def run_index_source_revision(path: Path) -> RunIndexSourceRevision | None:
     """Identify a local index revision for reuse within the current read."""
     try:
-        return _run_index_revision(path.stat())
+        info = os.lstat(path)
     except OSError:
         return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return _run_index_revision(info)
 
 
 def read_run_index_snapshot(
@@ -55,7 +60,7 @@ def read_run_index_snapshot(
 ) -> RunIndexSnapshot:
     """Read stable source facts and merge existing index overlays in source order."""
     try:
-        stream = path.open("rb", buffering=_INDEX_BUFFER_BYTES)
+        stream = open_regular_binary_read(path, buffering=_INDEX_BUFFER_BYTES)
     except FileNotFoundError:
         return RunIndexSnapshot(records=[], raw_count=0, digest=None)
 
@@ -148,7 +153,7 @@ class TurnHistorySource:
         # A stat hit alone is not authority. Reopen under current permissions,
         # verify the bytes and reject a revision change during verification.
         try:
-            with path.open("rb") as stream:
+            with open_regular_binary_read(path) as stream:
                 if _run_index_revision(os.fstat(stream.fileno())) != saved.source_revision:
                     return None
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()

@@ -1,5 +1,6 @@
 /** Read only timing envelopes from one explicitly bound session, in bounded chunks. */
-import { open } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import type { GoalObservation, Host } from "./usage_statistics_goal_contract.ts";
 import { object } from "./usage_statistics_contract.ts";
@@ -44,9 +45,14 @@ async function readHeaderLine(file: FileHandle, size: number): Promise<HeaderLin
   return offset >= HEADER_BUDGET ? { error: "too_large" } : { error: "incomplete" };
 }
 export async function readCodexTiming(path: string, thread: string, previous: CodexCursor | undefined, now: number, key: string, host: Host) {
-  const file = await open(path, "r");
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const file = await open(path, openFlags);
   try {
     const stat = await file.stat();
+    const entry = await lstat(path);
+    if (entry.isSymbolicLink() || !stat.isFile() || !entry.isFile() || entry.dev !== stat.dev || entry.ino !== stat.ino) {
+      throw new Error("usage_session_not_regular_file");
+    }
     const inode = `${stat.dev}:${stat.ino}`;
     const header = await readHeaderLine(file, stat.size);
     if ("error" in header) {
