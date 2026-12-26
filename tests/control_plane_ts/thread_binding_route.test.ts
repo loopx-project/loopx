@@ -22,6 +22,7 @@ const baseFacts = {
   invoked_has_common_runtime_root: false,
   global_registry_exists: true,
   global_has_goal: true,
+  global_goal_matches_invoked_registry: false,
   source_registry_path: null,
   goal_repo_path: "/repo",
   source_registry_exists: false,
@@ -75,6 +76,28 @@ test("explicit --registry project file routes to that file and syncs when runtim
   assert.equal(withSync.kind, "route");
   assert.equal(withSync.sync_to_global, true);
 
+  const withCollidingGlobalGoal = await dispatchEffectRuntimeMethod(
+    handlers,
+    "goal.thread_binding.route.decide",
+    {
+      ...baseFacts,
+      explicit_registry: true,
+      has_runtime_root: false,
+      invoked_has_common_runtime_root: false,
+      invoked_registry_path: "/repo/.loopx/registry.json",
+      invoked_registry_exists: true,
+      invoked_has_goal: true,
+      global_has_goal: true,
+      global_goal_matches_invoked_registry: false,
+    },
+  ) as Record<string, unknown>;
+  assert.deepEqual(withCollidingGlobalGoal, {
+    kind: "route",
+    target_registry: "/repo/.loopx/registry.json",
+    global_registry: "/runtime/registry.global.json",
+    sync_to_global: false,
+  });
+
   const withGlobalGoal = await dispatchEffectRuntimeMethod(
     handlers,
     "goal.thread_binding.route.decide",
@@ -87,6 +110,7 @@ test("explicit --registry project file routes to that file and syncs when runtim
       invoked_registry_exists: true,
       invoked_has_goal: true,
       global_has_goal: true,
+      global_goal_matches_invoked_registry: true,
     },
   ) as Record<string, unknown>;
   assert.deepEqual(withGlobalGoal, {

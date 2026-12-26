@@ -19,7 +19,7 @@ from ..control_plane.goals.configure_goal_service import (
 from ..control_plane.projects.registry_codec import project_registry_transaction
 from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
 from ..file_lock import lock_timeout_error_fields
-from ..global_registry import sync_project_registry_to_global
+from ..global_registry import same_source_registry, sync_project_registry_to_global
 from ..history import load_registry
 from ..paths import global_registry_path
 from ..registry import registry_goals
@@ -641,13 +641,29 @@ def _resolve_thread_binding_target(
     global_resolved = global_path.expanduser().resolve()
     invoked_resolved = registry_path.expanduser().resolve()
 
+    is_explicit_other = explicit_registry and invoked_resolved != global_resolved
     invoked_exists, invoked_goal, invoked_has_common = (
         _registry_goal_fact(invoked_resolved, args.goal_id)
-        if explicit_registry and invoked_resolved != global_resolved
+        if is_explicit_other
         else (False, None, False)
     )
-    global_exists, global_goal, _ = _registry_goal_fact(global_resolved, args.goal_id)
-    use_global_source = not (explicit_registry and invoked_resolved != global_resolved)
+    optional_global_probe = (
+        is_explicit_other and not args.runtime_root and not invoked_has_common
+    )
+    try:
+        global_exists, global_goal, _ = _registry_goal_fact(global_resolved, args.goal_id)
+    except (OSError, ValueError):
+        if not optional_global_probe:
+            raise
+        global_exists, global_goal = False, None
+    global_goal_matches_invoked = (
+        isinstance(global_goal, dict)
+        and same_source_registry(
+            global_goal,
+            {"source_registry": str(invoked_resolved)},
+        )
+    )
+    use_global_source = not is_explicit_other
     raw_source = global_goal.get("source_registry") if use_global_source and isinstance(global_goal, dict) else None
     raw_repo = global_goal.get("repo") if use_global_source and isinstance(global_goal, dict) else None
     source_resolved = Path(str(raw_source)).expanduser().resolve() if raw_source else None
@@ -679,6 +695,7 @@ def _resolve_thread_binding_target(
             "invoked_has_common_runtime_root": invoked_has_common,
             "global_registry_exists": global_exists,
             "global_has_goal": global_goal is not None,
+            "global_goal_matches_invoked_registry": global_goal_matches_invoked,
             "source_registry_path": str(source_resolved) if source_resolved is not None else None,
             "goal_repo_path": str(repo_resolved) if repo_resolved is not None else None,
             "source_registry_exists": source_exists,

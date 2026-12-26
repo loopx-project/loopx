@@ -1333,3 +1333,67 @@ def test_unbind_agent_thread_explicit_project_registry_without_runtime_root_clea
     ])
     assert res_code == 0, resolved
     assert resolved["status"] == "missing"
+
+
+def test_bind_agent_thread_explicit_project_registry_ignores_colliding_global_goal_from_other_repo(
+    tmp_path: Path,
+) -> None:
+    _source_a, global_path = _default_runtime_project_and_global_registries(tmp_path)
+    global_before = global_path.read_bytes()
+
+    repo_b = tmp_path / "repo-b"
+    source_b = _registry(repo_b, ["agent-b"])
+    data_b = json.loads(source_b.read_text(encoding="utf-8"))
+    data_b["goals"][0]["repo"] = str(repo_b)
+    assert "common_runtime_root" not in data_b
+    source_b.write_text(json.dumps(data_b) + "\n", encoding="utf-8")
+
+    code, bound = _run_cli_json([
+        "--registry", str(source_b),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-b",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-b",
+        "--execute",
+    ])
+    assert code == 0, bound
+    assert bound["ok"] is True
+    assert bound["global_sync"] == {"enabled": False, "ok": True, "wrote": False}
+    assert bound["registration_readback"] == {"verified": True}
+
+    rows_b = json.loads(source_b.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+    assert rows_b == [{"host_surface": "workbench", "thread_id": "thread-b", "agent_id": "agent-b"}]
+    assert global_path.read_bytes() == global_before
+
+
+def test_bind_agent_thread_standalone_registry_succeeds_when_default_global_is_corrupt(
+    tmp_path: Path,
+) -> None:
+    from loopx import paths
+
+    global_path = global_registry_path(paths.DEFAULT_RUNTIME_ROOT)
+    global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_path.write_text("{not-valid-json\n", encoding="utf-8")
+
+    standalone = _registry(tmp_path / "standalone", ["agent-a"])
+    code, bound = _run_cli_json([
+        "--registry", str(standalone),
+        "bind-agent-thread",
+        "--goal-id", "goal",
+        "--thread-id", "thread-standalone-corrupt-global",
+        "--host-surface", "workbench",
+        "--agent-id", "agent-a",
+        "--execute",
+    ])
+    assert code == 0, bound
+    assert bound["ok"] is True
+    assert bound["global_sync"] == {"enabled": False, "ok": True, "wrote": False}
+    assert bound["registration_readback"] == {"verified": True}
+
+    rows = json.loads(standalone.read_text(encoding="utf-8"))["goals"][0]["coordination"]["thread_agent_bindings"]
+    assert rows == [{
+        "host_surface": "workbench",
+        "thread_id": "thread-standalone-corrupt-global",
+        "agent_id": "agent-a",
+    }]
