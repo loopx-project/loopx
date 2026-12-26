@@ -824,7 +824,15 @@ def context_strategy_turn_registration(
         latest_telemetry = (
             None
             if delivering_fresh_epoch_reset
-            else (_as_dict(state.get("latest_context_telemetry")) or None)
+            else _public_observed_context_telemetry(
+                _as_dict(state.get("latest_context_telemetry")) or None,
+                runtime_root=runtime_root,
+                goal_id=goal_id,
+                agent_id=agent_id,
+                todo_id=todo_id,
+                session_scope=session_scope,
+                host_id=host_id,
+            )
         )
         contract = {
             "schema_version": CONTEXT_STRATEGY_CONTRACT_SCHEMA,
@@ -865,6 +873,48 @@ def context_strategy_turn_registration(
         producer=produce,
         max_result_bytes=CONTEXT_STRATEGY_MAX_RESULT_BYTES,
     )
+
+
+def _public_observed_context_telemetry(
+    raw_telemetry: Mapping[str, Any] | None,
+    *,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    todo_id: str | None,
+    session_scope: str,
+    host_id: str,
+) -> dict[str, Any] | None:
+    """Return public-safe observed context telemetry only when bound to the active session."""
+    if not raw_telemetry:
+        return None
+    has_native_binding_slot = host_id in _NATIVE_HANDOFF_HOSTS and (session_scope != "todo" or bool(todo_id))
+    if has_native_binding_slot:
+        saved_session_id = raw_telemetry.get("session_id")
+        if not isinstance(saved_session_id, str) or not saved_session_id:
+            return None
+        try:
+            doc = _read_handoff_binding(
+                runtime_root,
+                _session_lineage_for_backup(goal_id=goal_id, agent_id=agent_id, todo_id=todo_id),
+                session_scope,
+                host_id,
+            )
+        except (OSError, ValueError):
+            return None
+        current_session_id = doc.get("session_id") if isinstance(doc, Mapping) else None
+        if not isinstance(current_session_id, str) or current_session_id != saved_session_id:
+            return None
+    return {
+        key: raw_telemetry.get(key)
+        for key in (
+            "last_context_input_tokens",
+            "last_context_cached_input_tokens",
+            "native_compaction_count",
+            "rollout_bytes",
+            "rollout_oversized",
+        )
+    }
 
 
 def _append_epoch_ledger_and_measure_baseline(
@@ -1216,6 +1266,7 @@ def evaluate_and_commit_turn_context_strategy(
             or rollout_telemetry.get("provider_input_tokens") is not None
         ):
             state["latest_context_telemetry"] = {
+                **({"session_id": active_session_id} if isinstance(active_session_id, str) and active_session_id else {}),
                 "last_context_input_tokens": rollout_telemetry.get("last_context_input_tokens"),
                 "last_context_cached_input_tokens": rollout_telemetry.get("last_context_cached_input_tokens"),
                 "native_compaction_count": int(rollout_telemetry.get("native_compaction_count") or 0),

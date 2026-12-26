@@ -1958,3 +1958,132 @@ def test_streaming_rollout_telemetry_replaces_cached_count_on_partial_or_out_of_
     assert raw is not None
     assert raw["last_context_input_tokens"] == 1024
     assert raw["last_context_cached_input_tokens"] == 512
+
+
+def test_streaming_rollout_telemetry_omitted_after_codex_session_rebind_without_epoch_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rebinding to a new Codex session after KeepRaw must not project the prior session's telemetry."""
+    from loopx.capabilities.context_strategy import turn_hooks
+
+    codex_home = tmp_path / "codex_home"
+    sessions_dir = codex_home / "sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(turn_hooks, "_MAX_ROLLOUT_INSPECT_BYTES", 12 * 1024)
+
+    runtime_root = tmp_path / "runtime"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    goal_id = "goal-rebind-telemetry"
+    agent_id = "agent-rebind"
+    old_session_id = "sess-rebind-old"
+    new_session_id = "sess-rebind-new"
+    _store_codex_cli_session(
+        runtime_root,
+        lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_1"},
+        session_id=old_session_id,
+        session_scope="agent",
+        session_profile_digest="prof-1",
+        goal_ref={"goal_id": goal_id},
+    )
+    rollout_path = sessions_dir / f"rollout-2026-12-26-{old_session_id}.jsonl"
+    rollout_path.write_text(
+        "\n".join([
+            json.dumps({"type": "session_meta", "payload": {"id": old_session_id}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "agent_trace", "text": "x" * 16_000}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "compacted"}}),
+            json.dumps({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 244_476, "cached_input_tokens": 240_128},
+                    },
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    plan = {
+        "host": {"kind": "codex-cli"},
+        "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
+        "transaction": {"turn_key": "sha256:" + "a" * 64},
+        "route": {"selected_todo": {"todo_id": "todo_1"}},
+    }
+    evaluate_and_commit_turn_context_strategy(
+        plan=plan,
+        result={
+            "turn_key": "sha256:" + "a" * 64,
+            "result_kind": "validated_progress",
+            "summary": "KeepRaw turn on old session.",
+            "work_evidence": ["measured old session"],
+            "validation_evidence": ["ok"],
+        },
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        project=workspace,
+        strategy_config={"mode": "auto", "enabled": True},
+    )
+
+    # 1. Positive control: resuming the same bound session projects public telemetry without leaking session_id.
+    same_reg = context_strategy_turn_registration(
+        plan,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        strategy_config={"mode": "auto", "enabled": True},
+    )
+    same_contract = same_reg.producer()["context_fields"]["context_strategy_contract"]
+    obs = same_contract["observed_context_telemetry"]
+    assert obs["last_context_input_tokens"] == 244_476
+    assert obs["last_context_cached_input_tokens"] == 240_128
+    assert obs["native_compaction_count"] == 1
+    assert obs["rollout_oversized"] is True
+    assert "session_id" not in obs
+
+    # 2. Rebind active Codex session without EpochReset -> prior session's telemetry must be omitted.
+    _store_codex_cli_session(
+        runtime_root,
+        lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_1"},
+        session_id=new_session_id,
+        session_scope="agent",
+        session_profile_digest="prof-1",
+        goal_ref={"goal_id": goal_id},
+    )
+    rebound_reg = context_strategy_turn_registration(
+        plan,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        strategy_config={"mode": "auto", "enabled": True},
+    )
+    rebound_contract = rebound_reg.producer()["context_fields"]["context_strategy_contract"]
+    assert "observed_context_telemetry" not in rebound_contract
+
+    # 3. Unbound/legacy saved telemetry without session_id is also omitted fail-closed on native Codex hosts.
+    state_files = list((runtime_root / "goals" / goal_id / "context-strategy").glob("*.json"))
+    assert len(state_files) == 1
+    persisted = json.loads(state_files[0].read_text(encoding="utf-8"))
+    persisted["latest_context_telemetry"].pop("session_id", None)
+    state_files[0].write_text(json.dumps(persisted), encoding="utf-8")
+    _store_codex_cli_session(
+        runtime_root,
+        lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_1"},
+        session_id=old_session_id,
+        session_scope="agent",
+        session_profile_digest="prof-1",
+        goal_ref={"goal_id": goal_id},
+    )
+    legacy_reg = context_strategy_turn_registration(
+        plan,
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        strategy_config={"mode": "auto", "enabled": True},
+    )
+    assert "observed_context_telemetry" not in legacy_reg.producer()["context_fields"]["context_strategy_contract"]
