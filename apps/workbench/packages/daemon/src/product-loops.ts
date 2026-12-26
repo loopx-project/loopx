@@ -1948,7 +1948,8 @@ export class ProductLoopsService {
     const detail = normalizeGoalDetail(goalId, goalDetail);
     const stage = stageOverride ?? this.currentSurfaceStage(goalId, loop);
     const cycle = loop?.cycle ?? null;
-    const metric = metricFromLoopOrDetail(loop, detail);
+    const trees = projectSurfaceTrees(goalId, detail);
+    const metric = metricFromLoopOrDetail(loop, detail, trees.acceptanceTree);
     const secondary = secondaryFromDetail(detail);
     const evidence = collectEvidence(loop, detail);
     const solutions = (cycle?.solutions ?? []).map(solution => ({
@@ -1994,13 +1995,11 @@ export class ProductLoopsService {
     const checks = deliveryChecks(detail.todos ?? [], activity?.executionTasks?.items ?? []);
     const status = boundedString(detail.status, 100);
     const recommendedAction = boundedString(detail.active_state_next_action ?? detail.summary, 500);
-    const groups = [detail.userTodos, detail.agentTodos];
-    const complete = groups.every(group => isRecord(group) && group.complete === true);
-    const done = detail.todos?.filter(todo => ['done', 'completed', 'verified'].includes(String(todo.status))).length;
+    const todoProgress = summarizeCoreTodoProgress(detail);
     return {
       goal: { id: goalId, title, sinceDelta, stage, kind,
         ...(status && { status }), ...(recommendedAction && { recommendedAction }),
-        ...(complete && detail.todos?.length ? { todoProgress: `${done}/${detail.todos.length}` } : {}),
+        ...(todoProgress ? { todoProgress } : {}),
       },
       metric,
       ...(secondary ? { secondaryMetric: secondary } : {}),
@@ -2016,7 +2015,7 @@ export class ProductLoopsService {
       ...activity,
       ...(quota && { quota }),
       deliveryChecks: checks,
-      ...projectSurfaceTrees(goalId, detail),
+      ...trees,
       loop: loop ? {
         id: loop.id,
         template: loop.template,
@@ -2101,7 +2100,39 @@ function normalizeGoalDetail(goalId: string, raw: unknown): Record<string, unkno
   };
 }
 
-function metricFromLoopOrDetail(loop: ProductLoopRecord | null, detail: ReturnType<typeof normalizeGoalDetail>): GoalMetric {
+function readGroupTodoCounts(group: unknown): { done: number; total: number } | null {
+  if (!isRecord(group)) return null;
+  const total = finiteNumber(group.total_count ?? group.total);
+  const done = finiteNumber(group.done_count ?? group.done);
+  if (total === null || done === null || !Number.isInteger(total) || !Number.isInteger(done) || total < 0 || done < 0) {
+    return null;
+  }
+  return { done: Math.min(done, total), total };
+}
+
+function summarizeCoreTodoProgress(detail: ReturnType<typeof normalizeGoalDetail>): string | undefined {
+  const userGroup = detail.userTodos ?? detail.user_todos;
+  const agentGroup = detail.agentTodos ?? detail.agent_todos;
+  const userCounts = readGroupTodoCounts(userGroup);
+  const agentCounts = readGroupTodoCounts(agentGroup);
+  if (userCounts && agentCounts) {
+    const total = userCounts.total + agentCounts.total;
+    if (total > 0) return `${userCounts.done + agentCounts.done}/${total}`;
+  }
+  const groups = [userGroup, agentGroup];
+  const complete = groups.every(group => isRecord(group) && group.complete === true);
+  if (complete && detail.todos?.length) {
+    const done = detail.todos.filter(todo => ['done', 'completed', 'verified'].includes(String(todo.status))).length;
+    return `${done}/${detail.todos.length}`;
+  }
+  return undefined;
+}
+
+function metricFromLoopOrDetail(
+  loop: ProductLoopRecord | null,
+  detail: ReturnType<typeof normalizeGoalDetail>,
+  acceptanceTree?: ReturnType<typeof projectSurfaceTrees>['acceptanceTree'],
+): GoalMetric {
   if (loop) {
     const cycle = loop.cycle;
     // Fail closed for older/inconsistent persisted records too: unavailable telemetry must not
@@ -2167,6 +2198,30 @@ function metricFromLoopOrDetail(loop: ProductLoopRecord | null, detail: ReturnTy
       history,
       ...(after !== null && Array.isArray(raw.watchHistory) ? { watchHistory: raw.watchHistory.filter((value): value is number => typeof value === 'number' && Number.isFinite(value)).slice(-30) } : {}),
       ...(boundedString(raw.observedAt, 80) ? { observedAt: boundedString(raw.observedAt, 80) } : {}),
+    };
+  }
+  const treePrimary = acceptanceTree?.metrics.find(m => m.primary) ?? acceptanceTree?.metrics[0];
+  if (treePrimary) {
+    const activeBasis = treePrimary.bestBasisDigest ?? null;
+    const activeHistory = treePrimary.history.filter(pt => !activeBasis || !pt.basisDigest || pt.basisDigest === activeBasis);
+    const current = finiteNumber(treePrimary.bestValue);
+    const baseline = finiteNumber(treePrimary.baselineValue);
+    const freshness: TelemetryFreshness = current !== null ? 'fresh' : 'unavailable';
+    const observedAt = boundedString(activeHistory.at(-1)?.recordedAt, 80);
+    const reason = current === null
+      ? (treePrimary.historicalBestValue !== null ? 'Awaiting baseline on updated basis' : 'Awaiting baseline')
+      : undefined;
+    return {
+      label: boundedString(treePrimary.title, 200) ?? 'Goal metric',
+      current,
+      unit: boundedString(treePrimary.unit, 40) ?? '',
+      target: finiteNumber(treePrimary.theoreticalBound),
+      direction: treePrimary.higherIsBetter ? 'higher_is_better' : 'lower_is_better',
+      delta: baseline !== null && current !== null ? computeDeltaText(baseline, current, treePrimary.unit) : '',
+      ...(reason ? { reason } : {}),
+      freshness,
+      history: activeHistory.map(pt => pt.value).filter(Number.isFinite).slice(-30),
+      ...(observedAt ? { observedAt } : {}),
     };
   }
   return {

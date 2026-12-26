@@ -1055,3 +1055,90 @@ test('pre-flight reactive rejections (authorization change or temporary unavaila
     assert.equal(h.generator.statusOf('demo', 'explore').status, 'ready');
   }
 });
+
+test('buildGoalSurfaceDataModel unifies Core AcceptanceTree primary metric and Core snake_case todoProgress without misreporting unbound Goals as zero', () => {
+  const { loops } = harness();
+
+  // 1. Core AcceptanceTree supplies primary metric directly when no separate StitchLoop probe is attached.
+  const coreDetail = {
+    goal_id: 'g-search',
+    status: 'active',
+    user_todos: { done_count: 1, total_count: 2, open_count: 1, items: [{ todo_id: 'u1', text: 'Confirm threshold', status: 'open' }] },
+    agent_todos: { done_count: 4, total_count: 6, open_count: 2, items: [{ todo_id: 'a1', text: 'Tune index', status: 'open' }] },
+    goal_acceptance_contract: {
+      acceptance_tree: {
+        schema_version: 'loopx_goal_acceptance_tree_v0',
+        goal_id: 'g-search',
+        revision: 4,
+        objective: 'Reduce retrieval P95 under 150ms',
+        capability_profile: { active_tier: 'default_on', first_screen_mode: 'climbing_curve' },
+        milestone_status: 'in_progress',
+        gates: [],
+        metrics: [
+          {
+            id: 'metric-p95',
+            title: 'Retrieval P95 latency',
+            metric: 'p95_ms',
+            unit: 'ms',
+            higher_is_better: false,
+            primary: true,
+            theoretical_bound: 150,
+            ratchet: { baseline_value: 240, best_value: 162, best_basis_digest: 'b2', historical_best_value: 148, historical_best_candidate_ref: 'pr#11900' },
+            history: [
+              { turn_index: 1, candidate_ref: 'pr#11900', value: 148, status: 'promoted', basis_digest: 'b1', recorded_at: '2026-12-20T01:00:00Z' },
+              { turn_index: 2, candidate_ref: 'baseline', value: 240, status: 'promoted', basis_digest: 'b2', recorded_at: '2026-12-24T01:00:00Z' },
+              { turn_index: 3, candidate_ref: 'cache-miss', value: 205, status: 'regressed', basis_digest: 'b2', recorded_at: '2026-12-24T02:00:00Z' },
+              { turn_index: 4, candidate_ref: 'pr#12400', value: 162, status: 'promoted', basis_digest: 'b2', recorded_at: '2026-12-24T03:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const model = loops.buildGoalSurfaceDataModel('g-search', coreDetail);
+  // Authoritative Core counts (1+4)/(2+6) = 5/8 preserved even when items[] only lists open todos and 0 local Workbench dispatches exist.
+  assert.equal(model.goal.todoProgress, '5/8');
+  assert.equal(model.executionTasks, undefined);
+  assert.equal(model.metric.label, 'Retrieval P95 latency');
+  assert.equal(model.metric.current, 162);
+  assert.equal(model.metric.unit, 'ms');
+  assert.equal(model.metric.direction, 'lower_is_better');
+  assert.equal(model.metric.target, 150);
+  assert.equal(model.metric.freshness, 'fresh');
+  // Active basis only (excludes prior-basis 148ms from history sparkline).
+  assert.deepEqual(model.metric.history, [240, 205, 162]);
+  assert.equal(model.metric.observedAt, '2026-12-24T03:00:00Z');
+
+  // 2. Unmeasured metric after basis reset stays unavailable/null (No Silent Zero) and empty unbound Goal omits todoProgress.
+  const awaitingBaseline = loops.buildGoalSurfaceDataModel('g-unmeasured', {
+    goal_id: 'g-unmeasured',
+    status: 'active',
+    goal_acceptance_contract: {
+      acceptance_tree: {
+        schema_version: 'loopx_goal_acceptance_tree_v0',
+        goal_id: 'g-unmeasured',
+        revision: 2,
+        objective: 'Measure new basis',
+        capability_profile: { active_tier: 'default_on', first_screen_mode: 'climbing_curve' },
+        milestone_status: 'cold_start_ready',
+        gates: [],
+        metrics: [
+          {
+            id: 'metric-p95',
+            title: 'Retrieval P95 latency',
+            metric: 'p95_ms',
+            unit: 'ms',
+            higher_is_better: false,
+            primary: true,
+            ratchet: { baseline_value: null, best_value: null, historical_best_value: 148 },
+            history: [],
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(awaitingBaseline.goal.todoProgress, undefined);
+  assert.equal(awaitingBaseline.metric.current, null);
+  assert.equal(awaitingBaseline.metric.freshness, 'unavailable');
+  assert.match(awaitingBaseline.metric.reason ?? '', /Awaiting baseline/);
+});

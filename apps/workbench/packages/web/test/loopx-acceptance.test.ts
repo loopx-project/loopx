@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { AcceptanceTreeAdaptiveCard, GoalAcceptance, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
+import { AcceptanceTreeAdaptiveCard, DeliveryChecks, formatCandidateAnchor, GoalAcceptance, summarizeMetricTrajectory, UnifiedVerifyTreeExplorer } from '../src/components/GoalAcceptance.js';
 import { GoalDetails } from '../src/components/GoalDetails.js';
 import { criterionStates, displayStatus, parseContract, parseMountedVerifyTree, parseObservation, pickPreparedPlan, resolveAcceptanceTreeView, type Checks } from '../src/loopx/acceptance.js';
 import { t } from '../src/i18n';
@@ -2534,5 +2534,152 @@ test('External Goal Overview ignores a delayed empty initial GET after manual re
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
+  }
+});
+
+test('MetricRatchetClimbingCurve renders PR anchor, historical best line/stat, and regression rollback drops visibly', async () => {
+  assert.equal(formatCandidateAnchor('pr#12400'), 'PR #12400');
+  assert.equal(formatCandidateAnchor('pull/42'), 'PR #42');
+  assert.equal(formatCandidateAnchor('#99'), 'PR #99');
+  assert.equal(formatCandidateAnchor('commit-abc123'), 'commit-abc123');
+  assert.equal(formatCandidateAnchor('   '), null);
+
+  const contract = parseContract({
+    acceptance_tree: {
+      schema_version: 'loopx_goal_acceptance_tree_v0',
+      goal_id: 'g-curve',
+      revision: 5,
+      objective: 'Lower retrieval P95 under 150ms',
+      capability_profile: { active_tier: 'default_on', first_screen_mode: 'climbing_curve' },
+      milestone_status: 'in_progress',
+      gates: [
+        { id: 'gate-recall', title: 'Zero recall regression', tier: 'default_on', verdict: 'passed' },
+      ],
+      metrics: [
+        {
+          id: 'metric-p95',
+          title: 'Retrieval P95 latency',
+          metric: 'p95_ms',
+          unit: 'ms',
+          higher_is_better: false,
+          primary: true,
+          ratchet: {
+            baseline_value: 240,
+            best_value: 162,
+            best_basis_digest: 'b2',
+            historical_best_value: 148,
+            historical_best_candidate_ref: 'pr#11900',
+          },
+          history: [
+            { turn_index: 1, candidate_ref: 'pr#11900', value: 148, status: 'promoted', basis_digest: 'b1', recorded_at: '2026-12-20T01:00:00Z' },
+            { turn_index: 2, candidate_ref: 'baseline', value: 240, status: 'promoted', basis_digest: 'b2', recorded_at: '2026-12-24T01:00:00Z' },
+            { turn_index: 3, candidate_ref: 'index-v1', value: 195, status: 'promoted', basis_digest: 'b2', recorded_at: '2026-12-24T02:00:00Z' },
+            { turn_index: 4, candidate_ref: 'cache-miss', value: 205, status: 'regressed', basis_digest: 'b2', recorded_at: '2026-12-24T03:00:00Z' },
+            { turn_index: 5, candidate_ref: 'pr#12400', value: 162, status: 'promoted', basis_digest: 'b2', recorded_at: '2026-12-24T04:00:00Z' },
+          ],
+        },
+      ],
+    },
+  });
+  assert.ok(contract?.acceptanceTree);
+  const tree = contract.acceptanceTree;
+  const traj = summarizeMetricTrajectory(tree.metrics[0]!);
+  assert.equal(traj.bestAnchor, 'PR #12400');
+  assert.equal(traj.historicalBestAnchor, 'PR #11900');
+  assert.equal(traj.promotedCount, 3);
+  assert.equal(traj.regressedCount, 1);
+  assert.equal(traj.rollbackCount, 1);
+  assert.equal(traj.rollbackFloors.get(3), 195);
+
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    if (node && typeof node === 'object' && 'children' in node) return textOf((node as { children: unknown }).children);
+    return '';
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(AcceptanceTreeAdaptiveCard, { tree, compact: true }));
+    });
+    const bestAnchor = renderer!.root.findByProps({ 'data-testid': 'metric-best-anchor' });
+    assert.equal(textOf(bestAnchor), 'PR #12400');
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'metric-best-ring' }).length, 1);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'metric-historical-best-line' }).length, 1);
+    const histStat = renderer!.root.findByProps({ 'data-testid': 'acceptance-tree-historical-best-stat' });
+    const histText = textOf(histStat);
+    assert.ok(histText.includes('148') && histText.includes('PR #11900'), `expected historical best stat with PR #11900, got ${histText}`);
+    assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'metric-rollback-drop' }).length, 1);
+    const summaryBar = renderer!.root.findByProps({ 'data-testid': 'metric-trajectory-summary' });
+    const summaryText = textOf(summaryBar);
+    assert.ok(summaryText.includes('PR #12400'));
+    assert.ok(summaryText.includes(t('loopx.accept.tree.promotedCount', 3)));
+    assert.ok(summaryText.includes(t('loopx.accept.tree.rolledBackCount', 1)));
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test('DeliveryChecks keeps Core and local Workbench dispatch statistics distinct and never misreports unbound Core progress as zero', async () => {
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    // 1. Mixed Core + local Workbench dispatch counts display separate Core vs Local ratios.
+    await act(async () => {
+      renderer = create(React.createElement(DeliveryChecks, {
+        data: {
+          goal: { id: 'g-mixed', title: 'Mixed Goal', sinceDelta: '', stage: 'review', kind: 'goal' },
+          metric: { label: 'Metric', current: null, unit: '', target: null, direction: 'lower_is_better', delta: '', freshness: 'unavailable', history: [] },
+          evidence: [],
+          selectedSolutionId: null,
+          solutions: [],
+          checklist: [],
+          hypotheses: [],
+          memory: [],
+          loop: null,
+          executionTasks: {
+            total: 3, running: 0, awaitingReview: 0, completed: 2, failed: 1, updatedAt: '2026-12-24T04:00:00Z',
+            items: [{ id: 'd1', title: 'Local dispatch', status: 'failed', awaitingReview: false, agent: 'codex', model: null, resultSummary: null, errorMessage: 'err', updatedAt: '2026-12-24T04:00:00Z', settledAt: null }],
+          },
+          deliveryChecks: [
+            { id: 'c1', title: 'Core outcome 1', source: 'core', group: 'completed' },
+            { id: 'c2', title: 'Core outcome 2', source: 'core', group: 'other' },
+            { id: 'd1', title: 'Local dispatch', source: 'dispatch', group: 'failed' },
+          ],
+        },
+        hasAcceptanceTree: false,
+      }));
+    });
+    const meta = renderer!.root.findByProps({ 'data-core-ratio': '1/2' });
+    assert.equal(meta.props['data-dispatch-ratio'], '2/3');
+    assert.equal(meta.children.join(''), t('loopx.delivery.coreAndLocalRatio', 1, 2, 2, 3));
+
+    // 2. Unbound Core-only Goal (no local Workbench dispatches) shows Core 2/2 cleanly without zeroing outcomes.
+    await act(async () => renderer!.unmount());
+    await act(async () => {
+      renderer = create(React.createElement(DeliveryChecks, {
+        data: {
+          goal: { id: 'g-core-only', title: 'Core Only Goal', sinceDelta: '', stage: 'review', kind: 'goal' },
+          metric: { label: 'Metric', current: null, unit: '', target: null, direction: 'lower_is_better', delta: '', freshness: 'unavailable', history: [] },
+          evidence: [],
+          selectedSolutionId: null,
+          solutions: [],
+          checklist: [],
+          hypotheses: [],
+          memory: [],
+          loop: null,
+          deliveryChecks: [
+            { id: 'c1', title: 'Core outcome 1', source: 'core', group: 'completed' },
+            { id: 'c2', title: 'Core outcome 2', source: 'core', group: 'completed' },
+          ],
+        },
+        hasAcceptanceTree: false,
+      }));
+    });
+    const metaCoreOnly = renderer!.root.findByProps({ 'data-core-ratio': '2/2' });
+    assert.equal(metaCoreOnly.props['data-dispatch-ratio'], undefined);
+    assert.equal(metaCoreOnly.children.join(''), t('loopx.delivery.ratio', 2, 2));
+  } finally {
+    await act(async () => renderer?.unmount());
   }
 });

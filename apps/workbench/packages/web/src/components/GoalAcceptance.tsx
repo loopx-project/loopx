@@ -240,7 +240,77 @@ export function AcceptanceEmptyGuide({
   </div>;
 }
 
-/** Inline responsive SVG ratchet climbing curve: promoted step curve, muted regressions, and M1-voided diagnostic_only markers. */
+/** Formats a structured candidate reference for curve anchors (normalizing PR refs without fabricating numbers). */
+export function formatCandidateAnchor(ref: string | null | undefined): string | null {
+  if (typeof ref !== 'string') return null;
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  const prMatch = /^(?:pr\s*#?|pull\/|#)(\d+)$/i.exec(trimmed);
+  if (prMatch) return `PR #${prMatch[1]}`;
+  return trimmed;
+}
+
+export interface MetricTrajectorySummary {
+  bestIndex: number | null;
+  bestAnchor: string | null;
+  historicalBestAnchor: string | null;
+  promotedCount: number;
+  regressedCount: number;
+  rollbackCount: number;
+  rollbackFloors: ReadonlyMap<number, number>;
+}
+
+/**
+ * Pure trajectory derivation for `MetricRatchetClimbingCurve`:
+ * locates the best promoted anchor (e.g. PR anchor), historical best anchor across basis changes,
+ * and every regressed attempt that rolled back to the preserved ratchet best.
+ */
+export function summarizeMetricTrajectory(metric: MetricNodeView): MetricTrajectorySummary {
+  const pts = metric.history;
+  const activeBasis = metric.bestBasisDigest ?? null;
+  const isCurrentBasis = (pt: MetricNodeView['history'][number]): boolean =>
+    !activeBasis || !pt.basisDigest || pt.basisDigest === activeBasis;
+
+  let runningBest: number | null = metric.windowStartBestValue ?? null;
+  if (runningBest === null && metric.bestValue !== null && !pts.some(pt => pt.status === 'promoted' && isCurrentBasis(pt))) {
+    runningBest = metric.bestValue;
+  }
+
+  let bestIndex: number | null = null;
+  let bestAnchor: string | null = null;
+  let promotedCount = 0;
+  let regressedCount = 0;
+  const rollbackFloors = new Map<number, number>();
+
+  pts.forEach((pt, idx) => {
+    if (!isCurrentBasis(pt)) return;
+    if (pt.status === 'promoted') {
+      promotedCount += 1;
+      runningBest = pt.value;
+      if (metric.bestValue === null || pt.value === metric.bestValue || bestIndex === null) {
+        bestIndex = idx;
+        bestAnchor = formatCandidateAnchor(pt.candidateRef);
+      }
+    } else if (pt.status === 'regressed') {
+      regressedCount += 1;
+      if (runningBest !== null) {
+        rollbackFloors.set(idx, runningBest);
+      }
+    }
+  });
+
+  return {
+    bestIndex,
+    bestAnchor,
+    historicalBestAnchor: formatCandidateAnchor(metric.historicalBestCandidateRef),
+    promotedCount,
+    regressedCount,
+    rollbackCount: rollbackFloors.size,
+    rollbackFloors,
+  };
+}
+
+/** Inline responsive SVG ratchet climbing curve: promoted step curve, PR/candidate anchor, historical best, rollback drops, and M1-voided diagnostic_only markers. */
 function MetricRatchetClimbingCurve({ metric, suppressM1Note = false }: { metric: MetricNodeView; suppressM1Note?: boolean }) {
   const pts = metric.history;
   const width = 360;
@@ -254,6 +324,9 @@ function MetricRatchetClimbingCurve({ metric, suppressM1Note = false }: { metric
   const isCurrentBasisPoint = (pt: MetricNodeView['history'][number]): boolean =>
     !activeBasis || !pt.basisDigest || pt.basisDigest === activeBasis;
   const currentBasisPts = pts.filter(isCurrentBasisPoint);
+  const trajectory = summarizeMetricTrajectory(metric);
+  const showHistoricalBestLine =
+    historicalBest !== null && (metric.bestValue === null || historicalBest !== metric.bestValue);
   const m1VoidedCount = currentBasisPts.filter(
     p => p.status === 'diagnostic_only' && p.failingGateIds.length > 0,
   ).length;
@@ -342,7 +415,18 @@ function MetricRatchetClimbingCurve({ metric, suppressM1Note = false }: { metric
           ) : null}
           <span className="acceptance-tree-metric-best">
             {t('loopx.accept.tree.best')}: <strong>{currentBestLabel}</strong>
+            {trajectory.bestAnchor && (
+              <code className="acceptance-tree-anchor" data-testid="metric-best-anchor">{trajectory.bestAnchor}</code>
+            )}
           </span>
+          {showHistoricalBestLine && (
+            <span className="acceptance-tree-metric-historical" data-testid="acceptance-tree-historical-best-stat">
+              {t('loopx.accept.tree.historicalBest')}: <strong>{formatTreeValue(historicalBest, metric.unit)}</strong>
+              {trajectory.historicalBestAnchor && (
+                <code className="acceptance-tree-anchor">{trajectory.historicalBestAnchor}</code>
+              )}
+            </span>
+          )}
         </div>
       </div>
 
@@ -362,26 +446,78 @@ function MetricRatchetClimbingCurve({ metric, suppressM1Note = false }: { metric
             className="curve-baseline"
           />
         )}
+        {showHistoricalBestLine && (
+          <line
+            x1={padX}
+            y1={yOf(historicalBest)}
+            x2={width - padX}
+            y2={yOf(historicalBest)}
+            className="curve-historical-best"
+            data-testid="metric-historical-best-line"
+          />
+        )}
         {stepPath && <path d={stepPath} className="curve-ratchet" fill="none" />}
+        {pts.map((pt, idx) => {
+          const floor = trajectory.rollbackFloors.get(idx);
+          if (floor === undefined) return null;
+          const cx = xOf(idx, pts.length);
+          return (
+            <line
+              key={`rollback-${pt.turnIndex}-${idx}`}
+              x1={cx}
+              y1={yOf(pt.value)}
+              x2={cx}
+              y2={yOf(floor)}
+              className="curve-rollback-drop"
+              data-testid="metric-rollback-drop"
+            />
+          );
+        })}
         {pts.map((pt, idx) => {
           const cx = xOf(idx, pts.length);
           const cy = yOf(pt.value);
           const currentBasis = isCurrentBasisPoint(pt);
           const effectiveStatus = currentBasis ? pt.status : 'regressed';
           const statusTag = currentBasis ? pt.status : t('loopx.accept.tree.historicalTag');
+          const anchor = formatCandidateAnchor(pt.candidateRef) ?? pt.candidateRef;
+          const isBest = trajectory.bestIndex === idx;
           return (
-            <circle
-              key={`${pt.turnIndex}-${pt.candidateRef}-${idx}`}
-              cx={cx}
-              cy={cy}
-              r={effectiveStatus === 'promoted' ? 4 : 3}
-              className={`curve-point is-${effectiveStatus}`}
-            >
-              <title>{`${pt.candidateRef}: ${formatTreeValue(pt.value, metric.unit)} (${statusTag})`}</title>
-            </circle>
+            <g key={`${pt.turnIndex}-${pt.candidateRef}-${idx}`}>
+              {isBest && (
+                <path
+                  d={`M ${(cx - 6.5).toFixed(1)} ${cy.toFixed(1)} A 6.5 6.5 0 1 0 ${(cx + 6.5).toFixed(1)} ${cy.toFixed(1)} A 6.5 6.5 0 1 0 ${(cx - 6.5).toFixed(1)} ${cy.toFixed(1)}`}
+                  className="curve-point-best-ring"
+                  data-testid="metric-best-ring"
+                />
+              )}
+              <circle
+                cx={cx}
+                cy={cy}
+                r={effectiveStatus === 'promoted' ? 4 : 3}
+                className={`curve-point is-${effectiveStatus}`}
+              >
+                <title>{`${anchor}: ${formatTreeValue(pt.value, metric.unit)} (${statusTag})`}</title>
+              </circle>
+            </g>
           );
         })}
       </svg>
+
+      {currentBasisPts.length > 0 && (
+        <div className="acceptance-tree-trajectory-bar" data-testid="metric-trajectory-summary">
+          {trajectory.promotedCount > 0 && (
+            <span>{t('loopx.accept.tree.promotedCount', trajectory.promotedCount)}</span>
+          )}
+          {trajectory.rollbackCount > 0 ? (
+            <span>{t('loopx.accept.tree.rolledBackCount', trajectory.rollbackCount)}</span>
+          ) : trajectory.regressedCount > 0 ? (
+            <span>{t('loopx.accept.tree.regressedCount', trajectory.regressedCount)}</span>
+          ) : null}
+          {trajectory.bestAnchor && (
+            <span>{trajectory.bestAnchor}</span>
+          )}
+        </div>
+      )}
 
       {m1VoidedCount > 0 && !suppressM1Note && (
         <div className="acceptance-tree-signal" data-signal="m1-voided">
