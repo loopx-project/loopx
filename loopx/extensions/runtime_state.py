@@ -7,11 +7,14 @@ from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import TypedDict
 
 from ..paths import select_default_runtime_root
+from .extensions_regular_file_io import (
+    atomic_write_private_text,
+    read_regular_json,
+)
 from .manifest import loopx_api_incompatibility
 from .readiness import (
     ResolvedRuntimeEntrypoint,
@@ -145,11 +148,11 @@ def _empty_state() -> dict[str, object]:
 
 
 def _read_state(path: Path) -> dict[str, object]:
-    if not path.exists():
-        return _empty_state()
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        payload = read_regular_json(path)
+    except FileNotFoundError:
+        return _empty_state()
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("extension runtime state is unreadable") from exc
     if (
         not isinstance(payload, dict)
@@ -172,14 +175,12 @@ def _extensions_dict(state: Mapping[str, object]) -> dict[str, object]:
 
 
 def _write_state(path: Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    temporary.write_text(
+    atomic_write_private_text(
+        path,
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+        mode=0o600,
+        reject_existing_symlink=True,
     )
-    temporary.chmod(0o600)
-    os.replace(temporary, path)
 
 
 def _revision(manifest: Mapping[str, object]) -> str:

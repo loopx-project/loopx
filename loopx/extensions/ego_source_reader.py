@@ -204,7 +204,13 @@ def _run(executable: str, script: str, *, deadline: float | None = None) -> subp
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
             timeout=timeout, check=False,
         )
-        if stop.exists() and stop.read_text(encoding="utf-8") in {
+        from .extensions_regular_file_io import read_regular_text
+
+        try:
+            stop_code = read_regular_text(stop, max_bytes=1024)
+        except (OSError, UnicodeError):
+            stop_code = ""
+        if stop_code in {
             "EGO_TASK_SPACE_USER_IN_CONTROL", "EGO_TASK_SPACE_INACTIVE",
         }:
             return subprocess.CompletedProcess(
@@ -443,10 +449,12 @@ def _image_result(stdout: str, stderr: str, url: str, index: int, path: str) -> 
                 or value["index"] != index or not isinstance(value.get("alt"), str)
                 or len(value["alt"]) > 512):
             raise ValueError("invalid image provenance")
+        from .extensions_regular_file_io import read_regular_bytes
+
         file = Path(path)
-        if not 24 <= file.stat().st_size <= MAX_IMAGE_BYTES:
+        data = read_regular_bytes(file, max_bytes=MAX_IMAGE_BYTES)
+        if len(data) < 24:
             raise ValueError("image byte limit")
-        data = file.read_bytes()
         if data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
             raise ValueError("PNG required")
         width, height = struct.unpack(">II", data[16:24])

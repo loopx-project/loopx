@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import re
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..capabilities.documentation import normalize_documentation_contract
+from .extensions_regular_file_io import read_regular_bytes, read_regular_text
 from .ts_runtime import (
     is_typescript_callable_reference,
     parse_typescript_callable_reference,
@@ -410,21 +412,30 @@ def _integration_profile(
     if relative.is_absolute():
         raise ValueError(f"{context} integration_profile must be a relative JSON path")
     extension_root = manifest_path.resolve().parent
-    profile_path = (extension_root / relative).resolve()
+    raw_profile_path = extension_root / relative
+    resolved_profile_path = raw_profile_path.resolve()
     try:
-        profile_path.relative_to(extension_root)
+        resolved_profile_path.relative_to(extension_root)
     except ValueError as exc:
         raise ValueError(
             f"{context} integration_profile must stay inside the extension root"
         ) from exc
+    profile_path = (
+        raw_profile_path.parent.resolve() / raw_profile_path.name
+        if raw_profile_path.is_symlink()
+        else resolved_profile_path
+    )
     try:
-        raw_bytes = profile_path.read_bytes()
-    except OSError as exc:
-        raise ValueError(f"{context} integration_profile is unreadable") from exc
-    if len(raw_bytes) > MAX_INTEGRATION_PROFILE_BYTES:
-        raise ValueError(
-            f"{context} integration_profile exceeds {MAX_INTEGRATION_PROFILE_BYTES} bytes"
+        raw_bytes = read_regular_bytes(
+            profile_path,
+            max_bytes=MAX_INTEGRATION_PROFILE_BYTES,
         )
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ValueError(
+                f"{context} integration_profile exceeds {MAX_INTEGRATION_PROFILE_BYTES} bytes"
+            ) from exc
+        raise ValueError(f"{context} integration_profile is unreadable") from exc
     try:
         value = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -751,8 +762,8 @@ def load_extension_manifest(path: str | Path) -> dict[str, Any]:
 
     manifest_path = Path(path).expanduser()
     try:
-        raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raw = tomllib.loads(read_regular_text(manifest_path))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(
             f"cannot read extension manifest `{manifest_path}`: {exc}"
         ) from exc
