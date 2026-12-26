@@ -16,6 +16,7 @@ import {
   resolveConversationScope,
   stewardConversationIdentity,
 } from "../collaboration/conversation_scope.ts";
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
 import type { SourceNumbers } from "../runtime_decode.ts";
 import {
@@ -92,7 +93,6 @@ export const CHAT_STORE_SCHEMA_VERSION = "loopx_chat_store_v1";
 const MANAGED_INITIAL_INPUT_SCHEMA = "loopx_managed_initial_input_v0";
 const MANAGER_AGENT_GOAL_ID = "loopx-manager";
 const PROJECT_CONTEXT_VERSION = 2;
-const BARE_SHA256 = /^[0-9a-f]{64}$/;
 const SLOT_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
 const RESUMABLE_SESSION_STATES = new Set(["ready", "busy", "stale", "resuming"]);
 const MODEL_SETTING_STATES = new Set(["ready", "busy", "resuming", "resume_failed"]);
@@ -297,7 +297,7 @@ function normalizeSubscriptionBinding(value: unknown): JsonObject {
     slot === "openai-api" ||
     !SLOT_PATTERN.test(slot) ||
     typeof accountRef !== "string" ||
-    !BARE_SHA256.test(accountRef)
+    !BARE_SHA256_PATTERN.test(accountRef)
   ) {
     throwChatValueError("Invalid managed subscription binding.");
   }
@@ -575,7 +575,7 @@ function validateNativeWorkingUpdate(
     val.provider.length >= 1 &&
     val.provider.length <= 128 &&
     typeof val.affinity_sha256 === "string" &&
-    BARE_SHA256.test(val.affinity_sha256);
+    BARE_SHA256_PATTERN.test(val.affinity_sha256);
 
   if (Object.hasOwn(changes, "native_working_checkpoint")) {
     const cp = changes.native_working_checkpoint;
@@ -638,7 +638,7 @@ function validateNativeWorkingUpdate(
     !isStrictInt(parked.prefix_count) ||
     parked.prefix_count < 0 ||
     typeof parked.prefix_sha256 !== "string" ||
-    !BARE_SHA256.test(parked.prefix_sha256)
+    !BARE_SHA256_PATTERN.test(parked.prefix_sha256)
   ) {
     throwChatValueError("invalid parked working history or review Turn");
   }

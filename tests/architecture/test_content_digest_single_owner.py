@@ -182,6 +182,7 @@ CONSUMER_MODULES = (
     "loopx.capabilities.manager_context.tracking",
     "loopx.capabilities.native_chat.codex_adapter",
     "loopx.capabilities.native_chat.managed_subscription",
+    "loopx.capabilities.native_chat.steward_turn_execution",
     "loopx.capabilities.periodic_report.adapters",
     "loopx.capabilities.periodic_report.archive",
     "loopx.capabilities.periodic_report.bindings",

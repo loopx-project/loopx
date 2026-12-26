@@ -58,6 +58,10 @@ const RECORDED_EXCEPTIONS: Record<string, string> = {
  * and a digest restatement cannot hide in this bucket (the last assertion below proves it).
  */
 const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
+  "control_plane/chat/chat_activity.ts": {
+    count: 8,
+    reason: "secret masking, local path redaction, and review tag token patterns from runtime constants, not a digest matcher",
+  },
   "control_plane/coordination/authority_format_inspection.ts": {
     count: 1,
     reason: "store identity binds a provider name at runtime; 32 hex, not a 64 digest",
@@ -120,6 +124,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/capabilities/trajectory_input_usage.ts",
   "control_plane/capabilities/trajectory_tool_context.ts",
   "control_plane/capabilities/turn_memory.ts",
+  "control_plane/chat/chat_session_store.ts",
   "control_plane/collaboration/chat_action_normalization.ts",
   "control_plane/collaboration/chat_mode.ts",
   "control_plane/collaboration/checked_output.ts",
