@@ -209,6 +209,7 @@ def build_turn_settlement_resolvers(
     require_effect_ref: Callable[[str, SettlementStepKind], None],
     append_settlement_event: Callable[..., None],
     finish_explore_delivery: Callable[[dict[str, object]], dict[str, object]],
+    writeback_confirmation_only: bool = False,
     spend_confirmation_only: bool = False,
 ) -> tuple[
     Callable[[], dict[str, object] | None],
@@ -282,6 +283,8 @@ def build_turn_settlement_resolvers(
             readback = original_settlement()
             run = readback.writeback_run
             event = readback.writeback_event
+            if writeback_confirmation_only and (event is None or not readback.pending_spend_for(settlement_identity)):
+                return {"kind": "unknown", "reason": "original delivery is no longer confirmed"}
             if run is None and event is None:
                 return {"kind": "absent"}
             if run is None:
@@ -289,30 +292,23 @@ def build_turn_settlement_resolvers(
                     "kind": "unknown",
                     "reason": "refresh-state receipt has no durable run",
                 }
-            delivered = finish_explore_delivery(
-                {
-                    **run,
-                    "ok": True,
-                    "appended": True,
-                    "idempotent_replay": True,
+            # The receipt follows Explore delivery. A confirmation must not send it again.
+            if not writeback_confirmation_only:
+                delivered = finish_explore_delivery({
+                    **run, "ok": True, "appended": True, "idempotent_replay": True,
                     "settlement_identity": settlement_identity.as_dict(),
-                }
-            )
-            if delivered.get("ok") is not True:
-                return {
-                    "kind": "unknown",
-                    "reason": "original Explore delivery is still pending",
-                    "explore_result_delivery": delivered.get(
-                        "explore_result_delivery"
-                    ),
-                }
-            if event is None:
-                append_settlement_event(
-                    run,
-                    event_kind="refresh_state",
-                    status="receipt_repaired",
-                    details={"command": "turn recovery probe"},
-                )
+                })
+                if delivered.get("ok") is not True:
+                    return {
+                        "kind": "unknown",
+                        "reason": "original Explore delivery is still pending",
+                        "explore_result_delivery": delivered.get("explore_result_delivery"),
+                    }
+                if event is None:
+                    append_settlement_event(
+                        run, event_kind="refresh_state", status="receipt_repaired",
+                        details={"command": "turn recovery probe"},
+                    )
             committed: dict[str, object] = {
                 "ok": True,
                 "appended": True,

@@ -436,11 +436,34 @@ def _read_prepared_effect(
         }
 
 
-def _confirmed_spend(observation: Mapping[str, Any], effect_ref: str) -> bool:
+def _confirmed_effect(observation: Mapping[str, Any], effect_ref: str) -> bool:
     payload = observation.get("payload")
     return (observation.get("kind") == "committed" and isinstance(payload, Mapping)
             and payload.get("ok") is True and payload.get("appended") is True
             and payload.get("effect_ref") == effect_ref)
+
+
+def confirmed_writeback_resolver(
+    journal: Mapping[str, Any], resolver: TurnEffectResolver | None,
+) -> TurnEffectResolver:
+    """Pin one read-only observation under the Turn lock, before journal mutation."""
+    attempts = journal.get("effect_attempts")
+    step = SettlementStepKind.DURABLE_WRITEBACK.value
+    attempt = attempts.get(step) if isinstance(attempts, Mapping) else None
+    ref = attempt.get("effect_ref") if isinstance(attempt, Mapping) else None
+    if (not isinstance(ref, str) or not ref or resolver is None
+            or attempts != {step: {"status": "prepared", "effect_ref": ref}}):
+        raise ValueError("the prepared writeback changed before confirmation")
+    observation = resolver(ref)
+    if not _confirmed_effect(observation, ref):
+        raise ValueError("the original writeback is still unconfirmed")
+
+    def resolve(effect_ref: str) -> Mapping[str, Any]:
+        if effect_ref != ref:
+            raise ValueError("writeback confirmation effect mismatch")
+        return observation
+
+    return resolve
 
 
 @effect_runtime_request_scope()
@@ -543,7 +566,7 @@ def execute_turn_driver_settlement(
         # A saved debit skips provider execution. Recheck its original
         # artifacts under the Turn lock before finishing the scheduler tail.
         ref = f"{committed_effect_id}#quota_spend"
-        if not committed_effect_id or not _confirmed_spend(
+        if not committed_effect_id or not _confirmed_effect(
             _read_prepared_effect(resolvers, SettlementStepKind.QUOTA_SPEND, ref), ref,
         ):
             raise ValueError("the original quota spend is still unconfirmed")
@@ -572,7 +595,7 @@ def execute_turn_driver_settlement(
                 if action == "resolve_prepared" and resume_prepare is not None:
                     resume_prepare(step_kind, effect_ref)
                 observation = _read_prepared_effect(resolvers, step_kind, effect_ref)
-                if spend_confirmation_only and not _confirmed_spend(observation, effect_ref):
+                if spend_confirmation_only and not _confirmed_effect(observation, effect_ref):
                     raise ValueError("the original quota spend is still unconfirmed")
                 observations[step_kind.value] = observation
                 if not confirm_existing:

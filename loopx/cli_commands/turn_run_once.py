@@ -115,6 +115,7 @@ def execute_turn_run_once(
     native_session_binding_resolver: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     native_host_usage_readback: Callable[[], Mapping[str, Any] | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_writeback_confirmation_only: bool = False,
     native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     recorded_execution_context: dict[str, Any] | None = None,
@@ -453,6 +454,8 @@ def execute_turn_run_once(
         ) -> dict[str, object]:
             writeback_abort_metadata.clear()
             require_effect_ref(effect_ref, SettlementStepKind.DURABLE_WRITEBACK)
+            if native_writeback_confirmation_only:
+                raise ValueError("confirmation cannot repeat a writeback")
             if args.execute and completion_todo_id is None:
                 rebind_resumed_settlement_lease()
                 # A prepared lease alone cannot identify a recoverable result.
@@ -790,6 +793,7 @@ def execute_turn_run_once(
             spend_resolver,
             terminal_closeout_resolver,
         ) = build_turn_settlement_resolvers(
+            writeback_confirmation_only=native_writeback_confirmation_only,
             spend_confirmation_only=native_spend_confirmation_only,
             goal_id=args.goal_id,
             registry_path=registry_path,
@@ -917,6 +921,7 @@ def execute_turn_run_once(
             completion_intent=completion_intent if args.execute else None,
             terminal_closeout=terminal_closeout if args.execute else None,
             spend=spend if args.execute else None,
+            writeback_confirmation_only=native_writeback_confirmation_only,
             writeback_resolver=writeback_resolver if args.execute else None,
             spend_resolver=spend_resolver if args.execute else None,
             spend_confirmation_only=native_spend_confirmation_only,

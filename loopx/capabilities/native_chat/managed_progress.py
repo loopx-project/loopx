@@ -39,7 +39,9 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
     if not isinstance(recovery, Mapping):
         return None
     if recovery.get("resume_from") == "durable_writeback" and (
-        read_committed or result.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
+        read_committed or (turn.get("_automatic_continuation") is True and "error_code" not in result
+                           and recovery.get("reason") == "resolve_prepared_effect")
+        or result.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
     ):
         return result
     if recovery.get("resume_from") == "scheduler_apply" and result.get("error_code") == StaleCanonicalQuotaSourceError.code:
@@ -392,7 +394,13 @@ def _settlement_facts(
         basis["original_receipt"] = receipt == journal.get("receipt")
         basis["receipt"] = _fields(receipt, "turn_key", "failed_phase", "settlement_effect_id", "lineage")
         basis["failure"].update(_fields(failure, "effects", "replayed", "quota_slot_spend_count"))
-    if spend or scheduler or repair_readback or later is not None or failure.get("error_code") in (
+    confirm_writeback = (
+        not obligation
+        and "error_code" not in failure
+        and isinstance(decision, Mapping)
+        and decision.get("resume_from") == "durable_writeback"
+    )
+    if spend or scheduler or repair_readback or confirm_writeback or later is not None or failure.get("error_code") in (
         LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
     ):
         # Observe only the original bound Quota execution. The Turn rechecks
@@ -407,6 +415,11 @@ def _settlement_facts(
             settlement_identity=bound,
         )
         attempts = journal.get("effect_attempts") or {}
+        basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
+        if confirm_writeback:
+            basis["journal"]["effect_attempts"] = attempts
+            basis["pending_spend"] = readback.pending_spend_for(bound)
+            return basis
         if spend or scheduler:
             if scheduler or obligation:
                 basis["settled"] = _settled(readback, bound)
@@ -472,6 +485,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         raise ValueError("settlement cannot dispatch the host or launch a validator")
 
     result: dict[str, Any] = {}
+    confirm_writeback = facts.get("confirm_writeback") is True
     binding = (facts["lease"], facts.get("lease_key", "")) if "lease" in facts else None
     with (task_execution_lease(service.controller, selected, turn["turn_id"], recovery=True, recovery_binding=binding)
           if binding else nullcontext(None)) as lease:
@@ -479,7 +493,10 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             args, registry_path=registry, runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: result.update(value),
             native_host_runner=refuse_dispatch, native_task_validator=refuse_dispatch,
-            native_spend_confirmation_only=binding is None and facts.get("retry_spend") is not True,
+            native_writeback_confirmation_only=confirm_writeback,
+            native_spend_confirmation_only=(
+                binding is None and facts.get("retry_spend") is not True and not confirm_writeback
+            ),
             native_session_binding_resolver=lambda _: {
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },

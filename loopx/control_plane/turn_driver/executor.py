@@ -141,6 +141,7 @@ from .settlement import (
     TurnEffectResolver,
     TurnSettlementEffectAdmission,
     TurnSettlementJournalAdapter,
+    confirmed_writeback_resolver,
     execute_turn_driver_settlement,
     invoke_result_effect,
     invoke_turn_effect,
@@ -1572,6 +1573,29 @@ def _preview_turn_execution(
     return preview_execution_payload(plan, host_projection, effects)
 
 
+def _admit_journal_attempt(
+    journal_path: Path, *, writeback_confirmation_only: bool, cli_start_replay: CliStartReplay | None,
+    terminal_role_replay: bool, goal_admission: FirstPartyHostGoalAdmission | None,
+) -> tuple[dict[str, Any] | None, bool, bool, Mapping[str, Any] | None]:
+    """Read and qualify the original attempt under the caller's journal lock."""
+    journal = _load_journal(journal_path)
+    if writeback_confirmation_only and (not journal or journal.get("status") != "in_progress"
+                                        or journal.get("result_kind") != "validated_progress"):
+        raise ValueError("writeback confirmation requires the original in-progress Turn")
+    if cli_start_replay is not None:
+        cli_start_replay.require_plan(journal.get("plan") if journal is not None else None)
+    # Settlement recovery uses its cached host result and must not reserve
+    # another interval. A new host attempt, including failed-result retry,
+    # goes through admission before any host or journal attempt mutation.
+    needs_host, validation_reinvokes_host, recorded_plan = host_attempt_requirements(
+        journal, terminal_role_replay=terminal_role_replay)
+    if journal is not None and goal_admission is not None:
+        # Verify the original Goal lifetime without reserving another interval.
+        with goal_admission.launch_lifetime(operation="turn_recovery_lifetime"):
+            pass
+    return journal, needs_host, validation_reinvokes_host, recorded_plan
+
+
 @single_executor_per_turn_lane(execution_payload)
 def run_loopx_turn_once(
     plan: Mapping[str, Any],
@@ -1602,6 +1626,7 @@ def run_loopx_turn_once(
     spend: Spend | None = None,
     writeback_resolver: TurnEffectResolver | None = None,
     spend_resolver: TurnEffectResolver | None = None,
+    writeback_confirmation_only: bool = False,
     spend_confirmation_only: bool = False,
     terminal_closeout_resolver: TurnEffectResolver | None = None,
     scheduler: Scheduler | None = None,
@@ -1695,23 +1720,12 @@ def run_loopx_turn_once(
         )
 
     with exclusive_file_lock(journal_path):
-        journal = _load_journal(journal_path)
-        if cli_start_replay is not None:
-            cli_start_replay.require_plan(journal.get("plan") if journal is not None else None)
-        # Settlement recovery uses its cached host result and must not reserve
-        # another interval. A new host attempt, including failed-result retry,
-        # goes through admission before any host or journal attempt mutation.
-        needs_host, validation_reinvokes_host, recorded_plan = host_attempt_requirements(
-            journal, terminal_role_replay=terminal_role_replay)
+        journal, needs_host, validation_reinvokes_host, recorded_plan = _admit_journal_attempt(
+            journal_path, writeback_confirmation_only=writeback_confirmation_only, cli_start_replay=cli_start_replay,
+            terminal_role_replay=terminal_role_replay, goal_admission=goal_admission,
+        )
         recovery_decision: dict[str, Any] | None = None
         if journal is not None:
-            if goal_admission is not None:
-                # One lifetime owner checks source instances and legacy registrations;
-                # recovery does not reserve another quota interval.
-                with goal_admission.launch_lifetime(
-                    operation="turn_recovery_lifetime",
-                ):
-                    pass
             if recorded_plan is not None:
                 # Recovery uses the recorded source through Host dispatch,
                 # cached-result validation and settlement.
@@ -1748,6 +1762,10 @@ def run_loopx_turn_once(
                     recovery_decision=recovery_decision, post_settlement=post_settlement,
                 )
             request = require_turn_recovery_continuation(assessment)
+            if writeback_confirmation_only:
+                if needs_host or recovery_decision.get("resume_from") != "durable_writeback":
+                    raise ValueError("the original Turn is no longer awaiting writeback")
+                writeback_resolver = confirmed_writeback_resolver(journal, writeback_resolver)
         else:
             quiet_early, request = resolve_quiet_wait_or_replay_before_admission(
                 plan=plan, request=request, journal_path=journal_path,
