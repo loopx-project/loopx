@@ -317,10 +317,13 @@ def test_retained_ingress_is_read_and_drained_in_utc_order(mode, monkeypatch):
         ("live", "2026-02-03T10:00:00.000003Z", "live_steering"),
     ]
     for ingress_id, created_at, ingress_mode in receipts:
-        monkeypatch.setattr(chat_store, "utc_now", lambda stamp=created_at: stamp)
         service.store.create_ingress_receipt(
             sid, client_ingress_id=ingress_id, mode=ingress_mode, message=ingress_id
         )
+        receipt_path = service.store._ingress_path(sid, ingress_id)
+        payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+        payload["created_at"] = created_at
+        receipt_path.write_text(json.dumps(payload), encoding="utf-8")
 
     queue_order = ["earlier-a", "earlier-z", "equal-offset", "later"]
     assert [row["client_ingress_id"] for row in service.snapshot(sid)["ingress"]] == [

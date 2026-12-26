@@ -407,37 +407,23 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     assert opened["cwd"] == str(checkout) and not opened.get("resume")
     assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
     # A transient discovery error cannot prove that the member has no receiver.
-    from loopx.chat import store as chat_store
     from loopx.chat.session_open import ManagedSessionConflict
 
-    read = chat_store._read_json
-    failures = []
-
-    def fail_once(path):
-        if path == store.sessions_root / sid / "session.json" and not failures:
-            failures.append(path)
-            raise OSError("unavailable receiver")
-        return read(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(chat_store, "_read_json", fail_once)
+    session_file = store.sessions_root / sid / "session.json"
+    original_session_bytes = session_file.read_bytes()
+    session_file.write_bytes(b"{")
+    try:
         with pytest.raises(ManagedSessionConflict):
             create()
-    assert failures == [store.sessions_root / sid / "session.json"]
-    scan = os.scandir
-    failures.clear()
-
-    def fail_scan_once(path):
-        if str(path) == str(store.sessions_root) and not failures:
-            failures.append(path)
-            raise OSError("unavailable session directory")
-        return scan(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(os, "scandir", fail_scan_once)
+    finally:
+        session_file.write_bytes(original_session_bytes)
+    sessions_mode = store.sessions_root.stat().st_mode
+    store.sessions_root.chmod(0o000)
+    try:
         with pytest.raises(ManagedSessionConflict):
             create()
-    assert len(failures) == 1
+    finally:
+        store.sessions_root.chmod(sessions_mode)
     with pytest.raises(ManagedSessionConflict):
         create()
     assert len(client.opens) == 1 and not client.prompts

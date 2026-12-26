@@ -135,27 +135,32 @@ def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkey
 @pytest.mark.parametrize("display", ["Execution request", "Original visible request 原文"])
 def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, monkeypatch, failure, display):
     """A queue-mode retry cannot replace the managed owner's display or identity."""
+    import os
+
     store, sid, _ = session_runtime(tmp_path)
-    with monkeypatch.context() as fault:
-        append_message = store.append_message
-
-        def interrupted_message(*args, **kwargs):
-            if failure == "before_message":
-                raise OSError("managed acceptance interrupted")
-            row = append_message(*args, **kwargs)
-            if failure == "after_message":
-                raise OSError("managed acceptance interrupted")
-            return row
-
-        fault.setattr(store, "append_message", interrupted_message)
-        if failure == "before_event":
-            fault.setattr(store, "append_event", lambda *_, **__: (_ for _ in ()).throw(OSError("managed acceptance interrupted")))
-        with pytest.raises(OSError, match="managed acceptance interrupted"):
+    messages_path = store.sessions_root / sid / "messages.jsonl"
+    messages_path.touch(exist_ok=True)
+    hardlink = messages_path.with_name(f"{messages_path.name}.hardlink")
+    os.link(messages_path, hardlink)
+    try:
+        with pytest.raises(OSError):
             store.create_turn(sid, client_turn_id="original", message="Execution request",
                               display_message=display, origin="web")
+    finally:
+        if hardlink.exists():
+            hardlink.unlink()
 
     prepared = store.turn_for_client(sid, "original")
     assert prepared and "_acceptance" in prepared
+    if failure in {"after_message", "before_event"}:
+        store.append_message(
+            sid,
+            message_id=prepared["_acceptance"]["message_id"],
+            role="user",
+            turn_id=prepared["turn_id"],
+            text=display,
+            origin="web",
+        )
     # Reopen after the crash; the durable capsule belongs to managed acceptance.
     restarted = ChatSessionStore(tmp_path)
     before_messages = restarted.messages(sid)

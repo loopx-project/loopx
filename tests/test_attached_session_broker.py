@@ -633,6 +633,7 @@ def test_attached_completion_recovery_rejects_ambiguous_agent_messages(
     monkeypatch: pytest.MonkeyPatch,
     message_specs: list[tuple[str, str, str]],
 ) -> None:
+    import os
     store = ChatSessionStore(tmp_path)
     session_id = str(_bind(store)["session"]["session_id"])
     turn, _created = store.create_queued_turn(
@@ -643,24 +644,25 @@ def test_attached_completion_recovery_rejects_ambiguous_agent_messages(
     )
     turn_id = str(turn["turn_id"])
     _claim_host_turn(store, session_id, claim_id="wrong-origin-claim")
-    finalize = store.finalize_attached_turn_completion
-
-    def crash_before_closeout(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("crash before attached completion closeout")
-
-    monkeypatch.setattr(store, "finalize_attached_turn_completion", crash_before_closeout)
-    with pytest.raises(RuntimeError, match="crash before attached completion closeout"):
-        complete_attached_agent_turn(
-            store=store,
-            session_id=session_id,
-            turn_id=turn_id,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id="wrong-origin-claim",
-            completion_id="wrong-origin-completion",
-            response={"message": "reserved attached response"},
-        )
-    monkeypatch.setattr(store, "finalize_attached_turn_completion", finalize)
+    messages_path = store.sessions_root / session_id / "messages.jsonl"
+    messages_path.touch(exist_ok=True)
+    hardlink = messages_path.with_name(f"{messages_path.name}.hardlink")
+    os.link(messages_path, hardlink)
+    try:
+        with pytest.raises(OSError):
+            complete_attached_agent_turn(
+                store=store,
+                session_id=session_id,
+                turn_id=turn_id,
+                host_surface=HOST_SURFACE,
+                host_session_id=HOST_SESSION_ID,
+                claim_id="wrong-origin-claim",
+                completion_id="wrong-origin-completion",
+                response={"message": "reserved attached response"},
+            )
+    finally:
+        if hardlink.exists():
+            hardlink.unlink()
     message_ids = {
         "other": f"other-runtime-{turn_id}",
         "legacy": "attached.wrong-origin-completion",

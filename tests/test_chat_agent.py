@@ -28,8 +28,7 @@ import pytest
 @pytest.mark.parametrize("failure", ["transient-space", "full-at-close", "permission", "stop", "identity-space", "journal-space"])
 def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monkeypatch, surface, failure):
     from loopx.chat.store import ChatSessionStore
-    import loopx.chat.store as chat_store
-
+    from loopx.chat import event_cache
     store = ChatSessionStore(tmp_path / "runtime")
     sid = store.create_session(goal_id="fixture", agent_id="codex",
         adapter_kind="codex_app_server", upstream_thread_id="saved-thread")["session_id"]
@@ -37,29 +36,53 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
     following, _ = store.create_queued_turn(sid, client_turn_id="following", message="Separate request.")
     runtime = chat_runtime.ChatRuntimeController(store=store, codex_bin="unused")
     target = store._turn_path(sid, first["turn_id"]) if surface == "turn" else store._session_path(sid)
-    replace, initialize = os.replace, chat_runtime._TurnEventBuffer.__init__
-    append = chat_store._append_jsonl_rows
+    initialize = chat_runtime._TurnEventBuffer.__init__
+    orig_update_turn = store.update_turn
+    orig_update_session = store.update_session
+    orig_event_transact = event_cache.chat_store_transact
+    orig_finalize = store.finalize_managed_turn_completion
     pressure, calls, write_failures = [], [], []
 
-    def replace_with_pressure(source, destination):
-        if pressure and Path(destination) == target:
-            record = json.loads(Path(source).read_text())
-            # Fail progress checkpoints, not the subsequent failure/claim release.
-            if ((surface == "session" and record.get("active_turn_id") == first["turn_id"]
-                    and record.get("last_error_code") is None)
-                    or (surface == "turn" and record.get("status") in (
-                        {"starting", "running"} if failure == "identity-space" else {"running"}))):
-                write_failures.append(Path(destination).name)
-                raise OSError(errno.EACCES if failure == "permission" else errno.ENOSPC, "Synthetic storage failure")
-        return replace(source, destination)
+    def _raise_pressure() -> None:
+        write_failures.append(target.name)
+        raise OSError(errno.EACCES if failure == "permission" else errno.ENOSPC, "Synthetic storage failure")
+
+    def update_turn_with_pressure(session_id, turn_id, **fields):
+        if pressure and surface == "turn" and session_id == sid and turn_id == first["turn_id"]:
+            status = fields.get("status")
+            if status not in {"failed", "interrupted", "interrupting"} and fields.get("error_code") is None:
+                _raise_pressure()
+        return orig_update_turn(session_id, turn_id, **fields)
+
+    def update_session_with_pressure(session_id, **fields):
+        if pressure and surface == "session" and session_id == sid:
+            if (
+                fields.get("last_error_code") is None
+                and fields.get("active_turn_id", "keep") is not None
+                and (store.load_session(sid) or {}).get("active_turn_id") == first["turn_id"]
+            ):
+                _raise_pressure()
+        return orig_update_session(session_id, **fields)
+
+    def finalize_with_pressure(session_id, turn_id, *args, **kwargs):
+        if pressure and session_id == sid and turn_id == first["turn_id"]:
+            _raise_pressure()
+        return orig_finalize(session_id, turn_id, *args, **kwargs)
 
     def initialize_immediately(self, **kwargs):
         initialize(self, **kwargs, metadata_checkpoint_interval_sec=0)
 
-    def append_with_pressure(path, rows):
-        if failure == "journal-space" and pressure and path == store._event_path(sid, first["turn_id"]):
+    def append_with_pressure(runtime_root, op, params=None, *args, **kwargs):
+        if (
+            failure == "journal-space"
+            and pressure
+            and op == "event.append_batch"
+            and isinstance(params, dict)
+            and params.get("session_id") == sid
+            and params.get("turn_id") == first["turn_id"]
+        ):
             raise OSError(errno.ENOSPC, "Synthetic storage failure")
-        return append(path, rows)
+        return orig_event_transact(runtime_root, op, params, *args, **kwargs)
 
     class Adapter:
         upstream_thread_id = "saved-thread"
@@ -97,8 +120,10 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
             return {"message": "Full original answer." if len(calls) == 1 else "Separate answer."}
 
     adapter = Adapter()
-    monkeypatch.setattr(os, "replace", replace_with_pressure)
-    monkeypatch.setattr(chat_store, "_append_jsonl_rows", append_with_pressure)
+    monkeypatch.setattr(store, "update_turn", update_turn_with_pressure)
+    monkeypatch.setattr(store, "update_session", update_session_with_pressure)
+    monkeypatch.setattr(event_cache, "chat_store_transact", append_with_pressure)
+    monkeypatch.setattr(store, "finalize_managed_turn_completion", finalize_with_pressure)
     monkeypatch.setattr(chat_runtime._TurnEventBuffer, "__init__", initialize_immediately)
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *args, **kwargs: adapter)
     try:
