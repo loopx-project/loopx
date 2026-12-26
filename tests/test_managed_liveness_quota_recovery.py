@@ -1000,3 +1000,156 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
         denied = effect_runtime_result("collaboration.session.managed_turn.admit", bad)
         assert denied["retry_allowed"] is False
         assert "next_eligible_at_ms" not in denied
+
+
+def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify all 5 Phase 5C Core recovery invariants (positive + negative boundaries)."""
+    from loopx.chat.store import ChatSessionStore
+    from loopx.cli_commands.turn_action_selection import NativeTaskSelector, resolve_fresh_turn
+    from loopx.control_plane.effect_runtime import effect_runtime_result
+    from loopx.control_plane.turn_driver.loop_controller import _interrupted_facts
+    import argparse
+    from contextlib import nullcontext
+
+    # 1. Bloated-thread rotation persists via real ChatSessionStore.update_session without latest_context_usage.
+    store = ChatSessionStore(tmp_path)
+    created = store.create_session(
+        goal_id="goal-alpha", agent_id="agy-cli", adapter_kind="oar_runtime",
+        upstream_thread_id="old-thread", executor_endpoint_id="agy-cli",
+    )
+    sid = created["session_id"]
+    from loopx.chat.session_open import rotated_thread_history_changes
+    rotated = rotated_thread_history_changes(store.load_session(sid), "new-thread")
+    assert rotated
+    updated = store.update_session(sid, **rotated, last_error_code=None)
+    assert updated["upstream_thread_id"] == "new-thread"
+
+    # 2. TS quotaRecoveryAttempt recovers standalone runtime_unavailable on .precommit-retry & zero-output interrupted turns.
+    worktree = str(tmp_path / "wt")
+    workspace = str(tmp_path / "repo")
+    todo_id = "todo_fixture_phase5c"
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "goal-alpha", "goal_instance_id": None, "session_id": sid,
+        "agent_id": "worker-a", "workspace_path": worktree,
+    }
+    slot = "advancement." + "e" * 40
+    completed_at = "2026-01-15T10:00:00Z"
+    completed_ms = int(datetime(2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def admit_retry(op: str, prior_patch: dict[str, Any], retry_patch: dict[str, Any]) -> dict[str, Any]:
+        req = {
+            "operation": "native_turn", "host": "oar", "actor": actor,
+            "turn_instance_id": "managed-session." + op, "todo_id": todo_id,
+            "work_kind": "native_turn", "validation_command": None,
+        }
+        return effect_runtime_result("collaboration.session.managed_turn.admit", {
+            "session": {
+                "session_id": sid, "status": "ready", "active_turn_id": None,
+                "goal_id": "goal-alpha", "goal_instance_id": None, "managed_agent_id": "worker-a",
+                "channel_id": "agent.worker-a", "agent_id": "agy-cli", "executor_endpoint_id": "agy-cli",
+                "adapter_kind": "oar_runtime", "session_mode": "managed_runtime", "upstream_mode": "default",
+                "continue_goal": True, "managed_workspace_path": workspace, "managed_worktree": worktree,
+                "managed_worktree_registration": "d" * 64,
+            },
+            "goal": {
+                "goal_id": "goal-alpha", "goal_instance_id": None,
+                "workspace_path": workspace, "registered_agents": ["worker-a", "worker-b"],
+            },
+            "goal_active": True, "observed_worktree": worktree, "queued_turn_count": 0, "request": req,
+            "continuation_retry": {
+                "quota_recovery": True, "now_ms": completed_ms + 300_000, "journal": "absent", "inspection": None,
+                "prior": {
+                    "session_id": sid, "client_turn_id": "managed." + op, "origin": "native_loopx",
+                    "loopx_execution": True, "status": "failed", "loopx_request": req, "delta_count": 0,
+                    "upstream_turn_id": None, "started_at": None, "first_event_at": None,
+                    "error_code": "runtime_unavailable", "completed_at": completed_at,
+                    "has_error": True, "automatic_advancement": True, "response": None, **prior_patch,
+                },
+                **retry_patch,
+            },
+        })
+
+    # 2a. Standalone runtime_unavailable on .precommit-retry transitions to .quota-retry.1; non-absent journal fails closed.
+    assert admit_retry(slot + ".precommit-retry", {}, {"pre_dispatch_recovery": True})["retry_operation"] == slot + ".quota-retry.1"
+    assert admit_retry(slot + ".precommit-retry", {}, {"pre_dispatch_recovery": True, "journal": "zero_write"})["retry_allowed"] is False
+
+    # 2b. Missing evidence or an explicit Stop cannot become restart authority.
+    silent = {"status": "interrupted", "error_code": None, "upstream_turn_id": "u-1"}
+    assert admit_retry(slot, silent, {})["retry_allowed"] is False
+    for intent in (True, None, 0, "false"):
+        assert admit_retry(slot, {**silent, "interrupt_requested": intent}, {})["retry_allowed"] is False
+    silent["interrupt_requested"] = False
+    assert admit_retry(slot, silent, {})["retry_operation"] == slot + ".precommit-retry"
+    assert admit_retry(slot, {**silent, "delta_count": 1}, {})["retry_allowed"] is False
+
+    # 2c. lock_acquire_timeout with null effects and absent journal recovers via transient_prehost_recovery; state_written=True fails closed.
+    lock_nl = {
+        "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
+        "error_code": "lock_acquire_timeout",
+        "effects": {"host_invoked": None, "state_written": None, "quota_spent": None, "scheduler_acknowledged": None},
+    }
+    assert admit_retry(
+        slot, {"status": "completed", "error_code": None, "has_error": False, "upstream_turn_id": "u-2", "response": {"native_loopx": lock_nl}},
+        {"transient_prehost_recovery": True},
+    )["retry_operation"] == slot + ".precommit-retry"
+    assert admit_retry(
+        slot, {"status": "completed", "error_code": None, "has_error": False, "response": {"native_loopx": {**lock_nl, "effects": {**lock_nl["effects"], "state_written": True}}}},
+        {"transient_prehost_recovery": True},
+    )["retry_allowed"] is False
+
+    # 3. resolve_fresh_turn preserves pre-reservation cadence for native_selector.allows when reserve() flipped to minimum_interval_wait.
+    pre_cad = {"eligibility": {"state": "eligible", "reason": "owner_minimum_interval", "eligible_now": True, "next_eligible_at_ms": None}}
+    wait_cad = {"eligibility": {"state": "waiting", "reason": "minimum_interval_wait", "eligible_now": False, "next_eligible_at_ms": 9999999999999}}
+    initial_dec = {
+        "ok": True, "should_run": True, "normal_delivery_allowed": True, "effective_action": "normal_run",
+        "automation_cadence_readback": pre_cad,
+        "action_portfolio": {
+            "schema_version": "quota_action_portfolio_v2",
+            "selection_policy": {"mode": "agent_choice", "requires_explicit_turn_binding": True, "recommendation_role": "none"},
+            "candidates": [{"todo_id": todo_id}, {"todo_id": "todo_fixture_other"}],
+        },
+    }
+    selected_dec = {
+        "ok": True, "should_run": True, "normal_delivery_allowed": True, "effective_action": "normal_run",
+        "selected_todo": {"todo_id": todo_id}, "automation_cadence_readback": wait_cad,
+    }
+    seen_allows: list[dict[str, Any]] = []
+    calls = {"n": 0}
+    from loopx.cli_commands import turn_action_selection as tas
+    from loopx.cli_commands.turn_decision import TurnChoiceRequired
+
+    def fake_read(_owner: Any) -> tuple[Any, dict[str, Any]]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TurnChoiceRequired(initial_dec, "managed-session." + slot)
+        return type("Owner", (), {"receipt_bound_todo_id": None, "turn_instance_id": "managed-session." + slot})(), selected_dec
+
+    monkeypatch.setattr(tas, "resolve_turn_read", fake_read)
+    monkeypatch.setattr(tas, "agent_lane_lock", lambda **_kw: nullcontext((None, True)))
+    monkeypatch.setattr(tas, "managed_cadence_start", lambda **_kw: type("Cad", (), {
+        "admit": staticmethod(lambda _i: {"admitted": True, "reserved": True}),
+        "confirm": staticmethod(lambda: None),
+    })())
+    monkeypatch.setattr(tas, "_selection_admission", lambda *_a, **_kw: type("Adm", (), {"launch_lifetime": staticmethod(lambda **_k: nullcontext())})())
+    monkeypatch.setattr(tas, "_choice_prompt", lambda *_a, **_kw: "choose")
+    args = argparse.Namespace(
+        turn_command="run-once", execute=True, host="oar", agent_id="worker-a", goal_id="goal-alpha",
+        session_scope="agent", codex_controller_worker_preview=False, codex_operation_tools=False,
+        resume_turn_key=None, resume_goal_id=None, resume_agent_id=None, resume_todo_id=None,
+        codex_mcp_server_json=None, turn_instance_id="managed-session." + slot,
+        automation_id=None, manual_interval_bypass_reason=None, timeout_seconds=None,
+        iteration_context="resume", todo_id=None,
+    )
+    selector = NativeTaskSelector(
+        observe=lambda _p, launch, _u: (launch().__enter__() or f'{{"todo_id":"{todo_id}"}}'),
+        automatic_ids=(todo_id,),
+        still_eligible=lambda _tid, dec: (seen_allows.append(dict(dec)), (dec["automation_cadence_readback"]["eligibility"]["eligible_now"] is True))[1],
+    )
+    _, returned = resolve_fresh_turn(
+        args, read_owner=lambda: None, registry_path=tmp_path / "reg.json",
+        runtime_root=tmp_path, goal_ref=None, native_selector=selector,
+    )
+    assert seen_allows and seen_allows[0]["automation_cadence_readback"] == pre_cad
+    assert returned["automation_cadence_readback"] == wait_cad
+    assert _interrupted_facts(lock_nl)["interrupted"]["error_code"] == "lock_acquire_timeout"

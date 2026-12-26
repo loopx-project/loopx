@@ -246,6 +246,12 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const rejectedChoice = completed && event?.error_code === "turn_todo_selection_rejected"
     && choice?.host_invoked === true && typeof choice.todo_id === "string" && !!choice.todo_id
     && isManagedUnboundSelectionRejection(event, choice.todo_id);
+  const unselected = event?.selection_required === undefined && event?.turn_instance_id === undefined;
+  const cadenceReservedSelection = completed && choice?.host_invoked === true
+    && basis.selection_quota_exhausted !== true && basis.selection_quota_recovery !== true
+    && (event?.error_code === "action_selection_required"
+      || (unselected && event?.error_code === undefined)
+      || rejectedChoice);
   if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
       || typeof prior.started_at !== "string" || typeof prior.first_event_at !== "string"
       || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
@@ -257,9 +263,8 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
       || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
         "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "selection_rejection",
         "turn_instance_id", "replayed", "turn_start_capability_hook_dispatch"].includes(k))
-      || !repeatableTurnStart(event, completed))
+      || !repeatableTurnStart(event, completed, cadenceReservedSelection))
     return false;
-  const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
   if (choice.host_invoked === false) {
     return completed && unselected && Object.keys(choice).length === 2 && event.quota_reset_seconds === undefined
       && event.selection_rejection === undefined
@@ -273,6 +278,11 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
             || (interrupted && event.error_code === "interrupted"))
           || event.error_code === "action_selection_required" && event.selection_required === true
             && event.turn_instance_id === request.turn_instance_id)));
+}
+
+function matchesTurnJournal(entry: JsonObject | null): entry is JsonObject {
+  return entry?.schema_version === "loopx_turn_journal_inspection_v1" && entry.ok === true
+    && entry.goal_matches === true && entry.owner_matches === true && entry.turn_key_matches === true;
 }
 
 /** The same failed worker receipt and ledger must qualify for both
@@ -292,9 +302,8 @@ function quotaWorkerRefusal(
     && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
     && lineage !== null && lineage.goal_id === actor.goal_id && lineage.agent_id === actor.agent_id && lineage.todo_id === todoId
     && basis.journal === "zero_write"
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, [])
     && recorded?.state_written === false && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
 }
@@ -312,7 +321,7 @@ function selectionRetry(session: JsonObject, request: JsonObject, prior: JsonObj
       || source.origin !== "native_loopx" || source.client_turn_id !== "managed." + instance.slice("managed-session.".length)
       || end === null || start === null || end >= start) return false;
   const original = {...request, turn_instance_id: instance};
-  if (source.response !== undefined) {
+  if (source.response != null) {
     const result = jsonObject(jsonObject(source.response)?.native_loopx);
     const choice = jsonObject(result?.agent_selection), effects = jsonObject(result?.effects);
     const actor = jsonObject(request.actor), choices = jsonObject(request.advancement_choices);
@@ -393,6 +402,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
   const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
     && request.registered_watch === undefined && request.idle_delegation === undefined
+    && request.held_frontier_bypass === undefined
     && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
     && session.status === "ready" && session.active_turn_id == null;
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
@@ -449,8 +459,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       && launch.attempts === 1 && launch.result_present === false
       && launch.settlement_phase === "open" && launch.recorded === false
       && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
-      && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true
-      && current.goal_matches === true && current.owner_matches === true && current.turn_key_matches === true
+      && matchesTurnJournal(current)
       && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
       && unresolvedHostStart(current);
   }
@@ -474,9 +483,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
     && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
     && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
     && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
   if (oarInputRefusal) {
@@ -555,6 +563,7 @@ function quotaRecoveryAttempt(
   if (session.continue_goal !== true || session.status !== "ready" || session.active_turn_id != null
       || request.work_kind !== "native_turn" || request.creation_request !== undefined
       || request.registered_watch !== undefined || request.idle_delegation !== undefined
+      || request.held_frontier_bypass !== undefined
       || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
@@ -572,7 +581,7 @@ function quotaRecoveryAttempt(
   if (!parsed) return {retry_allowed: false};
   const slot = parsed.base_slot;
   const refusedReview = review && parsed.stage === "quota_retry" && refusedReviewStart(prior, basis.journal);
-  const restartRecovery = basis.restart_recovery === true;
+  const restartRecovery = isManagedRestartInterruptedTurn(prior);
   const transientPrehost = basis.transient_prehost_recovery === true;
   if (review) {
     if (request.material_review_page_ref !== undefined
@@ -595,18 +604,13 @@ function quotaRecoveryAttempt(
     const validTarget = review || choices
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
-    if (!sameRequest || !validTarget || !isManagedRestartInterruptedTurn(prior)) {
+    // Stop is durable before Chat changes status. Even server_restarted can mask it.
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
-    const unspentRestartJournal = basis.journal === "absent" || (
-      basis.journal === "in_progress_unspent"
-      && inspection !== null
-      && inspection.schema_version === "loopx_turn_journal_inspection_v1"
-      && inspection.ok === true
-      && inspection.goal_matches === true
-      && inspection.owner_matches === true
-      && inspection.turn_key_matches === true
+    const unspentRestartJournal = basis.journal === "absent" ? basis.inspection == null : (
+      basis.journal === "present" && matchesTurnJournal(inspection)
       && unresolvedHostStart(inspection)
       && isDeepStrictEqual(inspection.effects, [])
     );
@@ -631,9 +635,16 @@ function quotaRecoveryAttempt(
         || (!refusedReview && !isManagedPreDispatchFailure(prior))) {
       return {retry_allowed: false};
     }
-    if (parsed.preliminary_suffix !== null && (parsed.preliminary_suffix !== "precommit-retry"
-        || !resumeFailureAfterRefusal(request, slot, basis, prior, completedMicros))) {
-      return {retry_allowed: false};
+    if (parsed.preliminary_suffix !== null) {
+      const runtimeUnavailableRetry = !review
+        && basis.preparation_source === undefined
+        && parsed.preliminary_suffix === "precommit-retry"
+        && prior.error_code === "runtime_unavailable"
+        && isManagedPreDispatchFailure(prior);
+      if (!runtimeUnavailableRetry && (parsed.preliminary_suffix !== "precommit-retry"
+          || !resumeFailureAfterRefusal(request, slot, basis, prior, completedMicros))) {
+        return {retry_allowed: false};
+      }
     }
     return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
   }
@@ -763,6 +774,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
     ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
+    ...(request.held_frontier_bypass === undefined ? [] : ["held_frontier_bypass"]),
     ...(request.material_review_page_ref === undefined ? [] : ["material_review_page_ref"]),
     ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
@@ -782,10 +794,13 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
   const page = request.material_review_page_ref;
-  if (page !== undefined || request.idle_delegation !== undefined) {
+  const idleReviewCount = Number(page !== undefined)
+    + Number(request.idle_delegation !== undefined)
+    + Number(request.held_frontier_bypass !== undefined);
+  if (idleReviewCount > 0) {
     if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
       request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
-      (turn && turn._automatic_continuation !== true) || (page !== undefined && request.idle_delegation !== undefined)) {
+      (turn && turn._automatic_continuation !== true) || idleReviewCount > 1) {
       throw new EffectRuntimeRequestError("idle review requires one automatic review source and no task");
     }
   }
@@ -799,6 +814,14 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
       !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
       throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
+    }
+  }
+  if (request.held_frontier_bypass !== undefined) {
+    const proof = requireJsonObject(request.held_frontier_bypass, "held frontier bypass review");
+    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+      Object.keys(proof).length !== 1 || typeof proof.held_advancement_digest !== "string" ||
+      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest)) {
+      throw new EffectRuntimeRequestError("held frontier bypass requires the original held advancement digest");
     }
   }
   if (request.registered_watch !== undefined) {

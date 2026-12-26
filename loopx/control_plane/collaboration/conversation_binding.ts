@@ -518,7 +518,7 @@ export function planBoundConversationRequest(params: JsonObject): JsonObject {
   const request = ref(row.request_ref, "external request identity");
   const command = row.command;
   const imageCount = params.attachment_count ?? 0;
-  ensure(isSafeInt(imageCount, 0, 4), "invalid external image attachment count");
+  ensure(isSafeInt(imageCount, 0, 20), "invalid external image attachment count");
   if (params.history_answer_review !== undefined) {
     const observed = requireJsonObject(params.history_answer_review, "historical answer observation");
     const binding = requireJsonObject(params.binding, "conversation binding");

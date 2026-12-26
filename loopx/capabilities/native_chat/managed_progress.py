@@ -140,6 +140,57 @@ def _original_journal(
     return registry, root, identity, journal
 
 
+def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore) -> bool:
+    session_id = turn.get("session_id")
+    request = turn.get("loopx_request")
+    actor = request.get("actor") if isinstance(request, Mapping) else None
+    if (not isinstance(actor, Mapping) or turn.get("status") != "completed"
+            or not isinstance(session_id, str) or actor.get("session_id") != session_id):
+        return False
+    try:
+        session = store.load_session(session_id)
+        if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
+            ("session_id", "session_id"), ("goal_id", "goal_id"),
+            ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
+        )):
+            return False
+        return True
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def stopped_wait_reason(
+    controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, object], result: Mapping[str, object],
+) -> str | None:
+    """Read the original unspent wait for both presentation and thread recovery."""
+    from ...control_plane.turn_driver.host_candidate import stopped_result_reason
+
+    if (result.get("schema_version") != "loopx_turn_execution_v0" or result.get("ok") is not True
+            or result.get("result_kind") != "wait" or result.get("status") != "stopped"
+            or not same_managed_session(turn, store)):
+        return None
+    receipt, effects = result.get("receipt"), result.get("effects")
+    if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
+            or receipt.get("status") != "stopped"
+            or receipt.get("result_kind") != "wait" or receipt.get("turn_key") != result.get("resume_turn_key")
+            or not isinstance(effects, Mapping) or effects.get("quota_spent") is not False
+            or type(result.get("quota_slot_spend_count")) is not int or result["quota_slot_spend_count"] != 0):
+        return None
+    try:
+        matched = _original_journal(controller, turn, result, kind="wait", status="stopped")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not matched:
+        return None
+    _, _, identity, journal = matched
+    lineage = receipt.get("lineage")
+    if (journal.get("receipt") != receipt or not isinstance(lineage, Mapping)
+            or any(lineage.get(k) != v for k, v in (
+                ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
+        return None
+    return stopped_result_reason(journal, receipt)
+
+
 def _matching_journal(
     controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str = "validated_progress",
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:

@@ -25,7 +25,7 @@ from .manager import (
     manager_session_quota_route as manager_session_quota_route,
 )
 from .coordination import PROJECT_COORDINATION_GUIDANCE, apply_context_handoff
-from .session_open import ChatSessionLifecycleMixin
+from .session_open import ChatSessionLifecycleMixin, rotated_thread_history_changes
 from ..capabilities.native_chat import codex_context, project_context as project_context_policy
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter as CodexAppServerAdapter,
@@ -1432,16 +1432,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             current_session = self.store.load_session(session_id) or {}
             previous_thread_id = str(current_session.get("upstream_thread_id") or "")
             if adapter.upstream_thread_id != previous_thread_id:
-                if previous_thread_id and current_session.get("adapter_kind") == "antigravity_ls":
-                    history = [
-                        *(current_session.get("upstream_context_history") or []),
-                        {
-                            "thread_id": previous_thread_id,
-                            "manager_context_version": current_session.get("manager_context_version"),
-                        },
-                    ]
+                if previous_thread_id and adapter.upstream_thread_id and current_session.get("adapter_kind") == "antigravity_ls":
                     self.store.update_session(
-                        session_id, upstream_thread_id=adapter.upstream_thread_id, upstream_context_history=history,
+                        session_id, **rotated_thread_history_changes(current_session, adapter.upstream_thread_id),
                     )
                 else:
                     self.store.update_session(session_id, upstream_thread_id=adapter.upstream_thread_id)

@@ -38,28 +38,26 @@ from .steward_turn_context import (
 _INTERNAL_CONTROL_PAYLOAD_MARKERS = (
     "<loopx-review-json>",
     "</loopx-review-json>",
-    "loopx_turn_result_v0",
-    "loopx_chat_agent_response_v0",
-    '"schema_version"',
     '"inbox_actions"',
     '"inbox_read"',
     '"read_token"',
     '"peer_read_tokens"',
     '"acknowledge_command"',
-    '"completed_phases"',
     '"steward_actions"',
-    '"result_kind"',
-    '"turn_key"',
-    '"delivery_batch_scale"',
-    '"vision_unchanged_reason"',
 )
+
+_STEERED_RAW_WAIT_CLASSIFICATIONS = frozenset({
+    "no_typed_host_result",
+    "unsupported_host_result_kind",
+    "missing_host_execution_evidence",
+})
 
 
 _INBOX_LOCK_RETRY_DELAYS = (1.0, 2.0)
 
 
 def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
-    """Reject raw or truncated LoopX/ManagedInbox control JSON from user-visible reply promotion."""
+    """Reject raw/truncated JSON or private control envelopes from steered reply promotion."""
     text = raw_visible.strip()
     if not text:
         return False
@@ -74,6 +72,15 @@ def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
     return not any(marker in lowered for marker in _INTERNAL_CONTROL_PAYLOAD_MARKERS)
 
 
+def _managed_answer(built: Mapping[str, object]) -> str:
+    from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
+
+    summary = str(built.get("summary") or "")
+    if built.get("result_kind") == "wait" and ENVELOPED_SHA256_PATTERN.fullmatch(summary):
+        return str(built.get("next_action") or "")
+    return summary
+
+
 def _resolve_live_steered_wait_answer(
     store: object,
     *,
@@ -86,12 +93,12 @@ def _resolve_live_steered_wait_answer(
     """Return a safe user-visible answer for a wait Turn only after a confirmed mid-turn steer."""
     if not delivered_live_steer(store, session_id, turn_id):
         return ""
-    if built.get("classification") == "no_typed_host_result":
-        raw_visible = str(response.get("message") or "").strip()
+    raw_visible = str(response.get("message") or "").strip()
+    if built.get("classification") in _STEERED_RAW_WAIT_CLASSIFICATIONS:
         return raw_visible if _is_safe_visible_steered_answer(raw_visible) else ""
     if managed_answer and _is_safe_visible_steered_answer(managed_answer):
         return managed_answer
-    return ""
+    return raw_visible if _is_safe_visible_steered_answer(raw_visible) else ""
 
 
 class _GuardOwnerProtocol(Protocol):
@@ -860,6 +867,10 @@ def execute_steward_turn(
                 from .managed_goal_continuation import verify_idle_review
 
                 verify_idle_review(host.controller, actor, intake, registry_path, runtime_root)
+            if isinstance(bypass, dict):
+                from .managed_goal_continuation import verify_held_frontier_bypass
+
+                verify_held_frontier_bypass(host.controller, actor, bypass)
             observed = host._observe(actor)
             with ExitStack() as stack:
                 try:
@@ -976,6 +987,15 @@ def execute_steward_turn(
             normalize_advancement=normalize_advancement,
             normalize_report=normalize_report,
         )
+        if (
+            isinstance(adapter, OarChatAdapter)
+            and adapter.runtime_id == "antigravity"
+            and built.get("result_kind") == "wait"
+            and built.get("classification") == "no_typed_host_result"
+        ):
+            # Force next turn through session_open so bloated or stream-stalled
+            # Antigravity OAR threads rotate cleanly instead of wedging in place.
+            adapter._unhealthy = True
         if observation_only and built.get("result_kind") not in {"wait", "user_action_required", "iteration_failed"}:
             return as_dict(build_result(native_request, None,
                 fallback_reason="Read-only observations cannot settle material work without independent validation."))
@@ -987,7 +1007,7 @@ def execute_steward_turn(
             may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
                            and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
-            managed_answer = str(built.get("summary") or "")
+            managed_answer = _managed_answer(built)
         # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
@@ -1120,7 +1140,7 @@ def execute_steward_turn(
         if built.get("result_kind") != raw_kind:
             return None
         if managed_turn or steward_advancement:
-            managed_answer = str(built.get("summary") or "")
+            managed_answer = _managed_answer(built)
         if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
             next_action = built.get("next_action")
             stopped_answer = managed_answer if raw_kind == "user_action_required" else ""
@@ -1160,13 +1180,19 @@ def execute_steward_turn(
         failure = as_mapping(result.get("host_failure"))
         return report_launch_rejected and failure.get("kind") == "contract_rejected" and failure.get("attempt") == 1
 
-    from ...control_plane.quota.live_decision_turn_reads import idle_delegation_review
+    from ...control_plane.quota.live_decision_turn_reads import (
+        held_frontier_bypass_review,
+        idle_delegation_review,
+    )
 
     intake = request.get("idle_delegation")
+    bypass = request.get("held_frontier_bypass")
     with (
         managed_leases,
         (idle_delegation_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], intake)
          if isinstance(intake, dict) else nullcontext()),
+        (held_frontier_bypass_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], bypass["held_advancement_digest"])
+         if isinstance(bypass, dict) else nullcontext()),
         (
             host._task_execution_lease(
                 request,
