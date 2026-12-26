@@ -540,21 +540,18 @@ def send_oar_codex_chat_turn(
                     watcher_name="loopx-oar-codex-chat-watch",
                 )
     except OarHostError as exc:
-        if exc.code == "oar_idle_timeout":
+        if exc.code in {"oar_idle_timeout", "oar_prompt_timeout"} or exc.failure_kind == "executor_timeout":
+            from .oar_chat_adapter import classify_oar_timeout
+
+            hard_expired = exc.code != "oar_idle_timeout" and session.hard_timeout_sec is not None
+            error_code, summary = classify_oar_timeout(
+                exc, label="Codex Chat", hard_expired=hard_expired,
+            )
             raise timeout_error_cls(
-                "Codex Chat turn stopped producing activity.",
-                error_code="idle_timeout",
+                summary,
+                error_code=error_code,
                 gate=gate_fn(
-                    "Codex Chat turn stopped producing activity.",
-                    "Interrupt the turn or retry in the same session.",
-                ),
-            ) from exc
-        if exc.code == "oar_prompt_timeout" or exc.failure_kind == "executor_timeout":
-            raise timeout_error_cls(
-                "Codex Chat turn reached its hard time limit.",
-                error_code="hard_timeout",
-                gate=gate_fn(
-                    "Codex Chat turn reached its hard time limit.",
+                    summary,
                     "Interrupt the turn or retry in the same session.",
                 ),
             ) from exc

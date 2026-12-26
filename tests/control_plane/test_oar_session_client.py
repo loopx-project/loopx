@@ -1380,3 +1380,97 @@ def test_oar_client_locator_validation_and_token_rotation_and_multiline_burst(tm
             s_server.close()
         except OSError:
             pass
+
+
+def test_prompt_stream_heartbeats_refresh_idle_deadline_without_masking_stall(tmp_path: Path) -> None:
+    import socket as sock_mod
+    import threading as thr_mod
+    import time as time_mod
+    from loopx.hosts import oar_client
+
+    srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop = thr_mod.Event()
+    mode = {"stall": False}
+
+    def _handle_conn(conn: sock_mod.socket) -> None:
+        with conn:
+            conn.settimeout(2.0)
+            try:
+                data = conn.recv(65536)
+            except (TimeoutError, OSError):
+                return
+            if not data:
+                return
+            req = json.loads(data.splitlines()[0].decode("utf-8"))
+            rid = req.get("request_id")
+            method = req.get("method")
+            if method == "oar.abort":
+                conn.sendall((json.dumps({"ok": True, "request_id": rid, "result": {"kind": "accepted"}}) + "\n").encode("utf-8"))
+                return
+            if method == "oar.session_telemetry":
+                conn.sendall((json.dumps({"ok": True, "request_id": rid, "result": {"exited": True}}) + "\n").encode("utf-8"))
+                return
+            if mode["stall"]:
+                # Emit one event, then go silent so idle_timeout fires.
+                conn.sendall((json.dumps({"stream": True, "request_id": rid, "event": {"kind": "turn_started"}}) + "\n").encode("utf-8"))
+                stop.wait(timeout=1.5)
+                return
+            # Stream 4 turn_heartbeat frames 50ms apart (> idle_timeout=0.14s total) then complete.
+            for _ in range(4):
+                time_mod.sleep(0.05)
+                conn.sendall((json.dumps({
+                    "stream": True,
+                    "request_id": rid,
+                    "event": {"kind": "turn_heartbeat", "active_tool_calls": 1, "active_native_children": 0},
+                }) + "\n").encode("utf-8"))
+            conn.sendall((json.dumps({
+                "ok": True,
+                "request_id": rid,
+                "result": {"kind": "ended", "outcome": {"kind": "completed"}, "text": "done"},
+            }) + "\n").encode("utf-8"))
+
+    def _serve() -> None:
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except (TimeoutError, OSError):
+                continue
+            thr_mod.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
+
+    t = thr_mod.Thread(target=_serve, daemon=True)
+    t.start()
+    runtime_dir = tmp_path / "hb-dir"
+    runtime_dir.mkdir(mode=0o700)
+    client = OarSessionClient(runtime_dir=runtime_dir)
+    fp = "a" * 64
+    ep = oar_client.OarHostEndpoint("127.0.0.1", port, "tok-hb", os.getpid(), fp, runtime_dir / "loc.json")
+    client._endpoint = ep
+    client._ensure_daemon = lambda **_: ep  # type: ignore[method-assign]
+    try:
+        seen_events: list[dict[str, object]] = []
+        result = client.prompt_stream(
+            {"sessionKey": "s-hb", "input": "run slow tool"},
+            on_event=seen_events.append,
+            timeout=None,
+            idle_timeout=0.14,
+        )
+        assert result["text"] == "done"
+        assert sum(1 for ev in seen_events if ev.get("kind") == "turn_heartbeat") == 4
+
+        mode["stall"] = True
+        with pytest.raises(OarHostError) as stalled:
+            client.prompt_stream(
+                {"sessionKey": "s-hb", "input": "wedged"},
+                timeout=None,
+                idle_timeout=0.12,
+            )
+        assert stalled.value.code == "oar_idle_timeout"
+    finally:
+        stop.set()
+        client.close_transport()
+        srv.close()
+        t.join(timeout=2.0)

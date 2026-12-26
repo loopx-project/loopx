@@ -842,6 +842,7 @@ export class OarSessionHub {
   private readonly resolveRuntime: RuntimeResolver;
   private readonly maxBufferedRecords: number;
   private readonly abortGraceMs: number;
+  private readonly toolHeartbeatIntervalMs: number;
   private readonly sessionStore: OarSessionSqliteStore | null;
   private readonly legacyChatSessionsDir: string | undefined;
   private readonly startedAtMs = Date.now();
@@ -850,6 +851,7 @@ export class OarSessionHub {
     readonly runtimeResolver?: RuntimeResolver;
     readonly maxBufferedRecords?: number;
     readonly abortGraceMs?: number;
+    readonly toolHeartbeatIntervalMs?: number;
     readonly sessionStore?: OarSessionSqliteStore | null;
     readonly legacyChatSessionsDir?: string;
   } = {}) {
@@ -865,6 +867,12 @@ export class OarSessionHub {
     });
     this.maxBufferedRecords = Math.max(64, options.maxBufferedRecords ?? DEFAULT_MAX_BUFFERED_RECORDS);
     this.abortGraceMs = Math.max(10, options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS);
+    this.toolHeartbeatIntervalMs =
+      options.toolHeartbeatIntervalMs === undefined
+        ? 30_000
+        : options.toolHeartbeatIntervalMs <= 0
+          ? 0
+          : Math.max(10, options.toolHeartbeatIntervalMs);
     this.sessionStore = options.sessionStore ?? null;
     this.legacyChatSessionsDir = options.legacyChatSessionsDir;
   }
@@ -1387,9 +1395,21 @@ export class OarSessionHub {
     entry.activeTurnPersistence = turnPersistence;
     const nativeChildItems: Record<string, unknown>[] = [];
     let streamClosed = false;
+    let lastStreamEventMs = Date.now();
+    const activeToolCalls = new Set<string>();
+    const activeNativeChildren = new Set<string>();
+    let anonymousToolSeq = 0;
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+    const stopHeartbeatTimer = (): void => {
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
+    };
     const emitEvent = onEvent
       ? (event: Record<string, unknown>) => {
           if (streamClosed) return;
+          lastStreamEventMs = Date.now();
           try {
             onEvent(event);
           } catch {
@@ -1397,11 +1417,43 @@ export class OarSessionHub {
           }
         }
       : undefined;
+    const syncHeartbeatTimer = (): void => {
+      if (!emitEvent || this.toolHeartbeatIntervalMs <= 0) return;
+      const inFlight = activeToolCalls.size > 0 || activeNativeChildren.size > 0;
+      if (!inFlight || streamClosed || turnAbort.signal.aborted) {
+        stopHeartbeatTimer();
+        return;
+      }
+      if (heartbeatTimer !== undefined) return;
+      heartbeatTimer = setInterval(() => {
+        if (streamClosed || turnAbort.signal.aborted || (activeToolCalls.size === 0 && activeNativeChildren.size === 0)) {
+          stopHeartbeatTimer();
+          return;
+        }
+        if (Date.now() - lastStreamEventMs < Math.floor(this.toolHeartbeatIntervalMs * 0.75)) return;
+        emitEvent({
+          kind: "turn_heartbeat",
+          active_tool_calls: activeToolCalls.size,
+          active_native_children: activeNativeChildren.size,
+        });
+      }, this.toolHeartbeatIntervalMs);
+      heartbeatTimer.unref?.();
+    };
     const unsubscribeRaw = entry.session.rawEvents(
       (record: RawEvent) => {
         const childItem = extractSanitizedNativeChildItem(record);
         if (!childItem) return;
         nativeChildItems.push(childItem);
+        const childId = typeof childItem.id === "string" && childItem.id ? childItem.id : null;
+        const childStatus = typeof childItem.status === "string" ? childItem.status.toLowerCase() : "";
+        if (childId) {
+          if (["inprogress", "in_progress", "running", "started", "pending"].includes(childStatus)) {
+            activeNativeChildren.add(childId);
+          } else if (["completed", "failed", "cancelled", "canceled", "interrupted"].includes(childStatus)) {
+            activeNativeChildren.delete(childId);
+          }
+          syncHeartbeatTimer();
+        }
         emitEvent?.({ kind: "native_child_item", item: childItem });
       },
       { sessionId: entry.session.id, afterSeq: startSeq },
@@ -1409,7 +1461,43 @@ export class OarSessionHub {
     const unsubscribeEvents = emitEvent
       ? entry.session.events(
           (event: Event) => {
-            emitEvent(serializeLiveEvent(event));
+            const serialized = serializeLiveEvent(event);
+            const eventKind = typeof serialized.kind === "string" ? serialized.kind : "";
+            if (eventKind === "tool_call_started") {
+              const callKey =
+                typeof serialized.callId === "string" && serialized.callId
+                  ? serialized.callId
+                  : `anon-${++anonymousToolSeq}`;
+              activeToolCalls.add(callKey);
+              syncHeartbeatTimer();
+            } else if (eventKind === "tool_call_ended") {
+              if (typeof serialized.callId === "string" && serialized.callId) {
+                activeToolCalls.delete(serialized.callId);
+              } else {
+                activeToolCalls.clear();
+              }
+              syncHeartbeatTimer();
+            } else if (eventKind === "task_started" && serialized.ambient !== true) {
+              const taskId = typeof serialized.taskId === "string" ? serialized.taskId : "";
+              if (taskId) {
+                activeNativeChildren.add(`task:${taskId}`);
+                syncHeartbeatTimer();
+              }
+            } else if (eventKind === "task_updated") {
+              const taskId = typeof serialized.taskId === "string" ? serialized.taskId : "";
+              const status = typeof serialized.status === "string" ? serialized.status.toLowerCase() : "";
+              if (taskId && ["completed", "failed", "stopped"].includes(status)) {
+                activeNativeChildren.delete(`task:${taskId}`);
+                syncHeartbeatTimer();
+              }
+            } else if (eventKind === "task_ended") {
+              const taskId = typeof serialized.taskId === "string" ? serialized.taskId : "";
+              if (taskId) {
+                activeNativeChildren.delete(`task:${taskId}`);
+                syncHeartbeatTimer();
+              }
+            }
+            emitEvent(serialized);
           },
           {
             cursor: { sessionId: entry.session.id, afterSeq: startSeq },
@@ -1448,6 +1536,7 @@ export class OarSessionHub {
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let abortGraceTimer: ReturnType<typeof setTimeout> | undefined;
     const clearTurnTimers = (): void => {
+      stopHeartbeatTimer();
       if (timeoutTimer !== undefined) {
         clearTimeout(timeoutTimer);
         timeoutTimer = undefined;
@@ -1458,6 +1547,7 @@ export class OarSessionHub {
       }
     };
     const onTurnAbort = (): void => {
+      stopHeartbeatTimer();
       if (timeoutTimer !== undefined) {
         clearTimeout(timeoutTimer);
         timeoutTimer = undefined;
