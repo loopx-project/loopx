@@ -3,7 +3,8 @@ import test from 'node:test';
 
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, managerCardMessages, mergeManagerMessages,
+  DEFAULT_MANAGER_HISTORY_LIMIT, hasPendingGoalReturns, loadOlderManagerHistory, managerCardMessages,
+  matchesTurnSteerMarker, mergeManagerMessages,
   openGoalStewardSession, openManagerSession, parseManagerActiveTurn, parseManagerHistory, parseManagerHistoryPage,
   parseSseFrame, prependOlderManagerMessages, proxyPathOfCorePath, readManagerSessionSnapshot,
   reconcileManagerSnapshot, streamManagerEvents, switchManagerAgent,
@@ -559,4 +560,192 @@ test('only original managed replies can carry a known pause reason', () => {
     { ...row, wait_reason: undefined, text: '本轮等待后续执行条件。' }]);
   assert.deepEqual(messages.map(m => m.waitReason),
     ['missing_host_execution_evidence', undefined, undefined, undefined, undefined, undefined]);
+});
+
+test('turn.steered seals pre-steer work/answer into priorSegments, is idempotent on replay, supports multiple steers, and clears on terminal', () => {
+  const stepA = { id: 'cmd-a', kind: 'command', state: 'completed', title: 'Read config', verb: 'read', detail: 'cat config.json' };
+  const stepB = { id: 'cmd-b', kind: 'command', state: 'completed', title: 'Check dark mode', verb: 'run', detail: 'npm test' };
+  const stepC = { id: 'cmd-c', kind: 'command', state: 'running', title: 'Verify fix', verb: 'run', detail: 'ls' };
+
+  let turn: ManagerTurn = {
+    turnId: 't-steer',
+    eventsPath: '/api/loopx/api/chat/sessions/x/turns/t-steer/events',
+    state: 'streaming',
+    startedAt: '2026-12-26T01:00:00Z',
+    steps: [],
+    workSteps: [],
+    answer: '',
+    error: null,
+  };
+
+  // Pre-steer work + text
+  turn = applyManagerEvent(turn, { id: '1', kind: 'agent.phase', createdAt: '2026-12-26T01:00:05Z', payload: { label: 'Reading', step: stepA } });
+  turn = applyManagerEvent(turn, { id: '2', kind: 'answer.delta', createdAt: '2026-12-26T01:00:10Z', payload: { text: 'Initial findings.' } });
+
+  // First steer seals segment 0 and resets active segment while preserving turn.startedAt
+  const steer1 = {
+    id: '3',
+    kind: 'turn.steered',
+    createdAt: '2026-12-26T01:00:20Z',
+    payload: { client_ingress_id: 'cid-1', message_id: 'steer-1', queued_turn_id: 'q-1', message: 'Also check dark mode' },
+  };
+  turn = applyManagerEvent(turn, steer1);
+  assert.equal(turn.startedAt, '2026-12-26T01:00:00Z');
+  assert.equal(turn.segmentStartedAt, '2026-12-26T01:00:20Z');
+  assert.deepEqual(turn.steps, []);
+  assert.deepEqual(turn.workSteps, []);
+  assert.equal(turn.answer, '');
+  assert.equal(turn.earlierSteps, false);
+  assert.equal(turn.priorSegments?.length, 1);
+  assert.equal(turn.priorSegments![0]!.answer, 'Initial findings.');
+  assert.deepEqual(turn.priorSegments![0]!.workSteps.map(s => s.id), ['cmd-a']);
+  assert.deepEqual(turn.priorSegments![0]!.steer, {
+    id: 'cid-1',
+    eventId: '3',
+    clientIngressId: 'cid-1',
+    messageId: 'steer-1',
+    queuedTurnId: 'q-1',
+    message: 'Also check dark mode',
+    createdAt: '2026-12-26T01:00:20Z',
+  });
+  assert.equal(turn.priorSegments![0]!.startedAt, '2026-12-26T01:00:00Z');
+  assert.equal(turn.priorSegments![0]!.endedAt, '2026-12-26T01:00:20Z');
+
+  // Replaying same client_ingress_id or same message_id is idempotent
+  assert.equal(applyManagerEvent(turn, { ...steer1, id: '3-replay', payload: { client_ingress_id: 'cid-1' } }), turn);
+  assert.equal(applyManagerEvent(turn, { ...steer1, id: '3-msg', payload: { message_id: 'steer-1' } }), turn);
+
+  // Post-steer-1 work + answer
+  turn = applyManagerEvent(turn, { id: '4', kind: 'agent.phase', createdAt: '2026-12-26T01:00:25Z', payload: { label: 'Testing', step: stepB } });
+  turn = applyManagerEvent(turn, { id: '5', kind: 'answer.delta', createdAt: '2026-12-26T01:00:30Z', payload: { text: 'Checked dark mode.' } });
+
+  // Second consecutive steer seals segment 1
+  turn = applyManagerEvent(turn, {
+    id: '6',
+    kind: 'turn.steered',
+    createdAt: '2026-12-26T01:00:40Z',
+    payload: { client_ingress_id: 'cid-2', message_id: 'steer-2', message: 'Summarize briefly' },
+  });
+  assert.equal(turn.priorSegments?.length, 2);
+  assert.equal(turn.priorSegments![1]!.answer, 'Checked dark mode.');
+  assert.deepEqual(turn.priorSegments![1]!.workSteps.map(s => s.id), ['cmd-b']);
+  assert.equal(turn.priorSegments![1]!.startedAt, '2026-12-26T01:00:20Z');
+  assert.equal(turn.priorSegments![1]!.endedAt, '2026-12-26T01:00:40Z');
+
+  // Post-steer-2 active segment
+  turn = applyManagerEvent(turn, { id: '7', kind: 'agent.phase', createdAt: '2026-12-26T01:00:45Z', payload: { label: 'Finishing', step: stepC } });
+  turn = applyManagerEvent(turn, { id: '8', kind: 'answer.delta', createdAt: '2026-12-26T01:00:50Z', payload: { text: 'Done.' } });
+  assert.deepEqual(turn.workSteps?.map(s => s.id), ['cmd-c']);
+  assert.equal(turn.answer, 'Done.');
+
+  // Terminal events clear priorSegments and segmentStartedAt
+  for (const kind of ['turn.completed', 'turn.interrupted', 'turn.failed'] as const) {
+    const ended = applyManagerEvent(turn, { id: 'end-' + kind, kind, payload: {} });
+    assert.equal(ended.priorSegments, undefined);
+    assert.equal(ended.segmentStartedAt, undefined);
+  }
+});
+
+test('turn.steered with empty pre-steer segment still records marker cleanly', () => {
+  const base: ManagerTurn = {
+    turnId: 't-empty',
+    eventsPath: '/api/loopx/api/chat/sessions/x/turns/t-empty/events',
+    state: 'streaming',
+    startedAt: '2026-12-26T01:00:00Z',
+    steps: [],
+    workSteps: [],
+    answer: '',
+    error: null,
+  };
+  let turn = applyManagerEvent(base, {
+    id: '1',
+    kind: 'turn.steered',
+    createdAt: '2026-12-26T01:00:02Z',
+    payload: { client_ingress_id: 'cid-empty', message: 'Focus on perf' },
+  });
+  assert.equal(turn.priorSegments?.length, 1);
+  assert.deepEqual(turn.priorSegments![0]!.steps, []);
+  assert.deepEqual(turn.priorSegments![0]!.workSteps, []);
+  assert.equal(turn.priorSegments![0]!.answer, '');
+  assert.equal(turn.priorSegments![0]!.steer.message, 'Focus on perf');
+  turn = applyManagerEvent(turn, { id: '2', kind: 'answer.delta', payload: { text: 'On it.' } });
+  assert.equal(turn.answer, 'On it.');
+});
+
+test('matchesTurnSteerMarker matches active steer rows and promoted queued_turn_id rows without client_ingress_id', () => {
+  const steer = { id: 'cid-1', clientIngressId: 'cid-1', messageId: 'steer-1' };
+  assert.equal(matchesTurnSteerMarker({ id: 'steer-1', role: 'user', turnId: 't-1' }, 't-1', steer), true);
+  assert.equal(matchesTurnSteerMarker({ id: 'other', role: 'user', turnId: 't-1', clientIngressId: 'cid-1' }, 't-1', steer), true);
+  assert.equal(matchesTurnSteerMarker({ id: 'steer-1', role: 'agent', turnId: 't-1' }, 't-1', steer), false);
+  assert.equal(matchesTurnSteerMarker({ id: 'steer-1', role: 'user', turnId: 't-2' }, 't-1', steer), false);
+  assert.equal(matchesTurnSteerMarker({ id: 'initial', role: 'user', turnId: 't-1' }, 't-1', steer), false);
+
+  const promoted = { id: 'cid-promoted', clientIngressId: 'cid-promoted', queuedTurnId: 'q-99' };
+  assert.equal(matchesTurnSteerMarker({ id: 'msg-q99', role: 'user', turnId: 'q-99' }, 't-1', promoted), true);
+  assert.equal(matchesTurnSteerMarker({ id: 'msg-q99', role: 'agent', turnId: 'q-99' }, 't-1', promoted), false);
+});
+
+test('answer.final with full pre+post concatenated text never duplicates pre-steer segment below steer bubble', () => {
+  let turn: ManagerTurn = {
+    turnId: 't-final',
+    eventsPath: '/api/loopx/api/chat/sessions/x/turns/t-final/events',
+    state: 'streaming',
+    startedAt: '2026-12-26T01:00:00Z',
+    steps: [],
+    workSteps: [],
+    answer: '',
+    error: null,
+  };
+  turn = applyManagerEvent(turn, { id: '1', kind: 'answer.delta', payload: { text: 'Pre-steer answer.' } });
+  turn = applyManagerEvent(turn, {
+    id: '2',
+    kind: 'turn.steered',
+    payload: { client_ingress_id: 'cid-1', queued_turn_id: 'q-1' },
+  });
+  assert.ok(turn.segmentStartedAt && Number.isFinite(Date.parse(turn.segmentStartedAt)),
+    'missing createdAt falls back to a valid ISO timestamp for segmentStartedAt');
+  assert.ok(turn.priorSegments![0]!.endedAt && Number.isFinite(Date.parse(turn.priorSegments![0]!.endedAt)));
+
+  turn = applyManagerEvent(turn, { id: '3', kind: 'answer.delta', payload: { text: 'Post-steer reply.' } });
+  // Full concatenated response from adapter strips prior segment prefix cleanly.
+  const stripped = applyManagerEvent(turn, {
+    id: '4',
+    kind: 'answer.final',
+    payload: { response: { message: 'Pre-steer answer.\n\nPost-steer reply. Final note.' } },
+  });
+  assert.equal(stripped.answer, 'Post-steer reply. Final note.');
+
+  // Non-prefix combined response must not clobber streamed post-steer answer.
+  const kept = applyManagerEvent(turn, {
+    id: '5',
+    kind: 'answer.final',
+    payload: { response: { message: 'Rewritten full summary combining both segments.' } },
+  });
+  assert.equal(kept.answer, 'Post-steer reply.');
+
+  // Empty response.message on turn.completed merges prior + active answers instead of dropping pre-steer text.
+  const completed = applyManagerEvent(turn, { id: '6', kind: 'turn.completed', payload: {} });
+  assert.equal(completed.answer, 'Pre-steer answer.\n\nPost-steer reply.');
+  assert.equal(completed.priorSegments, undefined);
+});
+
+test('turn.steered eventId never collides with client_ingress_id during deduplication', () => {
+  let turn: ManagerTurn = {
+    turnId: 't-collision',
+    eventsPath: '/api/loopx/api/chat/sessions/x/turns/t-collision/events',
+    state: 'streaming',
+    steps: [],
+    workSteps: [],
+    answer: '',
+    error: null,
+  };
+  // First steer has client_ingress_id = '1', event id = '10'.
+  turn = applyManagerEvent(turn, {
+    id: '10',
+    kind: 'turn.steered',
+    payload: { client_ingress_id: '1' },
+  });
+  // Second steer has no client_ingress_id and event id = '1' — must NOT collide with steer 1's clientIngressId.
+  turn = applyManagerEvent(turn, { id: '1', kind: 'turn.steered', payload: {} });
+  assert.equal(turn.priorSegments?.length, 2);
 });

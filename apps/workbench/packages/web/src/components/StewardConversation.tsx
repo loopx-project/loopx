@@ -40,12 +40,15 @@ import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
 import { ContextUsageMeter } from './ContextUsageMeter';
 import type { ContextUsageSnapshot } from '../loopx/context-usage';
-import { MAX_STEWARD_IMAGES, applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+import {
+  MAX_STEWARD_IMAGES, applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+  matchesTurnSteerMarker,
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerQueue, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, requiresRestrictedProfile,
+  type ChatImage,
   type ChatUpload,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot, type StewardRuntimeProfile,
@@ -437,6 +440,8 @@ export function StewardConversation({
   const activeId = stoppable ? turn?.turnId : undefined;
   const [steerTurn, setSteerTurn] = useState<string>();
   const [steered, setSteered] = useState<string>();
+  const steeredInputsRef = useRef<Array<{ id: string; turnId: string; message: string; images?: ChatImage[]; uploads?: ChatUpload[] }>>([]);
+  const observedSteerIdsRef = useRef<Set<string>>(new Set());
   const pending = unconfirmedPost.current;
   const retryPost = !followUpSending && pending && pending.sessionId === writableSession && !uploads.length
     && pending.message === messageBody(draft, notes, images) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
@@ -678,6 +683,8 @@ export function StewardConversation({
     setQueuePage(undefined);
     setSteerTurn(undefined);
     setSteered(undefined);
+    steeredInputsRef.current = [];
+    observedSteerIdsRef.current.clear();
     attemptRef.current++;
     sendAbort.current?.abort();
     streamAbort.current?.abort();
@@ -924,7 +931,7 @@ export function StewardConversation({
     }
     if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable,
+  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.priorSegments?.length, turn?.answer, composerUnavailable,
     streamCardCount, recordScrollEnd, collapsed, queue?.length, notes.length, images.length, uploads.length, files.error]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
@@ -1267,6 +1274,11 @@ export function StewardConversation({
           onEvent: (event: ManagerEvent) => {
             if (!ownsTurn()) return;
             if (event.id) cursorRef.current = event.id;
+            if (event.kind === 'turn.steered') {
+              const ingress = event.payload?.client_ingress_id;
+              if (typeof ingress === 'string' && ingress) observedSteerIdsRef.current.add(ingress);
+              setSteered(undefined);
+            }
             // Folded here, not in a state updater (React may defer those to the next render): when the
             // stream closes, finishTurn reads the ref before any render.
             showTurn(applyManagerEvent(turnRef.current!, event));
@@ -1372,10 +1384,21 @@ export function StewardConversation({
       try {
         setSteered(undefined);
         if (steerTarget) {
-          await steerOriginalTurn({ sessionId: id }, token, steerTarget, body, clientTurnId, followUp, imageInput);
+          steeredInputsRef.current = [
+            ...steeredInputsRef.current.filter(item => item.id !== clientTurnId),
+            { id: clientTurnId, turnId: steerTarget, message: body, images: imageInput, uploads: sentUploads },
+          ];
+          try {
+            await steerOriginalTurn({ sessionId: id }, token, steerTarget, body, clientTurnId, followUp, imageInput);
+          } catch (steerErr) {
+            steeredInputsRef.current = steeredInputsRef.current.filter(item => item.id !== clientTurnId);
+            throw steerErr;
+          }
           if (followUp.aborted || sessionRef.current !== id) return;
           confirmed();
-          setSteered(steerTarget);
+          const alreadyObserved = observedSteerIdsRef.current.has(clientTurnId)
+            || Boolean(turnRef.current?.priorSegments?.some(seg => seg.steer.clientIngressId === clientTurnId));
+          if (!alreadyObserved) setSteered(steerTarget);
           return;
         }
         const accepted = await post(followUp);
@@ -1700,7 +1723,12 @@ export function StewardConversation({
         </div>
       ) : null}
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
-        : groupedMessages.map(entry => entry.kind === 'background_fold'
+        : groupedMessages
+          .filter(entry => {
+            if (!turn?.priorSegments?.length || entry.kind === 'background_fold') return true;
+            return !turn.priorSegments.some(segment => matchesTurnSteerMarker(entry.message, turn.turnId, segment.steer));
+          })
+          .map(entry => entry.kind === 'background_fold'
           ? (
             <details key={entry.id} className="steward-bg-fold">
               <summary className="steward-bg-fold-summary">{t('loopx.stewardFold.background', entry.messages.length)}</summary>
@@ -1779,16 +1807,94 @@ export function StewardConversation({
                 />
               </Fragment>)}
       {turn ? <>
+        {turn.priorSegments?.map((segment, index) => {
+          const matchedMsg = messages?.find(message => matchesTurnSteerMarker(message, turn.turnId, segment.steer));
+          const cached = segment.steer.clientIngressId
+            ? steeredInputsRef.current.find(item => item.turnId === turn.turnId && item.id === segment.steer.clientIngressId)
+            : undefined;
+          const rawText = matchedMsg?.text?.trim()
+            ? matchedMsg.text
+            : cached?.message?.trim()
+              ? cached.message
+              : segment.steer.message?.trim()
+                ? segment.steer.message
+                : '';
+          const steerImages = matchedMsg?.images?.length ? matchedMsg.images : cached?.images;
+          const steerUploads = matchedMsg?.uploads?.length ? matchedMsg.uploads : cached?.uploads;
+          const noted = splitNotes(rawText);
+          const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
+          const hasMedia = Boolean(steerImages?.length || steerUploads?.length);
+          return (
+            <Fragment key={`${turn.turnId}:seg:${index}:${segment.steer.id}`}>
+              {segment.workSteps.length > 0 ? (
+                <StewardWorkSteps
+                  statusSteps={segment.steps}
+                  steps={segment.workSteps}
+                  earlierSteps={segment.earlierSteps}
+                  turnState="idle"
+                  live={false}
+                  startedAt={segment.startedAt}
+                  endedAt={segment.endedAt}
+                  roots={roots}
+                  onOpenFile={onOpenFile}
+                />
+              ) : null}
+              {segment.answer ? <div className="row assistant">
+                <EntityMarkdown
+                  text={segment.answer}
+                  done
+                  entityIndex={entityIndex}
+                  onOpenEntity={handleEntityOpen}
+                  onOpenThread={onOpenThread}
+                  className="markdown"
+                />
+              </div> : null}
+              <div
+                className="row user original-steered-message original-steered-live"
+                data-original-steered="true"
+                data-steer-id={segment.steer.clientIngressId || segment.steer.id || undefined}
+              >
+                <span className="original-steered-badge" data-original-steered-badge="true">
+                  {t('loopx.original.steeredBadge')}
+                </span>
+                {noted.notes.length > 0 ? (
+                  <SentNotes
+                    notes={noted.notes}
+                    images={steerImages?.map(image => ({ name: image.name, url: image.data_url }))}
+                    onOpenImage={steerImages?.length ? (imgIdx) => setSentNoteGallery({
+                      images: steerImages.map(image => ({ name: image.name, url: image.data_url })),
+                      index: imgIdx,
+                    }) : undefined}
+                  />
+                ) : null}
+                {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
+                {steerImages?.length ? <ImageStrip images={steerImages.map(image => ({
+                  name: image.name, url: image.data_url,
+                }))} /> : null}
+                {steerUploads?.length ? <div className="steward-history-files">
+                  {steerUploads.map(upload => <HistoryUploadChip key={upload.id} upload={upload} token={token} />)}
+                </div> : null}
+                {body
+                  ? <div className="bubble">{body}</div>
+                  : !hasMedia
+                    ? <div className="bubble">{matchedMsg?.hasAttachments
+                        ? <span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span>
+                        : t('loopx.original.steerSent')}</div>
+                    : null}
+              </div>
+            </Fragment>
+          );
+        })}
         {turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping' || turn.steps.length > 0 || (turn.workSteps?.length ?? 0) > 0 ? (
           <StewardWorkSteps
-            key={turn.turnId}
+            key={`${turn.turnId}:seg:${turn.priorSegments?.length ?? 0}`}
             statusSteps={turn.steps}
             steps={turn.workSteps ?? []}
             earlierSteps={turn.earlierSteps}
             turnState={turn.state}
             live={turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping'}
             stopping={turn.state === 'stopping'}
-            startedAt={turn.startedAt}
+            startedAt={turn.segmentStartedAt ?? turn.startedAt}
             endedAt={turn.endedAt}
             roots={roots}
             onOpenFile={onOpenFile}

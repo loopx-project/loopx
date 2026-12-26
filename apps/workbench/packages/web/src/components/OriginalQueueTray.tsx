@@ -83,7 +83,8 @@ export function useOriginalQueue({
     }
     setInsertions(previous => {
       const same = (row: SteeringUpdate) => row.turnId === target && Boolean(
-        (queued && row.queuedTurnId === queued) || (update.id && row.id === update.id)
+        (queued && row.queuedTurnId === queued)
+        || (update.id && (row.id === update.id || row.clientIngressId === update.id))
         || (update.messageId && row.messageId === update.messageId));
       const prior = previous.find(same);
       const next = { ...prior, ...update, turnId: target, messageId: update.messageId ?? prior?.messageId,
@@ -97,9 +98,10 @@ export function useOriginalQueue({
     if (typeof id !== 'string' || !id) return;
     const queued = typeof payload.queued_turn_id === 'string' ? payload.queued_turn_id : undefined;
     const stored = queued && messageForTurn(queued);
+    const hasStoredMedia = Boolean(stored && (stored.images?.length || stored.hasAttachments));
     const message = (typeof payload.message === 'string' && payload.message.trim())
       || (stored && stored.text) || latest.current.turns.find(row => row.turnId === queued)?.preview
-      || t('loopx.original.steerSent');
+      || (hasStoredMedia ? '' : t('loopx.original.steerSent'));
     inserted(target, { id, message, queuedTurnId: queued,
       messageId: typeof payload.message_id === 'string' ? payload.message_id : undefined });
   }
@@ -201,7 +203,7 @@ export function useOriginalQueue({
     messageForTurn={messageForTurn} onSteer={turn => { void change(turn, 'steer'); }}
     onEdit={(turn, text) => change(turn, 'edit', text)} onCancel={turn => { void change(turn, 'cancel'); }}
     onReorder={reorder} />;
-  return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, promoted };
+  return { refresh, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, insertions, promoted };
 }
 
 

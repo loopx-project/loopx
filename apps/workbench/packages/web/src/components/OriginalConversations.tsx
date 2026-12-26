@@ -2,7 +2,7 @@ import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Api, type ObservedHostSubagent } from '../api';
 import { formatDateTime, t } from '../i18n';
@@ -39,6 +39,7 @@ import {
 import {
   applyManagerEvent,
   applyOlderManagerHistoryPage,
+  matchesTurnSteerMarker,
   reconcileManagerSnapshot,
   type ManagerHistoryReconcileResult,
   parseManagerActiveTurn,
@@ -48,12 +49,13 @@ import {
   type ManagerMessage,
   type ManagerTurn,
   type ChatImage,
+  type ManagerTurnSteerMarker,
 } from '../loopx/manager';
 import { getLoopxHostId } from '../loopx/host-url';
 import { formatWakeLabel } from '../loopx/next-wake';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
-import { ConversationImages, OriginalConversationComposer } from './OriginalConversationComposer';
+import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { useOriginalQueue } from './OriginalQueueTray';
 import type { DraftNote } from './Composer';
 import { Popover } from './Popover';
@@ -133,7 +135,15 @@ type View =
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
   | ({ kind: 'history'; imagesEnabled: boolean; steering?: { images: boolean } } & ManagerHistoryReconcileResult);
 
-type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'>;
+type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'segmentStartedAt' | 'priorSegments' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'>;
+
+function matchesSteerUpdate(item: SteeringUpdate, steer: ManagerTurnSteerMarker): boolean {
+  return Boolean(
+    (steer.messageId && item.messageId === steer.messageId)
+    || (steer.clientIngressId && (item.clientIngressId === steer.clientIngressId || item.id === steer.clientIngressId))
+    || (steer.queuedTurnId && item.queuedTurnId === steer.queuedTurnId),
+  );
+}
 
 export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff, compact, menu = false, hint }: {
   checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
@@ -707,7 +717,10 @@ function AgentConversations({
     [api, token, hostKey],
   );
   const isAsyncManaged = isAsyncSubagentManagedSession(observed) || isAsyncSubagentManagedSession(selected);
-  const hasLiveSubagentStep = Boolean(liveTurn?.workSteps?.some(isSubagentSpawnStep));
+  const hasLiveSubagentStep = Boolean(
+    liveTurn?.workSteps?.some(isSubagentSpawnStep)
+    || liveTurn?.priorSegments?.some(segment => segment.workSteps.some(isSubagentSpawnStep)),
+  );
   const [storedSubagentSession, setStoredSubagentSession] = useState<string | null>(null);
   const storedSubagentDetected = Boolean(subagentSessionId && storedSubagentSession === subagentSessionId);
   const onSubagentStepDetected = useCallback(() => {
@@ -1071,10 +1084,10 @@ function AgentConversations({
             if (streamController.signal.aborted) return;
             if (event.kind === 'turn.steered') queue.observeSteer(activeTurn.turnId, event.payload);
             fold = applyManagerEvent(fold, event);
-            const { answer, steps, workSteps, earlierSteps, startedAt, error } = fold;
+            const { answer, steps, workSteps, earlierSteps, startedAt, segmentStartedAt, priorSegments, error } = fold;
             setLiveTurn(prev => {
               if (prev?.turnId !== activeTurn.turnId) return prev;
-              return { ...prev, answer, steps, workSteps, earlierSteps, startedAt, error };
+              return { ...prev, answer, steps, workSteps, earlierSteps, startedAt, segmentStartedAt, priorSegments, error };
             });
           },
         });
@@ -1417,7 +1430,8 @@ function AgentConversations({
     },
   ];
 
-  const { visibleMessages, liveSteered } = queue;
+  const { visibleMessages, liveSteered, insertions } = queue;
+  const history = view.kind === 'history' ? view.messages : [];
   const gestures = useMessageGestures((element, x, y) => {
     const key = element.dataset.messageKey;
     const match = visibleMessages.find(m => m.id === key);
@@ -1431,14 +1445,37 @@ function AgentConversations({
       : match.text;
     setContextMenu({ text, x, y, nonce: Date.now() });
   });
-  const steeredBubbles = liveSteered.length ? <div className="original-steered-list" data-steered-list="true">
-    {liveSteered.map((item, index) => {
-      const noted = splitNotes(item.message);
-      const sentNoteImages = item.images?.map(img => ({ name: img.name, url: img.data_url }));
-      return <div
-        key={item.messageId || item.clientIngressId || item.id || index}
+  const showLiveTurn = view.kind === 'history' && Boolean(liveTurn) && !preparationIds.has(liveTurn!.turnId);
+  const priorSegments = showLiveTurn ? liveTurn?.priorSegments ?? [] : [];
+  const pendingSteers = showLiveTurn && priorSegments.length
+    ? liveSteered.filter(item => !priorSegments.some(segment => matchesSteerUpdate(item, segment.steer)))
+    : liveSteered;
+  const renderedMessages = showLiveTurn && priorSegments.length
+    ? visibleMessages.filter(message => !priorSegments.some(segment =>
+      matchesTurnSteerMarker(message, liveTurn!.turnId, segment.steer)))
+    : visibleMessages;
+  const activeTurnInitialPrompts = directReader && !initial && showLiveTurn && priorSegments.length && liveTurn
+    ? renderedMessages.filter(message =>
+      message.role === 'user' && message.origin !== 'native_loopx' && message.turnId === liveTurn.turnId)
+    : [];
+  const historyMessages = activeTurnInitialPrompts.length
+    ? renderedMessages.filter(message => !activeTurnInitialPrompts.includes(message))
+    : renderedMessages;
+
+  const renderSteeredBubble = (
+    key: string,
+    steerId: string | undefined,
+    text: string,
+    images?: ManagerMessage['images'],
+    hasAttachments?: boolean,
+  ) => {
+    const noted = splitNotes(text);
+    const sentNoteImages = images?.map(img => ({ name: img.name, url: img.data_url }));
+    return (
+      <div
+        key={key}
         className="row user original-steered-message original-steered-live"
-        data-original-steered="true" data-steer-id={item.clientIngressId || item.id || undefined}>
+        data-original-steered="true" data-steer-id={steerId}>
         <span className="original-steered-badge" data-original-steered-badge="true">
           {t('loopx.original.steeredBadge')}
         </span>
@@ -1446,48 +1483,141 @@ function AgentConversations({
           <SentNotes
             notes={noted.notes}
             images={sentNoteImages}
-            onOpenImage={item.images?.length ? (imgIdx) => setNoteGallery({ images: item.images!, index: imgIdx }) : undefined}
+            onOpenImage={images?.length ? (imgIdx) => setNoteGallery({ images, index: imgIdx }) : undefined}
           />
         )}
-        <ConversationImages images={item.images} />
-        {(noted.body.trim() || (!noted.notes.length && item.message.trim())) && (
-          <div className="bubble">
-            <ChatMessagePreview text={noted.body}>{noted.body}</ChatMessagePreview>
-          </div>
-        )}
-      </div>;
-    })}
+        <ConversationImages images={images} />
+        {(noted.body.trim() || (!noted.notes.length && text.trim()))
+          ? <div className="bubble"><ChatMessagePreview text={noted.body}>{noted.body}</ChatMessagePreview></div>
+          : !images?.length && hasAttachments
+            ? <div className="bubble"><span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span></div>
+            : null}
+      </div>
+    );
+  };
+
+  const renderPendingSteers = pendingSteers.length ? <div className="original-steered-list" data-steered-list="true">
+    {pendingSteers.map((item, index) => renderSteeredBubble(
+      item.messageId || item.clientIngressId || item.id || String(index),
+      item.clientIngressId || item.id || undefined,
+      item.message,
+      item.images,
+    ))}
   </div> : null;
 
-  const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
-    <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
-      <div className="original-live-surface">
-        <StewardWorkSteps
-          key={liveTurn.turnId}
-          live
-          compactLive
-          turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
-          startedAt={liveTurn.startedAt}
-          statusSteps={liveTurn.steps}
-          steps={liveTurn.workSteps ?? []}
-          earlierSteps={liveTurn.earlierSteps}
-          roots={effectiveRoots}
-          onOpenFile={onOpenFile}
-          subagentContext={subagentContext ? {
-            ...subagentContext,
-            turnWindow: { startedAt: liveTurn.startedAt, endedAt: null },
-          } : undefined}
-        />
-        {liveTurn.answer && <div className="original-live-answer">
-          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
-        </div>}
-        {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
+  const steeredBubbles = showLiveTurn ? null : renderPendingSteers;
+
+  const liveBubble = showLiveTurn && liveTurn ? (
+    <>
+      {activeTurnInitialPrompts.map(message => {
+        const noted = splitNotes(message.text);
+        const split = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
+        const sentNoteImages = message.images?.map(img => ({ name: img.name, url: img.data_url }));
+        return (
+          <div
+            key={`live-initial:${message.id}`}
+            data-message-key={message.id}
+            data-live-turn-initial={liveTurn.turnId}
+            className="row user original-live-initial"
+          >
+            {noted.notes.length > 0 && (
+              <SentNotes
+                notes={noted.notes}
+                images={sentNoteImages}
+                onOpenImage={message.images?.length ? (imgIdx) => setNoteGallery({ images: message.images!, index: imgIdx }) : undefined}
+              />
+            )}
+            {split.quote !== null && (
+              <div className="bubble-quote" title={split.quote}>{split.quote}</div>
+            )}
+            <ConversationImages images={message.images} />
+            {split.body.trim()
+              ? <div className="bubble"><ChatMessagePreview text={split.body}>{split.body}</ChatMessagePreview></div>
+              : (!noted.notes.length && split.quote === null && !message.images?.length && message.hasAttachments)
+                ? <div className="bubble"><span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span></div>
+                : null}
+            {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
+              <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
+          </div>
+        );
+      })}
+      {priorSegments.map((segment, index) => {
+        const { steer } = segment;
+        const matchedInsert = insertions.find(item => item.turnId === liveTurn.turnId && matchesSteerUpdate(item, steer));
+        const matchedMsg = history.find(message => matchesTurnSteerMarker(message, liveTurn.turnId, steer));
+        const steerImages = matchedMsg?.images?.length ? matchedMsg.images : matchedInsert?.images;
+        const steerText = matchedMsg?.text?.trim()
+          ? matchedMsg.text
+          : matchedInsert?.message?.trim()
+            ? matchedInsert.message
+            : steer.message?.trim()
+              ? steer.message
+              : (steerImages?.length || matchedMsg?.hasAttachments) ? '' : t('loopx.original.steerSent');
+        const hasAssistantContent = segment.workSteps.length > 0 || Boolean(segment.answer);
+        return <Fragment key={`${liveTurn.turnId}:seg:${index}:${steer.id}`}>
+          {hasAssistantContent && (
+            <div className="row assistant original-live-turn original-live-segment" data-live-turn-segment={index}>
+              <div className="original-live-surface">
+                <StewardWorkSteps
+                  live={false}
+                  compactLive={false}
+                  turnState="idle"
+                  startedAt={segment.startedAt}
+                  endedAt={segment.endedAt}
+                  statusSteps={segment.steps}
+                  steps={segment.workSteps}
+                  earlierSteps={segment.earlierSteps}
+                  roots={effectiveRoots}
+                  onOpenFile={onOpenFile}
+                  subagentContext={subagentContext ? {
+                    ...subagentContext,
+                    turnWindow: { startedAt: segment.startedAt, endedAt: segment.endedAt ?? null },
+                  } : undefined}
+                />
+                {segment.answer && <div className="original-live-answer">
+                  <TurnResultMessage text={segment.answer}><EntityMarkdown className="markdown original-answer" text={segment.answer} done /></TurnResultMessage>
+                </div>}
+              </div>
+            </div>
+          )}
+          {renderSteeredBubble(
+            `steer:${steer.messageId || steer.clientIngressId || steer.id || index}`,
+            steer.clientIngressId || steer.id || undefined,
+            steerText,
+            steerImages,
+            matchedMsg?.hasAttachments,
+          )}
+        </Fragment>;
+      })}
+      <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
+        <div className="original-live-surface">
+          <StewardWorkSteps
+            key={`${liveTurn.turnId}:seg:${priorSegments.length}`}
+            live
+            compactLive
+            turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
+            startedAt={liveTurn.segmentStartedAt ?? liveTurn.startedAt}
+            statusSteps={liveTurn.steps}
+            steps={liveTurn.workSteps ?? []}
+            earlierSteps={liveTurn.earlierSteps}
+            roots={effectiveRoots}
+            onOpenFile={onOpenFile}
+            subagentContext={subagentContext ? {
+              ...subagentContext,
+              turnWindow: { startedAt: liveTurn.startedAt, endedAt: null },
+            } : undefined}
+          />
+          {liveTurn.answer && <div className="original-live-answer">
+            <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
+          </div>}
+          {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
+        </div>
       </div>
-    </div>
+      {renderPendingSteers}
+    </>
   ) : null;
 
   const earlier = initial && view.kind === 'history' ? view.historyPage?.prevCursor : null;
-  const history = view.kind === 'history' ? view.messages : [];
   const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId, undefined, {
     roots: effectiveRoots,
     onOpenFile,
@@ -1886,7 +2016,7 @@ function AgentConversations({
       {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
     </div>}
     {directReader && !initial && <>{liveBubble}{steeredBubbles}</>}
-    {view.kind === 'history' && (visibleMessages.length ? <ol className="original-messages" {...gestures}>{(directReader && !initial ? newestTurnsFirst(visibleMessages) : visibleMessages).map(message => {
+    {view.kind === 'history' && (historyMessages.length ? <ol className="original-messages" {...gestures}>{(directReader && !initial ? newestTurnsFirst(historyMessages) : historyMessages).map(message => {
       const steered = message.role === 'user' && message.origin !== 'native_loopx'
         && Boolean(message.clientIngressId || message.id.startsWith('steer-') || (message.turnId && queue.promoted.has(message.turnId)));
       const isHandoffPrep = Boolean(handoff && message.turnId && preparationIds.has(message.turnId));
@@ -1923,11 +2053,13 @@ function AgentConversations({
             </span>
           </div>
         ) : isHandoffPrep ? (
-          <div className="bubble">
+          <>
             <ConversationImages images={message.images} />
-            {linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
-                <pre>{message.text}</pre></details>}
-          </div>
+            <div className="bubble">
+              {linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
+                  <pre>{message.text}</pre></details>}
+            </div>
+          </>
         ) : (
           <>
             {userNoted && userNoted.notes.length > 0 && (
