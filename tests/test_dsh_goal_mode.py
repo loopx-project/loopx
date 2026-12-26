@@ -517,6 +517,21 @@ def test_parse_model_json_ignores_incidental_prose_json_and_picks_last_turn_resu
     )
 
 
+def test_parse_model_json_collapses_only_identical_whole_turn_echoes() -> None:
+    parse = turn_host_adapter.parse_model_json
+    result = {"result_kind": "validated_progress", "summary": 'same }{ "quoted"', "work_evidence": ["one"]}
+    raw = json.dumps(result)
+    assert parse(raw * 2) == result
+    assert parse(raw + "\r\n " + raw + "\t" + raw) == result
+    for other in (
+        raw[:-1], raw + " trailing", json.dumps({**result, "result_kind": "wait"}),
+        json.dumps({**result, "work_evidence": ["two"]}), json.dumps(result, indent=2),
+    ):
+        assert parse(raw + other) is None
+    assert parse('{"summary":"incidental"}' * 2) is None
+    assert parse((raw[:-1] + ",}") * 2) is None
+
+
 def test_parse_model_json_repairs_minor_delimiters_and_preserves_strings() -> None:
     complex_payload = {
         "result_kind": "validated_completion",
