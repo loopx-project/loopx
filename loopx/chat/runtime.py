@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import errno
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable, Mapping, NoReturn, Protocol
+from typing import Any, Callable, Iterator, Mapping, NoReturn, Protocol
 
 from .manager import (
     MANAGER_AGENT_GOAL_ID,
@@ -63,7 +63,8 @@ from .ingress_common import (
 from ..control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError, managed_turn_recovery_allowed
 from ..file_lock import (
     LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED, LockAcquireTimeoutError,
-    _lock_id, lock_holder_liveness, lock_holder_matches_local_machine, process_is_alive, try_exclusive_file_lock,
+    LockAcquisitionPolicy, _lock_id, exclusive_mutation_file_lock, lock_holder_liveness,
+    lock_holder_matches_local_machine, process_is_alive, try_exclusive_file_lock,
 )
 from ..hosts.kiro_cli import KIRO_CLI_BIN
 from .store import (
@@ -257,6 +258,44 @@ class _TurnEventBuffer:
         with self.lock:
             self.store.flush_events(self.session_id, self.turn_id)
             self._checkpoint_locked(force=True)
+
+
+@contextmanager
+def _try_execution_file_lock(
+    path: Path,
+    *,
+    preserve_holder: bool = False,
+    agent_id: str | None = None,
+    operation: str | None = None,
+) -> Iterator[Path | None]:
+    """Acquire ``.ts-effect.lock`` before kernel ``.lock`` to match TS execution locking."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(
+                exclusive_mutation_file_lock(
+                    path,
+                    policy=LockAcquisitionPolicy.SINGLE_FLIGHT,
+                    timeout_seconds=0.0,
+                    agent_id=agent_id,
+                    operation=operation,
+                )
+            )
+            ownership = stack.enter_context(
+                try_exclusive_file_lock(
+                    path,
+                    preserve_holder=preserve_holder,
+                    agent_id=agent_id,
+                    operation=operation,
+                )
+            )
+        except LockAcquireTimeoutError:
+            stack.close()
+            ownership = None
+        if ownership is None:
+            stack.close()
+            yield None
+            return
+        yield ownership
 
 
 class ChatRuntimeController(ChatSessionLifecycleMixin):
@@ -907,7 +946,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Take the execution fence without consuming its death evidence, so
         # dependency failures remain retryable. Recheck under the fence: a
         # replacement may have changed the holder since the first liveness read.
-        with try_exclusive_file_lock(path, preserve_holder=True) as ownership:
+        with _try_execution_file_lock(path, preserve_holder=True) as ownership:
             state, current = lock_holder_liveness(path)
             if (ownership is None or current != observed
                     or state not in {LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED}
@@ -1009,7 +1048,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # later dispatch of this same Turn a silent no-op.
         phase = "start"
         try:
-            with try_exclusive_file_lock(
+            with _try_execution_file_lock(
                 self.store.turn_execution_lock_path(session_id, turn_id),
                 agent_id="loopx-chat", operation="execute_chat_turn",
             ) as ownership:
@@ -1256,6 +1295,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     execution_dispatch="committed") is None:
                 return
             handoff_allowed: Callable[[], bool] | None = None
+            git_baseline: dict[str, Any] | None = None
             if instruction:
                 from ..managed_runtime import ManagedSessionTurn
                 response = ManagedSessionTurn(self).execute_instruction(
@@ -1363,6 +1403,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # Manager/native/external conversations have different execution
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
+                work_dir = getattr(adapter, "work_dir", None) or getattr(
+                    getattr(adapter, "session", None), "work_dir", None
+                )
+                if work_dir and os.environ.get("LOOPX_DISABLE_GIT_TURN_SNAPSHOT") != "1":
+                    try:
+                        from ..control_plane.effect_runtime import effect_runtime_result
+
+                        snap = effect_runtime_result("chat.turn.git_baseline", {"work_dir": str(work_dir)})
+                        git_baseline = snap.get("baseline") if isinstance(snap, dict) else None
+                    except Exception:  # noqa: BLE001 - git snapshot must fail open.
+                        git_baseline = None
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
                     from .attachments import local_goal_reply_route
                     if current_turn.get("uploads"):
@@ -1416,6 +1467,22 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             event_buffer.close()
             if execution_ended():
                 return
+            if git_baseline is not None:
+                try:
+                    from ..control_plane.effect_runtime import effect_runtime_result
+
+                    snap = effect_runtime_result("chat.turn.git_changes", {"baseline": git_baseline})
+                    git_changes = snap.get("git_changes") if isinstance(snap, dict) else None
+                    if isinstance(git_changes, dict) and git_changes:
+                        response = {**response, "git_changes": git_changes}
+                        self.store.append_event(
+                            session_id,
+                            turn_id,
+                            kind="git.changes",
+                            payload=git_changes,
+                        )
+                except Exception:  # noqa: BLE001 - git snapshot must fail open without breaking Turn completion.
+                    pass
             completed = utc_now()
             completed_turn = self.store.update_turn(
                 session_id,

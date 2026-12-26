@@ -1670,6 +1670,35 @@ def _selection_observation(
                 **_executor_window(session, turn))
 
 
+def superseded_stop(
+    execution: Mapping[str, Any], owner_wake: bool, index: ManagedHistory | None, stopped: Any,
+) -> bool:
+    """New input may reopen an ordinary stop, never an unresolved local effect or provider limit."""
+    hook = execution.get("turn_start_capability_hook_dispatch")
+    if (execution.get("status") != "stopped" or execution.get("result_kind") not in ("wait", "user_action_required")
+            or (isinstance(hook, Mapping) and hook.get("uncertain_local_effects") is True)
+            or _is_quota_exhausted_native(execution)):
+        return False
+    newer = getattr(index, "latest_stop_superseder", None)
+    return owner_wake or (newer is not None and (end := parse_timestamp(stopped)) is not None and end < newer)
+
+
+def selected_choice_attempt(
+    turn: Mapping[str, Any], execution: Mapping[str, Any], revisions: Mapping[str, str],
+) -> tuple[str, str, dict[str, str]] | None:
+    """Locate a selected revision. Admission still verifies ownership and receipts."""
+    choices = turn["loopx_request"].get("advancement_choices")
+    selection = execution.get("agent_selection")
+    if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        return None
+    tid = selection.get("todo_id")
+    if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
+            or not all(isinstance(item, str) for item in choices.values())):
+        return None
+    operation = advancement_operation(turn.get("client_turn_id"), choice_operation(choices))
+    return (tid, operation, choices) if operation else None
+
+
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
     revisions: Mapping[str, str], *, controller: Any = None, index: ManagedHistory | None = None,
@@ -1682,42 +1711,18 @@ def held_choice_ids(
     index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
     user_action_tids: set[str] = set()
-    for turn in index.earlier_choices(store, actor["session_id"], revisions, []):
+    for turn in index.earlier_choices(store, actor["session_id"], revisions):
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:
             continue
-        choices, selection = request.get("advancement_choices"), execution.get("agent_selection")
-        if not isinstance(choices, dict) or not isinstance(selection, Mapping):
+        selected = selected_choice_attempt(turn, execution, revisions)
+        if not selected:
             continue
-        tid = selection.get("todo_id")
-        if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
-                or not all(isinstance(item, str) for item in choices.values())):
-            continue
-        base = choice_operation(choices)
+        tid, operation, choices = selected
         owner = retained_choice_owner(store, session, actor, turn)
-        operation = advancement_operation(turn.get("client_turn_id"), base)
-        if not operation or not _owned_execution(owner, turn, operation, choices):
+        if not _owned_execution(owner, turn, operation, choices):
             continue
-        # An explicit owner wake or a newer committed autonomous replan / owner
-        # input in this session supersedes stale non-quota choice stops so
-        # canonical Quota remains the single authority for whether the Todo is
-        # still runnable.
-        hook_dispatch = execution.get("turn_start_capability_hook_dispatch")
-        uncertain_hook = isinstance(hook_dispatch, Mapping) and hook_dispatch.get("uncertain_local_effects") is True
-        if (
-            execution.get("status") == "stopped"
-            and execution.get("result_kind") in ("wait", "user_action_required")
-            and not _is_quota_exhausted_native(execution)
-            and (
-                owner_wake
-                or (
-                    not uncertain_hook
-                    and getattr(index, "latest_stop_superseder", None) is not None
-                    and (stopped_at := parse_timestamp(turn.get("completed_at"))) is not None
-                    and stopped_at < index.latest_stop_superseder
-                )
-            )
-        ):
+        if superseded_stop(execution, owner_wake, index, turn.get("completed_at")):
             continue
         if (controller is not None and _choice_needs_progress(execution)
                 and _indexed_progress(store, actor, tid, turn, None, controller, index, revision=choices[tid])):
