@@ -199,6 +199,7 @@ const restartPrior = {{
   first_event_at: "2026-12-25T06:22:43.200000Z",
   completed_at: "2026-12-25T08:17:58.000000Z",
   error_code: "server_restarted",
+  interrupt_requested: false,
   has_error: true,
   response: null,
 }};
@@ -229,39 +230,24 @@ const unresolvedInspection = {{
 const nowReady = Date.parse("2026-12-25T08:20:00.000Z");
 const nowEarly = Date.parse("2026-12-25T08:18:10.000Z");
 
-const restartReady = admitManagedSessionTurn({{
+const restart = (patch = {{}}) => admitManagedSessionTurn({{
   session, goal, goal_active: true, request, queued_turn_count: 0,
   continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: unresolvedInspection,
-    now_ms: nowReady,
+    quota_recovery: true, prior: restartPrior, journal: "present",
+    inspection: unresolvedInspection, now_ms: nowReady, ...patch,
   }},
 }});
-const restartEarly = admitManagedSessionTurn({{
-  session, goal, goal_active: true, request, queued_turn_count: 0,
-  continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: unresolvedInspection,
-    now_ms: nowEarly,
-  }},
-}});
-const restartUnsafeJournal = admitManagedSessionTurn({{
-  session, goal, goal_active: true, request, queued_turn_count: 0,
-  continuation_retry: {{
-    quota_recovery: true,
-    restart_recovery: true,
-    prior: restartPrior,
-    journal: "in_progress_unspent",
-    inspection: {{ ...unresolvedInspection, completed_phases: ["host_execute"] }},
-    now_ms: nowReady,
-  }},
-}});
+const restartReady = restart();
+const restartEarly = restart({{now_ms: nowEarly}});
+const unsafeRestarts = [
+  {{inspection: {{...unresolvedInspection, completed_phases: ["host_execute"]}}}},
+  {{inspection: {{...unresolvedInspection, owner_matches: false}}}},
+  {{inspection: {{...unresolvedInspection, turn_key_matches: false}}}},
+  {{inspection: {{...unresolvedInspection, goal_matches: false}}}},
+  {{inspection: null}},
+  {{journal: "absent"}},
+  {{prior: {{...restartPrior, interrupt_requested: true}}}},
+].map(restart);
 
 const prehostPrior = {{
   ...restartPrior,
@@ -386,7 +372,7 @@ const unspentWithoutPhaseRejected = recoverableProgress(session, request, actor,
 console.log(JSON.stringify({{
   restartReady,
   restartEarly,
-  restartUnsafeJournal,
+  unsafeRestarts,
   prehostReady,
   prehostRejectsQuota,
   noSpendCommittedOk,
@@ -397,7 +383,7 @@ console.log(JSON.stringify({{
     assert out["restartReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["restartEarly"]["retry_allowed"] is False
     assert isinstance(out["restartEarly"].get("next_eligible_at_ms"), int)
-    assert out["restartUnsafeJournal"] == {"retry_allowed": False}
+    assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 7
     assert out["prehostReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["prehostRejectsQuota"] == {"retry_allowed": False}
     assert out["noSpendCommittedOk"] == {}
@@ -1169,22 +1155,10 @@ def test_phase5b_closed_task_window_accepts_user_action_required_stop(monkeypatc
     assert called == [True]
 
 
-def test_phase5b_agy_oar_idle_timeout_and_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Managed agy-cli OAR enforces default idle timeout and rotates bloated or stream-stalled threads."""
+def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep rotation tied to transcript and terminal failure evidence."""
     from unittest.mock import Mock
-    from loopx.chat.oar_chat_adapter import (
-        DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS,
-        managed_oar_antigravity_idle_timeout_seconds,
-        should_rotate_bloated_agy_oar_thread as _should_rotate_bloated_agy_oar_thread,
-    )
-
-    monkeypatch.delenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", raising=False)
-    assert managed_oar_antigravity_idle_timeout_seconds(None) == DEFAULT_MANAGED_OAR_AGY_IDLE_TIMEOUT_SECONDS
-    assert managed_oar_antigravity_idle_timeout_seconds(90.0) == 90.0
-    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "0")
-    assert managed_oar_antigravity_idle_timeout_seconds(None) is None
-    monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", "180")
-    assert managed_oar_antigravity_idle_timeout_seconds(None) == 180.0
+    from loopx.chat.oar_chat_adapter import should_rotate_bloated_agy_oar_thread as _should_rotate_bloated_agy_oar_thread
 
     brain_root = tmp_path / "brain"
     tid = "thread-agy-001"
@@ -1194,32 +1168,40 @@ def test_phase5b_agy_oar_idle_timeout_and_bloat_thread_rotation(tmp_path: Path, 
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
 
     session = {"session_id": "s1", "managed_agent_id": "review-a", "agent_id": "agy-cli"}
-    healthy_store = Mock()
-    healthy_store.messages.return_value = []
+    healthy = Mock()
+    healthy.store.messages.return_value = []
 
     # Small healthy thread -> do NOT rotate.
     log_path.write_text('{"type":"PLANNER_RESPONSE"}\n', encoding="utf-8")
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="agy-cli", native_resume=tid) is False
 
     # Oversized thread (>= max_bytes) -> rotate immediately!
     log_path.write_text("x" * 1200, encoding="utf-8")
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is True
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="agy-cli", native_resume=tid) is True
     # Non-agy-cli or unmanaged session -> never rotate.
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="codex", native_resume=tid) is False
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session={"session_id": "s1"}, selected_agent="agy-cli", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="codex", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session={"session_id": "s1"}, selected_agent="agy-cli", native_resume=tid) is False
 
     # Small thread with stream idle timeout tail + prior no_typed_host_result -> rotate!
     log_path.write_text('{"error":"API error (attempt 8): request failed: stream idle timeout (5m0s): context deadline exceeded"}\n', encoding="utf-8")
-    assert _should_rotate_bloated_agy_oar_thread(healthy_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
-    failed_store = Mock()
-    failed_store.messages.return_value = [{"turn_id": "turn1"}]
-    failed_store.load_turn.return_value = {
-        "origin": "native_loopx",
+    assert _should_rotate_bloated_agy_oar_thread(healthy, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    failed = Mock()
+    failed.store.messages.return_value = [{"turn_id": "turn1"}]
+    failed.store.load_turn.return_value = {
+        "origin": "native_loopx", "session_id": "s1",
         "status": "completed",
         "response": {"message": "本轮等待后续执行条件。", "native_loopx": {"result_kind": "wait", "host_result": {"classification": "no_typed_host_result"}}},
     }
-    assert _should_rotate_bloated_agy_oar_thread(failed_store, session=session, selected_agent="agy-cli", native_resume=tid) is True
+    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid) is True
+
+    # A normal wait can have the very same saved copy as an untyped response.
+    turn = failed.store.load_turn.return_value
+    turn["response"]["native_loopx"] = {"result_kind": "wait", "receipt": {"result_kind": "wait"}}
+    log_path.write_text("x" * 400, encoding="utf-8")
+    assert not _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid)
+    turn["error_code"] = "executor_timeout"
+    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid)
 
     # Explicit disable via LOOPX_AGY_MAX_TRANSCRIPT_BYTES=0 -> never rotate.
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "0")
-    assert _should_rotate_bloated_agy_oar_thread(failed_store, session=session, selected_agent="agy-cli", native_resume=tid) is False
+    assert _should_rotate_bloated_agy_oar_thread(failed, session=session, selected_agent="agy-cli", native_resume=tid) is False
