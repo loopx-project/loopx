@@ -1074,13 +1074,14 @@ def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.Mo
     assert admit_retry(slot + ".precommit-retry", {}, {"pre_dispatch_recovery": True})["retry_operation"] == slot + ".quota-retry.1"
     assert admit_retry(slot + ".precommit-retry", {}, {"pre_dispatch_recovery": True, "journal": "zero_write"})["retry_allowed"] is False
 
-    # 2b. Zero-output status="interrupted" recovers via restart_recovery; non-zero delta_count fails closed.
-    assert admit_retry(
-        slot, {"status": "interrupted", "error_code": None, "upstream_turn_id": "u-1"}, {"restart_recovery": True}
-    )["retry_operation"] == slot + ".precommit-retry"
-    assert admit_retry(
-        slot, {"status": "interrupted", "error_code": None, "delta_count": 1}, {"restart_recovery": True}
-    )["retry_allowed"] is False
+    # 2b. Missing evidence or an explicit Stop cannot become restart authority.
+    silent = {"status": "interrupted", "error_code": None, "upstream_turn_id": "u-1"}
+    assert admit_retry(slot, silent, {})["retry_allowed"] is False
+    for intent in (True, None, 0, "false"):
+        assert admit_retry(slot, {**silent, "interrupt_requested": intent}, {})["retry_allowed"] is False
+    silent["interrupt_requested"] = False
+    assert admit_retry(slot, silent, {})["retry_operation"] == slot + ".precommit-retry"
+    assert admit_retry(slot, {**silent, "delta_count": 1}, {})["retry_allowed"] is False
 
     # 2c. lock_acquire_timeout with null effects and absent journal recovers via transient_prehost_recovery; state_written=True fails closed.
     lock_nl = {

@@ -758,22 +758,18 @@ def quota_recovery_probe(
         sid = actor["session_id"]
         if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
             return None
-        restart_interrupted = (
-            prior.get("response") is None
-            and prior.get("delta_count") == 0
-            and (
-                (prior.get("status") == "failed" and prior.get("error_code") == "server_restarted")
-                or (prior.get("status") == "interrupted" and prior.get("error_code") is None)
-            )
+        # Route possible interruptions to Core without inferring retry permission from silence.
+        restart_probe = prior.get("response") is None and prior.get("delta_count") == 0 and (
+            prior.get("status") == "interrupted" or prior.get("error_code") == "server_restarted"
         )
-        pre_dispatch = not restart_interrupted and _is_zero_effect_pre_dispatch_failed_turn(prior)
+        pre_dispatch = not restart_probe and _is_zero_effect_pre_dispatch_failed_turn(prior)
         native = completed_native_execution(prior)
         transient_prehost = bool(native and _is_prehost_zero_effect_native(prior, native))
         selection_quota = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
         selection_rejected = bool(choices and _selection_rejected_unbound_choice(operation, prior))
         if operation == slot and pre_dispatch:
             return None  # Initial preparation failures use the existing bounded retry.
-        if (not pre_dispatch and not restart_interrupted and not transient_prehost
+        if (not pre_dispatch and not restart_probe and not transient_prehost
                 and not selection_rejected and (not native or not _is_quota_exhausted_native(native))):
             return None
         request = service._request(sid, actor["agent_id"], operation, todo_id)
@@ -804,26 +800,22 @@ def quota_recovery_probe(
         native = native or {}
         key = native.get("resume_turn_key")
         inspection = None
-        if restart_interrupted:
-            found_key = find_loopx_turn_key_by_instance(
-                root,
-                goal_id=actor["goal_id"],
-                agent_id=actor["agent_id"],
-                turn_instance_id=request["turn_instance_id"],
+        if restart_probe:
+            events = service.store.recovery_events(
+                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
             )
-            if found_key is None:
-                journal = "absent"
-            else:
+            if not events or events[0].get("kind") != "turn.queued":
+                return None
+            found_key = find_loopx_turn_key_by_instance(
+                root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_instance_id=request["turn_instance_id"],
+            )
+            journal = "absent" if found_key is None else "present"
+            if found_key is not None:
                 try:
                     inspection = inspect_loopx_turn_journal(
                         root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=found_key,
                     )
                 except (OSError, ValueError, RuntimeError):
-                    return None
-                if (inspection.get("journal_status") == "in_progress"
-                        and inspection.get("completed_phases") == []):
-                    journal = "in_progress_unspent"
-                else:
                     return None
         else:
             journal = _inspect_turn_native_journals(
@@ -842,11 +834,13 @@ def quota_recovery_probe(
             elif journal != "absent":
                 return None
         projected = _retry_result(native, quota_worker=not (selection_only or transient_prehost))
-        if not (pre_dispatch or restart_interrupted or transient_prehost):
+        if not (pre_dispatch or restart_probe or transient_prehost):
             reset = _quota_reset_seconds(native)
             if reset is not None:
                 projected["quota_reset_seconds"] = reset
-        observed = _retry_observation(prior, None if (pre_dispatch or restart_interrupted) else projected)
+        observed = _retry_observation(prior, None if (pre_dispatch or restart_probe) else projected)
+        if restart_probe:
+            observed["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
         selection_facts = (
             {"selection_event": projected, "selection_quota_exhausted": True}
             if selection_quota
@@ -857,7 +851,6 @@ def quota_recovery_probe(
         candidate, due = _delayed_retry(
             service, request, slot, observed, journal, now_ms=time.time_ns() // 1_000_000,
             pre_dispatch_recovery=pre_dispatch,
-            restart_recovery=restart_interrupted,
             transient_prehost_recovery=transient_prehost,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
@@ -865,7 +858,7 @@ def quota_recovery_probe(
         )
         if due is not None:
             wait_reason = (
-                "server_restarted" if restart_interrupted
+                "server_restarted" if restart_probe
                 else "transient_prehost" if transient_prehost
                 else "pre_dispatch_recovery" if pre_dispatch
                 else "selection_rejected" if selection_rejected
