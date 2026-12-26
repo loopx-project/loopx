@@ -160,7 +160,21 @@ git status --short
 
 Expected: **six checks pass, exit status 0**. Confirm that the agent fixed
 `cart.py` rather than deleting checks, weakening expectations, or changing the
-shipping rules. A test that never ran is not a pass.
+shipping rules. Both `not prices` and `subtotal == 0` can pass all six checks.
+Try a cart containing one free item before you commit.
+
+```bash
+python3 -c "from runpy import run_path; total = run_path('cart.py')['total_with_shipping']; print(total([]), total([0]))"
+```
+
+Expect **`0 500`**. Only the empty cart skips shipping here. If you see
+`0 0`, check whether the repair tests the subtotal instead of the empty list.
+Ask the agent to correct that branch, then rerun all six checks and the
+example. Count only checks you actually ran.
+
+If you want to share how far you got, `loopx first-run-report` prints an
+optional public feedback link locally. It sends nothing. Review the form
+before submitting and leave out logs, paths, credentials, and private project details.
 
 Then commit only the intended repair files; normally that is `cart.py`:
 
