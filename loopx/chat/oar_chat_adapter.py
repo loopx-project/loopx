@@ -325,6 +325,7 @@ class OarChatAdapter:
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
     client_environment: Mapping[str, str] | None = field(default=None, repr=False)
+    session_env: Mapping[str, str] | None = field(default=None, repr=False)
     # A requested resume id alone does not attest the native thread on a new connection.
     confirmed_native_id: str | None = field(default=None, init=False, repr=False)
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
@@ -370,6 +371,7 @@ class OarChatAdapter:
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,
         client_environment: Mapping[str, str] | None = None,
+        session_env: Mapping[str, str] | None = None,
     ) -> "OarChatAdapter":
         resolved_bin: str | None = None
         if executable:
@@ -401,6 +403,7 @@ class OarChatAdapter:
             oar_client=oar_client,
             oar_scripted_turns=oar_scripted_turns,
             client_environment=dict(client_environment) if client_environment is not None else None,
+            session_env=dict(session_env) if session_env is not None else None,
         )
         # Open session eagerly so handshake metadata (real model/effort/native_id)
         # and availability errors surface cleanly at session start.
@@ -447,6 +450,8 @@ class OarChatAdapter:
                 open_params["resume"] = self.session_id
             if self.oar_scripted_turns is not None:
                 open_params["scriptedTurns"] = self.oar_scripted_turns
+            if self.session_env:
+                open_params["env"] = dict(self.session_env)
             try:
                 opened = client.open_session(open_params, client_environment=self.client_environment)
             except OarHostError as exc:

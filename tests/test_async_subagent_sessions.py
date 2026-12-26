@@ -953,12 +953,14 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     assert call["model"] == "gemini-pro"  # P1-1: requested model preserved for agy-cli
     assert call["permission_mode"] == "unrestricted_explicit"  # P1-2: inherited ceiling
     env = call["client_environment"]
+    sub_env = call["session_env"]
     assert env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
     assert env["LOOPX_PARENT_SESSION_ID"] == "child-cold-1"
-    assert env["LOOPX_SUBAGENT_TOKEN"] != "poisoned-parent-token"
+    assert "LOOPX_SUBAGENT_TOKEN" not in env
+    assert sub_env["LOOPX_SUBAGENT_TOKEN"] != "poisoned-parent-token"
     cap = verify_subagent_capability_token(
         store_root=store.root,
-        token=env["LOOPX_SUBAGENT_TOKEN"],
+        token=sub_env["LOOPX_SUBAGENT_TOKEN"],
         expected_parent_session_id="child-cold-1",
     )
     assert cap.scope == "session"
@@ -1092,10 +1094,12 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
             is_async_subagent=True,
         )
         unk_env = captured_oar_calls[-1]["client_environment"]
+        unk_sub_env = captured_oar_calls[-1]["session_env"]
         assert unk_env["HTTPS_PROXY"] == "http://proxy.internal:8080"
         assert unk_env["LOOPX_CHAT_URL"] == "http://127.0.0.1:19999"
         assert unk_env["LOOPX_PARENT_SESSION_ID"] == f"{unknown_agent}-session-1"
-        assert unk_env["LOOPX_SUBAGENT_TOKEN"] != "poisoned-parent-token"
+        assert "LOOPX_SUBAGENT_TOKEN" not in unk_env
+        assert unk_sub_env["LOOPX_SUBAGENT_TOKEN"] != "poisoned-parent-token"
         assert "OPENCODE_CUSTOM_FLAG" not in unk_env
         assert "OPENAI_API_KEY" not in unk_env
         assert "ANTHROPIC_API_KEY" not in unk_env
@@ -1106,22 +1110,34 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
         assert "LOOPX_WORKBENCH_SECRET" not in unk_env
         assert "LOOPX_SESSION_TOKEN" not in unk_env
 
-    # P0 #1: ambient LOOPX_SUBAGENT_TOKEN is stripped when environ=None / client_environment=None,
-    # while explicit per-session LOOPX_SUBAGENT_TOKEN is preserved end-to-end through OarSessionClient.open_session.
+    # Channel separation: _client_environment strips LOOPX_SUBAGENT_TOKEN unconditionally (even for non-None dicts);
+    # OarChatAdapter delivers Core's minted token strictly via open_params["env"].
     from loopx.hosts.oar_client import OarSessionClient, _client_environment as _oar_client_env
 
-    ambient_stripped = _oar_client_env()
-    assert "LOOPX_SUBAGENT_TOKEN" not in ambient_stripped
-    explicit_kept = _oar_client_env({"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "minted-tok"})
-    assert explicit_kept["LOOPX_SUBAGENT_TOKEN"] == "minted-tok"
+    assert "LOOPX_SUBAGENT_TOKEN" not in _oar_client_env()
+    assert "LOOPX_SUBAGENT_TOKEN" not in _oar_client_env({"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "stale-tok"})
+    assert "loopx_subagent_token" not in _oar_client_env({"PATH": "/bin", "loopx_subagent_token": "stale-lower"})
 
     captured_rpc_calls: list[tuple[str, dict[str, object]]] = []
     fake_client = object.__new__(OarSessionClient)
-    fake_client.call = lambda method, params, **_kw: (captured_rpc_calls.append((method, params)) or {"ok": True})  # type: ignore[method-assign]
-    fake_client.open_session({"runtime_id": "agy-cli"}, client_environment=None)
+    fake_client.call = lambda method, params, **_kw: (captured_rpc_calls.append((method, params)) or {"session_key": "sk-1"})  # type: ignore[method-assign]
+    fake_client.open_session(
+        {"runtime_id": "agy-cli"},
+        client_environment={"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "stale-client"},
+    )
     assert "LOOPX_SUBAGENT_TOKEN" not in captured_rpc_calls[-1][1]["clientEnvironment"]  # type: ignore[operator]
-    fake_client.open_session({"runtime_id": "agy-cli"}, client_environment={"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "minted-rpc"})
-    assert captured_rpc_calls[-1][1]["clientEnvironment"]["LOOPX_SUBAGENT_TOKEN"] == "minted-rpc"  # type: ignore[index]
+    fake_adapter = OarChatAdapter(
+        runtime_id="agy-cli",
+        display_name="AGY",
+        work_dir=tmp_path,
+        session_id="s-open-env",
+        oar_client=fake_client,
+        client_environment={"PATH": "/bin", "LOOPX_SUBAGENT_TOKEN": "stale-client"},
+        session_env={"LOOPX_SUBAGENT_TOKEN": "minted-via-open-params-env"},
+    )
+    fake_adapter._ensure_oar_session()
+    assert "LOOPX_SUBAGENT_TOKEN" not in captured_rpc_calls[-1][1]["clientEnvironment"]  # type: ignore[operator]
+    assert captured_rpc_calls[-1][1]["env"]["LOOPX_SUBAGENT_TOKEN"] == "minted-via-open-params-env"  # type: ignore[index]
 
     monkeypatch.setattr(
         controller,
@@ -1161,25 +1177,29 @@ def test_async_subagent_session_open_cold_start_model_env_and_security_regressio
     )
     assert resumed is False
     fresh_env = captured_oar_calls[-1]["client_environment"]
+    fresh_sub_env = captured_oar_calls[-1]["session_env"]
     assert fresh_env["LOOPX_PARENT_SESSION_ID"] == opened["session_id"]
+    assert "LOOPX_SUBAGENT_TOKEN" not in fresh_env
     fresh_cap = verify_subagent_capability_token(
         store_root=store.root,
-        token=fresh_env["LOOPX_SUBAGENT_TOKEN"],
+        token=fresh_sub_env["LOOPX_SUBAGENT_TOKEN"],
         expected_parent_session_id=opened["session_id"],
     )
     assert fresh_cap.scope == "session"
     assert fresh_cap.workspace_root == tmp_path.resolve()
 
-    # P2 #4: repr(OarChatAdapter) must never leak client_environment secrets.
+    # P2 #4: repr(OarChatAdapter) must never leak client_environment or session_env secrets.
     adapter_instance = OarChatAdapter(
         runtime_id="agy-cli",
         display_name="AGY",
         work_dir=tmp_path,
         session_id="s-repr",
-        client_environment={"LOOPX_SUBAGENT_TOKEN": "top-secret-repr-token"},
+        client_environment={"OPENAI_API_KEY": "top-secret-client-key"},
+        session_env={"LOOPX_SUBAGENT_TOKEN": "top-secret-repr-token"},
     )
     rendered = repr(adapter_instance)
     assert "top-secret-repr-token" not in rendered
+    assert "top-secret-client-key" not in rendered
     assert "LOOPX_SUBAGENT_TOKEN" not in rendered
     controller.close()
 

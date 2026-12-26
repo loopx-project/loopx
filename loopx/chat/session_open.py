@@ -726,9 +726,22 @@ class ChatSessionLifecycleMixin:
         session_id: str | None = None,
         is_async_subagent: bool = False,
     ) -> ChatRuntimeAdapter:
-        def _managed_client_env() -> dict[str, str] | None:
+        def _managed_subagent_env() -> dict[str, str] | None:
+            chat_url = getattr(self, "local_chat_url", None)
+            if not (isinstance(chat_url, str) and bool(chat_url.strip()) and bool(session_id)):
+                return None
             from .async_subagent import issue_subagent_capability_token
 
+            return {
+                "LOOPX_SUBAGENT_TOKEN": issue_subagent_capability_token(
+                    store_root=self.store.root,
+                    parent_session_id=str(session_id),
+                    goal_id=goal_id,
+                    workspace_root=work_dir,
+                ),
+            }
+
+        def _managed_client_env() -> dict[str, str] | None:
             chat_url = getattr(self, "local_chat_url", None)
             has_chat_context = isinstance(chat_url, str) and bool(chat_url.strip()) and bool(session_id)
             if not is_async_subagent:
@@ -737,15 +750,8 @@ class ChatSessionLifecycleMixin:
                 from ..hosts.oar_client import _client_environment as _base_oar_client_environment
 
                 env = _base_oar_client_environment()
-                env.pop("LOOPX_SUBAGENT_TOKEN", None)
                 env["LOOPX_CHAT_URL"] = chat_url.strip()
                 env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
-                env["LOOPX_SUBAGENT_TOKEN"] = issue_subagent_capability_token(
-                    store_root=self.store.root,
-                    parent_session_id=str(session_id),
-                    goal_id=goal_id,
-                    workspace_root=work_dir,
-                )
                 return env
             # For async subagent sessions only, OAR's `oarProcessEnvironment`
             # replaces `process.env` with `clientEnvironment`, so fail closed
@@ -786,12 +792,6 @@ class ChatSessionLifecycleMixin:
             if has_chat_context:
                 env["LOOPX_CHAT_URL"] = chat_url.strip()
                 env["LOOPX_PARENT_SESSION_ID"] = str(session_id)
-                env["LOOPX_SUBAGENT_TOKEN"] = issue_subagent_capability_token(
-                    store_root=self.store.root,
-                    parent_session_id=str(session_id),
-                    goal_id=goal_id,
-                    workspace_root=work_dir,
-                )
             return env
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
@@ -953,6 +953,7 @@ class ChatSessionLifecycleMixin:
                 reasoning_effort=oar_config.get("reasoning_effort"),
                 permission_mode=oar_permission_mode,
                 client_environment=_managed_client_env(),
+                session_env=_managed_subagent_env(),
             )
         raise ValueError(f"unknown Agent endpoint: {agent_id}")
 

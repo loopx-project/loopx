@@ -375,16 +375,15 @@ def _storage_path(override: Path | None, env_key: str) -> Path | None:
 def _client_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     # Each process-backed runtime belongs to the caller, independent of which
     # caller happened to start the shared daemon. Never lend host/hub authority.
-    # Strip ambient LOOPX_SUBAGENT_TOKEN when inheriting os.environ (environ is None);
-    # preserve it only when a caller explicitly supplies a per-session env dict.
-    strip_subagent_token = environ is None
+    # Unconditionally strip LOOPX_SUBAGENT_TOKEN (case-insensitive) from
+    # client_environment; Core injects per-session tokens via open_params["env"].
     source = os.environ if environ is None else environ
     return {
         key: value
         for key, value in source.items()
         if (upper := key.upper()) not in _PRIVATE_HOST_ENV_KEYS
         and not upper.startswith(_PRIVATE_HOST_ENV_PREFIXES)
-        and not (strip_subagent_token and upper == "LOOPX_SUBAGENT_TOKEN")
+        and upper != "LOOPX_SUBAGENT_TOKEN"
     }
 
 
@@ -398,11 +397,7 @@ def _daemon_environment(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Construct a sanitized base environment for the shared OAR Session Host daemon."""
-    env = {
-        key: value
-        for key, value in _client_environment(environ).items()
-        if key.upper() != "LOOPX_SUBAGENT_TOKEN"
-    }
+    env = _client_environment(environ)
     env["LOOPX_OAR_HOST_TOKEN"] = auth_nonce
     if idle_ms is not None:
         env["LOOPX_OAR_HOST_IDLE_MS"] = str(idle_ms)

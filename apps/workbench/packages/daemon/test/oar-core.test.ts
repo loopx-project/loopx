@@ -944,23 +944,35 @@ test('OarHostClient enforces pre-send MAX_REQUEST_BYTES, tears down on fatal req
   // 4. Case-insensitive secret env stripping (Windows / mixed-case process.env defense).
   const prevLower = process.env.loopx_workbench_hub_token;
   const prevMixed = process.env.Loopx_Oar_Quota_Bridge_Secret;
+  const prevSubTok = process.env.LOOPX_SUBAGENT_TOKEN;
+  const prevSubLower = process.env.loopx_subagent_token;
   process.env.loopx_workbench_hub_token = 'secret-lower';
   process.env.Loopx_Oar_Quota_Bridge_Secret = 'secret-bridge';
+  process.env.LOOPX_SUBAGENT_TOKEN = 'secret-subagent-upper';
+  process.env.loopx_subagent_token = 'secret-subagent-lower';
   try {
     const env = sessionEnvironment({
       SAFE_KEY: 'ok',
       Loochat_Hub_Token: 'secret-extra',
       loopx_oar_host_token: 'secret-host',
+      Loopx_Subagent_Token: 'secret-subagent-mixed',
     });
     assert.equal(env.SAFE_KEY, 'ok');
     assert.equal(env.loopx_workbench_hub_token, undefined);
     assert.equal(env.Loopx_Oar_Quota_Bridge_Secret, undefined);
     assert.equal(env.Loochat_Hub_Token, undefined);
     assert.equal(env.loopx_oar_host_token, undefined);
+    assert.equal(env.LOOPX_SUBAGENT_TOKEN, undefined);
+    assert.equal(env.loopx_subagent_token, undefined);
+    assert.equal(env.Loopx_Subagent_Token, undefined);
   } finally {
     if (prevLower === undefined) delete process.env.loopx_workbench_hub_token;
     else process.env.loopx_workbench_hub_token = prevLower;
     if (prevMixed === undefined) delete process.env.Loopx_Oar_Quota_Bridge_Secret;
     else process.env.Loopx_Oar_Quota_Bridge_Secret = prevMixed;
+    if (prevSubTok === undefined) delete process.env.LOOPX_SUBAGENT_TOKEN;
+    else process.env.LOOPX_SUBAGENT_TOKEN = prevSubTok;
+    if (prevSubLower === undefined) delete process.env.loopx_subagent_token;
+    else process.env.loopx_subagent_token = prevSubLower;
   }
 });

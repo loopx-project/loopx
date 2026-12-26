@@ -529,7 +529,7 @@ def _latest_turn_for_session(store: Any, session: Mapping[str, Any]) -> dict[str
     if not turns_dir.is_dir():
         return None
     best: dict[str, Any] | None = None
-    best_key = ""
+    best_key: tuple[int, Any, str] | None = None
     for path in turns_dir.glob("*.json"):
         try:
             turn = store.load_turn(session_id, path.stem)
@@ -537,8 +537,15 @@ def _latest_turn_for_session(store: Any, session: Mapping[str, Any]) -> dict[str
             continue
         if not isinstance(turn, dict):
             continue
-        key = str(turn.get("last_activity_at") or turn.get("completed_at") or turn.get("created_at") or "")
-        if best is None or key >= best_key:
+        raw_ts = ""
+        for field in ("last_activity_at", "completed_at", "created_at"):
+            val = turn.get(field)
+            if isinstance(val, str) and val.strip():
+                raw_ts = val.strip()
+                break
+        c_key = chronology_key(raw_ts)
+        key = (c_key[0], c_key[1], str(turn.get("turn_id") or path.stem))
+        if best is None or best_key is None or key >= best_key:
             best = turn
             best_key = key
     return best

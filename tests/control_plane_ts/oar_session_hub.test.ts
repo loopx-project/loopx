@@ -2875,3 +2875,101 @@ test("OarSessionHub passes native maxTokens to dsh and maps maxTokens refusal to
     await errorHub.disposeAll();
   }
 });
+
+test("channel separation isolates LOOPX_SUBAGENT_TOKEN across workbenchEnvironment, clientEnvironment, explicit Core env, and probeOarRuntime", async (t) => {
+  const { probeOarRuntime } = await import("../../loopx/control_plane/oar/runtime_loader.ts");
+  const prevUpper = process.env.LOOPX_SUBAGENT_TOKEN;
+  const prevLower = process.env.loopx_subagent_token;
+  process.env.LOOPX_SUBAGENT_TOKEN = "ambient-proc-token";
+  process.env.loopx_subagent_token = "ambient-lower-token";
+  t.after(() => {
+    if (prevUpper === undefined) delete process.env.LOOPX_SUBAGENT_TOKEN;
+    else process.env.LOOPX_SUBAGENT_TOKEN = prevUpper;
+    if (prevLower === undefined) delete process.env.loopx_subagent_token;
+    else process.env.loopx_subagent_token = prevLower;
+  });
+
+  // 1) probeOarRuntime without clientEnvironment must mask ambient LOOPX_SUBAGENT_TOKEN (and case variants).
+  let probeEnvSeen: Record<string, string | null> | undefined;
+  const probed = await probeOarRuntime(
+    {
+      id: "codex",
+      execution: "process",
+      installation: async (probeOpts?: { readonly env?: Record<string, string | null> }) => {
+        probeEnvSeen = probeOpts?.env;
+        return { kind: "available", via: "executable", version: "1.0.0", command: process.execPath };
+      },
+    } as never,
+    { executablePath: process.execPath },
+  );
+  assert.equal(probed.probe.runtime_id, "codex");
+  assert.equal(probeEnvSeen?.LOOPX_SUBAGENT_TOKEN, null);
+  assert.equal(probeEnvSeen?.loopx_subagent_token, null);
+
+  const capturedEnvs: Array<Record<string, string | null> | undefined> = [];
+  const makeFakeSession = (id: string) => ({
+    id,
+    placement: { kind: "isolated" },
+    capabilities: { queue: { durable: false }, attribution: "opaque" },
+    model: () => ({ seq: 0, value: "m1" }),
+    effort: () => ({ seq: 0, value: null }),
+    serviceTier: () => ({ seq: 0, value: null }),
+    status: () => ({ seq: 0, value: { kind: "idle" } }),
+    usage: () => ({ seq: 0, value: { total: null } }),
+    contextUsage: () => ({ seq: 0, value: null }),
+    graph: () => ({ root: id, nodes: [] }),
+    records: () => [],
+    rawEvents: () => () => {},
+    dispose: async () => {},
+  });
+  const fakeRuntime = {
+    id: "codex",
+    execution: "process",
+    installation: async () => ({ kind: "available", via: "executable", version: "1.0.0", command: process.execPath }),
+    session: async (_inst: unknown, opts: { readonly env?: Record<string, string | null> }) => {
+      capturedEnvs.push(opts.env);
+      return makeFakeSession(`s-${capturedEnvs.length}`);
+    },
+  };
+  const hub = new OarSessionHub({ runtimeResolver: async () => fakeRuntime as never });
+  const cwd = await mkdtemp(path.join(tmpdir(), "oar-subagent-chan-"));
+  t.after(async () => {
+    await hub.disposeAll();
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  // 2) workbenchEnvironment: true with env.LOOPX_SUBAGENT_TOKEN -> stripped!
+  await hub.openSession({
+    sessionKey: "wb-env-strip",
+    runtimeId: "codex",
+    cwd,
+    permissionMode: "read_only",
+    workbenchEnvironment: true,
+    env: { PATH: process.env.PATH ?? "/usr/bin", LOOPX_SUBAGENT_TOKEN: "wb-leaked", loopx_subagent_token: "wb-lower" },
+  });
+  assert.equal(capturedEnvs[0]?.LOOPX_SUBAGENT_TOKEN, null);
+  assert.equal(capturedEnvs[0]?.loopx_subagent_token, null);
+
+  // 3) ambient clientEnvironment.LOOPX_SUBAGENT_TOKEN (no params.env) -> stripped!
+  await hub.openSession({
+    sessionKey: "client-env-strip",
+    runtimeId: "codex",
+    cwd,
+    permissionMode: "read_only",
+    clientEnvironment: { PATH: process.env.PATH ?? "/usr/bin", LOOPX_SUBAGENT_TOKEN: "client-leaked" },
+  });
+  assert.equal(capturedEnvs[1]?.LOOPX_SUBAGENT_TOKEN, null);
+  assert.equal(capturedEnvs[1]?.loopx_subagent_token, null);
+
+  // 4) !workbenchEnvironment with explicit params.env.LOOPX_SUBAGENT_TOKEN -> preserved (case variant nulled)!
+  await hub.openSession({
+    sessionKey: "core-env-minted",
+    runtimeId: "codex",
+    cwd,
+    permissionMode: "read_only",
+    clientEnvironment: { PATH: process.env.PATH ?? "/usr/bin", LOOPX_SUBAGENT_TOKEN: "client-ignored" },
+    env: { LOOPX_SUBAGENT_TOKEN: "core-minted-tok", loopx_subagent_token: "case-bad" },
+  });
+  assert.equal(capturedEnvs[2]?.LOOPX_SUBAGENT_TOKEN, "core-minted-tok");
+  assert.equal(capturedEnvs[2]?.loopx_subagent_token, null);
+});

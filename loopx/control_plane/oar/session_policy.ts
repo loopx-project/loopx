@@ -22,7 +22,7 @@ import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
 import { ModelConfirmationError, type McpServer, type Session, type SessionFork, type SessionOptions } from "@botiverse/oar";
 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { isStrippedOarSecretKey } from "./runtime_loader.ts";
+import { isStrippedOarSecretKey, subagentTokenDenyOverlay } from "./runtime_loader.ts";
 
 // OAR rejects a model setter when ACP returns no selectors, even if the
 // original thread can report its current settings. Only this pre-prompt
@@ -412,20 +412,9 @@ function maskSecretEnvKeys(env: Record<string, string | null>): void {
       env[key] = null;
     }
   }
-  const hasExplicitSubagentToken =
+  const preserveCanonical =
     typeof env.LOOPX_SUBAGENT_TOKEN === "string" && env.LOOPX_SUBAGENT_TOKEN.trim().length > 0;
-  if (!hasExplicitSubagentToken) {
-    for (const key of Object.keys(env)) {
-      if (key.toUpperCase() === "LOOPX_SUBAGENT_TOKEN") {
-        env[key] = null;
-      }
-    }
-    for (const key of Object.keys(process.env)) {
-      if (key.toUpperCase() === "LOOPX_SUBAGENT_TOKEN") {
-        env[key] = null;
-      }
-    }
-  }
+  Object.assign(env, subagentTokenDenyOverlay([env], { preserveCanonical }));
 }
 
 function rejectPermissionOverrides(runtimeId: string, args: readonly string[]): void {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -640,66 +640,98 @@ test("chat store isolates async_subagent creation, strips public projection, and
     assert.equal(typeof afterMeta.settled_callback_watermark, "string");
     assert.ok((afterMeta.settled_callback_watermark as string).includes("|"));
 
-    // P1 #3: mixed ISO-8601 precision compares chronologically (..00.999Z > ..00Z),
-    // and empty-timestamp turns never advance the watermark.
-    const lateTurnRes = await transactChatStore({
-      op: "queue.create",
-      runtime_root: root,
-      session_id: "child-ok",
-      client_turn_id: "ct-mixed-1",
-      message: "whole sec",
-      origin: "subagent_spawn",
-    });
-    const wholeId = (lateTurnRes.turn as JsonObject).turn_id as string;
-    await transactChatStore({
-      op: "turn.update",
-      runtime_root: root,
-      session_id: "child-ok",
-      turn_id: wholeId,
-      expected_statuses: ["queued"],
-      changes: { status: "completed", completed_at: "2026-12-26T10:00:00Z" },
-    });
-    const msTurnRes = await transactChatStore({
-      op: "queue.create",
-      runtime_root: root,
-      session_id: "child-ok",
-      client_turn_id: "ct-mixed-2",
-      message: "ms sec",
-      origin: "subagent_spawn",
-    });
-    const msId = (msTurnRes.turn as JsonObject).turn_id as string;
-    await transactChatStore({
-      op: "turn.update",
-      runtime_root: root,
-      session_id: "child-ok",
-      turn_id: msId,
-      expected_statuses: ["queued"],
-      changes: { status: "completed", completed_at: "2026-12-26T10:00:00.999Z" },
-    });
-    // Settle earlier whole-second turn -> watermark advances cleanly.
-    const u1 = await transactChatStore({
-      op: "session.update_async_subagent_callback",
-      runtime_root: root,
-      session_id: "child-ok",
-      expected_callback_state: "delivered",
-      expected_callback_revision: currentRev,
-      add_settled_turn_id: wholeId,
-      changes: {},
-    });
-    currentRev = ((u1.session as JsonObject).async_subagent as JsonObject).callback_revision as number;
-    // Settle later ms turn -> watermark advances to >= 2026-12-26T10:00:00.999Z when evicted (never stuck on ..00Z).
-    const u2 = await transactChatStore({
-      op: "session.update_async_subagent_callback",
-      runtime_root: root,
-      session_id: "child-ok",
-      expected_callback_state: "delivered",
-      expected_callback_revision: currentRev,
-      add_settled_turn_id: msId,
-      changes: {},
-    });
-    const afterMixedMeta = (u2.session as JsonObject).async_subagent as JsonObject;
-    assert.equal((afterMixedMeta.settled_callback_turn_ids as string[]).length, 64);
-    assert.ok(typeof afterMixedMeta.settled_callback_watermark === "string");
+    // P1 #3: actually evict mixed ISO-8601 precision turns (..00Z then ..00.999Z),
+    // verify empty-timestamp turn never advances watermark, and verify earlier unsettled turn blocks advance.
+    const wmRoot = await mkdtemp(join(tmpdir(), "loopx-subagent-wm-"));
+    try {
+      const wmCreated = await transactChatStore({
+        op: "session.create_async_subagent",
+        runtime_root: wmRoot,
+        session_id: "child-wm",
+        goal_id: "g-1",
+        agent_id: "codex",
+        adapter_kind: "codex_app_server",
+        upstream_thread_id: "t-wm",
+        channel_id: "subagent.child-wm",
+        async_subagent: meta,
+      });
+      let wmRev = ((wmCreated.session as JsonObject).async_subagent as JsonObject).callback_revision as number;
+      const wmTurn = async (cid: string, completedAt: string, clearAllTs = false): Promise<string> => {
+        const cr = await transactChatStore({
+          op: "queue.create",
+          runtime_root: wmRoot,
+          session_id: "child-wm",
+          client_turn_id: cid,
+          message: cid,
+          origin: "subagent_spawn",
+        });
+        const tid = (cr.turn as JsonObject).turn_id as string;
+        await transactChatStore({
+          op: "turn.update",
+          runtime_root: wmRoot,
+          session_id: "child-wm",
+          turn_id: tid,
+          expected_statuses: ["queued"],
+          changes: {
+            status: "completed",
+            completed_at: completedAt,
+          },
+        });
+        if (clearAllTs) {
+          const tPath = join(wmRoot, "chat", "sessions", "child-wm", "turns", `${tid}.json`);
+          const doc = JSON.parse(await readFile(tPath, "utf8")) as JsonObject;
+          doc.completed_at = "";
+          doc.last_activity_at = "";
+          doc.created_at = "";
+          await writeFile(tPath, JSON.stringify(doc), "utf8");
+        }
+        return tid;
+      };
+      const wmSettle = async (tid: string): Promise<JsonObject> => {
+        const res = await transactChatStore({
+          op: "session.update_async_subagent_callback",
+          runtime_root: wmRoot,
+          session_id: "child-wm",
+          expected_callback_state: "pending",
+          expected_callback_revision: wmRev,
+          add_settled_turn_id: tid,
+          changes: {},
+        });
+        const metaOut = (res.session as JsonObject).async_subagent as JsonObject;
+        wmRev = metaOut.callback_revision as number;
+        return metaOut;
+      };
+
+      // (a) Empty-timestamp turn evicted first must NOT set watermark.
+      const emptyTsId = await wmTurn("wm-empty", "", true);
+      await wmSettle(emptyTsId);
+      // (b) Whole-second turn evicted second sets watermark to ..00Z.
+      const wholeId = await wmTurn("wm-whole", "2026-12-26T10:00:00Z");
+      await wmSettle(wholeId);
+      // (c) Millisecond turn evicted third MUST advance watermark to ..00.999Z (lexically < ..00Z!).
+      const msId = await wmTurn("wm-ms", "2026-12-26T10:00:00.999Z");
+      await wmSettle(msId);
+      // (d) Unsettled turn earlier than a later turn blocks watermark from jumping past it.
+      await wmTurn("wm-unsettled-early", "2026-12-26T10:00:01.000Z");
+      const laterId = await wmTurn("wm-later", "2026-12-26T10:00:02.000Z");
+      await wmSettle(laterId);
+
+      // Push 64 filler turns (total settled = 68 -> evicts emptyTs, whole, ms, later).
+      let lastWmMeta: JsonObject = {};
+      for (let i = 0; i < 64; i++) {
+        const fid = await wmTurn(
+          `wm-fill-${i}`,
+          `2026-12-26T10:01:${String(i % 60).padStart(2, "0")}.${String(i).padStart(3, "0")}Z`,
+        );
+        lastWmMeta = await wmSettle(fid);
+      }
+      assert.equal((lastWmMeta.settled_callback_turn_ids as string[]).length, 64);
+      // Watermark MUST equal ..00.999Z|<msId>: advanced past ..00Z, NOT set by emptyTs,
+      // and NOT jumped past the unsettled turn at 10:00:01.000Z!
+      assert.equal(lastWmMeta.settled_callback_watermark, `2026-12-26T10:00:00.999Z|${msId}`);
+    } finally {
+      await rm(wmRoot, { recursive: true, force: true });
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

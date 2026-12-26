@@ -408,29 +408,41 @@ export function oarSecretDenyOverlay(
   return denied;
 }
 
+/** Build a deny-overlay masking ambient LOOPX_SUBAGENT_TOKEN and all case variants (optionally preserving exact canonical key). */
+export function subagentTokenDenyOverlay(
+  sources: readonly (Readonly<Record<string, string | null | undefined>> | undefined)[],
+  options: { readonly preserveCanonical?: boolean } = {},
+): Record<string, null> {
+  const denied: Record<string, null> = {};
+  if (!options.preserveCanonical) {
+    denied.LOOPX_SUBAGENT_TOKEN = null;
+  }
+  for (const source of [process.env, ...sources]) {
+    if (!source) continue;
+    for (const key of Object.keys(source)) {
+      if (
+        key.toUpperCase() === "LOOPX_SUBAGENT_TOKEN" &&
+        !(options.preserveCanonical && key === "LOOPX_SUBAGENT_TOKEN")
+      ) {
+        denied[key] = null;
+      }
+    }
+  }
+  return denied;
+}
+
 /** OAR overlays child environments on the host. Mask keys missing from the caller's snapshot and strip ambient LOOPX_SUBAGENT_TOKEN unless explicitly provided in overrides. */
 export function oarProcessEnvironment(snapshot: OarEnvironment, overrides?: OarEnvironment): OarEnvironment {
-  const hasExplicitSubagentToken = Boolean(
+  const preserveCanonical = Boolean(
     overrides &&
       typeof overrides.LOOPX_SUBAGENT_TOKEN === "string" &&
       overrides.LOOPX_SUBAGENT_TOKEN.trim().length > 0,
   );
-  const subagentOverlay: Record<string, null> = {};
-  if (!hasExplicitSubagentToken) {
-    for (const source of [process.env, snapshot, overrides]) {
-      if (!source) continue;
-      for (const key of Object.keys(source)) {
-        if (key.toUpperCase() === "LOOPX_SUBAGENT_TOKEN") {
-          subagentOverlay[key] = null;
-        }
-      }
-    }
-  }
   return {
     ...Object.fromEntries(Object.keys(process.env).map((key) => [key, null])),
     ...snapshot,
     ...overrides,
-    ...subagentOverlay,
+    ...subagentTokenDenyOverlay([snapshot, overrides], { preserveCanonical }),
     ...oarSecretDenyOverlay(snapshot, overrides),
   };
 }
@@ -568,7 +580,7 @@ export async function probeOarRuntime(
   const env = runtime.execution === "process"
     ? options.clientEnvironment
       ? oarProcessEnvironment(options.clientEnvironment)
-      : oarSecretDenyOverlay()
+      : { ...oarSecretDenyOverlay(), ...subagentTokenDenyOverlay([]) }
     : undefined;
   const inst = await resolveRuntimeInstallation(runtime, options.executablePath, env);
 
