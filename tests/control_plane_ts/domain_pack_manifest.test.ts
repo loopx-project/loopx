@@ -719,6 +719,29 @@ test("builtin_capabilities validation and CapabilityRegistry qualification enfor
     leakedReg.violations.some((v) => v.code === "private_local_path_leaked"),
   );
 
+  // Under BYOC zero-egress, omitting requires_network on a registered built-in
+  // capability observation must fail closed rather than assuming offline safety.
+  const unattestedNetwork = qualifyDomainPackExecution({
+    manifest: withBuiltins.manifest,
+    env: { LOOPX_BYOC_ZERO_EGRESS: "1" },
+    byoc_guard: readyGuard,
+    registered_capabilities: [
+      {
+        capability_id: "change-quality-qualification",
+        origin: "builtin",
+        installed: true,
+        enabled: true,
+        ready: true,
+      },
+    ],
+  });
+  assert.equal(unattestedNetwork.qualified, false);
+  assert.ok(
+    unattestedNetwork.violations.some(
+      (v) => v.code === "byoc_zero_egress_builtin_capability_network_unattested",
+    ),
+  );
+
   const badManifestBuiltins = validateDomainPackManifest(
     makeValidManifest({
       builtin_capabilities: [

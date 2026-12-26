@@ -317,10 +317,51 @@ def test_builtin_capabilities_live_registry_qualification_and_zero_egress_enforc
     assert "byoc_zero_egress_builtin_capability_requires_network" in codes
     assert "missing_builtin_capability" in codes
 
+    # Unattested requires_network must fail closed under BYOC zero-egress.
+    unattested_obs = [
+        {
+            "capability_id": "change-quality-qualification",
+            "origin": "builtin",
+            "installed": True,
+            "enabled": True,
+            "ready": True,
+        }
+    ]
+    unattested_receipt = adapter.qualify_domain_pack_execution(
+        _sample_manifest(
+            builtin_capabilities=[
+                {"capability_id": "change-quality-qualification", "required": True},
+            ]
+        ),
+        env={"LOOPX_BYOC_ZERO_EGRESS": "1"},
+        byoc_guard={
+            "ready": True,
+            "reason": "loopback_only",
+            "telemetry_suppressed": True,
+        },
+        mounted_verify_tree_packs=[],
+        available_capabilities=["sample.operator.run"],
+        registered_capabilities=unattested_obs,
+    )
+    assert unattested_receipt["qualified"] is False
+    assert any(
+        v["code"] == "byoc_zero_egress_builtin_capability_network_unattested"
+        for v in unattested_receipt["violations"]
+    )
+
 
 def test_reserved_core_cli_commands_cover_live_core_cli_surface() -> None:
+    import argparse
+    from loopx.cli import build_parser
+
     cmd_re = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
     core_commands: set[str] = set()
+    parser = build_parser()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name in action.choices.keys():
+                if isinstance(name, str) and cmd_re.fullmatch(name):
+                    core_commands.add(name)
     for attr in (
         "_REGISTRY_OPTIONAL_COMMANDS",
         "_STATUS_COMMANDS",
