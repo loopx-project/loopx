@@ -1648,12 +1648,13 @@ class ChatSessionLifecycleMixin:
                 adapter = start_adapter(None if oar_bloat_rotated else native_resume)
             except Exception as exc:
                 is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
+                resume_host = _oar_host_failure(exc)
 
                 def unprompted() -> bool:
                     return _can_recover_empty_oar_resume(
                         self, session, selected_agent=str(selected_agent), native_resume=native_resume,
                         accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
-                        host=_oar_host_failure(exc), work_dir=work_dir,
+                        host=resume_host, work_dir=work_dir,
                     )
 
                 recovered_empty_oar_resume = is_resume_cwd and unprompted()
