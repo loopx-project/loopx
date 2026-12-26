@@ -282,8 +282,8 @@
   margin-inline-start: 4px; padding: 2px 7px; border-radius: var(--radius-sm); font-size: 12px; font-weight: 550;
   color: var(--gs-ink-2); background: color-mix(in srgb, currentColor 9%, transparent);
 }
-.gs-metric-delta[data-improved=true] { color: var(--goal-green); }
-.gs-metric-delta[data-improved=false] { color: var(--goal-amber); }
+.gs-metric-delta[data-improved=true] { color: var(--gs-good-ink); }
+.gs-metric-delta[data-improved=false] { color: var(--gs-serious-ink); }
 .gs-metric-target > span:first-child:not(.gs-verdict) { margin-inline-end: 14px; }
 .gs-metric-foot:empty { display: none; }
 .gs-metric-target { display: flex; flex-wrap: wrap; align-items: center; margin-block-start: 6px; color: var(--gs-ink-2); font-size: 12.5px; }
@@ -291,13 +291,19 @@
 .gs-metric-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin-block-start: 8px; }
 .gs-metric-last { color: var(--gs-ink-2); font-size: 12.5px; }
 .gs-metric-foot .gs-meta { margin: 0; margin-inline-start: auto; }
-.gs-spark { display: block; overflow: visible; }
+.gs-spark { display: block; overflow: visible; color: var(--gs-ink-2); }
+.gs-spark[data-tone='positive'] { color: var(--positive); }
+.gs-spark[data-tone='warn'] { color: var(--warn); }
+.gs-spark[data-tone='danger'] { color: var(--danger); }
 
-/* TrendChart: one line, a dashed target, hairline grid. Text in text colours, never in the series colour. */
+/* TrendChart: monochrome by default, semantic only on clear verdict or regression. */
 .gs-chart-card .gs-title { margin-block-end: 4px; }
 .gs-chart { position: relative; margin-block-start: 8px; max-width: 100%; border-radius: var(--radius-sm); cursor: crosshair; }
 .gs-chart:focus-visible { outline: 2px solid color-mix(in srgb, var(--text) 30%, transparent); outline-offset: 3px; }
-.gs-chart-svg { display: block; max-width: 100%; color: var(--goal-violet); }
+.gs-chart-svg { display: block; max-width: 100%; color: var(--gs-ink); }
+.gs-chart-svg[data-tone='positive'] { color: var(--positive); }
+.gs-chart-svg[data-tone='warn'] { color: var(--warn); }
+.gs-chart-svg[data-tone='danger'] { color: var(--danger); }
 .gs-chart-grid { stroke: var(--gs-line); stroke-width: 1; }
 .gs-chart-tick { fill: var(--gs-ink-2); font-family: var(--font); font-size: 12px; font-variant-numeric: tabular-nums; }
 .gs-chart-target { stroke: var(--gs-ink-2); stroke-width: 1; stroke-dasharray: 4 4; }
@@ -365,8 +371,27 @@
 }
 .gs-visual-image { display: block; width: 100%; height: auto; border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--picture-bg); }
 
-/* DiffPreview: a bounded diff that scrolls sideways rather than widening the page. */
-.gs-pr-branch { padding: 2px 6px; }
+/* DiffPreview: multi-agent independent worktree telemetry + bounded diff that scrolls sideways rather than widening the page. */
+.gs-diff { display: flex; flex-direction: column; gap: 12px; }
+.gs-worktrees { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+@container gs (min-width: 561px) { .gs-worktrees > .gs-card-head > .gs-meta { margin-inline-start: auto; } }
+.gs-worktree-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+.gs-worktree-row { display: flex; flex-direction: column; gap: 4px; padding-block: 10px; border-top: 1px solid var(--gs-line); min-width: 0; }
+.gs-worktree-row:first-child { padding-block-start: 4px; border-top: 0; }
+.gs-worktree-row:last-child { padding-block-end: 2px; }
+.gs-worktree-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.gs-worktree-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.gs-worktree-meta .gs-meta { margin: 0; }
+.gs-worktree-slug {
+  padding: 1px 6px; border: 1px solid var(--gs-line); border-radius: var(--radius-xs);
+  background: var(--gs-well); color: var(--gs-ink-2); font-family: var(--mono); font-size: 11.5px;
+  max-width: 100%; overflow-wrap: anywhere;
+}
+.gs-worktree-note { color: var(--gs-ink-2); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.gs-worktree-note[data-tone='danger'] { color: var(--gs-serious-ink); }
+.gs-pr-block { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.gs-pr-divided { padding-block-start: 12px; border-top: 1px solid var(--gs-line); }
+.gs-pr-branch { padding: 2px 6px; max-width: 100%; overflow-wrap: anywhere; }
 .gs-diff-lines {
   margin: 0; padding-block: 6px; list-style: none; overflow-x: auto;
   border: 1px solid var(--gs-line); border-radius: var(--radius-sm); background: var(--code-bg);
@@ -1028,7 +1053,7 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-focus h2 { font-size: 19px; letter-spacing: -.5px; margin: 6px 0; line-height: 1.45; }
 .gs-kpi { color: var(--goal-body); font-size: 13.5px; min-height: 23px; }
 .gs-kpi .gs-spark { width: 58px; height: 21px; }
-.gs-kpi path { stroke: var(--goal-teal); stroke-width: 2.4; }
+.gs-kpi .gs-spark path { stroke-width: 2.2; }
 .gs-continue {
   width: 100%; min-height: 45px; border-radius: 12px; font-size: 14px; font-weight: 550;
   gap: 10px; margin-top: 14px; color: var(--gs-panel); background: var(--gs-ink);

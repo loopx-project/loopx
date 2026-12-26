@@ -9,7 +9,7 @@ import { Api, ApiError } from '../src/api';
 import type { ReactTestInstance } from 'react-test-renderer';
 import {
   A2UI_CATALOG_ID, A2UI_VERSION, CATALOG_SPEC, GOAL_SURFACE_MODE_KEY, GOAL_SURFACE_STAGES, MAX_SURFACE_COMPONENTS,
-  bind, catalogDescription, catalogRoleLabel, describeSurfaceAction, describeSurfaceIssue, historyTailState, localizeSynthesizedText, measuredSamples, metricReadingState,
+  bind, catalogDescription, catalogRoleLabel, classifyWorktreeTask, computeChartScale, describeSurfaceAction, describeSurfaceIssue, formatMetricDelta, historyTailState, localizeSynthesizedText, measuredSamples, metricReadingState, metricTrendTone,
   nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceChangedEvent, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
   resolveJsonPointer, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel, writeGoalSurfaceMode,
   type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDocument,
@@ -2088,6 +2088,169 @@ test('briefing takes precedence over exploration, rebinds live counts and only d
   assert.equal(says(canvas().findByProps({ className: 'gs-metric-num' })), '9');
   assert.equal(canvas().findAllByProps({ className: 'gs-track-discuss' }).length, 0);
   assert.doesNotMatch(says(canvas()), /Discuss rollout/);
+});
+
+test('Slice 2: Build DiffPreview renders honest multi-agent worktrees and test statuses without faking running', async tc => {
+  tc.after(unmountAll);
+  setLocale('zh');
+  // parseStitchLoop only keeps testStatus=running while cycle.stage === 'building'
+  const buildingLoop = parseStitchLoop({
+    id: 'l-1', goalId: 'g-1', template: 'security', autonomyMode: 'pr', state: 'optimizing',
+    cycle: {
+      id: 'c-1', stage: 'building',
+      build: { sandboxKey: 'wt-builder-1', agent: 'codex', branch: 'codex/fix-tls', files: [{ additions: 4, deletions: 1 }], testStatus: 'running', testReport: 'Running vitest' },
+    },
+  });
+  assert.equal(buildingLoop?.cycle?.pr?.testStatus, 'running');
+  assert.equal(buildingLoop?.cycle?.pr?.worktree, 'wt-builder-1');
+  assert.equal(buildingLoop?.cycle?.pr?.agent, 'codex');
+  const stalePrLoop = parseStitchLoop({
+    id: 'l-2', goalId: 'g-1', template: 'security', autonomyMode: 'pr', state: 'optimizing',
+    cycle: {
+      id: 'c-2', stage: 'pr_open',
+      build: { sandboxKey: 'wt-builder-2', branch: 'codex/old', files: [], testStatus: 'running', testReport: 'Stale' },
+    },
+  });
+  assert.equal(stalePrLoop?.cycle?.pr?.testStatus, 'untested', 'running testStatus fails closed outside building stage');
+
+  assert.equal(classifyWorktreeTask({ status: 'running', settledAt: null }), 'running');
+  assert.equal(classifyWorktreeTask({ status: 'running', settledAt: '2026-12-22T05:00:00Z' }), 'untested', 'settled task must never render as running');
+  assert.equal(classifyWorktreeTask({ status: 'completed', settledAt: '2026-12-22T05:00:00Z' }), 'passed');
+  assert.equal(classifyWorktreeTask({ status: 'failed', settledAt: '2026-12-22T05:00:00Z' }), 'failed');
+  assert.equal(classifyWorktreeTask({ status: 'idle', awaitingReview: true, settledAt: null }), 'awaitingReview');
+  assert.equal(classifyWorktreeTask({ status: 'queued_workspace', settledAt: null }), 'untested');
+
+  const diffSpec = spec([{ id: 'diff', type: 'DiffPreview', pr: bind('/pr') }], 'diff');
+  const data = {
+    goal: { id: 'g-1', title: 'Build View' },
+    executionTasks: {
+      total: 4, running: 1, completed: 1, failed: 1, awaitingReview: 0, updatedAt: '2026-12-22T06:38:00Z',
+      items: [
+        { id: 't1', title: 'Active worker', status: 'running', awaitingReview: false, agent: 'codex', model: 'gpt-5.3-codex', worktree: 'wt-builder-1', branch: 'codex/fix-tls', updatedAt: '2026-12-22T06:38:00Z', settledAt: null, resultSummary: null, errorMessage: null },
+        { id: 't2', title: 'Passed worker', status: 'completed', awaitingReview: false, agent: 'claude', model: 'claude-sonnet-4-6', worktree: 'wt-builder-2', branch: 'codex/ticks', updatedAt: '2026-12-22T06:34:00Z', settledAt: '2026-12-22T06:34:00Z', resultSummary: '48 passed', errorMessage: null },
+        { id: 't3', title: 'Failed worker', status: 'failed', awaitingReview: false, agent: 'agy-cli', model: 'gemini-2.5-pro', worktree: 'wt-qa-1', branch: 'codex/mobile', updatedAt: '2026-12-22T06:36:00Z', settledAt: '2026-12-22T06:36:00Z', resultSummary: null, errorMessage: '390px target overlap' },
+        { id: 't4', title: 'Settled stale row', status: 'running', awaitingReview: false, agent: 'codex', model: null, worktree: 'wt-stale', branch: 'codex/stale', updatedAt: '2026-12-22T05:00:00Z', settledAt: '2026-12-22T05:00:00Z', resultSummary: null, errorMessage: null },
+      ],
+    },
+    pr: {
+      number: 419, url: 'https://github.com/example/demo/pull/419', branch: 'codex/fix-tls',
+      worktree: 'wt-builder-1', agent: 'codex',
+      stats: '0 files · +0 / -0', testReport: '48 passed', testStatus: 'running' as const, lines: [],
+    },
+  };
+  assert.deepEqual(validateGoalSurfaceDataModel(data, 'g-1'), []);
+  const rendered = await render(canvas({ surface: diffSpec, ctx: context(data), fallback: null }));
+  const rows = rendered.root.findAllByProps({ className: 'gs-worktree-row' });
+  assert.equal(rows.length, 4);
+  assert.deepEqual(rows.map(r => r.props['data-status']), ['running', 'passed', 'failed', 'untested']);
+  const text = words(rendered.toJSON());
+  assert.match(text, /wt-builder-1/);
+  assert.match(text, /codex\/fix-tls/);
+  assert.match(text, /测试运行中/);
+  assert.match(text, /暂无代码变更预览/);
+  assert.doesNotMatch(text, /还没有拉取请求/, 'existing PR with empty diff must not say no pull request');
+  assert.doesNotMatch(text, /0 files · \+0 \/ -0/, 'empty diff omits noisy zero-file stats');
+});
+
+test('Build DiffPreview keeps full aggregate counts when only the latest 20 task rows are returned', async tc => {
+  tc.after(unmountAll);
+  setLocale('zh');
+  const diffSpec = spec([{ id: 'diff', type: 'DiffPreview', pr: bind('/pr') }], 'diff');
+  const task = (id: string, status: string, settledAt: string | null = null) => ({
+    id, title: id, status, awaitingReview: false, agent: 'codex', model: null,
+    updatedAt: '2026-12-22T06:38:00Z', settledAt, resultSummary: null, errorMessage: null,
+  });
+  const latestRunning = Array.from({ length: 20 }, (_, index) => task(`run-${String(index).padStart(2, '0')}`, 'running'));
+  const executionTasks = (overrides: Record<string, unknown>) => ({
+    total: 23, running: 23, completed: 0, failed: 0, awaitingReview: 0,
+    updatedAt: '2026-12-22T06:38:00Z', items: latestRunning, ...overrides,
+  });
+  const view = (tasks: ReturnType<typeof executionTasks>) => canvas({
+    surface: diffSpec, ctx: context({ goal: { id: 'g-window', title: 'Windowed tasks' }, executionTasks: tasks }), fallback: null,
+  });
+  const page = await render(view(executionTasks({})));
+  const summary = () => says(page.root.findByProps({ 'data-testid': 'build-worktrees-summary' }));
+  const expectedSummary = (running: number, completed: number, failed: number, total: number) =>
+    `${t('a2ui.build.worktreesSummary', running, completed, failed, total)} · ${t('a2ui.build.worktreesWindow', 20, total)}`;
+
+  assert.equal(page.root.findAllByProps({ className: 'gs-worktree-row' }).length, 20, 'detail list remains bounded at 20');
+  assert.equal(summary(), expectedSummary(23, 0, 0, 23), 'all 23 running tasks come from the aggregate counter');
+  assert.match(summary(), /23 运行中/);
+  assert.doesNotMatch(summary(), /20 运行中/);
+
+  const settled = task('settled-running', 'running', '2026-12-22T05:00:00Z');
+  const itemsWithSettled = [...latestRunning.slice(1), settled];
+  await act(async () => page.update(view(executionTasks({
+    total: 25, running: 23, failed: 1, items: itemsWithSettled,
+  }))));
+  const rows = page.root.findAllByProps({ className: 'gs-worktree-row' });
+  assert.equal(rows.length, 20);
+  assert.equal(rows.filter(row => row.props['data-status'] === 'running').length, 19);
+  assert.equal(rows.find(row => says(row).includes('settled-running'))?.props['data-status'], 'untested');
+  assert.ok(rows.every(row => row.props['data-status'] !== 'failed'), 'the older failed task is outside the 20-row window');
+  assert.equal(summary(), expectedSummary(23, 0, 1, 25), 'the out-of-window failure remains in the aggregate summary');
+  assert.match(summary(), /1 失败/);
+});
+
+test('Slice 2: Watch MetricCard delta suppression, integer TrendChart ticks, and monochrome/semantic tone', async tc => {
+  tc.after(unmountAll);
+  setLocale('zh');
+
+  // Scale checks
+  const intScale = computeChartScale([0, 1, 5]);
+  assert.equal(intScale.isInteger, true);
+  assert.equal(intScale.floor, 0);
+  assert.deepEqual(intScale.ticks, [6, 4, 2, 0]);
+  const flatZero = computeChartScale([0, 0]);
+  assert.equal(flatZero.floor, 0);
+  assert.ok(flatZero.ticks.every(v => Number.isInteger(v) && v >= 0));
+  const decScale = computeChartScale([0.2, 0.21, 0.31]);
+  assert.equal(decScale.isInteger, false);
+  assert.ok(decScale.floor >= 0);
+
+  // Delta suppression + semantic direction
+  assert.equal(formatMetricDelta(5, '', '5 -> 5 (0)', 'lower_is_better'), null);
+  assert.equal(formatMetricDelta(1, '%', '1% -> 1% (0%)', 'higher_is_better'), null);
+  assert.deepEqual(formatMetricDelta(5, '', '1 -> 5 (+4)', 'lower_is_better'), { text: '1 -> 5 (+4)', improved: false });
+  assert.deepEqual(formatMetricDelta(5, '', '1 -> 5 (+4)', 'higher_is_better'), { text: '1 -> 5 (+4)', improved: true });
+
+  // Monochrome-first + semantic trend tone
+  assert.equal(metricTrendTone({ points: [1, 5], direction: 'lower_is_better', target: 0 }), 'danger');
+  assert.equal(metricTrendTone({ points: [5, 0], direction: 'lower_is_better', target: 0 }), 'positive');
+  assert.equal(metricTrendTone({ points: [5, 3], direction: 'lower_is_better', target: 0 }), 'neutral');
+  assert.equal(metricTrendTone({ points: [1, 5], direction: null, target: 0 }), 'neutral');
+  assert.equal(metricTrendTone({ points: [5, 3], direction: 'lower_is_better', target: 0, watchVerdict: 'improved' }), 'positive');
+  assert.equal(metricTrendTone({ points: [1, 5], direction: 'lower_is_better', target: 0, watchVerdict: 'regressed' }), 'danger');
+
+  // Rendered Watch MetricCard + TrendChart
+  const watchSpec = spec([
+    { id: 'root', type: 'Stack', children: ['m', 't'] },
+    { id: 'm', type: 'MetricCard', label: bind('/metric/label'), value: bind('/metric/current'), unit: bind('/metric/unit'), target: bind('/metric/target'), direction: bind('/metric/direction'), delta: bind('/metric/delta'), freshness: bind('/metric/freshness'), sparkline: bind('/metric/history') },
+    { id: 't', type: 'TrendChart', title: 'Current metric history', points: bind('/metric/history'), target: bind('/metric/target'), unit: bind('/metric/unit'), direction: bind('/metric/direction'), freshness: bind('/metric/freshness') },
+  ]);
+  const regressionData = dataModel({
+    label: 'Security findings', current: 5, unit: '', target: 0, direction: 'lower_is_better',
+    delta: '5 -> 5 (0)', freshness: 'fresh', history: [1, 5],
+  });
+  const rendered = await render(canvas({ surface: watchSpec, ctx: context(regressionData), fallback: null }));
+  assert.equal(rendered.root.findAllByProps({ className: 'gs-metric-delta' }).length, 0, 'redundant 5 -> 5 (0) pill must be hidden');
+  const svg = rendered.root.findByProps({ className: 'gs-chart-svg' });
+  assert.equal(svg.props['data-tone'], 'danger');
+  const spark = rendered.root.findByProps({ className: 'gs-spark' });
+  assert.equal(spark.props['data-tone'], 'danger');
+  const yTicks = rendered.root.findAll(n => n.type === 'text' && n.props.className === 'gs-chart-tick' && n.props.textAnchor === 'end').map(n => n.children.join(''));
+  assert.deepEqual(yTicks, ['6', '4', '2', '0'], 'integer findings use clean non-negative integer ticks');
+
+  // Neutral series stays monochrome
+  const neutralData = dataModel({
+    label: 'Security findings', current: 3, unit: '', target: 0, direction: 'lower_is_better',
+    delta: '5 -> 3 (-2)', freshness: 'fresh', history: [5, 3],
+  });
+  const neutralRendered = await render(canvas({ surface: watchSpec, ctx: context(neutralData), fallback: null }));
+  const deltaEl = neutralRendered.root.findByProps({ className: 'gs-metric-delta' });
+  assert.equal(deltaEl.children.join(''), '5 -> 3 (-2)');
+  assert.equal(deltaEl.props['data-improved'], true);
+  assert.equal(neutralRendered.root.findByProps({ className: 'gs-chart-svg' }).props['data-tone'], 'neutral');
 });
 
 test('since-last-view stays quiet on first visit or unchanged state, surfaces concrete diffs, and recedes on mark-read', async context => {

@@ -19,6 +19,8 @@ export interface ExecutionTask {
   awaitingReview: boolean;
   agent: string;
   model: string | null;
+  worktree?: string | null;
+  branch?: string | null;
   resultSummary: string | null;
   errorMessage: string | null;
   updatedAt: string;
@@ -270,7 +272,8 @@ export function deliveryChecks(todos: DeliveryTodoInput[], tasks: ExecutionTask[
       ...(links.length > 0 && { links }),
     });
   }
-  for (const { id, title, status, awaitingReview, resultSummary, errorMessage } of tasks) {
+  for (const { id, title, status, awaitingReview, settledAt, resultSummary, errorMessage } of tasks) {
+    const activeRunning = status === 'running' && !(typeof settledAt === 'string' && settledAt.trim().length > 0);
     const links = extractSafeDeliveryLinks([title, resultSummary, errorMessage]);
     const cleanTitle = progressText(stripDeliveryUrls(title), 240) || links[0]?.label || progressText(title, 240) || id;
     checks.push({
@@ -278,7 +281,8 @@ export function deliveryChecks(todos: DeliveryTodoInput[], tasks: ExecutionTask[
       title: cleanTitle,
       source: 'dispatch',
       group: awaitingReview ? 'awaitingReview'
-        : status === 'completed' || status === 'running' || status === 'failed' ? status : 'other',
+        : status === 'completed' || status === 'failed' ? status
+        : activeRunning ? 'running' : 'other',
       ...(links.length > 0 && { links }),
     });
   }
@@ -301,19 +305,61 @@ const byGoal = 'parent_goal_id = $goal';
 const byThread = 'parent_goal_id IS NULL AND parent_thread_id = $thread';
 const scoped = `(${byGoal} OR (${byThread})) AND ${owned}`;
 
+const UNSAFE_PATH_RE = /(?:file:\/\/|\/(?:data\d+|home|Users|tmp|var|root)\/)/i;
+
+function sanitizeWorktreeSlug(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return null;
+  const base = trimmed.split(/[\\/]/).pop()?.trim() ?? '';
+  if (!base || base === '.' || base === '..') return null;
+  const clean = base.replace(/[\x00-\x1f\s`"'<>]+/g, '-').slice(0, 80);
+  if (!clean || UNSAFE_PATH_RE.test(clean)) return null;
+  return clean;
+}
+
+function sanitizeBranchName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().replace(/[\x00-\x1f\s]+/g, '').slice(0, 120);
+  if (!clean || clean.startsWith('/') || clean.includes('..') || UNSAFE_PATH_RE.test(clean)) return null;
+  return clean;
+}
+
+function parseWorkspaceMeta(raw: unknown): { worktree?: string; branch?: string } {
+  if (typeof raw !== 'string' || !raw.trim() || raw.trim() === '{}') return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const wt = parsed.worktree && typeof parsed.worktree === 'object' && !Array.isArray(parsed.worktree)
+      ? parsed.worktree as Record<string, unknown>
+      : null;
+    const worktree = sanitizeWorktreeSlug(wt?.root ?? wt?.name ?? parsed.worktreeRoot ?? parsed.worktreeName);
+    const branch = sanitizeBranchName(wt?.branch ?? parsed.branch);
+    return {
+      ...(worktree ? { worktree } : {}),
+      ...(branch ? { branch } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+const activeRunningSql = "status = 'running' AND (settled_at IS NULL OR trim(settled_at) = '')";
+
 // Count the entire scoped set, even when an older running task falls outside the latest 20.
 const countsSql = (review: string) => `SELECT count(*) total, max(updated_at) updatedAt,
-  count(*) FILTER (WHERE status = 'running') running,
+  count(*) FILTER (WHERE ${activeRunningSql}) running,
   count(*) FILTER (WHERE status = 'completed') completed,
   count(*) FILTER (WHERE status = 'failed') failed,
   count(*) FILTER (WHERE ${review}) awaitingReview
   FROM steward_tasks WHERE ${scoped} LIMIT 1`;
 
 // Bound each ordered index walk before merging, then fetch text only for the winning rows.
-const fields = (review: string) => `SELECT id, title, status, agent, model, (${review}) AS awaitingReview,
+const fields = (review: string, hasWorkspaceJson: boolean) => `SELECT id, title, status, agent, model, (${review}) AS awaitingReview,
+  ${hasWorkspaceJson ? 'substr(workspace_resolved_json,1,2048)' : 'NULL'} AS workspaceResolvedJson,
   substr(result_summary,1,1024) resultSummary, substr(error_message,1,768) errorMessage,
   updated_at updatedAt, settled_at settledAt FROM steward_tasks`;
-const tasksSql = (review: string) => `${fields(review)} WHERE rowid IN (
+const tasksSql = (review: string, hasWorkspaceJson: boolean) => `${fields(review, hasWorkspaceJson)} WHERE rowid IN (
     SELECT rid FROM (
       SELECT * FROM (SELECT rowid rid, updated_at FROM steward_tasks WHERE ${byGoal} AND ${owned} ORDER BY updated_at DESC, rowid DESC LIMIT 20)
       UNION
@@ -353,15 +399,17 @@ export class GoalProgressReader {
     const db = this.store.db;
     // Dispatch is optional. A bound conversation can still report progress without it.
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'steward_tasks' LIMIT 1").get()) return;
+    const cols = db.prepare("PRAGMA table_info(steward_tasks)").all() as Array<{ name?: string }>;
+    const hasWorkspaceJson = cols.some(col => col.name === 'workspace_resolved_json');
     const supervised = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'steward_task_supervision' LIMIT 1").get();
     const pending = supervised ? ` OR EXISTS (SELECT 1 FROM steward_task_supervision
       WHERE task_id = steward_tasks.id AND review_status = 'pending_verification' LIMIT 1)` : '';
     const review = `status = 'idle' AND (trim(result_summary, char(9,10,13,32)) <> ''${pending})`;
     return {
       counts: db.prepare(countsSql(review)),
-      items: db.prepare(tasksSql(review)),
-      focus: db.prepare(`${fields(review)} WHERE ${scoped}
-        AND (status = 'failed' OR ${review} OR status = 'running')
+      items: db.prepare(tasksSql(review, hasWorkspaceJson)),
+      focus: db.prepare(`${fields(review, hasWorkspaceJson)} WHERE ${scoped}
+        AND (status = 'failed' OR ${review} OR (${activeRunningSql}))
         ORDER BY CASE status WHEN 'failed' THEN 1 WHEN 'idle' THEN 2 ELSE 3 END, updated_at DESC, rowid DESC LIMIT 1`),
     };
   }
@@ -390,18 +438,28 @@ export class GoalProgressReader {
     const counts = q.counts.get(scope) as unknown as ExecutionCounts;
     if (!counts.total) return progress;
     if (!detail) return { ...progress, executionTasks: { ...counts } };
-    const rows = q.items.all(scope) as unknown as ExecutionTask[];
-    const sanitize = (row: ExecutionTask) => ({ ...row,
-      awaitingReview: Boolean(row.awaitingReview),
-      title: progressText(row.title, 180) || row.id,
-      resultSummary: progressText(row.resultSummary, 240) || null,
-      errorMessage: progressText(row.errorMessage, 180) || null,
-    });
+    const rows = q.items.all(scope) as unknown as Array<ExecutionTask & { workspaceResolvedJson?: string | null }>;
+    const sanitize = (raw: ExecutionTask & { workspaceResolvedJson?: string | null }): ExecutionTask => {
+      const { workspaceResolvedJson, ...row } = raw;
+      const settled = typeof row.settledAt === 'string' && row.settledAt.trim().length > 0;
+      const status: StewardTaskStatus = row.status === 'running' && settled ? 'idle' : row.status;
+      const workspace = parseWorkspaceMeta(workspaceResolvedJson);
+      return {
+        ...row,
+        status,
+        awaitingReview: Boolean(row.awaitingReview),
+        title: progressText(row.title, 180) || row.id,
+        ...(workspace.worktree ? { worktree: workspace.worktree } : {}),
+        ...(workspace.branch ? { branch: workspace.branch } : {}),
+        resultSummary: progressText(row.resultSummary, 240) || null,
+        errorMessage: progressText(row.errorMessage, 180) || null,
+      };
+    };
     const items = rows.map(sanitize);
     const omitted = counts.failed ? !items.some(item => item.status === 'failed')
       : counts.awaitingReview ? !items.some(item => item.awaitingReview)
       : counts.running && !items.some(item => item.status === 'running');
-    const focus = omitted && q.focus.get(scope) as unknown as ExecutionTask | undefined;
+    const focus = omitted && q.focus.get(scope) as unknown as (ExecutionTask & { workspaceResolvedJson?: string | null }) | undefined;
     return { ...progress, executionTasks: { ...counts, items, ...(focus && { focus: sanitize(focus) }) } };
   }
 }

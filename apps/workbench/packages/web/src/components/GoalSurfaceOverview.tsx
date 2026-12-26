@@ -2,7 +2,7 @@ import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAg
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Thread } from '../api';
 import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
-import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
+import { metricTrendTone, type GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { SinceChangeItem } from '../a2ui/since-last-view';
 import { formatDateTime, formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
@@ -316,7 +316,12 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       <h2>{next}</h2>
       {caption && <div className="gs-between gs-kpi">
         <span>{goalDisplayTitle(caption)}</span>
-        {reading && <Sparkline points={reading.history} />}
+        {reading && <Sparkline points={reading.history} tone={metricTrendTone({
+          points: reading.history,
+          direction: reading.direction,
+          target: reading.target,
+          watchVerdict: reading.watch?.verdict,
+        })} />}
       </div>}
       {basis && <p className="gs-proof">{proof}</p>}
       <button type="button" className="gs-continue" onClick={open}>

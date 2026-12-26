@@ -41,7 +41,7 @@ export interface GoalViewCheckpoint {
   solutionsCount: number;
   selectedSolutionId: string | null;
   prNumber: number | null;
-  prTestStatus: 'passed' | 'failed' | 'untested' | null;
+  prTestStatus: 'running' | 'passed' | 'failed' | 'untested' | null;
   metricValue: number | null;
   metricUnit: string;
   metricFreshness: MetricFreshness | null;
@@ -84,7 +84,7 @@ const nonNegInt = (value: unknown): number | null =>
 
 const STAGES: ReadonlySet<string> = new Set(['explore', 'decide', 'review', 'watch']);
 const FRESHNESS: ReadonlySet<string> = new Set(['fresh', 'stale', 'unavailable']);
-const TEST_STATUSES: ReadonlySet<string> = new Set(['passed', 'failed', 'untested']);
+const TEST_STATUSES: ReadonlySet<string> = new Set(['running', 'passed', 'failed', 'untested']);
 const VERDICTS: ReadonlySet<string> = new Set(['improved', 'neutral', 'regressed', 'inconclusive']);
 
 const scopeKey = (hostId: string | null | undefined, goalId: string): string =>
@@ -131,7 +131,7 @@ function parseCheckpoint(raw: unknown): GoalViewCheckpoint | null {
     selectedSolutionId: optionalString(own(raw, 'selectedSolutionId'), 160),
     prNumber: nonNegInt(own(raw, 'prNumber')),
     prTestStatus: typeof testRaw === 'string' && TEST_STATUSES.has(testRaw)
-      ? testRaw as 'passed' | 'failed' | 'untested' : null,
+      ? testRaw as 'running' | 'passed' | 'failed' | 'untested' : null,
     metricValue: optionalFinite(own(raw, 'metricValue')),
     metricUnit: typeof own(raw, 'metricUnit') === 'string' ? (own(raw, 'metricUnit') as string).slice(0, 40) : '',
     metricFreshness: typeof freshRaw === 'string' && FRESHNESS.has(freshRaw) ? freshRaw as MetricFreshness : null,
