@@ -17,6 +17,7 @@ export interface HostSubagentTarget {
   kind: 'host_subagent';
   threadId: string;
   conversationId: string | null;
+  source?: 'thread' | 'managed_session';
 }
 export type DispatchedAgentTarget = { kind: 'thread'; threadId: string } | HostSubagentTarget
   | { kind: 'steward'; goalId: string } | { kind: 'overview'; goalId: string }

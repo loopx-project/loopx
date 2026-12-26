@@ -134,3 +134,27 @@ original budget. Replay input estimates exclude actor overhead. Collect actual
 usage and elapsed time at the caller. Keep all transcripts local. The public
 catalogue is for development. Success cannot certify an architectural repair,
 unseen transfer, or reduced production cost.
+
+### M5 Replan choice
+
+Run the policy microbenchmark and the scripted behavior pairs from the checkout.
+
+```bash
+node benchmark/microbench/m5_replan_choice.mjs
+uv run --extra test python -m pytest -q tests/control_plane/test_turn_replan_writeback.py \
+  -k 'periodic_replan_and_selected_work_share_one_effect or repeated_periodic_continuation'
+```
+
+The first command exercises the TS Quota and Replan owners. It checks ordinary,
+cadence, separate validation, mixed triggers and exhausted budget. It rejects
+stale answers, missing evidence of review and attempts to skip mandatory work.
+The timed section holds the path fixed and alternates decline and reassess in
+ABBA order (50 warmup blocks, 500 measured). It reports compact UTF-8 JSON bytes
+and warm qualification latency in microseconds, excluding I/O and serialization.
+The shared requirements object and the two proposals are separate payloads.
+
+The second command uses File and SQLite, explicit Quota and scripted Turn
+execution, independent arithmetic checks, durable ACK readback, replay and the
+next unhinted admission. The scripted actor fixes the answer. These cases do
+not measure model preference, native Chat parity or long-horizon utility.
+The existing M5a/M5b workload and identifiers remain unchanged.

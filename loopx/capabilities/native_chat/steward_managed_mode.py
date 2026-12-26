@@ -614,7 +614,7 @@ class ManagedSessionTurn:
         if not (repair and "missing_worktree" in repair):
             validation = self._core_validation if returning else None
             result_only = bool(validation and validation.observing_undeclared_task)
-            if missing_checkout(self.store, session or {}, returning=result_only):
+            if missing_checkout(self.store, session or {}):
                 from ...control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
                 from ...control_plane.todos.list_readback import list_goal_todos
 

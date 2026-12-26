@@ -1196,7 +1196,9 @@ export function Sidebar({
               const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
               const waiting = state === 'delivered' || state === 'read';
               const isSelectedSubagent = Boolean(directory?.selectedSubagentId && directory.selectedSubagentId === entry.id);
-              const fallbackParentThreadId = target.kind === 'host_subagent' ? target.threadId : entry.parentThreadId ?? null;
+              const fallbackParentThreadId = target.kind === 'host_subagent'
+                ? (target.source === 'managed_session' ? null : target.threadId)
+                : entry.parentThreadId ?? null;
               const fallbackParentAction = fallbackParentThreadId && groupThreadById.has(fallbackParentThreadId)
                 ? () => onSelect(fallbackParentThreadId)
                 : parentOriginal && directory?.openOriginal

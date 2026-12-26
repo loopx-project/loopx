@@ -237,6 +237,14 @@ export function planChatSteeringReadback(input: JsonObject): JsonObject {
     ? "confirmed" : "unresolved"};
 }
 
+function isMutableWebTurn(turn: JsonObject): boolean {
+  return turn.origin === "web" &&
+    turn.has_collaboration_request !== true &&
+    turn.has_external_agent_target !== true &&
+    turn.loopx_execution !== true &&
+    turn.has_acceptance !== true;
+}
+
 /** Pending input changes share the queue consumer's Session/Turn fence.
  * The pending receipt excludes dispatch until transcript/event IO is finished.
  * Retried operation identities describe the same request, even after a claim.
@@ -257,8 +265,7 @@ export function planQueuedChatMutation(input: JsonObject): JsonObject {
       request.action === "cancel" && "message" in request) throw new Error("Invalid queued message");
   const reject = (error_code: string): JsonObject => ({action: "reject", error_code});
   if (session.status === "closed") return reject("session_closed");
-  if (turn.origin !== "web" || turn.has_collaboration_request === true ||
-      turn.has_external_agent_target === true || turn.loopx_execution === true || turn.has_acceptance === true) {
+  if (!isMutableWebTurn(turn)) {
     return reject("queue_mutation_source_unavailable");
   }
   const pending = mutation(turn.mutation);
@@ -286,4 +293,58 @@ export function planQueuedChatMutation(input: JsonObject): JsonObject {
       operation_id: operationId, input_revision: receipt.input_revision}}
       : {kind: "turn.interrupted", payload: {reason: "queued_input_cancelled", operation_id: operationId}},
   };
+}
+
+/** Reorder persisted queued turns under the Session fence without touching Turn payloads. */
+export function planQueuedChatReorder(input: JsonObject): JsonObject {
+  const session = requireJsonObject(input.session, "session");
+  if (!Array.isArray(input.turns)) throw new Error("Queue turns must be an array");
+  const request = requireJsonObject(input.request, "queue reorder request");
+  if (Object.keys(request).some(key => key !== "turn_ids") || !Array.isArray(request.turn_ids) ||
+      request.turn_ids.length === 0) {
+    throw new Error("Invalid queue reorder request");
+  }
+  const requestedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of request.turn_ids) {
+    const id = requireNonEmptyString(raw, "turn_ids[]");
+    if (id.length > 160 || seen.has(id)) throw new Error("Invalid queue reorder request");
+    seen.add(id);
+    requestedIds.push(id);
+  }
+  const reject = (error_code: string): JsonObject => ({action: "reject", error_code});
+  if (session.status === "closed") return reject("session_closed");
+  const currentTurns = input.turns.map(value => requireJsonObject(value, "queued turn"));
+  const byId = new Map<string, JsonObject>();
+  const origIndex = new Map<string, number>();
+  for (let idx = 0; idx < currentTurns.length; idx += 1) {
+    const turn = currentTurns[idx];
+    const id = requireNonEmptyString(turn.turn_id, "turn.turn_id");
+    byId.set(id, turn);
+    origIndex.set(id, idx);
+  }
+  let maxRequestedIndex = -1;
+  for (const id of requestedIds) {
+    const turn = byId.get(id);
+    if (!turn || turn.status !== "queued" || session.active_turn_id === id) {
+      return reject("queue_turn_already_started");
+    }
+    const idx = origIndex.get(id)!;
+    if (idx > maxRequestedIndex) maxRequestedIndex = idx;
+    if (!isMutableWebTurn(turn)) return reject("queue_mutation_source_unavailable");
+    if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
+    if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
+  }
+  for (let idx = 0; idx < maxRequestedIndex; idx += 1) {
+    const turn = currentTurns[idx];
+    const id = String(turn.turn_id);
+    if (seen.has(id)) continue;
+    if (reservation(turn.reservation)?.status === "pending") return reject("queue_steering_in_progress");
+    if (mutation(turn.mutation) != null) return reject("queue_mutation_in_progress");
+    if (!isMutableWebTurn(turn)) return reject("queue_mutation_source_unavailable");
+  }
+  const trailing = currentTurns
+    .map(turn => String(turn.turn_id))
+    .filter(id => !seen.has(id));
+  return {action: "apply", turn_ids: [...requestedIds, ...trailing]};
 }

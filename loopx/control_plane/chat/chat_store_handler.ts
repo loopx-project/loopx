@@ -15,6 +15,7 @@ import {
   mutateQueuedInput,
   queuedTurns,
   recoverQueuedTurnInput,
+  reorderQueuedTurns,
   settleExpiredQueuedTurns,
   writeQueueSteering,
 } from "./chat_ingress_queue_store.ts";
@@ -97,6 +98,7 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
   "queue.list": queuedTurns,
   "queue.create": createQueuedTurn,
   "queue.mutate": mutateQueuedInput,
+  "queue.reorder": reorderQueuedTurns,
   "queue.write_steering": writeQueueSteering,
   "queue.complete_recovered_terminalization": completeRecoveredTerminalization,
   "queue.recover_input": recoverQueuedTurnInput,

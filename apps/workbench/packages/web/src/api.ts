@@ -2166,6 +2166,38 @@ export class Api {
     );
   }
 
+  async managedSessionSubagents(
+    sessionIds?: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<{
+    bySession: Record<string, ObservedHostSubagent[]>;
+    observedSessionIds: string[];
+    sessionMeta: Record<string, { goalId: string | null; managedAgentId: string | null }>;
+  }> {
+    const empty = { bySession: {}, observedSessionIds: [], sessionMeta: {} };
+    if (this.demo || (sessionIds && sessionIds.length === 0)) return empty;
+    const suffix = sessionIds ? `?sessionIds=${encodeURIComponent(sessionIds.slice(0, 64).join(','))}` : '';
+    try {
+      return await this.request('GET', `/api/loopx/managed-sessions/subagents${suffix}`, undefined, { signal });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return empty;
+      throw error;
+    }
+  }
+
+  async managedSessionSubagentHistory(
+    coreSessionId: string,
+    conversationId: string,
+    signal?: AbortSignal,
+  ): Promise<SubagentHistoryResponse> {
+    return this.request(
+      'GET',
+      `/api/loopx/managed-sessions/${encodeURIComponent(coreSessionId)}/subagents/${encodeURIComponent(conversationId)}/history`,
+      undefined,
+      { signal },
+    );
+  }
+
   sections(): Promise<Section[]> {
     return this.request('GET', '/api/sections');
   }
@@ -2856,6 +2888,11 @@ export class Api {
   /** Interrupts the running turn and sends this waiting message next. */
   sendQueuedNow(threadId: string, queuedId: string): Promise<void> {
     return this.request('POST', `/api/threads/${threadId}/queue/${queuedId}/now`);
+  }
+
+  /** Changes the order of messages waiting behind the running turn. */
+  reorderQueued(threadId: string, ids: readonly string[]): Promise<void> {
+    return this.request('POST', `/api/threads/${threadId}/queue/reorder`, { ids: [...ids] });
   }
 
   /** An image file in the thread's directory that the agent made or mentioned. Rejects if there is none. */
