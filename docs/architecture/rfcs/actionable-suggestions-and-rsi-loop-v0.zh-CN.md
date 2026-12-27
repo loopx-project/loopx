@@ -100,15 +100,15 @@ export type SuggestionTargetLayer =
 export type SuggestionStatus = "open" | "deferred" | "adopted" | "dismissed";
 
 export interface SuggestionDraft {
-  kind: "ui_visual" | "engineering_blueprint" | "hybrid";
+  kind: "visual_preview" | "artifact_draft" | "workflow_change" | "hybrid";
   /** 有界公开安全视觉产物（结构化安全 SVG / 改前改后对比规范或经核验预览素材） */
   visual_preview?: {
     format: "inline_svg_safe" | "before_after_spec";
     title: string;
     payload: string;
   };
-  /** 受影响文件/归属路径、执行步骤与独立验证命令 */
-  affected_paths: string[];
+  /** 受影响的产物（代码文件、文档模板、排期日程、协作规则等）、执行步骤与独立验证口径 */
+  affected_artifacts: string[];
   verification_plan: string;
   falsification_criterion: string;
 }
@@ -187,6 +187,17 @@ export interface SuggestionProposal {
 - **默认卡片结构：** 视觉草稿画布（改前/改后对比图、占比与闭环图、或趋势反验曲线，自动跟随亮/暗语义令牌切换）+ 类型/频次徽标 + 标题 + 单行 `根因` + 主操作 `一键开始`（`adopt`）、次操作 `完整草稿`（单层抽屉）与弱化 `忽略`。
 - **按需展开细则：** 点击草稿图或 `完整草稿` 打开单层抽屉，展示完整卡点/根因/解法、受影响路径、验证计划、推翻条件及改前/改后交互切换。
 - **双端响应：** 桌面端支持三列视觉图卡画廊（或聚焦展开流）；390px 窄屏收束为单列大图卡，零横向溢出且单手可达。
+
+### 跨领域示例（非编程与研发同等适用）
+
+LoopX 是领域中立的长程控制面，不仅服务编程任务；同一套 `SuggestionProposal` 数据结构与视觉优先卡片契约天然覆盖非研发与研发场景：
+
+| 领域场景 | 发现的卡点 / 信号 | 定位的根因 | 可见草稿（`SuggestionDraft`） | 7 日 Reflect 反验口径 |
+| --- | --- | --- | --- | --- |
+| **运营 / 活动统筹** | 截稿当天人工 9 次碎片追问「版权/排版好了没」 | 跨方物料依赖未绑定截稿时间窗，状态稍有变化就反复打扰 | 时间轴前后对比图（9 次碎片催问 vs 截稿前 4h 附齐校样的单次拍板卡） | 截稿日手工催进度次数降至 `<= 1` 次 |
+| **研究与内容写作** | 行业周报平均被打回返工 3.2 轮要求补一手出处与对比图 | 写作模板未强制约定图表与原话出处锚点 | 改前纯文字墙 vs 改后内嵌对比柱状图 + 出处锚点的图文版式草稿 | 平均返工轮次从 `3.2` 降至 `<= 1` 轮 |
+| **个人效率 / 会议跟进** | 每周三次手工翻聊天记待办，且临时才发现日程撞期 | 聊天承诺与日历忙闲割裂，缺少周期汇总扫描 | 周日程冲突扫描草图 + 自动区分「我要做 / 盯别人」的周日待办清单草稿 | 手工整理耗时降 `>= 50%`，漏看撞期归 `0` |
+| **软件研发协作** | 反复追问当前运行版本或跨对话人工传话 PR 评论 | 缺少启动冻结版本视图，且现有 PR 巡检预设仅覆盖 24h 停滞 | 诊断页改前/改后对比图 + 1h 错峰盲审与自治修复闭环图 | 补偿性状态/版本追问占比相对基线持续下降 |
 
 ## 9. 评测、Reflect 反验与推翻条件
 

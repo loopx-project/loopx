@@ -101,15 +101,15 @@ export type SuggestionTargetLayer =
 export type SuggestionStatus = "open" | "deferred" | "adopted" | "dismissed";
 
 export interface SuggestionDraft {
-  kind: "ui_visual" | "engineering_blueprint" | "hybrid";
+  kind: "visual_preview" | "artifact_draft" | "workflow_change" | "hybrid";
   /** Bounded public-safe visual artifact (structured SVG/wireframe descriptor or verified preview asset). */
   visual_preview?: {
     format: "inline_svg_safe" | "before_after_spec";
     title: string;
     payload: string;
   };
-  /** Concise summary of impacted files/owners, execution steps, and independent verification command. */
-  affected_paths: string[];
+  /** Concise summary of impacted artifacts (files, docs, templates, schedules, or workflows), steps, and verification. */
+  affected_artifacts: string[];
   verification_plan: string;
   falsification_criterion: string;
 }
@@ -188,6 +188,17 @@ To satisfy [design.md](../../development/design.md#earn-the-users-attention) and
 - **Default card anatomy:** Visual draft canvas (before/after comparison SVG, proportion/flow graphic, or mechanism curve, auto-adapting to Light/Dark CSS tokens) + category/frequency chip + title + single-line `Root cause` + primary `Start` (`adopt`), secondary `Full draft` (single-layer sheet), and quiet `Dismiss`.
 - **On-demand detail:** Clicking the visual canvas or `Full draft` opens a single-layer sheet containing full problem/root-cause/solution context, affected file paths, verification plan, falsification criterion, and interactive before/after view toggles.
 - **Responsive layout:** Desktop displays a bounded 3-card visual gallery (or compact focus stream); 390px narrow screens stack cleanly to a single column with zero horizontal overflow and single-tap action reach.
+
+### Cross-domain examples (domain-neutral parity)
+
+Because LoopX governs arbitrary long-horizon Goals rather than coding alone, the same `SuggestionProposal` schema and visual-first card contract serve non-engineering and engineering domains identically:
+
+| Domain | Observed friction / signal | Diagnosed root cause | Concrete visual draft (`SuggestionDraft`) | 7-day Reflect verification |
+| --- | --- | --- | --- | --- |
+| **Operations / Event coordination** | Owner manually pings collaborators 9 times on deadline day asking whether artwork/licensing is ready | Cross-team dependencies are not grouped against the cutoff window, causing fragmented nudges on every minor update | Timeline diagram contrasting 9 fragmented pings vs. a single `T-4h` consolidated decision card with ready proofs | Manual status-check messages on deadline day drop to `<= 1` |
+| **Research & content writing** | Weekly industry briefs get sent back an average of 3.2 rounds to add primary sources and comparison charts | Draft template lacks mandatory structured slots for source citations and visual comparisons | Side-by-side before (text wall) vs. after (embedded comparison chart + inline citation anchor) layout mockup | Review rework rounds drop from `3.2` to `<= 1` |
+| **Personal productivity / Meetings** | Owner manually copies commitments from chats into tasks and discovers calendar overlaps 3 times per week | Chat commitments and calendar availability are disconnected with no weekly consolidation pass | Weekly calendar conflict map highlighting double-booked slots + pre-sorted "my actions / waiting on others" checklist draft | Weekly manual task-triage time drops by `>= 50%` and missed conflicts drop to `0` |
+| **Software engineering** | Owner repeatedly asks whether the running service matches `main` or manually relays PR comments across sessions | No startup-frozen runtime revision surface and existing PR monitor presets only watch 24h stalls | Before/after Diagnostics card mockup + staggered hourly review/fix alternation diagram | Compensatory status/version turns decline monotonically from baseline |
 
 ## 9. Evaluation, Reflect verification, and falsification
 
