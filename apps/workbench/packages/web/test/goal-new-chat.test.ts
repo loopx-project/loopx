@@ -710,3 +710,63 @@ test('local owner Goal chat defaults to Core managed launch with auto-continue t
   assert.notEqual(requests[1]!.body.clientRequestId, requests[0]!.body.clientRequestId);
   assert.deepEqual(opened, [{ id: 'managed-thread-2', managedAgentId: 'codex-2' }]);
 });
+
+test('join-managed localizes daemon error codes in en and ja without leaking raw Chinese copy', async context => {
+  const { setLocale } = await import('../src/i18n');
+  const cases = [
+    { code: 'managed_member_limit', raw: '此 Goal 下该 Agent 的托管成员名额已满，请在 Goal 详情中手动新增成员', key: 'loopx.newChat.error.managedMemberLimit' as const },
+    { code: 'join_binding_changed', raw: '上次创建的会话绑定已变化，请重新查看会话列表', key: 'loopx.newChat.error.joinBindingChanged' as const },
+    { code: 'workspace_mismatch', raw: 'Goal 的工作目录已变化，请重新加入', key: 'loopx.newChat.error.workspaceMismatch' as const },
+    { code: 'goal_not_found', raw: 'LoopX 核心里没有这个 Goal', key: 'loopx.goal.stateUnavailable' as const },
+    { code: 'join_unconfirmed', raw: '无法确认上次创建结果，请先查看此 Goal 的会话列表', key: 'loopx.goal.checkManagedLaunch' as const },
+    { code: 'goal_not_active', raw: '这个 Goal 当前不是活跃状态（stopped）', key: 'loopx.newChat.error.goalNotActive' as const },
+    { code: 'goal_root_unknown', raw: 'registry 里读不到这个 Goal 的工作目录', key: 'loopx.goal.error.workspaceMissing' as const },
+    { code: 'workspace_not_allowed', raw: 'Goal 的工作目录不在允许的目录内', key: 'loopx.goal.error.workspaceOutside' as const },
+    { code: 'permission_mismatch', raw: '所选权限超过此 Goal 的权限上限', key: 'loopx.newChat.error.permissionMismatch' as const },
+    { code: 'agent_not_goal_capable', raw: '该 agent 还不能承载 LoopX Goal', key: 'loopx.newChat.noAgent' as const },
+  ];
+  let current = cases[0]!;
+  context.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: current.raw, code: current.code }, { status: 409 }),
+  );
+  try {
+    for (const locale of ['en', 'ja'] as const) {
+      setLocale(locale);
+      for (const entry of cases) {
+        current = entry;
+        await assert.rejects(
+          () => joinGoalConversation('owner', {
+            goalId: 'g',
+            agent: 'codex',
+            clientRequestId: 'req_1234567890123456',
+            permission: 'workspace_auto',
+            managed: true,
+          }),
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.equal(err.message, t(entry.key), `[${locale}] ${entry.code}`);
+            assert.notEqual(err.message, entry.raw, `[${locale}] ${entry.code} must not leak raw Chinese`);
+            if (locale === 'en') {
+              assert.equal(/[\u4e00-\u9fff]/.test(err.message), false, `[en] ${entry.code} leaked CJK: ${err.message}`);
+            }
+            return true;
+          },
+        );
+      }
+    }
+    // Legacy non-managed /launch/join preserves existing raw error pass-through.
+    setLocale('en');
+    current = cases[0]!;
+    await assert.rejects(
+      () => joinGoalConversation('owner', {
+        goalId: 'g',
+        agent: 'codex',
+        clientRequestId: 'req_1234567890123456',
+        permission: 'workspace_auto',
+      }),
+      (err: unknown) => err instanceof Error && err.message === current.raw,
+    );
+  } finally {
+    setLocale('zh');
+  }
+});

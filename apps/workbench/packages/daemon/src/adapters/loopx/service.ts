@@ -582,7 +582,7 @@ export class LoopxService implements LoopxHooks {
     const adapter = typeof agent === 'string' ? this.deps.adapters.get(agent) : undefined;
     if (!adapter) throw new HttpError(400, `unknown agent: ${String(agent)}`);
     const goalAgentId = goalAgentFor(adapter.id);
-    if (!goalAgentId) throw new HttpError(400, '该 agent 还不能承载 LoopX Goal');
+    if (!goalAgentId) throw new HttpError(400, '该 agent 还不能承载 LoopX Goal', { code: 'agent_not_goal_capable' });
     if (!isLoopxPermission(permission)) throw new HttpError(400, 'invalid Goal permission');
     const allowed = permissionAvailable(adapter, permission);
     if (!allowed.ok) throw new HttpError(400, allowed.reason ?? 'permission unavailable');
