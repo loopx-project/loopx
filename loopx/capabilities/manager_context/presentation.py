@@ -1,6 +1,7 @@
 """Owner-local collaboration readback in the conversation that delegated it."""
 
 from collections import OrderedDict
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -100,6 +101,41 @@ def _load_collaboration_turn(store, session_id: str, turn_id: str):
     return turn
 
 
+@lru_cache(maxsize=4)
+def _route_discovery(directory: Path):
+    from ..native_chat.file_discovery import FileChatDiscovery
+
+    return FileChatDiscovery()
+
+
+def _recovery_paths(root, session_id, missing_clients, read):
+    """Cache only locator fields. Always reopen candidates for the source and receipt checks."""
+    if not missing_clients:
+        return
+    directory = _resolve("_root")(root) / "roundtrips"
+
+    def read_hint(path):
+        try:
+            return read(path)
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def locate(_path, route):
+        if not route:
+            return None  # Retry transient failures even if the fingerprint stays unchanged.
+        sid, client = route.get("session_id"), route.get("client_turn_id")
+        if not isinstance(sid, str) or (client is not None and not isinstance(client, str)):
+            return {}
+        return {"session_id": sid, "client_turn_id": client}
+
+    for path, hint, _ in _route_discovery(directory).rows_with_fingerprints(
+        directory, sorted(directory.glob("*.json"))[:2000],
+        read=read_hint, project=locate, copy_cached=False,
+    ):
+        if hint and hint["session_id"] == session_id and hint["client_turn_id"] in missing_clients:
+            yield path
+
+
 def project_collaboration(
     store, root, session_id, messages, *, registry, context_messages=None
 ):
@@ -157,11 +193,7 @@ def project_collaboration(
     # Keep the same bounded historical discovery as the existing Inbox readback.
     read_fn = _resolve("_read")
     is_source_host = _resolve("is_source_chat_host")
-    for path in (
-        sorted((_resolve("_root")(root) / "roundtrips").glob("*.json"))[:2000]
-        if missing_clients
-        else []
-    ):
+    for path in _recovery_paths(root, session_id, missing_clients, read_fn):
         try:
             route = read_fn(path)
             client = route.get("client_turn_id")

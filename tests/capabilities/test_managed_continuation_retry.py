@@ -305,6 +305,11 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
         with pytest.raises(ValueError, match="exhausted"):
             managed_retry.retry_candidate(store, actor, operation, prior, probe)
 
+    if not choices:
+        observed["response"]["native_loopx"]["resume_turn_key"] = "a" * 64
+        store.turn_for_client.return_value = observed
+        assert managed_retry.retry_candidate(store, actor, operation, prior, probe) == (None, observed)
+
 
 @pytest.mark.parametrize("damage", ["truncated", "missing", "phase", "activity", "sequence", "trailing", "torn_tail"])
 def test_retention_cannot_repair_a_malformed_selection(tmp_path, damage):
@@ -738,7 +743,6 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
         "session": session, "goal": goal, "goal_active": True, "queued_turn_count": 0, "request": request,
         "continuation_retry": {
             "quota_recovery": True, "prior": prior, "journal": "absent", "now_ms": now_ms,
-            "selection_event": native, "selection_quota_exhausted": True,
         },
     })
     assert res["retry_allowed"] is True
@@ -753,13 +757,12 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
             "session": s_b, "goal": g_b, "goal_active": True, "queued_turn_count": 0, "request": req_b,
             "continuation_retry": {
                 "quota_recovery": True, "prior": prior_b, "journal": "absent", "now_ms": now_ms,
-                "selection_event": nat_b, "selection_quota_exhausted": True,
             },
         })
         assert rejected["retry_allowed"] is False
 
     # Unexplained state_written=True (read-only turn-start hook) on quota_exhausted
-    # or legacy selection_quota_exhausted must still fail closed.
+    # or a missing error code must still fail closed even with a legacy hint.
     for code in ("quota_exhausted", None):
         admit_u, _, _, s_u, g_u, req_u, prior_u, nat_u = _unbound_choice_fixture(
             suffix=suffix, error_code=code, local_hook_write=False,
@@ -772,7 +775,7 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
             "session": s_u, "goal": g_u, "goal_active": True, "queued_turn_count": 0, "request": req_u,
             "continuation_retry": {
                 "quota_recovery": True, "prior": prior_u, "journal": "absent", "now_ms": now_ms,
-                "selection_event": nat_u, "selection_quota_exhausted": True,
+                "selection_quota_exhausted": True,
             },
         })
         assert denied_u["retry_allowed"] is False
@@ -789,7 +792,6 @@ def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_close
         "session": session, "goal": goal, "goal_active": True, "queued_turn_count": 0, "request": request,
         "continuation_retry": {
             "quota_recovery": True, "prior": prior, "journal": "absent", "now_ms": early_ms,
-            "selection_event": native, "selection_rejected": True,
         },
     })
     assert early["retry_allowed"] is False
@@ -801,7 +803,6 @@ def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_close
         "session": session, "goal": goal, "goal_active": True, "queued_turn_count": 0, "request": request,
         "continuation_retry": {
             "quota_recovery": True, "prior": prior, "journal": "absent", "now_ms": due_ms,
-            "selection_event": native, "selection_rejected": True,
         },
     })
     assert due["retry_allowed"] is True
@@ -819,7 +820,6 @@ def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_close
         "session": s_c, "goal": g_c, "goal_active": True, "queued_turn_count": 0, "request": req_c,
         "continuation_retry": {
             "quota_recovery": True, "prior": prior_c, "journal": "absent", "now_ms": due_ms,
-            "selection_event": nat_c, "selection_rejected": True,
         },
     })
     assert due_c["retry_allowed"] is True
@@ -835,7 +835,6 @@ def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_close
         "session": s_ext, "goal": g_ext, "goal_active": True, "queued_turn_count": 0, "request": req_ext,
         "continuation_retry": {
             "quota_recovery": True, "prior": prior_ext, "journal": "absent", "now_ms": due_ms,
-            "selection_event": nat_ext, "selection_rejected": True,
         },
     })
     assert denied_ext["retry_allowed"] is False
@@ -850,7 +849,6 @@ def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_close
             "session": s_b, "goal": g_b, "goal_active": True, "queued_turn_count": 0, "request": req_b,
             "continuation_retry": {
                 "quota_recovery": True, "prior": prior_b, "journal": "absent", "now_ms": due_ms,
-                "selection_event": nat_b, "selection_rejected": True,
             },
         })
         assert denied["retry_allowed"] is False
@@ -1026,7 +1024,6 @@ def test_quota_recovery_distinguishes_partial_observation_from_uncertain_effects
             "continuation_retry": {
                 "quota_recovery": True, "prior": {**prior, "response": {"native_loopx": event}},
                 "journal": "absent", "now_ms": now_ms,
-                "selection_event": event, "selection_quota_exhausted": True,
             },
         })
 

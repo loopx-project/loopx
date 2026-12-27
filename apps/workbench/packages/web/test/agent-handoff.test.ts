@@ -511,20 +511,27 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', '
       return;
     }
     await act(async () => t.mock.timers.tick(10_000));
+    assert.equal(stalled[0].aborted, false);
+    assert.ok(text().includes(tr('loopx.original.loadingHistory')));
+    assert.equal(checks, 1);
+    await act(async () => t.mock.timers.tick(90_000));
+    assert.equal(stalled[0].aborted, false);
+    assert.equal(checks, 1, 'elapsed time does not discard or duplicate the read');
+    const retry = ui.root.findByProps({ role: 'status' }).findByType('button');
+    await act(async () => retry.props.onClick());
     assert.equal(stalled[0].aborted, true);
-    const retry = ui.root.findByProps({ role: 'alert' }).findByType('button');
-    if (stall === 'directory') await act(async () => t.mock.timers.tick(20_000));
-    else await act(async () => retry.props.onClick());
     assert.equal(checks, 2, 'recheck registration before retrying the transcript');
     if (stall === 'persistent' || stall === 'revoked') {
-      await act(async () => t.mock.timers.tick(15_000));
-      const alert = ui.root.findByProps({ role: 'alert' });
-      assert.ok(!text().includes(tr('common.loading')));
+      await act(async () => t.mock.timers.tick(45_000));
       assert.deepEqual(reads, ['GET ' + directory, 'GET ' + directory]);
-      if (stall === 'revoked') return;
-      assert.equal(stalled[1].aborted, true);
+      if (stall === 'revoked') {
+        assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+        return;
+      }
+      assert.equal(stalled[1].aborted, false);
       blocked = false;
-      await act(async () => alert.findByType('button').props.onClick());
+      await act(async () => ui.root.findByProps({ role: 'status' }).findByType('button').props.onClick());
+      assert.equal(stalled[1].aborted, true);
     }
     assert.match(text(), /Verified result/);
     assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)/);
@@ -551,12 +558,15 @@ test('operator link loads inline history once and loses both reply and text on r
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
   Object.assign(globalThis, { React });
   const reads: string[] = [];
+  let finish!: () => void;
+  const slow = new Promise<void>(resolve => { finish = resolve; });
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     reads.push(path);
     if (path.includes('native-turn?')) return Response.json({
       ok: true, available: true, session_id: 'received', managed_agent_id: 'editor',
     });
     if (reads.length > 1) return new Response(null, { status: 403 });
+    await slow;
     assert.equal(new Headers(init.headers).get('X-LoopX-Managed-History'), '"edition"');
     return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
       managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session],
@@ -575,6 +585,10 @@ test('operator link loads inline history once and loses both reply and text on r
     handoff, active: true, operatorLinkId: 'reader', token: 'test',
   })); });
   const text = () => JSON.stringify(ui.toJSON());
+  await act(async () => t.mock.timers.tick(22_000));
+  assert.equal(reads.filter(path => !path.includes('native-turn?')).length, 1);
+  assert.doesNotMatch(text(), /Visible chapter|textarea/);
+  await act(async () => finish());
   assert.match(text(), /Visible chapter/);
   assert.doesNotMatch(text(), /Private setup|data-managed-controls/);
   assert.equal(ui.root.findAllByType('textarea').length, 1);

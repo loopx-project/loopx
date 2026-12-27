@@ -1,12 +1,24 @@
 import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { hasLinkedReceiver } from './launch';
 import type { Thread } from '../api';
-import { managedSidebarGoals, managedSidebarSessions, type OriginalConversation } from './original-conversations';
+import { managedSidebarGoals, managedSidebarSessions, originalConversations, type OriginalConversation } from './original-conversations';
 import type { LoopxGoal } from './status';
 
 export type SidebarOriginal = OriginalConversation & { goalTitle?: string };
 type Directory = Map<string, SidebarOriginal[]>;
 type Activity = Pick<OriginalConversation, 'sessionId' | 'goalId' | 'agentId' | 'instance' | 'activeTurnId' | 'continueGoal'>;
 export const ObserveManagedActivity = createContext<((activity: Activity) => void) | undefined>(undefined);
+
+/** A local link is a lookup hint. Only the member directory can verify its activity. */
+export function sidebarReceiver(thread: Thread) {
+  const binding = thread.loopx;
+  if (!binding || binding.goalMissing || thread.loopxInfo?.missing || !hasLinkedReceiver(binding)) return;
+  const { handoff, managedLaunch } = binding;
+  if (!handoff && !managedLaunch?.confirmed) return;
+  const sessionId = handoff ? handoff.sessionId : managedLaunch?.sessionId;
+  const agentId = handoff ? handoff.source.agentId : binding.managedAgentId;
+  if (sessionId && agentId) return { sessionId, agentId, goalId: binding.goalId, instance: binding.goalInstanceId };
+}
 
 /** Identity key covering only the fields that affect sidebar session discovery. */
 export function sidebarGoalsKey(goals: readonly LoopxGoal[]): string {
@@ -36,6 +48,11 @@ function withActivity(row: SidebarOriginal, update?: Activity) {
 /** Discover local receivers without waiting for the full board. A directory
  * label is only a hint. Core rechecks membership and lifetime for every row. */
 export function useManagedSidebar(token: string | undefined, goals: readonly LoopxGoal[] | undefined, threads: readonly Thread[]) {
+  // Thread order and timestamps change often. Only changed links need a new read.
+  const links = useMemo(() => [...new Set(threads.flatMap(thread => {
+    const hint = sidebarReceiver(thread);
+    return hint ? [JSON.stringify(hint)] : [];
+  }))].sort().join('\n'), [threads]);
   const [snapshot, setSnapshot] = useState<{ token: string; rows: Directory }>();
   // Preserve only observations made during this directory read. A late page
   // must not restore a setting the owner just disabled or a turn that ended.
@@ -57,42 +74,73 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
     pendingReads.current = { token, updates };
     const controller = new AbortController();
     const { signal } = controller;
-    // Never restore rows from a previous roster when a board read fails.
+    const hints = links ? links.split('\n').map(line => JSON.parse(line) as NonNullable<ReturnType<typeof sidebarReceiver>>) : [];
+    const linked = new Set(hints.map(hint => hint.sessionId));
+    const verified: Directory = new Map();
+    function publish(goalId: string, incoming: SidebarOriginal[]) {
+      if (signal.aborted) return;
+      verified.set(goalId, incoming);
+      const group = incoming.map(row => withActivity(row, updates.get(row.sessionId)));
+      setSnapshot(previous => {
+        const rows = new Map(previous && previous.token === token ? previous.rows : []);
+        if (group.length) rows.set(goalId, group);
+        else rows.delete(goalId);
+        return { token: token!, rows };
+      });
+    }
     if (!goals) setSnapshot(undefined);
     void (async () => {
       const scopes = goals
         ? goals.filter(goal => goal.registeredAgents?.length)
         : await managedSidebarGoals(token, signal).catch(() => []);
-      // Two low-priority lanes leave room for the active conversation.
+      const byGoal = new Map(scopes.map(goal => [goal.goalId, goal]));
       const pending = scopes.values();
-      async function read(owner: string) {
-        for (const goal of pending) {
+      const bound = hints.values();
+      // Resolve links independently of inventory. Check every identity with
+      // Core, even when a different member or an entire index never returns.
+      async function readBound(owner: string) {
+        for (const hint of bound) {
           if (signal.aborted) return;
-          const publish = (sessions: OriginalConversation[]) => {
+          const goal = byGoal.get(hint.goalId);
+          if (!goal || (goal.registeredAgents && !goal.registeredAgents.includes(hint.agentId))) continue;
+          const rows = await originalConversations(hint.goalId, hint.agentId, owner, signal, null, hint.sessionId).catch(() => []);
+          const match = rows.find(row => row.sessionId === hint.sessionId && row.instance === hint.instance);
+          const group = verified.get(hint.goalId) ?? [];
+          if (!match) {
             if (signal.aborted) return;
-            const verified = sessions.map(row => ({
-              ...withActivity(row, updates.get(row.sessionId)), goalTitle: goal.title,
-            }));
             setSnapshot(previous => {
-              const rows = new Map(previous?.token === owner ? previous.rows : []);
-              if (verified.length) rows.set(goal.goalId, verified);
-              else rows.delete(goal.goalId);
-              return { token: owner, rows };
+              if (!previous || previous.token !== token) return previous;
+              const current = previous.rows.get(hint.goalId);
+              if (!current?.some(row => row.sessionId === hint.sessionId && row.instance === hint.instance)) return previous;
+              const rows = new Map(previous.rows);
+              rows.set(hint.goalId, current.filter(row => row.sessionId !== hint.sessionId || row.instance !== hint.instance));
+              return { token: previous.token, rows };
             });
-          };
-          const sessions = await managedSidebarSessions(goal.goalId, goal.registeredAgents, owner, signal, publish)
-            .catch(() => []);
-          if (!sessions.length) publish([]);
+          } else if (!group.some(row => row.sessionId === match.sessionId)) {
+            publish(hint.goalId, [...group, { ...match, goalTitle: goal.title }]);
+          }
         }
       }
-      await Promise.all([read(token), read(token)]);
+      async function readIndex(owner: string) {
+        for (const goal of pending) {
+          if (signal.aborted) return;
+          const show = (sessions: OriginalConversation[]) => {
+            const direct = verified.get(goal.goalId)?.filter(row => linked.has(row.sessionId)) ?? [];
+            publish(goal.goalId, [...direct, ...sessions.map(row => ({ ...row, goalTitle: goal.title }))]);
+          };
+          const sessions = await managedSidebarSessions(goal.goalId, goal.registeredAgents, owner, signal, show, linked)
+            .catch(() => []);
+          if (!sessions.length) show([]);
+        }
+      }
+      await Promise.all([readBound(token), readBound(token), readIndex(token), readIndex(token)]);
       if (!signal.aborted) pendingReads.current = null;
     })();
     return () => { controller.abort(); pendingReads.current = null; };
-  }, [token, goals]);
+  }, [token, goals, links]);
   return useMemo(() => {
     if (!token || snapshot?.token !== token) return { observe: token ? observe : undefined };
-    // Bindings change where a verified session appears, never what we fetch.
+    // Never list a bound row twice.
     const bound = new Set(threads.flatMap(({ loopx }) =>
       [loopx?.handoff?.sessionId, loopx?.managedLaunch?.sessionId].filter(Boolean)));
     const managedSessions = new Map<string, SidebarOriginal>();

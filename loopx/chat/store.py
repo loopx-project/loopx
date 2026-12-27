@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import threading
@@ -106,18 +105,6 @@ def _read_jsonl(path: Path, *, raise_on_error: bool = False, strict: bool = Fals
 
 def _atomic_write_json(path: Path, payload: dict[str, Any], *, preserve_mode: bool = False) -> None:
     write_json_atomic(path, payload, mode=0o600, preserve_mode=preserve_mode, directory_mode=0o700, separators=(",", ":"), indent=None)
-
-
-def _append_jsonl_rows(path: Path, rows: list[dict[str, Any]]) -> None:
-    if not rows:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with path.open("a", encoding="utf-8") as handle:
-        for payload in rows:
-            handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(path, 0o600)
 
 
 class ChatSessionBusyError(ValueError):

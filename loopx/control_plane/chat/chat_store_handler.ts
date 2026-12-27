@@ -65,6 +65,7 @@ import {
   sessionSnapshot,
   updateSession,
 } from "./chat_session_store.ts";
+import { checkpointTurnProgress } from "./chat_turn_buffer.ts";
 import { throwChatValueError } from "./chat_store_io.ts";
 
 type ChatStoreOp = (params: JsonObject) => Promise<JsonObject>;
@@ -114,6 +115,7 @@ const CHAT_STORE_OPS: Readonly<Record<string, ChatStoreOp>> = {
   "turn.history": historyTurns,
   "turn.previous_replies": previousReplyTurns,
   "turn.retain_native_result": retainNativeResult,
+  "turn.checkpoint_progress": checkpointTurnProgress,
   "turn.update": updateTurn,
   "turn.begin_interrupt": beginTurnInterrupt,
   "turn.finalize_managed_completion": finalizeManagedTurnCompletion,
@@ -150,6 +152,7 @@ const OPS_WITH_TURN_ID = new Set([
   "queue.fail_unrecoverable",
   "turn.load",
   "turn.retain_native_result",
+  "turn.checkpoint_progress",
   "turn.update",
   "turn.begin_interrupt",
   "turn.finalize_managed_completion",

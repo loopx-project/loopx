@@ -206,7 +206,19 @@ def test_managed_history_discovers_lost_requests_only_for_eligible_turns(tmp_pat
     with effect_runtime_request_scope():
         assert not discover(views[:2])
         assert discover(views[:3])
+        if presentation.sys.platform != "win32":
+            assert not discover(views[:3])  # Unrelated unchanged route stays out of the hot path.
+        path.write_text(json.dumps({"session_id": sid, "client_turn_id": "legacy"}))
         assert discover(views[-1:])
+        assert discover(views[-1:])  # Even an unchanged match is reopened.
+        path.write_text("{")
+        assert discover(views[:3])
+        assert discover(views[:3])  # Unreadable is never evidence of absence.
+        replacement = routes / "next.tmp"
+        replacement.write_text(json.dumps({"session_id": sid, "client_turn_id": "owner"}))
+        replacement.replace(path)
+        assert discover(views[:3])
+        assert discover(views[:3])
 
 
 def test_plain_terminal_turn_cache_and_original_turn_reader_reuse_stat_fingerprints(

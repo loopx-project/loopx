@@ -610,6 +610,22 @@ def committed_steward_result_matches_request(
     return False
 
 
+def append_native_result(
+    store: StewardStoreProtocol, session_id: str, turn_id: str, result: Mapping[str, object],
+) -> None:
+    """Confirm a lost acknowledgement without submitting another result or rerunning the Turn."""
+    try:
+        store.append_event(session_id, turn_id, kind="native_loopx.result", payload=dict(result))
+    except (OSError, EffectRuntimeResponseAmbiguous):
+        if result.get("ok") is not True or result.get("status") != "committed":
+            raise
+        # The store drains any pending batch using its original append IDs.
+        events = store.events_after(session_id, turn_id, None)
+        recorded = [row.get("payload") for row in events if row.get("kind") == "native_loopx.result"]
+        if recorded != [result]:
+            raise
+
+
 def has_committed_steward_result(
     store: StewardStoreProtocol, turn: Mapping[str, object], *, runtime_root: Path, include_response: bool = False,
 ) -> bool:

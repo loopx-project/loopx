@@ -136,6 +136,7 @@ def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str
             store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"])
         )
         sessions = []
+        admitted = None
         for row in rows:
             session = store.load_session(row["session_id"])
             if not session or session.get("session_id") != row["session_id"] or session.get("managed_agent_id") != managed_agent_id:
@@ -146,6 +147,7 @@ def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str
             except (ValueError, RuntimeError):
                 continue
             if selected:
+                admitted = session
                 row = store.public_session(session)
                 permission = managed_oar_permission(handler.server.runtime_controller, session)
                 if permission is not None:
@@ -158,10 +160,10 @@ def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str
         # admitted receiver can opt in, including the legacy null Goal lifetime.
         opening = getattr(handler, "headers", {}).get("X-LoopX-Managed-History") if selected else None
         if selected and opening is not None:
-            if (not sessions or opening != json.dumps(identity["goal_instance_id"])
+            if (admitted is None or opening != json.dumps(identity["goal_instance_id"])
                     or sessions[0]["goal_instance_id"] != identity["goal_instance_id"]):
                 return handler._send_error("Managed conversation unavailable.", status=409)
-            return handler._session_snapshot(selected[0], directory=directory)
+            return handler._session_snapshot(selected[0], managed_open=(directory, admitted))
         return handler._send_json(directory)
     except (ValueError, RuntimeError, OSError, KeyError):
         return handler._send_error("The registered Agent's original managed conversations are unavailable.", status=409)

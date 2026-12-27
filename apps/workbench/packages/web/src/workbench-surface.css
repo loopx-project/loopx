@@ -662,7 +662,49 @@
   min-width: 0;
 }
 
-/* Unified restrained 6px status dot; only active (running/waiting) Loop rows show a 10px ∞ mark. */
+/* Unified fixed-width 14x14 SVG session mode slot (shape = mode, color/motion = execution state). */
+.thread-mode-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: color-mix(in srgb, var(--muted) 78%, transparent);
+}
+
+.thread-mode-icon.is-idle {
+  color: color-mix(in srgb, var(--muted) 78%, transparent);
+}
+
+/* Separate the quiet mode tint from verified execution colors and motion. */
+.thread-mode-icon.is-managed.is-idle {
+  color: color-mix(in srgb, var(--wb-accent) 70%, var(--muted));
+}
+
+.thread-mode-icon.is-attached.is-idle[data-binding-status="attached_core"],
+.thread-mode-icon.is-attached.is-idle[data-binding-status="attached_workbench"] {
+  color: color-mix(in srgb, var(--wb-accent) 55%, var(--muted));
+}
+
+.thread-mode-icon.is-waiting {
+  color: var(--wb-amber-dot);
+}
+
+.thread-mode-icon.is-running {
+  color: var(--loopx-running, var(--wb-accent));
+  animation: wb-dot-breathe 2.2s ease-in-out infinite;
+}
+
+.thread-mode-icon.is-autocontinue {
+  color: var(--loopx-autocontinue, var(--goal-green));
+}
+
+.thread-mode-icon.is-error {
+  color: var(--danger);
+}
+
+/* Unified restrained 6px status dot; kept for non-sidebar consumers like GoalConversationsList. */
 .thread-row-dot {
   width: 6px;
   height: 6px;
@@ -703,6 +745,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .thread-mode-icon.is-running,
   .thread-row-dot.is-running,
   .thread-row-loop.is-running,
   .loop-inline-dot.is-running,
@@ -712,12 +755,114 @@
 }
 
 .thread-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 12.8px;
   font-weight: 450;
   color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* On-demand accessible legend popover in the sidebar footer for touch and keyboard discovery. */
+.sidebar-float-leading {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sidebar-legend-popover {
+  margin: 0 8px 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  pointer-events: auto;
+}
+
+.sidebar-legend-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-legend-head strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sidebar-legend-close {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sidebar-legend-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.sidebar-legend-group,
+.sidebar-legend-selected {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sidebar-legend-selected {
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sidebar-legend-section {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--faint);
+  letter-spacing: 0.02em;
+}
+
+.sidebar-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.sidebar-legend-selected-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.sidebar-legend-selected-text strong {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-legend-selected-text span {
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .thread-right-meta {
@@ -1825,14 +1970,16 @@
 /* ==========================================================================
    6. Pure-White 1px Inline Decision Card (1 / 2 / 3 (esc)) + Quiet Composer
    ========================================================================== */
-/* solid chrome: keep scroller strictly between topbar and composer so nothing clips behind either bar */
+/* Keep solid topbar clear, while letting .scroller extend to the viewport bottom behind the
+   transparent floating .composer-slot so conversation text flows cleanly beside status pills
+   and below the composer capsule; matching padding-bottom keeps the final line unobstructed. */
 .main:has(> .composer-slot) > .scroller {
   margin-top: 0;
-  margin-bottom: 0;
+  margin-bottom: calc(-1 * var(--chat-bottom-overlap, 0px));
   padding-top: 12px;
-  padding-bottom: 24px;
+  padding-bottom: calc(var(--chat-bottom-overlap, 0px) + var(--composer-clear, 24px));
   scroll-padding-top: 12px;
-  scroll-padding-bottom: 24px;
+  scroll-padding-bottom: calc(var(--chat-bottom-overlap, 0px) + var(--composer-clear, 24px));
 }
 
 /* Unify Steward page chrome with regular chat: solid in-flow topbar, flat topbar buttons, zero outer scroller padding. */
@@ -1884,28 +2031,103 @@
   border-color: var(--wb-border-card);
 }
 
+/* Keep the floating bottom chrome transparent so scrolling conversation text passes cleanly
+   beside status pills and below the composer capsule instead of painting an opaque slab.
+   Empty wrapper space lets scroll/tap pass straight through to .scroller; interactive controls
+   opt back into pointer events. */
 .composer-slot {
   position: relative;
   z-index: 12;
-  background: var(--bg) !important;
-  padding-top: 8px;
+  background: transparent !important;
+  padding-top: 0;
+  pointer-events: none;
 }
 
-.composer-slot::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: -20px;
-  height: 20px;
+.composer-slot::before,
+.composer-slot::after {
+  display: none !important;
+}
+
+.composer-slot > .main-dock,
+.composer-slot > .main-dock > .wb-sup-pills,
+.composer-slot > .composer,
+.composer-slot > .composer > .composer-anchor {
   pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--bg));
+}
+
+.composer-slot .composer-box,
+.composer-slot .wb-sup-pill,
+.composer-slot .wb-sup-card,
+.composer-slot .steward-chat-retained-receipts,
+.composer-slot .goal-todo-dock,
+.composer-slot .goal-card,
+.composer-slot .writing-bar,
+.composer-slot .action-sheet,
+.composer-slot .voice-orb,
+.composer-slot .voice-reconnect-row,
+.composer-slot .team-task-notice,
+.composer-slot .agent-handoff-source,
+.composer-slot .turn-feedback,
+.composer-slot .work-summary,
+.composer-slot .original-queue-tray,
+.composer-slot .original-reply-access,
+.composer-slot .pop-panel,
+.composer-slot .queue,
+.composer-slot button,
+.composer-slot a,
+.composer-slot input,
+.composer-slot textarea,
+.composer-slot select,
+.composer-slot [role="dialog"] {
+  pointer-events: auto;
+}
+
+/* Keep the floating back-to-bottom button cleanly above .composer-slot without blocking empty space. */
+.jump-anchor {
+  z-index: 14;
+  pointer-events: none;
+}
+
+.jump-anchor > .jump-btn {
+  pointer-events: auto;
+  background: var(--surface) !important;
+  border: 1px solid var(--wb-border-card) !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08) !important;
 }
 
 .composer-box {
   background: var(--surface) !important;
   border: 1px solid var(--wb-border-card) !important;
-  transition: border-color 0.14s ease;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06) !important;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .composer-box {
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34) !important;
+  }
+  :root:not([data-theme='light']) .jump-anchor > .jump-btn {
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.36) !important;
+  }
+}
+
+:root[data-theme='dark'] .composer-box,
+[data-theme='dark'] .composer-box {
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34) !important;
+}
+
+:root[data-theme='dark'] .jump-anchor > .jump-btn,
+[data-theme='dark'] .jump-anchor > .jump-btn {
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.36) !important;
+}
+
+@media (max-width: 640px) {
+  .main:has(> .composer-slot) {
+    --composer-clear: 24px;
+  }
+  .composer-slot > .composer {
+    padding-bottom: calc(8px + var(--safe-bottom));
+  }
 }
 
 /* Open (focused or with content): a quiet rounded box; the phone's unfocused pill keeps its own
@@ -2368,7 +2590,8 @@
   gap: 6px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .wb-sup-pill.is-needs {
@@ -2402,7 +2625,7 @@
   font-weight: 600;
 }
 .wb-sup-pill.is-progress.is-live:not(.is-active) {
-  background: var(--loopx-blue-soft, rgba(47, 91, 211, 0.12));
+  background: color-mix(in srgb, var(--loopx-blue, #2f5bd3) 14%, var(--surface));
   color: var(--loopx-blue, #2f5bd3);
 }
 .wb-sup-pill.is-active .sidebar-ws-dot.is-running {
@@ -2422,8 +2645,11 @@
     background: rgba(72, 152, 255, 0.16);
     color: #6cb2ff;
   }
+  :root:not([data-theme='light']) .wb-sup-pill {
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
+  }
   :root:not([data-theme='light']) .wb-sup-pill.is-needs {
-    background: rgba(43, 127, 255, 0.18);
+    background: color-mix(in srgb, #2b7fff 22%, var(--surface));
     color: #6cb2ff;
   }
   :root:not([data-theme='light']) .wb-sup-pill.is-needs.is-active,
@@ -2450,9 +2676,14 @@
   color: #6cb2ff;
 }
 
+:root[data-theme='dark'] .wb-sup-pill,
+[data-theme='dark'] .wb-sup-pill {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
 :root[data-theme='dark'] .wb-sup-pill.is-needs,
 [data-theme='dark'] .wb-sup-pill.is-needs {
-  background: rgba(43, 127, 255, 0.18);
+  background: color-mix(in srgb, #2b7fff 22%, var(--surface));
   color: #6cb2ff;
 }
 
@@ -2671,9 +2902,11 @@
 /* ==========================================================================
    7. #10153 New Loop Empty State: Minimal 2x2 Single-Line Pills + Feather Discovery
    ========================================================================== */
+.main:has(> .composer-slot) > .scroller:has(> .empty.empty-loop-start),
 .scroller:has(> .empty.empty-loop-start) {
   display: flex;
   flex-direction: column;
+  margin-bottom: 0;
   padding-top: 12px;
   padding-bottom: 24px;
 }
@@ -5202,7 +5435,7 @@
 .wb-dispatch-state.is-error { color: var(--danger); }
 .loop-goal-autocontinue, .wb-managed-chip.is-autocontinue, .wb-dispatch-state.is-autocontinue,
 .thread-row-loop.is-autocontinue, .thread-note.is-autocontinue { color: var(--goal-green); }
-.loop-goal-autocontinue { flex: none; font-size: 16px; line-height: 1; }
+.loop-goal-autocontinue { flex: none; display: inline-flex; align-items: center; justify-content: center; }
 .wb-managed-chip.is-autocontinue { border-color: color-mix(in srgb, var(--goal-green) 36%, var(--border)); }
 .wb-dock-item-action {
   flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px;

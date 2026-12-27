@@ -525,6 +525,7 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     check = managed_retry.recovery_probe(service, actor, choices=choices)
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     if failure == "interrupted":
+        assert prior["first_event_at"] is None
         assert prior["response"] is None and not check(operation, prior)
     if both_before:
         # Both selectors ran before cutover. Repeating a wake on that same
@@ -547,12 +548,13 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     if failure == "interrupted":
         events = store.recovery_events(sid, prior["turn_id"])
         event = events[-2]["payload"]
+        assert not check(operation, {**prior, "first_event_at": 123})
         with monkeypatch.context() as corrupt:
             corrupt.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
             assert not check(operation, prior)
             for change in ({"agent_selection": {"host_invoked": True, "todo_id": todo}},
                            {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}},
-                           {"error_code": "unknown_failure"}):
+                           {"error_code": "unknown_failure"}, {"error_code": None}):
                 mutated = [*events[:-2], {**events[-2], "payload": {**event, **change}}, events[-1]]
                 corrupt.setattr(store, "recovery_events", lambda *a, **kw: mutated)
                 assert not check(operation, prior)
@@ -1073,6 +1075,9 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         ).turn
         tid = turn["turn_id"]
         store.update_turn(sid, tid, status="starting")
+        if status == "failed":
+            store.update_turn(sid, tid, upstream_turn_id="original")
+            store.append_event(sid, tid, kind="turn.started", payload={"upstream_turn_id": "original"})
         if stopped:
             # A crash after recording Stop can still leave a server_restarted terminal.
             assert store.begin_turn_interrupt(sid, tid, expected_statuses={"starting"})
@@ -1084,6 +1089,29 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
         assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
         assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
+        events = store.recovery_events(sid, tid)
+        if stopped:
+            # A valid JSONL tail with the Stop row missing is still incomplete.
+            without_stop = [e for e in events if e["kind"] != "turn.interrupt_requested"]
+            assert len(without_stop) == len(events) - 1
+            with monkeypatch.context() as gap:
+                gap.setattr(store, "recovery_events", lambda *a, **kw: without_stop)
+                assert probe(op, op, prior) is None
+            continue
+        with monkeypatch.context() as gap:
+            gap.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
+            assert probe(op, op, prior) is None
+            wrong = {**events[-1], "payload": {"error_code": "other"}}
+            gap.setattr(store, "recovery_events", lambda *a, **kw: [*events[:-1], wrong])
+            assert probe(op, op, prior) is None
+        prepared = {"planned_method": "thread/resume",
+                    "source_thread_id": store.load_session(sid)["upstream_thread_id"]}
+        resumed = {**prior, "native_context_preparation": prepared}
+        assert probe(op, op, resumed) == op + ".precommit-retry"
+        for source in (None, "", "unrelated"):
+            prepared["source_thread_id"] = source
+            assert probe(op, op, resumed) is None
+        assert probe(op, op, {**prior, "upstream_turn_id": "other"}) is None
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1180,6 +1208,24 @@ def test_idle_codex_permission_is_versioned_and_bound_to_original_member(steward
     assert not client.opens
     with pytest.raises(ValueError, match="unsupported chat session fields"):
         store.update_session(sid, managed_permission_mode="unrestricted_explicit")
+
+    # Even an expired reservation blocks the change until steering settles.
+    queued, _ = store.create_queued_turn(sid, client_turn_id="followup", message="Please wait.")
+    path = store._turn_path(sid, queued["turn_id"])
+    idle = store.load_session(sid)
+    pending = json.loads(path.read_text())
+    expired = {**pending, "expires_at": "2000-01-01T00:00:00Z"}
+    reservation = {"schema_version": "loopx_chat_queue_steering_v1", "status": "pending",
+                   "client_ingress_id": "input", "target_turn_id": "prior", "operation_id": "steer"}
+    for blocked in (pending, {**expired, "_queue_steering": reservation},
+                    {**expired, "session_id": "another"}):
+        path.write_text(json.dumps(blocked))
+        assert post(**request)[0] == 409
+        assert store.load_session(sid) == idle
+        assert json.loads(path.read_text()) == blocked
+    path.write_text(json.dumps(expired))
+    assert post(**request)[0] == 200
+    assert json.loads(path.read_text())["status"] == "timed_out"
 
 
 def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_members(tmp_path):
@@ -1611,6 +1657,7 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
     due_ms = int(completed.timestamp() + 60) * 1000
     monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
     assert offer() is None
+    assert runtime._managed_continuation_checks[sid]["reason"] == "transient_prehost"
     assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
     monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
     assert offer() == offer() == slot + ".precommit-retry"

@@ -20,9 +20,10 @@ import time
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
 )
 from tests.control_plane.turn_interruption_oracle import (
     INPUT_CSV,
@@ -154,7 +155,6 @@ def fixture_module():
 def export_host(tmp_path, monkeypatch):
     from loopx.hosts.oar_client import OarSessionClient
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     # The CLI can die by design. Keep the daemon handle in pytest so teardown
     # never needs to rediscover a PID or start a replacement to shut it down.
     directory = tmp_path / "oar-host"

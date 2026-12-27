@@ -6,16 +6,9 @@ from typing import Any
 from .control_plane.runtime.decision_freshness import (
     decision_freshness_warning as runtime_decision_freshness_warning,
 )
-from .control_plane.handoff.project_agent_context import (
-    assemble_project_agent_context,
-    command_block,
-    compact_packet_text,
-    redact_local_absolute_paths,
-)
-from .control_plane.handoff.review_packet_context import (
-    project_asset_source_line,
-    todo_text_from_project_asset,
-)
+from .presentation.local_path_redaction import redact_local_paths
+from .control_plane.handoff.project_agent_context import assemble_project_agent_context
+from .control_plane.runtime.public_safety import compact_text as compact_packet_text
 from .control_plane.handoff.handoff_fragments import render_handoff_transport
 
 
@@ -89,7 +82,7 @@ def decision_freshness_packet_lines(warning: dict[str, Any] | None) -> list[str]
     lines.append(
         "处理方式：这不是仓库回滚；只在审批/转交这一瞬间重读当前控制面状态后再复用旧决策。"
     )
-    return [redact_local_absolute_paths(line) for line in lines]
+    return [redact_local_paths(line) for line in lines]
 
 
 def stale_latest_run_packet_lines(warning: dict[str, Any] | None) -> list[str]:
@@ -104,7 +97,7 @@ def stale_latest_run_packet_lines(warning: dict[str, Any] | None) -> list[str]:
         f"latest_run_generated_at={compact_packet_text(str(warning.get('latest_run_generated_at') or ''), limit=80)} "
         f"reason={compact_packet_text(str(warning.get('reason') or ''), limit=120)}",
     ]
-    return [redact_local_absolute_paths(line) for line in lines]
+    return [redact_local_paths(line) for line in lines]
 
 
 def human_prompt(kind: str) -> dict[str, str]:
@@ -187,7 +180,7 @@ def build_review_packet(
     except ValueError as exc:
         return {"ok": False, "goal_id": goal_id, "error": str(exc)}
     item, kind = context.item, context.kind
-    handoff = context.payload()
+    handoff = context.handoff
     prompt = human_prompt(kind)
     question = (
         str(item.get("operator_question") or prompt["question"])
@@ -199,9 +192,9 @@ def build_review_packet(
         if isinstance(item, dict)
         else "当前状态源没有对应的 action card。"
     )
-    user_todo_text = todo_text_from_project_asset(item, "user_todos")
-    asset_source_line = project_asset_source_line(context.asset_source)
-    authority_summary = context.authority_summary
+    user_todo_text = context.user_todo_text
+    asset_source_line = context.asset_source_line
+    authority_summary = handoff["authority_summary"]
     freshness_warning = runtime_decision_freshness_warning(
         status_payload,
         goal_id=goal_id,
@@ -221,8 +214,8 @@ def build_review_packet(
         else None
     )
     stale_latest_run_lines = stale_latest_run_packet_lines(stale_latest_run_warning)
-    approved_handoff = context.approved_handoff
-    effective_kind = context.effective_kind
+    approved_handoff = handoff["operator_gate_approved_handoff"]
+    effective_kind = handoff["kind"]
     gate_commands = (
         operator_gate_decision_commands(status_payload, goal_id)
         if kind == "controller"
@@ -284,7 +277,7 @@ def build_review_packet(
                 "【用户本地 Gate 记录草稿】",
                 "用途：人确认后，由用户或主控先 dry-run 预览 durable operator gate；不要把它当作项目 Agent 执行命令。",
                 "记录规则：保留 --dry-run 只预览；确认写入 durable operator gate 时再删除 --dry-run。若拒绝或暂缓，只把 --decision 和 --reason-summary 改成 reject / defer 与一句 public-safe 原因。",
-                command_block(gate_command),
+                f"```bash\n{gate_command}\n```",
             ]
         )
     lines.extend(

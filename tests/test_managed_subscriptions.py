@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 from loopx.capabilities.native_chat import codex_auth, managed_subscription as pins
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
@@ -85,9 +87,7 @@ def test_conditional_member_launch_across_controllers(steward, tmp_path, monkeyp
 
     from loopx.chat.runtime import ChatRuntimeController
     from test_native_steward_managed_mode import original, storage
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)

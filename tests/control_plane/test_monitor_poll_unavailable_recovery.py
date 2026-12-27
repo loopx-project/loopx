@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import isolate_sqlite_runtime
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.testing.canary_harness import read_run_index
 from loopx.todos import update_goal_todo
@@ -54,7 +55,6 @@ def _poll_cli(registry: Path, runtime: Path, poll: tuple[str, ...], actor: str |
 def test_pending_poll_cannot_be_closed_as_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, material: bool, actor: str | None,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _state, monitor, poll = _fixture(
         tmp_path,
         provider=provider,

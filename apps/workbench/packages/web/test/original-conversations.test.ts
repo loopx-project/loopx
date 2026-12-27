@@ -1977,16 +1977,16 @@ test('a slow member cannot erase a verified sibling or publish after a change of
   const sessions = members.map(id => ({
     ...session, session_id: id, managed_agent_id: id, channel_id: 'agent.' + id,
   }));
-  let deadline!: AbortController;
-  ctx.mock.method(AbortSignal, 'timeout', () => (deadline = new AbortController()).signal);
+  let failRead!: () => void;
   let late!: () => void;
   ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const member = new URL(url, 'http://localhost').searchParams.get('managed_agent_id');
     const owner = new Headers(init.headers).get('Authorization');
     if (owner === 'Bearer other') return Response.json({ ...directory, sessions: [] });
     if (!member) return Response.json({ ...directory, sessions });
-    if (member === 'reader') return new Promise<Response>((_, reject) =>
-      init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+    if (member === 'reader') return new Promise<Response>((_, reject) => {
+      failRead = () => reject(new TypeError('connection closed'));
+    });
     const reply = () => Response.json({ ...directory, managed_agent_id: member,
       sessions: sessions.filter(row => row.managed_agent_id === member) });
     if (member === 'editor' && owner === 'Bearer next') {
@@ -2004,10 +2004,10 @@ test('a slow member cannot erase a verified sibling or publish after a change of
   ctx.after(() => act(() => ui.unmount()));
   const rows = () => ui.root.findByType('ol').children;
   assert.deepEqual(rows(), ['writer']);
-  await act(async () => deadline.abort());
+  await act(async () => failRead());
   assert.deepEqual(rows(), ['writer', 'editor']);
   await act(async () => ui.update(render('next')));
-  await act(async () => deadline.abort());
+  await act(async () => failRead());
   assert.deepEqual(rows(), ['writer']);
   await act(async () => ui.update(render('other')));
   await act(async () => late());
@@ -2242,4 +2242,78 @@ test('a live turn clears a stale busy refusal but keeps a new interrupt failure'
   assert.ok(ui.root.findAllByProps({ role: 'alert' }).some(node => textOf(node).includes(interruptMessage)),
     'a new interrupt failure on the same live turn stays visible');
   assert.equal(ui.root.findAllByProps({ role: 'alert' }).some(node => textOf(node).includes(busyMessage)), false);
+});
+
+test('bound color survives an unavailable general index, never a different Goal lifetime', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  const threads = [{ loopx: { goalId: 'goal', goalInstanceId: 'lifetime', managedAgentId: 'writer',
+    managedLaunch: { sessionId: 'second', confirmed: true } } }] as unknown as Parameters<typeof useManagedSidebar>[2];
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    reads.push(url);
+    if (!url.includes('session_id=second')) throw new DOMException('slow', 'TimeoutError');
+    const instance = new Headers(init.headers).get('Authorization') === 'Bearer changed' ? 'replaced' : 'lifetime';
+    return Response.json({ ...directory, goal_instance_id: instance, sessions: [
+      { ...session, goal_instance_id: instance, active_turn_id: 'live', continue_goal: true },
+    ] });
+  });
+  let state!: ReturnType<typeof useManagedSidebar>;
+  function List({ token }: { token: string }) {
+    state = useManagedSidebar(token, goals, threads);
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(List, { token: 'owner' })); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.match(reads[0], /managed_agent_id=writer&session_id=second/);
+  assert.equal(state.managedSessions?.get('second')?.activeTurnId, 'live');
+  assert.equal(state.managedSessions?.get('second')?.continueGoal, true);
+  assert.equal(state.originals?.size, 0);
+  await act(async () => ui.update(React.createElement(List, { token: 'changed' })));
+  assert.equal(state.managedSessions?.size, 0);
+});
+
+test('late links bypass stalled indexes and timestamp-only changes do not restart them', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: ['alpha', 'beta', 'goal'].map(id =>
+    ({ id, coordination: { registered_agents: ['writer'] } })) } });
+  const signals: AbortSignal[] = [];
+  let reads = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.includes('session_id=second')) {
+      reads++;
+      if (reads > 1) return Response.json({ ...directory, sessions: [] });
+      return Response.json({ ...directory, sessions: [{ ...session, continue_goal: true }] });
+    }
+    signals.push(init.signal!);
+    return new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
+  });
+  let state!: ReturnType<typeof useManagedSidebar>;
+  const refreshedGoals = goals.slice();
+  function List({ tick }: { tick: number }) {
+    const threads = tick ? [{ updatedAt: String(tick), loopx: { goalId: 'goal', goalInstanceId: 'lifetime',
+      managedAgentId: 'writer', managedLaunch: { sessionId: 'second', confirmed: true } } }] : [];
+    state = useManagedSidebar('owner', tick === 3 ? refreshedGoals : goals, threads as unknown as Parameters<typeof useManagedSidebar>[2]);
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  const render = (tick: number) => React.createElement(List, { tick });
+  await act(async () => { ui = create(render(0)); });
+  assert.equal(signals.length, 2);
+  await act(async () => ui.update(render(1)));
+  assert.equal(state.managedSessions?.get('second')?.continueGoal, true);
+  await act(async () => ui.update(render(2)));
+  assert.equal(reads, 1);
+  await act(async () => ui.update(render(3)));
+  assert.equal(reads, 2);
+  assert.equal(state.managedSessions?.size, 0);
+  await act(async () => ui.unmount());
+  assert.ok(signals.every(signal => signal.aborted));
 });

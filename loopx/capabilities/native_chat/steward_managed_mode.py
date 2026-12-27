@@ -652,8 +652,10 @@ class ManagedSessionTurn:
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
             **steward_recovery_basis,
         }
-        # Core checks active native Turns by identity, regardless of work queued behind them.
-        if turn is None or request.get("work_kind") != "native_turn":
+        # Owner input can queue behind an active Turn. Core checks its binding
+        # directly; create_queued_turn alone checks capacity under the session lock.
+        kind = request.get("work_kind")
+        if kind != "owner_instruction" and (turn is None or kind != "native_turn"):
             admission["queued_turn_count"] = len(self.store.queued_turns(actor["session_id"]))
         result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", admission)
 
@@ -681,11 +683,13 @@ class ManagedSessionTurn:
                     or any(current.get(key) != original.get(key) for key in (
                         "goal_id", "managed_worktree", "managed_permission_mode", "executor_endpoint_id", "adapter_kind"))):
                 raise ValueError("managed Session or permission changed before sending")
-        if self.store.turn_for_client(session_id, client_id) is None:
+        fresh = self.store.turn_for_client(session_id, client_id) is None
+        if fresh:
             self.admit(request)
         turn, created = self.store.create_queued_turn(
             session_id, client_turn_id=client_id, origin="web", message=message, attachments=attachments,
-            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate)
+            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate,
+            session_snapshot=original if fresh else None)
         if turn.get("status") == "queued":
             self.controller.resume_session_queue(session_id=session_id, work_dir=work_dir, objective=objective)
         return turn, created
