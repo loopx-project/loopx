@@ -407,37 +407,20 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     assert opened["cwd"] == str(checkout) and not opened.get("resume")
     assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
     # A transient discovery error cannot prove that the member has no receiver.
-    from loopx.chat import store as chat_store
     from loopx.chat.session_open import ManagedSessionConflict
 
-    read = chat_store._read_json
-    failures = []
-
-    def fail_once(path):
-        if path == store.sessions_root / sid / "session.json" and not failures:
-            failures.append(path)
-            raise OSError("unavailable receiver")
-        return read(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(chat_store, "_read_json", fail_once)
-        with pytest.raises(ManagedSessionConflict):
-            create()
-    assert failures == [store.sessions_root / sid / "session.json"]
-    scan = os.scandir
-    failures.clear()
-
-    def fail_scan_once(path):
-        if str(path) == str(store.sessions_root) and not failures:
-            failures.append(path)
-            raise OSError("unavailable session directory")
-        return scan(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(os, "scandir", fail_scan_once)
-        with pytest.raises(ManagedSessionConflict):
-            create()
-    assert len(failures) == 1
+    # Fault the files observed by the TypeScript store. Patching Python
+    # readers cannot exercise session.iter_metadata across the process boundary.
+    for path in (store.sessions_root / sid / "session.json", store.sessions_root):
+        saved = path.rename(path.with_name(path.name + ".saved"))
+        try:
+            path.write_bytes(b"{")
+            with pytest.raises(ManagedSessionConflict) as conflict:
+                create()
+            assert isinstance(conflict.value.__cause__, (OSError, ValueError))
+        finally:
+            path.unlink(missing_ok=True)
+            saved.rename(path)
     with pytest.raises(ManagedSessionConflict):
         create()
     assert len(client.opens) == 1 and not client.prompts
