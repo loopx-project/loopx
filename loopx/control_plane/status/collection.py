@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -26,7 +30,13 @@ from ..goals.activation import (
 )
 from ..runtime.effect_client_errors import EffectRuntimeNodeProbeError, node_probe_diagnostic_fields
 from ..runtime.promotion_readiness import ReadinessObservation, observe_legacy_readiness
-from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision, turn_history_source
+from ..runtime.run_index_source import (
+    RunIndexSnapshot,
+    RunIndexSourceRevision,
+    TurnHistorySource,
+    turn_history_source,
+    workspace_history_sources,
+)
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
     resolve_goal_source_runtime_route,
@@ -172,6 +182,34 @@ def _canonical_runtime_for_goal(
     return Path(route["source_runtime_root"])
 
 
+@contextmanager
+def _workspace_todo_reads(
+    snapshot: CanonicalTodoSnapshot,
+    runtime_root: Path,
+    registry: dict[str, Any],
+    *,
+    goal_filter: str | None,
+    activation_filter: GoalActivationState | None,
+    agent_lane_id: str | None,
+) -> Iterator[None]:
+    """Overlap only the isolated workspace's two independent full reads."""
+    if (
+        workspace_history_sources.get() is None or goal_filter is not None
+        or activation_filter is not None or agent_lane_id is not None
+    ):
+        yield
+        return
+    members = [str(goal["id"]) for goal in registry_goals(registry) if goal.get("id")]
+    if not members:
+        yield
+        return
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="workspace-todos") as pool:
+        pending = pool.submit(copy_context().run, snapshot.prefetch, runtime_root, members)
+        yield
+        # Join the only producer before contract and attention consume the snapshot.
+        pending.result()
+
+
 def collect_status(
     *,
     registry_path: Path,
@@ -261,23 +299,7 @@ def collect_status(
             )
 
     source = turn_history_source.get() if replan_agent else None
-    history_collection = context.collect_status_history(
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        goal_id=goal_filter,
-        limit=control_plane_limit,
-        status_include_runtime_goals=include_runtime_goals,
-        activation_state_filter=activation_filter,
-        agent_lane_id=agent_lane_id,
-        registry=registry,
-        **({"_turn_source": source} if source is not None else {}),
-        **({"index_observer": observe_goal_index} if include_presentation_projections or replan_agent else {}),
-    )
-    history = history_collection.status_history
-    history_read_at = now_utc_iso()
-    # Semantic history already selected the latest decision for each
-    # agent over the entire index, before the recent-run display limit.
-    recommendations = _recommendations_for_status_history(history, step_sources)
+    observe_index = include_presentation_projections or replan_agent
     source_snapshots: dict[Path, bytes | None] = {}
 
     def canonical_runtime_for_goal(current_goal_id: str) -> Path:
@@ -290,6 +312,30 @@ def collect_status(
         )
 
     todo_snapshot = CanonicalTodoSnapshot(runtime_root_for_goal=canonical_runtime_for_goal)
+
+    with _workspace_todo_reads(
+        todo_snapshot, runtime_root, registry, goal_filter=goal_filter,
+        activation_filter=activation_filter, agent_lane_id=agent_lane_id,
+    ):
+        # A standalone scoped read detaches the same reduced output as a Turn.
+        # Keep its local replan view independent of the shared input.
+        history_collection = context.collect_status_history(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_filter,
+            limit=control_plane_limit,
+            status_include_runtime_goals=include_runtime_goals,
+            activation_state_filter=activation_filter,
+            agent_lane_id=agent_lane_id,
+            registry=registry,
+            **({"_turn_source": source or TurnHistorySource()} if goal_filter and observe_index else {}),
+            **({"index_observer": observe_goal_index} if observe_index else {}),
+        )
+        history_read_at = now_utc_iso()
+    history = history_collection.status_history
+    # Semantic history already selected the latest decision for each
+    # agent over the entire index, before the recent-run display limit.
+    recommendations = _recommendations_for_status_history(history, step_sources)
     contract = context.check_contract(
         registry_path=registry_path,
         runtime_root_override=runtime_root_override,

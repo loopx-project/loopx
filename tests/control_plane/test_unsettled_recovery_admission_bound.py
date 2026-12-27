@@ -1,4 +1,4 @@
-"""Recovery admissions are bounded per original debt, never treated as spend."""
+"""Recovery counts track the original debt and never consume quota."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
@@ -86,7 +86,7 @@ def _run_cli(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("reset", ["writeback", "owner_resume", "blocked_closeout", "controller_resume"])
-def test_unchanged_recovery_waits_then_accepts_progress_or_owner_resume(
+def test_unchanged_recovery_continues_until_progress_or_owner_resume(
     tmp_path: Path, provider: str, reset: str,
 ) -> None:
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
@@ -112,23 +112,15 @@ def test_unchanged_recovery_waits_then_accepts_progress_or_owner_resume(
     # Repeating a committed recovery identity is not a fresh admission.
     rc, replay = _run_cli(registry, runtime, *guard, "--turn-instance-id", "recovery-2")
     assert rc == 0 and replay["should_run"] is True, replay
-    for turn, detail in (("wait-1", ()), ("wait-2", ("--include-detail", "scheduler"))):
-        rc, wait = _run_cli(registry, runtime, *guard, "--turn-instance-id", turn, *detail)
-        assert rc == 0 and wait["should_run"] is False, wait
-        assert wait["reason_code"] == "unsettled_recovery_admission_limit"
-        assert wait["unsettled_host_turn_recovery"]["state"] == "attention_required"
-        assert wait["unsettled_host_turn_recovery"]["admissions_without_progress"] == 3
-        hint = wait["scheduler_hint"]
-        assert hint["action"] == "backoff_waiting_for_user"
-        if detail:
-            scheduler = hint["cold_path_detail"]["local_scheduler"]
-            assert scheduler["recommended_interval_minutes"] > 0
-            assert hint["unchanged_poll"]["limits"]["local_scheduler"] == 3
-        else:
-            assert "cold_path_detail" not in hint
-        channel = wait["interaction_contract"]["agent_channel"]
-        assert channel["must_attempt"] is False and channel["delivery_allowed"] is False
-        assert wait["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
+    for index in (3, 4):
+        rc, continued = _run_cli(registry, runtime, *guard, "--turn-instance-id", f"recovery-{index}")
+        assert rc == 0 and continued["should_run"] is True
+        debt = continued["unsettled_host_turn_recovery"]
+        assert debt["state"] == "recovery_required" and debt["settlement_effect_id"] == effect
+        assert debt["admissions_without_progress"] == index and "admission_limit" not in debt
+        channel = continued["interaction_contract"]["agent_channel"]
+        assert channel["must_attempt"] is True and channel["delivery_allowed"] is False
+        assert continued["interaction_contract"]["cli_channel"]["spend_allowed_now"] is False
     assert _spend_run_count(runtime) == 0
 
     if reset in ("owner_resume", "controller_resume"):
@@ -143,7 +135,7 @@ def test_unchanged_recovery_waits_then_accepts_progress_or_owner_resume(
                               "--status", "blocked", "--reason", "Await independent evidence.")
         assert rc == 0, result
     else:
-        # The original identity remains available even after attention. A real
+        # The original identity remains available after repeated recovery. A real
         # writeback is progress; recovery grants themselves never fabricate it.
         rc, reopened = _run_cli(registry, runtime, *guard, *original)
         assert rc == 0 and reopened["should_run"] is True, reopened
@@ -154,31 +146,17 @@ def test_unchanged_recovery_waits_then_accepts_progress_or_owner_resume(
                               "--delivery-outcome", "outcome_progress", "--delivery-boundary", "in_flight_continuation",
                               "--no-global-sync", "--suppress-external-sinks", cwd=project)
         assert rc == 0, result
-    if reset == "owner_resume":
-        rc, upgraded = _run_cli(registry, runtime, *guard, "--turn-instance-id", "wait-2")
-        assert rc == 0 and upgraded["should_run"] is True, upgraded
-        assert upgraded["heartbeat_receipt"]["status"] == "upgraded"
-        assert upgraded["heartbeat_receipt"]["event_id"] != wait["heartbeat_receipt"]["event_id"]
-        assert upgraded["unsettled_host_turn_recovery"]["admissions_without_progress"] == 0
-        rc, replay = _run_cli(registry, runtime, *guard, "--turn-instance-id", "wait-2")
-        assert rc == 0 and replay["should_run"] is True, replay
-        assert replay["heartbeat_receipt"]["event_id"] == upgraded["heartbeat_receipt"]["event_id"]
-        rows = [event for event in load_rollout_events(rollout_event_log_path(runtime, GOAL_ID))
-                if event["run_id"] == "wait-2"]
-        assert [event["details"]["should_run"] for event in rows] == [False, True]
-        assert rows[-1]["details"]["recovery_effect_id"] == effect
-
     rc, after = _run_cli(registry, runtime, *guard, "--turn-instance-id", "after-progress")
     assert rc == 0, after
     if reset == "blocked_closeout":
         assert after.get("unsettled_host_turn_recovery") is None, after
     elif reset == "controller_resume":
-        assert after["should_run"] is False, after
-        assert after["unsettled_host_turn_recovery"]["admissions_without_progress"] == 3
+        assert after["should_run"] is True, after
+        assert after["unsettled_host_turn_recovery"]["admissions_without_progress"] == 5
     else:
         debt = after["unsettled_host_turn_recovery"]
         assert after["should_run"] is True, after
-        assert debt["admissions_without_progress"] == int(reset == "owner_resume"), after
+        assert debt["admissions_without_progress"] == 0, after
         assert debt["prior_turn_instance_id"] == "owed-original"
         assert debt["settlement_effect_id"] == effect
         if reset == "writeback":
@@ -187,7 +165,7 @@ def test_unchanged_recovery_waits_then_accepts_progress_or_owner_resume(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_recovery_attention_keeps_inbox_read_without_admitting_work(
+def test_recovery_keeps_inbox_read_without_new_delivery(
     tmp_path: Path, provider: str,
 ) -> None:
     from tests.control_plane.test_context_first_read import read_selection
@@ -209,16 +187,16 @@ def test_recovery_attention_keeps_inbox_read_without_admitting_work(
 
     recovery_turn = "recovery-wait"
     rc, wait = _run_cli(registry, runtime, *guard, "--turn-instance-id", recovery_turn, cwd=project)
-    assert rc == 0 and wait["effective_action"] == "blocked_wait", wait
-    assert wait["unsettled_host_turn_recovery"]["state"] == "attention_required"
+    assert rc == 0 and wait["effective_action"] == "unsettled_host_turn_recovery", wait
+    assert wait["unsettled_host_turn_recovery"]["state"] == "recovery_required"
     assert wait["unsettled_host_turn_recovery"]["admissions_without_progress"] == 3
     interaction = wait["interaction_contract"]
     channel = interaction["agent_channel"]
-    assert channel["must_attempt"] is False and channel["delivery_allowed"] is False
+    assert channel["must_attempt"] is True and channel["delivery_allowed"] is False
     assert interaction["cli_channel"]["spend_allowed_now"] is False
     read, = channel["required_reads"]
     assert read["kind"] == "operator_inbox"
-    source, = channel["work_context"]["sources"]
+    source, = [s for s in channel["work_context"]["sources"] if s.get("command") == read["command"]]
     assert source["command"] == read["command"]
     assert source["content"]["read_complete"] is False
     row, = source["content"]["unfinished_delegations"]["items"]
@@ -242,14 +220,14 @@ def test_recovery_attention_keeps_inbox_read_without_admitting_work(
     assert shlex.split(captured_read["command"]) == [
         *shlex.split(read["command"]), "--turn-instance-id", recovery_turn,
     ]
-    assert opening["/interaction_contract/agent_channel/must_attempt"] is False
+    assert opening["/interaction_contract/agent_channel/must_attempt"] is True
     assert opening["/interaction_contract/cli_channel/spend_allowed_now"] is False
     assert _spend_run_count(runtime) == 0
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("remote_binding", [False, True])
-def test_recovery_wait_keeps_observed_app_schedule_and_acknowledgement(
+def test_recovery_keeps_observed_app_schedule_and_acknowledgement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, remote_binding: bool,
 ) -> None:
     project, runtime, registry = _write_fixture(tmp_path, provider=provider)
@@ -277,6 +255,14 @@ def test_recovery_wait_keeps_observed_app_schedule_and_acknowledgement(
         assert rc == 0, result
         return result
 
+    # The interval comes from the owner's floor, even when repeated recovery
+    # remains runnable instead of entering the waiting-for-user schedule.
+    rc, configured = _run_cli(
+        registry, runtime, "automation-cadence", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+        "--min-interval-minutes", "30", "--expected-revision", "0",
+        "--owner-reference", "test-cadence", "--execute", cwd=project,
+    )
+    assert rc == 0 and configured["ok"], configured
     matching_rrule = "FREQ=MINUTELY;INTERVAL=30"
     short_rrule = "FREQ=MINUTELY;INTERVAL=3"
     set_host_rrule(matching_rrule)
@@ -294,8 +280,8 @@ def test_recovery_wait_keeps_observed_app_schedule_and_acknowledgement(
         registry.write_text(json.dumps(document), encoding="utf-8")
 
     wait = guard("matching-wait", "--include-detail", "scheduler")
-    assert wait["should_run"] is False
-    assert wait["reason_code"] == "unsettled_recovery_admission_limit"
+    assert wait["should_run"] is True
+    assert wait["unsettled_host_turn_recovery"]["admissions_without_progress"] == 3
     hint = wait["scheduler_hint"]
     assert hint["cold_path_detail"]["local_scheduler"]["recommended_interval_minutes"] == 30
     app = hint["app_automation"]
@@ -346,8 +332,8 @@ def test_owner_resume_survives_controller_lifecycle(
         rc, admitted = _run_cli(registry, runtime, *guard,
                                 "--turn-instance-id", f"recovery-{attempt}")
         assert rc == 0 and admitted["should_run"] is True, admitted
-    rc, limited = _run_cli(registry, runtime, *guard, "--turn-instance-id", "limited")
-    assert rc == 0 and limited["should_run"] is False, limited
+    rc, fourth = _run_cli(registry, runtime, *guard, "--turn-instance-id", "fourth")
+    assert rc == 0 and fourth["should_run"] is True, fourth
 
     registry_before_preview = registry.read_bytes()
     rc, preview = _run_cli(registry, runtime, *lifecycle, "--operation", "stop",
@@ -391,7 +377,7 @@ def test_owner_resume_survives_controller_lifecycle(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_only_one_process_can_take_the_last_recovery_admission(
+def test_concurrent_recoveries_serialize_the_same_debt_without_spending(
     tmp_path: Path, provider: str,
 ) -> None:
     _, runtime, registry = _write_fixture(tmp_path, provider=provider)
@@ -419,37 +405,27 @@ def test_only_one_process_can_take_the_last_recovery_admission(
 
     start = Barrier(3)
 
-    def claim_last(turn: str) -> tuple[str, dict]:
+    def claim_recovery(turn: str) -> tuple[str, dict]:
         start.wait(timeout=15)
         return turn, read(turn, subprocess_mode=True)
 
     with ThreadPoolExecutor(max_workers=3) as workers:
-        results = dict(workers.map(claim_last, (f"racing-recovery-{i}" for i in range(3))))
-    granted_turns = [turn for turn, payload in results.items() if payload["should_run"] is True]
-    assert len(granted_turns) == 1, {
-        turn: (payload.get("should_run"), payload.get("reason_code")) for turn, payload in results.items()
-    }
-    winner, = granted_turns
-    for turn, payload in results.items():
-        debt = payload["unsettled_host_turn_recovery"]
-        assert debt["settlement_effect_id"] == effect
-        if turn == winner:
-            assert debt["admissions_without_progress"] == 2
-        else:
-            assert debt["admissions_without_progress"] == 3
-            assert payload["reason_code"] == "unsettled_recovery_admission_limit"
-
-    replay = read(winner)
-    assert replay["heartbeat_receipt"]["event_id"] == results[winner]["heartbeat_receipt"]["event_id"]
-    exhausted = read("after-race")
-    assert exhausted["should_run"] is False
-    assert exhausted["unsettled_host_turn_recovery"]["admissions_without_progress"] == 3
+        results = dict(workers.map(claim_recovery, (f"racing-recovery-{i}" for i in range(3))))
+    assert all(payload["should_run"] for payload in results.values())
+    debts = [payload["unsettled_host_turn_recovery"] for payload in results.values()]
+    assert all(debt["settlement_effect_id"] == effect for debt in debts)
+    assert sorted(debt["admissions_without_progress"] for debt in debts) == [2, 3, 4]
+    turn = next(iter(results))
+    assert read(turn)["heartbeat_receipt"]["event_id"] == results[turn]["heartbeat_receipt"]["event_id"]
+    after = read("after-race")
+    assert after["should_run"] is True
+    assert after["unsettled_host_turn_recovery"]["admissions_without_progress"] == 5
     grants = [
         event["run_id"] for event in load_rollout_events(log)
         if event.get("details", {}).get("recovery_effect_id") == effect
         and event["details"].get("should_run") is True
     ]
-    assert sorted(grants) == sorted(["prior-recovery-0", "prior-recovery-1", winner])
+    assert sorted(grants) == sorted(["prior-recovery-0", "prior-recovery-1", *results, "after-race"])
     assert _spend_run_count(runtime) == 0
 
 
@@ -525,10 +501,9 @@ def test_paused_goal_blocks_unsettled_recovery_without_fabricating_receipts(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_scheduler_observation_and_external_worker_enforce_recovery_admission_limit(
+def test_scheduler_observation_and_external_worker_continue_recovery_without_spend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     provider: str,
 ) -> None:
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
@@ -569,7 +544,7 @@ def test_scheduler_observation_and_external_worker_enforce_recovery_admission_li
             or (event.get("details") or {}).get("turn_instance_id")
         ]
 
-    for index in range(3):
+    for index in range(5):
         receipts_before = _admission_receipts()
         obs = observe()
         assert _admission_receipts() == receipts_before
@@ -584,9 +559,9 @@ def test_scheduler_observation_and_external_worker_enforce_recovery_admission_li
         assert recovery["settlement_effect_id"] == effect
         assert recovery["binding_id"] == TODO_ID
         assert recovery["admissions_without_progress"] == index
-        assert recovery["admission_limit"] == 3
+        assert "admission_limit" not in recovery
 
-        if index == 0:
+        if index == 4:
             allowed_marker = tmp_path / "allowed-wake-ran"
             allowed_args = argparse.Namespace(
                 cli_bin=str(cli), registry=str(registry), runtime_root=str(runtime),
@@ -609,44 +584,7 @@ def test_scheduler_observation_and_external_worker_enforce_recovery_admission_li
         )
         assert rc == 0 and admitted["should_run"] is True, admitted
 
-    receipts_before = _admission_receipts()
-    exhausted = observe()
-    assert _admission_receipts() == receipts_before
-    assert exhausted["should_run"] is False, exhausted
-    assert exhausted["decision"] == "blocked_wait", exhausted
-    assert exhausted["effective_action"] == "blocked_wait", exhausted
-    assert exhausted["reason_code"] == "unsettled_recovery_admission_limit", exhausted
-    assert exhausted["interaction_contract"]["agent_channel"]["must_attempt"] is False
-    assert exhausted["scheduler_hint"]["action"] == "backoff_waiting_for_user", exhausted
-    debt = exhausted["unsettled_host_turn_recovery"]
-    assert debt["state"] == "attention_required", debt
-    assert debt["reason_code"] == "unsettled_recovery_admission_limit", debt
-    assert debt["prior_turn_instance_id"] == "owed-original"
-    assert debt["settlement_effect_id"] == effect
-    assert debt["admissions_without_progress"] == 3
-    assert debt["admission_limit"] == 3
-
-    capsys.readouterr()
-    forbidden_marker = tmp_path / "forbidden-wake-ran"
-    sleeps: list[float] = []
-    held_args = argparse.Namespace(
-        cli_bin=str(cli), registry=str(registry), runtime_root=str(runtime),
-        runtime_profile="generic_cli", goal_id=GOAL_ID, agent_id=AGENT_ID,
-        state_file=str(tmp_path / "worker-held.json"),
-        wake_cmd=shlex.join([
-            sys.executable, "-c",
-            f"from pathlib import Path; Path({str(forbidden_marker)!r}).touch()",
-        ]),
-        once=False, error_backoff_seconds=5.0,
-        quota_timeout_seconds=30.0, wake_timeout_seconds=10.0,
-    )
-    assert worker.run_worker(held_args, sleep=sleeps.append) == 0
-    assert not forbidden_marker.exists()
-    assert len(sleeps) >= 1 and all(delay > 0 for delay in sleeps)
-    worker_log = capsys.readouterr().out
-    assert "status=waiting" in worker_log
-    assert "effective_action=blocked_wait" in worker_log
-    assert "status=stop_after_unchanged_limit" in worker_log
+    assert observe()["unsettled_host_turn_recovery"]["admissions_without_progress"] == 5
     assert _spend_run_count(runtime) == 0
 
 

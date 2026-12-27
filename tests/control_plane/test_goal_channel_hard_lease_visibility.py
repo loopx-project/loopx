@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 
 from loopx.control_plane.goals.goal_channel import attach_goal_channel_projection
 from loopx.control_plane.goals.goal_channel_projection import (
@@ -20,11 +20,7 @@ from loopx.control_plane.work_items.task_lease import (
     task_lease_path,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="hard-lease-vis-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 GOAL_ID = "goal-hard-lease-visibility"

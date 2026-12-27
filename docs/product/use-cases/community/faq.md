@@ -110,6 +110,34 @@ and target visible. An independent verification Todo can continue under its
 own admission. Approval resolves the named Gate. The publish step still needs
 applicable execution authority. [Work graph and Gate scope](https://github.com/loopx-project/loopx/blob/c3e3ac56586fbbc686e3e2d01b979fe59a62dd19/docs/book/en/chapters/work-graph-and-authority.md#L31-L43).
 
+## Why does finishing Todos or replying "done" in chat not stop a Goal, and why does Workbench need `--with-core`?
+
+Completing a Todo, satisfying Goal acceptance, and stopping automatic
+continuation are three separate transitions:
+
+- A completed Todo records progress on that work item; it does not close the
+  Goal on its own.
+- `loopx goal-acceptance inspect --goal-id <goal-id>` checks cumulative outcome
+  requirements and configured checks across turns.
+- `loopx --format json goal-lifecycle --goal-id <goal-id> --operation stop`
+  previews a stop.
+  Stopping automatic advancement preserves history, Todos, and evidence.
+  A chat reply alone cannot stop a Goal. To apply the stop, an authorized
+  owner or controller must add `--execute` and specify `--actor-kind owner`
+  or `--actor-kind controller`. To guard against a stale preview, optionally
+  pass the JSON preview’s `observed_state_fingerprint` as
+  `--expected-state-fingerprint <value>`. If the fingerprint no longer
+  matches, LoopX rejects the stop. Preview again before retrying.
+  Pause the host driver separately when needed (see
+  [pausing and resuming](../../../guides/first-bugfix-loop.md#5-turn-the-workflow-into-a-recurring-bug-hunt)).
+
+When opening Workbench from the CLI, `loopx workbench start` connects without
+taking over an already-running local Core service, which may be hosting active
+turns, scheduled monitors, or channel listeners. If Core is not running yet on
+this machine, run `loopx workbench start --with-core` so Workbench reuses a
+reachable Core or starts one if needed, then verify with
+`loopx workbench status` (see [Getting Started](../../../guides/getting-started.md#open-workbench)).
+
 The [community assistant evaluation](golden-queries.md) uses these sources for
 onboarding and boundaries (CQ01–03, CQ05, CQ08), versioned mechanisms and
 experiments (CQ11, CQ14), and collaboration and durable FAQ updates (CQ15,

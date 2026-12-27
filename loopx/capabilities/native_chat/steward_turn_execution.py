@@ -21,6 +21,7 @@ from ...control_plane.turn_driver.decision_capture import (
 from ...file_lock import LockAcquireTimeoutError, exclusive_file_lock
 from .steward_turn_common import (
     StewardTurnHostProtocol,
+    append_native_result,
     as_dict,
     as_dict_list,
     as_mapping,
@@ -304,27 +305,6 @@ def _remediation_raw_reply_matches_turn(
     if normalized_kind not in ACCEPTED_RESULT_KINDS:
         raise InvalidCorrectionFormat(RESULT_KIND_GUIDANCE)
     return normalized_kind
-
-
-def _append_native_result_with_readback(
-    host: StewardTurnHostProtocol,
-    *,
-    session_id: str,
-    turn_id: str,
-    result: Mapping[str, object],
-) -> None:
-    try:
-        host.store.append_event(session_id, turn_id, kind="native_loopx.result", payload=dict(result))
-    except OSError:
-        # The native transaction already owns execution and settlement.
-        # A lost Chat append acknowledgment must not discard its answer
-        # when this exact committed event is independently readable.
-        # Reuse the store's ordered readback without re-entering native work.
-        if result.get("ok") is not True or result.get("status") != "committed":
-            raise
-        recorded = [row for row in host.store.events_after(session_id, turn_id, None) if row.get("kind") == "native_loopx.result"]
-        if len(recorded) != 1 or recorded[0].get("payload") != result:
-            raise
 
 
 def execute_steward_turn(
@@ -936,7 +916,7 @@ def execute_steward_turn(
                 from .managed_handoff import previous_context
 
                 prompt = previous_context(
-                    host.store, host.store.load_session(session_id) or {}, adapter, prompt,
+                    host.controller, host.store.load_session(session_id) or {}, adapter, prompt,
                     lane="native_loopx", runtime_root=Path(runtime_root),
                 )
             if managed_todo_execution or (managed_native and dispatch_governance):
@@ -955,12 +935,26 @@ def execute_steward_turn(
                         )
                     if initial.get("attachments"):
                         options["attachments"] = initial["attachments"]
-                if (managed_todo_execution and isinstance(native_request, NativeFoldRequest)
-                        and isinstance(adapter, CodexAppServerAdapter)
-                        and not adapter.uses_oar_backend and original_thread == adapter.upstream_thread_id):
+                direct_codex = (isinstance(adapter, CodexAppServerAdapter) and not adapter.uses_oar_backend
+                                and original_thread == adapter.upstream_thread_id)
+                if managed_todo_execution and isinstance(native_request, NativeFoldRequest) and direct_codex:
                     from .codex_task_fold import prepare_codex_task_fold
 
                     prompt, options["on_task_completed"] = prepare_codex_task_fold(adapter.session, native_request, prompt)
+                elif (managed_native and dispatch_governance and direct_codex and original_thread
+                      and turn.get("_automatic_continuation") is True and not intake and not bypass):
+                    # Private invocation identity only. Core owns the result and decides whether it can resume.
+                    def retain_review(upstream: str, _usage: object) -> None:
+                        try:
+                            host.store.retain_native_result(session_id, turn_id, {
+                                "session_id": session_id, "turn_id": turn_id, "upstream_turn_id": upstream,
+                                "upstream_thread_id": original_thread, "turn_key": native_request.get("turn_key"),
+                            })
+                        except (OSError, RuntimeError, ValueError):
+                            # Missing proof must block recovery, never discard an in-hand response.
+                            return
+
+                    options["on_task_completed"] = retain_review
                 response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy, **options))
                 if initial:
                     host.store.mark_initial_input_consumed(session_id, turn_id)
@@ -1424,7 +1418,7 @@ def execute_steward_turn(
 
         delivered_context(adapter, lane="native_loopx")
     apply_receiver_actions(result)
-    _append_native_result_with_readback(host, session_id=session_id, turn_id=turn_id, result=result)
+    append_native_result(host.store, session_id, turn_id, result)
     return finalize_steward_execution_response(
         host,
         actor=actor,

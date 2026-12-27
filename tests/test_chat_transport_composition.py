@@ -323,8 +323,7 @@ def test_real_chat_entrypoint_composes_one_store_controller_and_return_service(
             assert available[selected] is True
         assert observations == [True, False, True]
         assert server.chat_store.list_sessions() == []
-        assert server.runtime_controller.startup_timeout_sec == 30.0
-        assert server.runtime_controller.acp_startup_timeout_sec is None
+        assert server.runtime_controller.startup_timeout_sec is None
         if server.codex_account_service.provider is not None:
             assert server.codex_account_service.provider.root == (
                 server.runtime_root / "extensions" / "codex-native-accounts"

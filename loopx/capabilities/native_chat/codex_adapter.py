@@ -496,6 +496,17 @@ class NativeHistoryRestoration:
                     or self.session.get("agent_id") == "claude-code"
                     and (self.session.get("last_error_code") == "provider_unavailable" or bool(stored and stored[-1].get("role") == "error")))
 
+    def check_stop(self) -> None:
+        # Waits can hold the adapter lock. Observe stop intent without taking
+        # the launch fence or recomputing admission and conversation history.
+        sid = str(self.session["session_id"])
+        closed = cast("_ClosedFlag | None", getattr(self.controller, "closed", None))
+        if (closed is not None and closed.is_set()) or (
+            self.accepted_turn_id is not None
+            and _as_dict(self.controller.store.load_turn(sid, self.accepted_turn_id)).get("status") != "queued"
+        ) or (self.accepted_turn_id is None and _as_dict(self.controller.store.load_session(sid)).get("status") == "closed"):
+            self._invalidate("Session preparation stopped", error_code="interrupted")
+
     def check(self) -> None:
         from ...chat.manager import steward_machine_defaults
         controller, original, sid = self.controller, self.session, str(self.session["session_id"])
@@ -768,7 +779,7 @@ def _classify_turn_items(items: Sequence[object], *, turn_id: str, allowed: set[
 def failed_request_readback(session: CodexChatAgentSession, turn_id: str, *, include_contradiction: bool = False,
                             contradiction_detail: bool = False) -> JsonDict | None:
     """Observe a historical pre-execution failure without resuming it."""
-    deadline = time.monotonic() + session.response_timeout_sec
+    deadline = time.monotonic() + (session.response_timeout_sec or 30.0)
 
     def contradicted(*, in_progress: bool = False, target_in_progress: bool = False, explicit_contradiction: bool = False) -> JsonDict | None:
         if not include_contradiction:
@@ -897,7 +908,7 @@ def _read_validated_turn(
 def completed_work_readback(session: CodexChatAgentSession, turn_id: str, *, known_turn_ids: set[str] | None = None) -> JsonDict | None:
     """Read stable settled work, including history correlated by its Core owner."""
     from ...chat import parse_agent_response
-    deadline = time.monotonic() + min(session.response_timeout_sec, 5.0)
+    deadline = time.monotonic() + min(session.response_timeout_sec or 5.0, 5.0)
     try:
         validated = _read_validated_turn(
             session, deadline, turn_id, required_status="completed", allowed_agent_phases=_AGENT_PHASES_COMPLETED,
@@ -930,7 +941,7 @@ def completed_work_readback(session: CodexChatAgentSession, turn_id: str, *, kno
 def completed_result_review_readback(session: CodexChatAgentSession, turn_id: str, *, known_turn_ids: set[str], allow_untyped: bool = False) -> JsonDict | None:
     """Read a closed partial result, never certify its effects for execution."""
     from ...chat import parse_agent_response
-    deadline = time.monotonic() + min(session.response_timeout_sec, 5.0)
+    deadline = time.monotonic() + min(session.response_timeout_sec or 5.0, 5.0)
     try:
         validated = _read_validated_turn(
             session, deadline, turn_id, required_status="completed", allowed_agent_phases=_AGENT_PHASES_COMPLETED,
@@ -953,7 +964,7 @@ def completed_result_review_readback(session: CodexChatAgentSession, turn_id: st
 
 def interrupted_result_readback(session: CodexChatAgentSession, turn_id: str) -> JsonDict | None:
     """Prove a stable interrupted inventory, not that its effects are safe to retry."""
-    deadline = time.monotonic() + session.response_timeout_sec
+    deadline = time.monotonic() + (session.response_timeout_sec or 30.0)
     try:
         validated = _read_validated_turn(
             session, deadline, turn_id, required_status="interrupted", allowed_agent_phases=_AGENT_PHASES_INTERRUPTED,
@@ -1131,7 +1142,7 @@ class CodexAppServerAdapter:
     def start(
         cls, *, codex_bin: str, work_dir: Path, goal_id: str | None, objective: str,
         history: Sequence[JsonMap] | None = None, resume_thread_id: str | None = None,
-        startup_timeout_sec: float = 30.0, idle_timeout_sec: float | None = None, hard_timeout_sec: float | None = None,
+        startup_timeout_sec: float | None = None, idle_timeout_sec: float | None = None, hard_timeout_sec: float | None = None,
         execution_mode: bool = False, runtime_profile: str = "restricted", sandbox: str | None = None,
         project_context: dict[str, str] | None = None, read_only_review: bool = False,
         metadata_review_context: JsonDict | None = None, answer_review_context: JsonDict | None = None,
@@ -1311,7 +1322,7 @@ class CodexAppServerAdapter:
                 error_code="unsupported_configuration",
                 gate=None,
             )
-        return _turn_items(self.session, turn_id, time.monotonic() + min(self.session.response_timeout_sec, 5.0))
+        return _turn_items(self.session, turn_id, time.monotonic() + min(self.session.response_timeout_sec or 5.0, 5.0))
 
     @staticmethod
     def persisted_steering_delivery_readback(*, codex_bin: str, codex_home: Path,

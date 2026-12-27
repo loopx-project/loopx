@@ -295,11 +295,11 @@ def test_original_queue_survives_progress_and_cleanup_disk_failure(tmp_path, mon
     runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
     disk_full, failed_cleanup, followup_done = threading.Event(), threading.Event(), threading.Event()
     calls = []
-    update, flush, init = store.update_turn, store.flush_events, _TurnEventBuffer.__init__
+    update, flush, init = store.checkpoint_turn_progress, store.flush_events, _TurnEventBuffer.__init__
 
     def checkpoint(*args, **kwargs):
-        if disk_full.is_set() and kwargs.get("status") == "running":
-            raise OSError(28, "No space left on device")
+        if disk_full.is_set() and not kwargs["force"]:
+            return False
         return update(*args, **kwargs)
 
     def persist(*args, **kwargs):
@@ -331,7 +331,7 @@ def test_original_queue_survives_progress_and_cleanup_disk_failure(tmp_path, mon
             pass
 
     adapter = OriginalAdapter()
-    monkeypatch.setattr(store, "update_turn", checkpoint)
+    monkeypatch.setattr(store, "checkpoint_turn_progress", checkpoint)
     monkeypatch.setattr(store, "flush_events", persist)
     monkeypatch.setattr(_TurnEventBuffer, "__init__", buffer_init)
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **k: adapter)

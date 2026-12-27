@@ -12,6 +12,7 @@ import pytest
 from loopx.chat.ingress import chat_runtime_activation_lock, chat_runtime_activation_state
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.store import ChatSessionStore
+from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
 
 
 class Adapter:
@@ -166,7 +167,8 @@ def test_successor_preserves_unstarted_input_until_old_native_writer_releases(tm
         assert calls == ["later"]
 
 
-def test_successor_does_not_claim_input_arriving_after_an_empty_writer_check(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_successor_does_not_claim_input_arriving_after_an_empty_writer_check(tmp_path, monkeypatch, lost_reply):
     from loopx.capabilities.native_chat import codex_context
 
     empty, enqueued, waiting, released = (threading.Event() for _ in range(4))
@@ -182,6 +184,8 @@ def test_successor_does_not_claim_input_arriving_after_an_empty_writer_check(tmp
                 if not snapshot and not empty.is_set():
                     empty.set()
                     assert enqueued.wait(5)
+                    if lost_reply:
+                        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
             return snapshot
 
         def check(*args):
@@ -442,6 +446,65 @@ def test_receiver_cannot_resume_dispatch_or_interrupt_an_owned_turn(tmp_path, mo
         _complete(old, sid, tid)
         assert len(calls) == 1 and calls[0].endswith("one")
         assert old.store.load_turn(sid, tid)["message"] == "one"
+
+
+@pytest.mark.parametrize("retire", [False, True])
+def test_lost_queue_observation_preserves_the_only_wake(tmp_path, monkeypatch, retire):
+    calls, snapshots = [], []
+    with closing(_worker(tmp_path)) as old, closing(_worker(tmp_path)) as new:
+        sid = _session(old.store)
+        old.adapters[sid] = Adapter(lambda text: calls.append(("old", text)))
+        new.adapters[sid] = Adapter(lambda text: calls.append(("new", text)))
+        tids = [_queue(old.store, sid, text) for text in ("first", "second")]
+        observe = old.store.has_queued_claim_work
+        repeated, release = threading.Event(), threading.Event()
+
+        def lost(session_id):
+            result = observe(session_id)
+            if len(snapshots) < 2:
+                snapshots.append(result)
+                if len(snapshots) == 2:
+                    repeated.set()
+                    assert release.wait(10)
+                raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+            return result
+
+        monkeypatch.setattr(old.store, "has_queued_claim_work", lost)
+        _wake(old, sid)
+        try:
+            assert repeated.wait(5)
+            assert snapshots == [True, True] and not calls
+            if retire:
+                hints = old.retire_session_queues()
+        finally:
+            release.set()
+        if retire:
+            assert hints.get(timeout=5) == sid
+            _wake(new, sid)
+        for tid in tids:
+            _complete(new if retire else old, sid, tid)
+        assert calls == [("new" if retire else "old", text) for text in ("first", "second")]
+
+
+def test_ambiguous_claim_requires_original_reservation_readback(tmp_path, monkeypatch):
+    calls = []
+    with closing(_worker(tmp_path)) as worker:
+        sid = _session(worker.store)
+        worker.adapters[sid] = Adapter(calls.append)
+        tid = _queue(worker.store, sid, "original")
+        claim = worker.store.claim_next_queued_turn
+
+        def lost(session_id):
+            assert claim(session_id)["turn_id"] == tid
+            raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
+        monkeypatch.setattr(worker.store, "claim_next_queued_turn", lost)
+        with pytest.raises(EffectRuntimeResponseAmbiguous):
+            worker._drain_session_queue(session_id=sid, work_dir=tmp_path, objective="fixture")
+        assert worker.store.load_session(sid)["active_turn_id"] == tid and not calls
+        _wake(worker, sid)
+        _complete(worker, sid, tid)
+        assert calls == ["original"]
 
 
 def test_temporary_start_write_failure_keeps_the_fifo_recoverable(tmp_path, monkeypatch):

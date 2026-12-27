@@ -2,7 +2,6 @@
 import json
 import time
 import pytest
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID as MONITOR_AGENT, GOAL_ID as MONITOR_GOAL, _write_fixture as write_monitor_fixture,
 )
@@ -13,11 +12,7 @@ from tests.control_plane.test_quota_settlement_cli import (
     DUE_MONITOR_TODO_ID, _append_newly_due_monitor, _initialize_fixture_authority,
 )
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "replan-history-transport"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("watch_only", [True, False])
