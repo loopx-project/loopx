@@ -166,7 +166,6 @@ export function evaluateSdlcAntiEntropyShadowPilot(
   value: unknown,
   extraDetectors: readonly ShadowDetector[] = [],
 ): JsonObject {
-  const startedMs = performance.now();
   const request = requireJsonObject(value, "SDLC anti-entropy shadow pilot request");
 
   const mode = request.mode === undefined ? "observe" : request.mode;
@@ -220,22 +219,25 @@ export function evaluateSdlcAntiEntropyShadowPilot(
     ...detectorResult.detector_errors.map((err) => `detector:${err.detector_id}`),
   ];
 
-  const elapsedMs = Number(Math.max(0, performance.now() - startedMs).toFixed(3));
   const isFastLane = riskLane.risk_lane === "fast_lane";
+  const verdict = detectorResult.detector_errors.length > 0
+    ? "NOT_MEASURED"
+    : detectorResult.findings.length > 0 ? "ADVISORY_FINDINGS" : "CLEAN";
 
   return {
     schema_version: SDLC_ANTI_ENTROPY_SHADOW_SCHEMA_VERSION,
     mode: "observe",
     shadow: true,
     blocking: false,
-    verdict: "CLEAN",
+    verdict,
     risk_lane: riskLane,
     diff_scope: diffScope,
     findings: detectorResult.findings,
     detector_errors: detectorResult.detector_errors,
     not_measured: notMeasured,
     telemetry: {
-      l1_latency_ms: elapsedMs,
+      // Wall-clock latency stays out of this verdict so reports and queue rows
+      // that embed it remain deterministic across identical evaluations.
       l1_tokens: 0,
       l2_invoked: false,
       l2_latency_ms: 0,

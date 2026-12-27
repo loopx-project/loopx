@@ -109,7 +109,8 @@ def evaluate_anti_entropy_shadow(request: dict[str, Any]) -> dict[str, Any]:
     explicit unavailable shadow payload so callers are never blocked.
     """
     try:
-        payload = {"mode": "observe", **request}
+        # Observe-only is an invariant of this wrapper, never a caller choice.
+        payload = {**request, "mode": "observe"}
         result = effect_runtime_result(
             "capabilities.sdlc.anti_entropy.shadow_pilot.evaluate",
             payload,
@@ -189,33 +190,39 @@ def evaluate_anti_entropy_shadow_for_git_diff(
     per_file: dict[str, dict[str, Any]] = {}
     if (root / ".git").exists():
         base = (base_ref or "origin/main").strip() or "origin/main"
-        for diff_target in (f"{base}...HEAD", "HEAD"):
-            completed = subprocess.run(
-                ["git", "diff", "--numstat", "-z", "-M", diff_target, "--"],
-                cwd=root,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            if completed.returncode != 0:
+        diff_target = f"{base}...HEAD"
+        completed = subprocess.run(
+            ["git", "diff", "--numstat", "-z", "-M", diff_target, "--"],
+            cwd=root,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if completed.returncode != 0:
+            # A missing base is unresolved evidence, never an empty diff.
+            return {
+                "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
+                "mode": "observe",
+                "shadow": True,
+                "blocking": False,
+                "status": "unavailable",
+                "error": f"base_unresolved:{base}",
+            }
+        for raw_add, raw_del, raw_prev, raw_path in _iter_numstat_entries(completed.stdout):
+            norm_path = norm(raw_path)
+            prev_path = norm(raw_prev) if raw_prev else None
+            prev_path = prev_path or None
+            if norm_path not in allowed:
                 continue
-            for raw_add, raw_del, raw_prev, raw_path in _iter_numstat_entries(completed.stdout):
-                norm_path = norm(raw_path)
-                prev_path = norm(raw_prev) if raw_prev else None
-                prev_path = prev_path or None
-                if norm_path not in allowed:
-                    continue
-                per_file[norm_path] = {
-                    "path": norm_path,
-                    **({"previous_path": prev_path} if prev_path else {}),
-                    "additions": int(raw_add) if raw_add.isdigit() else 0,
-                    "deletions": int(raw_del) if raw_del.isdigit() else 0,
-                }
-            if per_file:
-                break
+            per_file[norm_path] = {
+                "path": norm_path,
+                **({"previous_path": prev_path} if prev_path else {}),
+                "additions": int(raw_add) if raw_add.isdigit() else 0,
+                "deletions": int(raw_del) if raw_del.isdigit() else 0,
+            }
     shadow_files = [
         per_file.get(path, {"path": path, "additions": 0, "deletions": 0})
         for path in deduped

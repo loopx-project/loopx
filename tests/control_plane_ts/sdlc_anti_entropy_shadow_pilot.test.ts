@@ -128,10 +128,35 @@ test("fault-isolated detector errors never crash evaluation and record not_measu
     [crashingDetector],
   );
   assert.equal(verdict.blocking, false);
+  assert.equal(verdict.verdict, "NOT_MEASURED");
   const errors = verdict.detector_errors as Array<Record<string, unknown>>;
   assert.equal(errors.length, 1);
   assert.equal(errors[0].detector_id, "crashing_probe");
   assert.ok((verdict.not_measured as string[]).includes("detector:crashing_probe"));
+});
+
+test("verdict distinguishes advisory findings from a clean run", () => {
+  const clean = evaluateSdlcAntiEntropyShadowPilot({
+    files: [{ path: "docs/a.md", additions: 1, deletions: 0 }],
+  });
+  assert.equal(clean.verdict, "CLEAN");
+
+  const advisoryDetector: ShadowDetector = {
+    id: "advisory_probe",
+    run: () => [{
+      rule_id: "advisory_rule",
+      category: "docs",
+      severity: "advisory",
+      blocking: false,
+      message: "advisory finding",
+    }],
+  };
+  const withFindings = evaluateSdlcAntiEntropyShadowPilot(
+    { files: [{ path: "docs/a.md", additions: 1, deletions: 0 }] },
+    [advisoryDetector],
+  );
+  assert.equal(withFindings.verdict, "ADVISORY_FINDINGS");
+  assert.equal(withFindings.blocking, false);
 });
 
 test("handler is lazily registered in effect_runtime_handlers", async () => {

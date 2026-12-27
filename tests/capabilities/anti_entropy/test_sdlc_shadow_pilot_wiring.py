@@ -65,6 +65,47 @@ def test_classify_risk_lane_honors_previous_paths_on_rename() -> None:
     assert result["changed_files"] == 1
 
 
+def test_evaluate_anti_entropy_shadow_forces_observe_mode() -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_runtime(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        captured["method"] = method
+        captured["payload"] = payload
+        return {
+            "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
+            "mode": "observe",
+            "shadow": True,
+            "blocking": False,
+            "verdict": "CLEAN",
+        }
+
+    with patch(
+        "loopx.capabilities.pr_review_queue.approval_closeout.effect_runtime_result",
+        side_effect=fake_runtime,
+    ):
+        result = evaluate_anti_entropy_shadow({"mode": "enforce", "files": []})
+
+    assert captured["method"] == "capabilities.sdlc.anti_entropy.shadow_pilot.evaluate"
+    assert captured["payload"]["mode"] == "observe"
+    assert result["blocking"] is False
+
+
+def test_git_diff_shadow_marks_unresolved_base_unavailable(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+
+    result = evaluate_anti_entropy_shadow_for_git_diff(
+        ["docs/guide.md"],
+        base_ref="origin/main",
+        repo_root=tmp_path,
+    )
+
+    assert result is not None
+    assert result["mode"] == "observe"
+    assert result["blocking"] is False
+    assert result["status"] == "unavailable"
+    assert str(result["error"]).startswith("base_unresolved:")
+
+
 def test_premerge_shadow_advisory_never_blocks_gate(tmp_path: Path) -> None:
     fake_shadow: dict[str, Any] = {
         "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
