@@ -744,6 +744,7 @@ def iter_reverse_rollout_events_by_kind(
     *,
     event_kind: str,
     chunk_size: int = 1024 * 1024,
+    committed_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Yield events matching ``event_kind`` newest-first, skipping non-matching JSON parses."""
     validated_chunk_size = _validate_reverse_chunk_size(chunk_size)
@@ -755,13 +756,16 @@ def iter_reverse_rollout_events_by_kind(
         except FileNotFoundError:
             return
         with handle:
-            raw_lines: Iterator[bytes] = (
-                reversed(list(handle))
-                if not handle.seekable()
-                else _iter_reverse_rollout_candidate_lines(
+            if handle.seekable():
+                raw_lines = _iter_reverse_rollout_candidate_lines(
                     handle, marker, chunk_size=validated_chunk_size
                 )
-            )
+                if committed_only:
+                    # The first candidate is always the unterminated suffix
+                    # (empty after a clean append), even across chunk boundaries.
+                    next(raw_lines, None)
+            else:
+                raw_lines = reversed([row for row in handle if not committed_only or row.endswith(b"\n")])
             for encoded in raw_lines:
                 if marker and marker not in encoded and (b"\\" not in encoded or b"\\u" not in encoded):
                     continue

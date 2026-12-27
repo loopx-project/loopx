@@ -315,6 +315,46 @@ def test_deadline_clamp_generated_ack_commits_and_replays(
         restart_effect_runtime(wait_for_exit=True)
 
 
+def test_replacement_gate_uses_committed_heartbeat_not_preview(tmp_path, monkeypatch):
+    fixture = make_scheduler_fixture(tmp_path, "file", "human_gate")
+    codex_home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_THREAD_ID", "synthetic-thread")
+    _write_host_rrule(codex_home / "automations" / "fixture" / "automation.toml", 3)
+    failed_at = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()
+    scope = {"goal_id": GOAL, "agent_id": AGENT, "state_key": APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY}
+    host = "FREQ=MINUTELY;INTERVAL=3"
+    try:
+        state = build_scheduler_state(
+            **scope, reset_token="prior", identity_signature="prior", progression_index=0,
+            progression_minutes=[30, 60], last_applied_rrule=host, updated_at=failed_at,
+            host_update_failure={
+                "schema_version": "scheduler_host_update_failure_v0",
+                "target_rrule": "FREQ=MINUTELY;INTERVAL=30", "observed_host_rrule": host,
+                "failure_kind": "timeout", "failure_count": 1, "failed_at": failed_at,
+                "notification_gate_signature": "a" * 16,
+            },
+        )
+        write_scheduler_state(fixture["runtime"], state, **scope)
+        before = load_scheduler_state(fixture["runtime"], **scope)
+        guard = fixture["guard"][:-2]
+        first_turn = ["--turn-instance-id", TURN]
+        for flags, expected in [
+            (["--dry-run"], "NOTIFY"),
+            (first_turn, "NOTIFY"),
+            (first_turn, "NOTIFY"),
+            (["--turn-instance-id", TURN + "-later"], "DONT_NOTIFY"),
+        ]:
+            packet = call_scheduler_cli(fixture, *guard, *flags)
+            assert packet["interaction_contract"]["user_channel"]["notify"] == expected
+            assert packet["scheduler_hint"]["app_automation"]["host_action"] == "none_recorded_host_failure"
+            assert not packet["should_run"]
+            assert not packet["interaction_contract"]["cli_channel"]["spend_allowed_now"]
+        assert load_scheduler_state(fixture["runtime"], **scope) == before
+    finally:
+        restart_effect_runtime(wait_for_exit=True)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_elapsed_quiet_backoff_reads_host_and_resets_for_native_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,

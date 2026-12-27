@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,7 +28,9 @@ from loopx.control_plane.testing.quota_fixtures import (
     quota_todo_item,
     quota_todo_summary,
 )
+from loopx.control_plane.quota.settlement_cli import quota_rollout_details
 from loopx.quota import build_quota_should_run
+from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
 
 GOAL_ID = "user-gate-lane-progress-fixture"
 AGENT_ID = "codex-main-control"
@@ -604,11 +607,48 @@ def test_new_gate_keeps_first_notice_without_retrying_failed_host_update(tmp_pat
     assert repeated["user_gate_notification_cooldown"]["notification_suppressed"] is True
     assert repeated["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
 
+    now += timedelta(minutes=3)
     replacement = guard("todo_replacement_gate")
     assert replacement["interaction_contract"]["user_channel"]["notify"] == "NOTIFY"
     assert replacement["requires_user_action"] is True
     assert "user_gate_notification_cooldown" not in replacement
-    for decision in (repeated, replacement):
+    # The guard is read-only. Only a committed NOTIFY from another heartbeat
+    # starts the new window, never a preview or a different Agent's receipt.
+    def commit(decision, turn, agent_id=AGENT_ID, goal_ref=None):
+        details = quota_rollout_details(
+            decision, Namespace(quota_command="should-run", agent_id=agent_id), todo_id=None,
+            scheduler_execution_context=APP_CONTEXT,
+        )
+        event = build_rollout_event(
+            goal_id=GOAL_ID, agent_id=agent_id, event_kind="quota_should_run", run_id=turn,
+            recorded_at=now.replace(microsecond=650000).isoformat(), details=details, goal_ref=goal_ref,
+        )
+        append_rollout_event(rollout_event_log_path(tmp_path, GOAL_ID), event)
+
+    commit(replacement, "other", agent_id="another-agent")
+    commit(replacement, "old-goal", goal_ref={"goal_id": GOAL_ID, "goal_instance_id": "ginst_" + "a" * 32})
+    assert guard("todo_replacement_gate")["interaction_contract"]["user_channel"]["notify"] == "NOTIFY"
+    commit(replacement, "replacement")
+    assert guard("todo_replacement_gate")["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
+    now += timedelta(minutes=3)
+    quiet = guard("todo_replacement_gate")
+    assert quiet["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
+    assert quiet["user_gate_notification_cooldown"]["next_reminder_at"] == "2026-01-01T12:36:00Z"
+    assert quiet["pending_user_action"] is True
+    commit(quiet, "quiet")
+    assert guard("todo_third_gate")["interaction_contract"]["user_channel"]["notify"] == "NOTIFY"
+    now += timedelta(minutes=21)
+    assert guard("todo_replacement_gate")["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
+    assert guard("todo_first_gate")["interaction_contract"]["user_channel"]["notify"] == "NOTIFY"
+    now += timedelta(minutes=6)
+    due = guard("todo_replacement_gate")
+    assert due["interaction_contract"]["user_channel"]["notify"] == "NOTIFY"
+    assert due["user_gate_notification_cooldown"]["notification_due"] is True
+    commit(due, "reminder")
+    now += timedelta(minutes=3)
+    after_reminder = guard("todo_replacement_gate")
+    assert after_reminder["interaction_contract"]["user_channel"]["notify"] == "DONT_NOTIFY"
+    for decision in (repeated, replacement, quiet, due, after_reminder):
         app = decision["scheduler_hint"]["app_automation"]
         assert app["host_action"] == "none_recorded_host_failure"
         assert app["stateful_backoff"]["apply_needed"] is False

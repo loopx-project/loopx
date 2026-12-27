@@ -267,23 +267,39 @@ function notificationGateSignature(payload: JsonObject): string | null {
   return ids.size ? digest(JSON.stringify([...ids].sort()), 16) : null;
 }
 
-function notificationCooldown(profile: HintProfile, decision: SchedulerBackoffTransitionResult,
-  request: JsonObject, gateSignature: string | null): JsonObject | null {
-  if (profile.cadence_class !== "human_gate" || decision.host_transition !== "recorded_failure_suppressed") return null;
-  // A failed RRULE pair still suppresses host writes across gates. Its reminder
-  // window belongs only to the gate set observed when that update failed.
-  if ((decision.recorded_host_failure?.notification_gate_signature ?? null) !== gateSignature) return null;
-  const failed = hintTimestamp(request, decision.recorded_host_failure?.failed_at);
+function notificationProjection(profile: HintProfile, decision: SchedulerBackoffTransitionResult,
+  request: CompleteHintRequest, gateSignature: string | null): JsonObject {
+  const failure = decision.recorded_host_failure;
+  if (profile.cadence_class !== "human_gate" || decision.host_transition !== "recorded_failure_suppressed" || !failure) return {};
+  const failed = hintTimestamp(request, failure.failed_at);
   const hostInterval = schedulerRruleIntervalMinutes(decision.effective_host_rrule);
   const interval = Math.max(1, profile.notification_interval ?? decision.current_interval_minutes);
-  if (!failed || hostInterval === null || hostInterval >= interval) return null;
-  const elapsed = Math.max(0, -failed.after_seconds), cycle = Math.floor(elapsed / (interval * 60));
+  if (!failed || hostInterval === null || hostInterval >= interval) return {};
+
+  // Keep the original gate on its failure clock. A replacement has no host
+  // write to acknowledge, so use its own committed NOTIFY heartbeat instead.
+  let anchor = failed;
+  const projection: JsonObject = {};
+  if ((failure.notification_gate_signature ?? null) !== gateSignature) {
+    const key = digest(JSON.stringify([request.context.host_surface, failure.target_rrule,
+      failure.observed_host_rrule, failure.failed_at, gateSignature]), 16);
+    projection.gate_notice_key = key;
+    const notice = hintTimestamp(request, jsonObject(request.scheduler_state?.gate_notices)?.[key]);
+    if (!notice || notice.after_seconds < failed.after_seconds) return projection;
+    // Rollout receipts have subsecond precision but the scheduler clock ticks
+    // in whole seconds. A receipt from the current tick is already committed.
+    const offset = (Date.parse(notice.utc) - Date.parse(request.generated_at)) / 1000;
+    if (!Number.isFinite(offset) || offset > 0) return projection;
+    anchor = {...notice, iso: notice.utc, after_seconds: offset};
+  }
+  const elapsed = Math.max(0, -anchor.after_seconds), cycle = Math.floor(elapsed / (interval * 60));
   const due = cycle >= 1 && elapsed - cycle * interval * 60 < hostInterval * 60;
-  const next = new Date(Date.parse(failed.iso) + (cycle + 1) * interval * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  return {schema_version: "user_gate_notification_cooldown_v0", active: true, notification_due: due,
+  const next = new Date(Date.parse(anchor.iso) + (cycle + 1) * interval * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  projection.user_gate_notification_cooldown = {schema_version: "user_gate_notification_cooldown_v0", active: true, notification_due: due,
     notification_suppressed: !due, policy: "failed_host_update_bounded_reminder_window", cooldown_minutes: interval,
     reminder_window_minutes: hostInterval, failed_at: failed.utc, next_reminder_at: next,
     reason: "the user gate is still pending, but the failed host cadence update left a tighter poll; suppress duplicate notices outside the bounded human-gate reminder window"};
+  return projection;
 }
 
 function buildCadenceHint(request: CompleteHintRequest, selected: HintProfile): JsonObject {
@@ -342,8 +358,7 @@ function completeCadenceProjection(request: CompleteHintRequest, profile: HintPr
       hot_path_runtime_fields: ["app_automation", "unchanged_poll", "reset_policy"], contains}};
   const retry = hintPendingRetry(payload);
   if (retry) hint.pending_retry = retry;
-  const cooldown = notificationCooldown(profile, decision, request, observation.gateSignature);
-  if (cooldown) hint.user_gate_notification_cooldown = cooldown;
+  Object.assign(hint, notificationProjection(profile, decision, request, observation.gateSignature));
   const frontier = hintFrontier(request);
   const frontierSeconds = frontier?.frontier_recheck_after_seconds;
   const scheduled = arbitration.scheduled_recheck_after_seconds;

@@ -313,6 +313,9 @@ def _timestamp_observations(
         retry.get("due_at") for retry in retry_sources if isinstance(retry, dict)
     )
     if isinstance(state, dict):
+        notices = state.get("gate_notices")
+        if isinstance(notices, dict):
+            observations.extend(notices.values())
         raw_failures = state.get("host_update_failures")
         failures: list[object] = (
             list(raw_failures) if isinstance(raw_failures, list) else []

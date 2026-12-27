@@ -66,6 +66,7 @@ from ..quota.task_orchestration import (
 from ..quota.task_orchestration import (
     payload_work_lane_contract as _payload_work_lane_contract,
 )
+from ..scheduler.arbitration import SchedulerDisposition
 from ..scheduler.automation_liveness import build_automation_liveness
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
@@ -145,19 +146,31 @@ def _load_app_automation_scheduler_state(
     goal_id: str,
     agent_id: str | None,
     surface: str,
+    human_gate: bool,
+    goal_ref: Mapping[str, object] | None,
+    turn_instance_id: str | None,
     read_observer: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any] | None:
     raw_runtime_root = status_payload.get("runtime_root")
     safe_agent_id = normalize_todo_claimed_by(agent_id)
     if not raw_runtime_root or not safe_agent_id:
         return None
-    return load_app_automation_scheduler_state(
-        Path(str(raw_runtime_root)).expanduser(),
+    root = Path(str(raw_runtime_root)).expanduser()
+    state = load_app_automation_scheduler_state(
+        root,
         goal_id=goal_id,
         agent_id=safe_agent_id,
         surface=surface,
         read_observer=read_observer,
     )
+    if human_gate and state and (state.get("host_update_failure") or state.get("host_update_failures")):
+        from .heartbeat_receipt import recent_gate_notices
+
+        return {**state, "gate_notices": recent_gate_notices(
+            root, goal_id=goal_id, agent_id=safe_agent_id, goal_ref=goal_ref,
+            turn_instance_id=turn_instance_id,
+        )}
+    return state
 
 
 def _apply_agent_monitor_only_precedence(
@@ -1580,6 +1593,9 @@ def _build_quota_should_run_payload(
                 agent_id=quota_decision_agent_id(payload)
                 or prepared.requested_agent_id,
                 surface=prepared.resolved_scheduler_context.context.host_surface.value,
+                human_gate=arbitration.disposition is SchedulerDisposition.HUMAN_GATE,
+                goal_ref=goal_ref,
+                turn_instance_id=turn_instance_id or execution_turn_instance_id,
                 read_observer=scheduler_state_read_observer,
             )
             if prepared.resolved_scheduler_context.ok

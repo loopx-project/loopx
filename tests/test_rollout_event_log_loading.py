@@ -490,6 +490,9 @@ def test_iter_reverse_rollout_events_by_kind_chunk_skipping_preserves_boundaries
             )
         )
         assert got == expected
+        assert list(rollout_event_log.iter_reverse_rollout_events_by_kind(
+            log_path, event_kind="pr_review_ack", chunk_size=size, committed_only=True,
+        )) == expected[1:]
 
     original_open = rollout_event_log._open_rollout_log
 
@@ -501,6 +504,9 @@ def test_iter_reverse_rollout_events_by_kind_chunk_skipping_preserves_boundaries
         return NonseekableRead(payload) if path == log_path else original_open(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(rollout_event_log, "_open_rollout_log", opened)
+    assert list(rollout_event_log.iter_reverse_rollout_events_by_kind(
+        log_path, event_kind="pr_review_ack", committed_only=True,
+    )) == expected[1:]
     assert (
         list(
             rollout_event_log.iter_reverse_rollout_events_by_kind(

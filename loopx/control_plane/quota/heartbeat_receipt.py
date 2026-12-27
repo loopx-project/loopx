@@ -4,12 +4,14 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ...rollout_event_log import (
     _append_rollout_event_line,
     build_rollout_event,
+    iter_reverse_rollout_events_by_kind,
     iter_rollout_events,
     rollout_event_log_path,
 )
@@ -87,6 +89,29 @@ def _event_matches_goal_ref(
         if expected_goal_ref is not None
         else "goal_ref" not in event
     )
+
+
+def recent_gate_notices(
+    runtime_root: Path, *, goal_id: str, agent_id: str,
+    goal_ref: Mapping[str, object] | None, turn_instance_id: str | None,
+) -> dict[str, str]:
+    """Read only committed notification decisions, newest first, never the replaying Turn."""
+    expected = _expected_goal_ref(goal_id, goal_ref)
+    events = iter_reverse_rollout_events_by_kind(
+        rollout_event_log_path(runtime_root, goal_id), event_kind="quota_should_run",
+        committed_only=True, chunk_size=64 * 1024,
+    )
+    notices: dict[str, str] = {}
+    for event in islice(events, 128):
+        if (event.get("goal_id") != goal_id or event.get("agent_id") != agent_id
+                or not _event_matches_goal_ref(event, expected)
+                or not event.get("run_id") or event["run_id"] == turn_instance_id):
+            continue
+        key = mapping_or_empty(event.get("details")).get("gate_notice_key")
+        stamp = event.get("recorded_at")
+        if isinstance(key, str) and len(key) == 16 and isinstance(stamp, str):
+            notices.setdefault(key, stamp)
+    return notices
 
 
 def _committed_agent_events(
