@@ -15,11 +15,6 @@ from ...control_plane.runtime.effect_client_errors import (
     EffectRuntimeResponseAmbiguous,
     EffectRuntimeTransientIOError,
 )
-from ...control_plane.turn_driver.host_candidate import (
-    append_bounded_ellipsis as append_bounded_ellipsis,
-    split_bounded_evidence_items as split_bounded_evidence_items,
-    split_evidence_text_chunks as split_evidence_text_chunks,
-)
 from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
@@ -458,13 +453,6 @@ def as_optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def as_str_list(value: object) -> list[str]:
-    """Extract string items from a sequence/list."""
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-        return []
-    return [item for item in value if isinstance(item, str)]
-
-
 def as_int(value: object, default: int = 0) -> int:
     """Return value when it is a non-bool int, otherwise default."""
     return value if isinstance(value, int) and not isinstance(value, bool) else default
@@ -622,6 +610,22 @@ def committed_steward_result_matches_request(
     return False
 
 
+def append_native_result(
+    store: StewardStoreProtocol, session_id: str, turn_id: str, result: Mapping[str, object],
+) -> None:
+    """Confirm a lost acknowledgement without submitting another result or rerunning the Turn."""
+    try:
+        store.append_event(session_id, turn_id, kind="native_loopx.result", payload=dict(result))
+    except (OSError, EffectRuntimeResponseAmbiguous):
+        if result.get("ok") is not True or result.get("status") != "committed":
+            raise
+        # The store drains any pending batch using its original append IDs.
+        events = store.events_after(session_id, turn_id, None)
+        recorded = [row.get("payload") for row in events if row.get("kind") == "native_loopx.result"]
+        if recorded != [result]:
+            raise
+
+
 def has_committed_steward_result(
     store: StewardStoreProtocol, turn: Mapping[str, object], *, runtime_root: Path, include_response: bool = False,
 ) -> bool:
@@ -657,13 +661,10 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
 
 
 def normalize_steward_advancement_kernel_candidate(candidate: Mapping[str, object]) -> dict[str, object]:
-    """Keep Steward advancement evidence within kernel per-item and total limits."""
+    """Normalize the Steward scale after shared candidate preparation."""
     normalized = dict(candidate)
     if normalized.get("delivery_batch_scale") == "multi_surface_or_implementation":
         normalized["delivery_batch_scale"] = "multi_surface"
-    for field in ("work_evidence", "validation_evidence"):
-        if field in normalized:
-            normalized[field] = split_bounded_evidence_items(normalized[field], field=field)
     return normalized
 
 

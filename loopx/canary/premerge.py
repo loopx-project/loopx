@@ -715,13 +715,17 @@ def _module_ceiling_colocation_check(
     execute: bool,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any] | None:
-    python_files = [
+    from loopx.canary.maintainability_ratchet import (
+        diff_scoped_module_ceiling_violations,
+        is_module_metric_ratchet_path,
+    )
+
+    ratchet_files = [
         str(path) for path in changed_files
-        if str(path).startswith("loopx/")
-        and str(path).endswith(".py")
+        if is_module_metric_ratchet_path(str(path))
         and (repo_root / str(path)).is_file()
     ]
-    if not python_files:
+    if not ratchet_files:
         return None
     base = (base_ref or "origin/main").strip() or "origin/main"
     if not execute:
@@ -733,10 +737,9 @@ def _module_ceiling_colocation_check(
             "status": "ready",
             "ok": True,
         }
-    from loopx.canary.maintainability_ratchet import diff_scoped_module_ceiling_violations
 
     violations = diff_scoped_module_ceiling_violations(
-        repo_root, python_files, base_ref=base
+        repo_root, ratchet_files, base_ref=base
     )
     ok = not violations
     check: dict[str, Any] = {

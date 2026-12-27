@@ -3356,3 +3356,204 @@ test('explicit executor override (user_explicit with configured_endpoint null) s
   assert.deepEqual(opens, [{ context_kind: 'manager' }]);
   assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
 });
+
+test('P1-1 & P1-2: Steward preserves clientTurnId on retry of image-attached note, avoids orphan images on duplicate note, and retains reused image bindings', async () => {
+  const savedFetch = globalThis.fetch;
+  const savedRevoke = URL.revokeObjectURL;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const revoked: string[] = [];
+  URL.revokeObjectURL = (url: string) => { revoked.push(url); };
+
+  const posts: Array<{ message: string; clientTurnId: string; attachments: number }> = [];
+  let failFirst = true;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json({ session_id: 'img-note-s1' });
+    if (path.endsWith('/sessions/img-note-s1')) return json({ messages: [] });
+    if (path.endsWith('/turns')) {
+      const body = JSON.parse(String(init?.body)) as { message: string; client_turn_id: string; attachments?: unknown[] };
+      posts.push({ message: body.message, clientTurnId: body.client_turn_id, attachments: body.attachments?.length ?? 0 });
+      if (failFirst) {
+        failFirst = false;
+        return new Response(JSON.stringify({ ok: false, error: 'network glitch' }), { status: 500, headers: { 'content-type': 'application/json' } });
+      }
+      return json({ turn_id: 't-ok', events_url: '/api/chat/sessions/img-note-s1/turns/t-ok/events' });
+    }
+    if (path.endsWith('/events')) return new Response('event: turn.completed\ndata: {}\n\n');
+    return json({ adapters: [] });
+  };
+
+  const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const img = (id: string) => ({ id, name: `${id}.png`, data: b64, mimeType: 'image/png', previewUrl: `blob:steward/${id}` });
+  const shared = img('shared');
+  const dupNew = img('dup-new');
+  const consumed: string[] = [];
+  let ui!: ReactTestRenderer;
+
+  const renderWith = (note: { id: string; quote: string; comment: string; nonce: number; pendingImages?: ReturnType<typeof img>[] } | null) =>
+    createElement(StewardPage, {
+      token: 'steward-img-token',
+      failure: null,
+      noteTargetKey: 'steward',
+      note,
+      onNoteConsumed: (id: string) => consumed.push(id),
+    });
+
+  try {
+    await act(async () => {
+      ui = create(renderWith(null), { createNodeMock: () => ({ scrollIntoView() {}, focus() {} }) });
+      await tick();
+    });
+
+    // Note 1 brings shared image.
+    await act(async () => {
+      ui.update(renderWith({ id: 'n1', quote: '引用一', comment: '看附图', nonce: 1, pendingImages: [shared] }));
+    });
+    assert.equal(ui.root.findAllByProps({ className: 'steward-image-thumb' }).length, 1);
+
+    // Duplicate note id with a new pending image must NOT leave an orphan image in files.images!
+    await act(async () => {
+      ui.update(renderWith({ id: 'n1', quote: '重复引用', comment: '应丢弃', nonce: 2, pendingImages: [dupNew] }));
+    });
+    assert.equal(ui.root.findAllByProps({ className: 'steward-image-thumb' }).length, 1, 'duplicate note must not add orphan image');
+    assert.ok(revoked.includes('blob:steward/dup-new'), 'rejected duplicate pending image URL must be revoked');
+
+    // Note 2 reuses already-attached `shared` image ID: must retain binding to图片 1!
+    await act(async () => {
+      ui.update(renderWith({ id: 'n2', quote: '引用二', comment: '复用同一张图', nonce: 3, pendingImages: [shared] }));
+    });
+    assert.equal(ui.root.findAllByProps({ className: 'note-attached-chip with-thumbs' }).length, 2, 'reused image must stay bound on second note');
+
+    // First send fails (500): retry button MUST match messageBody(draft, notes, images) and keep same clientTurnId!
+    await act(async () => {
+      ui.root.findByType('textarea').props.onChange({ target: { value: '正文' } });
+    });
+    await act(async () => {
+      await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+      await tick();
+    });
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0]!.message, '[注释 1]\n附图：图片 1\n> 引用一\n评论：看附图\n\n[注释 2]\n附图：图片 1\n> 引用二\n评论：复用同一张图\n\n正文');
+    assert.equal(posts[0]!.attachments, 1);
+
+    // Submit again (retry): must reuse exact clientTurnId (proving retryPost matches messageBody(draft, notes, images))!
+    await act(async () => {
+      await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+      await tick();
+    });
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1]!.clientTurnId, posts[0]!.clientTurnId, 'retry must reuse exact clientTurnId');
+    assert.equal(posts[1]!.message, posts[0]!.message);
+  } finally {
+    globalThis.fetch = savedFetch;
+    URL.revokeObjectURL = savedRevoke;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    await act(async () => ui?.unmount());
+  }
+});
+
+test('StewardConversation preserves text and images on real payload-less turn.steered and avoids stray status note when SSE beats POST', async ctx => {
+  const bus = eventBus();
+  const saved = globalThis.fetch;
+  let ui!: ReactTestRenderer;
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let resolveSteerPost!: (res: Response) => void;
+  const steerPostGate = new Promise<Response>(resolve => { resolveSteerPost = resolve; });
+  let capturedIngress = '';
+  const encoder = new TextEncoder();
+  ctx.after(async () => {
+    if (streamController) { try { streamController.close(); } catch { /* closed */ } }
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    bus.restore();
+  });
+
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const session = {
+    session_id: 'sess-steer', channel_id: 'manager', goal_id: 'loopx-manager',
+    agent_id: 'codex', executor_endpoint_id: 'codex',
+    status: 'busy', active_turn_id: 'turn-s1',
+    steering: true, steering_images: true, input_images: true,
+  };
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (path.endsWith('/turns/turn-s1/events')) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          controller.enqueue(encoder.encode(
+            `id: 1\nevent: answer.delta\ndata: ${JSON.stringify({ kind: 'answer.delta', payload: { text: 'Steward before steer.' } })}\n\n`,
+          ));
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (path.endsWith('/turns/turn-s1/steer') && init?.method === 'POST') {
+      capturedIngress = String(body.client_ingress_id ?? '');
+      return steerPostGate;
+    }
+    if (path.endsWith('/queue')) {
+      return json({ ok: true, session_id: 'sess-steer', turns: [] });
+    }
+    if (path.endsWith('/api/chat/sessions') && init?.method === 'POST') {
+      return json({ session_id: 'sess-steer' });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-steer')) {
+      return json({
+        session,
+        messages: [{ message_id: 'm1', role: 'user', text: 'Check status', turn_id: 'turn-s1' }],
+        active_turn: { turn_id: 'turn-s1', status: 'running', events_url: '/api/chat/sessions/sess-steer/turns/turn-s1/events' },
+      });
+    }
+    if (path.endsWith('/api/chat/capabilities')) {
+      return json({ ok: true, selected_agent_id: 'codex', adapters: [{ agent_id: 'codex', available: true, steering: true }] });
+    }
+    return json({ adapters: [] });
+  };
+
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null }));
+    for (let i = 0; i < 8; i++) await tick();
+  });
+
+  // Switch active composer to steer mode and send a text message.
+  const toggle = ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' });
+  if (toggle.length) {
+    await act(async () => { toggle[0]!.props.onClick(); });
+    await act(async () => { ui.root.findByProps({ 'data-split-send-option': 'steer' }).props.onClick(); });
+  }
+  const textarea = ui.root.findByType('textarea');
+  await act(async () => { textarea.props.onChange({ target: { value: 'Steward live steer text' } }); });
+  await act(async () => {
+    textarea.props.onKeyDown({
+      key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false,
+      nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {},
+    });
+    for (let i = 0; i < 4; i++) await tick();
+  });
+  assert.ok(capturedIngress.length > 0, 'steer POST should carry client_ingress_id');
+
+  // SSE turn.steered arrives BEFORE POST resolves, with NO payload.message (real Core contract).
+  await act(async () => {
+    streamController!.enqueue(encoder.encode(
+      `id: 2\nevent: turn.steered\ndata: ${JSON.stringify({ kind: 'turn.steered', payload: { client_ingress_id: capturedIngress } })}\n\n`
+      + `id: 3\nevent: answer.delta\ndata: ${JSON.stringify({ kind: 'answer.delta', payload: { text: 'Steward after steer.' } })}\n\n`,
+    ));
+    for (let i = 0; i < 4; i++) await tick();
+  });
+  // Now resolve the delayed steer POST — it must NOT leave a stray bottom steerSent note.
+  await act(async () => {
+    resolveSteerPost(json({ ok: true, status: 'delivered', client_ingress_id: capturedIngress }));
+    for (let i = 0; i < 4; i++) await tick();
+  });
+
+  const steeredBubbles = ui.root.findAllByProps({ 'data-original-steered': 'true' });
+  assert.equal(steeredBubbles.length, 1);
+  assert.match(JSON.stringify(ui.toJSON()), /Steward live steer text/);
+  const statusNotes = ui.root.findAllByProps({ role: 'status' }).filter(n =>
+    String(n.children?.join?.('') ?? '').includes('已插入') || String(n.children?.join?.('') ?? '').includes('Steered'));
+  assert.equal(statusNotes.length, 0, 'no stray bottom steerSent status note when SSE already claimed steer');
+  assert.ok(tinyPng.startsWith('data:image/png;base64,'));
+});

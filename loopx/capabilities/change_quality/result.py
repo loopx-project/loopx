@@ -130,27 +130,6 @@ def _relative_path(value: Any, *, field: str) -> str | None:
     return path.as_posix()
 
 
-def _bounded_text_list(
-    value: Any,
-    *,
-    field: str,
-    item_limit: int,
-    count_limit: int,
-) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise ValueError(f"{field} must be an array")
-    if len(value) > count_limit:
-        raise ValueError(f"{field} supports at most {count_limit} items")
-    result = [
-        _bounded_text(item, field=f"{field}[]", limit=item_limit) for item in value
-    ]
-    if any(not item for item in result):
-        raise ValueError(f"{field} cannot contain empty values")
-    return result
-
-
 def _normalize_evidence_ref(value: Any, *, field: str) -> str:
     text = _exact_text(value, field=field, limit=400)
     kind, separator, target = text.partition(":")
@@ -532,11 +511,3 @@ def derive_change_quality_guardrails(
         "states": states,
         "blocking_codes": blocking_codes,
     }
-
-
-def change_quality_result_decision(
-    result: dict[str, Any], *, expected_scope: dict[str, Any] | None = None,
-) -> tuple[str, list[str]]:
-    guardrails = derive_change_quality_guardrails(result, expected_scope=expected_scope)
-    unresolved = list(guardrails["blocking_codes"])
-    return ("fail", unresolved) if unresolved else ("pass", [])

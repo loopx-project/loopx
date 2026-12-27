@@ -14,16 +14,16 @@ PY_CHAT_DIR = REPO_ROOT / "loopx" / "chat"
 # Shrink-only allowlist of remaining managed_*.py -> steward_* reverse imports.
 # New reverse dependencies are rejected.
 _ALLOWED_MANAGED_TO_STEWARD_IMPORTS: dict[str, frozenset[str]] = {
-    "managed_blocker_digest.py": frozenset({"steward_commands", "steward_managed_mode", "steward_monitor_turns"}),
+    "managed_blocker_digest.py": frozenset({"steward_managed_mode", "steward_monitor_turns"}),
     "managed_goal_continuation.py": frozenset({"steward_commands", "steward_managed_mode", "steward_monitor_turns"}),
-    "managed_handoff.py": frozenset({"steward_commands", "steward_managed_mode"}),
+    "managed_handoff.py": frozenset({"steward_managed_mode"}),
     "managed_history.py": frozenset({"steward_monitor_turns"}),
     "managed_inbox_read.py": frozenset({"steward_turn_common"}),
-    "managed_material_review_recovery.py": frozenset({"steward_commands", "steward_monitor_turns"}),
+    "managed_material_review_recovery.py": frozenset({"steward_monitor_turns"}),
     "managed_progress.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_turn_common"}),
-    "managed_retry.py": frozenset({"steward_commands", "steward_followup_reconcile", "steward_managed_mode", "steward_monitor_turns", "steward_turn_common"}),
+    "managed_retry.py": frozenset({"steward_followup_reconcile", "steward_managed_mode", "steward_monitor_turns", "steward_turn_common"}),
     "managed_watch.py": frozenset({"steward_followup_reconcile", "steward_monitor_turns"}),
-    "managed_worktree.py": frozenset({"steward_commands", "steward_managed_mode"}),
+    "managed_worktree.py": frozenset({"steward_managed_mode"}),
 }
 
 

@@ -132,26 +132,26 @@ def codex_context_usage_event(token_usage: Any) -> dict[str, Any] | None:
 def record_context_usage(store: Any, session_id: str, value: Any) -> dict[str, Any]:
     """Persist the latest reading on a session without bumping lifecycle metadata.
 
-    Telemetry-only updates must not advance ``updated_at`` or disturb turn
-    ordering; identical readings skip the rewrite so frequent tokenUsage
-    notifications stay cheap. Lives here so the 2000-line ``store.py`` hotspot
-    stays within its metric budget.
+    Delegates atomically to the TypeScript Chat store owner
+    (``session.record_context_usage``) while preserving cross-runtime locking
+    and write-skip semantics so frequent tokenUsage notifications stay cheap.
     """
     normalized = coerce_context_usage(value)
     if normalized is None:
         raise ValueError("unsupported chat session context usage")
-    # Lazy import: store imports this module only inside its projection/method.
-    from .store import _atomic_write_json
+    from .ingress_common import chat_store_transact
 
     with store._locked_session_path(session_id, "record_context_usage") as path:
-        payload = store.load_session(session_id)
-        if payload is None:
+        result = chat_store_transact(
+            store.root.parent,
+            "session.record_context_usage",
+            {"session_id": session_id, "value": normalized},
+            held_lock_paths=(path,),
+        )
+        session = result.get("session")
+        if not isinstance(session, dict):
             raise KeyError("chat session was not found")
-        if payload.get("latest_context_usage") == normalized:
-            return payload
-        payload["latest_context_usage"] = normalized
-        _atomic_write_json(path, payload, preserve_mode=True)
-        return payload
+        return session
 
 
 def _oar_token_totals(usage: Any) -> Mapping[str, Any]:

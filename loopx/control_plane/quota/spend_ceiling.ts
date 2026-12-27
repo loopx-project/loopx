@@ -603,13 +603,6 @@ function consumesHeadroom(r: Reservation): boolean {
     || ((r.state === "settled" || r.state === "breached") && !r.usage_visible);
 }
 
-export function outstandingReservation(s: Store, unitValue: SpendUnit, agentId: string | null): number {
-  return s.reservations
-    .filter(r => consumesHeadroom(r) && r.unit === unitValue
-      && (r.agent_id === null || r.agent_id === agentId))
-    .reduce((sum, r) => sum + heldByReservation(r), 0);
-}
-
 function outstandingForRule(reservations: Reservation[], rule: Rule): number {
   return reservations
     .filter(r => consumesHeadroom(r) && r.unit === rule.unit
@@ -723,9 +716,14 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
   if (launchBound && launchBound.unit !== rule.unit) {
     return {...base, decision: "deny", reason_code: "spend_launch_bound_unit_mismatch"};
   }
+  const exhausted = (): SpendDecision => ({
+    ...base, decision: "deny", reason_code: "spend_ceiling_exceeded", headroom_before: 0,
+  });
   if (!observation || observation.coverage === "unreadable") {
     // A hard ceiling never admits on unprovable spend; only soft mode may warn.
     if (rule.mode === "soft" && rule.unknown_spend === "admit_with_warning") {
+      // Missing history cannot free known reservations or pending settlements.
+      if (held >= rule.amount) return exhausted();
       return {...base, warning: "spend_measurement_unreadable"};
     }
     return {...base, decision: "deny", reason_code: "spend_measurement_unreadable"};
@@ -744,10 +742,7 @@ function evaluateRule(rule: Rule, observation: SpendObservation | null,
     }
     base.warning = "spend_measurement_incomplete";
   }
-  if (observation.observed + held >= rule.amount) {
-    return {...base, decision: "deny", reason_code: "spend_ceiling_exceeded",
-      headroom_before: 0};
-  }
+  if (observation.observed + held >= rule.amount) return exhausted();
   if (rule.mode === "soft") {
     // The estimate stays advisory: soft ceilings stop the next launch but
     // cannot stop the current one, so the estimate is reported without
@@ -1162,19 +1157,29 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
       if (reservation.goal_id !== goal || reservation.agent_id !== s.agent_id) {
         conflict("request_id belongs to a different scope");
       }
+      const evidence = text(p.terminal_evidence, "terminal_evidence");
+      const settlement = operation === "settle" ? {
+        runId: text(p.run_id, "run_id"),
+        actual: nonNegativeSpend(p.actual_amount, reservation.unit, "actual_amount"),
+      } : null;
+      const receipt = () => ({
+        ...projection(store, s), reservation: reservationView(reservation),
+        ...(reservation.state === "breached" ? {reason_code: "spend_reservation_breach"} : {}),
+      });
       if (reservation.state !== "reserved") {
-        return {...projection(store, s), reservation: reservationView(reservation), replayed: true};
+        const matches = settlement
+          ? reservation.state !== "released" && reservation.run_id === settlement.runId
+            && reservation.actual === settlement.actual
+          : reservation.state === "released";
+        if (!matches) conflict("request_id conflicts with the recorded reservation outcome");
+        return {...receipt(), replayed: true};
       }
-      if (operation === "release") {
+      reservation.terminal_evidence = evidence;
+      if (!settlement) {
         reservation.state = "released";
-        reservation.terminal_evidence = text(p.terminal_evidence, "terminal_evidence");
       } else {
-        const actual = nonNegativeSpend(
-          p.actual_amount, reservation.unit, "actual_amount");
-        const evidence = text(p.terminal_evidence, "terminal_evidence");
-        // Settlement books the run's usage, so it must name the run. The hold
-        // survives until that run's row is visible in the measured index.
-        const runId = text(p.run_id, "run_id");
+        // The hold survives until this run's row is visible in the measured index.
+        const {runId, actual} = settlement;
         const usage = visibleRunUsage(p.visible_run_usage);
         const settleObservations = observations(p.observations,
           applicableSpendRules(store.rules, s.agent_id));
@@ -1185,22 +1190,16 @@ export async function manageSpendCeiling(p: JsonObject): Promise<JsonObject> {
         const wasVisible = reservation.usage_visible;
         reservation.run_id = runId;
         reservation.actual = actual;
-        reservation.terminal_evidence = evidence;
         reservation.usage_visible = settlementCovered(
           reservation, usage, settleObservations, store.rules);
         reservation.state = reservation.bounded && actual > reservation.amount
           ? "breached" : "settled";
         if (reservation.usage_visible && !wasVisible) store.settlement_revision++;
         confirmSettlements(store, usage, settleObservations, store.rules);
-        if (reservation.state === "breached") {
-          recordLauncherBreach(store, reservation);
-          await atomicWriteJson(path, store);
-          return {...projection(store, s), reservation: reservationView(reservation),
-            reason_code: "spend_reservation_breach"};
-        }
+        if (reservation.state === "breached") recordLauncherBreach(store, reservation);
       }
       await atomicWriteJson(path, store);
-      return {...projection(store, s), reservation: reservationView(reservation)};
+      return receipt();
     }
     const expected = nonNegative(p.expected_revision, "expected_revision");
     if (expected !== store.revision) {

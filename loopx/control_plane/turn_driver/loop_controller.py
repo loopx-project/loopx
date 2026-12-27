@@ -35,7 +35,7 @@ def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
             facts["historical_route_text"] = _historical_route_text(decision)
     # JSON numbers erase Python's int/float distinction and round large ints.
     # These are exact scalar codec facts, not precomputed admission decisions.
-    source = facts.get({"receipt": "execution", "disposition": "receipt"}.get(operation, "journal"))
+    source = facts.get({"receipt": "execution", "pending_after_failure": "execution", "disposition": "receipt"}.get(operation, "journal"))
     if isinstance(source, Mapping):
         failure = source.get("host_failure")
         scalars = {"host_attempt_count": source.get("host_attempt_count"),
@@ -123,11 +123,13 @@ class ValidatedTurnReceipt:
     def from_execution(
         cls, execution_payload: Mapping[str, Any], *, request_identity: SettlementIdentity | None = None,
         interrupted: Mapping[str, Any] | None = None, original_task: Mapping[str, Any] | None = None,
+        retirement: Mapping[str, Any] | None = None,
     ) -> ValidatedTurnReceipt:
         value = _controller_result("receipt", execution=(
             dict(execution_payload) if isinstance(execution_payload, Mapping) else {}
         ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}),
            **({"original_task": dict(original_task)} if original_task is not None else {}),
+           **({"retirement": dict(retirement)} if retirement is not None else {}),
            **_interrupted_facts(interrupted))
         return cls._from_qualified(value)
 
@@ -272,6 +274,19 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     return facts
 
 
+def pending_after_failure(execution: Mapping[str, Any], *, resuming: bool) -> dict[str, Any]:
+    """Send recovery facts only. Provider output and task text stay local."""
+    facts = {k: execution[k] for k in (
+        "error_code", "effects", "result_kind", "resume_turn_key", "validation_stage",
+        "journal_observation", "recovery_decision", "host_failure",
+    ) if k in execution}
+    for key, field in (("validation", "status"), ("recovery", "planned")):
+        source = execution.get(key)
+        if isinstance(source, Mapping):
+            facts[key] = {field: source.get(field)}
+    return _controller_result("pending_after_failure", execution=facts, resuming=resuming)
+
+
 def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
     if failure is None:
         return {}
@@ -318,9 +333,13 @@ def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) 
         if retry:
             facts.update({k: row.get(k) for k in ("schema_version", "phase", "status")})
             facts["has_error"] = row.get("error_code") is not None
+            if isinstance(row.get("agent_read_required"), bool):
+                facts["agent_read_required"] = row["agent_read_required"]
             readback = row.get("readback")
             if isinstance(readback, Mapping):
                 facts["readback"] = {k: readback.get(k) for k in ("ok", "state_written", "todo_write_performed")}
+                if isinstance(readback.get("degraded"), bool):
+                    facts["readback"]["degraded"] = readback["degraded"]
         return facts
 
     results = dispatch.get("results")
@@ -404,6 +423,7 @@ def direct_progress_eligible(
 def scheduled_turn_followups(
     decision: Mapping[str, Any], executions: Sequence[ScheduledTurnCheck], *,
     actor: Mapping[str, Any], obligation: str | None = None, wait_count: int = 0,
+    review_history: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
     if not executions:
@@ -415,10 +435,13 @@ def scheduled_turn_followups(
         pending_delegation=review_delegations(decision, actor.get("agent_id", "")) if obligation else None,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
         checks=[check.facts() for check in executions],
+        **(review_history or {}),
     )
     followups = result.get("followups", [])
     if not isinstance(followups, list):
         raise RuntimeError("TypeScript Turn controller returned invalid followups")
+    if review_history is not None and followups:
+        review_history["host_failure_count"] = result["host_failure_count"]
     return followups
 
 
@@ -441,7 +464,11 @@ def decide_loop_disposition(
 _DecisionBuilder = Callable[[], Mapping[str, Any] | None]
 
 
-def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+def _progress_facts(
+    execution: Mapping[str, Any], observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if observation and execution.get("status") == "failed":
+        return ScheduledTurnCheck(execution, stop_observation=observation).facts()["execution"]
     if "status" not in execution:
         return _interrupted_facts(execution)["interrupted"]
     facts = _execution_facts(execution)
@@ -475,7 +502,7 @@ def resolve_validated_progress_continuation_step(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
-    on_stop: Callable[[ValidatedTurnReceipt | None], None] | None = None,
+    on_stop: Callable[[ValidatedTurnReceipt | None, Mapping[str, Any] | None], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
     closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
@@ -513,7 +540,11 @@ def resolve_validated_progress_continuation_step(
     with effect_runtime_request_scope():
         if any(not isinstance(execution, Mapping) for execution in prior_executions):
             return None
-        runs = [_progress_facts(execution) for execution in prior_executions]
+        runs = [
+            _progress_facts(run, stop_observation if i == len(prior_executions) - 1
+                            else (closed_windows or {}).get(str(run.get("resume_turn_key"))))
+            for i, run in enumerate(prior_executions)
+        ]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
         if quota_bound and closed_windows:
@@ -529,7 +560,7 @@ def resolve_validated_progress_continuation_step(
             history = _controller_result("progress_history", executions=runs, budget=budget._transport(), **args)
             if history.get("requires_window") is True:
                 if quota_bound and on_stop is not None:
-                    on_stop(None)
+                    on_stop(None, None)
                 return None
             latest = [ValidatedTurnReceipt._from_qualified(record) for record in history["latest"]]
             receipts = {r.lineage["todo_id"]: r for r in latest}
@@ -541,7 +572,7 @@ def resolve_validated_progress_continuation_step(
         final = receipts[expected_todo]
         if final.status == "stopped" or history.get("exhausted") is True:
             if on_stop is not None:
-                on_stop(final)
+                on_stop(final, history.get("incomplete_retry"))
             return None
         if history.get("exhausted") is not False:
             return None

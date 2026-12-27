@@ -77,6 +77,7 @@ from .host_recovery import (
 )
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
+    TEXT_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
     REQUIRED_HOST_RESULT_EVIDENCE_FIELDS as REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
     TurnHostReplayRequest,
@@ -96,6 +97,7 @@ from .host_failure import (
     PRE_DISPATCH_RE_RAISED_LAUNCH_CODES,
     BuiltInHostError,
     host_runner_exception_observation,
+    quota_reset_fields,
     record_failed_host_stage_journal,
     record_predispatch_launch_rejection,
 )
@@ -169,13 +171,7 @@ __all__ = [
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
-HOST_RESULT_TEXT_LIMITS = (
-    ("classification", 120),
-    ("recommended_action", 1_200),
-    ("next_action", 1_200),
-    ("vision_unchanged_reason", 240),
-    ("summary", 400),
-)
+HOST_RESULT_TEXT_LIMITS = tuple(TEXT_LIMITS.items())
 MATERIAL_HOST_RESULT_KINDS = {
     LoopXTurnResultKind.VALIDATED_PROGRESS,
     LoopXTurnResultKind.VALIDATED_COMPLETION,
@@ -704,6 +700,7 @@ def _run_host_runner(
             "reason": exc.reason,
             "returncode": None,
             "failure_kind": exc.failure_kind,
+            **quota_reset_fields(exc, exc.failure_kind),
             **(
                 {"recovery_kind": exc.recovery_kind, "native_session_sha256": exc.native_session_sha256}
                 if exc.recovery_kind is not None

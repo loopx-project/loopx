@@ -131,6 +131,8 @@ test('link tokens default to read-only, reject invalid scopes, and report scope 
   assert.equal((await req('/api/sections', issued.token, { method: 'POST', body: JSON.stringify({ name: 'nope' }) })).status, 403);
   assert.equal((await req('/api/threads', issued.token, { method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir }) })).status, 403);
   assert.equal((await req('/api/loopx/launch/join', issued.token, { method: 'POST', body: JSON.stringify({ goalId: 'demo', agent: 'claude' }) })).status, 403);
+  assert.equal((await req('/api/loopx/launch/join-managed', issued.token, { method: 'POST', body: JSON.stringify({ goalId: 'demo', agent: 'codex' }) })).status, 403);
+  assert.equal((await req('/api/loopx/launch/rebind', issued.token, { method: 'POST', body: JSON.stringify({ threadId: 'demo' }) })).status, 403);
   assert.equal((await req('/api/loopx/goal-surfaces/demo/generate', issued.token, { method: 'POST', body: JSON.stringify({}) })).status, 403);
   assert.equal((await req('/api/loopx/goal-surfaces/demo/actions', issued.token, { method: 'POST', body: JSON.stringify({ actionId: 'reset_surface' }) })).status, 403);
   assert.equal((await req('/api/loopx/api/actions/preview', issued.token, { method: 'POST', body: JSON.stringify({
@@ -145,8 +147,25 @@ test('link tokens default to read-only, reject invalid scopes, and report scope 
     }) })).status, 403);
   }
   assert.equal((await req('/api/loopx/goals/demo/permission', issued.token, { method: 'POST', body: JSON.stringify({ permission: 'full_access' }) })).status, 403);
+  assert.equal((await req('/api/loopx/goals/demo/git/fetch', issued.token, { method: 'POST', body: '{}' })).status, 403);
+  assert.equal((await req('/api/loopx/goals/demo/git/pull', issued.token, { method: 'POST', body: '{}' })).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token)).status, 403);
   assert.equal((await req('/api/auth/link-tokens', issued.token, { method: 'POST', body: '{}' })).status, 403);
+});
+
+test('only live link credentials replace a per-file download grant', async t => {
+  const thread = await (await req('/api/threads', TOKEN, {
+    method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir }),
+  })).json() as { id: string };
+  const url = `/api/threads/${thread.id}/download?path=hello.txt`;
+  assert.equal((await req(url, undefined)).status, 401);
+  assert.equal((await req(url + '&sig=invalid', undefined)).status, 403);
+  const revoked = await linkTokens.issue();
+  await linkTokens.revoke(revoked.record.id);
+  assert.equal((await req(url, revoked.token)).status, 401);
+  const expired = await linkTokens.issue(1);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(expired.record.expiresAt) });
+  assert.equal((await req(url, expired.token)).status, 401);
 });
 
 test('both read and operator link tokens are barred from host exec/admin/proxy, terminals, desktop, and homedir browse', async () => {
@@ -183,6 +202,9 @@ test('both read and operator link tokens are barred from host exec/admin/proxy, 
     assert.equal((await req('/api/desktop/ticket', linkToken)).status, 403);
 
     // Workspace files remain readable, including read-only POST /paths for message linkification.
+    const download = await req(`/api/threads/${thread.id}/download?path=hello.txt`, linkToken);
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), 'workspace readable');
     const wsText = await req(`/api/threads/${thread.id}/text?path=hello.txt`, linkToken);
     assert.equal(wsText.status, 200);
     assert.equal((await wsText.json() as { text: string }).text, 'workspace readable');

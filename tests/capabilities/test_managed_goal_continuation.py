@@ -772,6 +772,28 @@ def test_material_review_recovers_journal_verified_zero_write_host_failure_when_
         )
     assert partial_exhausted.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
 
+    # A transient executor outage must not consume the page's last retry in five seconds.
+    timeout = build_host_failure_record("executor_timeout", attempt=1)
+    turns = {"managed." + base_op: _make_host_failed_turn(timeout)}
+
+    def after_timeout(seconds, clean=True):
+        return continuation._resolve_material_review_operation_id(
+            store, "s1", page_ref, now=completed_ts + seconds, zero_inbox_effects_fn=lambda: clean,
+        )
+
+    assert after_timeout(5) is None
+    assert after_timeout(1_799) is None
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as changed:
+        after_timeout(1_800, clean=False)
+    assert changed.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+    assert after_timeout(1_800) == f"{base_op}.recovery"
+    turns[f"managed.{base_op}.recovery"] = _make_host_failed_turn(
+        timeout, completed_at="2026-12-24T00:30:00Z",
+    )
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as stopped:
+        after_timeout(86_400)
+    assert stopped.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+
     # Inconsistent journal or completed phase still fails closed even if inbox readback is clean.
     bad_journal = {
         **transport_attempt_1,
@@ -2573,7 +2595,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
 
     collect_calls = 0
     admission_calls = 0
-    observed_status_ids: list[int] = []
+    observed_statuses: list[object] = []
 
     def fake_collect_status(**_kwargs):
         nonlocal collect_calls
@@ -2586,7 +2608,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
         return {"reuse_fresh_canonical_snapshot": False}
 
     def fake_build_decision(status, **kwargs):
-        observed_status_ids.append(id(status))
+        observed_statuses.append(status)
         # Mutate the passed status dict to ensure callers get an isolated copy.
         status["goals"][0]["runs"].append(kwargs["requested_action_todo_id"])
         return {
@@ -2595,6 +2617,10 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
             "turn_instance_id": kwargs["turn_instance_id"],
             "seen_runs": list(status["goals"][0]["runs"]),
         }
+
+    # Load the launch caller before patching its imports. Otherwise a cold
+    # worker retains the test doubles for every subsequent real admission.
+    from loopx.cli_commands import turn_decision
 
     monkeypatch.setattr(status_mod, "collect_status", fake_collect_status)
     monkeypatch.setattr(quota_context_mod, "live_admission_inputs", fake_live_admission_inputs)
@@ -2632,7 +2658,8 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     assert admission_calls == 1
     assert first is not None and first["seen_runs"] == ["todo-1"]
     assert second is not None and second["seen_runs"] == ["todo-2"]
-    assert observed_status_ids[0] != observed_status_ids[1]
+    assert observed_statuses[0] is not observed_statuses[1]
+    assert turn_decision.live_admission_inputs is not fake_live_admission_inputs
 
 
 def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypatch) -> None:

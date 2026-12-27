@@ -187,12 +187,6 @@ def build_long_task_cadence_hint(
     }
 
 
-def build_long_task_cadence_policy(**kwargs: Any) -> dict[str, Any]:
-    """Compatibility wrapper for older callers while this projection rolls out."""
-
-    return build_long_task_cadence_hint(**kwargs)
-
-
 def reconcile_long_task_cadence_hint(
     value: Any,
     *,
@@ -256,7 +250,3 @@ def long_task_cadence_hint_summary(value: Any) -> str:
         f"recommendation={value.get('recommendation')} "
         f"reasons={reason_text}"
     )
-
-
-def long_task_cadence_summary(value: Any) -> str:
-    return long_task_cadence_hint_summary(value)

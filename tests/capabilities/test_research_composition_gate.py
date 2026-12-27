@@ -18,10 +18,11 @@ from loopx.history import load_index_snapshot
 from loopx.quota import goal_quota_with_spend_ledger
 from loopx.control_plane.work_items.semantic_replan_writeback import qualify_replan_writeback
 from loopx.control_plane.testing.model_tool_behavior import QuotaToolContext
-from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.capabilities.explore.research_frontier import prepare_research_replan_evidence
-from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
 from tests.control_plane.test_quota_settlement_cli import _run_generated_cli
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 GOAL = "research-gate-fixture"
 AGENT = "fixture-agent"
@@ -41,7 +42,6 @@ def observation(node: str, target: str | None = None) -> dict:
 
 @pytest.fixture(params=["file", "sqlite"])
 def fixture(tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text('---\nstatus: active\nowner_mode: goal\nobjective: "Test the explicit research boundary."\n'
@@ -77,10 +77,7 @@ def fixture(tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.
             return QuotaToolContext.from_output(result.stdout).packet
         return json.loads(result.stdout)
 
-    try:
-        yield cli, log, runtime, registry, state
-    finally:
-        restart_effect_runtime(wait_for_exit=True)
+    yield cli, log, runtime, registry, state
 
 
 def activate(cli) -> None:

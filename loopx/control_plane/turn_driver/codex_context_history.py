@@ -650,11 +650,6 @@ def _reader_slices(stream: BinaryIO, end: int) -> Iterator[tuple[int, int, bytes
         yield 0, line_end, chunk[:line_end] if line_end <= chunk_end else None
 
 
-def _reader_spans(stream: BinaryIO, end: int) -> Iterator[tuple[int, int]]:
-    for start, stop, _ in _reader_slices(stream, end):
-        yield start, stop
-
-
 def _native_reader(
     stream: BinaryIO, end: int, event: Mapping[str, object]
 ) -> tuple[int, str] | None:

@@ -1053,6 +1053,21 @@ the applied or deferred adjacent refactor in each PR.
 - Checkpoint moved to the execution ledger: [Core discovery checkpoint (2026-11-19)](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.md).
 - [Core Goal-source installation checkpoint (2026-12-20)](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.md).
 
+### Build and test scope (2026-12-27)
+
+- M3/R1/R2: keep Core builds independent of Dashboard. Resolve Chat sources in
+  the Workspace builder only. Before retiring the legacy tree, reproduce the
+  installed Chat bundle and browser journey. Preserve offline meter parity
+  from a clean install before removing vendored ranks. Compare wheel bytes
+  and cold build time separately. Local checks do not qualify a prerelease.
+- M4/M5: recheck standalone install, combined activation and removal for
+  Material Lifecycle and Content Ops (#12516). Check historical readers
+  separately from obsolete writers (#12580).
+- V2/V4: reuse one log per tail shape across read limits. Before replacing
+  further examples, replay torn writes, locale-dependent lease and spend
+  digests, missing spend references and resume/outcome normalization against
+  the owning contracts. Keep fault detection and installed recovery coverage.
+
 <a id="subtraction-gate"></a>
 
 ### Subtraction Gate & Anti-Context-Gravity Rules

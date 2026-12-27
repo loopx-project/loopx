@@ -476,3 +476,52 @@ test('readAuthoritySources validates ok, goal_id, exit code, and forwards deprec
   const empty = await runFake(`console.log(JSON.stringify({ ok: true, goal_id: 'g1', sources: [] }))`);
   assert.equal(empty, undefined);
 });
+
+test('joinDefaults stays order-independent across multi-Agent bindings and fails closed on conflicting scope', () => {
+  const mk = (entries: Array<[string, LoopxBinding]>) => {
+    const file = join(mkdtempSync(join(tmpdir(), 'loopx-multi-')), 'b.json');
+    const store = new LoopxBindings(file);
+    for (const [id, binding] of entries) store.set(id, binding);
+    return store;
+  };
+  const codexWorkerA: LoopxBinding = {
+    goalId: 'g-multi', goalAgentId: 'codex', managedAgentId: 'worker-a',
+    goalInstanceId: 'inst-1', workspace: '/srv/ws', permission: 'full_access',
+  };
+  const codexWorkerB: LoopxBinding = {
+    goalId: 'g-multi', goalAgentId: 'codex', managedAgentId: 'worker-b',
+    goalInstanceId: 'inst-1', workspace: '/srv/ws', permission: 'workspace_auto',
+  };
+  const claudeWorkerB: LoopxBinding = {
+    goalId: 'g-multi', goalAgentId: 'claude-code', managedAgentId: 'worker-b',
+    goalInstanceId: 'inst-1', workspace: '/srv/ws', permission: 'read_only',
+  };
+
+  // Same executor + different managed agents: keeps goalAgentId, clears managedAgentId, lowers permission.
+  const sameExecAB = mk([['t1', codexWorkerA], ['t2', codexWorkerB]]).joinDefaults('g-multi');
+  const sameExecBA = mk([['t2', codexWorkerB], ['t1', codexWorkerA]]).joinDefaults('g-multi');
+  assert.deepEqual(sameExecAB, {
+    workspace: '/srv/ws', goalInstanceId: 'inst-1', permission: 'workspace_auto',
+    goalAgentId: 'codex', managedAgentId: null,
+  });
+  assert.deepEqual(sameExecBA, sameExecAB);
+
+  // Different executors: insertion order must never pick goalAgentId or managedAgentId.
+  const mixedAB = mk([['t1', codexWorkerA], ['t2', claudeWorkerB]]).joinDefaults('g-multi');
+  const mixedBA = mk([['t2', claudeWorkerB], ['t1', codexWorkerA]]).joinDefaults('g-multi');
+  assert.deepEqual(mixedAB, {
+    workspace: '/srv/ws', goalInstanceId: 'inst-1', permission: 'read_only',
+    goalAgentId: null, managedAgentId: null,
+  });
+  assert.deepEqual(mixedBA, mixedAB);
+
+  // Conflicting workspace or goalInstanceId fails closed to undefined.
+  assert.equal(
+    mk([['t1', codexWorkerA], ['t2', { ...codexWorkerB, workspace: '/srv/other' }]]).joinDefaults('g-multi'),
+    undefined,
+  );
+  assert.equal(
+    mk([['t1', codexWorkerA], ['t2', { ...codexWorkerB, goalInstanceId: 'inst-2' }]]).joinDefaults('g-multi'),
+    undefined,
+  );
+});

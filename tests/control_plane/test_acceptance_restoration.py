@@ -8,7 +8,6 @@ import sys
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 
@@ -19,11 +18,7 @@ from loopx.control_plane.coordination.local_authority import (
 from loopx.control_plane.goals.goal_frontier.acceptance import acceptance_gaps_from_held_goal_binding
 from loopx.control_plane.testing.model_tool_behavior import QuotaToolContext
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="acceptance-restoration-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

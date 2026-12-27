@@ -807,14 +807,17 @@ for (const provider of ["file", "sqlite"] as const) {
   });
 }
 
-test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", async t => {
+test("readTodoRuntime compresses large status without acceptance", t => checkLargeRead(t, false));
+test("readTodoRuntime compresses large canonical_fields with acceptance", t => checkLargeRead(t, true));
+
+async function checkLargeRead(t: import("node:test").TestContext, withAcceptance: boolean) {
   const root = await mkdtemp(join(tmpdir(), "loopx-todo-large-gzip-"));
   t.after(() => rm(root, {recursive: true, force: true}));
   const state = join(root, "state.md"), goal = "goal-large-canonical";
   await writeFile(state, "# Large Synthetic Goal\n");
   const store = await openLocalAuthorityStore(root, goal);
   const longText = "Preserve exact canonical fields across >1 MiB read compression. ".repeat(30);
-  const todos = Array.from({length: 600}, (_, index) =>
+  const todos = Array.from({length: withAcceptance ? 600 : 1000}, (_, index) =>
     row(`todo_large_${String(index).padStart(4, "0")}`, {index: index + 1, text: `${index}:${longText}`}),
   );
   const document = normalizeGoalAcceptanceDocument({
@@ -838,7 +841,7 @@ test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", asy
       confirmed_by: "owner",
     }],
   };
-  const projection = authorityProjectionFixture(goal, todos, [], "native", {goal_acceptance: acceptance});
+  const projection = authorityProjectionFixture(goal, todos, [], "native", withAcceptance ? {goal_acceptance: acceptance} : {});
   const committed = await store.commitAuthority({
     expected_provider_revision: null,
     operation_id: "seed-large-gzip",
@@ -868,6 +871,7 @@ test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", asy
   const request = {
     schema_version: TODO_READ_REQUEST,
     kind: "canonical_fields",
+    ...(!withAcceptance ? {canonical_contract_fields: ["todo_id", "status", "archive_state"]} : {}),
     source: {runtime_root: root, goal_id: goal},
     observed_at: Date.parse(now) / 1000,
     evaluated_at: now,
@@ -883,7 +887,7 @@ test("readTodoRuntime compresses >1 MiB canonical_fields responses cleanly", asy
   assert.ok(Number(piece.byte_count) < 256 * 1024, `expected compact gzip piece, got ${piece.byte_count}`);
   const decoded = JSON.parse(gunzipSync(Buffer.from(String(piece.data), "base64")).toString("utf8"));
   assert.deepEqual(decoded, plain);
-});
+}
 
 test("single-role todo.read query preserves cross-role lineage, full text, empty roles, and invalid role errors", async t => {
   const todos: JsonObject[] = [

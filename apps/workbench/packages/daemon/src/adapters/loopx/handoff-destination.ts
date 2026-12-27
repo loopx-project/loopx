@@ -41,6 +41,7 @@ export interface HandoffDestination {
   permissions?: PermissionMode[];
   reviewed: boolean;
   lowersPermission: boolean;
+  inPlace?: boolean;
 }
 
 function nativeDestination(row: Row) {
@@ -69,30 +70,33 @@ export function handoffDestinations(from: string, adapters: unknown, requiredMod
   const currentPermission = requiredMode === undefined && sourceModes.length === 1 ? sourceModes[0] : requiredMode;
   if (!knownPermission(currentPermission)) return [];
   const destinations: HandoffDestination[] = [];
+  const inPlaceDestinations: HandoffDestination[] = [];
   for (const row of rows) {
     const id = row.agent_id;
-    if (row.managed_handoff_supported !== true || id === from || !modelValue(id) || !nativeDestination(row)
+    if (row.managed_handoff_supported !== true || !modelValue(id) || !nativeDestination(row)
       || rows.filter(other => other.agent_id === id).length !== 1) continue;
     const levels = permissions(row);
     const codex = id === 'codex' && levels?.includes('workspace_write');
-    // Never carry an unrestricted OAR grant over to a different provider.
-    const permissionMode = codex && currentPermission === 'unrestricted_explicit'
-      ? 'workspace_write' : levels && choose(currentPermission, levels);
+    // Preview the matching tier. A full-access transfer still requires explicit confirmation.
+    const permissionMode: PermissionMode | undefined = levels && choose(currentPermission, levels);
     if (!permissionMode) continue;
     const reviewed = row.source === 'builtin_oar' || row.agent_id === 'claude-code';
     const unrestricted = permissionMode === 'unrestricted_explicit';
-    if (unrestricted && !reviewed) continue;
+    // Codex exposes per-task tiers, independently of the native OAR launch flag.
+    if (unrestricted && !reviewed && !(codex && currentPermission === permissionMode)) continue;
     const supported = row.managed_session_supported === true && row.tool_calls === true;
-    const available = supported && (unrestricted ? row.managed_unrestricted_available === true
+    const available = supported && (reviewed && unrestricted ? row.managed_unrestricted_available === true
       && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable'))
       : row.available === true);
-    destinations.push({ from, id, label: modelValue(row.display_name) ? row.display_name : id,
+    const inPlace = id === from;
+    (inPlace ? inPlaceDestinations : destinations).push({ from, id, label: modelValue(row.display_name) ? row.display_name : id,
       available, supported, currentPermission, permissionMode, unrestricted, reviewed,
       ...(codex && levels && levels.length > 1 ? { permissions: levels } : {}),
       lowersPermission: modes.indexOf(currentPermission) > modes.indexOf(permissionMode),
-      subscriptions: !reviewed && row.managed_subscription_supported === true });
+      subscriptions: !reviewed && row.managed_subscription_supported === true,
+      ...(inPlace ? { inPlace: true } : {}) });
   }
-  return destinations;
+  return [...destinations, ...inPlaceDestinations];
 }
 
 export function permissionRequest(goalId: string, instance: string | null, member: string, updatedAt: string, mode: PermissionMode) {

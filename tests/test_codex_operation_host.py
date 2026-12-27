@@ -26,6 +26,8 @@ from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_re
 from test_loopx_turn_codex_cli import _request
 from test_loopx_turn_driver import _write_live_fixture
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 FAKE_SERVER = """#!/usr/bin/env python3
 import json, sys
@@ -900,10 +902,7 @@ def test_admitted_turn_cli_launches_owned_transport_without_plain_cli_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
     from loopx.cli import main as cli_main
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable = tmp_path / "fake-codex-operation"
     executable.write_text(FAKE_SERVER)

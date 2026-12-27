@@ -14,7 +14,7 @@ from typing import Protocol
 import uuid
 
 from ...control_plane.runtime.time import chronology_key
-from ...file_lock import exclusive_file_lock, write_bytes_atomic, write_json_atomic
+from ...file_lock import write_bytes_atomic, write_json_atomic
 
 
 CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION = "loopx_chat_session_archive_manifest_v1"
@@ -486,10 +486,14 @@ def archive_session_history(
     messages_path = session_dir / "messages.jsonl"
     turns_dir = session_dir / "turns"
 
+    from ...file_lock import exclusive_cross_runtime_file_lock
+
     with (
-        store._locked_session_path(session_token, "archive_session_history"),
-        exclusive_file_lock(messages_path, agent_id="loopx-chat", operation="archive_session_messages"),
         store.locked_session_maintenance(session_token, "archive_session_maintenance"),
+        store._locked_session_path(session_token, "archive_session_history"),
+        exclusive_cross_runtime_file_lock(
+            messages_path, agent_id="loopx-chat", operation="archive_session_messages"
+        ),
     ):
         session = store.load_session(session_token)
         if session is None:

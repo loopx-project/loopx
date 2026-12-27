@@ -219,7 +219,7 @@ def test_explicit_replacement_never_escalates_a_stop_timeout(managed_listener, m
     assert signals == [(4321, signal.SIGTERM)]
 
 
-@pytest.mark.parametrize("configured, expected", [(None, None), ("0", 0.1), ("12.5", 12.5), ("45", 45.0)])
+@pytest.mark.parametrize("configured, expected", [(None, None), ("0", None), ("12.5", 12.5), ("45", 45.0)])
 def test_shared_startup_options_preserve_adapter_defaults_and_explicit_limits(tmp_path, configured, expected):
     tail = [] if configured is None else ["--startup-timeout-seconds", configured]
     args = build_parser().parse_args(["chat", "--no-open", *tail])

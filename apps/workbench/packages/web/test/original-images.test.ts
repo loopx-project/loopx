@@ -464,3 +464,91 @@ test('a corrupt storage key arms storageFailed but a later valid key resets it o
   assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
   await act(async () => ui.unmount());
 });
+
+test('Core history and OriginalConversationComposer align with the 20-image / 40 MB Core budget', async ctx => {
+  const { MAX_STEWARD_IMAGES, MAX_STEWARD_IMAGE_TOTAL_BYTES } = await import('../src/loopx/manager.js');
+  assert.equal(MAX_STEWARD_IMAGES, 20);
+  assert.equal(MAX_STEWARD_IMAGE_TOTAL_BYTES, 40 * 1024 * 1024);
+
+  const twentyOneImages = Array.from({ length: 21 }, (_, i) => ({
+    name: `img-${i + 1}.png`,
+    data_url: 'data:image/png;base64,AQID',
+  }));
+  const parsed = parseManagerHistory(
+    [{ role: 'user', message_id: 'm20', text: '', attachments: twentyOneImages }],
+    { includeImages: true },
+  );
+  assert.equal(parsed[0]?.images?.length, 20);
+  assert.equal(parsed[0]?.images?.[19]?.name, 'img-20.png');
+
+  const { React, act, create, OriginalConversationComposer } = await renderImages(ctx);
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target, imagesEnabled: true, activeTurn: null, onHistory: () => {},
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const fileInput = () => ui.root.findByProps({ type: 'file' });
+  const makeFiles = (count: number) => Array.from({ length: count }, (_, i) =>
+    new File([new Uint8Array([1, 2, 3])], `shot-${i + 1}.png`, { type: 'image/png' }));
+
+  // Accept 20 images (> old 4-image limit).
+  await act(async () => {
+    await fileInput().props.onChange({ target: { files: makeFiles(20), value: '' } });
+  });
+  assert.equal(ui.root.findAllByType('img').length, 20);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+
+  // Reject a 21st image with the updated 20-image limit message.
+  await act(async () => {
+    await fileInput().props.onChange({ target: { files: makeFiles(1), value: '' } });
+  });
+  assert.equal(ui.root.findAllByType('img').length, 20);
+  const alerts = ui.root.findAllByProps({ role: 'alert' }).map(n => n.children.join(''));
+  assert.ok(alerts.some(text => text.includes('20')), `expected 20-image error, got ${JSON.stringify(alerts)}`);
+});
+
+test('OriginalConversationComposer accepts >12 MB up to 40 MB and rejects >40 MB with 40 MB copy', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderImages(ctx);
+  // Stub FileReader to emit a deterministic 4.5 MiB decoded payload per file without allocating huge Buffers in tests.
+  const fourPointFiveMiBBase64 = 'A'.repeat(Math.ceil((4.5 * 1024 * 1024) / 3) * 4);
+  Object.defineProperty(globalThis, 'FileReader', {
+    configurable: true,
+    value: class {
+      result = '';
+      onload?: () => void;
+      readAsDataURL(file: File) {
+        this.result = `data:${file.type};base64,${fourPointFiveMiBBase64}`;
+        this.onload?.();
+      }
+    },
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target, imagesEnabled: true, activeTurn: null, onHistory: () => {},
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  const fileInput = () => ui.root.findByProps({ type: 'file' });
+  const makeFiles = (count: number) => Array.from({ length: count }, (_, i) =>
+    new File([new Uint8Array([1, 2, 3])], `big-${i + 1}.png`, { type: 'image/png' }));
+
+  // 8 * 4.5 MiB = 36 MiB (> old 12 MB limit, <= 40 MB limit) must succeed.
+  await act(async () => {
+    await fileInput().props.onChange({ target: { files: makeFiles(8), value: '' } });
+  });
+  assert.equal(ui.root.findAllByType('img').length, 8);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+
+  // Adding a 9th 4.5 MiB image pushes total to 40.5 MiB (> 40 MB) and must fail with 40 MB budget copy.
+  await act(async () => {
+    await fileInput().props.onChange({ target: { files: makeFiles(1), value: '' } });
+  });
+  assert.equal(ui.root.findAllByType('img').length, 8);
+  const alerts = ui.root.findAllByProps({ role: 'alert' }).map(n => n.children.join(''));
+  assert.ok(alerts.some(text => text.includes('40 MB')), `expected 40 MB budget error, got ${JSON.stringify(alerts)}`);
+});

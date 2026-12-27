@@ -6,7 +6,9 @@ import pytest
 from loopx.capabilities.manager_context.tracking import query
 from loopx.capabilities.native_chat import managed_inbox_read as inbox
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.configure_goal import configure_goal
+from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from test_managed_replan_refresh import _decision
 from test_managed_turn_operator_inbox import _deliver, _worker_inbox
 from test_native_steward_private import finish, steward as steward_fixture
@@ -26,8 +28,13 @@ def _record(runtime, goal, rid):
     return row
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("provider,lost", [
+    ("file", None), ("sqlite", None), ("file", "once"), ("sqlite", "once"),
+    ("sqlite", "changed"), ("sqlite", "persistent"),
+])
+def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(
+    steward, tmp_path, monkeypatch, provider, lost,
+):
     service, session, actor, initial, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
     sid, goal, agent = session["session_id"], actor["goal_id"], actor["agent_id"]
@@ -38,6 +45,22 @@ def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(stewa
     task = _add(runtime, goal, agent, "Check the retained artifact.")
     rid = _deliver(runtime, actor, allow_workspace=True)["request_id"]
     prompts = []
+    core = ChatConversationBindings._core
+    reads = []
+
+    def readback(operation, params, **kwargs):
+        if prompts and operation == "collaboration.session.managed_turn.admit" and params.get("turn"):
+            reads.append((params["turn"]["turn_id"], "queued_turn_count" in params))
+            if len(reads) == 2 and lost == "changed":
+                params = {**params, "turn": {**params["turn"], "turn_id": "0" * 32}}
+            result = core(operation, params, **kwargs)
+            if len(reads) == 1 or lost == "persistent":
+                raise EffectRuntimeResponseAmbiguous(operation, timeout=10)
+            return result
+        return core(operation, params, **kwargs)
+
+    if lost:
+        monkeypatch.setattr(ChatConversationBindings, "_core", staticmethod(readback))
 
     def review(adapter, prompt, sink, policy, **kwargs):
         with adapter.session._launch_guard():
@@ -55,7 +78,16 @@ def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(stewa
     args = dict(agent_id=agent, operation_id="review-delegation")
     check, _ = service.submit(sid, **args)
     result = finish(runtime, check)["response"]["native_loopx"]
+    if lost:
+        assert reads[:2] == [(check["turn_id"], False)] * 2 and len(prompts) == 1
+    if lost in ("persistent", "changed"):
+        assert len(reads) == 2
+        assert result["status"] == "failed" and result["result_kind"] == "host_failure"
+        assert not result["effects"]["quota_spent"] and not result["effects"]["state_written"]
+        assert not _record(runtime, goal, rid).get("linked_todos")
+        return
     assert result["result_kind"] == "replan_required" and result["status"] == "committed"
+    assert result["quota_slot_spend_count"] == 1 and result["effects"]["quota_spent"]
     assert result["receiver_followthrough"] == {"decisions": 1, "linked": 1, "queued": 0, "unconfirmed": 0}
     assert len(prompts) == 1 and "related_todo_ids" in prompts[0]
     before = _record(runtime, goal, rid)
@@ -67,6 +99,7 @@ def test_managed_review_can_name_existing_work_and_attached_can_revisit_it(stewa
     cli(runtime, "manager-inbox", "link", *scope, "--related-todo-id", task)
     replay, _ = service.submit(sid, **args)
     assert replay["turn_id"] == check["turn_id"] and len(prompts) == 1
+    assert steward[0].load_turn(sid, check["turn_id"])["response"]["native_loopx"] == result
     assert _record(runtime, goal, rid)["linked_todos"] == before["linked_todos"]
 
 

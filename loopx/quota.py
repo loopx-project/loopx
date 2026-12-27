@@ -29,7 +29,7 @@ from .control_plane.quota.ledger_readback import (
     QUOTA_SLOT_VOIDED_CLASSIFICATION,
     net_quota_slot_spend,
     quota_slot_contribution,  # noqa: F401
-    quota_slot_observation,
+    quota_slot_observation, note_unparseable_quota_stamp as _note_unparseable_quota_stamp,
 )
 from .control_plane.quota.monitor_poll import (
     build_quota_monitor_poll_event as build_quota_monitor_poll_event,
@@ -407,6 +407,7 @@ def goal_quota_with_spend_ledger(
         elif run_goal_ref is not None:
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
+        unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
         if generated_at is None or generated_at < window_start or generated_at > current_time:
             continue
         contribution, unreadable_reason = quota_slot_observation(
@@ -471,6 +472,7 @@ def quota_status(
     status: object = None,
 ) -> dict[str, object]:
     payload = goal_quota_config(goal)
+    raw_quota = _as_dict(goal.get("quota")) if goal else {}
     compute = _number(payload.get("compute"), default=DEFAULT_COMPUTE_QUOTA)
     spent_slots = _int_number(payload.get("spent_slots"), default=0)
     allowed_slots = _int_number(payload.get("allowed_slots"), default=0)
@@ -479,11 +481,11 @@ def quota_status(
     if goal_is_stopped(goal):
         state = "paused"
         reason = "goal is stopped by owner; automatic agent turns are paused"
-        # Stopping is an owner lifecycle decision.
-        # Project zero *effective* allocation while retaining the configured
-        # values so an explicit Goal resume restores the prior quota policy.
+        # Retain configured values even when re-projecting an already-stopped Goal row.
+        cfg_compute = _clamp_compute(_number(raw_quota.get("configured_compute"), default=compute)) if "configured_compute" in raw_quota else compute
+        cfg_slots = max(0, _int_number(raw_quota.get("configured_allowed_slots"), default=allowed_slots)) if "configured_allowed_slots" in raw_quota else allowed_slots
         payload.update(
-            configured_compute=compute, configured_allowed_slots=allowed_slots,
+            configured_compute=cfg_compute, configured_allowed_slots=cfg_slots,
             compute=0.0, allowed_slots=0, blocked_action_scope="automatic_agent_turns",
             goal_activation_state="stopped", pause_cause=AutomaticTurnPauseCause.GOAL_STOPPED.value,
         )
@@ -827,7 +829,7 @@ def build_quota_should_run(
     operator_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
-    requires_separate_replan: bool = False,
+    native_validation_scope: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None = None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None = None,
@@ -872,7 +874,7 @@ def build_quota_should_run(
         codex_app_automation_id=codex_app_automation_id, scheduler_execution_context=scheduler_execution_context,
         operator_inbox_urgency_projector=operator_inbox_urgency_projector,
         receipt_bound_todo_id=receipt_bound_todo_id, requested_action_todo_id=requested_action_todo_id,
-        requires_separate_replan=requires_separate_replan,
+        native_validation_scope=native_validation_scope,
         retained_action_selection_todo_id=retained_action_selection_todo_id,
         receipt_bound_monitor_phase=receipt_bound_monitor_phase,
         receipt_bound_replay_phase=receipt_bound_replay_phase,

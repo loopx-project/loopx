@@ -826,18 +826,3 @@ def inspect_skill_install_readback(
         "source_dirty": source.get("git_dirty"),
         "reason": reason,
     }
-
-
-def skill_install_doctor_checks(
-    readback: dict[str, object] | None,
-) -> list[dict[str, object]]:
-    """Expose an optional host installation check only when readback applies."""
-    if not readback:
-        return []
-    return [{
-        "id": "host_skill_installation_readback",
-        "required": False,
-        "ok": bool(readback.get("ready")),
-        "applicable": True,
-        "detail": str(readback.get("reason")),
-    }]

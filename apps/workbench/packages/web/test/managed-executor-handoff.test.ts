@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create } from 'react-test-renderer';
-import { HandoffChoice, LoopPermission } from '../src/components/HandoffPicker';
+import { HandoffChoice } from '../src/components/HandoffPicker';
 import { AgentHandoffDialog } from '../src/components/AgentHandoffDialog';
 import type { Thread } from '../src/api';
 import { Dialog } from '../src/components/Dialog';
-import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview, ManagedPermissionButton, PermissionReview } from '../src/components/ManagedExecutorHandoff';
+import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview } from '../src/components/ManagedExecutorHandoff';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import {
   changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
@@ -73,14 +73,14 @@ test('only local owner views discover a ready Codex handoff, dropping late resul
   assert.equal(probes[0].aborted, true);
   assert.equal(ui.toJSON(), null);
   await act(async () => next.resolve(Response.json({ ok: true, adapters: [codex, adapter] })));
-  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
+  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.choose'));
   act(() => ui.unmount());
 });
 
 test('older Core, ambiguous or unreviewed adapters stay hidden and missing capabilities cannot execute', async ctx => {
   let adapters: unknown[] = [];
   ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, adapters: [codex, ...adapters] }));
-  const detect = async () => (await managedHandoffDestinations('codex', 'test', signal))[0] ?? null;
+  const detect = async () => (await managedHandoffDestinations('codex', 'test', signal)).find(d => d.id !== 'codex') ?? null;
   for (adapters of [[], [adapter, adapter], [{ ...adapter, managed_handoff_supported: undefined }],
     [{ ...adapter, trust_scope: 'other' }], [{ ...adapter, source: 'plugin' }], [{ ...adapter, adapter_kind: 'other' }]]) {
     assert.equal(await detect(), null);
@@ -94,7 +94,7 @@ test('older Core, ambiguous or unreviewed adapters stay hidden and missing capab
   assert.equal((await detect())?.available, true);
   setLoopxHostId('remote');
   try {
-    assert.equal(await detect(), null);
+    assert.deepEqual(await managedHandoffDestinations('codex', 'test', signal), []);
     assert.equal(managedHandoffSource(source), false);
     await assert.rejects(handoffManagedSession(source, destination, option, 'test', signal));
   } finally { setLoopxHostId(null); }
@@ -258,7 +258,7 @@ test('a stale review cannot submit, double click submits once and leaving ignore
   const submit = dialog().onConfirm;
   act(() => { void submit(); void submit(); });
   assert.equal(posts.length, 1);
-  assert.equal(dialog().cancelDisabled, true);
+  assert.ok(!dialog().cancelDisabled);
   act(() => ui.unmount());
   assert.equal(posts[0].aborted, true);
   await act(async () => { pending.resolve(Response.json({ ok: true, session })); });
@@ -275,11 +275,26 @@ for (const [status, key] of [[409, 'loopx.switch.changed'], [424, 'loopx.switch.
     });
     assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), t(key));
     assert.equal(dialog().confirmDisabled, true);
-    assert.equal(dialog().cancelDisabled, false);
+    assert.ok(!dialog().cancelDisabled);
     assert.equal(onRead.mock.callCount(), 0);
     act(() => ui.unmount());
   });
 }
+
+test('ending a pending wait preserves uncertainty and cannot replay a handoff', async ctx => {
+  const { ui, dialog, posts, pending, onRead } = await review(ctx);
+  act(() => { void dialog().onConfirm(); });
+  assert.ok(!dialog().cancelDisabled);
+  act(() => dialog().onCancel());
+  assert.equal(posts[0].aborted, true);
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), t('loopx.switch.unknown'));
+  assert.equal(dialog().confirmDisabled, true);
+  act(() => { void dialog().onConfirm(); });
+  assert.equal(posts.length, 1);
+  await act(async () => { pending.resolve(Response.json({ ok: true, session })); });
+  assert.equal(onRead.mock.callCount(), 0);
+  act(() => ui.unmount());
+});
 
 test('success reopens the verified session without its old subscription', async ctx => {
   const { ui, dialog, pending, onRead } = await review(ctx);
@@ -379,6 +394,8 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
       .some(node => node.props['aria-label'] === t('loopx.original.composerTools')), false,
     'choosing handoff closes the owning + Popover immediately');
     assert.ok(ui.root.findByType(ManagedHandoffReview), 'the review Dialog survives Popover children unmounting');
+    const targetBtn = ui.root.findAllByType('button').find(node => node.children.join('') === 'Antigravity CLI');
+    if (targetBtn) await act(async () => targetBtn.props.onClick());
     const picker = ui.root.findByType(HandoffChoice).props;
     act(() => picker.onChange(picker.items[0].id));
     return ui.root.findByType(Dialog).props;
@@ -412,7 +429,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   assert.match(JSON.stringify(ui.toJSON()), new RegExp(t('loopx.switch.done')));
   await openOriginalTools(ui);
   const handoffButton = ui.root.findByProps({ 'data-managed-handoff': 'true' });
-  assert.equal(handoffButton.props.title, t('loopx.switch.open', 'codex'));
+  assert.equal(handoffButton.props.title, t('loopx.switch.choose'));
   assert.equal(handoffButton.findByProps({ className: 'pop-item-label' }).children.join(''), t('loopx.switch.choose'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);
@@ -461,8 +478,58 @@ test('the same capability contract offers reverse handoff only for native endpoi
   assert.equal((await send(slot)).subscriptionSlot, slot);
   assert.deepEqual(posts, [expected, { ...expected, subscription_slot: slot }]);
   await assert.rejects(send());
-  for (adapters of [[native, adapter, adapter], [native, { ...adapter, source: 'registered' }], [native, native, adapter],
-    [native, { ...adapter, oar_runtime_id: 'pi' }], [adapter, { ...codex, managed_handoff_supported: undefined }]]) assert.deepEqual(await detect(), []);
+  for (adapters of [[native, adapter, adapter], [native, { ...adapter, source: 'registered' }],
+    [native, { ...adapter, oar_runtime_id: 'pi' }]]) assert.deepEqual(await detect(), []);
+  for (adapters of [[native, native, adapter], [adapter, { ...codex, managed_handoff_supported: undefined }]]) {
+    const found = await detect();
+    assert.deepEqual(found.map(d => d.id), ['agy-cli']);
+    assert.equal(found[0].inPlace, true);
+  }
+});
+
+test('same-harness in-place handoff discovers inPlace destination, formats new-thread label, and requires a newer session revision', async ctx => {
+  let reply: Record<string, unknown> = { ...session, updated_at: '2025-03-04T13:25:00Z' };
+  const posts: unknown[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [adapter] });
+    posts.push(JSON.parse(String(init.body)));
+    return Response.json({ ok: true, session: reply });
+  });
+  const destinations = await managedHandoffDestinations('agy-cli', 'test', signal);
+  assert.equal(destinations.length, 1);
+  assert.equal(destinations[0].id, 'agy-cli');
+  assert.equal(destinations[0].from, 'agy-cli');
+  assert.equal(destinations[0].inPlace, true);
+  assert.equal(destinations[0].available, true);
+
+  const current: OriginalConversation = { ...source, executorId: 'agy-cli', requiredMode: 'unrestricted_explicit' };
+  const ui = create(React.createElement(ManagedHandoffOwner.Provider, { value: true },
+    React.createElement(ManagedExecutorHandoff, { source: current, token: 'test', blocked: false, onPending() {}, onRead() {} })));
+  await act(async () => {});
+  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''),
+    t('loopx.switch.openInPlace', 'Antigravity CLI'));
+  act(() => ui.unmount());
+
+  // Multi-destination review shows explicit "(new thread)" suffix on the in-place option.
+  const reviewUi = create(React.createElement(ManagedHandoffReview, {
+    source: current, token: 'test', blocked: false,
+    destinations: [{ ...destination, from: 'agy-cli', id: 'codex', label: 'codex', unrestricted: false, reviewed: false, permissionMode: 'workspace_write', currentPermission: 'unrestricted_explicit', lowersPermission: true, subscriptions: true }, destinations[0]],
+    onPending() {}, onRead() {}, close() {},
+  }));
+  assert.ok(JSON.stringify(reviewUi.toJSON()).includes(t('loopx.switch.inPlaceOption', 'Antigravity CLI')));
+  act(() => reviewUi.unmount());
+
+  // In-place handoff succeeds when updated_at advances and rejects an unchanged updated_at echo.
+  const moved = await handoffManagedSession(current, destinations[0], option, 'test', signal);
+  assert.equal(moved.sessionId, current.sessionId);
+  assert.equal(moved.executorId, 'agy-cli');
+  assert.deepEqual(posts, [{
+    goal_id: 'site', goal_instance_id: 'first', managed_agent_id: 'writer', if_session_updated_at: current.updatedAt,
+    from_executor: 'agy-cli', executor: 'agy-cli', agent_model_id: 'carbon', agent_reasoning_effort: 'high',
+    if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true,
+  }]);
+  reply = { ...session, updated_at: current.updatedAt };
+  await assert.rejects(handoffManagedSession(current, destinations[0], option, 'test', signal));
 });
 
 test('permissions preserve the source when possible and do not infer a legacy or ambiguous grant', async ctx => {
@@ -480,7 +547,7 @@ test('permissions preserve the source when possible and do not infer a legacy or
   adapters = [codex, adapter];
   assert.equal((await detect('read_only'))[0].permissionMode, 'unrestricted_explicit');
   adapters = [codex, { ...scoped, managed_handoff_permissions: ['read_only', 'unrestricted_explicit'] }];
-  assert.deepEqual(await detect(), []);
+  assert.deepEqual((await detect()).filter(d => d.id !== 'codex'), []);
   for (const delta of [{ managed_handoff_permissions: [] }, { managed_handoff_permissions: undefined },
     { managed_handoff_permission: 'read_only' }, { managed_handoff_permissions: ['workspace_write', 'custom'] },
     { managed_handoff_supported: undefined }]) {
@@ -526,61 +593,51 @@ test('Codex task access requires an idle local revision and a matching receipt f
   }
 });
 
-test('running access opens for the owner and a draft needs confirmation against the first idle revision', async ctx => {
-  const mock = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: {
-    ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
-    managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null },
-  } }));
-  const row = { ...source, requiredMode: 'workspace_write' } as const;
-  const active = { ...row, status: 'busy', activeTurnId: 'turn' };
-  let saved = false;
-  const props = { source: active, token: 'test', blocked: false, onPending() {}, onRead() { saved = true; } };
-  const trigger = (value: boolean) => React.createElement(ManagedHandoffOwner.Provider, { value },
-    React.createElement(ManagedPermissionButton, props));
-  const ui = create(trigger(false));
-  assert.equal(ui.toJSON(), null);
-  act(() => ui.update(trigger(true)));
-  assert.ok(!ui.root.findByType('button').props.disabled);
-  const view = (current: OriginalConversation) => React.createElement(PermissionReview,
-    { ...props, source: current, initial: row.requiredMode, close() {} });
-  act(() => ui.update(view(active)));
-  const dialog = () => ui.root.findByType(Dialog).props;
-  const picker = () => ui.root.findByType(LoopPermission).props;
-  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.waitAccess')));
-  assert.equal(picker().locked, false);
-  act(() => picker().onChange('unrestricted_explicit'));
-  act(() => ui.update(view({ ...active, updatedAt: '2025-03-04T13:21:30Z' })));
-  assert.equal(dialog().confirmDisabled, true);
-  await act(async () => dialog().onConfirm());
-  assert.equal(mock.mock.callCount(), 0);
-  const idle = { ...row, updatedAt: '2025-03-04T13:21:54Z' };
-  act(() => ui.update(view(idle)));
-  assert.equal(picker().value, 'unrestricted_explicit');
-  assert.equal(dialog().confirmDisabled, false);
-  assert.equal(mock.mock.callCount(), 0);
-  await act(async () => dialog().onConfirm());
-  assert.equal(saved, true);
-  const init = (mock.mock.calls[0].arguments as unknown as [string, RequestInit])[1];
-  assert.equal(JSON.parse(String(init.body)).if_session_updated_at, idle.updatedAt);
-  act(() => ui.update(view({ ...idle, updatedAt: session.updated_at })));
-  assert.equal(dialog().confirmDisabled, true);
-  act(() => ui.update(view({ ...idle, executorId: 'agy-cli' })));
-  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.fixedAccess')));
-  assert.equal(ui.root.findAllByType(LoopPermission).length, 0);
-  act(() => ui.unmount());
+test('full access follows the managed source to a capable Codex and still requires confirmation', async ctx => {
+  const capable = { ...codex, managed_handoff_permission: 'read_only',
+    managed_handoff_permissions: ['read_only', 'workspace_write', 'unrestricted_explicit'] };
+  const bodies: Record<string, unknown>[] = [];
+  let adapters = [capable, adapter];
+  ctx.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    if (!init?.body) return Response.json({ ok: true, adapters });
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    return Response.json({ ok: true, session: { ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+      managed_permission: { required_mode: body.if_permission_mode, adapter_mode: null } } });
+  });
+  for (const from of ['agy-cli', 'codex']) {
+    const current = { ...source, executorId: from, requiredMode: 'unrestricted_explicit' as const };
+    const list = await managedHandoffDestinations(from, 'test', signal, current.requiredMode);
+    const target = list.find(d => d.id === 'codex')!;
+    assert.equal(target.permissionMode, current.requiredMode);
+    assert.equal(target.unrestricted, true);
+    assert.equal(target.available, true);
+    assert.equal(target.reviewed, false);
+    assert.equal(target.lowersPermission, false);
+    assert.equal(bodies.length, 0);
+    await assert.rejects(handoffManagedSession(current, { ...target, unrestricted: false }, option, 'test', signal));
+    const saved = await handoffManagedSession(current, target, option, 'test', signal);
+    assert.equal(saved.requiredMode, current.requiredMode);
+    assert.equal(bodies.length, 1);
+    assert.equal(bodies[0].confirm_unrestricted, true);
+    assert.equal(bodies.pop()!.if_permission_mode, current.requiredMode);
+  }
+  const fromAgy = () => managedHandoffDestinations('agy-cli', 'test', signal);
+  assert.equal((await fromAgy())[0].permissionMode, 'unrestricted_explicit');
+  adapters = [{ ...capable, available: false }, adapter];
+  assert.equal((await fromAgy())[0].available, false);
+  adapters = [codex, adapter];
+  assert.equal((await fromAgy())[0].permissionMode, 'workspace_write');
+  assert.equal((await fromAgy())[0].lowersPermission, true);
 });
 
-// The owner may inspect a conflict without replaying the executor or authorizing a Turn.
-for (const scenario of ['prepare', 'changed', 'drift', 'single', 'running', 'unconfirmed', 'blocked', 'denied', 'cancel', 'invalid', 'permission', 'late', 'receipt']) {
-  test('handoff worktree check: ' + scenario, async ctx => {
-    const writes: object[] = [];
+for (const scenario of ['idle', 'changed', 'denied']) {
+  test('handoff failure only refreshes task evidence: ' + scenario, async ctx => {
+    const requests: string[] = [];
     let reads = 0;
-    let stamp = source.updatedAt;
     const member = { ...source, subscriptionSlot: undefined, requiredMode: 'workspace_write' as const };
-    const binding = { session_id: source.sessionId, managed_agent_id: source.agentId };
-    const pause = { ok: true, ...binding, available: true, can_prepare_continuation: true,
-      continue_goal: scenario === 'running', registered_agents: scenario === 'invalid' ? ['writer', null] : scenario === 'single' ? ['writer'] : ['writer', 'editor'] };
     ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      requests.push(url);
       if (url === '/api/loopx/capabilities') return Response.json({ agents: [{
         agent: 'native', goalAgentId: 'agy-cli', available: true, reviewedLaunch: { executorId: 'agy-cli' },
       }] });
@@ -593,25 +650,9 @@ for (const scenario of ['prepare', 'changed', 'drift', 'single', 'running', 'unc
         return Response.json({ ...row, ok: true, goal_instance_id: source.instance, claimed_count: 1,
           preview: { ...row, todo_id: 'proof', claimed_by: 'writer', note_state: 'current', failed_attempt_count: reads } });
       }
-      if (init.method === 'POST') {
-        writes.push(JSON.parse(String(init.body)));
-        if (url.endsWith('/managed-handoff')) {
-          if (scenario === 'changed') stamp = session.updated_at;
-          return Response.json({}, { status: scenario === 'denied' ? 403 : 409 });
-        }
-        assert.equal(url, '/api/loopx/api/chat/sessions/run/native-turn');
-        if (scenario === 'late') stamp = session.updated_at;
-        return Response.json({ ok: true, ...binding, can_guard_launch: true,
-          managed_agent_id: scenario === 'receipt' ? 'other' : source.agentId,
-          continuation: { state: scenario === 'blocked' ? 'blocked' : 'waiting', independent_worktree: scenario !== 'unconfirmed' } });
-      }
-      if (url.endsWith('/native-turn?agent_id=writer')) return Response.json(pause);
-      assert.ok(url.includes('/sessions?'));
-      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', ...binding,
-        goal_id: source.goalId, goal_instance_id: source.instance,
-        sessions: [{ ...binding, goal_id: source.goalId, goal_instance_id: source.instance, channel_id: 'agent.writer',
-          session_mode: 'managed_runtime', status: 'ready', agent_id: 'codex', executor_endpoint_id: 'codex',
-          managed_permission: { required_mode: scenario === 'permission' ? 'read_only' : 'workspace_write' }, updated_at: stamp }] });
+      assert.equal(init.method, 'POST');
+      assert.ok(url.endsWith('/managed-handoff'));
+      return Response.json({}, { status: scenario === 'denied' ? 403 : 409 });
     });
     const close = ctx.mock.fn();
     let ui!: ReturnType<typeof create>;
@@ -624,7 +665,7 @@ for (const scenario of ['prepare', 'changed', 'drift', 'single', 'running', 'unc
     act(() => ui.root.findByType(HandoffChoice).props.onChange('carbon'));
     assert.equal(dialog().confirmDisabled, false);
     await act(async () => { await dialog().onConfirm(); });
-    assert.equal(writes.length, 1);
+
     if (scenario === 'denied') assert.equal(dialog().confirmDisabled, true);
     else assert.equal(dialog().confirmLabel, t('common.close'));
     assert.equal(reads, 2);
@@ -632,27 +673,13 @@ for (const scenario of ['prepare', 'changed', 'drift', 'single', 'running', 'unc
       assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.handoff.tasksUnavailable')));
       assert.ok(!JSON.stringify(ui.toJSON()).includes(t('loopx.handoff.attempts', 1)));
     } else assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.handoff.attempts', 2)));
-    const buttons = ui.root.findAll(node => node.type === 'button' && node.children.join('') === t('loopx.switch.prepareTree'));
-    if (['changed', 'single', 'running', 'denied', 'invalid', 'permission'].includes(scenario)) {
-      assert.equal(buttons.length, 0);
-    } else {
-      assert.equal(buttons.length, 1);
-      if (scenario === 'cancel') {
-        act(() => dialog().onCancel());
-        assert.equal(close.mock.callCount(), 1);
-      } else {
-        if (scenario === 'drift') stamp = session.updated_at;
-        const click = buttons[0].props.onClick;
-        await act(async () => { await Promise.all([click(), click()]); });
-        assert.ok(JSON.stringify(ui.toJSON()).includes(t(scenario === 'prepare'
-          ? 'loopx.switch.treeReady' : 'loopx.switch.treeUnconfirmed')));
-        assert.equal(dialog().confirmLabel, t('common.close'));
-        await act(async () => { await dialog().onConfirm(); });
-        assert.equal(close.mock.callCount(), 1);
-      }
+    if (scenario !== 'denied') {
+      assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.changed')));
+      await act(async () => { await dialog().onConfirm(); });
+      assert.equal(close.mock.callCount(), 1);
     }
-    assert.deepEqual(writes.slice(1), ['prepare', 'unconfirmed', 'blocked', 'late', 'receipt'].includes(scenario)
-      ? [{ agent_id: 'writer', prepare_continuation: true }] : []);
+    assert.equal(requests.filter(url => url.endsWith('/managed-handoff')).length, 1);
+    assert.ok(!requests.some(url => url.includes('/native-turn') || url.includes('/sessions?')));
     act(() => ui.unmount());
   });
 }

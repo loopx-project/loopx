@@ -86,6 +86,7 @@ def doctor_report() -> dict[str, Any]:
         "ok": True,
         "extension": "loopx-supermemory",
         "protocol": PROTOCOL,
+        "api_version": "v5",
         "mode": "recall_only",
         "namespace_isolation": "goal_id+goal_instance_id+agent_id",
         "network_checked": False,

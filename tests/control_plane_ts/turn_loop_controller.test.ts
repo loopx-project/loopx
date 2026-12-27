@@ -7,6 +7,7 @@ import {
   completeSourceHash,
 } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
+import { historyTurnResult } from "../../loopx/control_plane/turn_driver/turn_result.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
 import type { JsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 
@@ -404,6 +405,74 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     {turn_start_capability_hook_dispatch: {...interruptedReview.turn_start_capability_hook_dispatch,
       results: [{...hook, external_writes_performed: true}]}}]) assert.deepEqual(review({}, invalid), [{}]);
 
+  // A fresh review on changed evidence is distinct from retrying a host
+  // with an unknown outcome. The old request remains terminal.
+  const lost = makeReplanCheck(legacyHostFailure, null);
+  const codex = {kind: "codex-app-server", executable: "built-in"};
+  const previousReview = {
+    ...lost.review_observation, host: codex, source: codex.kind,
+    context: "ctx-before", delivered: "ctx-before",
+  };
+  const reviewBatch = (checks: JsonObject[], wait_count = 1, host_failure_count = 0) =>
+    controllerRequest({
+      operation: "scheduled_followup", decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation, wait_count, host_failure_count, checks,
+    }).value as JsonObject;
+  const reconsider = (changes: JsonObject = {}, execution: JsonObject = {}) =>
+    reviewBatch([{...lost, execution: {...lost.execution, host: codex, ...execution},
+      review_observation: {...previousReview, ...changes}}]).followups;
+  assert.deepEqual(reconsider(), [{recheck_after_seconds: 0}]);
+  for (const patch of [{context: "ctx-1", delivered: "ctx-1"}, {delivered: "wrong"}, {automatic: false},
+    {request_instance: "wrong"}, {has_result: true}, {has_attempted_effect: true}, {settlement_matches: true},
+    {source: "another"}, {attempt: 2}, {recovery: {...previousReview.recovery, can_continue: false}}])
+    assert.deepEqual(reconsider(patch), [{}]);
+  for (const patch of [{error_code: "interrupted"}, {quota_slot_spend_count: 1}, {agent_selection: {}},
+    {effects: {...lost.execution.effects, state_written: true}}])
+    assert.deepEqual(reconsider({}, patch), [{}]);
+
+  // Each automatic review has a new key. Its first host attempt can still
+  // exhaust the same obligation's budget, even across a transport page.
+  const timeout = {schema_version: "loopx_turn_host_failure_v0", kind: "executor_timeout", attempt: 1,
+    retryable: true, retry: {strategy: "same_configuration", max_attempts: 2, backoff_seconds: 5}};
+  const timedOut = (suffix: string, patch: JsonObject = {}, overrides: JsonObject = {}) => {
+    const instance = replanInstance + suffix;
+    const binding = settlementIdentityPayload({...replanReceipt.lineage, turn_instance_id: instance});
+    const receipt = {...replanReceipt, turn_key: replanReceipt.turn_key + suffix, settlement_effect_id: binding.effect_id};
+    return {
+      execution: {...lost.execution, host: codex, host_failure: timeout, receipt, resume_turn_key: receipt.turn_key,
+        ...overrides},
+      review_observation: {...previousReview, journal_host: codex.kind, host_failure: timeout, receipt,
+        request_instance: instance, identity: binding, turn_key: receipt.turn_key, ...patch},
+    };
+  };
+  const first = timedOut(".review.1"), second = timedOut(".review.2");
+  const cooldown = makeReplanCheck(hostFailure);
+  assert.deepEqual(reviewBatch([first, second]).followups, [{recheck_after_seconds: 0}, {}]);
+  assert.deepEqual(reviewBatch([cooldown, first, second]).followups,
+    [{recheck_after_seconds: 600}, {recheck_after_seconds: 120}, {}]);
+  const page = reviewBatch([first], 16);
+  assert.equal(page.host_failure_count, 1);
+  assert.deepEqual(reviewBatch([second], 17, Number(page.host_failure_count)).followups, [{}]);
+  const same = {context: "ctx-1", delivered: "ctx-1"};
+  assert.deepEqual(reviewBatch([timedOut("", same)]).followups, [{recheck_after_seconds: 60}]);
+  const transport = {...timeout, kind: "transport_lost", retry: {...timeout.retry, max_attempts: 3, backoff_seconds: 10}};
+  const disconnect = (slot: string) => timedOut(slot, {...same, host_failure: transport},
+    {host_failure: transport, error_code: "transport_disconnected"});
+  assert.deepEqual(reviewBatch([disconnect(""), disconnect(".review.1"), disconnect(".review.2")]).followups,
+    [{recheck_after_seconds: 60}, {recheck_after_seconds: 120}, {}]);
+  for (const patch of [{delivered: "another"},
+    {source: "another"}, {journal_host: "another"}, {delivered_obligation: "another"},
+    {has_attempted_effect: true}, {recovery: {...previousReview.recovery, can_continue: false}}])
+    assert.deepEqual(reviewBatch([timedOut("", patch)]).followups, [{}]);
+  for (const patch of [{error_code: "runtime_error"}, {error_code: "host_gate"}, {error_code: "transport_disconnected"},
+    {effects: {...first.execution.effects, state_written: true}},
+    {quota_slot_spend_count: 1}, {replayed: true}])
+    assert.deepEqual(reviewBatch([timedOut("", {}, patch)]).followups, [{}]);
+  for (const failure of [{...timeout, retryable: false}, {...timeout, attempt: 2},
+    {...timeout, retry: {...timeout.retry, max_attempts: 3}}])
+    assert.deepEqual(reviewBatch([timedOut("", {host_failure: failure}, {host_failure: failure})]).followups, [{}]);
+
   for (const check of [makeReplanCheck(hostFailure, "quota_exhausted"), makeReplanCheck(legacyHostFailure, "quota_exhausted")]) {
     const res = controllerRequest({
       operation: "scheduled_followup",
@@ -629,7 +698,20 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     operation: "progress_history", executions: [execution], stop_observation,
     budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
   });
-  assert.equal(controllerRequest({operation: "receipt", execution: blocked}).ok, false);
+  // A blocked writeback has a durable identity. Its receipt alone cannot
+  // count as progress or authorize a retry outside the original task window.
+  const checkNoSpendReceipt = (execution: JsonObject) => {
+    const projected = controllerRequest({operation: "receipt", execution});
+    assert.equal(projected.ok, true);
+    assert.equal((projected.value as JsonObject).settlement_effect_id, binding.effect_id);
+    assert.equal((projected.value as JsonObject).turn_key, receipt.turn_key);
+    for (const change of [{quota_slot_spend_count: 1}, {effects: {...bound.effects, quota_spent: true}},
+        {effects: zero}, {scheduler: {completed: false}},
+        {settlement_result: {ok: true, receipts: receipts.slice(0, 1)}}]) {
+      assert.equal(controllerRequest({operation: "receipt", execution: {...execution, ...change}}).ok, false, JSON.stringify(change));
+    }
+  };
+  checkNoSpendReceipt(blocked);
   assert.equal(history(bound).ok, false);
   assert.deepEqual(history(bound, window).value, {requires_window: true});
   assert.deepEqual(history(direct, observed).value, {latest: [controllerRequest({operation: "receipt", execution: direct}).value], exhausted: false});
@@ -654,7 +736,16 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   const blockedProgressReceipt = {...noDebit, result_kind: "validated_progress", closeout_kind: "typed_blocked_writeback_no_spend"};
   const blockedProgress = {...blocked, result_kind: blockedProgressReceipt.result_kind, receipt: blockedProgressReceipt};
   const blockedProgressWindow = {...window, receipt: blockedProgressReceipt};
-  assert.equal(controllerRequest({operation: "receipt", execution: blockedProgress}).ok, false);
+  checkNoSpendReceipt(blockedProgress);
+  const transcript = (run: JsonObject, key = receipt.turn_key) => historyTurnResult(
+    {...run, ok: true, validation: {ok: true}, resume_turn_key: key}, identity.goal_id, identity.agent_id);
+  const replay = {replayed: true, dry_run: false, effects: {...zero, host_invoked: false}};
+  assert.equal(transcript(blocked), "replan_required");
+  assert.equal(transcript(progress, "next"), "validated_progress");
+  assert.equal(transcript({...progress, ...replay, quota_slot_spend_count: 1}, "next"), "validated_progress");
+  assert.equal(transcript(blockedProgress), null);
+  assert.equal(transcript({...blockedProgress, ...replay}), null);
+  assert.equal(transcript({...progress, quota_slot_spend_count: 0}, "next"), null);
   assert.equal(history(blockedProgress).ok, false);
   assert.deepEqual(history(blockedProgress, blockedProgressWindow).value, {requires_window: true});
   assert.deepEqual(controllerRequest({
@@ -777,6 +868,26 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     completed_phases: invalid.completed_phases, validation_stage: rejected.validation_stage,
     has_result: false, has_attempted_effect: false, inspection: {...inspection, journal_status: "failed"}};
   assert.deepEqual(checkWait(rejectedProof, rejected), [{resume_todo_id: identity.todo_id}]);
+  // A directly assigned worker has no selector. Its own binding and journal
+  // must qualify both the original slot and a fresh nomination.
+  const {agent_selection: _selector, ...directFailure} = rejected;
+  const directProof = {...rejectedProof, bound_todo: identity.todo_id};
+  assert.deepEqual(history(directFailure, directProof).value, {requires_window: true});
+  assert.deepEqual(checkWait(directProof, directFailure), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...directProof, observed_at_ms: due - 1}, directFailure),
+    [{exclude_todo_id: identity.todo_id, next_eligible_at_ms: due}]);
+  for (const patch of [{automatic: false}, {has_attempted_effect: true}, {has_result: true},
+    {bound_todo: "other"}, {request_instance: "wrong"}, {attempt: 2}, {journal_host: "other"},
+    {inspection: {...directProof.inspection, recorded_effects: {...zero, quota_spent: true}}}]) {
+    const mismatched = {...directProof, ...patch};
+    assert.equal(history(directFailure, mismatched).ok, false);
+    assert.deepEqual(checkWait(mismatched, directFailure), [{}]);
+  }
+  for (const patch of [{replayed: true}, {quota_slot_spend_count: 1}, {validation_stage: "task_postcondition"},
+    {effects: {...zero, scheduler_acknowledged: true}}, {settlement_result: {}}, {turn_start_capability_hook_dispatch: dispatch}]) {
+    assert.equal(history({...directFailure, ...patch}, directProof).ok, false);
+    assert.deepEqual(checkWait(directProof, {...directFailure, ...patch}), [{}]);
+  }
   for (const bad of [{observed_at_ms: due - 1}, {attempt: 2}, {automatic: false}, {has_result: true},
     {has_attempted_effect: true}, {validation_stage: "task_postcondition"}, {task_validation: {}},
     {host_failure: hostFailure}, {request_instance: "wrong"}, {journal_host: "another"},

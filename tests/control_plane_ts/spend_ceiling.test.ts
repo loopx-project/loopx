@@ -223,6 +223,35 @@ test("unreadable measurement fails closed unless explicitly admitted with warnin
   assert.equal(warned.warning, "spend_measurement_unreadable");
 });
 
+test("a warning for missing usage cannot spend headroom occupied by holds", () => withRoot(async root => {
+  const scope = {runtime_root: root, goal_id: goal};
+  await manageSpendCeiling({...scope, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 100,
+    unknown_spend: "admit_with_warning", owner_reference: "owner", expected_revision: 0});
+  const launch = (id: string, amount: number) => manageSpendCeiling({...scope,
+    operation: "admit", request_id: id,
+    launch_bound: {unit: "tokens", amount, source: "host", readback_id: id}});
+  await launch("first", 60);
+  const second = await launch("second", 40);
+  assert.equal((second.decision as Record<string, unknown>).warning, "spend_measurement_unreadable");
+  const path = spendCeilingStorePath(root, goal);
+  const saved = await readFile(path);
+  for (const observations of [{}, {"": {unit: "tokens", observed: 0, coverage: "unreadable"}}]) {
+    for (const operation of ["preview", "admit"]) {
+      const result = await manageSpendCeiling({...scope, operation, observations, request_id: "third"});
+      const decision = result.decision as Record<string, unknown>;
+      assert.equal(decision.decision, "deny");
+      assert.equal(decision.reason_code, "spend_ceiling_exceeded");
+      assert.equal(decision.headroom_before, 0);
+      assert.equal(result.reservation, undefined);
+    }
+  }
+  assert.deepEqual(await readFile(path), saved);
+  await manageSpendCeiling({...scope, operation: "release", request_id: "first",
+    terminal_evidence: "host did not start"});
+  assert.equal(((await launch("third", 10)).decision as Record<string, unknown>).decision, "admit");
+}));
+
 test("usd ceiling with partial price coverage denies", () => {
   const decision = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule({ unit: "usd", amount: 5 })],
@@ -353,17 +382,44 @@ test("admit writes a reservation, replays it, and settle detects a breach", () =
   assert.equal(replay.replay, true);
   const read = await manageSpendCeiling({ runtime_root: root, goal_id: goal, operation: "read" });
   assert.equal((read.outstanding_reserved as unknown[]).length, 1);
-  const settled = await manageSpendCeiling({
+  const close = {
     runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-1",
     run_id: "run-1", actual_amount: 75, terminal_evidence: "run usage row appended",
-  });
+  };
+  const settled = await manageSpendCeiling(close);
   assert.equal((settled.reservation as Record<string, unknown>).state, "breached");
   assert.equal(settled.reason_code, "spend_reservation_breach");
-  const replayed = await manageSpendCeiling({
-    runtime_root: root, goal_id: goal, operation: "settle", request_id: "req-1",
-    run_id: "run-1", actual_amount: 75, terminal_evidence: "run usage row appended",
-  });
+  const replayed = await manageSpendCeiling(close);
   assert.equal(replayed.replayed, true);
+  assert.equal(replayed.reason_code, "spend_reservation_breach");
+  assert.deepEqual(replayed.reservation, settled.reservation);
+}));
+
+test("terminal retries must match the saved operation and measured run", () => withRoot(async root => {
+  const scope = {runtime_root: root, goal_id: goal};
+  await manageSpendCeiling({...scope, operation: "configure", execute: true,
+    unit: "tokens", mode: "hard", window: "24h", amount: 100,
+    owner_reference: "owner", expected_revision: 0});
+  const path = spendCeilingStorePath(root, goal);
+  for (const operation of ["release", "settle"]) {
+    const request = {...scope, request_id: operation};
+    await manageSpendCeiling({...request, operation: "admit",
+      observations: {"": {unit: "tokens", observed: 0, coverage: "complete"}},
+      launch_bound: {unit: "tokens", amount: 50, source: "host", readback_id: operation}});
+    const release = {...request, operation: "release", terminal_evidence: "host never started"};
+    const settle = {...request, operation: "settle", terminal_evidence: "usage captured",
+      run_id: "measured", actual_amount: 30};
+    const original = operation === "release" ? release : settle;
+    const receipt = await manageSpendCeiling(original);
+    const saved = await readFile(path);
+    assert.deepEqual(await manageSpendCeiling(original), {...receipt, replayed: true});
+    const conflicts = operation === "release" ? [settle] :
+      [release, {...settle, run_id: "another"}, {...settle, actual_amount: 0}];
+    for (const changed of conflicts) {
+      await assert.rejects(manageSpendCeiling(changed), /conflicts with the recorded/);
+    }
+    assert.deepEqual(await readFile(path), saved);
+  }
 }));
 
 test("a replay cannot restate a larger launch budget", () => withRoot(async root => {

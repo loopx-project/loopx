@@ -20,13 +20,14 @@ import {
 } from "./conversation_scope.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
 import {repeatableTurnStart} from "../capability_hooks.ts";
-import {recoverableProgress} from "./managed_progress.ts";
+import {matchesReplanAttempt, recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {isQuotaExhaustedHostFailure, quotaCooldownSeconds} from "../quota/run_decision.ts";
 import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import { monitorObservation } from "./monitor_observation_hash.ts";
 import {
+  type ManagedRetryDecision,
   computeManagedQuotaAttempt,
   evaluateManagedRetryDelay,
   isManagedPreDispatchFailure,
@@ -174,21 +175,24 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         throw new EffectRuntimeRequestError("only the unchanged handoff receiver may reconnect");
       }
     }
-    const checkout = source.managed_worktree == null
-      ? goal.registered_agents.length === 1 && source.managed_worktree_registration == null
+    // Handoff changes the executor. Only task admission can require a new checkout.
+    const workspaceIntact = source.managed_worktree === undefined
+      ? source.managed_worktree_registration === undefined && source.managed_worktree_source === undefined
+        && source.managed_worktree_home === undefined
       : typeof source.managed_worktree === "string" && hasWorktreeRegistration(source);
+    const handoffStatusOk = source.status === "ready"
+      || (source.status === "resume_failed" && !reconnect && move.permission_only !== true);
     if (move.goal_id !== goal.goal_id || move.goal_instance_id !== (goal.goal_instance_id ?? null)
         || move.managed_agent_id !== identity.managed_agent_id
         || typeof move.session_id !== "string" || !/^[a-f0-9]{32}$/.test(move.session_id)
-        || source.session_id !== move.session_id || source.status !== "ready" || source.active_turn_id != null
+        || source.session_id !== move.session_id || !handoffStatusOk || source.active_turn_id != null
         || typeof move.if_session_updated_at !== "string" || !move.if_session_updated_at
-        || source.updated_at !== move.if_session_updated_at || !checkout || source.parked_native_working != null
+        || source.updated_at !== move.if_session_updated_at || !workspaceIntact || source.parked_native_working != null
         || (host !== "codex-app-server" && host !== "oar")
         || source.upstream_mode !== (host === "oar" ? "default" : "chat")
         || move.from_executor !== source.agent_id
         || (move.permission_only === true
-          ? move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined
-          : !reconnect && move.executor === source.agent_id)
+          && (move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined))
         || (!target && move.executor !== "codex")
         || move.confirm_unrestricted !== (move.if_permission_mode === "unrestricted_explicit")
         || (target ? move.if_permission_mode !== "unrestricted_explicit" : !codexTaskPermission(move.if_permission_mode))
@@ -206,34 +210,30 @@ function hasWorktreeRegistration(session: JsonObject): boolean {
     && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
 }
 
-function matchesReplanAttempt(prior: JsonObject, request: JsonObject, attempt: string, obligation: unknown): boolean {
-  if (obligation == null) return !attempt.startsWith("replan.");
-  if (typeof obligation !== "string" || !obligation || request.todo_id != null) return false;
-  const replan = "replan." + createHash("sha256").update(obligation).digest("hex").slice(0, 40);
-  // Match the current Quota obligation, including later automatic reviews.
-  if (attempt === replan) return true;
-  const prefix = replan + ".review.", index = attempt.slice(prefix.length);
-  return prior.automatic_advancement === true && attempt.startsWith(prefix)
-    && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
-}
-
-/** The immediately preceding executor may differ. Never change the
- * revision set, checkout or actor and never authorize a task replay. */
-function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
+function lastExecutorHandoff(session: JsonObject) {
   const history = session.upstream_context_history;
   const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
   const source = managedEndpoint(previous?.agent_id);
   if (!previous || !source || previous.agent_id === session.agent_id
       || typeof previous.thread_id !== "string" || !previous.thread_id
       || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
-      || previous.thread_id === session.upstream_thread_id
-      || !isDeepStrictEqual(prior.loopx_request, {...request, host: source.host})) return false;
+      || previous.thread_id === session.upstream_thread_id) return null;
+  const at = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
+  return {previous, source, at};
+}
+
+/** The immediately preceding executor may differ. Never change the
+ * revision set, checkout or actor and never authorize a task replay. */
+function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, receiverStart?: bigint): boolean {
+  const move = lastExecutorHandoff(session);
+  if (!move || !isDeepStrictEqual(prior.loopx_request, {...request, host: move.source.host})) return false;
+  const {previous, source, at: cutover} = move;
+  const history = session.upstream_context_history;
   // Original cutovers recorded only the endpoint. Within one transport
   // we must know the interruption preceded this particular handoff.
   if (previous.handoff_at === undefined) return source.host !== request.host
     && (receiverStart === undefined || Array.isArray(history) && history.length === 1);
   const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
-  const cutover = typeof previous.handoff_at === "string" ? parseTodoTimestampMicros(previous.handoff_at) : null;
   return end !== null && cutover !== null && end <= cutover
     && (receiverStart === undefined || cutover <= receiverStart);
 }
@@ -246,8 +246,17 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const rejectedChoice = completed && event?.error_code === "turn_todo_selection_rejected"
     && choice?.host_invoked === true && typeof choice.todo_id === "string" && !!choice.todo_id
     && isManagedUnboundSelectionRejection(event, choice.todo_id);
+  const unselected = event?.selection_required === undefined && event?.turn_instance_id === undefined;
+  const cadenceReservedSelection = completed && choice?.host_invoked === true
+    && basis.selection_quota_recovery !== true
+    && (event?.error_code === "action_selection_required"
+      || (unselected && event?.error_code === undefined)
+      || rejectedChoice);
   if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
-      || typeof prior.started_at !== "string" || typeof prior.first_event_at !== "string"
+      || typeof prior.started_at !== "string"
+      // A verified handoff can interrupt selection before the first output.
+      || (typeof prior.first_event_at !== "string"
+          && !(interrupted && prior.first_event_at === null && event.error_code === "interrupted"))
       || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
       || event.effects_scope !== "current_invocation"
       || (!rejectedChoice && choice?.todo_id !== null)
@@ -257,9 +266,8 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
       || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
         "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "selection_rejection",
         "turn_instance_id", "replayed", "turn_start_capability_hook_dispatch"].includes(k))
-      || !repeatableTurnStart(event, completed))
+      || !repeatableTurnStart(event, completed, cadenceReservedSelection))
     return false;
-  const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
   if (choice.host_invoked === false) {
     return completed && unselected && Object.keys(choice).length === 2 && event.quota_reset_seconds === undefined
       && event.selection_rejection === undefined
@@ -273,6 +281,11 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
             || (interrupted && event.error_code === "interrupted"))
           || event.error_code === "action_selection_required" && event.selection_required === true
             && event.turn_instance_id === request.turn_instance_id)));
+}
+
+function matchesTurnJournal(entry: JsonObject | null): entry is JsonObject {
+  return entry?.schema_version === "loopx_turn_journal_inspection_v1" && entry.ok === true
+    && entry.goal_matches === true && entry.owner_matches === true && entry.turn_key_matches === true;
 }
 
 /** The same failed worker receipt and ledger must qualify for both
@@ -292,9 +305,8 @@ function quotaWorkerRefusal(
     && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
     && lineage !== null && lineage.goal_id === actor.goal_id && lineage.agent_id === actor.agent_id && lineage.todo_id === todoId
     && basis.journal === "zero_write"
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, [])
     && recorded?.state_written === false && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
 }
@@ -312,7 +324,7 @@ function selectionRetry(session: JsonObject, request: JsonObject, prior: JsonObj
       || source.origin !== "native_loopx" || source.client_turn_id !== "managed." + instance.slice("managed-session.".length)
       || end === null || start === null || end >= start) return false;
   const original = {...request, turn_instance_id: instance};
-  if (source.response !== undefined) {
+  if (source.response != null) {
     const result = jsonObject(jsonObject(source.response)?.native_loopx);
     const choice = jsonObject(result?.agent_selection), effects = jsonObject(result?.effects);
     const actor = jsonObject(request.actor), choices = jsonObject(request.advancement_choices);
@@ -388,11 +400,12 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
       || basis.cooled !== true || basis.before_start !== true
-      || !matchesReplanAttempt(prior, request, attempt, basis.obligation)) return false;
+      || !matchesReplanAttempt(prior.automatic_advancement, request, attempt, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
   const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
     && request.registered_watch === undefined && request.idle_delegation === undefined
+    && request.held_frontier_bypass === undefined
     && operation.startsWith("advancement.") && (request.advancement_choices !== undefined || request.todo_id != null)
     && session.status === "ready" && session.active_turn_id == null;
   const moved = automatic && sameWorkAfterHandoff(session, request, prior);
@@ -425,9 +438,15 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const refused = isManagedPreHostRefusalCode(result?.error_code);
   if (!sameRequest && moved && !refused) return false;
   if (prior.status === "failed") {
-    return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
-      && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
-      && !operation.endsWith(".admission-retry");
+    if (prior.first_event_at !== null || prior.response !== null || prior.upstream_turn_id !== null
+        || basis.journal !== "absent" || operation.endsWith(".admission-retry")) return false;
+    // Chat starts its worker before opening native context. Only the intact
+    // queued → failed trace qualifies before_start. Never infer it from error text.
+    if (prior.error_code === "runtime_error" || prior.error_code === "execution_worker_exited") {
+      return automatic && sameRequest && typeof prior.started_at === "string"
+        && parseManagedAttemptSlot(operation, {review: false, choices: request.advancement_choices !== undefined})?.is_primary === true;
+    }
+    return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null;
   }
   if (!result || !effects || !isManagedRepeatableFailure(prior, result)) return false;
   if (result.error_code === "stale_goal_authority") {
@@ -449,8 +468,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       && launch.attempts === 1 && launch.result_present === false
       && launch.settlement_phase === "open" && launch.recorded === false
       && original?.scope === "original_turn" && original.status === "observed" && unresolvedHostStart(original)
-      && current?.schema_version === "loopx_turn_journal_inspection_v1" && current.ok === true
-      && current.goal_matches === true && current.owner_matches === true && current.turn_key_matches === true
+      && matchesTurnJournal(current)
       && isDeepStrictEqual(current.host_attempt_usage, {recorded_attempts: 1, measurements: [], unobserved_attempts: 1})
       && unresolvedHostStart(current);
   }
@@ -474,9 +492,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
     && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
     && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+    && matchesTurnJournal(inspection)
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
-    && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
     && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
   if (oarInputRefusal) {
@@ -515,7 +532,7 @@ function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: Json
 
 /** The short retry must follow a matching unstarted attempt in the same slot. */
 function resumeFailureAfterRefusal(
-  request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
+  session: JsonObject, request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
 ): boolean {
   const first = jsonObject(basis.preparation_source);
   if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
@@ -527,6 +544,17 @@ function resumeFailureAfterRefusal(
   if (end === null || next === null || end >= next || next > stop) return false;
   if (basis.obligation == null) {
     return isManagedPreDispatchFailure(first) && first.started_at === null && first.error_code === "resume_failed";
+  }
+  // Two OAR executors can have identical requests. A handoff during or
+  // after the refusal cannot authorize recovery on the receiving endpoint.
+  const history = session.upstream_context_history;
+  if (request.host === "oar" && history != null) {
+    if (!Array.isArray(history)) return false;
+    if (history.length) {
+      const entered = lastExecutorHandoff(session)?.at ?? null;
+      const created = typeof first.created_at === "string" ? parseTodoTimestampMicros(first.created_at) : null;
+      if (entered === null || created === null || created < entered || created > end) return false;
+    }
   }
   return refusedReviewStart(first, basis.journal);
 }
@@ -544,7 +572,7 @@ function quotaRecoveryAttempt(
   session: JsonObject,
   request: JsonObject,
   basis: JsonObject,
-): {retry_allowed: true; retry_operation: string} | {retry_allowed: false; next_eligible_at_ms?: number} {
+): ManagedRetryDecision {
   const prior = jsonObject(basis.prior);
   const response = jsonObject(prior?.response);
   const result = jsonObject(response?.native_loopx);
@@ -555,6 +583,7 @@ function quotaRecoveryAttempt(
   if (session.continue_goal !== true || session.status !== "ready" || session.active_turn_id != null
       || request.work_kind !== "native_turn" || request.creation_request !== undefined
       || request.registered_watch !== undefined || request.idle_delegation !== undefined
+      || request.held_frontier_bypass !== undefined
       || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
@@ -572,13 +601,14 @@ function quotaRecoveryAttempt(
   if (!parsed) return {retry_allowed: false};
   const slot = parsed.base_slot;
   const refusedReview = review && parsed.stage === "quota_retry" && refusedReviewStart(prior, basis.journal);
-  const restartRecovery = basis.restart_recovery === true;
-  const transientPrehost = basis.transient_prehost_recovery === true;
+  const restartRecovery = isManagedRestartInterruptedTurn(prior);
+  const transientPrehost = !review && result !== null && effects !== null
+    && isManagedPreHostZeroEffectFailure(prior, result, effects, basis.journal);
   if (review) {
     if (request.material_review_page_ref !== undefined
         || (!restartRecovery && basis.pre_dispatch_recovery !== true)
         || (!refusedReview && !restartRecovery && (prior.started_at !== null || prior.error_code !== "resume_failed"))
-        || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
+        || !matchesReplanAttempt(prior.automatic_advancement, request, slot, basis.obligation)) {
       return {retry_allowed: false};
     }
   } else if (parsed.is_primary && !restartRecovery && !transientPrehost
@@ -590,52 +620,52 @@ function quotaRecoveryAttempt(
   if (!Number.isSafeInteger(quotaAttempt)
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
   const retryOperation = nextManagedRetryOperation(parsed);
-  const afterDelay = (seconds: number) => evaluateManagedRetryDelay(completedMicros, nowMs, seconds, retryOperation);
+  const afterDelay = (reason: string, seconds = managedTransientBackoffSeconds(quotaAttempt)) =>
+    evaluateManagedRetryDelay(completedMicros, nowMs, seconds, retryOperation, reason);
+  const validTarget = review || choices
+    ? request.todo_id === null
+    : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
-    if (!sameRequest || !validTarget || !isManagedRestartInterruptedTurn(prior)) {
+    // Stop is durable before Chat changes status. Even server_restarted can mask it.
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false
+        || (prior.source_thread_id !== undefined && (typeof prior.source_thread_id !== "string"
+            || !prior.source_thread_id || prior.source_thread_id !== session.upstream_thread_id))) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
-    const unspentRestartJournal = basis.journal === "absent" || (
-      basis.journal === "in_progress_unspent"
-      && inspection !== null
-      && inspection.schema_version === "loopx_turn_journal_inspection_v1"
-      && inspection.ok === true
-      && inspection.goal_matches === true
-      && inspection.owner_matches === true
-      && inspection.turn_key_matches === true
+    const unspentRestartJournal = basis.journal === "absent" ? basis.inspection == null : (
+      basis.journal === "present" && matchesTurnJournal(inspection)
       && unresolvedHostStart(inspection)
       && isDeepStrictEqual(inspection.effects, [])
     );
     if (!unspentRestartJournal) return {retry_allowed: false};
-    return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
+    return afterDelay("server_restarted");
   }
   if (transientPrehost) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
-    if (!sameRequest || !validTarget || result === null || effects === null
-        || !isManagedPreHostZeroEffectFailure(prior, result, effects, basis.journal)) {
-      return {retry_allowed: false};
-    }
-    return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
+    if (!sameRequest || !validTarget) return {retry_allowed: false};
+    // An attempted selection has its own receipt and retry rules.
+    if (choices && parsed.is_primary && result.error_code !== "lock_acquire_timeout"
+        && (result.agent_selection !== undefined || result.effects_scope !== "current_invocation"
+            || !repeatableTurnStart(result))) return {retry_allowed: false};
+    return afterDelay("transient_prehost");
   }
   if (basis.pre_dispatch_recovery === true) {
-    const validTarget = review || choices
-      ? request.todo_id === null
-      : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || basis.journal !== "absent"
         || (!refusedReview && !isManagedPreDispatchFailure(prior))) {
       return {retry_allowed: false};
     }
-    if (parsed.preliminary_suffix !== null && (parsed.preliminary_suffix !== "precommit-retry"
-        || !resumeFailureAfterRefusal(request, slot, basis, prior, completedMicros))) {
-      return {retry_allowed: false};
+    if (parsed.preliminary_suffix !== null) {
+      const runtimeUnavailableRetry = !review
+        && basis.preparation_source === undefined
+        && parsed.preliminary_suffix === "precommit-retry"
+        && prior.error_code === "runtime_unavailable"
+        && isManagedPreDispatchFailure(prior);
+      if (!runtimeUnavailableRetry && (parsed.preliminary_suffix !== "precommit-retry"
+          || !resumeFailureAfterRefusal(session, request, slot, basis, prior, completedMicros))) {
+        return {retry_allowed: false};
+      }
     }
-    return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
+    return afterDelay("pre_dispatch_recovery");
   }
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
@@ -646,16 +676,15 @@ function quotaRecoveryAttempt(
   }
   let qualified = false;
   if (request.advancement_choices !== undefined) {
-    const event = jsonObject(basis.selection_event);
-    const selectionQuota = event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true;
-    const selectionRejected = event?.error_code === "turn_todo_selection_rejected"
-      && basis.selection_rejected === true;
-    qualified = sameRequest && request.todo_id === null && basis.journal === "absent"
-      && unboundSelection(prior, request, basis, false)
-      && (selectionQuota || selectionRejected);
-    if (qualified && selectionRejected) {
-      return afterDelay(managedTransientBackoffSeconds(quotaAttempt));
+    // A completed selection already carries its event in the original receipt.
+    if (!sameRequest || request.todo_id !== null || basis.journal !== "absent"
+        || !unboundSelection(prior, request, {...basis, selection_event: result}, false)) {
+      return {retry_allowed: false};
     }
+    if (result.error_code === "turn_todo_selection_rejected") {
+      return afterDelay("selection_rejected");
+    }
+    qualified = result.error_code === "quota_exhausted";
   } else if (typeof request.todo_id === "string" && !!request.todo_id) {
     qualified = result.agent_selection == null && quotaWorkerRefusal(actor, request.todo_id, result, basis)
       && (effects.state_written === false || (effects.host_invoked === true && result.replayed === false))
@@ -663,7 +692,7 @@ function quotaRecoveryAttempt(
         && boundQuotaHandoff(session, request, prior, nowMs)));
   }
   if (!qualified) return {retry_allowed: false};
-  return afterDelay(quotaCooldownSeconds(result, quotaAttempt));
+  return afterDelay("quota_exhausted", quotaCooldownSeconds(result, quotaAttempt));
 }
 
 function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
@@ -678,6 +707,117 @@ function requireAdvancementChoices(request: JsonObject, session: JsonObject, tur
   if (request.turn_instance_id !== base && !String(request.turn_instance_id).startsWith(base + ".")) {
     throw new EffectRuntimeRequestError("automatic choice belongs to a different set of Todo revisions");
   }
+}
+
+const MANAGED_ACTOR_FIELDS = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
+const MANAGED_BASE_FIELDS = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind"];
+const OWNER_INSTRUCTION_FIELDS = [...MANAGED_BASE_FIELDS, "executor_id", "permission_mode"];
+const GOAL_INSTANCE_ID_RE = /^[A-Za-z0-9._-]{1,160}$/;
+const MANAGED_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
+const HEX_ID_32_RE = /^[a-f0-9]{32}$/;
+const MANAGED_SESSION_INSTANCE_RE = /^managed-session\.[A-Za-z0-9._:-]{1,120}$/;
+
+function isValidManagedActor(
+  actor: JsonObject,
+  goalId: unknown,
+  goalInstanceId: unknown,
+  sessionId: unknown,
+  delivery: unknown,
+): boolean {
+  return !Object.keys(actor).some(key => !MANAGED_ACTOR_FIELDS.includes(key))
+    && actor.schema_version === "loopx_managed_session_actor_v0"
+    && actor.goal_id === goalId
+    && actor.goal_instance_id === goalInstanceId
+    && actor.workspace_path === delivery
+    && actor.session_id === sessionId
+    && typeof actor.agent_id === "string" && MANAGED_AGENT_ID_RE.test(actor.agent_id)
+    && typeof actor.session_id === "string" && HEX_ID_32_RE.test(actor.session_id);
+}
+
+function validateManagedOwnerInstructionRequest(
+  session: JsonObject,
+  request: JsonObject,
+  expectedHost: string,
+  delivery: unknown,
+): {mode: string; instance: string; delivery: string} | null {
+  const mode = expectedHost === "oar" ? "unrestricted_explicit" :
+    session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+  const instance = request.turn_instance_id;
+  const paths = typeof delivery === "string" && posix.isAbsolute(delivery) ? posix : win32;
+  if (request.operation !== "native_turn" || request.work_kind !== "owner_instruction"
+      || request.host !== expectedHost || request.executor_id !== session.agent_id
+      || request.permission_mode !== mode || (mode !== "workspace_write" && mode !== "unrestricted_explicit")
+      || request.todo_id !== null || request.validation_command !== null
+      || Object.keys(request).some(key => !OWNER_INSTRUCTION_FIELDS.includes(key))
+      || typeof instance !== "string" || !MANAGED_SESSION_INSTANCE_RE.test(instance)
+      || session.upstream_mode !== (expectedHost === "oar" ? "default" : "chat")
+      || session.loopx_tools === true || jsonObject(session.loopx_mode)?.enabled === true
+      || typeof delivery !== "string" || !paths.isAbsolute(delivery)
+      || paths.resolve(delivery) !== delivery || delivery === paths.parse(delivery).root) {
+    return null;
+  }
+  return {mode, instance, delivery};
+}
+
+function isValidManagedOwnerInstructionTurnBinding(
+  session: JsonObject,
+  turn: JsonObject,
+  request: JsonObject,
+  instance: string,
+): boolean {
+  return turn.origin === "web"
+    && turn.session_id === session.session_id
+    && turn.loopx_execution === true
+    && turn.client_turn_id === "managed.input." + instance.slice("managed-session.".length)
+    && turn.collaboration_request === undefined
+    && JSON.stringify(turn.loopx_request) === JSON.stringify(request);
+}
+
+/** Shared canonical binding check for steering a queued managed owner_instruction. */
+export function isManagedOwnerInstructionSteeringAllowed(session: JsonObject, turn: JsonObject): boolean {
+  const expectedHost = managedSessionHostForSession(session);
+  if (expectedHost === null) return false;
+  if (resolveConversationScope(session).kind !== "owner_goal"
+      || session.project_context != null || session.steward_context != null
+      || session.session_mode !== "managed_runtime" || session.upstream_mode === "goal"
+      || session.status === "closed") {
+    return false;
+  }
+  if (typeof session.goal_id !== "string" || typeof session.managed_agent_id !== "string"
+      || (session.goal_instance_id != null && (typeof session.goal_instance_id !== "string"
+        || !GOAL_INSTANCE_ID_RE.test(session.goal_instance_id)))) {
+    return false;
+  }
+  let identity: JsonObject;
+  try {
+    identity = goalAgentConversationIdentity({
+      goal_id: session.goal_id,
+      managed_agent_id: session.managed_agent_id,
+    });
+  } catch {
+    return false;
+  }
+  if (session.channel_id !== identity.channel_id || session.managed_agent_id !== identity.managed_agent_id) {
+    return false;
+  }
+  const workspace = session.managed_workspace_path;
+  if (typeof workspace !== "string" || !workspace) return false;
+  const checkout = session.managed_worktree;
+  if (checkout !== undefined && (typeof checkout !== "string" || checkout === workspace
+      || !(posix.isAbsolute(checkout) || win32.isAbsolute(checkout)))) {
+    return false;
+  }
+  const delivery = checkout ?? workspace;
+  const request = jsonObject(turn.loopx_request);
+  const actor = jsonObject(request?.actor);
+  if (!request || !actor) return false;
+  if (!isValidManagedActor(actor, session.goal_id, session.goal_instance_id ?? null, session.session_id, delivery)
+      || actor.agent_id !== session.managed_agent_id) {
+    return false;
+  }
+  const validated = validateManagedOwnerInstructionRequest(session, request, expectedHost, delivery);
+  if (validated === null) return false;
+  return isValidManagedOwnerInstructionTurnBinding(session, turn, request, validated.instance);
 }
 
 /** Local owner Sessions reuse the same governed Turn host. Registration is a
@@ -705,56 +845,47 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
         || !(posix.isAbsolute(checkout) || win32.isAbsolute(checkout))))) {
     throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
   }
+  const returning = params.returned_workspace_contract !== undefined;
+  if (returning && (!absent || !turn || turn.status !== "running" || turn.origin !== "native_loopx")) {
+    throw new EffectRuntimeRequestError("only an active native Turn may return a workspace-independent result");
+  }
   if (absent) {
-    const contract = jsonObject(params.workspace_contract);
+    const contracts = returning ? [params.workspace_contract, params.returned_workspace_contract] : [params.workspace_contract];
     const preview = !turn && request.turn_instance_id === "managed-session.preview" && request.todo_id === null;
-    const independent = typeof request.todo_id === "string" && contract?.todo_id === request.todo_id
-      && contract.requirement === "not_required" && session.continue_goal === true;
+    const independent = typeof request.todo_id === "string" && session.continue_goal === true
+      && contracts.every(value => {
+        const contract = jsonObject(value);
+        return contract?.todo_id === request.todo_id && contract?.requirement === "not_required";
+      });
     if (restoring || params.observed_worktree !== undefined || !hasWorktreeRegistration(session)
         || request.work_kind !== "native_turn" || request.advancement_choices !== undefined
         || request.creation_request !== undefined || !(preview || independent)) {
       throw new EffectRuntimeRequestError("this task requires its original managed worktree");
     }
   }
-  const delivery = absent ? goal.workspace_path : checkout ?? goal.workspace_path;
-  const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
-  if (Object.keys(actor).some(key => !fields.includes(key))
-      || actor.schema_version !== "loopx_managed_session_actor_v0"
-      || actor.goal_id !== goal.goal_id || actor.goal_instance_id !== goal.goal_instance_id
-      || actor.workspace_path !== delivery
-      || actor.session_id !== session.session_id
-      || typeof actor.agent_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(actor.agent_id)
-      || typeof actor.session_id !== "string" || !/^[a-f0-9]{32}$/.test(actor.session_id)) {
+  // A return retains the original actor. The project fallback only applies
+  // when starting independent work after the checkout disappeared.
+  const delivery = absent && !(returning && actor.workspace_path === checkout)
+    ? goal.workspace_path : checkout ?? goal.workspace_path;
+  const fields = MANAGED_ACTOR_FIELDS;
+  if (!isValidManagedActor(actor, goal.goal_id, goal.goal_instance_id, session.session_id, delivery)) {
     throw new EffectRuntimeRequestError("the native Turn must retain its original managed Session and Goal lifetime");
   }
-  const baseFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind"];
+  const baseFields = MANAGED_BASE_FIELDS;
   if (request.work_kind === "owner_instruction") {
     // A local operator can direct the active Loop. This grants no scheduler,
     // Todo, validation, delegation, or settlement authority.
-    const mode = expectedHost === "oar" ? "unrestricted_explicit" :
-      session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
-    const instance = request.turn_instance_id;
-    const instructionFields = [...baseFields, "executor_id", "permission_mode"];
-    const paths = typeof delivery === "string" && posix.isAbsolute(delivery) ? posix : win32;
-    if (request.operation !== "native_turn" || request.host !== expectedHost || request.executor_id !== session.agent_id
-        || request.permission_mode !== mode || (mode !== "workspace_write" && mode !== "unrestricted_explicit")
-        || request.todo_id !== null || request.validation_command !== null
-        || Object.keys(request).some(key => !instructionFields.includes(key))
-        || typeof instance !== "string" || !/^managed-session\.[A-Za-z0-9._:-]{1,120}$/.test(instance)
-        || session.upstream_mode !== (expectedHost === "oar" ? "default" : "chat")
-        || session.loopx_tools === true || jsonObject(session.loopx_mode)?.enabled === true
-        || typeof delivery !== "string" || !paths.isAbsolute(delivery)
-        || paths.resolve(delivery) !== delivery || delivery === paths.parse(delivery).root || restoring
-        || (turn && (turn.origin !== "web" || turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
-          || turn.loopx_execution !== true || !["starting", "running"].includes(String(turn.status))
-          || turn.client_turn_id !== "managed.input." + instance.slice("managed-session.".length)
-          || turn.collaboration_request !== undefined || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))) {
+    const validated = validateManagedOwnerInstructionRequest(session, request, expectedHost, delivery);
+    if (validated === null || restoring
+        || (turn && (!isValidManagedOwnerInstructionTurnBinding(session, turn, request, validated.instance)
+          || turn.turn_id !== session.active_turn_id || !["starting", "running"].includes(String(turn.status))))) {
       throw new EffectRuntimeRequestError("the original managed instruction or its permission is no longer current");
     }
-    const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: delivery,
-      sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(delivery, mode === "unrestricted_explicit", false);
+    const {mode, delivery: normalizedDelivery} = validated;
+    const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: normalizedDelivery,
+      sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(normalizedDelivery, mode === "unrestricted_explicit", false);
     // The exact owner input is dispatched directly, without manager framing.
-    return {actor, workspace_path: delivery, instruction_policy: policy, defer_manager_status: true};
+    return {actor, workspace_path: normalizedDelivery, instruction_policy: policy, defer_manager_status: true};
   }
   const observationOnly = request.work_kind === "monitor";
   const reportWork = request.work_kind === "report";
@@ -763,6 +894,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
     ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
+    ...(request.held_frontier_bypass === undefined ? [] : ["held_frontier_bypass"]),
     ...(request.material_review_page_ref === undefined ? [] : ["material_review_page_ref"]),
     ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
@@ -782,10 +914,13 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
   const page = request.material_review_page_ref;
-  if (page !== undefined || request.idle_delegation !== undefined) {
+  const idleReviewCount = Number(page !== undefined)
+    + Number(request.idle_delegation !== undefined)
+    + Number(request.held_frontier_bypass !== undefined);
+  if (idleReviewCount > 0) {
     if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
       request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
-      (turn && turn._automatic_continuation !== true) || (page !== undefined && request.idle_delegation !== undefined)) {
+      (turn && turn._automatic_continuation !== true) || idleReviewCount > 1) {
       throw new EffectRuntimeRequestError("idle review requires one automatic review source and no task");
     }
   }
@@ -799,6 +934,14 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
       !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
       throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
+    }
+  }
+  if (request.held_frontier_bypass !== undefined) {
+    const proof = requireJsonObject(request.held_frontier_bypass, "held frontier bypass review");
+    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+      Object.keys(proof).length !== 1 || typeof proof.held_advancement_digest !== "string" ||
+      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest)) {
+      throw new EffectRuntimeRequestError("held frontier bypass requires the original held advancement digest");
     }
   }
   if (request.registered_watch !== undefined) {
@@ -936,6 +1079,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   admitReportSelectionRecovery(params, request, session.session_id);
   admitReportQuotaRecovery(params, request, session);
   admitReportTimeoutRecovery(params, request, session);
+  if (returning) return {result_only: true};
   if (params.progress_settlement !== undefined) {
     const resolution = !turn && params.workspace_repair === undefined && params.continuation_retry === undefined
       ? recoverableProgress(session, request, actor, requireJsonObject(params.progress_settlement, "managed progress"))

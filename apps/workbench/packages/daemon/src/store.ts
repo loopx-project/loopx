@@ -177,6 +177,8 @@ export interface ScheduleRecord {
   lastFiredAt: string | null;
   /** Exclusive start of the unaccounted enabled interval. Null for paused or pre-upgrade schedules. */
   recoveryFrom?: string | null;
+  /** The one missed receipt still eligible for catch-up under this configuration. */
+  pendingCatchUpId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -325,6 +327,7 @@ interface ScheduleRow {
   run_count: number;
   last_fired_at: string | null;
   recovery_from: string | null;
+  pending_catch_up_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -360,6 +363,7 @@ const toSchedule = (r: ScheduleRow): ScheduleRecord => ({
   runCount: r.run_count ?? 0,
   lastFiredAt: r.last_fired_at,
   recoveryFrom: r.recovery_from,
+  pendingCatchUpId: r.pending_catch_up_id,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -527,6 +531,20 @@ function snippetAround(text: string, terms: string[]): string {
   return `${start > 0 ? '…' : ''}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${end < text.length ? '…' : ''}`;
 }
 
+const PERSONAL_ROUTER_MARKERS = [
+  '\n\n<loopx-context kind="personal-router">\n',
+  '\n\n<loochat-personal-router>\n',
+] as const;
+
+function isRouterTurnStartData(data: Record<string, unknown>): boolean {
+  if ((data.hiddenPrompt !== true && data.hiddenPrompt !== 1) || typeof data.text !== 'string') return false;
+  return PERSONAL_ROUTER_MARKERS.some((marker) => (data.text as string).includes(marker));
+}
+
+function isReviewTurnStartData(data: Record<string, unknown>): boolean {
+  return data.review === true || data.review === 1;
+}
+
 export class Store {
   /** Shared with the services the store hosts (telemetry) and the machine's own metering. */
   readonly db: DatabaseSync;
@@ -539,6 +557,9 @@ export class Store {
   readonly toolJobs: ToolJobs;
   /** The event that records an edit and hides what came before it in the current conversation. */
   readonly messageEdits: MessageEdits;
+  /** Per-thread exact caches avoiding synchronous json_extract scans over large events tables. */
+  private readonly routerThreadCache = new Map<string, boolean>();
+  private readonly reviewThreadCache = new Map<string, boolean>();
 
   constructor(private readonly dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
@@ -769,6 +790,7 @@ export class Store {
       if (!schedCols.some(c => c.name === 'run_count')) this.db.exec('ALTER TABLE schedules ADD COLUMN run_count INTEGER NOT NULL DEFAULT 0');
       // Older rows have no reliable enable time. Let the first startup establish it without replay.
       if (!schedCols.some(c => c.name === 'recovery_from')) this.db.exec('ALTER TABLE schedules ADD COLUMN recovery_from TEXT');
+      if (!schedCols.some(c => c.name === 'pending_catch_up_id')) this.db.exec('ALTER TABLE schedules ADD COLUMN pending_catch_up_id TEXT');
     });
     this.migrateLegacyHandovers();
     // What was said in each turn, whole: the user's words and the agent's. An answer is stored as
@@ -1191,6 +1213,8 @@ export class Store {
         t.workMode ?? 'execute',
         t.speed ?? null,
       );
+    this.routerThreadCache.set(t.id, false);
+    this.reviewThreadCache.set(t.id, false);
     return this.getThread(t.id)!;
   }
 
@@ -1235,6 +1259,8 @@ export class Store {
         'INSERT INTO events (thread_id, seq, turn_id, type, ts, data) SELECT ?, seq, turn_id, type, ts, data FROM events WHERE thread_id = ? AND seq <= ?',
       )
       .run(toThreadId, fromThreadId, upToSeq);
+    this.routerThreadCache.delete(toThreadId);
+    this.reviewThreadCache.delete(toThreadId);
     this.toolHistory.copy(fromThreadId, toThreadId, upToSeq);
     this.indexText(toThreadId);
   }
@@ -1249,6 +1275,8 @@ export class Store {
     } catch (err) {
       this.db.exec('ROLLBACK TO hub_write');
       this.db.exec('RELEASE hub_write');
+      this.routerThreadCache.clear();
+      this.reviewThreadCache.clear();
       throw err;
     }
   }
@@ -1256,6 +1284,8 @@ export class Store {
   /** Removes a thread and, through the foreign key, its event log. */
   deleteThread(id: string): void {
     this.db.prepare('DELETE FROM threads WHERE id = ?').run(id);
+    this.routerThreadCache.delete(id);
+    this.reviewThreadCache.delete(id);
   }
 
   saveQueuedUserText(threadId: string, id: string, text: string, workMode: 'execute' | 'plan'): void {
@@ -1285,11 +1315,40 @@ export class Store {
     this.db.prepare('UPDATE queued_user_text SET thread_id = ? WHERE thread_id = ? AND id = ?').run(toThreadId, fromThreadId, id);
   }
 
+  reorderQueuedUserText(threadId: string, orderedIds: readonly string[]): void {
+    if (!orderedIds.length) return;
+    this.transaction(() => {
+      const rows = this.db.prepare(
+        'SELECT id, text, work_mode AS workMode FROM queued_user_text WHERE thread_id = ? ORDER BY rowid',
+      ).all(threadId) as Array<{ id: string; text: string; workMode: 'execute' | 'plan' }>;
+      if (rows.length < 2) return;
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const seen = new Set<string>();
+      const next: typeof rows = [];
+      for (const id of orderedIds) {
+        const row = byId.get(id);
+        if (row && !seen.has(id)) {
+          seen.add(id);
+          next.push(row);
+        }
+      }
+      for (const row of rows) {
+        if (!seen.has(row.id)) next.push(row);
+      }
+      this.db.prepare('DELETE FROM queued_user_text WHERE thread_id = ?').run(threadId);
+      const insert = this.db.prepare('INSERT INTO queued_user_text (thread_id, id, text, work_mode) VALUES (?, ?, ?, ?)');
+      for (const row of next) insert.run(threadId, row.id, row.text, row.workMode);
+    });
+  }
+
   /** Active threads by default; pass `archived: true` for the archive instead. */
-  listThreads(opts: { archived?: boolean } = {}): ThreadRecord[] {
+  listThreads(opts: { archived?: boolean; ids?: readonly string[] } = {}): ThreadRecord[] {
     const where = opts.archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
     const order = opts.archived ? 'archived_at DESC' : 'pinned DESC, updated_at DESC';
-    const rows = this.db.prepare(`SELECT * FROM threads WHERE ${where} ORDER BY ${order}`).all() as unknown as ThreadRow[];
+    if (opts.ids?.length === 0) return [];
+    const scope = opts.ids ? ' AND id IN (SELECT value FROM json_each(?))' : '';
+    const rows = this.db.prepare(`SELECT * FROM threads WHERE ${where}${scope} ORDER BY ${order}`)
+      .all(...(opts.ids ? [JSON.stringify(opts.ids)] : [])) as unknown as ThreadRow[];
     return rows.map(toThread);
   }
 
@@ -1419,13 +1478,17 @@ export class Store {
 
   /** Old Router conversations remain Router threads after a settings change creates a successor. */
   isRouterThread(threadId: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
+    const cached = this.routerThreadCache.get(threadId);
+    if (cached !== undefined) return cached;
+    const found = !!this.db.prepare(`SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started'
       AND json_extract(data, '$.hiddenPrompt') = 1
       AND (instr(json_extract(data, '$.text'), ?) > 0 OR instr(json_extract(data, '$.text'), ?) > 0) LIMIT 1`).get(
       threadId,
-      '\n\n<loopx-context kind="personal-router">\n',
-      '\n\n<loochat-personal-router>\n',
+      PERSONAL_ROUTER_MARKERS[0],
+      PERSONAL_ROUTER_MARKERS[1],
     );
+    this.routerThreadCache.set(threadId, found);
+    return found;
   }
 
   /** A legacy import can have thousands of turns, all attributable to its host. */
@@ -1435,7 +1498,11 @@ export class Store {
   }
 
   isReviewThread(threadId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started' AND json_extract(data, '$.review') = 1 LIMIT 1").get(threadId);
+    const cached = this.reviewThreadCache.get(threadId);
+    if (cached !== undefined) return cached;
+    const found = !!this.db.prepare("SELECT 1 FROM events WHERE thread_id = ? AND type = 'turn.started' AND json_extract(data, '$.review') = 1 LIMIT 1").get(threadId);
+    this.reviewThreadCache.set(threadId, found);
+    return found;
   }
 
   hasRunningReview(): boolean {
@@ -1942,6 +2009,10 @@ export class Store {
       this.history.record(event);
       this.telemetry.observe(event);
       this.db.exec('RELEASE history_event');
+      if (type === 'turn.started') {
+        if (isRouterTurnStartData(data)) this.routerThreadCache.set(threadId, true);
+        if (isReviewTurnStartData(data)) this.reviewThreadCache.set(threadId, true);
+      }
       return event;
     } catch (error) {
       this.db.exec('ROLLBACK TO history_event; RELEASE history_event');
@@ -1975,6 +2046,8 @@ export class Store {
         if (latest?.seq === seq) this.db.prepare('UPDATE threads SET preview=? WHERE id=?').run(askedText(displayText).slice(0, 80), threadId);
       }
     });
+    this.routerThreadCache.delete(threadId);
+    this.reviewThreadCache.delete(threadId);
   }
 
   /** Events after a sequence number, oldest first. A negative limit means all of them. */
@@ -2006,6 +2079,14 @@ export class Store {
     const rows = this.db
       .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?')
       .all(threadId, turnId, startSeq, endSeq, limit) as unknown as EventRow[];
+    return rows.map(toEvent);
+  }
+
+  /** Settled reports need text edits and terminal evidence, never tool or reasoning payloads. */
+  turnReportEvents(threadId: string, turnId: string, startSeq = -Infinity): StoredEvent[] {
+    const rows = this.db.prepare(`SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ?
+      AND type IN ('message.delta', 'message.replace', 'turn.done', 'turn.error') ORDER BY seq`)
+      .all(threadId, turnId, startSeq) as unknown as EventRow[];
     return rows.map(toEvent);
   }
 
@@ -2211,9 +2292,9 @@ export class Store {
   createSchedule(s: ScheduleRecord): ScheduleRecord {
     this.db
       .prepare(
-        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count, recovery_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO schedules (id, name, agent, cwd, prompt, cron, mode, thread_id, permission_mode, enabled, timezone, catch_up, last_fired_at, created_at, updated_at, end_at, max_runs, run_count, recovery_from, pending_catch_up_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0, s.recoveryFrom ?? null);
+      .run(s.id, s.name, s.agent, s.cwd, s.prompt, s.cron, s.mode, s.threadId, s.permissionMode, s.enabled ? 1 : 0, s.timezone, s.catchUp ? 1 : 0, s.lastFiredAt, s.createdAt, s.updatedAt, s.endAt ?? null, s.maxRuns ?? null, s.runCount ?? 0, s.recoveryFrom ?? null, s.enabled && s.catchUp ? s.pendingCatchUpId ?? null : null);
     return this.getSchedule(s.id)!;
   }
 
@@ -2223,8 +2304,8 @@ export class Store {
     const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
     const recoveryFrom = next.enabled ? next.recoveryFrom ?? null : null;
     this.db
-      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ?, recovery_from = ? WHERE id = ?')
-      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, recoveryFrom, id);
+      .prepare('UPDATE schedules SET name = ?, agent = ?, cwd = ?, prompt = ?, cron = ?, mode = ?, thread_id = ?, permission_mode = ?, enabled = ?, timezone = ?, catch_up = ?, last_fired_at = ?, updated_at = ?, end_at = ?, max_runs = ?, run_count = ?, recovery_from = ?, pending_catch_up_id = ? WHERE id = ?')
+      .run(next.name, next.agent, next.cwd, next.prompt, next.cron, next.mode, next.threadId, next.permissionMode, next.enabled ? 1 : 0, next.timezone, next.catchUp ? 1 : 0, next.lastFiredAt, next.updatedAt, next.endAt ?? null, next.maxRuns ?? null, next.runCount ?? 0, recoveryFrom, next.enabled && next.catchUp ? next.pendingCatchUpId ?? null : null, id);
     return this.getSchedule(id);
   }
 

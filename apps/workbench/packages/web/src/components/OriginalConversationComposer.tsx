@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { hash } from 'fast-sha256';
+import { flushSync } from 'react-dom';
 import { t } from '../i18n';
 import { randomUuid } from '../random-id';
 import { coerceImageFile, prepareImage } from '../images';
@@ -8,17 +10,33 @@ import { Popover } from './Popover';
 import { ManagedModelPicker } from './ManagedModelPicker';
 import { ContextUsageMeter } from './ContextUsageMeter';
 import { usageMeterData } from '../loopx/context-usage';
-import { IconClose, IconImage, IconPlus, IconSend } from './icons';
-import type { DraftNote } from './Composer';
+import { IconClose, IconEdit, IconImage, IconPlus, IconSend } from './icons';
+import {
+  EMPTY_NOTE_EDIT,
+  addNoteWithImages,
+  beginNoteEdit,
+  cancelNoteEditSession,
+  classifyNoteEditKey,
+  commitNoteEditSession,
+  removeDraftImage,
+  removeDraftNote,
+  resolveDraftNotesForSend,
+  type DraftNote,
+  type NoteEditSession,
+} from './draft-notes';
 import {
   originalHistory,
   readOriginalHistory,
   OriginalSteerRefused,
+  OriginalReceiptUnknown,
   steerOriginalTurn,
   sendManagedInstruction,
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import {
+  MAX_STEWARD_IMAGES,
+  MAX_STEWARD_IMAGE_TOTAL_BYTES,
+  matchesTurnSteerMarker,
   streamManagerEvents,
   type ChatImage,
   type ManagerActiveTurn,
@@ -108,20 +126,40 @@ export function ConversationImages({ images, remove }: {
 // Session storage keeps only a digest for retry, never a multi-megabyte image.
 const IMAGE_KEY_RE = /^[a-f\d]{64}$/;
 
+function hex(digest: Uint8Array): string {
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export async function imageKey(images: ChatImage[]): Promise<string | undefined> {
   if (!images.length) return undefined;
   const bytes = new TextEncoder().encode(JSON.stringify(images));
   // Plain HTTP on a LAN lacks SubtleCrypto. Keep the same SHA-256 key for saved retries.
   const digest = globalThis.crypto?.subtle
     ? new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
-    : (await import('fast-sha256')).default(bytes);
-  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+    : hash(bytes);
+  return hex(digest);
 }
 
-async function prepareChatImage(file: File): Promise<ChatImage> {
+type DraftChatImage = ChatImage & { id: string };
+
+const MAX_ORIGINAL_IMAGES = MAX_STEWARD_IMAGES;
+const MAX_ORIGINAL_IMAGE_BYTES = MAX_STEWARD_IMAGE_TOTAL_BYTES;
+
+function stripChatImageIds(entries: readonly DraftChatImage[]): ChatImage[] {
+  return entries.map(({ name, data_url }) => ({ name, data_url }));
+}
+
+function chatImageBytes(entries: readonly Pick<ChatImage, 'data_url'>[]): number {
+  return entries.reduce((sum, img) => {
+    const encoded = img.data_url.split(',')[1] ?? '';
+    return sum + encoded.length * 3 / 4 - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0);
+  }, 0);
+}
+
+async function prepareChatImage(file: File): Promise<DraftChatImage> {
   const image = await prepareImage(file);
   URL.revokeObjectURL(image.previewUrl);
-  return { name: image.name, data_url: `data:${image.mimeType};base64,${image.data}` };
+  return { id: image.id, name: image.name, data_url: `data:${image.mimeType};base64,${image.data}` };
 }
 
 export interface OriginalConversationComposerProps {
@@ -132,6 +170,8 @@ export interface OriginalConversationComposerProps {
   /** Whether this receiver surface is the visible one. Inactive (hidden) receivers must not consume notes. */
   active?: boolean;
   permissionControl?: React.ReactNode;
+  handoffPending?: boolean;
+  onSendLocked?: (locked: boolean) => void;
   /** Occasional managed controls, rendered inside the + menu. */
   toolsMenu?: ReactNode | ((close: () => void) => ReactNode);
   /** Quick stop button supplied by the managed header logic. */
@@ -153,6 +193,8 @@ export interface OriginalConversationComposerProps {
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onTurnQueued?: (turnId: string, input: ManagerMessage) => void;
+  steerEvents?: readonly SteeringUpdate[];
+  history?: readonly ManagerMessage[];
   onSteered?: (turnId: string, update: SteeringUpdate) => void;
 }
 
@@ -183,28 +225,53 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     target.executorId, target.requiredMode,
     ...(operatorLinkId ? [operatorLinkId] : [])]);
   const [draft, setDraft] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [submission, setSubmission] = useState<{ key: string; mode: ComposerSubmitMode; text: string } | null>(null);
+  const busy = !!submission;
+  const pending = submission?.key === storageKey && submission.mode !== 'send' ? submission : null;
   const [error, setError] = useState<string | null>(null);
-  const [steeredNotice, setSteeredNotice] = useState<string | null>(null);
-  const [queuedNotice, setQueuedNotice] = useState(false);
+  const attemptKey = useRef(storageKey);
+  const submittedImages = useRef<ChatImage[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
-  const [images, setImages] = useState<ChatImage[]>([]);
+  const savedAttempt = useRef(retry);
+  savedAttempt.current = retry;
+  const sendLocked = busy || !!retry;
+  useLayoutEffect(() => {
+    if (!sendLocked) return;
+    props.onSendLocked?.(true);
+    return () => props.onSendLocked?.(false);
+  }, [props.onSendLocked, sendLocked]);
+  const [images, setImages] = useState<DraftChatImage[]>([]);
+  const imagesRef = useRef<DraftChatImage[]>([]);
+  imagesRef.current = images;
+  const [notePreviewIndex, setNotePreviewIndex] = useState<number | null>(null);
   const [pasteBlocked, setPasteBlocked] = useState(false);
   useEffect(() => setPasteBlocked(false), [imagesEnabled]);
-  const [preparing, setPreparing] = useState(false);
+  const [preparingCount, setPreparingCount] = useState(0);
+  const preparingCountRef = useRef(0);
+  const preparing = preparingCount > 0;
   const picker = useRef<HTMLInputElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
   const [notes, setNotes] = useState<DraftNote[]>([]);
   const notesRef = useRef<DraftNote[]>([]);
   notesRef.current = notes;
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingComment, setEditingComment] = useState('');
+  const noteEditRef = useRef<NoteEditSession>(EMPTY_NOTE_EDIT);
+  const noteEditComposingRef = useRef(false);
+  const noteEditInputRef = useRef<HTMLInputElement | null>(null);
   const consumedNoteRef = useRef<number | null>(null);
   const onNotesChangeRef = useRef(onNotesChange);
   onNotesChangeRef.current = onNotesChange;
+
+  const updateImages = useCallback((next: DraftChatImage[]) => {
+    imagesRef.current = next;
+    setImages(next);
+  }, []);
 
   const updateNotes = useCallback((next: DraftNote[]) => {
     notesRef.current = next;
@@ -212,9 +279,82 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     onNotesChangeRef.current?.(next);
   }, []);
 
+  const syncNoteEditDomValue = (targetId?: string) => {
+    const input = noteEditInputRef.current;
+    const current = noteEditRef.current;
+    if (input && current.id && (targetId === undefined || current.id === targetId)) {
+      noteEditRef.current = { ...current, comment: input.value };
+    }
+  };
+  const resetNoteEdit = useCallback(() => {
+    noteEditRef.current = EMPTY_NOTE_EDIT;
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+  }, []);
+  const focusNoteEditEnd = () => {
+    const input = noteEditInputRef.current;
+    if (!input) return;
+    input.focus();
+    const len = input.value.length;
+    try {
+      input.setSelectionRange(len, len);
+    } catch {
+      // Ignore input types that do not support selection ranges.
+    }
+  };
+  const startNoteEdit = (targetId: string) => {
+    if (retry) return;
+    syncNoteEditDomValue();
+    const next = beginNoteEdit(notesRef.current, noteEditRef.current, targetId);
+    noteEditRef.current = next.session;
+    noteEditComposingRef.current = false;
+    flushSync(() => {
+      if (next.changed) updateNotes(next.notes);
+      setEditingNoteId(next.session.id);
+      setEditingComment(next.session.comment);
+    });
+    focusNoteEditEnd();
+  };
+  const changeNoteEdit = (value: string) => {
+    if (noteEditRef.current.id) noteEditRef.current = { ...noteEditRef.current, comment: value };
+    setEditingComment(value);
+  };
+  const commitNoteEdit = (targetId?: string) => {
+    syncNoteEditDomValue(targetId);
+    const next = commitNoteEditSession(notesRef.current, noteEditRef.current, targetId);
+    if (next.session === noteEditRef.current) return;
+    noteEditRef.current = next.session;
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+    if (next.changed) updateNotes(next.notes);
+  };
+  const cancelNoteEdit = () => {
+    noteEditRef.current = cancelNoteEditSession(noteEditRef.current);
+    noteEditComposingRef.current = false;
+    setEditingNoteId(null);
+    setEditingComment('');
+    textarea.current?.focus?.();
+  };
+  const blurNoteEdit = (targetId: string) => {
+    if (noteEditRef.current.canceled) {
+      noteEditRef.current = EMPTY_NOTE_EDIT;
+      noteEditComposingRef.current = false;
+      return;
+    }
+    commitNoteEdit(targetId);
+  };
+
   const removeNote = useCallback((id: string) => {
-    updateNotes(notesRef.current.filter(item => item.id !== id));
-  }, [updateNotes]);
+    if (noteEditRef.current.id === id) resetNoteEdit();
+    const next = removeDraftNote(notesRef.current, imagesRef.current, id);
+    updateNotes(next.notes);
+    if (next.removedImages.length) {
+      updateImages(next.images);
+      setNotePreviewIndex(null);
+    }
+  }, [resetNoteEdit, updateImages, updateNotes]);
 
   // Switching the target session starts from an empty annotation tray and drops its highlights.
   const sessionIdRef = useRef(target.sessionId);
@@ -222,8 +362,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     if (sessionIdRef.current === target.sessionId) return;
     sessionIdRef.current = target.sessionId;
     consumedNoteRef.current = null;
+    resetNoteEdit();
+    setNotePreviewIndex(null);
     updateNotes([]);
-  }, [target.sessionId, updateNotes]);
+  }, [target.sessionId, resetNoteEdit, updateNotes]);
 
   // On unmount the parent must clear the green marks that belonged to this box.
   useEffect(() => () => onNotesChangeRef.current?.([]), []);
@@ -235,6 +377,22 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     if (retry) return;
     if (!active || !note || consumedNoteRef.current === note.nonce) return;
     consumedNoteRef.current = note.nonce;
+    const rawPending = note.pendingImages ?? [];
+    let convertedPending: DraftChatImage[] = [];
+    if (rawPending.length > 0) {
+      rawPending.forEach((img) => {
+        if (img.previewUrl) URL.revokeObjectURL(img.previewUrl);
+      });
+      if (imagesEnabled) {
+        convertedPending = rawPending.map((img) => ({
+          id: img.id,
+          name: img.name,
+          data_url: `data:${img.mimeType};base64,${img.data}`,
+        }));
+      } else {
+        setError(t('loopx.original.imagesUnavailable'));
+      }
+    }
     const incoming: DraftNote = {
       id: note.id,
       quote: note.quote,
@@ -243,15 +401,52 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       ...(note.image ? { image: note.image } : {}),
       ...(note.source ? { source: note.source } : {}),
       ...(note.reference ? { reference: note.reference } : {}),
+      ...(note.attachedImageIds?.length ? { attachedImageIds: note.attachedImageIds } : {}),
     };
-    updateNotes([...notesRef.current.filter(item => item.id !== incoming.id), incoming]);
+    const existingSameId = notesRef.current.some(item => item.id === incoming.id);
+    let baseNotes = notesRef.current;
+    let baseImages = imagesRef.current;
+    if (existingSameId) {
+      const cleaned = removeDraftNote(notesRef.current, imagesRef.current, incoming.id);
+      baseNotes = cleaned.notes;
+      baseImages = cleaned.images;
+    }
+    const merged = addNoteWithImages(
+      baseNotes,
+      baseImages,
+      incoming,
+      MAX_ORIGINAL_IMAGES,
+      preparingCountRef.current,
+      convertedPending,
+    );
+    if (merged.addedNote) {
+      if (merged.images.length !== baseImages.length && chatImageBytes(merged.images) > MAX_ORIGINAL_IMAGE_BYTES) {
+        setError(t('loopx.original.imageBudget'));
+        const withoutNew = addNoteWithImages(baseNotes, baseImages, incoming, MAX_ORIGINAL_IMAGES, preparingCountRef.current, []);
+        updateNotes(withoutNew.notes);
+        if (existingSameId && baseImages.length !== imagesRef.current.length) {
+          updateImages(baseImages);
+          setNotePreviewIndex(null);
+        }
+      } else {
+        if (merged.droppedCount > 0) setError(t('composer.maxImagesDropped', MAX_ORIGINAL_IMAGES));
+        updateNotes(merged.notes);
+        if (merged.images.length !== imagesRef.current.length
+          || (existingSameId && baseImages.length !== imagesRef.current.length)) {
+          updateImages(merged.images);
+          setNotePreviewIndex(null);
+        }
+      }
+    }
     onNoteConsumed?.(note.id);
     textarea.current?.focus?.();
-  }, [active, note, onNoteConsumed, updateNotes, retry]);
+  }, [active, note, imagesEnabled, onNoteConsumed, updateImages, updateNotes, retry]);
 
   useEffect(() => {
     // A fresh storage key starts clean: a previous corrupt record must not keep the
     // composer locked after the target session/storage key changes.
+    attemptKey.current = storageKey;
+    submittedImages.current = [];
     setStorageFailed(false);
     try {
       setRetry(null);
@@ -267,12 +462,16 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         setDraft(saved.message);
       }
     } catch { setStorageFailed(true); }
-    return () => controller.current?.abort();
+    return () => {
+      // External permission changes can retain this editor across storage keys.
+      controller.current?.abort();
+      controller.current = null;
+      setSubmission(null);
+      setError(null);
+      // Never turn a saved attempt into a new operation on another binding.
+      if (savedAttempt.current) clearComposer();
+    };
   }, [storageKey]);
-
-  useEffect(() => {
-    if (!activeTurn) setQueuedNotice(false);
-  }, [activeTurn]);
 
   const accepted = Boolean(retry?.turnId);
   const hasActiveTurn = Boolean(activeTurn);
@@ -314,7 +513,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   // A saved retry carries its own exact message; even if the editable draft is empty (locked
   // readOnly box / cleared state), the retry must remain submittable and resend that message.
   const retryHasMessage = Boolean(retry?.message);
-  const baseDisabled = needsPermission || busy || storageFailed || preparing || missingImages
+  const baseDisabled = props.handoffPending || needsPermission || busy || storageFailed || preparing || missingImages
     || (!accepted && !draft.trim() && !images.length && notes.length === 0 && !retryHasMessage)
     || (images.length > 0 && !imagesEnabled);
   const canSubmitMode = (mode: ComposerSubmitMode): boolean => {
@@ -333,50 +532,97 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   async function pick(files: File[]) {
     if (!canPick || !files.length) return;
     setPasteBlocked(false);
-    if (images.length + files.length > 4) return setError(t('composer.maxImages', 4));
-    setError(null);
-    setPreparing(true);
-    setSteeredNotice(null);
-    setQueuedNotice(false);
+    const room = MAX_ORIGINAL_IMAGES - imagesRef.current.length - preparingCountRef.current;
+    if (room <= 0) return setError(t('composer.maxImages', MAX_ORIGINAL_IMAGES));
+    const batch = files.slice(0, room);
+    const preDropped = batch.length < files.length;
+    setError(preDropped ? t('composer.maxImagesDropped', MAX_ORIGINAL_IMAGES) : null);
+    preparingCountRef.current += batch.length;
+    setPreparingCount(preparingCountRef.current);
     try {
-      const next = await Promise.all(files.map(prepareChatImage));
-      const bytes = [...images, ...next].reduce((sum, img) => {
-        const encoded = img.data_url.split(',')[1]!;
-        return sum + encoded.length * 3 / 4 - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0);
-      }, 0);
-      if (bytes > 12 * 1024 * 1024) return setError(t('loopx.original.imageBudget'));
-      setImages(previous => [...previous, ...next]);
+      const decoded = await Promise.all(batch.map(prepareChatImage));
+      const freshRoom = Math.max(0, MAX_ORIGINAL_IMAGES - imagesRef.current.length);
+      if (freshRoom <= 0) {
+        setError(t('composer.maxImages', MAX_ORIGINAL_IMAGES));
+        return;
+      }
+      const accepted = decoded.slice(0, freshRoom);
+      const postDropped = accepted.length < decoded.length;
+      const combined = [...imagesRef.current, ...accepted];
+      if (chatImageBytes(combined) > MAX_ORIGINAL_IMAGE_BYTES) {
+        setError(t('loopx.original.imageBudget'));
+        return;
+      }
+      if (preDropped || postDropped) setError(t('composer.maxImagesDropped', MAX_ORIGINAL_IMAGES));
+      updateImages(combined);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t('composer.imageFailed'));
-    } finally { setPreparing(false); }
+    } finally {
+      preparingCountRef.current = Math.max(0, preparingCountRef.current - batch.length);
+      setPreparingCount(preparingCountRef.current);
+    }
   }
 
   function forgetAttempt() {
-    sessionStorage.removeItem(storageKey);
+    try { sessionStorage.removeItem(storageKey); } catch { setStorageFailed(true); }
+    submittedImages.current = [];
     setRetry(null);
-    setImages([]);
+    clearComposer();
+  }
+
+  function clearComposer() {
+    updateImages([]);
+    setNotePreviewIndex(null);
     setPasteBlocked(false);
     setDraft('');
+    resetNoteEdit();
     updateNotes([]);
     setError(null);
   }
 
+  // A Core event can beat the POST response or arrive after the transport failed.
+  // Only a direct receipt for this binding, turn and ingress can retire the attempt.
+  useLayoutEffect(() => {
+    const turnId = retry?.steerTarget;
+    if (!turnId || !retry || attemptKey.current !== storageKey) return;
+    const event = props.steerEvents?.find(row => row.turnId === turnId && !row.queuedTurnId && row.id === retry.id);
+    // Core's steeringMessageId is also present on history-only restores without SSE.
+    const marker = { id: retry.id, clientIngressId: retry.id,
+      messageId: 'steer-' + hex(hash(new TextEncoder().encode(retry.id))) };
+    const stored = props.history?.some(row => !row.queueInputCancelled
+      && matchesTurnSteerMarker(row, turnId, marker));
+    if (!event && !stored) return;
+    controller.current?.abort();
+    controller.current = null;
+    setSubmission(null);
+    if (event && !stored) {
+      // Real event markers may omit the submitted text and attachments.
+      onSteered?.(turnId, { ...event, clientIngressId: retry.id, message: retry.message,
+        images: submittedImages.current });
+    }
+    forgetAttempt();
+  }, [retry, storageKey, props.steerEvents, props.history]);
+
   async function submit(requestedMode?: ComposerSubmitMode) {
     const mode: ComposerSubmitMode = retry ? primaryMode : (requestedMode ?? primaryMode);
+    if (!retry) commitNoteEdit();
     const rawDraft = draft.trim();
     const pendingNotes = notesRef.current;
-    const message = pendingNotes.length > 0 ? withNotes(pendingNotes, rawDraft) : rawDraft;
+    const currentImages = imagesRef.current;
+    const plainImages = stripChatImageIds(currentImages);
+    const resolvedNotes = resolveDraftNotesForSend(pendingNotes, currentImages);
+    const message = resolvedNotes.length > 0 ? withNotes(resolvedNotes, rawDraft) : rawDraft;
     if (!canSubmitMode(mode) || controller.current
       || (mode === 'steer' && !retry?.steerTarget && !split.canSteer)) return;
     setPasteBlocked(false);
     const action = new AbortController();
     controller.current = action;
-    setBusy(true);
     setError(null);
-    setSteeredNotice(null);
-    setQueuedNotice(false);
+    // Capture the actual shortcut or menu action before any asynchronous work.
+    setSubmission({ key: storageKey, mode: retry?.turnId ? 'send' : mode,
+      text: (retry?.message ?? message) || t('images.image') });
     try {
-      const key = await imageKey(images);
+      const key = await imageKey(plainImages);
       if (action.signal.aborted) return;
       if (retry?.imageKey && !retry.turnId && retry.imageKey !== key) throw new Error(t('loopx.original.reselectImages'));
       const streamPath = (turnId: string) =>
@@ -393,13 +639,13 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         // A retry must resend the frozen attempt.message under the same id/operation_id, never a
         // recomputed draft/note payload that could drift.
         const steerMessage = attempt.message;
-        const receipt = await steerOriginalTurn(target, token, steerTarget, steerMessage, attempt.id, action.signal, images);
+        submittedImages.current = plainImages;
+        const receipt = await steerOriginalTurn(target, token, steerTarget, steerMessage, attempt.id, action.signal, plainImages);
         if (action.signal.aborted) return;
         forgetAttempt();
-        setSteeredNotice(steerTarget);
         onSteered?.(steerTarget, { id: attempt.id, clientIngressId: receipt.clientIngressId,
           ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
-          message: steerMessage, images, turnId: steerTarget });
+          message: steerMessage, images: plainImages, turnId: steerTarget });
         return;
       }
 
@@ -407,7 +653,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         message, id: randomUuid(), imageKey: key, queued: mode === 'queue',
       };
       if (!attempt.turnId) {
-        if (images.length && !retry && !attempt.queued) {
+        if (plainImages.length && !retry && !attempt.queued) {
           const fresh = await readOriginalHistory(target, token, action.signal);
           if (action.signal.aborted) return;
           if (!fresh?.imagesEnabled || fresh.activeTurn) {
@@ -420,15 +666,18 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         // Retry resends the exact frozen attempt.message (same operation_id); only a brand-new
         // attempt uses the freshly composed draft/notes `message`.
         const text = attempt.message || t('images.image');
-        const ack = await sendManagedInstruction(target, token, text, attempt.id, action.signal, images);
+        const ack = await sendManagedInstruction(target, token, text, attempt.id, action.signal, plainImages)
+          .catch(cause => {
+            if (cause instanceof OriginalReceiptUnknown || cause instanceof TypeError) throw new Error(t('loopx.original.receiptTimeout'));
+            throw cause;
+          });
         if (action.signal.aborted) return;
         const createdAt = new Date().toISOString();
         const input: ManagerMessage = {
-          id: attempt.id, turnId: ack.turnId, role: 'user', text, ...(images.length ? { images } : {}), createdAt,
+          id: attempt.id, turnId: ack.turnId, role: 'user', text, ...(plainImages.length ? { images: plainImages } : {}), createdAt,
         };
         if (activeTurn && ack.status === 'queued') {
           forgetAttempt();
-          setQueuedNotice(true);
           onTurnQueued?.(ack.turnId, input);
           return;
         }
@@ -458,7 +707,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       onHistory(latest);
       forgetAttempt();
       // A terminal turn failure keeps the words, images and annotations for a retry.
-      if (failed) { setDraft(rawDraft); setImages(images); updateNotes(pendingNotes); }
+      if (failed) { setDraft(rawDraft); updateImages(currentImages); updateNotes(pendingNotes); }
       setError(failed ? t('loopx.original.sendError') : null);
     } catch (cause) {
       if (!action.signal.aborted) {
@@ -469,8 +718,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         setError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'));
       }
     } finally {
-      controller.current = null;
-      if (!action.signal.aborted) setBusy(false);
+      if (controller.current === action) {
+        controller.current = null;
+        setSubmission(null);
+      }
     }
   }
 
@@ -509,51 +760,159 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
 
   // Empty and unfocused, the whole composer is one quiet pill. Focus, a draft, an attachment,
   // selection notes, recovery, or an open + menu expands it into the full composer card.
-  const collapsed = !focused && !draft && images.length === 0 && notes.length === 0 && !retry && !busy;
+  const collapsed = !!pending || (!focused && !draft && images.length === 0 && notes.length === 0 && !retry && !busy);
   const collapsedPlaceholder = hasActiveTurn
     ? t('loopx.original.queueCollapsedPlaceholder')
     : t('loopx.original.speakPlaceholder');
   // Selection notes are real unsent content: the split send button must own the action slot,
   // never the running-turn Stop button, and the pill must not collapse on blur.
   const showStop = Boolean(activeTurn && !draft && images.length === 0 && notes.length === 0 && !retry && stopSlot);
-  const showSplit = Boolean(!retry && activeTurn && hasDraftContent);
-  return <form className="original-composer" data-original-composer-mode={composerModeAttr}
+  const showSplit = Boolean(!pending && !retry && activeTurn && hasDraftContent);
+  const preview = pending && <div className="queue original-queue-tray" role="status"
+    data-queue-pending={pending.mode === 'queue' ? 'true' : undefined}
+    data-steer-pending={pending.mode === 'steer' ? 'true' : undefined}>
+    <div className="queue-item">
+      <span className="queue-badge">{t(pending.mode === 'steer' ? 'loopx.original.steerPending' : 'loopx.original.queuePending')}</span>
+      <span className="queue-text" title={pending.text}>{pending.text}</span>
+      {images.length > 0 && <span className="queue-attachments">
+        {t('loopx.original.queueAttachmentCount', images.length)}
+      </span>}
+    </div>
+  </div>;
+  const form = <form className="original-composer" data-original-composer-mode={composerModeAttr}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
-    <ConversationImages images={images} remove={index => {
-      if (canEditImages) {
-        setImages(prev => prev.filter((_, i) => i !== index));
-        setError(null);
-      }
+    <ConversationImages images={pending ? [] : images} remove={index => {
+      if (!canEditImages) return;
+      const targetImage = imagesRef.current[index];
+      if (!targetImage) return;
+      const next = removeDraftImage(notesRef.current, imagesRef.current, targetImage.id);
+      updateImages(next.images);
+      updateNotes(next.notes);
+      setNotePreviewIndex(null);
+      setError(null);
     }} />
+    {notePreviewIndex !== null && images[notePreviewIndex] && (
+      <Lightbox
+        images={images.map(img => ({ name: img.name, url: img.data_url }))}
+        initialIndex={notePreviewIndex}
+        onClose={() => setNotePreviewIndex(null)}
+      />
+    )}
     {(!imagesEnabled || (retry?.steerTarget && steerImageBlocked)) && images.length > 0 &&
       <p role="status" className="original-steer-notice">{t('loopx.original.imagesUnavailable')}</p>}
     {imagesEnabled && <>
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
-    {notes.length > 0 ? (
+    {!pending && notes.length > 0 ? (
       <div className="notes" aria-label={t('composer.notes', notes.length)}>
-        {notes.map((n, i) => (
-          <div key={n.id} className="note-strip">
-            <span className="note-num">{i + 1}</span>
-            <span className="note-body">
-              {n.file ? <span className="note-file" title={n.file}>{n.file}</span> : null}
-              <span className="note-quote" title={n.quote}>{n.quote}</span>
-              {n.comment ? <span className="note-comment">{n.comment}</span> : null}
-            </span>
-            <button
-              type="button"
-              className="quote-remove"
-              aria-label={t('composer.removeNote', i + 1)}
-              title={t('composer.removeNoteTitle')}
-              disabled={Boolean(retry)}
-              aria-disabled={Boolean(retry)}
-              onClick={() => { if (!retry) removeNote(n.id); }}
-            >
-              <IconClose size={13} />
-            </button>
-          </div>
-        ))}
+        {notes.map((n, i) => {
+          const boundImages = (n.attachedImageIds ?? [])
+            .map((imgId) => {
+              const idx = images.findIndex((img) => img.id === imgId);
+              return idx >= 0 ? { image: images[idx]!, index: idx } : null;
+            })
+            .filter((entry): entry is { image: DraftChatImage; index: number } => entry !== null);
+          const editing = editingNoteId === n.id;
+          return (
+            <div key={n.id} className={`note-strip${editing ? ' editing' : ''}`}>
+              <span className="note-num">{i + 1}</span>
+              <span
+                className={`note-body${editing ? ' editing' : ''}`}
+                onMouseDown={(e) => {
+                  if (!editing && !retry) e.preventDefault();
+                }}
+                onClick={() => {
+                  if (!editing && !retry) startNoteEdit(n.id);
+                }}
+              >
+                {n.file ? <span className="note-file" title={n.file}>{n.file}</span> : null}
+                <span className="note-quote" title={n.quote}>{n.quote}</span>
+                {editing ? (
+                  <input
+                    ref={noteEditInputRef}
+                    type="text"
+                    className="note-edit-input"
+                    value={editingComment}
+                    placeholder={t('composer.noteCommentPlaceholder')}
+                    aria-label={t('composer.editNoteComment')}
+                    onChange={(e) => changeNoteEdit(e.target.value)}
+                    onCompositionStart={() => { noteEditComposingRef.current = true; }}
+                    onCompositionEnd={(e) => {
+                      noteEditComposingRef.current = false;
+                      changeNoteEdit(e.currentTarget.value);
+                    }}
+                    onBlur={() => blurNoteEdit(n.id)}
+                    onKeyDown={(e) => {
+                      const action = classifyNoteEditKey(e, noteEditComposingRef.current);
+                      if (action === 'commit') {
+                        e.preventDefault();
+                        commitNoteEdit(n.id);
+                        textarea.current?.focus?.();
+                      } else if (action === 'cancel') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cancelNoteEdit();
+                      }
+                    }}
+                  />
+                ) : (
+                  n.comment ? <span className="note-comment">{n.comment}</span> : null
+                )}
+              </span>
+              {boundImages.length > 0 && (
+                <button
+                  type="button"
+                  className="note-attached-chip with-thumbs"
+                  aria-label={t('composer.noteAttachedLabel', boundImages.length)}
+                  title={t('files.preview')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setNotePreviewIndex(boundImages[0]!.index)}
+                >
+                  <span className="note-attached-thumbs">
+                    {boundImages.slice(0, 3).map((entry) => (
+                      <img key={entry.image.id} src={entry.image.data_url} alt={entry.image.name} draggable={false} />
+                    ))}
+                  </span>
+                  <span>{t('composer.noteAttached', boundImages.length)}</span>
+                </button>
+              )}
+              <span className="note-actions">
+                <button
+                  type="button"
+                  className="note-edit-btn"
+                  aria-label={t('composer.editNoteComment')}
+                  title={t('composer.editNoteComment')}
+                  disabled={Boolean(retry)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (retry) return;
+                    if (editing) {
+                      commitNoteEdit(n.id);
+                      textarea.current?.focus?.();
+                    } else {
+                      startNoteEdit(n.id);
+                    }
+                  }}
+                >
+                  <IconEdit size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="quote-remove"
+                  aria-label={t('composer.removeNote', i + 1)}
+                  title={t('composer.removeNoteTitle')}
+                  disabled={Boolean(retry)}
+                  aria-disabled={Boolean(retry)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => { if (!retry) removeNote(n.id); }}
+                >
+                  <IconClose size={13} />
+                </button>
+              </span>
+            </div>
+          );
+        })}
       </div>
     ) : null}
     <div
@@ -633,9 +992,9 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         }}
         aria-label={t('loopx.original.message')}
         placeholder={collapsed ? collapsedPlaceholder : placeholderText}
-        value={draft}
+        value={pending ? '' : draft}
         readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
-        onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); setQueuedNotice(false); }}
+        onChange={e => { setDraft(e.target.value); setPasteBlocked(false); }}
       />
       <div className="original-composer-bar">
         <div className="original-composer-tools">
@@ -656,11 +1015,11 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
           >
             {close => <div className="composer-menu-list">
               {imagesEnabled && <button type="button" role="menuitem" className="pop-item"
-                disabled={!canPick || images.length >= 4}
+                disabled={!canPick || images.length >= MAX_STEWARD_IMAGES}
                 onClick={() => { close(); picker.current?.click(); }}>
                 <span className="pop-item-icon"><IconImage size={18} /></span>
                 <span className="pop-item-text"><span className="pop-item-label">{t('loopx.original.addImage')}</span></span>
-                {images.length > 0 && <small className="original-menu-count">{images.length}/4</small>}
+                {images.length > 0 && <small className="original-menu-count">{images.length}/{MAX_STEWARD_IMAGES}</small>}
               </button>}
               {imagesEnabled && toolsMenu && <div className="pop-divider" />}
               {typeof toolsMenu === 'function' ? toolsMenu(close) : toolsMenu}
@@ -701,13 +1060,13 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
               'data-original-composer-steer': primaryMode === 'steer' ? 'true' : undefined,
             }}
           /> : <button type="submit"
-            className={`primary original-composer-submit${retry ? ' has-label' : ''}`}
+            className={`primary original-composer-submit${retry && !busy ? ' has-label' : ''}`}
             data-original-composer-submit="true"
             data-original-composer-queue={primaryMode === 'queue' ? 'true' : undefined}
             data-original-composer-steer={primaryMode === 'steer' ? 'true' : undefined}
             data-send-mode={primaryMode}
             title={primaryTitle ?? primaryLabel} aria-label={primaryLabel} disabled={disabled}>
-            {retry ? primaryLabel : busy
+            {retry && !busy ? primaryLabel : busy
               ? <span className="original-composer-spinner" aria-hidden="true" />
               : <IconSend size={17} />}
           </button>}
@@ -722,8 +1081,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     {pasteBlocked && imagesEnabled && <p role="status" className="original-steer-notice">{t('loopx.original.pasteAgain')}</p>}
     {missingImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.reselectImages')}</p>}
     {waitForImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.waitForImages')}</p>}
-    {queuedNotice && activeTurn && !error && <p role="status" className="original-steer-notice">{t('loopx.original.queuedSent')}</p>}
-    {steeredNotice && steeredNotice === activeTurn?.turnId && !error && <p role="status" className="original-steer-notice">{t('loopx.original.steerSent')}</p>}
     {(error || storageFailed) && <p role="alert" className="goal-failure">{error || t('loopx.original.sendError')}</p>}
   </form>;
+  return <>{preview}{form}</>;
 }

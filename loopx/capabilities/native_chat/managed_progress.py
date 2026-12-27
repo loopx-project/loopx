@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -12,15 +11,20 @@ from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementI
 from ...control_plane.quota.error_codes import QuotaRunIndexConflict
 from ...control_plane.quota.settlement import QuotaSettlementReadback
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
-from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
 from .steward_commands import native_command, native_goal_source
-from .steward_turn_common import committed_steward_result_matches_request
+from .steward_turn_common import append_native_result, committed_steward_result_matches_request
 
 if TYPE_CHECKING:
     from ...chat.runtime import ChatRuntimeController
     from ...chat.store import ChatSessionStore
+
+
+def _resume_phase(observation: object) -> object:
+    recovery = observation.get("recovery_decision") if isinstance(observation, Mapping) else None
+    return recovery.get("resume_from") if isinstance(recovery, Mapping) else None
 
 
 def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[str, Any] | None:
@@ -34,17 +38,12 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
         return None
     if result.get("error_code") == "refresh_task_lease_unavailable":
         return result
-    observation = result.get("journal_observation")
-    recovery = observation.get("recovery_decision") if isinstance(observation, Mapping) else None
-    if not isinstance(recovery, Mapping):
-        return None
-    if recovery.get("resume_from") == "durable_writeback" and (
+    phase = _resume_phase(result.get("journal_observation"))
+    if phase == "durable_writeback" and (
         read_committed or result.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
     ):
         return result
-    if recovery.get("resume_from") == "scheduler_apply" and result.get("error_code") == StaleCanonicalQuotaSourceError.code:
-        return result
-    return result if recovery.get("resume_from") == "quota_spend" else None
+    return result if phase in ("quota_spend", "scheduler_apply") else None
 
 
 def _settled(evidence: QuotaSettlementReadback, identity: SettlementIdentity) -> bool:
@@ -111,7 +110,7 @@ def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
 
 
 def _original_journal(
-    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str, status: str,
+    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any] | None, *, kind: str, status: str,
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
     """Match one original task, Turn, host and Goal lifetime before reading its answer."""
     request = turn["loopx_request"]
@@ -119,8 +118,13 @@ def _original_journal(
     if (turn.get("_automatic_continuation") is not True or turn.get("session_id") != actor.get("session_id")
             or turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True):
         return None
-    goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
+    goal, agent = actor["goal_id"], actor["agent_id"]
     registry, root = native_goal_source(controller, goal)
+    key = failure["resume_turn_key"] if failure is not None else find_loopx_turn_key_by_instance(
+        root, goal_id=goal, agent_id=agent, turn_instance_id=request["turn_instance_id"],
+    )
+    if not key:
+        return None
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal or journal.get("status") != status or journal.get("result_kind") != kind:
         return None
@@ -140,8 +144,65 @@ def _original_journal(
     return registry, root, identity, journal
 
 
+def same_managed_session(
+    turn: Mapping[str, object], store: ChatSessionStore, *, status: str = "completed",
+    session: Mapping[str, object] | None = None,
+) -> bool:
+    session_id = turn.get("session_id")
+    request = turn.get("loopx_request")
+    actor = request.get("actor") if isinstance(request, Mapping) else None
+    if (not isinstance(actor, Mapping) or turn.get("status") != status
+            or not isinstance(session_id, str) or actor.get("session_id") != session_id):
+        return False
+    try:
+        if session is None:
+            session = store.load_session(session_id)
+        if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
+            ("session_id", "session_id"), ("goal_id", "goal_id"),
+            ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
+        )):
+            return False
+        return True
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def stopped_wait_reason(
+    controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, object], result: Mapping[str, object],
+    *, session: Mapping[str, object] | None = None,
+) -> str | None:
+    """Read the original unspent wait for both presentation and thread recovery."""
+    from ...control_plane.turn_driver.host_candidate import stopped_result_reason
+
+    if (result.get("schema_version") != "loopx_turn_execution_v0" or result.get("ok") is not True
+            or result.get("result_kind") != "wait" or result.get("status") != "stopped"
+            or not same_managed_session(turn, store, session=session)):
+        return None
+    receipt, effects = result.get("receipt"), result.get("effects")
+    if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
+            or receipt.get("status") != "stopped"
+            or receipt.get("result_kind") != "wait" or receipt.get("turn_key") != result.get("resume_turn_key")
+            or not isinstance(effects, Mapping) or effects.get("quota_spent") is not False
+            or type(result.get("quota_slot_spend_count")) is not int or result["quota_slot_spend_count"] != 0):
+        return None
+    try:
+        matched = _original_journal(controller, turn, result, kind="wait", status="stopped")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not matched:
+        return None
+    _, _, identity, journal = matched
+    lineage = receipt.get("lineage")
+    if (journal.get("receipt") != receipt or not isinstance(lineage, Mapping)
+            or any(lineage.get(k) != v for k, v in (
+                ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
+        return None
+    return stopped_result_reason(journal, receipt)
+
+
 def _matching_journal(
-    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str = "validated_progress",
+    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any] | None,
+    *, kind: str = "validated_progress",
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
     matched = _original_journal(controller, turn, failure, kind=kind, status="committed")
     if not matched:
@@ -189,7 +250,8 @@ def _committed_no_spend_accounted(
 
 
 def _committed_progress(
-    controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object],
+    controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object] | None,
+    *, held: Mapping[str, object] | None = None,
 ) -> ProgressReadback | None:
     """An independent repair needs both original effects in addition to the journal."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
@@ -202,15 +264,89 @@ def _committed_progress(
     registry, root, identity, journal = matched
     plan = journal["plan"]
     result = execution_payload(plan, journal, execute=True, replayed=True, effects=empty_turn_effects())
-    receipt = ValidatedTurnReceipt.from_execution(result, interrupted=failure, original_task=_original_task(turn, failure))
+    receipt = ValidatedTurnReceipt.from_execution(
+        result, interrupted=failure if failure is not None and failure.get("ok") is not True else None,
+        original_task=_original_task(turn, failure if failure is not None else result),
+        retirement={"preparation": plan["work_contract"].get("execution_preparation"), "lease": held,
+                    "turn_instance_id": identity.turn_instance_id} if held is not None else None,
+    )
     if receipt.settlement_effect_id != identity.effect_id:
         return None
     evidence = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
     )
-    if _settled(evidence, identity) or _committed_no_spend_accounted(evidence, identity, journal):
+    # A pending Vision checkpoint still belongs to Quota. It needs no live
+    # executor after a committed receipt and both original effects are proven.
+    accounted = _accounted if held is not None else _settled
+    if accounted(evidence, identity) or (failure is not None and _committed_no_spend_accounted(evidence, identity, journal)):
         return ProgressReadback(result, _original_summary(journal, journal["turn_key"]))
     return None
+
+
+def _lost_reply(
+    controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, Any],
+) -> ProgressReadback | None:
+    """The Chat worker exited without returning a native receipt. Never infer a retry."""
+    from .managed_retry import _interruption_trace
+
+    request = turn.get("loopx_request")
+    client = turn.get("client_turn_id")
+    if (turn.get("status") != "failed" or turn.get("error_code") not in ("execution_worker_exited", "server_restarted")
+            or turn.get("response") is not None or turn.get("_automatic_continuation") is not True
+            or not isinstance(client, str) or not client.startswith("managed.advancement.")
+            or not isinstance(request, Mapping) or request.get("work_kind") != "native_turn"
+            or request.get("operation") != "native_turn" or not request.get("todo_id") or "advancement_choices" in request
+            or request.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
+            or not same_managed_session(turn, store, status="failed")):
+        return None
+    events = store.recovery_events(
+        turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
+    )
+    if not _interruption_trace(turn, events) or any(e["kind"] == "turn.interrupt_requested" for e in events):
+        return None
+    # The exit may bracket delivery of the Chat event. A present receipt must
+    # agree with Core, but cannot replace the journal and both Quota effects.
+    recovered = _committed_progress(controller, turn, None)
+    results = [e["payload"] for e in events if e["kind"] == "native_loopx.result"]
+    if not results or not recovered:
+        return recovered
+    if len(results) != 1 or not isinstance(results[0], Mapping) or results[0].get("ok") is not True:
+        return None
+    fields = ("schema_version", "status", "result_kind", "resume_turn_key", "receipt")
+    return recovered if all(results[0].get(k) == recovered.execution.get(k) for k in fields) else None
+
+
+def release_settled_holds(service: Any, actor: dict[str, Any], todos: set[str]) -> bool:
+    """Reconcile by exact operation, even after a restart or unrelated later replies."""
+    from ...control_plane.turn_driver.lane_fence import agent_lane_lock
+    from ...managed_runtime.task_lease import release_execution_lease
+
+    changed = False
+    for todo in todos:
+        try:
+            lease = native_command(service.controller, [
+                "task-lease", "inspect", "--goal-id", actor["goal_id"], "--todo-id", todo,
+            ]).get("lease")
+            if not isinstance(lease, Mapping) or lease.get("status") != "active" or lease.get("owner") != actor["agent_id"]:
+                continue
+            key = lease["idempotency_key"]
+            if not isinstance(key, str) or not key.startswith("managed-session."):
+                continue
+            turn = service.store.turn_for_client(actor["session_id"], "managed." + key.removeprefix("managed-session."))
+            if not turn or not same_managed_session(turn, service.store):
+                continue
+            request = turn["loopx_request"]
+            result = turn["response"]["native_loopx"]
+            if request["turn_instance_id"] != key or not _committed_progress(service.controller, turn, result, held=lease):
+                continue
+            _, root = native_goal_source(service.controller, actor["goal_id"])
+            with agent_lane_lock(runtime_root=root, goal_id=actor["goal_id"], agent_id=actor["agent_id"]) as (_, lane):
+                if lane:
+                    changed |= release_execution_lease(service.controller, {**request, "todo_id": todo}, turn["turn_id"], lease)
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # Missing or stale evidence leaves this lease held. Never suppress independent work.
+            continue
+    return changed
 
 
 def recovered_progress(
@@ -227,7 +363,10 @@ def recovered_progress_readback(
     """Keep the original execution and any independently recovered answer separate."""
     failure = _failure(turn, read_committed=controller is not None)
     if failure is None:
-        return None
+        try:
+            return _lost_reply(controller, store, turn) if controller is not None else None
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            return None
     request, sid, tid = turn["loopx_request"], turn.get("session_id"), turn.get("turn_id")
     if not isinstance(request, Mapping) or not isinstance(sid, str) or not isinstance(tid, str):
         return None
@@ -249,7 +388,10 @@ def recovered_progress_readback(
         from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
 
         try:
-            ValidatedTurnReceipt.from_execution(value, original_task=_original_task(turn, failure))
+            # A scheduler replay must pass the same original Turn check as admission.
+            phase = _resume_phase(failure.get("journal_observation"))
+            interrupted = failure if phase == "scheduler_apply" else None
+            ValidatedTurnReceipt.from_execution(value, interrupted=interrupted, original_task=_original_task(turn, failure))
             lineage = value["receipt"]["lineage"]
             identity = SettlementIdentity(
                 actor["goal_id"], actor["agent_id"], lineage["todo_id"], request["turn_instance_id"],
@@ -279,25 +421,29 @@ def _fields(source: Mapping[str, Any], *names: str) -> dict[str, Any]:
 def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
     *, later: list[dict[str, Any]] | None = None,
+    review: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     from ...control_plane.turn_driver.loop_controller import selection_facts
 
     request = turn["loopx_request"]
     actor = request["actor"]
-    goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    invocation = review is not None and turn.get("status") == "failed"
+    key = failure["turn_key" if invocation else "resume_turn_key"]
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal:
         raise ValueError("managed progress journal unavailable")
     plan = journal["plan"]
     identity = plan["transaction"]["settlement_plan"]["identity"]
     obligation = identity.get("replan_obligation_id")
+    packet: Mapping[str, Any] = {}
     if obligation:
         from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
         from .managed_route import owns_replan
 
-        admitted, _ = admitted_replan_obligation_and_packet(plan)
+        admitted, packet = admitted_replan_obligation_and_packet(plan)
         if (not isinstance(obligation, str) or admitted.get("obligation_id") != obligation
-                or not owns_replan(actor, turn, obligation) or later is not None
+                or (not invocation and not owns_replan(actor, turn, obligation)) or later is not None
                 or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
             return None
     inspection = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
@@ -317,9 +463,25 @@ def _settlement_facts(
         "admitted": _fields(contract.get("agent_lane_next_action") or {}, "todo_id", "agent_id", "claimed_by", "content_revision"),
         "preparation": contract.get("execution_preparation"),
     }
-    basis["failure"].update(selection_facts(failure))
     basis["journal"]["task_validation"] = _fields(journal.get("task_validation") or {}, "ok", "status", "validator_kind")
     basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
+    if review is not None:
+        if not obligation:
+            return None
+        basis.update(obligation=obligation, context=(packet.get("stride_control") or {}).get("reference_context_id"),
+                     current_obligation=review.get("obligation_id"),
+                     current_context=(review.get("stride_control") or {}).get("reference_context_id"))
+    if invocation:
+        events = service.store.recovery_events(
+            turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
+        )
+        if not events or events[0].get("kind") != "turn.queued" or events[-1].get("kind") != "turn.failed":
+            return None
+        basis["prior"].update(_fields(turn, "turn_id", "upstream_turn_id", "error_code"))
+        basis["prior"]["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
+        basis["invocation"] = failure
+        return basis
+    basis["failure"].update(selection_facts(failure))
     lease_failure = failure.get("error_code") == "refresh_task_lease_unavailable"
     repair_readback = lease_failure and basis["journal"]["host_result_kind"] == "repair_required"
     if not lease_failure or repair_readback:
@@ -330,18 +492,17 @@ def _settlement_facts(
         # Public progress can be reconstructed after lost Chat publication.
         # A paid repair or replan stays in the original journal.
         return basis if journal.get("result_kind") == "validated_progress" else None
-    decision = inspection.get("recovery_decision")
-    spend = isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend"
-    scheduler = isinstance(decision, Mapping) and decision.get("resume_from") == "scheduler_apply"
-    if obligation:
-        if not (spend or scheduler):
-            return None
+    phase = _resume_phase(inspection)
+    post_write = phase in ("quota_spend", "scheduler_apply")
+    if obligation and not post_write and review is None:
+        return None  # The current review basis comes from the normal Quota preview.
+    if obligation and post_write:
         basis["obligation"] = obligation
         receipt = failure.get("receipt") or {}
         basis["original_receipt"] = receipt == journal.get("receipt")
         basis["receipt"] = _fields(receipt, "turn_key", "failed_phase", "settlement_effect_id", "lineage")
         basis["failure"].update(_fields(failure, "effects", "replayed", "quota_slot_spend_count"))
-    if spend or scheduler or repair_readback or later is not None or failure.get("error_code") in (
+    if post_write or repair_readback or later is not None or failure.get("error_code") in (
         LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
     ):
         # Observe only the original bound Quota execution. The Turn rechecks
@@ -356,10 +517,10 @@ def _settlement_facts(
             settlement_identity=bound,
         )
         attempts = journal.get("effect_attempts") or {}
-        if spend or scheduler:
-            if scheduler or obligation:
+        if post_write:
+            if phase == "scheduler_apply" or obligation:
                 basis["settled"] = _settled(readback, bound)
-            if scheduler:
+            if phase == "scheduler_apply":
                 basis["journal"].update(_fields(journal, "scheduler", "effect_attempts"))
             else:
                 refusal = (journal.get("settlement_result") or {}).get("failure") or {}
@@ -379,6 +540,8 @@ def _settlement_facts(
                 readback.completion_event, readback.supersede_event,
             )),
         }
+    if obligation:
+        return basis
     from ...control_plane.quota.execution_preparation import progress_writeback_source
     row, basis["writeback_source"] = progress_writeback_source(root, goal, tid)
     lease = native_command(service.controller, ["task-lease", "inspect", "--goal-id", goal, "--todo-id", tid])
@@ -405,6 +568,9 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         "--project", actor["workspace_path"], "--host", "generic-cli", "--resume-turn-key", key, "--execute",
     ])
     args.host, args.session_scope = req["host"], "agent"
+    if "invocation" in facts:
+        # Core validates the original Todo-less replan. Any other validator or host dispatch is refused.
+        args.validation_command_scope = "selected_todo"
     args.retry_failed_turn = facts["journal"]["status"] == "failed"
     if args.host == "oar":
         from ...chat.endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
@@ -428,7 +594,8 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             args, registry_path=registry, runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: result.update(value),
             native_host_runner=refuse_dispatch, native_task_validator=refuse_dispatch,
-            native_spend_confirmation_only=binding is None and facts.get("retry_spend") is not True,
+            native_spend_confirmation_only=(binding is None and "invocation" not in facts
+                                            and facts.get("retry_spend") is not True),
             native_session_binding_resolver=lambda _: {
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },
@@ -487,23 +654,25 @@ def settle_displaced_progress(
     service: Any, actor: dict[str, Any], revisions: Mapping[str, str], history: list[dict[str, Any]],
 ) -> bool:
     """Only consider interrupted automatic steps on this runnable revision, newest first."""
-    from .managed_retry import advancement_operation
+    from .managed_retry import advancement_operation, selected_choice_attempt
     from .steward_followup_reconcile import has_steward_delivery_output
 
-    pending = dict(revisions)
     for i, turn in enumerate(history):
         if turn.get("_automatic_continuation") is not True or has_steward_delivery_output(turn):
             break
+        if not i or not (failure := _failure(turn)):
+            continue
         request = turn["loopx_request"]
         todo = request.get("todo_id")
-        # No earlier step may advance past a newer direct request on that
-        # Todo. A selection needs its own receipt check in managed admission.
-        base = pending.pop(todo, None) if isinstance(todo, str) else None
-        if not i or not base or not _failure(turn):
+        if "advancement_choices" in request:
+            if not selected_choice_attempt(turn, failure, revisions):
+                continue
+        elif not isinstance(todo, str) or not (base := revisions.get(todo)) or not advancement_operation(
+            turn.get("client_turn_id"), base,
+        ):
             continue
-        if advancement_operation(turn.get("client_turn_id"), base):
-            if _settle(service, actor, turn, history[:i]):
-                return True
+        if _settle(service, actor, turn, history[:i]):
+            return True
     return False
 
 
@@ -515,7 +684,19 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
     return _settle(service, actor, previous, [])
 
 
-def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]]) -> bool:
+def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any], *,
+                              restarted: bool = True) -> bool:
+    previous = (next(service.store.previous_reply_turns(actor["session_id"], errors_only=True, limit=1), None)
+                if restarted else service.store.previous_reply_turn(actor["session_id"]))
+    if not restarted and (not previous or not _failure(previous)):
+        return False
+    if not previous or (previous.get("loopx_request") or {}).get("actor") != actor:
+        return False
+    return _settle(service, actor, previous, [], review=packet)
+
+
+def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]],
+            *, review: Mapping[str, Any] | None = None) -> bool:
     from .codex_context import cold_writer_busy
 
     store, controller = service.store, service.controller
@@ -532,27 +713,37 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             return False
         if later:
             # Recheck the contiguous window under the same locks as settlement.
-            window = list(islice(store.previous_reply_turns(sid), len(later) + 1))
+            window = list(store.previous_reply_turns(sid, limit=len(later) + 1))
             if window != [*later, previous]:
                 return False
             turn = window[-1]
+        elif review is not None and previous.get("status") == "failed":
+            turn = next(store.previous_reply_turns(sid, errors_only=True, limit=1), None)
+            if turn != previous:
+                return False
         else:
             turn = store.previous_reply_turn(sid)
             if not turn or turn["turn_id"] != tid:
                 return False
-        failure = _failure(turn)
-        if not failure or turn["loopx_request"].get("actor") != actor or recovered_progress(store, turn):
-            return False
+        if review is not None and turn.get("status") == "failed":
+            failure = _fields(store.native_result(sid, tid), "session_id", "turn_id", "upstream_turn_id",
+                              "upstream_thread_id", "turn_key")
+            if not isinstance(failure.get("turn_key"), str):
+                return False
+        else:
+            failure = _failure(turn)
+            if not failure or turn["loopx_request"].get("actor") != actor or recovered_progress(store, turn):
+                return False
         registry, root = native_goal_source(controller, actor["goal_id"])
         try:
-            facts = _settlement_facts(service, turn, failure, root, later=later or None)
+            facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review)
             if facts is None:
                 return False
             admission = service.admit(turn["loopx_request"], progress_settlement=facts)
         except (OSError, ValueError):
             # Missing historical evidence cannot authorize a write or pin a
             # different candidate. Never suppress an error after entering Turn.
-            if later:
+            if later or review is not None:
                 return False
             raise
         if admission.get("resume_progress") is not True:
@@ -585,11 +776,13 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
             published = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
             ValidatedTurnReceipt.from_execution(published, original_task=_original_task(turn, failure))
+        if "lease" not in facts and (todo := facts["identity"].get("todo_id")):
+            release_settled_holds(service, actor, {todo})
         # An old reply at the tail would mask every newer request in the Chat index.
         if not later:
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
                                  message_id="settled." + tid, text=saved["host_result"]["summary"])
-        store.append_event(sid, tid, kind="native_loopx.result", payload=published)
+        append_native_result(store, sid, tid, published)
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.

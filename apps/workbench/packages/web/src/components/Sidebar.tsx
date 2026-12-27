@@ -1,34 +1,108 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
-import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
+import type { ExternalSession, HostInfo, SearchHit, Section, StewardLedgerItem, StewardLedgerSnapshot, Thread } from '../api';
 import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, representedHostTurn, type DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
 import type { ManagerDelegation } from '../loopx/manager';
 import { dispatchLabel } from './GoalDispatchedAgentsStrip';
-import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
+import { ManagedSubagentsNotice } from './StewardWorkSteps';
+import { sidebarReceiver, type SidebarOriginal } from '../loopx/use-managed-sidebar';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
-import type { LoopxGoal } from '../loopx/status';
-import { hasLinkedReceiver } from '../loopx/launch';
+import type { LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import type { LoopxAttention, LoopxGoal } from '../loopx/status';
+import type { StewardBoardModel } from '../loopx/steward-board';
+import {
+  buildStewardSidebarModel,
+  type StewardSidebarDispatchEntry,
+  type StewardSidebarDispatchFilter,
+  type StewardSidebarGoalInput,
+  type StewardSidebarNeedEntry,
+} from '../loopx/steward-sidebar';
+import { StewardSidebar, StewardSidebarFooter } from './StewardSidebar';
 import { countSidebarNeedsYou, isGoalPaused } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, classifySidebarOriginal, classifySidebarSession, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarBindingStatus, type SidebarKindFilter, type SidebarSessionClassification, type SidebarSessionMode, type SidebarSessionStateTone, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
 import { Menu } from './Menu';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
+import { AgentMark, IconAgents, IconBell, IconCheck, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconInfo, IconMore, IconPin, IconPlus, IconSearch, IconSessionAttached, IconSessionManaged, IconSessionOrdinary, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer, LooMark } from './icons';
 import { LoopCycleIcon, type LoopCycleState } from './LoopCycleIcon';
 import { formatDateTime, t } from '../i18n';
 import './fork-subchat.css';
 
 export { folderName } from '../paths';
+
+function bindingStatusDetail(status: SidebarBindingStatus): string | null {
+  switch (status) {
+    case 'managed_receiver_unverified':
+      return t('sidebar.sessionBinding.managed_receiver_unverified');
+    case 'handoff_incomplete':
+      return t('sidebar.sessionBinding.handoff_incomplete');
+    case 'launch_unconfirmed':
+      return t('sidebar.sessionBinding.launch_unconfirmed');
+    case 'attached_unverified':
+      return t('sidebar.sessionBinding.attached_unverified');
+    case 'attached_detached':
+      return t('sidebar.sessionBinding.attached_detached');
+    case 'goal_missing':
+      return t('sidebar.sessionBinding.goal_missing');
+    default:
+      return null;
+  }
+}
+
+function describeSidebarSession(
+  classification: SidebarSessionClassification,
+  opts: { offline?: string; openOnLabel?: string | null; hint?: string | null },
+): { summary: string; tooltip: string } {
+  const modeLabel = t(`sidebar.sessionMode.${classification.mode}` as const);
+  const stateLabel = opts.offline
+    ? t('sidebar.sessionState.offline')
+    : t(`sidebar.sessionState.${classification.stateTone}` as const);
+  const bindingDetail = bindingStatusDetail(classification.bindingStatus);
+  const pending = classification.bindingStatus === 'managed_receiver_unverified' && classification.stateTone === 'idle';
+  const summary = [modeLabel, pending && !opts.offline ? null : stateLabel, bindingDetail].filter(Boolean).join(' · ');
+  const tooltip = [summary, opts.openOnLabel, opts.hint].filter(Boolean).join(' · ');
+  return { summary, tooltip };
+}
+
+function SessionModeGlyph({
+  mode,
+  stateTone,
+  bindingStatus,
+  size = 14,
+}: {
+  mode: SidebarSessionMode;
+  stateTone: SidebarSessionStateTone;
+  bindingStatus?: SidebarBindingStatus;
+  size?: number;
+}) {
+  return (
+    <span
+      className={`thread-mode-icon is-${mode} is-${stateTone}`}
+      data-session-mode={mode}
+      data-session-state={stateTone}
+      data-binding-status={bindingStatus}
+      aria-hidden="true"
+    >
+      {mode === 'managed' ? (
+        <IconSessionManaged size={size} />
+      ) : mode === 'attached' ? (
+        <IconSessionAttached size={size} />
+      ) : (
+        <IconSessionOrdinary size={size} />
+      )}
+    </span>
+  );
+}
 
 /** A sidebar row an extension view pinned: its name, its icon, and whether it is on screen. */
 export interface ExtensionNavEntry {
@@ -50,6 +124,32 @@ interface NavPage {
   /** What the live state says, shown on the dot and on hover. */
   liveLabel?: string;
   onOpen: () => void;
+}
+
+export interface StewardSidebarConfig {
+  goals: readonly StewardSidebarGoalInput[];
+  boardModel: StewardBoardModel;
+  attention?: readonly LoopxAttention[];
+  ledger?: StewardLedgerSnapshot | null;
+  bridgeSnap?: LarkBridgeSnapshot | null;
+  surfaceLoading?: boolean;
+  surfaceLoaded?: boolean;
+  surfaceError?: string | null;
+  coreFailure?: string | null;
+  corePending?: boolean;
+  activeGoalId?: string | null;
+  activeNeedId?: string | null;
+  activeDispatchId?: string | null;
+  onOpenGlobalSteward: () => void;
+  onOpenGoalSteward?: (goalId: string) => void;
+  onSelectNeed: (entry: StewardSidebarNeedEntry) => void;
+  onSelectDispatch: (entry: StewardSidebarDispatchEntry) => void;
+  onOpenReviewLane?: () => void;
+  onOpenMonitors?: () => void;
+  onOpenLarkBridge?: () => void;
+  onPeekTarget?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
+  onRetryCore?: () => void;
+  onRetrySurface?: () => void;
 }
 
 interface Props {
@@ -97,6 +197,7 @@ interface Props {
     delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
     hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
     selectedSubagentId?: string | null;
+    managedSubagentsNotice?: { status: 'error' | 'incomplete'; exhausted: boolean; onRetry: () => void } | null;
     openSubagent?: (entry: DispatchedAgentEntry) => void;
     openSteward?: (goalId: string) => void;
     needsCount?: number;
@@ -115,6 +216,7 @@ interface Props {
   /** Leaves Steward back to the thread list when the user switches to Chat or loop while Steward is active. */
   onLeaveSteward?: () => void;
   stewardActive?: boolean;
+  steward?: StewardSidebarConfig;
   needsYouGoals?: Set<string>;
   /** Pinned at the sidebar's foot, above the buttons: the login-link notice while a link is in use. */
   footerNotice?: ReactNode;
@@ -226,6 +328,7 @@ export function Sidebar({
   onOpenSteward,
   onLeaveSteward,
   stewardActive = false,
+  steward,
   needsYouGoals = EMPTY_SET,
   footerNotice,
   onOpenMachines,
@@ -258,25 +361,53 @@ export function Sidebar({
   onLoadMoreExternal,
   draftKeys,
 }: Props) {
+  const stewardPane = Boolean(stewardActive && steward);
   const [search, setSearch] = useState('');
   // What was said, looked up a moment after the typing stops. `for` is the search the hits answer.
   const [found, setFound] = useState<{ for: string; hits: SearchHit[] } | null>(null);
   const query = search.trim();
   useEffect(() => {
-    if (!onSearch || query.length < SEARCH_MIN) { setFound(null); return; }
+    if (!onSearch || stewardPane || query.length < SEARCH_MIN) { setFound(null); return; }
     let stale = false;
     const timer = setTimeout(() => {
       onSearch(query).then((hits) => { if (!stale) setFound({ for: query, hits }); }).catch(() => { if (!stale) setFound({ for: query, hits: [] }); });
     }, 220);
     return () => { stale = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query]);
+  }, [query, stewardPane]);
   // The search field is put away behind a button until it is asked for.
   const [searching, setSearching] = useState(false);
   // Where the nav's "more" pages menu opened from; null when closed.
   const [pagesMenu, setPagesMenu] = useState<[number, number] | null>(null);
   // Where the unified top-bar "New" menu opened from; null when closed.
   const [newMenu, setNewMenu] = useState<[number, number] | null>(null);
+  // On-demand touch & keyboard session icon/state legend popover.
+  const [legendOpen, setLegendOpen] = useState(false);
+  const legendRef = useRef<HTMLDivElement>(null);
+  const legendBtnRef = useRef<HTMLButtonElement>(null);
+  const legendTitleId = useId();
+  useEffect(() => {
+    if (!legendOpen || typeof document === 'undefined') return;
+    legendRef.current?.querySelector('button')?.focus();
+    const onPointerDown = (e: PointerEvent) => {
+      const node = e.target as Node | null;
+      if (!node) return;
+      if (legendRef.current?.contains(node) || legendBtnRef.current?.contains(node)) return;
+      setLegendOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLegendOpen(false);
+        legendBtnRef.current?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [legendOpen]);
   const closeSearch = () => {
     setSearch('');
     setSearching(false);
@@ -302,6 +433,8 @@ export function Sidebar({
   const [wsMenu, setWsMenu] = useState<[number, number] | null>(null);
   const [wsSheetOpen, setWsSheetOpen] = useState(false);
   const [wsSecOpen, setWsSecOpen] = useState(false);
+  const [stewardDispatchFilter, setStewardDispatchFilter] = useState<StewardSidebarDispatchFilter>('all');
+  const [stewardGoalsExpanded, setStewardGoalsExpanded] = useState(false);
   const wsSheetTitleId = useId();
   // The list is read by what happened lately, newest first, and the few folders in it only line up
   // on ask: a conversation just talked with must not be torn apart across a dozen folder headings.
@@ -360,9 +493,10 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftNav?.seq, draftNav?.kind]);
   useEffect(() => {
+    if (stewardActive) return;
     if (coreDirectory?.active || coreDirectory?.selectedGoalId || coreDirectory?.selectedSubagentId) chooseKindFilter('main');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [coreDirectory?.active, coreDirectory?.selectedGoalId, coreDirectory?.selectedSubagentId]);
+  }, [stewardActive, coreDirectory?.active, coreDirectory?.selectedGoalId, coreDirectory?.selectedSubagentId]);
   useEffect(() => {
     if (mainDraftActive && !prevMainDraftRef.current && storedKind === null) {
       chooseKindFilter('main');
@@ -394,7 +528,7 @@ export function Sidebar({
     members,
     forks,
   });
-  const showWsChips = workspaceChips.length >= 2;
+  const showWsChips = !stewardPane && workspaceChips.length >= 2;
   const activeWsFilter = !search.trim() && showWsChips && workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
   const wsPrimaryCount = workspaceChips.filter((c) => c.primary).length;
   const wsSlots = compact ? 5 : (wsPrimaryCount > 3 || workspaceChips.length > wsPrimaryCount ? 2 : 3);
@@ -445,6 +579,8 @@ export function Sidebar({
   const waitingOnYou = threads.filter((thread) => !thread.doneAt && thread.waiting).length + waitingDispatched + waitingForks + waitingMembers + needsYouGoals.size;
   // The machine on screen being down hides its list, unless every machine is listed.
   const down = hostDown && !mergedModel;
+  // Single truth condition: Steward mode is only active when its config is present and the host is reachable.
+  const stewardMode = stewardPane && !down;
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
@@ -510,23 +646,22 @@ export function Sidebar({
   const goalsById = new Map(coreDirectory?.goals.map(goal => [goal.goalId, goal]));
   const canContinue = (goalId: string) => {
     const goal = goalsById.get(goalId);
-    return !goal || !isGoalPaused(goal);
+    return goal && goal.activationState !== 'unknown' ? !isGoalPaused(goal) : !coreDirectory?.pending;
   };
   // A local thread can outlive its receiver. Check the same binding as the
   // reader, then match the member and lifetime from the verified directory.
   const receiverFor = (thread: Thread) => {
-    const binding = thread.loopx;
-    if (!binding || binding.goalMissing || hostId || merged || down || coreDirectory?.readOnly) return;
-    const { handoff, managedLaunch } = binding;
-    if ((!handoff && !managedLaunch?.confirmed) || !hasLinkedReceiver(binding)) return;
-    const id = handoff ? handoff.sessionId : managedLaunch?.sessionId;
-    const session = id ? coreDirectory?.managedSessions?.get(id) : undefined;
-    if (session && session.goalId === binding.goalId && session.instance === binding.goalInstanceId
-      && session.agentId === (handoff ? handoff.source.agentId : binding.managedAgentId)) return session;
+    if (hostId || merged || down || coreDirectory?.readOnly) return;
+    const hint = sidebarReceiver(thread);
+    if (!hint) return;
+    const session = coreDirectory?.managedSessions?.get(hint.sessionId);
+    if (session && session.goalId === hint.goalId && session.instance === hint.instance
+      && session.agentId === hint.agentId) return session;
   };
 
-  /** Single-line quiet row: left status dot, single-line title, right status or time. */
+  /** Single-line quiet row: unified left SVG mode icon, single-line title, right status or time. */
   const runningHostThreads = new Set<string>();
+  const selectedSession: { current: { title: string; summary: string; mode: SidebarSessionMode; stateTone: SidebarSessionStateTone } | null } = { current: null };
   const row = (thread: Thread, rawTitle = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false) => {
     const title = sanitizeSidebarTitle(rawTitle, {
       goalTitle: thread.loopx?.goalTitle ?? thread.loopxInfo?.goalTitle ?? thread.external?.loopx?.goalTitle,
@@ -543,27 +678,42 @@ export function Sidebar({
     const hint = [agent && tags.has(agent.id) ? agent.label : null, thread.worktree ? t('sidebar.inWorktree', thread.worktree.branch) : null, thread.forkedFrom ? t('sidebar.fork') : null, thread.schedule ? t('sidebar.scheduleRun', thread.schedule.name) : null].filter(Boolean).join(' · ');
     // One quiet line per row in every view; the latest words show only while searching.
     const handoff = thread.loopx?.handoff;
-    const launch = thread.loopx?.managedLaunch;
-    const managed = handoff ? handoff.phase === 'completed' : launch?.confirmed === true && !!launch.sessionId;
-    const receiver = managed ? receiverFor(thread) : undefined;
-    const detail = query && !managed ? preview : null;
+    const receiver = receiverFor(thread);
     const back = snoozed(thread);
     const parentDone = Boolean(thread.doneAt) && !inDone;
     const loopRow = isLoopxRow(thread);
     const childList = loopRow ? (dispatchedChildren?.get(thread.id) ?? []) : [];
     const isWaiting = mark === 'waiting' || childList.some((c) => c.waiting);
-    const isRunning = !isWaiting && (thread.status === 'running' || !!receiver?.activeTurnId || runningHostThreads.has(thread.id) || childList.some((c) => c.status === 'running'));
-    const dotTone = isWaiting ? 'waiting' : mark === 'error' ? 'error' : isRunning ? 'running' : 'idle';
-    const auto = !offline && dotTone === 'idle' && receiver?.continueGoal === true && canContinue(receiver.goalId);
+    const isError = mark === 'error' || receiver?.status === 'failed' || receiver?.status === 'error';
+    const classification = classifySidebarSession(thread, {
+      receiver,
+      canContinue: receiver ? canContinue(receiver.goalId) : false,
+      offline: Boolean(offline),
+      isWaiting,
+      isError,
+      isRunning: thread.status === 'running' || runningHostThreads.has(thread.id) || childList.some(c => c.status === 'running'),
+    });
+    const managed = classification.managed;
+    const detail = query && !managed ? preview : null;
+    const desc = describeSidebarSession(classification, {
+      offline,
+      openOnLabel: on?.label && open ? t('sidebar.merged.openOn', on.label) : null,
+      hint: hint || null,
+    });
+    if (thread.id === selectedId) {
+      selectedSession.current = { title, summary: desc.summary, mode: classification.mode, stateTone: classification.stateTone };
+    }
     const rightMeta = offline ? (
       <span className="thread-status-tag is-muted">{offline}</span>
     ) : isWaiting ? (
       <span className="thread-status-tag is-waiting" title={mark === 'waiting' ? waitingLabel(thread) : t('sidebar.statusPendingShort')}>
         {t('sidebar.statusPendingShort')}
       </span>
-    ) : mark === 'error' ? (
+    ) : isError ? (
       <span className="thread-status-tag is-error">{t('sidebar.failed')}</span>
-    ) : isRunning ? (
+    ) : classification.handoffIncomplete ? (
+      <span className="thread-status-tag is-waiting">{t('loopx.handoff.incomplete')}</span>
+    ) : classification.stateTone === 'running' ? (
       <span className="thread-status-tag is-running">{t('sidebar.statusRunningShort')}</span>
     ) : back ? (
       <span className="thread-status-tag is-muted">{t('sidebar.snoozedNote', snoozeTimeLabel(back))}</span>
@@ -574,6 +724,9 @@ export function Sidebar({
     <div
       key={thread.id}
       data-thread-id={thread.id}
+      data-session-mode={classification.mode}
+      data-session-state={classification.stateTone}
+      data-binding-status={classification.bindingStatus}
       className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || isWaiting ? ' attention' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -581,24 +734,24 @@ export function Sidebar({
       }}
       {...longPress(thread)}
     >
-      <button className="thread-item" onClick={() => (open ? open() : onSelect(thread.id))} title={[on?.label && open ? t('sidebar.merged.openOn', on.label) : null, hint].filter(Boolean).join(' · ') || undefined}>
+      <button
+        className="thread-item"
+        onClick={() => (open ? open() : onSelect(thread.id))}
+        title={desc.tooltip}
+        data-tooltip={desc.tooltip}
+        aria-description={desc.tooltip}
+      >
         <span className="thread-text">
           <span className="thread-head">
-            {loopRow && (dotTone === 'running' || dotTone === 'waiting') ? (
-              <span className={`thread-row-loop is-${dotTone}`} aria-hidden="true"><LooMark size={10} /></span>
-            ) : auto ? (
-              <span className="thread-row-loop is-autocontinue" aria-hidden="true">∞</span>
-            ) : (
-              <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
-            )}
+            <SessionModeGlyph
+              mode={classification.mode}
+              stateTone={classification.stateTone}
+              bindingStatus={classification.bindingStatus}
+            />
             <span className="thread-title">{title}</span>
             {parentDone && <span className="thread-note parent-done">{t('sidebar.parentDone')}</span>}
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
-            {handoff || managed
-              ? <span className={auto ? 'thread-note is-autocontinue' : 'thread-note'}>
-                {t(auto ? 'loopx.original.autoContinue' : managed ? 'loopx.handoff.managed' : 'loopx.handoff.incomplete')}
-              </span>
-              : flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
+            {!handoff && !managed && flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
           </span>
           {detail && <span className="thread-preview">{detail}</span>}
         </span>
@@ -618,23 +771,33 @@ export function Sidebar({
     const session = thread.external!;
     const key = `${session.agent}:${session.sessionId}`;
     const busy = importingExternal === key;
-    const loopRow = isLoopxRow(thread);
-    const dotTone = busy ? 'running' : 'idle';
+    const classification = classifySidebarSession(thread, { isRunning: busy });
+    const desc = describeSidebarSession(classification, {
+      hint: t('sidebar.externalHint'),
+    });
     return (
-      <div key={thread.id} className="thread-row external">
+      <div
+        key={thread.id}
+        data-session-mode={classification.mode}
+        data-session-state={classification.stateTone}
+        data-binding-status={classification.bindingStatus}
+        className="thread-row external"
+      >
         <button
           className="thread-item"
           disabled={importingExternal !== null}
           onClick={() => onImportExternal?.(session)}
-          title={t('sidebar.externalHint')}
+          title={desc.tooltip}
+          data-tooltip={desc.tooltip}
+          aria-description={desc.tooltip}
         >
           <span className="thread-text">
             <span className="thread-head">
-              {loopRow && busy ? (
-                <span className="thread-row-loop is-running" aria-hidden="true"><LooMark size={10} /></span>
-              ) : (
-                <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
-              )}
+              <SessionModeGlyph
+                mode={classification.mode}
+                stateTone={classification.stateTone}
+                bindingStatus={classification.bindingStatus}
+              />
               <span className="thread-title">{thread.title}</span>
               {flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
             </span>
@@ -939,7 +1102,7 @@ export function Sidebar({
       </section>
     );
 
-  const directory = !merged && !down && !stewardActive
+  const directory = !merged && !down && !stewardPane
     && activeKindFilter !== 'ordinary' ? coreDirectory : undefined;
   const showGoalsEntry = Boolean(directory && !query && effectiveKind === 'main');
   const goalsEntryTotal = directory?.goals.length ?? 0;
@@ -1152,7 +1315,7 @@ export function Sidebar({
             {need && <span className="sidebar-ws-dot is-waiting" role="img" aria-label={t('sidebar.statusGroup.need')} />}
             {!need && !!running && <span className="sidebar-ws-dot is-running" role="img" aria-label={t('status.running')} />}
             {auto && <span className="loop-goal-autocontinue" role="img"
-              aria-label={t('loopx.original.autoContinueOn')} title={t('loopx.original.autoContinueOn')}>∞</span>}
+              aria-label={t('loopx.original.autoContinueOn')} title={t('loopx.original.autoContinueOn')}><IconSessionManaged size={13} /></span>}
             <span className="loop-goal-count">{group.items.length + sidebarOriginals.length}</span>
           </button>
           {!compact && directory && !group.hostId && !hostId && (
@@ -1196,7 +1359,9 @@ export function Sidebar({
               const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
               const waiting = state === 'delivered' || state === 'read';
               const isSelectedSubagent = Boolean(directory?.selectedSubagentId && directory.selectedSubagentId === entry.id);
-              const fallbackParentThreadId = target.kind === 'host_subagent' ? target.threadId : entry.parentThreadId ?? null;
+              const fallbackParentThreadId = target.kind === 'host_subagent'
+                ? (target.source === 'managed_session' ? null : target.threadId)
+                : entry.parentThreadId ?? null;
               const fallbackParentAction = fallbackParentThreadId && groupThreadById.has(fallbackParentThreadId)
                 ? () => onSelect(fallbackParentThreadId)
                 : parentOriginal && directory?.openOriginal
@@ -1240,19 +1405,43 @@ export function Sidebar({
             return <>
               {sidebarOriginals.map(row => {
                 const nestedChildren = (!query || byGoal) ? subagentsByOriginalSession.get(row.sessionId) : undefined;
-                const auto = !row.activeTurnId && row.continueGoal === true && canContinue(row.goalId);
-                const tone = row.activeTurnId ? ' is-live' : auto ? ' is-autocontinue' : '';
+                const classification = classifySidebarOriginal(row, { canContinue: canContinue(row.goalId) });
+                const label = formatManagedOriginalLabel(row, agents);
+                const metaHint = [row.agentId, row.executorId, row.modelId].filter(Boolean).join(' · ');
+                const desc = describeSidebarSession(classification, {
+                  hint: metaHint || null,
+                });
+                const isSelectedOriginal = directory?.selectedOriginal === row.sessionId;
+                if (isSelectedOriginal) {
+                  selectedSession.current = { title: label, summary: desc.summary, mode: classification.mode, stateTone: classification.stateTone };
+                }
+                const updatedText = row.updatedAt ? compactRowTime(row.updatedAt) : '';
                 return <Fragment key={row.sessionId}>
                   <button type="button" className="loop-goal-dispatch-row"
                     data-testid="sidebar-original-row"
                     data-agent-id={row.agentId}
-                    aria-current={directory?.selectedOriginal === row.sessionId ? 'page' : undefined}
-                    title={[row.agentId, row.executorId, row.modelId].filter(Boolean).join(' · ')}
+                    data-session-mode={classification.mode}
+                    data-session-state={classification.stateTone}
+                    data-binding-status={classification.bindingStatus}
+                    aria-current={isSelectedOriginal ? 'page' : undefined}
+                    title={desc.tooltip}
+                    data-tooltip={desc.tooltip}
+                    aria-description={desc.tooltip}
                     onClick={() => directory?.openOriginal?.(row)}>
-                    <span className={`wb-managed-chip${tone}`} aria-hidden="true">∞</span>
-                    <span className="wb-dispatch-name">{formatManagedOriginalLabel(row, agents)}</span>
-                    <span className={`wb-dispatch-state${tone}`}>
-                      {t(row.activeTurnId ? 'status.running' : auto ? 'loopx.original.autoContinue' : 'loopx.handoff.managed')}
+                    <SessionModeGlyph
+                      mode={classification.mode}
+                      stateTone={classification.stateTone}
+                      bindingStatus={classification.bindingStatus}
+                    />
+                    <span className="wb-dispatch-name">{label}</span>
+                    <span className="thread-right-meta">
+                      {classification.stateTone === 'error' ? (
+                        <span className="thread-status-tag is-error">{t('sidebar.failed')}</span>
+                      ) : classification.stateTone === 'running' ? (
+                        <span className="thread-status-tag is-running">{t('sidebar.statusRunningShort')}</span>
+                      ) : updatedText ? (
+                        <time className="thread-time" dateTime={row.updatedAt ?? undefined}>{updatedText}</time>
+                      ) : null}
                     </span>
                   </button>
                   {nestedChildren && nestedChildren.length > 0 && (
@@ -1313,6 +1502,13 @@ export function Sidebar({
   );
   const goalSections = (
     <>
+      {directory?.managedSubagentsNotice ? (
+        <ManagedSubagentsNotice
+          status={directory.managedSubagentsNotice.status}
+          exhausted={directory.managedSubagentsNotice.exhausted}
+          onRetry={directory.managedSubagentsNotice.onRetry}
+        />
+      ) : null}
       {activeGoalGroups.map(renderGoalSection)}
       {stoppedGoalFold}
     </>
@@ -1468,11 +1664,16 @@ export function Sidebar({
   ];
   const { shown: pagesShown, hidden: pagesHidden } = navOverflow(pages);
 
+  const searchTitle = stewardPane
+    ? t('sidebar.stewardNav.searchPlaceholder')
+    : onSearch
+      ? t('sidebar.searchAll')
+      : t('sidebar.search');
   const searchInput = (
     <input
       type="search"
       className="sidebar-search"
-      placeholder={onSearch ? t('sidebar.searchAll') : t('sidebar.search')}
+      placeholder={searchTitle}
       value={search}
       onChange={(e) => setSearch(e.target.value)}
       aria-label={t('sidebar.search')}
@@ -1489,6 +1690,32 @@ export function Sidebar({
     </button>
   );
 
+  const stewardModel =
+    stewardMode && steward
+      ? buildStewardSidebarModel({
+          goals: steward.goals,
+          boardModel: steward.boardModel,
+          attention: steward.attention,
+          ledger: steward.ledger,
+          bridgeSnap: steward.bridgeSnap,
+          surfaceLoading: steward.surfaceLoading,
+          surfaceLoaded: steward.surfaceLoaded,
+          surfaceError: steward.surfaceError,
+          coreFailure: steward.coreFailure,
+          corePending: steward.corePending,
+          query,
+          dispatchFilter: stewardDispatchFilter,
+          activeGoalId: steward.activeGoalId ?? null,
+          activeNeedId: steward.activeNeedId ?? null,
+          activeDispatchId: steward.activeDispatchId ?? null,
+          goalsExpanded: stewardGoalsExpanded,
+        })
+      : null;
+  const showStewardFooter = Boolean(stewardMode && stewardModel && steward);
+  const stewardTabWaiting = steward
+    ? steward.boardModel.counts.needsYouCount > 0
+      || (Boolean(steward.surfaceLoading && !steward.surfaceLoaded) && needsYouGoals.size > 0)
+    : needsYouGoals.size > 0;
   const brandLoopState: LoopCycleState = (() => {
     const all = merged ? merged.flatMap((m) => m.threads) : threads;
     for (const th of all) {
@@ -1523,7 +1750,7 @@ export function Sidebar({
             <span className="sidebar-top-actions">
               {/* The bell switches the list between the time order (the default) and the folders,
                   and its dot says something waits on the person. The same bell in both orders. */}
-              {!down && !byGoal && (
+              {!down && !byGoal && !stewardMode && (
                 <button
                   type="button"
                   className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
@@ -1541,7 +1768,7 @@ export function Sidebar({
                   {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
                 </button>
               )}
-              <button className="round-btn" aria-label={t('sidebar.search')} title={onSearch ? t('sidebar.searchAll') : t('sidebar.search')} onClick={() => setSearching(true)}>
+              <button className="round-btn" aria-label={t('sidebar.search')} title={searchTitle} onClick={() => setSearching(true)}>
                 <IconSearch size={compact ? 19 : 15} />
               </button>
               {!down && (
@@ -1626,7 +1853,7 @@ export function Sidebar({
                   title={t('sidebar.steward')}
                   onClick={onOpenSteward}
                 >
-                  {needsYouGoals && needsYouGoals.size > 0 && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
+                  {stewardTabWaiting && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
                   <span>{t('sidebar.modeSteward')}</span>
                 </button>
               )}
@@ -1639,7 +1866,7 @@ export function Sidebar({
                   data-testid="sidebar-goals-entry"
                   aria-current={goalsEntryActive ? 'page' : undefined}
                   aria-label={
-                    directory.pending && goalsEntryTotal === 0
+                    directory.pending
                       ? t('loopx.goalsPage.entryAriaLoading')
                       : directory.failure && goalsEntryTotal === 0
                         ? t('loopx.goalsPage.entryAriaFailed')
@@ -1809,6 +2036,23 @@ export function Sidebar({
             )}
           </div>
         )}
+        {stewardMode && stewardModel && steward ? (
+          <StewardSidebar
+            model={stewardModel}
+            dispatchFilter={stewardDispatchFilter}
+            onDispatchFilterChange={setStewardDispatchFilter}
+            goalsExpanded={stewardGoalsExpanded}
+            onToggleGoalsExpanded={() => setStewardGoalsExpanded((prev) => !prev)}
+            onOpenGlobalSteward={steward.onOpenGlobalSteward}
+            onOpenGoalSteward={steward.onOpenGoalSteward}
+            onSelectNeed={steward.onSelectNeed}
+            onSelectDispatch={steward.onSelectDispatch}
+            onOpenReviewLane={steward.onOpenReviewLane}
+            onRetryCore={steward.onRetryCore}
+            onRetrySurface={steward.onRetrySurface}
+          />
+        ) : (
+        <>
         {searchedCoreGoals.length > 0 && directory && (
           <nav aria-label={t('loopx.goalsPage.title')} className="thread-groups">
             <div className="group-label">{t('loopx.goalsPage.title')}</div>
@@ -1888,26 +2132,114 @@ export function Sidebar({
             )}
           </section>
         )}
+        </>
+        )}
       </div>
 
-      <div className="sidebar-float">
+      <div className={`sidebar-float${showStewardFooter ? ' has-steward-footer' : ''}`}>
+        {showStewardFooter && stewardModel && steward && (
+          <StewardSidebarFooter
+            model={stewardModel}
+            onOpenMonitors={steward.onOpenMonitors}
+            onOpenLarkBridge={steward.onOpenLarkBridge}
+            onPeekTarget={steward.onPeekTarget}
+          />
+        )}
         {/* Standing business that must not scroll away with the sessions: the login-link notice.
             It sits above the buttons, on the float's own fade. */}
         {footerNotice}
-        <div className="sidebar-float-row">
-          <button
-            type="button"
-            className="round-btn sidebar-foot-btn"
-            data-testid="sidebar-settings-btn"
-            aria-label={t('sidebar.settings')}
-            title={t('sidebar.settings')}
-            onClick={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              onOpenSettings(rect.left, rect.top - 8);
-            }}
+        {legendOpen && (
+          <div
+            ref={legendRef}
+            className="sidebar-legend-popover"
+            data-testid="sidebar-legend-popover"
+            role="dialog"
+            aria-labelledby={legendTitleId}
           >
-            <IconSettings size={compact ? 19 : 16} />
-          </button>
+            <div className="sidebar-legend-head">
+              <strong id={legendTitleId}>{t('sidebar.sessionLegend.title')}</strong>
+              <button
+                type="button"
+                className="sidebar-legend-close"
+                aria-label={t('common.close')}
+                onClick={() => { setLegendOpen(false); legendBtnRef.current?.focus(); }}
+              >
+                <IconClose size={13} />
+              </button>
+            </div>
+            {selectedSession.current && (
+              <div className="sidebar-legend-selected" data-testid="sidebar-legend-selected">
+                <span className="sidebar-legend-section">{t('sidebar.sessionLegend.selectedLabel')}</span>
+                <div className="sidebar-legend-row">
+                  <SessionModeGlyph mode={selectedSession.current.mode} stateTone={selectedSession.current.stateTone} />
+                  <span className="sidebar-legend-selected-text">
+                    <strong>{selectedSession.current.title}</strong>
+                    <span>{selectedSession.current.summary}</span>
+                  </span>
+                </div>
+              </div>
+            )}
+            <div className="sidebar-legend-group">
+              <span className="sidebar-legend-section">{t('sidebar.sessionLegend.modes')}</span>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="managed" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.managedDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="attached" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.attachedDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="ordinary" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.ordinaryDesc')}</span>
+              </div>
+            </div>
+            <div className="sidebar-legend-group">
+              <span className="sidebar-legend-section">{t('sidebar.sessionLegend.states')}</span>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="ordinary" stateTone="running" />
+                <span>{t('sidebar.sessionLegend.runningDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="managed" stateTone="autocontinue" />
+                <span>{t('sidebar.sessionLegend.autoDesc')}</span>
+              </div>
+              <div className="sidebar-legend-row">
+                <SessionModeGlyph mode="ordinary" stateTone="idle" />
+                <span>{t('sidebar.sessionLegend.idleDesc')}</span>
+              </div>
+            </div>
+          </div>
+        )}
+        <div className="sidebar-float-row">
+          <span className="sidebar-float-leading">
+            <button
+              type="button"
+              className="round-btn sidebar-foot-btn"
+              data-testid="sidebar-settings-btn"
+              aria-label={t('sidebar.settings')}
+              title={t('sidebar.settings')}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                onOpenSettings(rect.left, rect.top - 8);
+              }}
+            >
+              <IconSettings size={compact ? 19 : 16} />
+            </button>
+            <button
+              ref={legendBtnRef}
+              type="button"
+              className={`round-btn sidebar-foot-btn${legendOpen ? ' on' : ''}`}
+              data-testid="sidebar-legend-btn"
+              aria-label={t('sidebar.sessionLegend.button')}
+              title={t('sidebar.sessionLegend.button')}
+              aria-haspopup="dialog"
+              aria-expanded={legendOpen}
+              onClick={() => setLegendOpen((open) => !open)}
+            >
+              <IconInfo size={compact ? 18 : 15} />
+            </button>
+          </span>
           {(() => {
             const extraNavItems = [
               ...(onOpenSteward ? [{ id: 'steward', label: t('sidebar.steward'), icon: IconSparkle, onSelect: onOpenSteward }] : []),

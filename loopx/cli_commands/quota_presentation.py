@@ -150,7 +150,6 @@ def project_scheduler_observation(payload: Mapping[str, object]) -> dict[str, ob
                 "repair",
                 "missing_receipts",
                 "admissions_without_progress",
-                "admission_limit",
             ),
         ),
     ):

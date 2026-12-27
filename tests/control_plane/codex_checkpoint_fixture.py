@@ -376,7 +376,7 @@ def real_native_source(root, binary, workspace, *, close_source=False, response_
 
 @contextmanager
 def _native_source(root, binary, workspace, base_url, calls, close_source, sandbox):
-    from loopx.control_plane.turn_driver.codex_stdio import (
+    from loopx.extensions.codex_stdio import (
         NativeGoalProtocolError, StdioNativeGoalTransport,
     )
     home = root / "home"

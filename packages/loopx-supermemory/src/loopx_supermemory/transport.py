@@ -1,8 +1,9 @@
-"""Recall transport for Supermemory (stdlib HTTP + deterministic offline fixture client).
+"""Recall transport for Supermemory v5 (stdlib HTTP + deterministic offline fixture client).
 
 Enforces:
-- Strict namespace isolation (never returns records from another container tag).
-- Immediate suppression of retired/tombstoned advice.
+- Supermemory v5 single-namespace route isolation (``POST /ns/{namespace}/search`` with
+  ``^[a-zA-Z0-9_:-]{1,100}$`` validation and zero legacy ``containerTag`` body fields).
+- Immediate suppression of forgotten/non-latest (``isLatest=False``), retired, or superseded advice.
 - Exact ``turn_memory_provider_v1`` projection shape (``source_ref`` + ``text`` only).
 - Hard caps: <= 5 items, serialized JSON <= 4096 UTF-8 bytes, and token budget on every item
   including the first.
@@ -12,13 +13,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from .config import PROTOCOL_MAX_ITEMS, Profile
+from .config import PROTOCOL_MAX_ITEMS, V5_NAMESPACE_RE, Profile
 
 PROTOCOL_MAX_ITEMS_BYTES = 4096
 
@@ -151,8 +153,88 @@ class SyntheticSupermemoryClient:
         )
 
 
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _parse_v5_result_row(row: Any, expected_namespace: str) -> MemoryRecord | None:
+    """Validate one Supermemory v5 search result row, failing closed on malformed/legacy rows."""
+    if not isinstance(row, dict):
+        raise ValueError("invalid_search_response: result row must be a JSON object")
+    row_id = row.get("id")
+    if not isinstance(row_id, str) or not row_id.strip():
+        raise ValueError("invalid_search_response: v5 result row missing non-empty id")
+    meta = row.get("metadata")
+    if not isinstance(meta, dict):
+        raise ValueError("invalid_search_response: v5 result row metadata must be an object")
+    sim = row.get("similarity")
+    if not _is_finite_number(sim) or not (0.0 <= float(sim) <= 1.0):
+        raise ValueError("invalid_search_response: v5 similarity must be a finite number in [0, 1]")
+    is_latest = row.get("isLatest")
+    if not isinstance(is_latest, bool):
+        raise ValueError("invalid_search_response: v5 isLatest must be a boolean")
+    is_inference = row.get("isInference")
+    if not isinstance(is_inference, bool):
+        raise ValueError("invalid_search_response: v5 isInference must be a boolean")
+    sys_obj = row.get("system")
+    if not isinstance(sys_obj, dict) or not isinstance(sys_obj.get("updatedAt"), str) or not sys_obj["updatedAt"].strip():
+        raise ValueError("invalid_search_response: v5 system.updatedAt must be a non-empty string")
+
+    # Defense-in-depth scope verification if explicit namespace/containerTag metadata is present.
+    for candidate_tag in (
+        row.get("namespace"),
+        meta.get("namespace"),
+        row.get("containerTag"),
+        meta.get("containerTag"),
+    ):
+        if candidate_tag is None:
+            continue
+        if not isinstance(candidate_tag, str) or not candidate_tag.strip():
+            raise ValueError("invalid_search_response: malformed scope tag in result row")
+        if candidate_tag != expected_namespace:
+            return None
+
+    mem_val = row.get("memory")
+    chk_val = row.get("chunk")
+    if mem_val is not None and not isinstance(mem_val, str):
+        raise ValueError("invalid_search_response: v5 memory field must be a string")
+    if chk_val is not None and not isinstance(chk_val, str):
+        raise ValueError("invalid_search_response: v5 chunk field must be a string")
+    if mem_val is None and chk_val is None:
+        raise ValueError("invalid_search_response: v5 result row must carry memory or chunk")
+    text = mem_val if (isinstance(mem_val, str) and mem_val.strip()) else (chk_val or "")
+    if not text.strip():
+        return None
+
+    raw_retired = meta.get("retired")
+    if raw_retired is not None and not isinstance(raw_retired, bool):
+        raise ValueError("invalid_search_response: metadata.retired must be a boolean")
+    raw_superseded = meta.get("superseded_by")
+    if raw_superseded is not None and not isinstance(raw_superseded, str):
+        raise ValueError("invalid_search_response: metadata.superseded_by must be a string")
+    superseded_by = raw_superseded.strip() or None if isinstance(raw_superseded, str) else None
+    raw_revision = meta.get("revision")
+    if raw_revision is None:
+        revision = 1
+    elif isinstance(raw_revision, int) and not isinstance(raw_revision, bool) and raw_revision >= 1:
+        revision = raw_revision
+    else:
+        raise ValueError("invalid_search_response: metadata.revision must be a positive integer")
+
+    return MemoryRecord(
+        memory_id=row_id,
+        namespace=expected_namespace,
+        text=text,
+        score=float(sim),
+        surface=meta.get("surface") if isinstance(meta.get("surface"), str) else None,
+        retired=(not is_latest) or (raw_retired is True),
+        superseded_by=superseded_by,
+        revision=revision,
+    )
+
+
 class SupermemoryClient:
-    """Minimal stdlib HTTP client for Supermemory search (recall-only Phase 1)."""
+    """Minimal stdlib HTTP client for Supermemory v5 search (recall-only Phase 1)."""
 
     def __init__(self, profile: Profile, *, deadline: float) -> None:
         self._profile = profile
@@ -165,19 +247,24 @@ class SupermemoryClient:
         return rem
 
     def recall(self, query: str) -> list[dict[str, Any]]:
+        if not V5_NAMESPACE_RE.fullmatch(self._profile.namespace):
+            raise ValueError("invalid supermemory v5 namespace")
+        if not isinstance(query, str) or not query.strip():
+            return []
         # Safe degradation: return empty when endpoint or credentials are unconfigured.
         if not self._profile.endpoint:
             return []
         api_key = self._profile.api_key()
         if not api_key:
             return []
-        url = self._profile.endpoint.rstrip("/") + "/v3/search"
+        url = f"{self._profile.endpoint.rstrip('/')}/ns/{self._profile.namespace}/search"
         body = json.dumps(
             {
-                "q": query,
-                "containerTag": self._profile.namespace,
+                "query": query,
+                "searchMode": "hybrid",
                 "limit": min(self._profile.max_items, PROTOCOL_MAX_ITEMS),
-            }
+            },
+            ensure_ascii=False,
         ).encode("utf-8")
         req = urllib.request.Request(
             url,
@@ -200,52 +287,14 @@ class SupermemoryClient:
         raw_results = payload.get("results")
         if not isinstance(raw_results, list):
             raise ValueError("invalid_search_response: results must be a list")
+        search_time = payload.get("searchTime")
+        if "searchTime" not in payload or not _is_finite_number(search_time) or float(search_time) < 0.0:
+            raise ValueError("invalid_search_response: searchTime must be a finite non-negative number")
         parsed: list[MemoryRecord] = []
-        untagged_rows = 0
-        for idx, row in enumerate(raw_results):
-            if not isinstance(row, dict):
-                continue
-            meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-            tag = row.get("containerTag")
-            if tag is None:
-                tag = meta.get("containerTag")
-            if not isinstance(tag, str) or not tag.strip():
-                # Track untagged rows so unsupported backends fail closed instead of
-                # silently masquerading as a genuine empty recall.
-                untagged_rows += 1
-                continue
-            # Reject any row whose echoed containerTag belongs to another scope.
-            if tag != self._profile.namespace:
-                continue
-            text = row.get("content") or row.get("text")
-            if not text and isinstance(row.get("chunks"), list):
-                chunk_texts = [
-                    str(ch.get("content"))
-                    for ch in row["chunks"]
-                    if isinstance(ch, dict) and isinstance(ch.get("content"), str) and ch.get("content").strip()
-                ]
-                text = "\n".join(chunk_texts)
-            if not isinstance(text, str):
-                continue
-            memory_id = str(row.get("id") or row.get("documentId") or f"sm-{idx}")
-            parsed.append(
-                MemoryRecord(
-                    memory_id=memory_id,
-                    namespace=tag,
-                    text=text,
-                    score=float(row.get("score") or 0.0),
-                    surface=meta.get("surface") if isinstance(meta.get("surface"), str) else None,
-                    retired=meta.get("retired") is True,
-                    superseded_by=(
-                        meta.get("superseded_by")
-                        if isinstance(meta.get("superseded_by"), str)
-                        else None
-                    ),
-                    revision=int(meta.get("revision") or 1),
-                )
-            )
-        if raw_results and untagged_rows == len([r for r in raw_results if isinstance(r, dict)]):
-            raise ValueError("unverified_scope_response: backend results omitted containerTag")
+        for row in raw_results:
+            rec = _parse_v5_result_row(row, self._profile.namespace)
+            if rec is not None:
+                parsed.append(rec)
         return filter_and_bound_records(
             parsed,
             expected_namespace=self._profile.namespace,

@@ -7,10 +7,11 @@ import {
   classifyPrReviewRiskLane,
   headBindingExplicitlyBindsCurrentHead,
   isCommentedRequestChangesObjection,
+  parseReviewEscalationMarker,
   planPrReviewApprovalCloseout,
   selectPrReviewConclusion,
 } from "../../loopx/control_plane/capabilities/pr_review_approval_closeout.ts";
-import {observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {observeStewardSignalMonitor} from "../../loopx/control_plane/collaboration/steward_signal_monitor.ts";
 
 const HEAD = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -1289,4 +1290,55 @@ test("anti-entropy checklist is opt-in slow_lane only and default output stays u
     (slowBySize.anti_entropy_review_checklist as unknown[]).length,
     4,
   );
+});
+
+test("shared-queue risk-lane invariants: overlap-only stays fast_lane with observation scope, while redlines and verified escalations route to slow_lane", () => {
+  const base = {
+    changed_files: 3,
+    additions: 197,
+    deletions: 84,
+    paths: [
+      "loopx/control_plane/verify_tree/drift_guard.ts",
+      "loopx/control_plane/verify_tree/domain_pack_validate_cli.ts",
+      "tests/control_plane/test_verify_tree_release_invariants.py",
+    ],
+    escalation_texts: ["Deterministic drift guard and domain pack CLI validation."],
+  };
+  const single = classifyPrReviewRiskLane({...base, in_flight_overlaps: [], overlap_observation_status: "unobserved_target_query"});
+  const partial = classifyPrReviewRiskLane({...base, in_flight_overlaps: [{number: 11982}], overlap_observation_status: "incomplete_queue"});
+  const full = classifyPrReviewRiskLane({...base, in_flight_overlaps: [{number: 10803}, {number: 11982}], overlap_observation_status: "observed", anti_entropy_review: true});
+  for (const row of [single, partial, full]) {
+    assert.equal(row.risk_lane, "fast_lane");
+    assert.equal(row.fast_lane_eligible, true);
+    assert.equal(row.escalation_target, "cross_seat_fast_lane");
+    assert.deepEqual(row.reasons, []);
+    assert.equal("anti_entropy_review_checklist" in row, false);
+  }
+  assert.deepEqual([single.overlap_observation_status, single.advisory_reasons], ["unobserved_target_query", []]);
+  assert.deepEqual([partial.overlap_observation_status, partial.advisory_reasons], ["incomplete_queue", ["in_flight_module_collision"]]);
+  assert.deepEqual([full.overlap_observation_status, full.advisory_reasons], ["observed", ["in_flight_module_collision"]]);
+
+  const slowCases: Array<[string, Record<string, unknown>, string, "gpt" | "maintainer"]> = [
+    ["files>10", {...base, changed_files: 11}, "exceeds_fast_lane_file_limit", "gpt"],
+    ["net>500", {...base, additions: 585, deletions: 84}, "exceeds_fast_lane_net_additions", "gpt"],
+    ["del>300", {...base, additions: 400, deletions: 301}, "exceeds_fast_lane_deletions", "gpt"],
+    ["redline", {...base, paths: ["loopx/control_plane/scheduler/pump.ts"]}, "touches_redline_surface", "gpt"],
+    ["rename_redline", {...base, paths: ["docs/note.md"], previous_paths: ["loopx/control_plane/permission_policy.ts"]}, "touches_redline_surface", "gpt"],
+    ["bloat", {changed_files: 4, additions: 1600, deletions: 20, paths: ["packages/demo/index.ts"]}, "architecture_bloat_pure_additive", "gpt"],
+    ["esc_gpt", {...base, in_flight_overlaps: [{number: 11982}], escalation_texts: ["- **Review-Escalation**: gpt（核心配额路径转交复核）"]}, "explicit_review_escalation_gpt", "gpt"],
+    ["esc_maint", {...base, escalation_texts: ["Review-Escalation: maintainer"]}, "explicit_review_escalation_maintainer", "maintainer"],
+  ];
+  for (const [name, input, reason, target] of slowCases) {
+    const out = classifyPrReviewRiskLane(input);
+    assert.equal(out.risk_lane, "slow_lane", name);
+    assert.equal(out.escalation_target, target, name);
+    assert.ok((out.reasons as string[]).includes(reason), name);
+  }
+  assert.equal(parseReviewEscalationMarker([
+    "> Review-Escalation: gpt",
+    "```markdown\nReview-Escalation: maintainer\n```",
+    "~~~text\nReview-Escalation: gpt\n~~~",
+    "Template: `Review-Escalation: gpt`",
+  ]), null);
+  assert.equal(parseReviewEscalationMarker(["> Review-Escalation: maintainer\nReview-Escalation: gpt"]), "gpt");
 });

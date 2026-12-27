@@ -20,9 +20,11 @@ if TYPE_CHECKING:
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
-CHAT_IMAGE_MAX_COUNT = 4
-CHAT_IMAGE_MAX_BYTES = 5 * 1024 * 1024
-CHAT_IMAGE_MAX_TOTAL_BYTES = 12 * 1024 * 1024
+CHAT_IMAGE_MAX_COUNT = 20
+CHAT_IMAGE_MAX_MB = 5
+CHAT_IMAGE_MAX_TOTAL_MB = 40
+CHAT_IMAGE_MAX_BYTES = CHAT_IMAGE_MAX_MB * 1024 * 1024
+CHAT_IMAGE_MAX_TOTAL_BYTES = CHAT_IMAGE_MAX_TOTAL_MB * 1024 * 1024
 # Images travel as base64 inside the JSON turn request. Keep the existing
 # non-image envelope budget; only this transport receives the image allowance.
 CHAT_JSON_MAX_BYTES = 64_000
@@ -197,13 +199,13 @@ def normalize_chat_image_attachments(value: Any) -> list[dict[str, Any]]:
             raise ValueError("unsupported image attachment type")
         encoded = match.group(2)
         if len(encoded) > ((CHAT_IMAGE_MAX_BYTES + 2) // 3) * 4 + 4:
-            raise ValueError("image attachment exceeds the 5MB limit")
+            raise ValueError(f"image attachment exceeds the {CHAT_IMAGE_MAX_MB}MB limit")
         try:
             decoded_size = len(base64.b64decode(encoded, validate=True))
         except (binascii.Error, ValueError) as exc:
             raise ValueError("image attachment contains invalid base64 data") from exc
         if decoded_size > CHAT_IMAGE_MAX_BYTES:
-            raise ValueError("image attachment exceeds the 5MB limit")
+            raise ValueError(f"image attachment exceeds the {CHAT_IMAGE_MAX_MB}MB limit")
         declared_size = raw.get("size")
         if declared_size is not None and (
             type(declared_size) is not int or declared_size != decoded_size
@@ -211,7 +213,7 @@ def normalize_chat_image_attachments(value: Any) -> list[dict[str, Any]]:
             raise ValueError("image attachment size does not match its data")
         total_bytes += decoded_size
         if total_bytes > CHAT_IMAGE_MAX_TOTAL_BYTES:
-            raise ValueError("image attachments exceed the 12MB total limit")
+            raise ValueError(f"image attachments exceed the {CHAT_IMAGE_MAX_TOTAL_MB}MB total limit")
         normalized.append(
             {
                 "data_url": data_url,
@@ -257,7 +259,7 @@ def normalize_chat_attachments(value: Any) -> list[dict[str, Any]]:
     if not value or not isinstance(value, list):
         return normalize_chat_image_attachments(value)
     if len(value) > CHAT_IMAGE_MAX_COUNT:
-        raise ValueError("at most 4 attachments are allowed")
+        raise ValueError(f"at most {CHAT_IMAGE_MAX_COUNT} attachments are allowed")
     images = normalize_chat_image_attachments([
         row for row in value if not isinstance(row, dict) or row.get("mime_type") not in CHAT_TEXT_TYPES
     ])

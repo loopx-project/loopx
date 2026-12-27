@@ -62,6 +62,7 @@ def register_todo_command(
             "update",
             "complete",
             "supersede",
+            "supervise",
             "archive-completed",
             "plan",
             "plan-batch",

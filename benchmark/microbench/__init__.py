@@ -6,6 +6,7 @@ suites. Long-horizon experiments remain separate.
 
 from __future__ import annotations
 
+from .m4_live_replay import run_m4_live_pilot
 from .m4_session_retrieval import (
     M4_SCENARIO_IDS,
     M4A_SCENARIO_ID,
@@ -59,6 +60,7 @@ __all__ = [
     "run_m1_deterministic_arm",
     "run_m2_deterministic_arm",
     "run_m3_deterministic_arm",
+    "run_m4_live_pilot",
     "run_m4_tier0_gate",
     "run_tier0_differential",
     "run_tier1_dual_model_suite",
