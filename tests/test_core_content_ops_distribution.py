@@ -1,7 +1,6 @@
 """Content Operations & Value Connectors wheel ownership and installed Core journeys."""
 from __future__ import annotations
 
-import ast
 import importlib.util
 import json
 import os
@@ -16,26 +15,15 @@ from loopx.capabilities.content_ops.catalog_entry import (
     CONTENT_OPS_RESOURCES,
     VALUE_CONNECTORS_DOCS,
 )
-from tests.test_core_distribution import _environment, _run, core_python as core_python
+from tests.test_core_distribution import _environment, _prepare_module, _run, core_python as core_python
 
 DISTRIBUTION = "loopx-capability-content-ops"
 CONTENT_OPS_ENABLED = os.environ.get("LOOPX_CONTENT_OPS_TEST_ENABLED") == "1"
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
-def _load_prepare():
-    spec = importlib.util.spec_from_file_location(
-        "loopx_core_prepare_content_ops_test",
-        REPOSITORY / "packages/loopx-core/prepare.py",
-    )
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def test_core_and_content_ops_bidirectional_staging_ownership(tmp_path):
-    prepare = _load_prepare()
+    prepare = _prepare_module()
     tracked = prepare._tracked_loopx_sources(REPOSITORY)
     content_ops_sources = {
         path.as_posix()
@@ -64,73 +52,6 @@ def test_core_and_content_ops_bidirectional_staging_ownership(tmp_path):
         assert retained in core_files and retained not in ops_files
     for moved in content_ops_sources:
         assert moved in ops_files and moved not in core_files
-
-
-def _scan_unconditional_imports(staged: Path, target_modules: set[str]) -> list[str]:
-    def _imported(node, mod_parts):
-        if isinstance(node, ast.Import):
-            return [a.name for a in node.names]
-        if isinstance(node, ast.ImportFrom):
-            base = mod_parts[:-node.level] if node.level else []
-            mod = ".".join([*base, *([node.module] if node.module else [])])
-            return [mod, *(f"{mod}.{a.name}" for a in node.names if mod)]
-        return []
-
-    def _is_guarded_module_not_found(stmt: ast.Try) -> bool:
-        for handler in stmt.handlers:
-            if handler.type is None:
-                return True
-            names = ast.unparse(handler.type)
-            if "ModuleNotFoundError" in names or "ImportError" in names:
-                return True
-        return False
-
-    def _scan(stmts, mod_parts, offenders, rel):
-        for stmt in stmts:
-            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                for target in _imported(stmt, mod_parts):
-                    if target in target_modules or any(target.startswith(m + ".") for m in target_modules):
-                        offenders.append(f"{rel}:{stmt.lineno}->{target}")
-            elif isinstance(stmt, ast.ClassDef):
-                _scan(stmt.body, mod_parts, offenders, rel)
-            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.While)):
-                if isinstance(stmt, ast.If) and ast.unparse(stmt.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
-                    continue
-                _scan(stmt.body, mod_parts, offenders, rel)
-                if not isinstance(stmt, (ast.With, ast.AsyncWith)):
-                    _scan(stmt.orelse, mod_parts, offenders, rel)
-            elif isinstance(stmt, ast.Try):
-                if not _is_guarded_module_not_found(stmt):
-                    _scan(stmt.body, mod_parts, offenders, rel)
-                _scan(stmt.orelse, mod_parts, offenders, rel)
-                _scan(stmt.finalbody, mod_parts, offenders, rel)
-                for handler in stmt.handlers:
-                    _scan(handler.body, mod_parts, offenders, rel)
-
-    offenders: list[str] = []
-    for py_file in (staged / "loopx").rglob("*.py"):
-        rel = py_file.relative_to(staged).as_posix()
-        parts = list(py_file.relative_to(staged).with_suffix("").parts)
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
-        _scan(tree.body, parts, offenders, rel)
-    return offenders
-
-
-def test_core_and_workspace_staging_have_zero_unconditional_content_ops_imports(tmp_path):
-    prepare = _load_prepare()
-    target_modules = set(CONTENT_OPS_MODULES)
-    core_staged = prepare.prepare_core_source(tmp_path / "core", repository=REPOSITORY)
-    assert _scan_unconditional_imports(core_staged, target_modules) == []
-    # Scan tracked Workspace Python files directly so this check runs without a built chat bundle.
-    workspace_root = tmp_path / "workspace"
-    for rel in prepare._tracked_loopx_sources(REPOSITORY):
-        if rel.suffix == ".py" and prepare._workspace_source(rel):
-            dst = workspace_root / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes((REPOSITORY / rel).read_bytes())
-    assert _scan_unconditional_imports(workspace_root, target_modules) == []
 
 
 def test_installed_core_content_ops_availability(core_python, tmp_path):

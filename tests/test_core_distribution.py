@@ -146,8 +146,6 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
 
 
 def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
-    import ast
-
     prepare = _prepare_module()
     staged = prepare.prepare_core_source(tmp_path / "source")
     optional_sources = set().union(*prepare._optional_capability_sources(
@@ -159,6 +157,21 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
         return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
     optional_modules = {_mod_name(p) for p in optional_sources if p.suffix == ".py"}
+
+    _assert_import_isolation(staged, optional_modules)
+    # Check Workspace sources without building the browser bundle.
+    from loopx.capabilities.content_ops.catalog_entry import CONTENT_OPS_MODULES
+
+    workspace = tmp_path / "workspace"
+    for rel in prepare._tracked_loopx_sources(REPOSITORY):
+        if rel.suffix == ".py" and prepare._workspace_source(rel):
+            (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPOSITORY / rel, workspace / rel)
+    _assert_import_isolation(workspace, set(CONTENT_OPS_MODULES))
+
+
+def _assert_import_isolation(staged: Path, optional_modules: set[str]) -> None:
+    import ast
 
     def _imported_targets(node: ast.AST, mod_parts: list[str]) -> list[str]:
         if isinstance(node, ast.Import):
@@ -173,7 +186,7 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
         for stmt in stmts:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 for target in _imported_targets(stmt, mod_parts):
-                    if target in optional_modules:
+                    if target in optional_modules or target.startswith(prefixes):
                         offenders.append(f"{rel}:{stmt.lineno}->{target}")
             elif isinstance(stmt, ast.ClassDef):
                 _scan(stmt.body, mod_parts, offenders, rel)
@@ -184,19 +197,20 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
                 if not isinstance(stmt, (ast.With, ast.AsyncWith)):
                     _scan(stmt.orelse, mod_parts, offenders, rel)
             elif isinstance(stmt, ast.Try):
-                handlers = [ast.unparse(h.type) if h.type else "" for h in stmt.handlers]
-                if any("ModuleNotFoundError" in h or "ImportError" in h for h in handlers):
-                    continue
-                _scan(stmt.body, mod_parts, offenders, rel)
+                if not any(h.type and ast.unparse(h.type) in {"ModuleNotFoundError", "ImportError"}
+                           for h in stmt.handlers):
+                    _scan(stmt.body, mod_parts, offenders, rel)
+                for handler in stmt.handlers:
+                    _scan(handler.body, mod_parts, offenders, rel)
                 _scan(stmt.orelse, mod_parts, offenders, rel)
                 _scan(stmt.finalbody, mod_parts, offenders, rel)
 
+    prefixes = tuple(name + "." for name in optional_modules)
     offenders: list[str] = []
     for py_file in sorted((staged / "loopx").rglob("*.py")):
         rel = py_file.relative_to(staged)
         parts = list(rel.with_suffix("").parts)
-        mod_parts = parts[:-1] if parts[-1] == "__init__" else parts
-        _scan(ast.parse(py_file.read_text(encoding="utf-8")).body, mod_parts, offenders, rel.as_posix())
+        _scan(ast.parse(py_file.read_text(encoding="utf-8")).body, parts, offenders, rel.as_posix())
     assert offenders == []
 
 
