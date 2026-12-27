@@ -4,10 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from .run_index_duplicates import index_identity
@@ -17,7 +20,7 @@ RunIndexSourceRevision = tuple[int, int, int, int, int]
 _INDEX_BUFFER_BYTES = 1024 * 1024
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class RunIndexSnapshot:
     records: list[dict[str, object]]
     raw_count: int
@@ -135,6 +138,38 @@ def read_run_index_snapshot(
         source_revision=revision,
         rows_preserved=rows_preserved and revision is not None and len(records) == raw_count,
     )
+
+
+class _StatusDecode:
+    """Only concurrent strict readers can lend their raw input, never a decision."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.current: weakref.ReferenceType[RunIndexSnapshot] | None = None
+
+
+@lru_cache(maxsize=32)
+def _status_decode(path: Path, revision: RunIndexSourceRevision) -> _StatusDecode:
+    return _StatusDecode()
+
+
+def concurrent_status_index(path: Path, load: Callable[[], RunIndexSnapshot]) -> RunIndexSnapshot:
+    revision = run_index_source_revision(path)
+    if revision is None:
+        return load()
+    slot = _status_decode(path, revision)
+    # Serialize only a cold decode of the same revision. Once published, each
+    # borrower reopens and hashes the file independently, outside the lock.
+    with slot.lock:
+        snapshot = slot.current() if slot.current else None
+        if snapshot is None:
+            snapshot = load()
+            if snapshot.source_revision == revision:
+                slot.current = weakref.ref(snapshot)
+            return snapshot
+    if matches_run_index_source(path, revision, snapshot.digest):
+        return snapshot
+    return load()
 
 
 @dataclass(slots=True)
