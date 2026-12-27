@@ -8,11 +8,19 @@ from pathlib import Path
 from typing import Any
 
 _LAZY_HISTORY_EXPORTS = {
+    "archive_goal_runtime_logs": (
+        "loopx.control_plane.runtime.log_cold_archive",
+        "archive_goal_runtime_logs",
+    ),
     "build_trajectory_hygiene_summary": (
         "loopx.control_plane.runtime.trajectory_hygiene",
         "build_trajectory_hygiene_summary",
     ),
     "collect_history": ("loopx.history", "collect_history"),
+    "has_cold_archive_manifest": (
+        "loopx.control_plane.runtime.log_cold_archive",
+        "has_cold_archive_manifest",
+    ),
     "inspect_index_duplicates": ("loopx.history", "inspect_index_duplicates"),
     "load_registry": ("loopx.history", "load_registry"),
     "repair_index_duplicates": ("loopx.history", "repair_index_duplicates"),
@@ -33,7 +41,15 @@ _LAZY_HISTORY_EXPORTS = {
         "loopx.history",
         "render_index_collision_rebuild_markdown",
     ),
+    "render_log_cold_archive_markdown": (
+        "loopx.presentation.renderers.run_history",
+        "render_log_cold_archive_markdown",
+    ),
     "resolve_runtime_root": ("loopx.paths", "resolve_runtime_root"),
+    "run_index_archive_dir": (
+        "loopx.control_plane.runtime.log_cold_archive",
+        "run_index_archive_dir",
+    ),
     "validate_goal_id_path_segment": ("loopx.paths", "validate_goal_id_path_segment"),
     "render_trajectory_hygiene_markdown": (
         "loopx.presentation.renderers.trajectory_hygiene_markdown",
@@ -83,11 +99,13 @@ def register_history_command(subparsers: argparse._SubParsersAction) -> None:
             "repair-index-duplicates",
             "rebuild-index-collisions",
             "trajectory-hygiene",
+            "archive-logs",
         ],
         help=(
             "Inspect duplicate run-index identities; repair safe duplicate index rows; "
             "rebuild reviewed artifact collisions without deleting events; "
-            "or audit compact-history trajectory hygiene."
+            "audit compact-history trajectory hygiene; "
+            "or cold-archive aged rows from runs/index.jsonl and rollout-event-log.jsonl."
         ),
     )
     history_parser.add_argument("--goal-id", help="Only show one goal.")
@@ -96,6 +114,29 @@ def register_history_command(subparsers: argparse._SubParsersAction) -> None:
     history_parser.add_argument("--until", help="Include runs before this ISO timestamp; filter before --limit (UTC when no offset is given).")
     history_parser.add_argument("--agent-id", help="Scope compact history to one Agent.")
     history_parser.add_argument("--evidence-ref", help="Read the exact public-safe evidence reference supplied by replan_context.")
+    history_parser.add_argument(
+        "--include-archives",
+        action="store_true",
+        help="Include verified cold-archived segments when reading history or resolving --evidence-ref.",
+    )
+    history_parser.add_argument(
+        "--target",
+        choices=["both", "runs", "rollout"],
+        default="both",
+        help="For archive-logs, choose which runtime JSONL log(s) to cold-archive (default: both).",
+    )
+    history_parser.add_argument(
+        "--retain-days",
+        type=float,
+        default=7.0,
+        help="For archive-logs, minimum active window age in days (always floored at goal quota window_hours + 1h).",
+    )
+    history_parser.add_argument(
+        "--retain-min-records",
+        type=int,
+        default=None,
+        help="For archive-logs, minimum newest records retained in each active log.",
+    )
     history_parser.add_argument(
         "--review-plan-json",
         help=(
@@ -178,16 +219,38 @@ def handle_history_command(
             required_goal_id = validate_goal_id_path_segment(args.goal_id)
             registry = load_registry(registry_path)
             runtime_root = resolve_runtime_root(registry, runtime_root_arg, registry_path=registry_path)
+            include_archives = bool(getattr(args, "include_archives", False))
             history = collect_history(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=required_goal_id,
-                agent_lane_id=agent_id, limit=max(0, args.limit),
+                agent_lane_id=agent_id, limit=max(0, args.limit), include_archives=include_archives,
             )
-            payload = project_replan_context(
-                goal_id=required_goal_id, agent_id=agent_id,
-                runs=(), evidence_ref=evidence_ref,
-                source_status={"run_history": history, "registry": str(registry_path),
-                               "runtime_root": str(runtime_root)},
-            )
+            try:
+                payload = project_replan_context(
+                    goal_id=required_goal_id, agent_id=agent_id,
+                    runs=(), evidence_ref=evidence_ref,
+                    source_status={
+                        "run_history": history, "registry": str(registry_path),
+                        "runtime_root": str(runtime_root), "include_archives": include_archives,
+                    },
+                )
+            except ValueError:
+                index_path = runtime_root / "goals" / required_goal_id / "runs" / "index.jsonl"
+                if include_archives or not _lazy_export("has_cold_archive_manifest")(
+                    _lazy_export("run_index_archive_dir")(index_path)
+                ):
+                    raise
+                archived_history = collect_history(
+                    registry_path=registry_path, runtime_root=runtime_root, goal_id=required_goal_id,
+                    agent_lane_id=agent_id, limit=max(0, args.limit), include_archives=True,
+                )
+                payload = project_replan_context(
+                    goal_id=required_goal_id, agent_id=agent_id,
+                    runs=(), evidence_ref=evidence_ref,
+                    source_status={
+                        "run_history": archived_history, "registry": str(registry_path),
+                        "runtime_root": str(runtime_root), "include_archives": True,
+                    },
+                )
         except Exception as exc:
             payload = {"ok": False, "error": str(exc)}
         print_payload(payload, args.format, lambda value: json.dumps(value, ensure_ascii=False, indent=2))
@@ -342,6 +405,47 @@ def handle_history_command(
         print_payload(payload, args.format, render_index_collision_rebuild_markdown)
         return 0 if payload.get("ok") else 1
 
+    if args.history_action == "archive-logs":
+        archive_goal_runtime_logs = _lazy_export("archive_goal_runtime_logs")
+        render_log_cold_archive_markdown = _lazy_export("render_log_cold_archive_markdown")
+        try:
+            if args.dry_run and args.execute:
+                raise ValueError(
+                    "history archive-logs accepts either --dry-run or --execute, not both"
+                )
+            normalized_goal_id = _validated_optional_goal_id(args.goal_id)
+            loaded_registry = load_registry(registry_path)
+            resolved_runtime_root = resolve_runtime_root(
+                loaded_registry,
+                runtime_root_arg,
+                registry_path=registry_path,
+            )
+            payload = archive_goal_runtime_logs(
+                registry_path=registry_path,
+                runtime_root_override=str(resolved_runtime_root),
+                goal_id=normalized_goal_id,
+                target=str(getattr(args, "target", "both")),
+                retain_days=float(getattr(args, "retain_days", 7.0)),
+                retain_min_records=getattr(args, "retain_min_records", None),
+                execute=bool(args.execute),
+                registry=loaded_registry,
+            )
+        except Exception as exc:
+            payload = {
+                "ok": False,
+                "dry_run": not bool(args.execute),
+                "registry": str(registry_path),
+                "runtime_root": (
+                    str(resolved_runtime_root)
+                    if resolved_runtime_root is not None
+                    else runtime_root_arg
+                ),
+                "goal_filter": args.goal_id,
+                "error": str(exc),
+            }
+        print_payload(payload, args.format, render_log_cold_archive_markdown)
+        return 0 if payload.get("ok") else 1
+
     try:
         normalized_goal_id = _validated_optional_goal_id(args.goal_id)
         registry = load_registry(registry_path)
@@ -362,6 +466,7 @@ def handle_history_command(
             # This display shows what remains readable and reports the quota as
             # unreadable; no projection or export is built from it.
             tolerate_undecodable=True,
+            include_archives=bool(getattr(args, "include_archives", False)),
         )
         if agent_id:
             # Scope every row-bearing history surface, including retained

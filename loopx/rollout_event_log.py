@@ -590,12 +590,43 @@ def iter_rollout_events(
     *,
     strict: bool = False,
     committed_only: bool = False,
+    include_archives: bool = False,
 ) -> Iterator[dict[str, Any]]:
+    seen_archived_ids: set[str] = set()
+    if include_archives:
+        from .control_plane.runtime.log_cold_archive import (
+            iter_verified_cold_archive_lines,
+            rollout_archive_dir,
+        )
+
+        for archive_line_number, encoded in enumerate(
+            iter_verified_cold_archive_lines(
+                rollout_archive_dir(log_path), expected_source_kind="rollout_event_log"
+            ),
+            start=1,
+        ):
+            try:
+                line = encoded.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"cold archive rollout line {archive_line_number} is not valid UTF-8"
+                ) from exc
+            event = _parse_rollout_event_line(
+                line, line_number=archive_line_number, strict=True
+            )
+            if event is not None:
+                event_id = str(event.get("event_id") or "")
+                if event_id:
+                    seen_archived_ids.add(event_id)
+                yield event
     for line_number, line in _iter_rollout_event_lines(
         log_path, strict=strict, committed_only=committed_only,
     ):
         event = _parse_rollout_event_line(line, line_number=line_number, strict=strict)
         if event is not None:
+            event_id = str(event.get("event_id") or "")
+            if seen_archived_ids and event_id in seen_archived_ids:
+                continue
             yield event
 
 
@@ -647,7 +678,17 @@ def _recent_rollout_events(log_path: Path, *, limit: int) -> list[dict[str, Any]
     return list(events)
 
 
-def load_rollout_events(log_path: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
+def load_rollout_events(
+    log_path: Path,
+    *,
+    limit: int | None = None,
+    include_archives: bool = False,
+) -> list[dict[str, Any]]:
+    if include_archives:
+        events = list(iter_rollout_events(log_path, include_archives=True))
+        if limit is None or limit <= 0:
+            return events
+        return events[-limit:]
     if limit is None or limit <= 0:
         return list(iter_rollout_events(log_path))
     return _recent_rollout_events(log_path, limit=limit)
