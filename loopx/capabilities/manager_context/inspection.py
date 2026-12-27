@@ -296,7 +296,7 @@ STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
     "name": STEWARD_TASK_LIST_TOOL_NAME,
     "description": (
         "Read local dispatch results, approvals and queue state. Compare each task with its own done_when. "
-        "Current workerReport, reviewStatus and nextRetryAt are optional. An idle reply or agent report does not establish acceptance."
+        "Current workerReport (including missing and next), reviewStatus and nextRetryAt are optional. An idle reply or agent report does not establish acceptance."
     ),
     "inputSchema": {
         "type": "object",
@@ -460,7 +460,7 @@ STEWARD_SUPERVISION_STATUS_TOOL: dict[str, Any] = {
 STEWARD_SUPERVISION_TICK_TOOL: dict[str, Any] = {
     "type": "function",
     "name": STEWARD_SUPERVISION_TICK_TOOL_NAME,
-    "description": "Run authorized local recovery now. This can send retries and rework. Use steward_task_list for a read-only progress check.",
+    "description": "Run authorized local recovery now. This can retry transient failures. It never decides acceptance or sends rework. Use steward_task_list for a read-only progress check.",
     "inputSchema": {
         "type": "object",
         "additionalProperties": False,

@@ -119,7 +119,7 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
-  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to false. */
+  /** Allow scoped transient retries for ordinary delegated tasks. Defaults to false. */
   supervisionEnabled: boolean;
 }
 
