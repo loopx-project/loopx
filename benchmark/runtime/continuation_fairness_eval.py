@@ -605,6 +605,8 @@ def evaluate_paired_continuation_fairness(
     regressions: list[str] = []
     if delta_acceptance < 0:
         regressions.append("acceptance_rate_regressed")
+    if net_saved_active < 0 and delta_acceptance <= 0:
+        regressions.append("active_compute_increased")
     if delta_premature > 0:
         regressions.append("premature_closeout_regressed")
     if delta_starvation > 0:

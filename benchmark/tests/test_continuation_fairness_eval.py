@@ -144,6 +144,17 @@ def test_paired_improvement_across_closeout_waste_and_fairness() -> None:
     assert classify_private_text(json.dumps(report.to_dict()), categories=TEXT_OWNER_CATEGORIES) is None
 
 
+@pytest.mark.parametrize(("total", "verdict"), [(800, "improved"), (1000, "improved"), (2000, "mixed")])
+def test_waste_savings_cannot_hide_higher_total_active_cost(total: int, verdict: str) -> None:
+    baseline = _make_record(case_id="same", arm_id="a", active_compute_ms=1000, wasted_active_ms_after_acceptance=400)
+    treatment = _make_record(case_id="same", arm_id="b", active_compute_ms=total)
+    report = evaluate_paired_continuation_fairness([baseline], [treatment])
+    assert report.net_saved_wasted_active_ms == 400
+    assert report.net_saved_active_ms == 1000 - total
+    assert report.verdict == verdict
+    assert ("active_compute_increased" in report.regression_flags) == (total > 1000)
+
+
 def test_premature_closeout_and_overhead_regression_prevent_improved_verdict() -> None:
     baseline = [
         _make_record(
