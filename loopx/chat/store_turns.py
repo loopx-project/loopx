@@ -28,19 +28,16 @@ class ChatTurnCompletionMixin:
         return result["turns"]
 
     def previous_reply_turn(self, session_id: str, *, before_turn_id: str | None = None) -> dict[str, Any] | None:
-        turns = chat_store_transact(
-            self.root.parent, "turn.previous_replies",
-            {"session_id": session_id, "before_turn_id": before_turn_id, "limit": 1},
-        ).get("turns")
-        return as_dict(turns[0]) if isinstance(turns, list) and turns else None
+        return next(self.previous_reply_turns(session_id, before_turn_id=before_turn_id, limit=1), None)
 
     def previous_reply_turns(
         self, session_id: str, *, before_turn_id: str | None = None, errors_only: bool = False,
+        limit: int | None = None,
     ) -> Iterator[dict[str, Any]]:
-        """Read adjacent replies newest first via the TypeScript store."""
+        """Bound the adjacent reply window in the TypeScript store before loading Turn files."""
         turns = chat_store_transact(
             self.root.parent, "turn.previous_replies",
-            {"session_id": session_id, "before_turn_id": before_turn_id, "errors_only": errors_only},
+            {"session_id": session_id, "before_turn_id": before_turn_id, "errors_only": errors_only, "limit": limit},
         ).get("turns")
         if isinstance(turns, list):
             yield from (item for item in turns if isinstance(item, dict))
