@@ -633,6 +633,9 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
         "tests/test_custom.py",
     ]
 
+    assert "tests/control_plane/test_release_commit_qualification.py" in runner["select_preflight_tests"](
+        ["scripts/ci/release_pytest.py"], repo_root=REPO_ROOT,
+    )
     release_repo = tmp_path / "release-repo"
     for rel in (
         "tests/test_dsh_plugin_publish_workflow.py",
@@ -685,6 +688,13 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         "exit_code": 0, "group": 1, "groups": 12, "operator_state_used": False,
         "junit_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
     }
+
+    def with_partition(row, indices, collection="a" * 64):
+        part = {"size": 15, "collection_sha256": collection, "completed": list(indices)}
+        return {**row, "partition": part,
+                "partition_digest": "sha256:" + digest([row["junit_sha256"], part])}
+
+    receipt = with_partition(receipt, range(10))
     summary_path.write_text(json.dumps(receipt), encoding="utf-8")
 
     def reuse(
@@ -715,6 +725,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         {"exit_code": 1}, {"group": True}, {"current_source": _source(dirty=True)},
         {"source": {**expected, "git_dirty": 0}}, {"current_source": {**expected, "git_dirty": 0}},
         {"operator_state_used": True}, {"operator_state_used": 0},
+        {"partition": None}, {"partition_digest": "wrong"},
+        with_partition(receipt, [False, *range(1, 10)]),
     ):
         summary_path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
         assert reuse() is None
@@ -731,12 +743,16 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         encoding="utf-8",
     )
     second = {**receipt, "group": 2, "junit_sha256": hashlib.sha256(xml_two.read_bytes()).hexdigest()}
+    second = with_partition(second, range(10, 15))
     summary_path.write_text(json.dumps(second), encoding="utf-8")
     other = runner._reusable_shard(
         summary_path, xml_two, expected_source=expected, group=2, groups=12,
         selection_fingerprint=selection_fp,
     )
     assert other is not None
+    assert runner._complete_partition([first, other])
+    assert not runner._complete_partition([first, with_partition(other, range(10, 15), "b" * 64)])
+    assert not runner._complete_partition([first, with_partition(other, range(11, 15))])
     counts, ok = runner._reduce_shards(tmp_path, [first, other])
     assert ok
     assert counts == {"passed_count": 12, "failed_count": 0, "skipped_count": 3}
@@ -1262,8 +1278,9 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
 
 
 def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.delenv("REVERSE_CASES", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 6)
     qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
     repo = _clean_release_repo(tmp_path, {
@@ -1272,6 +1289,15 @@ def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged
             "def test_a(): pass\n"
             "def test_b(): assert not Path('.test_durations').exists()\n"
         ),
+        "conftest.py": """
+import os
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    if config.option.group == 2 and os.environ.get("REVERSE_CASES"):
+        items.reverse()
+""",
     })
     out = tmp_path / "out"
     merged = tmp_path / "merged.json"
@@ -1314,6 +1340,18 @@ def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged
     assert run() == [True, False]
     assert ET.parse(xml).find(".//failure") is None
     repaired = json.loads(merged.read_text())
+
+    # Both workers pass test_a when the second sees the reverse collection
+    # order. Keep the last good timings even though the total still equals two.
+    second.unlink()
+    monkeypatch.setenv("REVERSE_CASES", "1")
+    assert run(expected=1) == [True, False]
+    assert "partition" in capsys.readouterr().err
+    assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
+    wave = json.loads((out / "pytest-shards-process-summary.json").read_text())
+    assert wave["summary"]["passed_count"] == 2 and not wave["passed"]
+    assert json.loads(merged.read_text()) == repaired
+    monkeypatch.delenv("REVERSE_CASES")
 
     # Missing timing evidence requires remeasurement. A failed wave must not
     # replace the last complete scheduling input with a partial one.

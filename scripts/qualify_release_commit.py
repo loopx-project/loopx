@@ -206,6 +206,7 @@ def select_preflight_tests(
             add("tests/test_registry_git_probe.py")
         if rel in {
             "scripts/qualify_release_commit.py",
+            "scripts/ci/release_pytest.py",
             "scripts/qualify-doubao-model-behavior-live.py",
             "loopx/control_plane/testing/release_commit_qualification.py",
             "loopx/control_plane/testing/release_evaluation_gate.py",
@@ -559,7 +560,36 @@ def _reusable_shard(
     report = _junit_report(xml_path)
     if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
         return None
+    if groups > 1 and not _valid_partition(data):
+        return None
     return {**data, "resumed": True, "counts": report[1]}
+
+
+def _valid_partition(row: Mapping[str, Any]) -> bool:
+    part = row.get("partition")
+    if not isinstance(part, dict):
+        return False
+    size, completed = part.get("size"), part.get("completed")
+    return (
+        type(size) is int and size > 0
+        and isinstance(part.get("collection_sha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", part["collection_sha256"]) is not None
+        and isinstance(completed, list) and bool(completed)
+        and all(type(i) is int and 0 <= i < size for i in completed)
+        and row.get("partition_digest") == _canonical_sha256([row["junit_sha256"], part])
+    )
+
+
+def _complete_partition(results: list[dict[str, Any]]) -> bool:
+    # Matching totals alone can hide a duplicate in place of a missing test.
+    if not all(_valid_partition(row) for row in results):
+        return False
+    parts = [row["partition"] for row in results]
+    if len({(part["collection_sha256"], part["size"]) for part in parts}) != 1:
+        return False
+    completed = [i for part in parts for i in part["completed"]]
+    size: int = parts[0]["size"]
+    return len(completed) == len(set(completed)) == size
 
 
 def _reduce_shards(output_dir: Path, results: list[dict[str, Any]]) -> tuple[dict[str, int], bool]:
@@ -648,9 +678,13 @@ class _PytestNamespace:
         self.root = Path(tempfile.mkdtemp(prefix=prefix, dir=_shard_temp_base_dir())).resolve()
         self.remove = not keep_failed
 
-    def command(self, python_bin: Path) -> list[str]:
+    def command(self, python_bin: Path, partition_path: Path | None = None) -> list[str]:
+        entry = ["-m", "pytest"]
+        if partition_path is not None:
+            # Keep the candidate first on PYTHONPATH, never the helper directory.
+            entry = ["-P", str(REPO_ROOT / "scripts/ci/release_pytest.py"), str(partition_path)]
         return [
-            str(python_bin), "-m", "pytest", "-q",
+            str(python_bin), *entry, "-q",
             "-o", "tmp_path_retention_policy=failed",
             "-o", f"cache_dir={self.root / 'pytest-cache'}",
         ]
@@ -772,7 +806,8 @@ def _run_shard(
         root = attempt.root
         env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
-        cmd = attempt.command(python_bin)
+        partition_path = root / "partition.json"
+        cmd = attempt.command(python_bin, partition_path if shards > 1 else None)
         if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
             cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
         # A child may outlive its runner. Only the parent holding the output
@@ -816,6 +851,7 @@ def _run_shard(
         finally:
             attempt.shutdown(runtime_stopper)
         report = _junit_report(attempt_xml, publish_to=xml_path)
+        partition = read_release_json(partition_path) if shards > 1 and result.returncode == 0 else None
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
         if measured is not None:
             write_bytes_atomic(timing_cache, measured)
@@ -838,6 +874,9 @@ def _run_shard(
         "resumed": False,
         "operator_state_used": False,
     }
+    if partition is not None:
+        receipt["partition"] = partition
+        receipt["partition_digest"] = _canonical_sha256([receipt["junit_sha256"], partition])
     if measured is not None:
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
@@ -1101,6 +1140,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         raise RuntimeError("candidate source changed during qualification")
 
     counts, all_ok = _reduce_shards(output_dir, results)
+    if all_ok and shards > 1 and not _complete_partition(results):
+        print("Incomplete or overlapping pytest partition. Check collection and rerun without --resume.", file=sys.stderr)
+        all_ok = False
     passed = all_ok and counts["passed_count"] > 0
     if passed and store_durations and args.durations_out is not None:
         _merge_shard_durations(measurements, args.durations_out.expanduser().resolve(), seed=seed)
