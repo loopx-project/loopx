@@ -677,7 +677,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     expected = _source()
     monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
     selection_fp = runner.shard_selection_fingerprint(
-        shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[]
+        shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
+        python_bin=Path(sys.executable), tool_path=os.environ["PATH"],
     )
     receipt = {
         "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
@@ -1045,6 +1046,43 @@ def test_release_rejects_unfrozen_selection_before_reuse(
     assert not receipt.exists()
 
 
+def test_release_resume_requires_the_same_python_and_tool_order(tmp_path: Path) -> None:
+    import shutil
+
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_tools.py": """import os
+from pathlib import Path
+
+def test_tool():
+    tools = (Path(folder) / 'release-test-tool' for folder in os.get_exec_path())
+    assert next(tool for tool in tools if tool.is_file()).read_text() == 'ok'
+""",
+    })
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    for folder, value in ((good, "ok"), (bad, "wrong")):
+        folder.mkdir()
+        (folder / "release-test-tool").write_text(value)
+    out = tmp_path / "out"
+
+    def run(output: Path, first: Path, second: Path, *options: str) -> int:
+        return main([
+            "--repo-root", str(repo), "--output-dir", str(output), "--resume",
+            "--shards", "1", "--no-pytest-split", "--no-keep-failed-namespaces",
+            "--extra-bin-dir", str(first), "--extra-bin-dir", str(second), *options,
+        ])
+
+    assert run(out, good, bad) == 0
+    retry = shutil.copytree(out, tmp_path / "retry")
+    # A different executable in the same directory leaves PATH unchanged.
+    with pytest.raises(FileNotFoundError):
+        run(retry, good, bad, "--python", str(Path(sys.executable).with_name("missing-release-python")))
+    assert not (retry / "receipt-pytest.json").exists()
+    assert run(out, bad, good) == 1
+    assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
+
+
 def test_concurrent_release_waves_cannot_sign_another_partition(tmp_path: Path) -> None:
     import time
 
@@ -1346,7 +1384,7 @@ def test_isolated_shards_seed_only_verified_vocabulary(tmp_path: Path, monkeypat
     (source / "unrelated").write_bytes(b"private")
 
     def shard(label: str) -> Path:
-        env = _isolated_env(tmp_path / label, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[])
+        env = _isolated_env(tmp_path / label, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
         return Path(env["TMPDIR"]) / "data-gym-cache"
 
     vocab.write_bytes(b"wrong")
@@ -1380,9 +1418,7 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
     monkeypatch.delenv("NODE_V8_COVERAGE", raising=False)
     monkeypatch.delenv("NODE_COMPILE_CACHE", raising=False)
     enabled_root = tmp_path / "env-enabled"
-    enabled_env = isolated_env(
-        enabled_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[]
-    )
+    enabled_env = isolated_env(enabled_root, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
     assert enabled_env.get("PYTEST_PLUGINS") is None
     cache_dir = enabled_root / "node-compile-cache"
     assert enabled_env["NODE_COMPILE_CACHE"] == str(cache_dir)
@@ -1392,16 +1428,14 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
 
     monkeypatch.setenv("NODE_DISABLE_COMPILE_CACHE", "1")
     disabled_root = tmp_path / "env-disabled"
-    disabled_env = isolated_env(
-        disabled_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[]
-    )
+    disabled_env = isolated_env(disabled_root, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
     assert "NODE_COMPILE_CACHE" not in disabled_env
     assert not (disabled_root / "node-compile-cache").exists()
 
     monkeypatch.delenv("NODE_DISABLE_COMPILE_CACHE", raising=False)
     monkeypatch.setenv("NODE_V8_COVERAGE", str(tmp_path / "cov"))
     cov_root = tmp_path / "env-cov"
-    cov_env = isolated_env(cov_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[])
+    cov_env = isolated_env(cov_root, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
     assert "NODE_COMPILE_CACHE" not in cov_env
     assert not (cov_root / "node-compile-cache").exists()
 
