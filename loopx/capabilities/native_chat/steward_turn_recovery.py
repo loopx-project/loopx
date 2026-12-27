@@ -26,7 +26,6 @@ from .steward_turn_common import (
     as_mapping,
     as_optional_dict,
     as_optional_str,
-    is_post_context_watch_error,
     monitor_store_for,
     native_steward_client_id,
     steward_monitor_for,
@@ -187,13 +186,8 @@ def monitor_restart_request(
     ):
         return None
     if prior.get("monitor_restart_recovery") is not None and error != "server_restarted":
-        msg = original.get("error")
-        post_context_error = is_post_context_watch_error(
-            error,
-            msg,
-            lock_timeout_code=LOCK_ACQUIRE_TIMEOUT_ERROR_CODE,
-        )
-        if not post_context_error or not timestamp_age_at_least(
+        # Limit probes here. Only Core classifies failures against durable evidence.
+        if not timestamp_age_at_least(
             original.get("completed_at"), MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS, now=now,
         ):
             return None

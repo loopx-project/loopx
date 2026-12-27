@@ -107,11 +107,16 @@ function independentReplies(
   return true;
 }
 
-function missingWrite(facts: JsonObject, effectId: string, staleWrite = false): boolean {
+function recoverableWrite(facts: JsonObject, effectId: string, {stale = false, allowReceipt = false} = {}): boolean {
+  // Core restores a missing refresh event from the original run. A run alone
+  // never authorizes another write, a different binding or a second debit.
+  const receiptOnly = allowReceipt && facts.pending_writeback === false;
   const attempt = jsonObject(facts.writeback_attempt);
-  return (staleWrite || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
+  return (stale || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
     && isDeepStrictEqual(facts.observed_effects, {
       writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
+      phase: receiptOnly ? "settlement_pending" : "open",
+      run: receiptOnly ? {settlement_identity: facts.identity} : null,
     });
 }
 
@@ -178,11 +183,14 @@ export function recoverableProgress(
   const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
   const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
   const interruptedWrite = interrupted && preparedWriteback(original);
-  const contended = lockTimeout && interruptedWrite;
-  if (replan && contended) {
+  // A transport interruption does not say whether a write landed. Both
+  // observations, the bound effect and durable readback must agree below.
+  const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
+    || failure.error_code === "request_too_large");
+  if (replan && lockTimeout && interruptedWrite) {
     return currentReview && validation.validator_kind === "callback"
       && journal.result_kind === journal.host_result_kind && preparedWriteback(inspection)
-      && facts.pending_writeback === true && missingWrite(facts, bound.effect_id)
+      && facts.pending_writeback === true && recoverableWrite(facts, bound.effect_id)
       ? {retry_spend: true} : null;
   }
   if (replan) {
@@ -226,7 +234,7 @@ export function recoverableProgress(
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
   if (replan && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
   if (!debitRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
-      || !(leaseFailure || contended || schedulerRead || spendInterrupted
+      || !(leaseFailure || prepared || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   const displaced = facts.later !== undefined;
@@ -273,8 +281,11 @@ export function recoverableProgress(
     // provider reply. Only the journal may resolve the prepared effect again.
     return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
-  if ((contended || repair || staleWrite || displaced) && !missingWrite(facts, bound.effect_id, staleWrite)) return null;
-  if (!(staleWrite || (leaseFailure || contended) && preparedWriteback(inspection))
+  if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
+    stale: staleWrite,
+    allowReceipt: prepared && !repair && !displaced && prior._automatic_continuation === true,
+  })) return null;
+  if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))
       || !todo || todo.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"
       || typeof todo.content_revision !== "string" || !ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
@@ -306,7 +317,7 @@ export function recoverableProgress(
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
     if (lease.idempotency_key !== proof.idempotency_key || facts.lease_active || !completed || !expired) return null;
-    if (contended || staleWrite) {
+    if (prepared || staleWrite) {
       const started = observedTime(prior.created_at), acquired = observedTime(lease.acquired_at);
       if (lease.status !== "released" || !started || !acquired || !released
           || acquired < started || released < acquired || released > completed) return null;

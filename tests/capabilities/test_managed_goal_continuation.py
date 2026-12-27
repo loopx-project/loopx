@@ -501,6 +501,9 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
         def load_session(self, _sid):
             return {"continue_goal": True}
 
+        def previous_reply_turn(self, _sid):
+            return None
+
         def turn_for_client(self, _sid, client_id, *, observe_client=None):
             return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
 
@@ -1299,6 +1302,66 @@ def _qualified_progress_execution(
     return payload
 
 
+@pytest.mark.parametrize("numbered", [False, True])
+def test_committed_retry_rechecks_quota_without_reopening_parent_journal(monkeypatch, numbered):
+    from loopx.capabilities.native_chat import steward_monitor_turns
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
+    from loopx.control_plane.turn_driver.loop_controller import progress_identity
+
+    actor = {"schema_version": "loopx_managed_session_actor_v0",
+             "goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+    base = "advancement." + "c" * 40
+    retry = base + ".precommit-retry"
+    final = base + ".quota-retry.1" if numbered else retry
+    history = ManagedHistory()
+    turns = {}
+    reads = []
+    checks = []
+
+    def save(op, result):
+        client = "managed." + op
+        turns[client] = {
+            "session_id": "s1", "origin": "native_loopx", "loopx_execution": True,
+            "client_turn_id": client, "status": "completed", "completed_at": "2020-01-01T00:00:00Z",
+            "loopx_request": {"actor": actor, "operation": "native_turn", "work_kind": "native_turn",
+                              "turn_instance_id": "managed-session." + op, "todo_id": "todo_1"},
+            "response": {"native_loopx": result},
+        }
+        history.observe_attempt(client, progress_identity(result))
+
+    failure = {"ok": False, "status": "failed", "result_kind": "host_failure",
+               "effects": {"host_invoked": True, "state_written": False, "quota_spent": False,
+                           "scheduler_acknowledged": False}}
+    save(base, failure)
+    if numbered:
+        save(retry, failure)
+    save(final, {"ok": True, **_qualified_progress_execution()})
+    store = Mock()
+    store.turn_for_client.side_effect = lambda _, cid: turns.get(cid)
+    monkeypatch.setattr(steward_monitor_turns, "terminal_followup_outcome",
+                        lambda *args, **kw: reads.append(args[2]) or "unknown")
+
+    def offer():
+        return continuation._next_advancement(
+            store, actor, base=base, todo_ids={"todo_1"}, index=history,
+            decision_for=lambda tid, op: checks.append((tid, op)),
+        )
+
+    assert offer() is None  # History alone cannot grant another Turn.
+    assert checks == [("todo_1", "managed-session." + base + ".progress.1")]
+    assert reads == []
+    checks.clear()
+    turns["managed." + final]["response"]["native_loopx"] = _qualified_progress_execution(effect_id="other")
+    assert offer() is None and not checks
+    del turns["managed." + retry]
+    assert offer() is None and not checks
+    turns.clear()
+    history = ManagedHistory()
+    save(base, failure)
+    assert offer() is None and not checks
+    assert reads == [base]
+
+
 def test_later_automatic_progress_requires_fresh_quota_and_valid_receipts(monkeypatch):
     service = Mock()
     service.controller._managed_continuation_checks = {}
@@ -1416,7 +1479,7 @@ def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeyp
         op = continuation._next_advancement(
             store, actor, base=base, todo_ids=set(ids), max_turns=limit,
             decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append,
-            on_wait=lambda read_only, deadline: observed.append((read_only, deadline)),
+            on_wait=lambda read_only, window: observed.append((read_only, window)),
         )
         assert requests == ["progress_history"]
         return op, observed
@@ -2234,7 +2297,8 @@ def test_check_continuation_marks_ready_deferred_successor_eligible_without_muta
     assert all(argv[:2] == ["quota", "should-run"] for argv in commands)
 
 
-def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch):
+@pytest.mark.parametrize("stop", [None, "before_update", "after_update"])
+def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch, stop):
     reopened_todo = {
         "todo_id": "todo_sched_001",
         "role": "agent",
@@ -2278,9 +2342,18 @@ def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_norma
         "session_id": "sess_deferred",
     }
 
-    accepted = continuation.advance_idle_session(service, actor)
-    assert accepted == {"turn_id": "turn_reopened"}
+    def cancelled():
+        return stop == "before_update" or (stop == "after_update" and guard_state["reopened"])
+
+    accepted = continuation.advance_idle_session(service, actor, cancelled=cancelled)
     update_calls = [argv for argv in calls if argv[:2] == ["todo", "update"]]
+    if stop:
+        assert accepted is None
+        service.submit.assert_not_called()
+        assert len(update_calls) == int(stop == "after_update")
+        assert sum(argv[:2] == ["quota", "should-run"] for argv in calls) == 1
+        return
+    assert accepted == {"turn_id": "turn_reopened"}
     assert update_calls == [[
         "todo", "update",
         "--goal-id", "example",

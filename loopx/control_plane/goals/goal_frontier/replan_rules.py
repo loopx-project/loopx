@@ -83,6 +83,7 @@ class GoalFrontierReplanFacts:
     monitor_schedule_gap_count: int = 0
     future_monitor_schedule_present: bool = False
     monitor_lane_semantically_valid: bool = True
+    idle_delegation: bool = False
 
 
 @dataclass(frozen=True)

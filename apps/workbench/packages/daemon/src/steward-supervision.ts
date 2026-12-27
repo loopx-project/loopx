@@ -195,6 +195,7 @@ export interface StewardSupervisionTickResult {
   noProgressDetected: number;
   questionsDetected: number;
   closeoutsParsed: number;
+  /** Compatibility counters. An automatic tick never starts a review or rework. */
   reviewsRun: number;
   reworksSent: number;
   escalations: number;
@@ -209,12 +210,8 @@ export const STEWARD_SUPERVISION_ACTIONS = [
 ] as const;
 export type StewardSupervisionAction = (typeof STEWARD_SUPERVISION_ACTIONS)[number];
 
-export const DEFAULT_SUPERVISION_GRANT_ACTIONS: readonly StewardSupervisionAction[] = [
-  'retry',
-  'continue',
-  'review',
-  'rework',
-];
+// Keep explicit legacy scopes readable. New automatic grants cover transient retries only.
+export const DEFAULT_SUPERVISION_GRANT_ACTIONS: readonly StewardSupervisionAction[] = ['retry'];
 
 export interface StewardSupervisionGrant {
   taskId: string;
@@ -272,8 +269,6 @@ export interface StewardSupervisionOptions {
   enabled?: boolean;
   /** Start the background interval timer when enabled. Defaults to true; set false in deterministic tests. */
   startTimer?: boolean;
-  /** Capture pending evidence only. No decision or rework is implied. */
-  autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
   now?: () => number;
 }
@@ -971,8 +966,7 @@ function normalizeSupervisionActions(input?: readonly unknown[]): StewardSupervi
 }
 
 /**
- * Autonomous rule-first Supervision, Worker Closeout, Independent Reviewer (<=2 rework rounds),
- * and Local Project Memory service for Workbench Steward (Slice 3).
+ * Stable alert identity across repeated observations of the same failure.
  */
 function supervisionAlertId(row: Pick<SupervisionStateRow, 'thread_id' | 'alert_kind' | 'alert_turn_id'>): string {
   return `alert:${row.thread_id}:${row.alert_kind ?? 'alert'}:${row.alert_turn_id ?? 'cur'}`;
@@ -984,7 +978,6 @@ export class StewardSupervisionService {
   private readonly intervalMs: number;
   private readonly explicitEnabled: boolean | undefined;
   private readonly startTimer: boolean;
-  private readonly autoReviewOnIdle: boolean;
   private readonly noProgressThreshold: number;
   private readonly now: () => number;
   private ticking = false;
@@ -994,7 +987,7 @@ export class StewardSupervisionService {
   private lastEnabled: boolean | null = null;
   private quiescentTickStamp: ReturnType<StewardSupervisionService['idleSnapshot']> = null;
   // Coalesce only concurrent evidence requests. An explicit owner verdict must remain independent.
-  private readonly runningReviews = new Map<string, Promise<StewardTaskReviewRecord | null>>();
+  private readonly runningReviews = new Map<string, Promise<StewardTaskReviewRecord>>();
   // An explicit rework can race a review that has finished collecting evidence.
   private readonly sendingRework = new Set<string>();
   private disposed = false;
@@ -1004,7 +997,6 @@ export class StewardSupervisionService {
     this.intervalMs = Math.max(1_000, Math.trunc(opts.intervalMs ?? DEFAULT_SUPERVISION_INTERVAL_MS));
     this.explicitEnabled = opts.enabled;
     this.startTimer = opts.startTimer !== false;
-    this.autoReviewOnIdle = opts.autoReviewOnIdle !== false;
     this.noProgressThreshold = Math.max(2, Math.trunc(opts.noProgressThreshold ?? DEFAULT_NO_PROGRESS_THRESHOLD));
     this.now = opts.now ?? Date.now;
     this.initSchema();
@@ -1411,7 +1403,7 @@ export class StewardSupervisionService {
       throw new HttpError(409, `task_not_supervisable:${task.status}`);
     }
     this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
-    const actions = normalizeSupervisionActions(opts.actions ?? (task.readonly ? ['retry', 'continue'] : undefined));
+    const actions = normalizeSupervisionActions(opts.actions);
     if (task.readonly && actions.some(action => action !== 'retry' && action !== 'continue')) {
       throw new HttpError(409, 'readonly_task');
     }
@@ -1769,7 +1761,7 @@ export class StewardSupervisionService {
 
   /**
    * Unified commit-time admission check for every automatic supervision effect (scheduling retries,
-   * submitting retry turns and collecting evidence). Enforces:
+   * submitting retry turns) and explicit rework with a live grant (when present). Enforces:
    * 1. Current live global switch (`isEnabled()` === true).
    * 2. Active non-archived/non-done thread within allowed workdirs.
    * 3. Active non-terminal bound Steward task.
@@ -1885,29 +1877,6 @@ export class StewardSupervisionService {
     return `${grant.taskId}|${grant.grantedAt}|${grant.updatedAt}|${grant.scopeCwd}|${grant.scopeRevision}|${grant.actions.join(',')}`;
   }
 
-  private verifyAutomaticReviewCommit(
-    taskId: string,
-    expectedTurnId: string | null,
-    expectedGrantFingerprint: string,
-  ): { ok: true; thread: ThreadView } | { ok: false; reason: string } {
-    if (!this.isEnabled()) return { ok: false, reason: 'supervision_disabled' };
-    const liveTask = this.opts.dispatch.getTask(taskId);
-    if (!liveTask || !liveTask.threadId) return { ok: false, reason: 'task_unavailable' };
-    if (liveTask.status !== 'idle') return { ok: false, reason: 'task_not_idle' };
-    const liveThread = this.opts.manager.threadView(liveTask.threadId);
-    if (!liveThread) return { ok: false, reason: 'thread_unavailable' };
-    if (liveThread.status === 'running' || liveThread.waiting || this.hasNativePendingInteraction(liveThread.id)) {
-      return { ok: false, reason: 'thread_active_or_waiting' };
-    }
-    const liveLatestTurnId = this.opts.store.latestStartedTurn(liveThread.id)?.turnId ?? liveTask.lastTurnId;
-    if (liveLatestTurnId !== expectedTurnId) return { ok: false, reason: 'turn_superseded' };
-    const admitted = this.checkAutomaticEffectAdmission(liveThread, 'review');
-    if (!admitted) return { ok: false, reason: 'supervision_not_authorized' };
-    if (admitted.task.id !== taskId) return { ok: false, reason: 'task_superseded' };
-    if (this.grantFingerprint(admitted.grant) !== expectedGrantFingerprint) return { ok: false, reason: 'grant_changed' };
-    return { ok: true, thread: liveThread };
-  }
-
   /** Execute one deterministic rule-first supervision tick (called every 30s or directly in tests/API). */
   async tick(nowMs = this.now()): Promise<StewardSupervisionTickResult> {
     const checkedAt = new Date(nowMs).toISOString();
@@ -1926,7 +1895,7 @@ export class StewardSupervisionService {
     // Keep the external commit version from before the scan. Local writes can settle
     // below, but another connection may change a thread we have already read.
     const { data_version: dataVersion } = this.opts.store.db.prepare('PRAGMA data_version').get() as { data_version: number };
-    if (!this.settled.size && !this.reconcileGrants && !this.runningReviews.size && !this.sendingRework.size) {
+    if (!this.settled.size && !this.reconcileGrants && !this.sendingRework.size) {
       const previous = this.quiescentTickStamp;
       const versions = this.tickVersions(dataVersion);
       if (previous && versions && versions.every((v, i) => v === previous.versions[i]) &&
@@ -2302,18 +2271,6 @@ export class StewardSupervisionService {
           state.updated_at = checkedAt;
           this.upsertState(state);
         }
-
-        // 2e. Collect pending evidence for granted idle tasks.
-        if (this.autoReviewOnIdle && !thread.waiting && !this.hasNativePendingInteraction(thread.id)) {
-          const admitted = this.checkAutomaticEffectAdmission(thread, 'review');
-          if (!admitted || this.effectiveFreeTextQuestion(state, latestTurnId, turnInfo)) continue;
-          const { task, grant } = admitted;
-          if (task.status !== 'idle' || task.readonly || !task.doneWhen.length) continue;
-          const prior = this.getTaskSup(task.id);
-          if (prior?.last_reviewed_turn_id === latestTurnId || prior?.review_status === 'escalated') continue;
-          didAsyncWork = true;
-          if (await this.observeReport(task, latestTurnId, prior?.rework_count ?? 0, grant, turnInfo.replyText)) result.reviewsRun += 1;
-        }
       }
 
       const hasRunningNonGoalThread = threads.some(
@@ -2322,7 +2279,6 @@ export class StewardSupervisionService {
       this.quiescentTickStamp =
         !didAsyncWork &&
         !this.reconcileGrants &&
-        this.runningReviews.size === 0 &&
         this.sendingRework.size === 0 &&
         !hasRunningNonGoalThread
           ? this.idleSnapshot(this.tickVersions(dataVersion))
@@ -2345,9 +2301,7 @@ export class StewardSupervisionService {
     const turnId = task.threadId ? this.opts.store.latestStartedTurn(task.threadId)?.turnId ?? task.lastTurnId : task.lastTurnId;
     const count = this.getTaskSup(taskId)?.rework_count ?? 0;
     if (opts.verdict !== 'accepted' && opts.verdict !== 'rework') {
-      const report = await this.observeReport(task, turnId, count);
-      if (!report) throw new HttpError(409, 'task_review_inactive');
-      return report;
+      return this.observeReport(task, turnId, count);
     }
 
     const round = opts.ownerRework ? Math.min(count + 1, MAX_REVIEW_REWORK_ROUNDS) : count + 1;
@@ -2388,10 +2342,10 @@ export class StewardSupervisionService {
   }
 
   private async readReport(
-    task: StewardTaskRecord, turnId: string | null, round: number, skipGit = false, observedReply?: string,
+    task: StewardTaskRecord, turnId: string | null, round: number, skipGit = false,
   ): Promise<StewardTaskReviewRecord> {
     const { threadId } = task;
-    const reply = observedReply ?? (threadId && turnId ? this.inspectTurn(threadId, turnId).replyText : '');
+    const reply = threadId && turnId ? this.inspectTurn(threadId, turnId).replyText : '';
     const closeout = reply ? parseWorkerCloseout(reply) : null;
     const reported = closeout?.did.join('；') || clip(stripCloseoutFromText(reply), 140);
     const gitEvidence = skipGit ? null : await this.collectReadonlyGitEvidence(task.resolvedCwd);
@@ -2403,13 +2357,13 @@ export class StewardSupervisionService {
     };
   }
 
-  /** Neither a timer nor an evidence reader can request a verdict or start another Turn. */
+  /** Only an explicit evidence request reaches this path. It cannot decide or start a Turn. */
   private async observeReport(
-    task: StewardTaskRecord, turnId: string | null, count: number, grant?: StewardSupervisionGrant, observedReply?: string,
-  ): Promise<StewardTaskReviewRecord | null> {
+    task: StewardTaskRecord, turnId: string | null, count: number,
+  ): Promise<StewardTaskReviewRecord> {
     const key = JSON.stringify([task.id, task.threadId, turnId, count]);
     const pending = this.runningReviews.get(key);
-    if (pending) return grant ? null : pending;
+    if (pending) return pending;
     const priorReport = () => {
       if (this.getTaskSup(task.id)?.last_reviewed_turn_id !== turnId) return null;
       const prior = this.listTaskReviews(task.id, 1)[0];
@@ -2417,17 +2371,7 @@ export class StewardSupervisionService {
     };
     const prior = priorReport();
     if (prior) return prior;
-    const fingerprint = grant && this.grantFingerprint(grant);
-    const result = this.readReport(task, turnId, count + 1, false, observedReply).then(record => this.opts.store.transaction(() => {
-      if (fingerprint) {
-        const check = this.verifyAutomaticReviewCommit(task.id, turnId, fingerprint);
-        if (!check.ok) {
-          this.logEvent('review_commit_aborted', `未保存过期的待核记录（${check.reason}）`, {
-            taskId: task.id, threadId: task.threadId, turnId,
-          });
-          return null;
-        }
-      }
+    const result = this.readReport(task, turnId, count + 1).then(record => this.opts.store.transaction(() => {
       this.assertCurrentReport(record, count);
       // A concurrent decision or failed send takes precedence over a pending observation.
       const current = priorReport();
@@ -2955,16 +2899,19 @@ export class StewardSupervisionService {
   }
 
   /** Only the current task turn may supply a self-report, verdict or scheduled retry. */
-  currentTaskEvidence(task: StewardTaskRecord) {
+  currentTaskEvidence(task: StewardTaskRecord, readMissingReport = false) {
     const { threadId, lastTurnId } = task;
     if (!threadId || !lastTurnId || !this.opts.dispatch.isCurrentReviewTurn(task, lastTurnId)) return null;
     const state = this.getState(threadId);
     const review = this.getTaskReviewState(task.id);
     let closeout: WorkerCloseout | null = null;
-    if (state?.closeout_json && state.closeout_turn_id === lastTurnId) {
+    if (state?.closeout_turn_id === lastTurnId) {
       try {
-        closeout = JSON.parse(state.closeout_json) as WorkerCloseout;
+        closeout = state.closeout_json ? JSON.parse(state.closeout_json) as WorkerCloseout : null;
       } catch { /* Missing historical evidence stays unknown. */ }
+    } else if (readMissingReport && task.status === 'idle' && !task.supervisionFenced && !task.promotedGoalId) {
+      // Explicit progress reads work independently of the recovery switch. Never write a review.
+      closeout = parseWorkerCloseout(this.inspectTurn(threadId, lastTurnId).replyText);
     }
     return {
       closeout,

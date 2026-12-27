@@ -712,7 +712,7 @@ function AgentConversations({
   selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
-  const [sendLocked, setSendLocked] = useState(false);
+  const [composerLocked, setSendLocked] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
   useEffect(() => {
     if (!receipt) return;
@@ -862,7 +862,17 @@ function AgentConversations({
   const canManage = !goalStopped && !linked && Boolean(directReader || isWritableBinding);
   const canReply = canManage || Boolean(access?.operatorLinkId && !access.readOnly && !goalStopped
     && initial && selected?.sessionId === initial.sessionId);
+  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
+  function onInput(input: ManagerMessage, turn?: ManagerActiveTurn) {
+    setRefreshError(false);
+    setControlError(null);
+    setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === input.turnId || item.id === input.id)
+      ? prev : { ...prev, messages: [...prev.messages, input] });
+    if (turn) attachTurn(turn);
+  }
   const queue = useOriginalQueue({
+    target: currentRoute ?? selected, operatorLinkId: access?.operatorLinkId,
+    onInput,
     selected, token, active, canReply, activeTurn,
     messages: view.kind === 'history' ? view.messages : [],
     steering: view.kind === 'history' ? view.steering : undefined,
@@ -870,6 +880,7 @@ function AgentConversations({
       ...prev, messages: prev.messages.map(row => row.role === 'user' && row.turnId === turnId ? { ...row, text } : row),
     }),
   });
+  const sendLocked = composerLocked || queue.sending;
   const stoppedDirectory = goalStopped && !selected;
   // On a bound switch give the history request the first connection.
   const canInspect = initial ? view.kind === 'history' && (canManage || linked) : canManage;
@@ -1514,6 +1525,7 @@ function AgentConversations({
     text: string,
     images?: ManagerMessage['images'],
     hasAttachments?: boolean,
+    optimistic?: boolean,
   ) => {
     const noted = splitNotes(text);
     const sentNoteImages = images?.map(img => ({ name: img.name, url: img.data_url }));
@@ -1522,9 +1534,9 @@ function AgentConversations({
         key={key}
         className="row user original-steered-message original-steered-live"
         data-original-steered="true" data-steer-id={steerId}>
-        <span className="original-steered-badge" data-original-steered-badge="true">
+        {!optimistic && <span className="original-steered-badge" data-original-steered-badge="true">
           {t('loopx.original.steeredBadge')}
-        </span>
+        </span>}
         {noted.notes.length > 0 && (
           <SentNotes
             notes={noted.notes}
@@ -1547,7 +1559,7 @@ function AgentConversations({
       item.messageId || item.clientIngressId || item.id || String(index),
       item.clientIngressId || item.id || undefined,
       item.message,
-      item.images,
+      item.images, undefined, item.optimistic,
     ))}
   </div> : null;
 
@@ -1755,7 +1767,6 @@ function AgentConversations({
       onClick={() => void handleAdvanceTurn(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
   // The attachment records the original transfer. Core owns subsequent executor changes.
-  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
   const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.destination ? undefined : handoff?.subscriptionSlot;
   const sourceTools = handoff && source && (
     <>
@@ -2067,20 +2078,9 @@ function AgentConversations({
           setRefreshError(false);
           setView({ ...view, messages, historyPage: null, gap: null, expandedOlder: false });
         }}
-        onTurnStarted={(turn, input) => {
-          setRefreshError(false);
-          setControlError(null);
-          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turn.turnId)
-            ? prev : { ...prev, messages: [...prev.messages, input] });
-          attachTurn(turn);
-        }}
-        onTurnQueued={(turnId, input) => {
-          setRefreshError(false);
-          setControlError(null);
-          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turnId || item.id === input.id)
-            ? prev : { ...prev, messages: [...prev.messages, input] });
-          queue.enqueue(turnId, input);
-        }}
+        onTurnStarted={(turn, input) => onInput(input, turn)}
+        onTurnQueued={(turnId, input) => { onInput(input); queue.enqueue(turnId, input); }}
+        submitActive={queue.submit}
         steerEvents={insertions}
         history={history}
         onSteered={queue.inserted}
