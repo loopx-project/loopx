@@ -37,6 +37,7 @@ interface CloseableTodo {
 interface LoadedTasks {
   closable: CloseableTodo[];
   skippedCount: number;
+  skippedGateCount: number;
   skippedMonitorCount: number;
   hiddenOpen: number;
 }
@@ -201,10 +202,15 @@ export function GoalAcceptCloseDialog({
         const openTasks = [...data.user.tasks, ...data.agent.tasks].filter((task) => task.state !== 'done' && !task.archived);
         const closable: CloseableTodo[] = [];
         let skippedCount = 0;
+        let skippedGateCount = 0;
         let skippedMonitorCount = 0;
         for (const task of openTasks) {
           if (task.taskClass === 'continuous_monitor') {
             skippedMonitorCount += 1;
+            continue;
+          }
+          if (isUserGateTask(task.taskClass?.trim().toLowerCase())) {
+            skippedGateCount += 1;
             continue;
           }
           // Core's ownerConfirmedUnclaimedTerminalOverride requires actor_agent_id === null
@@ -220,6 +226,7 @@ export function GoalAcceptCloseDialog({
         setTasksState({
           closable,
           skippedCount,
+          skippedGateCount,
           skippedMonitorCount,
           hiddenOpen: data.user.hiddenOpen + data.agent.hiddenOpen,
         });
@@ -339,7 +346,6 @@ export function GoalAcceptCloseDialog({
           const item = remainingTodos[idx]!;
           if (!isCurrentRun(controller, runGoalId, runHostId)) return;
           setProgressText(t('loopx.acceptClose.todoProgress', idx + 1, total));
-          const isGate = item.task.role === 'user' && isUserGateTask(item.task.taskClass);
           const result = await executeTodoMutationOneClick(
             token,
             {
@@ -347,9 +353,8 @@ export function GoalAcceptCloseDialog({
               todoId: item.task.id,
               role: item.task.role,
               taskClass: item.task.taskClass,
-              kind: isGate ? 'resolve' : 'complete',
-              ...(isGate ? { decision: 'approve' as const } : {}),
-              summary: isGate ? `Approve user gate ${item.task.id}` : `Complete task ${item.task.id}`,
+              kind: 'complete',
+              summary: `Complete task ${item.task.id}`,
               agentId: item.agentId || undefined,
               note: runReason,
             },
@@ -495,6 +500,9 @@ export function GoalAcceptCloseDialog({
               )}
               {!loading && tasksState && tasksState.skippedCount > 0 && (
                 <p className="goal-accept-close-note">{t('loopx.acceptClose.skippedTodos', tasksState.skippedCount)}</p>
+              )}
+              {!loading && tasksState && tasksState.skippedGateCount > 0 && (
+                <p className="goal-accept-close-note">{t('loopx.acceptClose.skippedGates', tasksState.skippedGateCount)}</p>
               )}
               {!loading && tasksState && tasksState.skippedMonitorCount > 0 && (
                 <p className="goal-accept-close-note">{t('loopx.acceptClose.skippedMonitors', tasksState.skippedMonitorCount)}</p>

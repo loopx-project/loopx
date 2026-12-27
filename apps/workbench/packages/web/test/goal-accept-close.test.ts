@@ -121,7 +121,7 @@ function findDialogButton(renderer: ReactTestRenderer, label: string) {
   return found;
 }
 
-test('GoalAcceptCloseDialog previews stop with reason, closes open todos & gates, re-previews stop, and marks review threads done', async () => {
+test('GoalAcceptCloseDialog previews stop with reason, closes ordinary todos, skips user gates, re-previews stop, and marks review threads done', async () => {
   const savedFetch = globalThis.fetch;
   const restoreDoc = installMockDocument();
   const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
@@ -138,7 +138,10 @@ test('GoalAcceptCloseDialog previews stop with reason, closes open todos & gates
     if (url.includes('/api/loopx/status.json?goal_id=g-accept')) {
       return Response.json(tasksPayload({
         agentItems: [{ todo_id: 'todo-a1', text: 'Update changelog', status: 'open', role: 'agent', claimed_by: 'codex' }],
-        userItems: [{ todo_id: 'todo-u1', text: 'Confirm release', status: 'open', role: 'user', task_class: 'user_gate', blocks_agent: 'codex' }],
+        userItems: [
+          { todo_id: 'todo-u-ordinary', text: 'Verify README link', status: 'open', role: 'user', bound_agent: 'codex' },
+          { todo_id: 'todo-u1', text: 'Confirm release', status: 'open', role: 'user', task_class: 'user_gate', blocks_agent: 'codex' },
+        ],
       }));
     }
     if (url.endsWith('/api/loopx/api/actions/preview')) {
@@ -184,9 +187,14 @@ test('GoalAcceptCloseDialog previews stop with reason, closes open todos & gates
     assert.equal(calls.find((c) => c.body?.action_kind === 'goal.lifecycle')?.body?.normalized_parameters &&
       (calls.find((c) => c.body?.action_kind === 'goal.lifecycle')!.body!.normalized_parameters as Record<string, unknown>).reason,
       t('loopx.acceptClose.reason'));
-    assert.match(JSON.stringify(renderer!.toJSON()), /Source registry verified/);
-    assert.match(JSON.stringify(renderer!.toJSON()), /Update changelog/);
-    assert.match(JSON.stringify(renderer!.toJSON()), /Confirm release/);
+    const rendered = JSON.stringify(renderer!.toJSON());
+    assert.match(rendered, /Source registry verified/);
+    assert.match(rendered, /Verify README link/);
+    assert.match(rendered, /Update changelog/);
+    assert.ok(rendered.includes(t('loopx.acceptClose.closeTodos', 2)));
+    assert.ok(rendered.includes(t('loopx.acceptClose.skippedGates', 1)));
+    assert.doesNotMatch(rendered, /Confirm release/);
+    assert.ok(rendered.includes(t('loopx.acceptClose.summary', activeGoal.title)));
 
     const confirmBtn = findDialogButton(renderer!, t('loopx.acceptClose.confirm'));
     await act(async () => {
@@ -197,16 +205,19 @@ test('GoalAcceptCloseDialog previews stop with reason, closes open todos & gates
     const previews = calls.filter((c) => c.url.endsWith('/preview')).map((c) => c.body?.action_kind);
     assert.deepEqual(previews, [
       'goal.lifecycle',
-      'gate.resolve',
+      'todo.update',
       'todo.update',
       'goal.lifecycle', // Re-previewed after todo mutations!
     ]);
-    const gateParams = calls.find((c) => c.body?.action_kind === 'gate.resolve')!.body!.normalized_parameters as Record<string, unknown>;
-    assert.equal(gateParams.decision, 'approve');
-    assert.equal(gateParams.todo_id, 'todo-u1');
-    const todoParams = calls.find((c) => c.body?.action_kind === 'todo.update')!.body!.normalized_parameters as Record<string, unknown>;
-    assert.equal(todoParams.operation, 'complete');
-    assert.equal(todoParams.todo_id, 'todo-a1');
+    assert.equal(calls.some((c) => c.body?.action_kind === 'gate.resolve'), false, 'user_gate must never emit gate.resolve');
+    assert.equal(calls.some((c) => {
+      const params = c.body?.normalized_parameters as Record<string, unknown> | undefined;
+      return params?.decision === 'approve' || params?.todo_id === 'todo-u1';
+    }), false, 'user_gate must never be implicitly approved during closeout');
+    const todoPreviews = calls.filter((c) => c.body?.action_kind === 'todo.update')
+      .map((c) => c.body!.normalized_parameters as Record<string, unknown>);
+    assert.deepEqual(todoPreviews.map((p) => p.todo_id), ['todo-u-ordinary', 'todo-a1']);
+    assert.ok(todoPreviews.every((p) => p.operation === 'complete'));
 
     assert.deepEqual(markedThreads, [['t-review']]);
     assert.equal(changed, 1);
@@ -633,6 +644,134 @@ test('P1-1: unclaimed agent todo omits agent_id, archived todos are ignored, and
     assert.deepEqual(todoPayloads.map((p) => p.todo_id), ['a-unclaimed', 'a-claimed']);
     assert.equal('agent_id' in todoPayloads[0]!, false, 'unclaimed agent todo must omit agent_id completely');
     assert.equal(todoPayloads[1]!.agent_id, 'codex', 'claimed agent todo keeps owner agent_id');
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+    restoreDoc();
+  }
+});
+
+test('P1 regression: folded (>5) and gate-only user_gate items never emit gate.resolve or approve and disclose skip', async () => {
+  const savedFetch = globalThis.fetch;
+  const restoreDoc = installMockDocument();
+  const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+  let previewSeq = 0;
+  let mode: 'folded' | 'gateOnlyNoAgents' = 'folded';
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    calls.push({ url, body });
+
+    if (url.includes('/api/loopx/status.json?goal_id=g-accept')) {
+      if (mode === 'gateOnlyNoAgents') {
+        return Response.json(tasksPayload({
+          userItems: [
+            { todo_id: 'g-only', text: 'Approve production launch', status: 'open', role: 'user', task_class: 'user_gate' },
+          ],
+          registeredAgents: [],
+        }));
+      }
+      return Response.json(tasksPayload({
+        userItems: [
+          { todo_id: 'u-1', text: 'Ordinary user 1', status: 'open', role: 'user', bound_agent: 'codex' },
+          { todo_id: 'u-2', text: 'Ordinary user 2', status: 'open', role: 'user', bound_agent: 'codex' },
+          { todo_id: 'u-3', text: 'Ordinary user 3', status: 'open', role: 'user', bound_agent: 'codex' },
+          { todo_id: 'u-4', text: 'Ordinary user 4', status: 'open', role: 'user', bound_agent: 'codex' },
+          { todo_id: 'u-5', text: 'Ordinary user 5', status: 'open', role: 'user', bound_agent: 'codex' },
+          { todo_id: 'g-folded', text: 'Hidden gate decision', status: 'open', role: 'user', task_class: 'user_gate', blocks_agent: 'codex' },
+          { todo_id: 'g-cased', text: 'Mixed-case gate decision', status: 'open', role: 'user', task_class: ' USER_GATE ', blocks_agent: 'codex' },
+        ],
+        agentItems: [
+          { todo_id: 'a-6', text: 'Ordinary agent 6', status: 'open', role: 'agent', claimed_by: 'codex' },
+        ],
+      }));
+    }
+    if (url.endsWith('/api/loopx/api/actions/preview')) {
+      previewSeq += 1;
+      return Response.json({
+        proposal: {
+          proposal_id: `gp-${previewSeq}`,
+          action_kind: body?.action_kind,
+          status: 'preview_ready',
+          summary: String(body?.summary ?? ''),
+        },
+      });
+    }
+    if (url.endsWith('/apply')) {
+      return Response.json({
+        proposal: { proposal_id: url.split('/').at(-2), status: 'applied', summary: 'applied' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    // 1. Folded list (>5 ordinary items + 2 user_gate items placed past the first 5).
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptCloseDialog, {
+        token: 'tok',
+        goal: activeGoal,
+        onChanged() {},
+        onClose() {},
+      }));
+      await flush();
+    });
+    const foldedRendered = JSON.stringify(renderer!.toJSON());
+    assert.ok(foldedRendered.includes(t('loopx.acceptClose.closeTodos', 6)));
+    assert.ok(foldedRendered.includes(t('loopx.acceptClose.moreTodos', 1)));
+    assert.ok(foldedRendered.includes(t('loopx.acceptClose.skippedGates', 2)));
+    assert.doesNotMatch(foldedRendered, /Hidden gate decision/);
+    assert.doesNotMatch(foldedRendered, /Mixed-case gate decision/);
+
+    await act(async () => {
+      findDialogButton(renderer!, t('loopx.acceptClose.confirm')).props.onClick();
+      await flush(16);
+    });
+    assert.equal(calls.some((c) => c.body?.action_kind === 'gate.resolve'), false);
+    assert.equal(calls.some((c) => {
+      const params = c.body?.normalized_parameters as Record<string, unknown> | undefined;
+      return params?.decision === 'approve' || params?.todo_id === 'g-folded' || params?.todo_id === 'g-cased';
+    }), false);
+    const closedIds = calls
+      .filter((c) => c.url.endsWith('/preview') && c.body?.action_kind === 'todo.update')
+      .map((c) => (c.body!.normalized_parameters as Record<string, unknown>).todo_id);
+    assert.deepEqual(closedIds, ['u-1', 'u-2', 'u-3', 'u-4', 'u-5', 'a-6']);
+    assert.equal(
+      calls.filter((c) => c.url.endsWith('/preview') && c.body?.action_kind === 'goal.lifecycle').length,
+      2,
+    );
+    await act(async () => renderer!.unmount());
+
+    // 2. Gate-only Goal with no registered agents classifies as skippedGates (not skippedTodos) and stops cleanly.
+    mode = 'gateOnlyNoAgents';
+    calls.length = 0;
+    await act(async () => {
+      renderer = create(React.createElement(GoalAcceptCloseDialog, {
+        token: 'tok',
+        goal: activeGoal,
+        onChanged() {},
+        onClose() {},
+      }));
+      await flush();
+    });
+    const gateOnlyRendered = JSON.stringify(renderer!.toJSON());
+    assert.ok(gateOnlyRendered.includes(t('loopx.acceptClose.skippedGates', 1)));
+    assert.equal(gateOnlyRendered.includes(t('loopx.acceptClose.skippedTodos', 1)), false);
+    assert.equal(gateOnlyRendered.includes(t('loopx.acceptClose.closeTodos', 1)), false);
+    assert.doesNotMatch(gateOnlyRendered, /Approve production launch/);
+
+    await act(async () => {
+      findDialogButton(renderer!, t('loopx.acceptClose.confirm')).props.onClick();
+      await flush(8);
+    });
+    assert.equal(calls.some((c) => c.body?.action_kind === 'gate.resolve'), false);
+    assert.equal(calls.some((c) => c.body?.action_kind === 'todo.update'), false);
+    assert.deepEqual(
+      calls.filter((c) => c.url.endsWith('/preview')).map((c) => c.body?.action_kind),
+      ['goal.lifecycle'],
+    );
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = savedFetch;
