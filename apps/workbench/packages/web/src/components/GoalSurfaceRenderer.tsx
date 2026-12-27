@@ -35,6 +35,7 @@ import { Dialog } from './Dialog';
 import { GoalSurfaceCanvas, type SurfaceContext } from './GoalSurfaceCatalog';
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from './GoalSurfaceInspector';
 import { GoalSurfaceLoop } from './GoalSurfaceLoop';
+import { GoalSuggestionCards } from './GoalSuggestionCards';
 import { IconAlertTriangle, IconCheck, IconCheckCircle, IconChevron, IconClose, IconPlus, IconSliders, IconRefresh, IconSparkle, IconSurface, IconXCircle } from './icons';
 
 export { GoalSurfaceCanvas };
@@ -648,9 +649,11 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     </div>;
   }
 
+  const isDemoClient = Boolean((api as { isDemo?: boolean }).isDemo);
   function wrapOverview(canvas: ReactNode) {
     if (overview && liveData && ready && viewed === 'explore') {
       return <GoalSurfaceOverview reader={overview} token={token} detail={ready.detail} data={liveData} sinceChanges={sinceChanges}>
+        {!isDemoClient && <GoalSuggestionCards goalId={goalId} token={token} writable={!!ready?.writable} onAdopted={() => reload()} />}
         {canvas}
       </GoalSurfaceOverview>;
     }
