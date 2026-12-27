@@ -983,15 +983,17 @@ def test_queue_steering_reservation_fences_concurrent_automatic_claim(ordinary, 
         return native(**kwargs)
 
     monkeypatch.setattr(runtime, "steer_active_turn", pause)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         steering = pool.submit(request, f"/api/chat/sessions/{sid}/queue/{queued}/steer",
             {"target_turn_id": active, "client_ingress_id": "concurrent"})
         assert entered.wait(5)
         consumer = pool.submit(store.claim_next_queued_turn, sid)
-        assert not consumer.done()
+        release = pool.submit(store.release_active_turn, sid, "stale-turn")
+        assert not consumer.done() and not release.done()
         proceed.set()
         assert steering.result(timeout=10)[0] == 200
         assert consumer.result(timeout=10) is None
+        assert release.result(timeout=10) is False
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     assert store.load_turn(sid, queued)["status"] == "completed"
     starts = [json.loads(line) for line in capture.read_text().splitlines() if json.loads(line)["method"] == "turn/start"]

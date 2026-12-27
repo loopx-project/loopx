@@ -198,10 +198,9 @@ class _TurnEventBuffer:
             return
         progress = self.progress if start is None else {**self.progress, "upstream_turn_id": start.get("upstream_turn_id")}
         try:
-            # Queued steering holds the Session fence and needs the same
-            # stdio worker to settle its receipt. Wait outside that worker
-            # only on close. Start must still publish the upstream identity.
-            with self.store._session_lock(self.session_id) if self.closed else nullcontext():
+            # Only close joins the queue writers. Start must still publish
+            # the upstream identity, and optional progress can defer.
+            with self.store._session_dispatch_lock(self.session_id) if self.closed else nullcontext():
                 saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
         except EffectRuntimeResponseAmbiguous:
             if force:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -38,7 +38,7 @@ from .ingress_common import (
     LIVE_STEERING_MANAGED_ADAPTER_KINDS as LIVE_STEERING_MANAGED_ADAPTER_KINDS,
     as_dict, attached_live_steering_unavailable as attached_live_steering_unavailable,
     chat_store_transact, session_live_steering_supported as session_live_steering_supported,
-    store_cache_dropper, track_held_chat_lock,
+    current_held_lock_witnesses, store_cache_dropper, track_held_chat_lock,
 )
 from .ingress_queue import settle_expired_queued_turns
 from .journal import CachedJournalRows, decode_chat_journal
@@ -155,6 +155,14 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
     def _session_lock(self, session_id: str) -> threading.Lock:
         with self._session_lock_guard:
             return self._session_locks.setdefault(_opaque_id(session_id, field="session_id"), threading.Lock())
+
+    def _session_dispatch_lock(self, session_id: str) -> AbstractContextManager[object]:
+        # A steering writer needs the shared stdio worker to settle its
+        # receipt before releasing the Session file lock. Queue writers
+        # must wait locally, unless this thread already owns that fence.
+        if current_held_lock_witnesses((self._session_path(session_id),)):
+            return nullcontext()
+        return self._session_lock(session_id)
 
     @contextmanager
     def _locked_session_path(self, session_id: str, operation: str) -> Iterator[Path]:
@@ -325,7 +333,8 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             params["last_activity_at"] = last_activity_at
         if last_error_code is not _SESSION_RELEASE_UNSET:
             params["last_error_code"] = last_error_code
-        return bool(self._tx("session.release_active_turn", params, held_lock_paths=(self._session_path(session_id),)).get("released"))
+        with self._session_dispatch_lock(session_id):
+            return bool(self._tx("session.release_active_turn", params, held_lock_paths=(self._session_path(session_id),)).get("released"))
 
     def latest_session(self, *, goal_id: str | None, agent_id: str, channel_id: str | None = None) -> dict[str, Any] | None:
         return max(self.resumable_session_candidates(goal_id=goal_id, agent_id=agent_id, channel_id=channel_id), key=_session_recency_key, default=None)
@@ -454,7 +463,11 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
 
     def claim_next_queued_turn(self, session_id: str, *, host_claim_id: str | None = None, admitted_goal_instance_id: str | None = None, admission_validator: Any | None = None) -> dict[str, Any] | None:
         if admission_validator is None:
-            raw = self._tx("session.claim_next_queued_turn", {"session_id": session_id, "host_claim_id": host_claim_id, "admitted_goal_instance_id": admitted_goal_instance_id}, held_lock_paths=(self._session_path(session_id),)).get("turn")
+            with self._session_dispatch_lock(session_id):
+                raw = self._tx("session.claim_next_queued_turn", {
+                    "session_id": session_id, "host_claim_id": host_claim_id,
+                    "admitted_goal_instance_id": admitted_goal_instance_id,
+                }, held_lock_paths=(self._session_path(session_id),)).get("turn")
             return as_dict(raw) if isinstance(raw, dict) else None
         with self._locked_session_path(session_id, "claim_session_queue_turn") as session_path:
             pre = self._tx("session.claim_next_queued_turn", {"session_id": session_id, "host_claim_id": host_claim_id, "admitted_goal_instance_id": admitted_goal_instance_id, "precheck_active": True}, held_lock_paths=(session_path,))
