@@ -1888,7 +1888,11 @@ def check_contract(
             for entry in boundary_lists[key]:
                 add_global_error(code, f"{prefix}{entry}")
         if public_boundary_scan["ok"]:
-            label = "completed with warnings" if boundary_warnings else "clean"
+            label = (
+                "completed with warnings"
+                if boundary_warnings or credential_reference_hits
+                else "clean"
+            )
             checks.append(f"public boundary scan {label}: {boundary.get('scanned_files')} files")
         else:
             for hit in boundary.get("blocking_hits", boundary.get("hits")) or []:

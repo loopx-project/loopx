@@ -33,7 +33,7 @@ blockers in `blocking_hits`. Non-literal credential environment/example
 references are recorded separately in `credential_reference_hits` and counted in
 the checks summary instead of being copied into `warnings`. A private IP alone is
 ambiguous: it remains a located warning. Neither such warnings nor downgraded
-credential references block the check: warnings label it **completed with
+credential references block the check, but both label it **completed with
 warnings**, never clean, while downgraded credential references stay visible in
 `credential_reference_hits` and the checks summary. This is heuristic assistance,
 not proof that arbitrary content is safe or secret.
@@ -41,8 +41,8 @@ not proof that arbitrary content is safe or secret.
 既有扫描器在 `hits` 保留非凭据规则定位，`blocking_hits` 保留字面凭据、私有来源/
 路径内容及非公开 registry 等阻断项。非字面凭据环境变量/示例引用另存入
 `credential_reference_hits`，并在检查摘要中计数，不再复制进 `warnings`。单独
-内网 IP 属于含糊信号，仍显示带位置的提示。提示与降级的凭据引用均不阻断检查：
-提示使检查显示为 **completed with warnings**，不称 clean；降级的凭据引用仍在
+内网 IP 属于含糊信号，仍显示带位置的提示。提示与降级的凭据引用均不阻断检查，
+但都会使检查显示为 **completed with warnings**，不称 clean；降级的凭据引用仍在
 `credential_reference_hits` 与检查摘要中可见。规则是辅助检查，不能证明任意内容
 安全或含有秘密。
 

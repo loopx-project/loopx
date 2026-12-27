@@ -755,7 +755,7 @@ def test_downgraded_credential_references_stay_out_of_warnings_while_blocking_hi
     assert "doc.md:1: credential" not in contract["warnings"]
     assert not any(item.endswith(": credential") for item in contract["warnings"])
     assert "credential references downgraded: 1 non-literal hits" in contract["checks"]
-    assert "public boundary scan clean: 1 files" in contract["checks"]
+    assert "public boundary scan completed with warnings: 1 files" in contract["checks"]
 
     real_value = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
     (tmp_path / "leak.md").write_text(f"{auth_header} {bearer} {real_value}\n", encoding="utf-8")
