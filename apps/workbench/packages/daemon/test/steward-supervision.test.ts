@@ -2337,3 +2337,53 @@ test('an external reopen during a scan is processed on the next tick exactly onc
     await h.cleanup();
   }
 });
+
+test('a restart inspects delegated work once without replaying unrelated closed turns or tool payloads', async () => {
+  let h = createSupervisionServices({});
+  try {
+    const unrelated = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Ordinary' });
+    h.adapter.enqueue(async (_, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: '需要继续吗？' } });
+      return { stopReason: 'end_turn' };
+    });
+    await h.manager.startTurn(unrelated.id, { text: 'Discuss' });
+    await waitFor(() => h.store.getThread(unrelated.id)?.status === 'idle');
+    h.adapter.enqueue(async (_, hooks) => {
+      hooks.emit({ type: 'tool.start', data: { id: 'call', title: 'Search', input: { text: 'x'.repeat(65536) } } });
+      hooks.emit({ type: 'message.delta', data: { text: 'Draft' } });
+      hooks.emit({ type: 'message.replace', data: { previous: 'Draft', text: 'Ready for verification' } });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Worker', objective: 'prepare', cwd: h.workdir, doneWhen: ['verified'] }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    h.ledger.supervision.grantTaskSupervision(task.id);
+    await h.shutdown();
+    h = createSupervisionServices({}, h);
+    const visited: string[] = [];
+    const list = h.manager.listThreads.bind(h.manager);
+    h.manager.listThreads = opts => {
+      const threads = list(opts);
+      visited.push(...threads.map(t => t.id));
+      return threads;
+    };
+    const fullReads: string[] = [];
+    const full = h.store.listTurnEvents.bind(h.store);
+    h.store.listTurnEvents = (...args) => { fullReads.push(args[0]); return full(...args); };
+    const tick = await h.ledger.supervision.tick(h.now());
+    assert.deepEqual(visited, [task.threadId]);
+    assert.deepEqual(fullReads, []);
+    assert.equal(tick.questionsDetected, 0);
+    assert.equal(tick.reviewsRun, 1);
+    const [report] = h.ledger.supervision.listTaskReviews(task.id);
+    assert.equal(report?.verdict, 'pending_verification');
+    assert.match(report!.summary, /Ready for verification/);
+    assert.doesNotMatch(report!.summary, /Draft/);
+    assert.equal((await h.ledger.supervision.tick(h.now())).reviewsRun, 0);
+    assert.equal(h.ledger.supervision.listTaskReviews(task.id).length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
