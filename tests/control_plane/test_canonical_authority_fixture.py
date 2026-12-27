@@ -184,7 +184,7 @@ def test_canonical_worker_timeout_returns_while_descendant_holds_output(tmp_path
         worker.close()
 
 
-def test_share_module_sqlite_runtime_reuses_and_retires_on_module_teardown(
+def test_share_module_sqlite_runtime_reuses_and_retires_tcp_on_module_teardown(
     tmp_path, tmp_path_factory, monkeypatch,
 ):
     from types import SimpleNamespace
@@ -198,6 +198,8 @@ def test_share_module_sqlite_runtime_reuses_and_retires_on_module_teardown(
         restart_effect_runtime,
     )
 
+    # Module teardown owns published TCP servers. The client owns its stdio child.
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
     finalizers = []
     module_node = SimpleNamespace(name="test_shared_module_fixture.py", stash={}, addfinalizer=finalizers.append)
     fake_request = SimpleNamespace(
