@@ -56,8 +56,34 @@ def test_generated_bytecode_does_not_retag_the_installed_artifact(owned_package)
     assert manifest.release_runtime_identity() == before
 
 
+def test_bytecode_exclusion_does_not_hide_a_redirect(owned_package):
+    package, _ = owned_package
+    cache = package / "__pycache__"
+    cache.mkdir()
+    (cache / "ignored.pyc").symlink_to(package / "release_manifest.py")
+    assert "package_fingerprint" not in manifest.release_runtime_identity()
+
+
+def test_incomplete_directory_scan_cannot_certify_wheel_ownership(owned_package, monkeypatch):
+    package, _ = owned_package
+    unreadable = package / "unlisted"
+    unreadable.mkdir()
+    (unreadable / "extra.py").write_text("extra")
+    scan = os.scandir
+
+    def deny_directory(path="."):
+        if path == unreadable or path == str(unreadable):
+            raise PermissionError("catalog unavailable")
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", deny_directory)
+    assert "package_fingerprint" not in manifest.release_runtime_identity()
+
+
 @pytest.fixture
-def runtime_identity_wheel(tmp_path: Path) -> Path:
+def runtime_identity_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Probe the test wheel even when the parent runs from a release snapshot.
+    monkeypatch.delenv("LOOPX_RELEASE_ROOT", raising=False)
     # Use the production identity module and its imports in a small real wheel.
     version = manifest.__version__
     metadata = f"loopx-{version}.dist-info"
