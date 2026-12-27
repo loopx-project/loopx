@@ -4,6 +4,7 @@ import atexit
 import errno as errno
 import hashlib
 import json
+import logging
 import math as math
 import os
 import secrets
@@ -49,6 +50,7 @@ from .runtime.effect_client_errors import (
     EffectRuntimeResponseAmbiguous as EffectRuntimeResponseAmbiguous,
     EffectRuntimeStartupError as EffectRuntimeStartupError,
     EffectRuntimeTransientIOError as EffectRuntimeTransientIOError,
+    LOCAL_CONTROL_READS,
     _remote_runtime_error,
 )
 from .runtime.effect_readiness import (
@@ -78,7 +80,8 @@ from .runtime.process_priority import (
 from .runtime.stdio_transport import EffectRuntimeStdio
 from .runtime.tcp_pool import (
     close_pooled_endpoint, encode_rpc_json as _encode_rpc_json,
-    exchange_tcp_frame, source_number_tokens as source_number_tokens, tcp_keepalive_eligible,
+    exchange_tcp_frame as _tcp_response_frame, source_number_tokens as source_number_tokens,
+    MAX_RESPONSE_BYTES as MAX_RESPONSE_BYTES, tcp_keepalive_eligible,
 )
 
 EFFECT_RUNTIME_REQUEST_SCHEMA_VERSION = "loopx_effect_runtime_request_v0"
@@ -86,7 +89,6 @@ EFFECT_RUNTIME_RESPONSE_SCHEMA_VERSION = "loopx_effect_runtime_response_v1"
 EFFECT_RUNTIME_INFO_SCHEMA_VERSION = "loopx_effect_runtime_info_v0"
 EFFECT_RUNTIME_STARTUP_ERROR_SCHEMA_VERSION = "loopx_effect_runtime_startup_error_v0"
 EFFECT_RUNTIME_RESTART_SCHEMA_VERSION = "loopx_effect_runtime_restart_v0"
-MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_LOCAL_SNAPSHOT_BYTES = 64 * 1024 * 1024
 # Shared packaged transport eligibility; business authority stays with each method.
@@ -138,6 +140,10 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 # turns an in-flight write into an avoidable ambiguous response.
 CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS = 45.0
 CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS = 15.0
+# A local read may queue behind a canonical writer on the same runtime.
+# Bound the complete response after dispatch, independently of connect/send.
+LOCAL_READ_RESPONSE_SECONDS = CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS
+
 _RUNTIME_SOURCE_SUFFIXES = frozenset({".json", ".ts"})
 _RUNTIME_SOURCE_PATHS = frozenset({"runtime/private_permissions.py", "measure-worker.cjs"})
 _RuntimeSourceSnapshot: TypeAlias = tuple[tuple[str, int, int, int], ...]
@@ -822,34 +828,13 @@ def _stop_effect_runtime(
     )
 
 
-def _tcp_response_frame(
-    info: Mapping[str, object],
-    encoded: bytes,
-    *,
-    method: str,
-    timeout: float,
-) -> bytes:
-    port_value = info["port"]
-    if not isinstance(port_value, (int, str, bytes)):
-        raise TypeError(f"invalid runtime port: {type(port_value).__name__}")
-    host, port, token = str(info["host"]), int(port_value), str(info.get("token", ""))
-    use_pool = tcp_keepalive_eligible(method=method, connect_fn=socket.create_connection)
-    if method == "runtime.shutdown":
-        close_pooled_endpoint(host, port)
-    return exchange_tcp_frame(
-        host=host, port=port, token=token, encoded=encoded, timeout=timeout,
-        max_response_bytes=MAX_RESPONSE_BYTES, connect_fn=socket.create_connection,
-        use_pool=use_pool, permission_error=EffectRuntimeHostPermissionError,
-        ambiguous_error=lambda: EffectRuntimeResponseAmbiguous(method, timeout=timeout),
-    )
-
-
 def _request_with_info(
     info: Mapping[str, object],
     *,
     request_id: str,
     method: str,
     params: Mapping[str, object],
+    response_timeout: float | None = None,
     timeout: float,
     large_local_snapshot: bool = False,
     pipe: EffectRuntimeStdio | None = None,
@@ -899,13 +884,23 @@ def _request_with_info(
             raise EffectRuntimeRejected(
                 "TypeScript Effect runtime request is oversized", diagnostic_code="request_too_large",
             )
-        if pipe is None:
-            frame = _tcp_response_frame(info, encoded, method=method, timeout=timeout)
-        else:
-            try:
-                frame = pipe.exchange(encoded, timeout, MAX_RESPONSE_BYTES)
-            except (OSError, EOFError, ValueError) as exc:
-                raise EffectRuntimeResponseAmbiguous(method, timeout=timeout) from exc
+        started = time.monotonic()
+        options = {"response_timeout": response_timeout} if response_timeout is not None else {}
+        try:
+            if pipe is None:
+                frame = _tcp_response_frame(info, encoded, method=method, timeout=timeout, **options)
+            else:
+                try:
+                    frame = pipe.exchange(encoded, timeout, MAX_RESPONSE_BYTES, **options)
+                except (OSError, EOFError, ValueError) as exc:
+                    raise EffectRuntimeResponseAmbiguous(method, timeout=response_timeout or timeout) from exc
+        finally:
+            elapsed = time.monotonic() - started
+            if response_timeout is not None and elapsed >= 5.0:
+                logging.getLogger(__name__).warning(
+                    "Slow local Effect read method=%s elapsed_ms=%d", method, elapsed * 1000,
+                )
+        timeout = response_timeout or timeout
         try:
             response: object = json.loads(frame.split(b"\n", 1)[0])
         except (ValueError, RecursionError):
@@ -1719,6 +1714,7 @@ def _request_stdio_runtime(
     request_id: str,
     method: str,
     params: Mapping[str, object],
+    response_timeout: float | None = None,
     timeout: float,
     large_local_snapshot: bool,
 ) -> dict[str, object]:
@@ -1739,7 +1735,7 @@ def _request_stdio_runtime(
                 params=params,
                 timeout=timeout,
                 large_local_snapshot=large_local_snapshot,
-                pipe=runtime.pipe,
+                pipe=runtime.pipe, response_timeout=response_timeout,
             )
         except (EffectRuntimeResponseAmbiguous, KeyboardInterrupt, SystemExit):
             runtime.pipe.close(reap_in_background=True)
@@ -1776,18 +1772,23 @@ def effect_runtime_request(
     method: str,
     params: Mapping[str, object],
     *,
-    timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    timeout: float | None = None,
     retry_safe: bool = True,
     large_local_snapshot: bool = False,
 ) -> dict[str, object]:
     """Call the managed TS runtime, retrying only idempotent typed effects."""
+    response_timeout = LOCAL_READ_RESPONSE_SECONDS if (
+        timeout is None and method in LOCAL_CONTROL_READS
+    ) else None
+    if timeout is None:
+        timeout = DEFAULT_REQUEST_TIMEOUT_SECONDS
     use_stdio = _uses_stdio_runtime()
     fingerprint = _runtime_fingerprint_for_request()
     request_id = str(uuid.uuid4())
     if use_stdio:
         return _request_stdio_runtime(
             fingerprint, request_id=request_id, method=method, params=params,
-            timeout=timeout, large_local_snapshot=large_local_snapshot,
+            timeout=timeout, large_local_snapshot=large_local_snapshot, response_timeout=response_timeout,
         )
     info_path: Path | None = None
     last_error: OSError | RuntimeError | None = None
@@ -1810,7 +1811,7 @@ def effect_runtime_request(
                         if _should_avoid_publishing_shared_runtime():
                             return _request_stdio_runtime(
                                 fingerprint, request_id=request_id, method=method, params=params,
-                                timeout=timeout, large_local_snapshot=large_local_snapshot,
+                                timeout=timeout, large_local_snapshot=large_local_snapshot, response_timeout=response_timeout,
                             )
                         info = _start_runtime(
                             fingerprint=fingerprint, info_path=info_path,
@@ -1823,7 +1824,7 @@ def effect_runtime_request(
                 scope.invalidate_runtime_info(cache_key)
             return _request_with_info(
                 info, request_id=request_id, method=method, params=params,
-                timeout=timeout, large_local_snapshot=large_local_snapshot,
+                timeout=timeout, large_local_snapshot=large_local_snapshot, response_timeout=response_timeout,
             )
         except (
             EffectRuntimeRemoteError, EffectRuntimeResponseAmbiguous,
@@ -1869,7 +1870,7 @@ def effect_runtime_result(
     method: str,
     params: Mapping[str, object],
     *,
-    timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    timeout: float | None = None,
     retry_safe: bool = True,
     large_local_snapshot: bool = False,
 ) -> Any:
