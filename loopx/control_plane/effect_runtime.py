@@ -80,7 +80,7 @@ from .runtime.process_priority import (
 from .runtime.stdio_transport import EffectRuntimeStdio
 from .runtime.tcp_pool import (
     close_pooled_endpoint, encode_rpc_json as _encode_rpc_json,
-    exchange_tcp_frame as _tcp_response_frame, source_number_tokens as source_number_tokens,
+    exchange_tcp_frame, source_number_tokens as source_number_tokens,
     MAX_RESPONSE_BYTES as MAX_RESPONSE_BYTES, tcp_keepalive_eligible,
 )
 
@@ -888,7 +888,7 @@ def _request_with_info(
         options = {"response_timeout": response_timeout} if response_timeout is not None else {}
         try:
             if pipe is None:
-                frame = _tcp_response_frame(info, encoded, method=method, timeout=timeout, **options)
+                frame = exchange_tcp_frame(info, encoded, method=method, timeout=timeout, **options)
             else:
                 try:
                     frame = pipe.exchange(encoded, timeout, MAX_RESPONSE_BYTES, **options)

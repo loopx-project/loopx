@@ -289,7 +289,7 @@ def test_guarded_worker_projects_original_replan_outcome(tmp_path, monkeypatch, 
                     fault.setattr(tempfile, "gettempdir", unavailable_tempdir)
                 else:
                     fault.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
-                    fault.setattr(effect_runtime, "_tcp_response_frame", observer_response)
+                    fault.setattr(effect_runtime, "exchange_tcp_frame", observer_response)
                 return observe(*args, **kwargs)
 
         monkeypatch.setattr(worker, "_host_result", observe_with_outage)
