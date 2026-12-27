@@ -2577,7 +2577,9 @@ export class WorkerSessionRetrieval {
       const unverifiedLineage = params.providerCallCount > 0 && resolved.authorizedTargets.some(t => !t.binding) &&
         (params.coverageState === 'complete' || params.coverageState === 'partial');
       const coverageState = unverifiedLineage ? 'partial' : params.coverageState;
-      const reasonCode = unverifiedLineage && (params.reasonCode === 'ok' || params.reasonCode === 'no_matches')
+      // Missing lineage limits coverage, but an empty search still describes the readable subset.
+      const reasonCode = unverifiedLineage && (params.reasonCode === 'ok' ||
+        (operation !== 'search' && params.reasonCode === 'no_matches'))
         ? 'target_unreadable'
         : params.reasonCode;
       const target = resolved.authorizedTargets.length === 1 ? resolved.authorizedTargets[0] : undefined;
