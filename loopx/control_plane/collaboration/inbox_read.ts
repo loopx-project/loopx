@@ -2,7 +2,7 @@ import {assertFiniteJsonNumbers, isPeerMailboxBusy, peerMessage, peerMessageName
 import deliveryContract from "./return_delivery_contract.json" with {type: "json"};
 /** Local Inbox read transactions; provider observations remain explicit Host IO. */
 import {createHash, randomBytes} from "node:crypto";
-import {constants, closeSync, fstatSync, openSync, readSync, readdirSync, statSync} from "node:fs";
+import {constants, closeSync, fstatSync, lstatSync, openSync, readSync, readdirSync} from "node:fs";
 import {basename, dirname, isAbsolute, join, resolve, toNamespacedPath} from "node:path";
 import {setImmediate as yieldToRuntime} from "node:timers/promises";
 import type {JsonObject} from "../effect_program.ts";
@@ -58,9 +58,40 @@ const EMPTY_DISK_FILES: ReadonlySet<string> = new Set();
 
 function fail(message: string): never { throw new EffectRuntimeRequestError(message); }
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException)?.code === "ENOENT"; }
+function assertUnlinkedManagerContextChain(targetPath: string, includeLeaf = false): void {
+  const chain: string[] = [];
+  let cursor = includeLeaf ? targetPath : dirname(targetPath);
+  let anchored = false;
+  while (true) {
+    chain.push(cursor);
+    const parent = dirname(cursor);
+    if (basename(cursor) === "manager-context" && basename(parent) === ".local") {
+      chain.push(parent);
+      anchored = true;
+      break;
+    }
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  if (!anchored) return;
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const stat = lstatSync(toNamespacedPath(chain[i]), {bigint: true, throwIfNoEntry: false});
+    if (!stat) break;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) fail("invalid manager context directory");
+  }
+}
 function present(path: string): boolean {
-  try { statSync(path); return true; }
-  catch (error) { if (missing(error)) return false; throw error; }
+  assertUnlinkedManagerContextChain(path, false);
+  const stat = lstatSync(toNamespacedPath(path), {bigint: true, throwIfNoEntry: false});
+  if (!stat) return false;
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n) fail("invalid manager context record");
+  return true;
+}
+function assertSafeWriteTarget(path: string): void {
+  assertUnlinkedManagerContextChain(path, false);
+  const stat = lstatSync(toNamespacedPath(path), {bigint: true, throwIfNoEntry: false});
+  if (!stat) return;
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n) fail("invalid manager context record");
 }
 function recordFailure(error: unknown): boolean {
   if (isPeerMailboxBusy(error)) return false;
@@ -84,15 +115,21 @@ function readRecord(path: string): JsonObject {
   return peerMessage(path) ?? readFileRecord(path);
 }
 function readFileRecord(path: string): JsonObject {
-  const fd = openSync(toNamespacedPath(path), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  assertUnlinkedManagerContextChain(path, false);
+  const namespaced = toNamespacedPath(path);
+  const fd = openSync(namespaced, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) fail("invalid manager context record");
+    const stat = fstatSync(fd, {bigint: true});
+    const entry = lstatSync(namespaced, {bigint: true});
+    if (entry.isSymbolicLink() || !stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino
+        || stat.nlink !== 1n || entry.nlink !== 1n) {
+      fail("invalid manager context record");
+    }
     const limit = 128_000;
-    if (stat.size > limit) fail("manager context record too large");
+    if (stat.size > BigInt(limit)) fail("manager context record too large");
     // Most receipts are small. Read one byte past the observed size so an
     // in-place append still gets the same bounded read through EOF.
-    let buffer = Buffer.alloc(stat.size + 1);
+    let buffer = Buffer.alloc(Number(stat.size) + 1);
     let size = 0, count: number;
     while ((count = readSync(fd, buffer, size, buffer.length - size, null)) > 0) {
       size += count;
@@ -117,7 +154,12 @@ function readFileRecord(path: string): JsonObject {
   } finally { closeSync(fd); }
 }
 function readDirJsonNames(folder: string): string[] | null {
-  try { return readdirSync(toNamespacedPath(folder)).filter(name => name.endsWith(".json")); }
+  assertUnlinkedManagerContextChain(folder, false);
+  const namespaced = toNamespacedPath(folder);
+  const stat = lstatSync(namespaced, {bigint: true, throwIfNoEntry: false});
+  if (!stat) return null;
+  if (stat.isSymbolicLink() || !stat.isDirectory()) fail("invalid manager context directory");
+  try { return readdirSync(namespaced).filter(name => name.endsWith(".json")); }
   catch (error) { if (missing(error)) return null; throw error; }
 }
 function names(folder: string, resultsAfter?: string): string[] {
@@ -1022,14 +1064,18 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
           legacy_assessment: observation.value ?? null, legacy_assessment_unavailable: observation.state === "unavailable"});
         if (plan.changed) {
           const path = entryPath(source, id);
+          assertSafeWriteTarget(path);
           updatePeerReceiver(path, plan.entry as JsonObject);
           await atomicWriteJson(path, plan.entry as JsonObject);
         }
         return plan.readback as JsonObject;
       }
-      if (!present(readPath)) await atomicWriteJson(readPath,
-        {...Object.fromEntries(["request_id", "goal_id", "agent_id", "goal_ref"].filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
-          read_at: params.observed_at, kind: "receiver_cli_read"});
+      if (!present(readPath)) {
+        assertSafeWriteTarget(readPath);
+        await atomicWriteJson(readPath,
+          {...Object.fromEntries(["request_id", "goal_id", "agent_id", "goal_ref"].filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
+            read_at: params.observed_at, kind: "receiver_cli_read"});
+      }
       return null;
     }));
   }
@@ -1063,7 +1109,10 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
         unavailablePeerReads.push(address);
         return undefined;
       }
-      if (plan.receipt) await atomicWriteJson(path, plan.receipt);
+      if (plan.receipt) {
+        assertSafeWriteTarget(path);
+        await atomicWriteJson(path, plan.receipt);
+      }
       return plan.token;
     });
     if (readToken !== undefined) peerReadTokens[address] = readToken;

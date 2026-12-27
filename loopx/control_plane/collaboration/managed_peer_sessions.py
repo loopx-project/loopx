@@ -28,6 +28,13 @@ from ..agents.host_thread_activity import (
 )
 from ..effect_runtime import effect_runtime_result
 from ..projects.registry_codec import decode_registry_snapshot
+from .collaboration_regular_file_io import (
+    DEFAULT_COLLABORATION_MAX_BYTES,
+    SESSION_METADATA_MAX_BYTES,
+    assert_regular_directory,
+    read_regular_file_bytes,
+    read_regular_file_text,
+)
 
 CHAT_RUNTIME_ROOTS_ENV = "LOOPX_CHAT_RUNTIME_ROOTS"
 MANAGED_RUNTIME_HOST_SURFACE = "managed_runtime"
@@ -98,9 +105,12 @@ def _service_chat_runtime_root_for_registry(
     home = Path.home() if user_home is None else user_home
     plist_path = home / "Library" / "LaunchAgents" / "com.loopx.chat.plist"
     try:
-        if plist_path.is_symlink() or not plist_path.is_file():
-            return None
-        payload = plistlib.loads(plist_path.read_bytes())
+        plist_bytes = read_regular_file_bytes(
+            plist_path,
+            max_bytes=SESSION_METADATA_MAX_BYTES,
+            label="LaunchAgent plist",
+        )
+        payload = plistlib.loads(plist_bytes)
         if not isinstance(payload, dict):
             return None
         from ...hosts.managed_service_runtime import _service_command
@@ -110,13 +120,18 @@ def _service_chat_runtime_root_for_registry(
         if not raw_reg:
             return None
         service_reg = Path(raw_reg).expanduser()
-        if not service_reg.is_absolute() or service_reg.is_symlink() or not service_reg.is_file():
+        if not service_reg.is_absolute():
             return None
+        service_reg_bytes = read_regular_file_bytes(
+            service_reg,
+            max_bytes=DEFAULT_COLLABORATION_MAX_BYTES,
+            label="service registry",
+        )
         target_reg = registry_path.expanduser().resolve()
         service_doc: dict[str, Any] | None = None
         linked = _same_resolved_path(service_reg, target_reg)
         if not linked:
-            service_doc = decode_registry_snapshot(service_reg, service_reg.read_bytes())
+            service_doc = decode_registry_snapshot(service_reg, service_reg_bytes)
             anchor = service_reg.parent
             for goal in registry_goals(service_doc):
                 for key in ("source_registry", "authority_registry"):
@@ -133,7 +148,7 @@ def _service_chat_runtime_root_for_registry(
             root = Path(raw_root).expanduser()
             return root.resolve() if root.is_absolute() else None
         if service_doc is None:
-            service_doc = decode_registry_snapshot(service_reg, service_reg.read_bytes())
+            service_doc = decode_registry_snapshot(service_reg, service_reg_bytes)
         return resolve_runtime_root(service_doc, None, registry_path=service_reg).expanduser().resolve()
     except (OSError, ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
         return None
@@ -161,8 +176,12 @@ def discover_chat_runtime_roots(
         doc = dict(registry_snapshot) if isinstance(registry_snapshot, Mapping) else None
         if doc is None:
             try:
-                if registry_path.is_file():
-                    doc = decode_registry_snapshot(registry_path, registry_path.expanduser().read_bytes())
+                raw_registry = read_regular_file_bytes(
+                    registry_path.expanduser(),
+                    max_bytes=DEFAULT_COLLABORATION_MAX_BYTES,
+                    label="registry",
+                )
+                doc = decode_registry_snapshot(registry_path, raw_registry)
             except (OSError, ValueError, TypeError):
                 doc = None
         if doc is not None:
@@ -205,7 +224,12 @@ def _scan_session_metadata(roots: Sequence[Path]) -> tuple[list[dict[str, Any]],
         chat_dir = root / "chat"
         sessions_dir = chat_dir / "sessions"
         try:
-            if chat_dir.is_symlink() or sessions_dir.is_symlink() or not sessions_dir.is_dir():
+            if not assert_regular_directory(
+                sessions_dir,
+                allow_missing=True,
+                anchor=root,
+                label="managed peer sessions directory",
+            ):
                 continue
             with os.scandir(sessions_dir) as entries:
                 session_dirs = sorted(
@@ -218,9 +242,15 @@ def _scan_session_metadata(roots: Sequence[Path]) -> tuple[list[dict[str, Any]],
         for dir_name, session_dir in session_dirs:
             meta_path = session_dir / "session.json"
             try:
-                if meta_path.is_symlink() or not meta_path.is_file():
-                    continue
-                payload = json.loads(meta_path.read_text(encoding="utf-8"))
+                text = read_regular_file_text(
+                    meta_path,
+                    max_bytes=SESSION_METADATA_MAX_BYTES,
+                    anchor=sessions_dir,
+                    label="managed peer session metadata",
+                )
+                payload = json.loads(text)
+            except FileNotFoundError:
+                continue
             except (OSError, UnicodeDecodeError, ValueError):
                 corrupt.add(dir_name)
                 continue

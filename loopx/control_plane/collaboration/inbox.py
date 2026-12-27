@@ -26,6 +26,12 @@ from ...file_lock import (
     write_bytes_atomic,
 )
 from . import peer_mailbox
+from .collaboration_regular_file_io import (
+    MANAGER_CONTEXT_RECORD_MAX_BYTES,
+    assert_regular_directory,
+    assert_regular_write_target,
+    read_regular_file_text,
+)
 from ..runtime.file_paths import windows_extended_path
 from ..content_digest import BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN
 from ..effect_runtime import effect_runtime_request_scope
@@ -111,7 +117,21 @@ def _write(path: Path, value: dict) -> None:
     _write_file(path, value)
 
 
+def _manager_context_anchor(path: Path) -> Path | None:
+    """Locate runtime_root above `.local/manager-context` without traversing system symlinks."""
+    parts = path.parts
+    for index in range(len(parts) - 1):
+        if parts[index] == ".local" and parts[index + 1] == "manager-context":
+            return Path(*parts[:index]) if index > 0 else None
+    return None
+
+
 def _write_file(path: Path, value: dict) -> None:
+    assert_regular_write_target(
+        path,
+        anchor=_manager_context_anchor(path),
+        label="manager context record",
+    )
     # A concurrent status reader on Windows can briefly deny replacement.
     # Retry only the atomic publication, inside the caller's existing fence.
     write_bytes_atomic(
@@ -130,10 +150,14 @@ def _read(path: Path) -> dict:
 
 
 def _read_file(path: Path) -> dict:
-    size = path.stat().st_size
-    if size > 128_000:
-        raise ValueError("manager context record too large")
-    value = json.loads(path.read_text(encoding="utf-8"))
+    text = read_regular_file_text(
+        path,
+        max_bytes=MANAGER_CONTEXT_RECORD_MAX_BYTES,
+        label="manager context record",
+        anchor=_manager_context_anchor(path),
+        too_large_error="manager context record too large",
+    )
+    value = json.loads(text)
     if not isinstance(value, dict):
         raise ValueError("invalid manager context record")
     return value
@@ -480,12 +504,14 @@ def acknowledge(
                 "current_request_revision": plan["view"]["revision"], "request_control": plan["view"]}
         if request_revision is not None or request_revision_digest is not None:
             raise ValueError("explicit revision assessment requires a controlled request")
-        if path.exists():
-            read = _read if include_peer else _read_file
-            if {k: v for k, v in read(path).items() if k != "decided_at"} != value:
-                raise ValueError("context decision already recorded")
-        else:
+        decision_reader = _read if include_peer else _read_file
+        try:
+            existing_decision = decision_reader(path)
+        except FileNotFoundError:
             _write(path, value | {"decided_at": _now()})
+        else:
+            if {k: v for k, v in existing_decision.items() if k != "decided_at"} != value:
+                raise ValueError("context decision already recorded")
     return {"ok": True, **value}
 
 
@@ -537,10 +563,13 @@ def record_read(root: Path, items: list[dict], *, scope: CollaborationGoalScope 
 
 def _receipt(root: Path, lane: str, row: dict[str, Any], *, include_peer: bool = True) -> tuple[dict[str, Any], str | None]:
     path = _root(root) / lane / (row["request_id"] + ".json")
-    if not path.exists():
-        return {}, None
     try:
         value = _read(path) if include_peer else _read_file(path)
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, TypeError):
+        return {}, lane + "_unreadable_or_conflicting"
+    try:
         if any(
             value.get(k) != row.get(k)
             for k in ("goal_id", "agent_id", "request_id", "goal_ref")
@@ -726,9 +755,17 @@ def record_result(
 
 def result_paths(folder: Path, *, include_peer: bool = True):
     """Enumerate the result-store layout, excluding delivery and lock sidecars."""
-    paths = {path for path in folder.glob("*.json")
-             if path.stem in {"decision", "conclusion"}
-             or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)}
+    if assert_regular_directory(
+        folder,
+        allow_missing=True,
+        anchor=_manager_context_anchor(folder),
+        label="manager context replies directory",
+    ):
+        paths = {path for path in folder.glob("*.json")
+                 if path.stem in {"decision", "conclusion"}
+                 or re.fullmatch(r"(?:conclusion|decision)-[0-9]{8}", path.stem)}
+    else:
+        paths = set()
     if include_peer:
         paths.update(folder / (key + ".json") for key in peer_mailbox.result_keys(folder))
     return sorted(paths, key=lambda path: (path.stem not in {"decision", "conclusion"},
@@ -791,7 +828,13 @@ def _result_observation(key, value):
 def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
     # A Chat return needs a registered File route even when its peer database
     # is unavailable. Route-less peer history cannot be delivered by this pump.
-    routes = {path.stem for path in (folder.parent / "roundtrips").glob("*.json")}
+    anchor = _manager_context_anchor(folder)
+    roundtrips_dir = folder.parent / "roundtrips"
+    if not assert_regular_directory(roundtrips_dir, allow_missing=True, anchor=anchor, label="manager context roundtrips directory"):
+        return
+    if not assert_regular_directory(folder, allow_missing=True, anchor=anchor, label="manager context replies directory"):
+        return
+    routes = {path.stem for path in roundtrips_dir.glob("*.json")}
     folders = sorted(path for path in folder.glob("*") if path.name in routes)
     request_ids = [path.name for path in folders if BARE_SHA256_PATTERN.fullmatch(path.name)]
     peer_requests = set()
@@ -804,7 +847,7 @@ def iter_result_paths(folder: Path, *, after_request_id: str | None = None):
     start = bisect_right(folders, folder / after_request_id) if after_request_id is not None else 0
     for index in chain(range(start, len(folders)), range(start)):
         request_folder = folders[index]
-        if request_folder.name not in peer_requests and request_folder.is_dir():
+        if request_folder.name not in peer_requests and not request_folder.is_symlink() and request_folder.is_dir():
             # SQLite peer results are available to their requester in the mailbox.
             yield from result_paths(request_folder, include_peer=False)
 
@@ -830,7 +873,10 @@ def reply_status(root, row, *, include_result_key=None, observe_result=None, inc
         state_path = path.with_name(path.stem + ".delivery.json")
         try:
             reply = read(path)
-            state = read(state_path) if state_path.exists() else {}
+            try:
+                state = read(state_path)
+            except FileNotFoundError:
+                state = {}
         except (OSError, ValueError):
             result.append({
                 "phase": phase, "status": "explicit_unverified",

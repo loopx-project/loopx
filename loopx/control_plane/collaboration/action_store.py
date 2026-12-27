@@ -38,7 +38,15 @@ from .action_store_common import (
     store_idempotency,
     store_proposals,
 )
-from ..runtime.file_paths import open_regular_capture, windows_extended_path
+from .collaboration_regular_file_io import (
+    DEFAULT_COLLABORATION_MAX_BYTES,
+    assert_regular_write_target,
+    assert_unlinked_action_store_root,
+    initialize_private_regular_json_file,
+    read_regular_file_text,
+    tighten_private_regular_file_mode,
+)
+from ..runtime.file_paths import windows_extended_path
 from .operation_delivery_journal import OperationDeliveryJournal
 from ...file_lock import exclusive_file_lock
 from ...public_safe_text import OPAQUE_ID_PATTERN as _OPAQUE_ID
@@ -116,11 +124,10 @@ def read_action_proposals(runtime_root: Path, *, goal_id: str) -> list[JsonDict]
     root = windows_extended_path(runtime_root).resolve()
     path = windows_extended_path(root / "chat" / "actions" / "actions.json")
     try:
-        if path.parent.is_symlink() or path.parent.parent.is_symlink():
-            raise ValueError("redirected action directory")
-        with os.fdopen(open_regular_capture(path), encoding="utf-8") as stream:
-            text = stream.read()
-    except (OSError, ValueError) as exc:
+        text = read_regular_file_text(
+            path, max_bytes=DEFAULT_COLLABORATION_MAX_BYTES, anchor=root, label="typed Chat action store",
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise ValueError("LoopX Chat action receipts are unavailable") from exc
 
     return _common.list_proposals(_parse_action_store(text), goal_id=goal_id)
@@ -130,20 +137,20 @@ class ChatActionStore:
     """Persist typed action previews and receipts in an explicit local root."""
 
     def __init__(self, root: Path, *, operation_delivery_journal: OperationDeliveryJournal | None = None) -> None:
-        self.root = Path(root).expanduser().resolve()
+        self.root = assert_unlinked_action_store_root(Path(root).expanduser())
         self.path = self.root / "actions.json"
         self.operation_delivery_journal = operation_delivery_journal
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
-        if not self.path.exists():
-            with exclusive_file_lock(
-                self.path,
-                agent_id="loopx-chat",
-                operation="initialize_chat_action_store",
-            ):
-                if not self.path.exists():
+
+        def _create_empty() -> None:
+            with exclusive_file_lock(self.path, agent_id="loopx-chat", operation="initialize_chat_action_store"):
+                try:
+                    os.lstat(windows_extended_path(self.path))
+                except FileNotFoundError:
                     atomic_write_json(self.path, self._empty_payload())
-        os.chmod(self.path, 0o600)
+
+        initialize_private_regular_json_file(self.path, root=self.root, write_initial=_create_empty, label="typed Chat action store")
 
     @classmethod
     def for_runtime(cls, runtime_root: Path) -> ChatActionStore:
@@ -163,14 +170,17 @@ class ChatActionStore:
 
     def _read(self) -> JsonDict:
         try:
-            text = self.path.read_text(encoding="utf-8")
-        except OSError as exc:
+            text = read_regular_file_text(
+                self.path, max_bytes=DEFAULT_COLLABORATION_MAX_BYTES, anchor=self.root, label="typed Chat action store",
+            )
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise ValueError("typed Chat action store is unreadable") from exc
         return _parse_action_store(text)
 
     def _write(self, payload: JsonDict) -> None:
+        assert_regular_write_target(self.path, anchor=self.root, label="typed Chat action store")
         atomic_write_json(self.path, payload, preserve_mode=True)
-        os.chmod(self.path, 0o600)
+        tighten_private_regular_file_mode(self.path, mode=0o600, label="typed Chat action store")
 
     def create_preview(
         self,

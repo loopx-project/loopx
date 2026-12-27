@@ -13,6 +13,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .collaboration_regular_file_io import (
+    DEFAULT_COLLABORATION_MAX_BYTES,
+    read_regular_file_text,
+)
+
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ChatActionStore": (".action_store", "ChatActionStore"),
     "load_codex_cli_session": ("..turn_driver.codex_cli", "load_codex_cli_session"),
@@ -176,7 +181,13 @@ def dispatch_confirmed_operation_wake(
             if parameters["goal_id"] != configuration["goal_id"]:
                 return {**base, "state": "out_of_scope"}
             config_path = _configuration_path(Path(configuration["project"]), configuration["execution_config"])
-            raw_config = json.loads(config_path.read_text(encoding="utf-8"))
+            raw_config = json.loads(
+                read_regular_file_text(
+                    config_path,
+                    max_bytes=DEFAULT_COLLABORATION_MAX_BYTES,
+                    label="operation launch configuration",
+                )
+            )
             if raw_config.get("schema_version") != "loopx_local_delegation_v0":
                 raise ValueError("unsupported operation launch configuration")
             bindings = raw_config.get("bindings")

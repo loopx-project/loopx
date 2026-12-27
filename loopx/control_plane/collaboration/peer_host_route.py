@@ -39,6 +39,10 @@ from ...thread_agent_binding import (
 )
 from ..effect_runtime import effect_runtime_result
 from ..projects.registry_codec import decode_registry_snapshot
+from .collaboration_regular_file_io import (
+    DEFAULT_COLLABORATION_MAX_BYTES,
+    read_regular_file_bytes,
+)
 from .managed_peer_sessions import (
     MANAGED_RUNTIME_HOST_SURFACE,
     managed_runtime_thread_observers,
@@ -52,7 +56,12 @@ MAX_PUBLISHED_CANDIDATES = 3
 
 def _read_route_registry(path: Path) -> dict[str, Any]:
     """A route requires a complete source, never a synthetic empty registry."""
-    registry = decode_registry_snapshot(path, path.expanduser().read_bytes())
+    raw_bytes = read_regular_file_bytes(
+        path.expanduser(),
+        max_bytes=DEFAULT_COLLABORATION_MAX_BYTES,
+        label="route registry",
+    )
+    registry = decode_registry_snapshot(path, raw_bytes)
     goals = registry.get("goals")
     if not isinstance(goals, list) or any(
         not isinstance(goal, dict) or not isinstance(goal.get("id"), str)

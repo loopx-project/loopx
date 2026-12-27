@@ -5,9 +5,12 @@ Scope checks and turn-bound read authorization remain with collaboration.
 """
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
 import sqlite3
+import stat
 import tempfile
 from collections.abc import Callable
 from contextlib import closing, contextmanager
@@ -19,8 +22,18 @@ from time import sleep
 from typing import TypeVar
 from urllib.parse import quote_from_bytes
 
+from .collaboration_regular_file_io import (
+    assert_regular_directory,
+    assert_regular_sqlite_database_and_sidecars,
+    assert_regular_write_target,
+    reject_symlink_components,
+    tighten_private_regular_file_mode,
+    tighten_private_sqlite_modes,
+    verify_opened_sqlite_database,
+)
 from ..content_digest import BARE_SHA256_PATTERN
 from ..runtime.document_io import atomic_write_state_text, fsync_state_directory
+from ..runtime.file_paths import windows_extended_path
 
 DATABASE = Path("peer-mailbox-v1/messages.sqlite3")
 PROVISIONED = DATABASE.parent.with_suffix(".initialized")
@@ -78,22 +91,65 @@ def retry_busy(attempt: Callable[[], _Result]) -> _Result:
     return run_attempt()
 
 
+def _mailbox_anchor(root: Path) -> Path:
+    """Anchor symlink checks at runtime_root for `.local/manager-context` or `root.parent` otherwise."""
+    if root.name == "manager-context" and root.parent.name == ".local":
+        return root.parent.parent
+    return root.parent
+
+
+def _lstat_if_present(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(windows_extended_path(path))
+    except FileNotFoundError:
+        return None
+
+
+def _require_regular_provisioned_marker(provisioned: Path, info: os.stat_result) -> None:
+    if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
+        raise OSError(errno.ELOOP, "peer mailbox marker must not be a symbolic link", str(provisioned))
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.EINVAL, "peer mailbox marker must be a regular file", str(provisioned))
+    if info.st_nlink != 1:
+        raise OSError(errno.EMLINK, "peer mailbox marker must not be hard-linked", str(provisioned))
+
+
 def _mark_provisioned(provisioned: Path, *, sync_existing: bool = False) -> None:
     # Keep the marker outside the database directory so loss differs from first use.
-    if not provisioned.exists():
+    info = _lstat_if_present(provisioned)
+    if info is None:
+        assert_regular_write_target(
+            provisioned,
+            anchor=_mailbox_anchor(provisioned.parent),
+            label="peer mailbox marker",
+        )
         atomic_write_state_text(provisioned, "SQLite peer mailbox initialized\n")
-    elif sync_existing:
-        # A concurrent first publisher can make the marker visible before fsync.
-        fsync_state_directory(provisioned)
+    else:
+        _require_regular_provisioned_marker(provisioned, info)
+        if sync_existing:
+            # A concurrent first publisher can make the marker visible before fsync.
+            fsync_state_directory(provisioned)
 
 
 def _database(root: Path, *, create: bool = False) -> Path | None:
+    anchor = _mailbox_anchor(root)
+    reject_symlink_components(root, anchor=anchor, label="peer mailbox root", require_directory_leaf=True)
     path = root / DATABASE
     provisioned = root / PROVISIONED
-    if not path.parent.exists() and not provisioned.exists():
+    folder_info = _lstat_if_present(path.parent)
+    marker_info = _lstat_if_present(provisioned)
+    if folder_info is not None:
+        if stat.S_ISLNK(folder_info.st_mode) or (getattr(folder_info, "st_file_attributes", 0) & 0x400):
+            raise OSError(errno.ELOOP, "peer mailbox directory must not be a symbolic link", str(path.parent))
+        if not stat.S_ISDIR(folder_info.st_mode):
+            raise OSError(errno.ENOTDIR, "peer mailbox directory must be a regular directory", str(path.parent))
+    if marker_info is not None:
+        _require_regular_provisioned_marker(provisioned, marker_info)
+    if folder_info is None and marker_info is None:
         if not create:
             return None
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        assert_regular_directory(root, anchor=anchor, label="peer mailbox root")
         with tempfile.TemporaryDirectory(dir=root) as temporary:
             # Initialize privately before the first publisher exposes the database.
             staging = Path(temporary) / path.parent.name
@@ -101,14 +157,18 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
             database = staging / path.name
             with closing(sqlite3.connect(database)) as db:
                 db.executescript(_SCHEMA)
+            tighten_private_regular_file_mode(database, mode=0o600, label="peer mailbox database")
             fsync_state_directory(database)
             try:
                 staging.rename(path.parent)
             except OSError:
-                if not path.is_file():
-                    raise
-    if not path.is_file():
+                assert_regular_directory(path.parent, anchor=anchor, label="peer mailbox directory")
+    elif folder_info is None:
         raise OSError("peer mailbox database is missing; restore the existing mailbox and retry")
+    try:
+        assert_regular_sqlite_database_and_sidecars(path, anchor=anchor, label="peer mailbox database")
+    except FileNotFoundError:
+        raise OSError("peer mailbox database is missing; restore the existing mailbox and retry") from None
     if create:
         _mark_provisioned(provisioned, sync_existing=True)
     return path
@@ -116,6 +176,18 @@ def _database(root: Path, *, create: bool = False) -> Path | None:
 
 @contextmanager
 def _connection(path: Path, *, write: bool = False):
+    is_real_path = isinstance(path, Path)
+    pre_open: os.stat_result | None = None
+    if is_real_path:
+        anchor = _mailbox_anchor(path.parents[1])
+        try:
+            pre_open = assert_regular_sqlite_database_and_sidecars(
+                path,
+                anchor=anchor,
+                label="peer mailbox database",
+            )
+        except FileNotFoundError as exc:
+            raise OSError("peer mailbox transaction failed (SQLITE_CANTOPEN)") from exc
     mode = "rw" if write else "ro"
     # Encode the native filename as the URI path. On Windows, as_uri() treats
     # the extended-length prefix as a host, which SQLite rejects.
@@ -125,11 +197,17 @@ def _connection(path: Path, *, write: bool = False):
             f"file:{filename}?mode={mode}", uri=True, timeout=_lock_wait_seconds.get(),
         )
         with closing(connection) as db, db:
+            if is_real_path and pre_open is not None:
+                verify_opened_sqlite_database(db, path, pre_open, label="peer mailbox database")
             if write:
                 _mark_provisioned(path.parents[1] / PROVISIONED)
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
+                if is_real_path:
+                    tighten_private_sqlite_modes(path, label="peer mailbox database")
             yield db
+        if write and is_real_path:
+            tighten_private_sqlite_modes(path, label="peer mailbox database")
     except sqlite3.Error as exc:
         code = getattr(exc, "sqlite_errorcode", 0) & 0xff
         if code in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
