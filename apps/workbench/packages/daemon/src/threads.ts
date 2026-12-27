@@ -1634,7 +1634,7 @@ export class ThreadManager {
   /** Who set the thread's title; see Store.titleBy. */
   titleBy(id: string) { return this.store.titleBy(id); }
 
-  listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
+  listThreads(opts: { archived?: boolean; ids?: readonly string[] } = {}): ThreadView[] {
     return this.store.listThreads(opts).map((t) => this.view(t));
   }
 
