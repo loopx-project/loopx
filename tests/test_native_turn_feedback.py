@@ -379,6 +379,54 @@ def test_managed_answer_formats_structured_localized_markdown_and_keeps_wait_unc
     assert _managed_answer({"result_kind": "user_action_required", "summary": "", "next_action": ""}) == ""
 
 
+def test_request_language_hint_reads_real_authority_model_input_and_ignores_english_boilerplate():
+    from loopx.capabilities.native_chat.steward_turn_execution import _managed_answer, _request_language_hint
+
+    # Real v1 native_request has no top-level task_context; extract_turn_authority places it under _model_input.
+    v1_native_request = {"schema_version": "loopx_turn_host_request_v1", "turn_key": "sha256:abc", "work_contract": {}}
+    v1_authority = {
+        "_model_input": {
+            "task_context": {
+                "planning_horizon": {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}},
+                "selected_todo": {"text": "补齐 i18n 日文 カタカナ 词条校验"},
+                "interaction_contract": {
+                    "agent_channel": {"primary_action": "Execute bounded delivery on the selected Todo and verify."}
+                },
+            }
+        }
+    }
+    hint = _request_language_hint(v1_native_request, authority=v1_authority)
+    assert hint == "持续打磨 Loop Workbench 移动端首屏体验"
+    # Even when model outputs pure English prose and Todo mentions Japanese kana, Chinese Goal objective wins.
+    rendered = _managed_answer(
+        {
+            "result_kind": "validated_progress",
+            "summary": "Updated mobile header spacing.",
+            "work_evidence": ["Line 1\nLine 2 collapsed"],
+            "next_action": "Await review.",
+        },
+        context_text=hint,
+    )
+    assert rendered.startswith("**已推进**\n\nUpdated mobile header spacing.")
+    assert "**关键产出**\n- Line 1 Line 2 collapsed" in rendered
+    assert "**下一步**\nAwait review." in rendered
+
+    # Fallback to selected_todo when core_goal objective is absent, still ignoring English primary_action boilerplate.
+    todo_only_authority = {
+        "_model_input": {
+            "task_context": {
+                "selected_todo": {"text": "修复移动端卡片溢出"},
+                "interaction_contract": {"agent_channel": {"primary_action": "Continue bounded work segment."}},
+            }
+        }
+    }
+    assert _request_language_hint(v1_native_request, authority=todo_only_authority) == "修复移动端卡片溢出"
+
+    # Real v0 turn_envelope fallback without pre-extracted authority.
+    v0_request = {"turn_envelope": {"action": {"selected_todo": {"text": "目標の状態を確認する"}}}}
+    assert _request_language_hint(v0_request) == "目標の状態を確認する"
+
+
 def test_original_progress_summary_is_a_bounded_typed_host_field():
     from loopx.capabilities.native_chat.managed_progress import _original_summary
 

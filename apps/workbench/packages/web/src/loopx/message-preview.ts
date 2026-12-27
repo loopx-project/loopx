@@ -41,7 +41,6 @@ export interface ParsedTurnResult {
   knownKind: KnownTurnResultKind | null;
   summary: string | null;
   workEvidence: string[];
-  validationEvidence: string[];
   nextAction: string | null;
 }
 
@@ -72,7 +71,6 @@ export function parseTurnResult(text: string): ParsedTurnResult | null {
     const rawNext = typeof result.next_action === 'string' && result.next_action.trim() ? result.next_action.trim() : null;
     const nextAction = rawNext && rawNext !== summary ? rawNext : null;
     const workEvidence = collectBoundedStrings(result.work_evidence, 4, summary);
-    const validationEvidence = collectBoundedStrings(result.validation_evidence, 3, summary);
     if (!summary && !nextAction && workEvidence.length === 0) return null;
     const knownKind = KNOWN_TURN_RESULT_KINDS.has(resultKind as KnownTurnResultKind)
       ? (resultKind as KnownTurnResultKind)
@@ -82,7 +80,6 @@ export function parseTurnResult(text: string): ParsedTurnResult | null {
       knownKind,
       summary,
       workEvidence,
-      validationEvidence,
       nextAction,
     };
   } catch {

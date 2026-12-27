@@ -120,22 +120,47 @@ def _detect_display_locale(*texts: str) -> str:
     return "en" if combined.strip() else "zh"
 
 
-def _request_language_hint(native_request: Mapping[str, object] | None) -> str:
-    if not isinstance(native_request, Mapping):
-        return ""
-    task_ctx = as_mapping(native_request.get("task_context"))
-    parts: list[str] = []
+def _request_language_hint(
+    native_request: Mapping[str, object] | None,
+    *,
+    authority: Mapping[str, object] | None = None,
+) -> str:
+    auth: Mapping[str, object] = as_mapping(authority)
+    if not auth and isinstance(native_request, Mapping):
+        try:
+            from ...control_plane.turn_driver.host_candidate import extract_turn_authority
+
+            auth = as_mapping(extract_turn_authority(native_request))
+        except Exception:
+            auth = {}
+    model_input = as_mapping(auth.get("_model_input"))
+    req_map = as_mapping(native_request)
+    task_ctx = (
+        as_mapping(model_input.get("task_context"))
+        or as_mapping(auth.get("task_context"))
+        or as_mapping(req_map.get("task_context"))
+    )
+    replan_ctx = as_mapping(as_mapping(task_ctx.get("autonomous_replan_obligation")).get("replan_context"))
+    objectives: list[str] = []
+    for goal_node in (
+        as_mapping(as_mapping(task_ctx.get("planning_horizon")).get("core_goal")),
+        as_mapping(task_ctx.get("core_goal")),
+        as_mapping(replan_ctx.get("core_goal")),
+    ):
+        obj_text = goal_node.get("objective")
+        if isinstance(obj_text, str) and obj_text.strip() and obj_text.strip() not in objectives:
+            objectives.append(obj_text.strip())
+    if objectives:
+        return "\n".join(objectives)
     selected = as_mapping(task_ctx.get("selected_todo"))
-    if isinstance(selected.get("text"), str):
-        parts.append(selected["text"])
-    replan_obl = as_mapping(task_ctx.get("autonomous_replan_obligation"))
-    core_goal = as_mapping(as_mapping(replan_obl.get("replan_context")).get("core_goal"))
-    if isinstance(core_goal.get("objective"), str):
-        parts.append(core_goal["objective"])
-    agent_ch = as_mapping(as_mapping(task_ctx.get("interaction_contract")).get("agent_channel"))
-    if isinstance(agent_ch.get("primary_action"), str):
-        parts.append(agent_ch["primary_action"])
-    return "\n".join(parts)
+    todo_text = selected.get("text")
+    if isinstance(todo_text, str) and todo_text.strip():
+        return todo_text.strip()
+    envelope_action = as_mapping(as_mapping(req_map.get("turn_envelope")).get("action"))
+    env_todo = as_mapping(envelope_action.get("selected_todo")).get("text") or envelope_action.get("selected_todo_text")
+    if isinstance(env_todo, str) and env_todo.strip():
+        return env_todo.strip()
+    return ""
 
 
 def _managed_answer(built: Mapping[str, object], *, context_text: str = "") -> str:
@@ -155,7 +180,7 @@ def _managed_answer(built: Mapping[str, object], *, context_text: str = "") -> s
         for entry in raw_evidence:
             if not isinstance(entry, str):
                 continue
-            item = entry.strip()
+            item = " ".join(entry.split())
             if item and item != summary and item not in evidence:
                 evidence.append(item)
             if len(evidence) >= 3:
@@ -1119,7 +1144,10 @@ def execute_steward_turn(
             may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
                            and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
-            managed_answer = _managed_answer(built, context_text=_request_language_hint(native_request))
+            managed_answer = _managed_answer(
+                built,
+                context_text=_request_language_hint(native_request, authority=authority),
+            )
         # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
@@ -1249,7 +1277,10 @@ def execute_steward_turn(
         if built.get("result_kind") != raw_kind:
             return None
         if managed_turn or steward_advancement:
-            managed_answer = _managed_answer(built, context_text=_request_language_hint(native_request))
+            managed_answer = _managed_answer(
+                built,
+                context_text=_request_language_hint(native_request, authority=authority),
+            )
         if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
             stopped_answer = managed_answer if raw_kind == "user_action_required" else ""
             stop_answers[(built["turn_key"], raw_kind)] = (stopped_answer, True)

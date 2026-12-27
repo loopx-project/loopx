@@ -74,11 +74,15 @@ test('TurnResultMessage renders localized status, key evidence, and next action 
   assert.equal(root.findAllByType('pre').length, 0, 'raw JSON stays collapsed until expanded');
   act(() => renderer.unmount());
 
-  setLocale('en');
-  act(() => {
-    renderer = create(createElement(TurnResultMessage, { text: payload, children: fallback }));
-  });
-  assert.ok(textOf(renderer.root.findByProps({ 'data-testid': 'turn-result-status' })).includes('Action needed'));
-  assert.ok(textOf(renderer.root.findByProps({ 'data-testid': 'turn-result-next' })).includes('Action required'));
-  act(() => renderer.unmount());
+  try {
+    setLocale('en');
+    act(() => {
+      renderer = create(createElement(TurnResultMessage, { text: payload, children: fallback }));
+    });
+    assert.ok(textOf(renderer.root.findByProps({ 'data-testid': 'turn-result-status' })).includes('Action needed'));
+    assert.ok(textOf(renderer.root.findByProps({ 'data-testid': 'turn-result-next' })).includes('Action required'));
+    act(() => renderer.unmount());
+  } finally {
+    setLocale('zh');
+  }
 });
