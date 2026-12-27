@@ -18,6 +18,22 @@ class ChatTurnCompletionMixin:
         ).get("turn")
         return as_dict(raw) if isinstance(raw, dict) else None
 
+    def collaboration_turns(self, session_id: str, turn_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch only the carrier fields needed for collaboration readback."""
+        found = {}
+        for start in range(0, len(turn_ids), 200):
+            keys = turn_ids[start:start + 200]
+            rows = chat_store_transact(self.root.parent, "turn.history", {
+                "session_id": session_id, "turn_ids": keys, "collaboration": True,
+            }).get("turns")
+            if not isinstance(rows, list) or len(rows) != len(keys):
+                raise ValueError("incomplete collaboration history")
+            for key, row in zip(keys, rows, strict=True):
+                if row is not None and (not isinstance(row, dict) or row.get("turn_id") != key):
+                    raise ValueError("invalid collaboration history")
+                found[key] = row or {}
+        return found
+
     def history_turns(self, session_id: str, messages: list[dict], active_turn_id: str | None) -> list[dict]:
         ids = [row["turn_id"] for row in messages if row.get("role") == "user"
                and row.get("origin") == "native_loopx" and row.get("session_id", session_id) == session_id
