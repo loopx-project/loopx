@@ -339,9 +339,9 @@ def test_send_lark_inbox_message_supports_markdown_and_cli_preserves_upgrade_ret
     parsed_send_md = parser.parse_args(
         ["lark-inbox", "send", "--text", "**hi**", "--content-format", "markdown"]
     )
-    assert parsed_reply_default.content_format == "text"
+    assert parsed_reply_default.content_format is None
     assert parsed_reply_md.content_format == "markdown"
-    assert parsed_send_default.content_format == "text"
+    assert parsed_send_default.content_format is None
     assert parsed_send_md.content_format == "markdown"
 
     # Cross-upgrade retry check: omitting --content-format keeps the exact legacy text
@@ -437,8 +437,129 @@ def test_send_lark_inbox_message_supports_markdown_and_cli_preserves_upgrade_ret
             == 0
         )
     assert seen_formats == [
-        ("reply_lark_event_inbox", "text"),
+        ("reply_lark_event_inbox", "None"),
         ("reply_lark_event_inbox", "markdown"),
-        ("send_lark_inbox_message", "text"),
+        ("send_lark_inbox_message", "None"),
         ("send_lark_inbox_message", "markdown"),
     ]
+
+
+def test_inbox_reply_default_content_format_config_controls_omitted_format_and_allows_override(tmp_path):
+    from loopx.extensions.lark.event_inbox import (
+        inspect_lark_event_inbox,
+        load_lark_event_inbox_config,
+    )
+    from loopx.extensions.lark.inbox_reply import send_lark_inbox_message
+    from loopx.extensions.lark.joined_chat_speak_policy import parse_joined_chats_policy
+
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    payload = json.loads(config.read_text(encoding="utf-8"))
+    payload["reply"]["default_content_format"] = "markdown"
+    config.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_lark_event_inbox_config(project=project, config_path=config)
+    assert loaded["reply"]["default_content_format"] == "markdown"
+    drained = inspect_lark_event_inbox(project=project, config_path=config)
+    assert drained["reply_guidance"]["default_content_format"] == "markdown"
+
+    markdown_calls: list[list[str]] = []
+    fallback = ReplyRunner()
+
+    def markdown_runner(args):
+        markdown_calls.append(list(args))
+        if "+messages-reply" in args or "+messages-send" in args:
+            if "--dry-run" in args:
+                raw_content = args[args.index("--content") + 1]
+                return {
+                    "returncode": 0,
+                    "stdout": json.dumps({"api": [{"body": {"msg_type": "post", "content": raw_content}}]}),
+                }
+            return {"returncode": 0, "stdout": json.dumps({"message_id": "om_md_default_1"})}
+        if "+messages-mget" in args:
+            send_call = next(
+                call for call in reversed(markdown_calls)
+                if ("+messages-reply" in call or "+messages-send" in call) and "--dry-run" not in call
+            )
+            is_reply_call = "+messages-reply" in send_call
+            item_payload = {
+                "message_id": "om_md_default_1",
+                "chat_id": "oc_project_review",
+                "msg_type": "post",
+                "content": TEXT,
+            }
+            if is_reply_call:
+                item_payload["parent_id"] = "om_reaction_fixture"
+                item_payload["root_id"] = "om_reaction_fixture"
+            return {"returncode": 0, "stdout": json.dumps({"items": [item_payload]})}
+        return fallback(args)
+
+    replied = reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        text=TEXT,
+        execute=True,
+        runner=markdown_runner,
+    )
+    assert replied["reply_verified"] is True
+    assert replied["content_format"] == "markdown"
+    assert any("+messages-reply" in call and "--msg-type" in call and "post" in call for call in markdown_calls)
+
+    sent = send_lark_inbox_message(
+        project=project,
+        config_path=config,
+        text=TEXT,
+        execute=True,
+        runner=markdown_runner,
+    )
+    assert sent["reply_verified"] is True
+    assert sent["content_format"] == "markdown"
+    assert any("+messages-send" in call and "--msg-type" in call and "post" in call for call in markdown_calls)
+
+    override_runner = ReplyRunner(readback_text="Plain override")
+    override_reply = reply_lark_event_inbox(
+        project=project,
+        config_path=config,
+        message_id="om_reaction_fixture",
+        text="Plain override",
+        content_format="text",
+        execute=True,
+        runner=override_runner,
+    )
+    assert override_reply["reply_verified"] is True
+    assert override_reply["content_format"] == "text"
+
+    payload["reply"]["default_content_format"] = "html"
+    config.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="default_content_format"):
+        load_lark_event_inbox_config(project=project, config_path=config)
+
+    parsed_joined = parse_joined_chats_policy(
+        {
+            "enabled": True,
+            "reply_template": {
+                "sender_profile": "bot-profile",
+                "bot_display_name": "Helper Bot",
+                "default_content_format": "markdown",
+            },
+        },
+        root=project,
+        collector_profile="bot-profile",
+        schema_version="lark_event_collector_config_v1",
+    )
+    assert parsed_joined["reply_template"]["default_content_format"] == "markdown"
+
+    with pytest.raises(ValueError, match="default_content_format"):
+        parse_joined_chats_policy(
+            {
+                "enabled": True,
+                "reply_template": {
+                    "sender_profile": "bot-profile",
+                    "bot_display_name": "Helper Bot",
+                    "default_content_format": "html",
+                },
+            },
+            root=project,
+            collector_profile="bot-profile",
+            schema_version="lark_event_collector_config_v1",
+        )

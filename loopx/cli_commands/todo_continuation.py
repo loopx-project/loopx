@@ -3,17 +3,43 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import importlib
 from pathlib import Path
 import json
 
-from ..agent_registry import registered_agent_ids_from_registry
-from ..history import load_registry
-from ..paths import resolve_runtime_root
-from ..control_plane.effect_runtime import (
-    CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
-    CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS,
-    effect_runtime_result,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_from_registry": ("..agent_registry", "registered_agent_ids_from_registry"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS": (
+        "..control_plane.effect_runtime",
+        "CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS",
+    ),
+    "CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS": (
+        "..control_plane.effect_runtime",
+        "CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS",
+    ),
+    "effect_runtime_result": ("..control_plane.effect_runtime", "effect_runtime_result"),
+}
+
+
+def _resolve(name: str) -> object:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> object:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _render_digest(payload: dict) -> str:
@@ -178,16 +204,16 @@ def handle_todo_continuation(
             with authority_registry_source(registry_path) as routing:
                 registry_path, runtime_root_arg = resolve_goal_command_source(registry_path, runtime_root_arg, args.goal_id)
                 with authority_registry_source(registry_path, routing_registry_witness=routing) as witness:
-                    registry = load_registry(registry_path)
+                    registry = _resolve("load_registry")(registry_path)
                     goal = find_registry_goal(registry, args.goal_id)
                     if not goal or goal.get("status", "active") not in {"active", "ready"} or goal_is_stopped(goal):
                         raise ValueError("Handoff requires an active Goal" if args.idle else "Transfer requires an active Goal")
-                    agents = registered_agent_ids_from_registry(registry_path, args.goal_id)
+                    agents = _resolve("registered_agent_ids_from_registry")(registry_path, args.goal_id)
                     witness_fields = {"registry_source": witness, "expected_registry_sha256": witness["sha256"]}
         else:
-            registry = load_registry(registry_path)
-            agents = registered_agent_ids_from_registry(registry_path, args.goal_id)
-        root = resolve_runtime_root(registry, runtime_root_arg)
+            registry = _resolve("load_registry")(registry_path)
+            agents = _resolve("registered_agent_ids_from_registry")(registry_path, args.goal_id)
+        root = _resolve("resolve_runtime_root")(registry, runtime_root_arg)
         # Nest context separately; TypeScript owns its closed semantic schema.
         request = {
             "runtime_root": str(root),
@@ -225,10 +251,10 @@ def handle_todo_continuation(
         version = args.task_lease_expected_version
         if key is not None or version is not None:
             request["lease_proof"] = {"idempotency_key": key, "expected_version": version}
-        payload = effect_runtime_result(
+        payload = _resolve("effect_runtime_result")(
             "coordination.local_authority.todo_continuation", request,
-            timeout=(CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS if args.action == "inspect"
-                     else CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS),
+            timeout=(_resolve("CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS") if args.action == "inspect"
+                     else _resolve("CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS")),
         )
     except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
         payload = {"ok": False, "status": "failed",

@@ -211,7 +211,7 @@ def advancement_snapshot_digest(rows: Sequence[TodoMapping] | None, agent_id: st
     revisions = {}
     for row in rows:
         if (row.get("status") != "open" or row.get("task_class") != TODO_TASK_CLASS_ADVANCEMENT
-                or row.get("claimed_by") not in (None, agent_id)):
+                or not todo_item_claimed_by_agent_or_unclaimed(row, agent_id=agent_id)):
             continue
         tid, content = normalize_todo_id(row.get("todo_id")), row.get("content_revision")
         if not tid or tid in revisions or not isinstance(content, str) or not content:

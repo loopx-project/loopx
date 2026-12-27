@@ -4,8 +4,19 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from .control_plane.todos.contract import normalize_todo_claimed_by
-from .paths import validate_goal_id_path_segment
+
+def normalize_todo_claimed_by(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.todos.contract import (
+        normalize_todo_claimed_by as _normalize_todo_claimed_by,
+    )
+
+    return _normalize_todo_claimed_by(*args, **kwargs)
+
+
+def validate_goal_id_path_segment(*args: Any, **kwargs: Any) -> Any:
+    from .paths import validate_goal_id_path_segment as _validate_goal_id_path_segment
+
+    return _validate_goal_id_path_segment(*args, **kwargs)
 
 
 def normalize_registered_agents(values: Any) -> list[str]:

@@ -549,6 +549,58 @@ export function parseReviewEscalationMarker(texts: readonly unknown[]): "gpt" | 
   return found;
 }
 
+export type AntiEntropyReviewChecklistItem = {
+  id: string;
+  label: string;
+  instruction: string;
+};
+
+/** RFC #11747 §5.2/§5.5(4): opt-in slow-lane semantic architecture review checklist. */
+export const SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST: readonly AntiEntropyReviewChecklistItem[] = [
+  {
+    id: "cross_stack_duplicate_implementation",
+    label: "Cross-stack duplicate implementation",
+    instruction: "Before approving, search the repository outside the changed files—including other "
+      + "language stacks and shared packages—for an existing owner of the same behavior. If this "
+      + "change adds or retains a parallel implementation without an owner-backed convergence reason, "
+      + "report a FINDING citing both the new and existing paths; otherwise record PASS with the "
+      + "owner/path evidence you checked.",
+  },
+  {
+    id: "single_authority_source",
+    label: "Single authority source",
+    instruction: "Search for state, policy, schema, constants, or protocol definitions mirrored or "
+      + "derived between stacks or packages instead of one authoritative source. Report any copy that "
+      + "can drift as a FINDING with both locations, or record PASS with the authoritative owner evidence.",
+  },
+  {
+    id: "delete_first",
+    label: "Delete-First",
+    instruction: "When behavior is replaced or moved, inspect the full diff for the superseded "
+      + "implementation and any compatibility shim or fallback left behind. Report a FINDING with "
+      + "file:line if the old implementation is retained without a deletion or retirement reason, or "
+      + "record PASS listing the deleted symbols or confirming no replacement.",
+  },
+  {
+    id: "temporary_directory_ttl",
+    label: "Temporary directory TTL",
+    instruction: "Search the diff for temporary or cache directories, temp-file helpers, lock "
+      + "directories, and persisted local state. Verify each has an explicit owner, cleanup path, and "
+      + "bounded TTL; report a FINDING with file:line if unmanaged, or record PASS with the searched "
+      + "paths/evidence (or state that none were introduced).",
+  },
+];
+
+/** Opt-in only: defaults off so existing fast/slow lane output stays unchanged.
+ * Even when enabled, fast_lane receives no checklist items. */
+export function antiEntropySemanticReviewChecklist(
+  riskLane: "fast_lane" | "slow_lane",
+  enabled = false,
+): AntiEntropyReviewChecklistItem[] {
+  if (!enabled || riskLane !== "slow_lane") return [];
+  return SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST.map(item => ({...item}));
+}
+
 /** Single TypeScript authority for PR review fast-lane vs redline slow-lane routing. */
 export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const request = requireJsonObject(value, "PR review risk-lane request");
@@ -566,6 +618,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     : [];
   const overlaps = Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [];
   const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
+  const antiEntropyReview = request.anti_entropy_review === true;
 
   const netAdditions = additions - deletions;
   const delAddRatio = additions > 0 ? Number((deletions / additions).toFixed(4)) : 1;
@@ -585,6 +638,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   if (explicitEscalation !== null) reasons.push(`explicit_review_escalation_${explicitEscalation}`);
 
   const fastLaneEligible = reasons.length === 0;
+  const riskLane = fastLaneEligible ? "fast_lane" : "slow_lane";
   const escalationTarget = explicitEscalation === "maintainer"
     ? "maintainer"
     : fastLaneEligible
@@ -593,7 +647,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
 
   return {
     schema_version: "pr_review_risk_lane_v0",
-    risk_lane: fastLaneEligible ? "fast_lane" : "slow_lane",
+    risk_lane: riskLane,
     fast_lane_eligible: fastLaneEligible,
     escalation_target: escalationTarget,
     explicit_escalation: explicitEscalation,
@@ -607,5 +661,8 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     net_additions: netAdditions,
     del_add_ratio: delAddRatio,
     reasons,
+    ...(antiEntropyReview && riskLane === "slow_lane"
+      ? { anti_entropy_review_checklist: antiEntropySemanticReviewChecklist(riskLane, true) }
+      : {}),
   };
 }

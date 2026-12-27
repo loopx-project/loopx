@@ -14,7 +14,8 @@ from typing import Any
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
 from ..effect_runtime import EffectRuntimeConflict
-from ..quota.spend_commit import QuotaRunIndexConflict
+from ..quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
+from ..todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..effect_program import (
     SettlementStepKind,
     interpret_turn_result_packet,
@@ -76,12 +77,15 @@ from .host_recovery import (
 )
 from .host_candidate import (
     HOST_RESULT_EVIDENCE_LIMITS as HOST_RESULT_EVIDENCE_LIMITS,
+    TEXT_LIMITS,
     LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION as LOOPX_TURN_HOST_REQUEST_SCHEMA_VERSION,
     REQUIRED_HOST_RESULT_EVIDENCE_FIELDS as REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
     TurnHostReplayRequest,
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    spend_launch_bound_result_fields,
+    spend_launch_bound_readback_errors,
     validate_turn_preview_request,
 )
 from .host_binding import (
@@ -166,13 +170,7 @@ __all__ = [
 LOOPX_TURN_JOURNAL_INSPECTION_SCHEMA_VERSION = "loopx_turn_journal_inspection_v1"
 LOOPX_TURN_TASK_VALIDATION_SCHEMA_VERSION = "loopx_turn_task_validation_v0"
 HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS = 2_400
-HOST_RESULT_TEXT_LIMITS = (
-    ("classification", 120),
-    ("recommended_action", 1_200),
-    ("next_action", 1_200),
-    ("vision_unchanged_reason", 240),
-    ("summary", 400),
-)
+HOST_RESULT_TEXT_LIMITS = tuple(TEXT_LIMITS.items())
 MATERIAL_HOST_RESULT_KINDS = {
     LoopXTurnResultKind.VALIDATED_PROGRESS,
     LoopXTurnResultKind.VALIDATED_COMPLETION,
@@ -316,6 +314,7 @@ def validate_loopx_turn_host_result(
             "type": "string", "maxLength": HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS,
         }
     allowed_fields = HOST_RESULT_FIELDS | subagent.subagent_host_result_fields(plan) | set(optional_fields)
+    allowed_fields = allowed_fields | spend_launch_bound_result_fields(plan)
     if from_journal:
         allowed_fields = allowed_fields | {"agent_vision", "progress_observation", "replan_successor"}
     unknown = sorted(set(result) - allowed_fields)
@@ -323,6 +322,7 @@ def validate_loopx_turn_host_result(
         errors.append("unsupported host result fields: " + ", ".join(unknown))
     if result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION:
         errors.append("unsupported host result schema_version")
+    errors.extend(spend_launch_bound_readback_errors(plan, result))
 
     transaction = (
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
@@ -1035,6 +1035,14 @@ def _host_result_stage(
             validation_plan, request, result, validation, host_runner,
             completion_lifecycle_configured=completion_lifecycle_configured,
         )
+    # Keep the bound readback as its own typed fact: the caller that settles
+    # the hold needs to know whether this launch proved it applied the bound,
+    # separately from whether the Host started and what usage it reported.
+    if isinstance(validation_plan.get("spend_launch_bound"), Mapping):
+        journal["spend_launch_bound_readback"] = (
+            "rejected" if spend_launch_bound_readback_errors(validation_plan, result or {})
+            else "accepted"
+        )
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
@@ -1285,26 +1293,21 @@ def _typed_settlement_stage(
             return invoke_result_effect(completion_writeback, result, effect_ref)
         return invoke_result_effect(writeback, result, effect_ref)
 
-    spend_conflict = False
+    spend_refusal: dict[str, str] = {}
 
     def spend_effect(effect_ref: str) -> Mapping[str, Any]:
-        nonlocal spend_conflict
+        spend_refusal.clear()
+        expected = transaction_plan["settlement_plan"]["identity"]
         try:
-            return invoke_turn_effect(spend, effect_ref)
+            reply = invoke_turn_effect(spend, effect_ref)
         except QuotaRunIndexConflict as exc:
-            # Preserve only a typed conflict bound to this invocation. The
-            # generic failure reason must never authorize a later retry.
             identity = exc.settlement_identity
-            spend_conflict = identity is not None and effect_ref == identity.effect_id + "#quota_spend"
-            # A failed run-index precondition proves this spend did not commit.
-            # Project it as a settlement rejection; ambiguous provider errors
-            # must remain prepared for readback and recovery.
-            return {
-                "ok": False,
-                "appended": False,
-                "reason": str(exc),
-                "reason_code": exc.reason_code,
-            }
+            if identity is not None and identity.as_dict() == expected and effect_ref == identity.effect_id + "#quota_spend":
+                spend_refusal.update(error_code=exc.reason_code, effect_ref=effect_ref)
+            return {"ok": False, "appended": False, "reason": str(exc), "reason_code": exc.reason_code}
+        if stale_spend_preview(reply, expected, effect_ref):
+            spend_refusal.update(error_code=StaleCanonicalQuotaSourceError.code, effect_ref=effect_ref)
+        return reply
 
     blocked = result.get("delivery_outcome") == "outcome_gap" and "quota_spend" not in completed_phases
     tail_step = (
@@ -1385,10 +1388,16 @@ def _typed_settlement_stage(
             reason=failure["reason"],
             receipt=failure["receipt"],
         )
+        # Every attempt replaces settlement_result. A budget refusal after
+        # a failed recovery must never inherit a previous writer's conflict.
+        if result_kind != LoopXTurnResultKind.QUOTA_SPEND_FAILED:
+            spend_refusal.clear()
+        if spend_refusal:
+            journal["settlement_result"]["failure"].update(spend_refusal)
         persist_journal(journal)
         execution = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
-        if spend_conflict and result_kind == LoopXTurnResultKind.QUOTA_SPEND_FAILED:
-            execution["error_code"] = QuotaRunIndexConflict.reason_code
+        if spend_refusal:
+            execution["error_code"] = spend_refusal["error_code"]
         return execution
 
     settlement_state = settlement_result.value

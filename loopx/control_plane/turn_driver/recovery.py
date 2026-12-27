@@ -422,13 +422,10 @@ def host_result_contract_retry_remediation(
         if autonomous_replan:
             if not (isinstance(plan, Mapping) and is_todoless_autonomous_replan_plan(plan)):
                 return None
-            from ..quota.execution_prompt_rules import MATERIAL_REPLAN_OUTCOME_RULE
+            from ..quota.execution_prompt_rules import MATERIAL_REPLAN_OUTCOME_RULE, REPLAN_SUCCESSOR_CHOICES
 
             successor = (
-                "Supply replan_successor_json with mode='create_successor' "
-                f"(text <= {REPLAN_SUCCESSOR_TEXT_MAX_CHARS} chars) when useful work remains. "
-                "Use mode='settle_no_followup' only when all Goal requirements are satisfied or exhausted, "
-                "with path_delta_mode=material_replan, agent_vision.state='no_followup' and path_delta.outcome='stop'. "
+                REPLAN_SUCCESSOR_CHOICES
                 if plan_requires_replan_successor(plan)
                 else 'For an admitted outcome needing no successor, leave replan_successor_json="". '
             )

@@ -17,7 +17,8 @@ export interface ChatImage {
 }
 
 // Mirror Core's chat attachment envelope for local feedback and history validation.
-export const MAX_STEWARD_IMAGES = 4;
+export const MAX_STEWARD_IMAGES = 20;
+export const MAX_STEWARD_IMAGE_TOTAL_BYTES = 40 * 1024 * 1024;
 export const MAX_STEWARD_UPLOADS = 10;
 export const MAX_STEWARD_UPLOAD_BYTES = 25 * 1024 * 1024;
 
@@ -29,15 +30,61 @@ export interface ChatUpload {
   download_url: string;
 }
 
+export type GitFileStatus = 'A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U' | '?';
+
+export interface ManagerTurnChangedFile {
+  path: string;
+  status: GitFileStatus;
+  added: number;
+  removed: number;
+  binary?: boolean;
+  untracked?: boolean;
+}
+
+export interface ManagerTurnWorktreeSummary {
+  worktreeRel: string;
+  branch: string | null;
+  beforeRef: string;
+  afterRef: string;
+  files: ManagerTurnChangedFile[];
+  added: number;
+  removed: number;
+  totalFiles: number;
+  truncated: boolean;
+}
+
+export interface ManagerTurnChanges extends ManagerTurnWorktreeSummary {
+  otherWorktrees?: ManagerTurnWorktreeSummary[];
+}
+
+export const OAR_RESUME_CWD_ERROR_CODES = [
+  'oar_resume_cwd_mismatch',
+  'oar_resume_cwd_unlisted',
+  'oar_resume_cwd_unverified',
+] as const;
+
+export type OarResumeCwdErrorCode = typeof OAR_RESUME_CWD_ERROR_CODES[number];
+
+export function isOarResumeCwdErrorCode(code: unknown): code is OarResumeCwdErrorCode {
+  return typeof code === 'string' && (OAR_RESUME_CWD_ERROR_CODES as readonly string[]).includes(code);
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
+  /** The history endpoint binds these uncharged stops to the original receipt. */
+  waitReason?: 'wait' | 'no_typed_host_result' | 'missing_host_execution_evidence' | 'unsupported_host_result_kind';
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
+  gitChanges?: ManagerTurnChanges;
   images?: ChatImage[];
   uploads?: ChatUpload[];
+  /** True when the raw Core user message carried non-empty attachments or uploads, even when omitted from display. */
+  hasAttachments?: boolean;
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
+  /** Typed Core error code persisted or projected on role="error" rows. */
+  errorCode?: string;
   createdAt: string | null;
   turnId: string | null;
   /** Present when Core records ingress provenance on a steered user row. */
@@ -172,7 +219,9 @@ export function hasPendingGoalReturns(messages: readonly ManagerMessage[] | null
   }));
 }
 
-export interface ManagerTurnSteer {
+/** A steer marker recorded when `turn.steered` splits an active turn into segments. */
+export interface ManagerTurnSteerMarker {
+  id: string;
   eventId?: string;
   clientIngressId?: string;
   messageId?: string;
@@ -181,17 +230,69 @@ export interface ManagerTurnSteer {
   createdAt?: string;
 }
 
+/** A sealed pre-steer assistant segment paired with the steer marker that followed it. */
 export interface ManagerTurnSegment {
   steps: string[];
   workSteps: ManagerWorkStep[];
   earlierSteps?: boolean;
   answer: string;
-  steered: ManagerTurnSteer;
+  startedAt?: string;
+  endedAt?: string;
+  steer: ManagerTurnSteerMarker;
 }
 
+/** A historical work replay segment separated by a `turn.steered` marker. */
 export interface ManagerWorkSegment {
   steps: ManagerWorkStep[];
-  steered?: ManagerTurnSteer;
+  steered?: ManagerTurnSteerMarker;
+}
+
+function parseTurnSteerMarker(event: ManagerEvent, fallbackId: string): ManagerTurnSteerMarker {
+  const payload = event.payload ?? {};
+  const eventId = typeof event.id === 'string' && event.id ? event.id : undefined;
+  const clientIngressId = typeof payload.client_ingress_id === 'string' && payload.client_ingress_id
+    ? payload.client_ingress_id : undefined;
+  const messageId = typeof payload.message_id === 'string' && payload.message_id
+    ? payload.message_id : undefined;
+  const queuedTurnId = typeof payload.queued_turn_id === 'string' && payload.queued_turn_id
+    ? payload.queued_turn_id : undefined;
+  const message = typeof payload.message === 'string' && payload.message.trim()
+    ? payload.message : undefined;
+  const createdAt = event.createdAt || undefined;
+  return {
+    id: clientIngressId || messageId || queuedTurnId || eventId || fallbackId,
+    ...(eventId ? { eventId } : {}),
+    ...(clientIngressId ? { clientIngressId } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(queuedTurnId ? { queuedTurnId } : {}),
+    ...(message ? { message } : {}),
+    ...(createdAt ? { createdAt } : {}),
+  };
+}
+
+function sameTurnSteerMarker(prior: ManagerTurnSteerMarker, next: ManagerTurnSteerMarker): boolean {
+  return Boolean(
+    (next.clientIngressId && prior.clientIngressId === next.clientIngressId)
+    || (next.messageId && prior.messageId === next.messageId)
+    || (!next.clientIngressId && !next.messageId && next.queuedTurnId && prior.queuedTurnId === next.queuedTurnId)
+    || (!next.clientIngressId && !next.messageId && !next.queuedTurnId && next.eventId && prior.eventId === next.eventId),
+  );
+}
+
+/** Match a persisted user row to a steer marker within the active turn to prevent duplicate rendering. */
+export function matchesTurnSteerMarker(
+  message: Pick<ManagerMessage, 'id' | 'role' | 'turnId' | 'clientIngressId'>,
+  turnId: string,
+  steer: ManagerTurnSteerMarker,
+): boolean {
+  if (message.role !== 'user') return false;
+  // Promoted queued inputs remain persisted under their original queued_turn_id.
+  if (steer.queuedTurnId && message.turnId === steer.queuedTurnId) return true;
+  if (message.turnId !== turnId) return false;
+  return Boolean(
+    (steer.messageId && message.id === steer.messageId)
+    || (steer.clientIngressId && message.clientIngressId === steer.clientIngressId),
+  );
 }
 
 export interface ManagerTurn {
@@ -200,10 +301,12 @@ export interface ManagerTurn {
   state: ManagerTurnState;
   /** ISO timestamp when the turn began (from Core `started_at`/`created_at` or local send time). */
   startedAt?: string;
+  /** ISO timestamp when the latest active segment began (equals `startedAt` before any steer). */
+  segmentStartedAt?: string;
+  /** Sealed pre-steer segments and their steer markers in strict chronological order. */
+  priorSegments?: ManagerTurnSegment[];
   /** Local ISO timestamp when the turn reached a terminal or idle state. */
   endedAt?: string | null;
-  /** Prior live segments sealed by `turn.steered` events in SSE arrival order. */
-  segments?: ManagerTurnSegment[];
   /** Activity step labels in arrival order; the last one may still be running. */
   steps: string[];
   /** Bounded live-only Core step details; stored history remains authoritative. */
@@ -212,90 +315,8 @@ export interface ManagerTurn {
   workWindow?: WorkStepWindow;
   /** The answer text accumulated from answer.delta events. */
   answer: string;
+  gitChanges?: ManagerTurnChanges;
   error: string | null;
-}
-
-export interface SteeredInputLike {
-  id?: string;
-  clientIngressId?: string;
-  messageId?: string;
-  queuedTurnId?: string;
-  message?: string;
-  images?: ChatImage[];
-  turnId?: string | null;
-}
-
-function readTurnSteer(event: ManagerEvent): ManagerTurnSteer {
-  const payload = event.payload ?? {};
-  return {
-    ...(event.id ? { eventId: event.id } : {}),
-    ...(typeof payload.client_ingress_id === 'string' && payload.client_ingress_id
-      ? { clientIngressId: payload.client_ingress_id } : {}),
-    ...(typeof payload.message_id === 'string' && payload.message_id
-      ? { messageId: payload.message_id } : {}),
-    ...(typeof payload.queued_turn_id === 'string' && payload.queued_turn_id
-      ? { queuedTurnId: payload.queued_turn_id } : {}),
-    ...(typeof payload.message === 'string' && payload.message.trim()
-      ? { message: payload.message } : {}),
-    ...(event.createdAt ? { createdAt: event.createdAt } : {}),
-  };
-}
-
-export function sameTurnSteer(a: ManagerTurnSteer, b: ManagerTurnSteer): boolean {
-  if (a.clientIngressId && b.clientIngressId) return a.clientIngressId === b.clientIngressId;
-  if (a.eventId && b.eventId) return a.eventId === b.eventId;
-  if (a.messageId && b.messageId) return a.messageId === b.messageId;
-  if (a.queuedTurnId && b.queuedTurnId) return a.queuedTurnId === b.queuedTurnId;
-  return false;
-}
-
-export function isSteeredManagerMessage(
-  message: Pick<ManagerMessage, 'role' | 'origin' | 'clientIngressId' | 'id' | 'turnId'>,
-  promoted?: ReadonlySet<string> | ReadonlyMap<string, string>,
-): boolean {
-  return message.role === 'user'
-    && message.origin !== 'native_loopx'
-    && Boolean(
-      message.clientIngressId
-      || message.id.startsWith('steer-')
-      || (message.turnId && promoted?.has(message.turnId)),
-    );
-}
-
-/** True when a persisted user message matches a `turn.steered` SSE marker. */
-export function matchesSteeredMessage(message: ManagerMessage, steer: ManagerTurnSteer): boolean {
-  if (message.role !== 'user') return false;
-  if (steer.messageId && message.id === steer.messageId) return true;
-  if (steer.clientIngressId && message.clientIngressId === steer.clientIngressId) return true;
-  if (steer.queuedTurnId && message.turnId === steer.queuedTurnId) return true;
-  return false;
-}
-
-/** True when an optimistic/HTTP steering receipt matches a `turn.steered` SSE marker. */
-export function matchesSteeredUpdate(update: SteeredInputLike, steer: ManagerTurnSteer): boolean {
-  if (steer.clientIngressId && (update.clientIngressId === steer.clientIngressId || update.id === steer.clientIngressId)) return true;
-  if (steer.messageId && update.messageId === steer.messageId) return true;
-  if (steer.queuedTurnId && update.queuedTurnId === steer.queuedTurnId) return true;
-  return false;
-}
-
-/** Hydrate a `turn.steered` marker from stored history, then optimistic receipts, then inline payload. */
-export function resolveSteeredDisplay(
-  steer: ManagerTurnSteer,
-  messages: readonly ManagerMessage[],
-  updates: readonly SteeredInputLike[],
-  fallbackText: string,
-): { key: string; steerId?: string; text: string; images?: ChatImage[] } {
-  const stored = messages.find(message => matchesSteeredMessage(message, steer));
-  const local = updates.find(update => matchesSteeredUpdate(update, steer));
-  const steerId = steer.clientIngressId || local?.clientIngressId || local?.id || steer.messageId || steer.queuedTurnId || steer.eventId;
-  const images = stored?.images?.length ? stored.images : local?.images;
-  return {
-    key: steer.messageId || steer.clientIngressId || steer.queuedTurnId || steer.eventId || local?.id || fallbackText,
-    ...(steerId ? { steerId } : {}),
-    text: stored?.text || local?.message || steer.message || fallbackText,
-    ...(images?.length ? { images } : {}),
-  };
 }
 
 export class ManagerError extends Error {
@@ -1259,9 +1280,63 @@ export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[
   });
 }
 
+const GIT_HASH_RE = /^[0-9a-f]{40,64}$/;
+const GIT_FILE_STATUS_SET = new Set<string>(['A', 'M', 'D', 'R', 'C', 'T', 'U', '?']);
+
+function parseTurnWorktreeSummary(raw: unknown): ManagerTurnWorktreeSummary | undefined {
+  const row = objectRow(raw);
+  if (row.schema_version !== undefined && row.schema_version !== 'git_turn_changes_v0') return undefined;
+  const beforeRef = typeof row.before_ref === 'string' ? row.before_ref : '';
+  const afterRef = typeof row.after_ref === 'string' ? row.after_ref : '';
+  if (!GIT_HASH_RE.test(beforeRef) || !GIT_HASH_RE.test(afterRef)) return undefined;
+  if (!Array.isArray(row.files)) return undefined;
+  const files: ManagerTurnChangedFile[] = [];
+  for (const item of row.files) {
+    const file = objectRow(item);
+    if (typeof file.path !== 'string' || !file.path) continue;
+    const rawStatus = typeof file.status === 'string' ? file.status : '';
+    const status: GitFileStatus = GIT_FILE_STATUS_SET.has(rawStatus) ? (rawStatus as GitFileStatus) : '?';
+    files.push({
+      path: file.path,
+      status,
+      added: typeof file.added === 'number' && Number.isFinite(file.added) && file.added >= 0 ? Math.floor(file.added) : 0,
+      removed: typeof file.removed === 'number' && Number.isFinite(file.removed) && file.removed >= 0 ? Math.floor(file.removed) : 0,
+      ...(file.binary === true ? { binary: true } : {}),
+      ...(file.untracked === true ? { untracked: true } : {}),
+    });
+  }
+  const totalFiles = typeof row.total_files === 'number' && Number.isFinite(row.total_files) && row.total_files >= files.length
+    ? Math.floor(row.total_files)
+    : files.length;
+  if (totalFiles <= 0) return undefined;
+  return {
+    worktreeRel: typeof row.worktree_rel === 'string' ? row.worktree_rel : '',
+    branch: typeof row.branch === 'string' && row.branch ? row.branch : null,
+    beforeRef,
+    afterRef,
+    files,
+    added: typeof row.added === 'number' && Number.isFinite(row.added) && row.added >= 0
+      ? Math.floor(row.added) : files.reduce((sum, f) => sum + f.added, 0),
+    removed: typeof row.removed === 'number' && Number.isFinite(row.removed) && row.removed >= 0
+      ? Math.floor(row.removed) : files.reduce((sum, f) => sum + f.removed, 0),
+    totalFiles,
+    truncated: row.truncated === true,
+  };
+}
+
+export function parseManagerTurnChanges(raw: unknown): ManagerTurnChanges | undefined {
+  const main = parseTurnWorktreeSummary(raw);
+  if (!main) return undefined;
+  const row = objectRow(raw);
+  const others = Array.isArray(row.other_worktrees)
+    ? row.other_worktrees.map(parseTurnWorktreeSummary).filter((entry): entry is ManagerTurnWorktreeSummary => Boolean(entry))
+    : [];
+  return others.length ? { ...main, otherWorktrees: others } : main;
+}
+
 export function parseManagerHistory(raw: unknown, {
-  goalId, includeImages = false, uploadSessionId,
-}: { goalId?: string; includeImages?: boolean; uploadSessionId?: string } = {}): ManagerMessage[] {
+  goalId, includeImages = false, uploadSessionId, preserveAttachmentOnly = false,
+}: { goalId?: string; includeImages?: boolean; uploadSessionId?: string; preserveAttachmentOnly?: boolean } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -1271,16 +1346,37 @@ export function parseManagerHistory(raw: unknown, {
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
     const uploads = uploadSessionId && role === 'user' ? chatUploads(record.uploads, uploadSessionId) : [];
+    const rawHasAttachments = role === 'user' && (
+      chatImages(record.attachments).length > 0
+      || (Array.isArray(record.attachments) && record.attachments.some(entry => {
+        const mime = objectRow(entry).mime_type;
+        return mime === 'text/plain' || mime === 'text/markdown';
+      }))
+      || (Array.isArray(record.uploads) && record.uploads.length > 0)
+    );
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
-    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length)) continue;
+    const gitChanges = role === 'agent' ? parseManagerTurnChanges(record.git_changes) : undefined;
+    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length && !gitChanges && !(preserveAttachmentOnly && rawHasAttachments))) continue;
+    const reason = record.wait_reason;
+    const waitReason = role === 'agent' && record.origin == null && typeof record.turn_id === 'string'
+      && record.turn_id && record.message_id === `managed.${record.turn_id}.completed`
+      && (reason === 'wait' || reason === 'no_typed_host_result' || reason === 'missing_host_execution_evidence'
+        || reason === 'unsupported_host_result_kind') ? reason : undefined;
+    const errorCode = role === 'error' && typeof record.error_code === 'string' && record.error_code.trim()
+      ? record.error_code.trim()
+      : undefined;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
+      ...(errorCode ? { errorCode } : {}),
+      ...(waitReason && { waitReason }),
       ...(delegations.length ? {delegations} : {}),
+      ...(gitChanges ? { gitChanges } : {}),
       ...(images.length ? { images } : {}),
       ...(uploads.length ? { uploads } : {}),
+      ...(rawHasAttachments ? { hasAttachments: true as const } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
@@ -1384,47 +1480,27 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
       // supplies the original start rather than the time the page opened.
       return event.createdAt && (!turn.startedAt || Date.parse(event.createdAt) < Date.parse(turn.startedAt))
         ? { ...turn, startedAt: event.createdAt } : turn;
-    case 'turn.steered': {
-      const steer = readTurnSteer(event);
-      const prior = turn.segments ?? [];
-      if (prior.some(segment => sameTurnSteer(segment.steered, steer))) return turn;
-      const sealed: ManagerTurnSegment = {
-        steps: turn.steps,
-        workSteps: turn.workSteps ?? [],
-        ...(turn.earlierSteps ? { earlierSteps: true } : {}),
-        answer: turn.answer,
-        steered: steer,
-      };
-      return {
-        ...turn,
-        segments: [...prior, sealed],
-        steps: [],
-        workSteps: [],
-        earlierSteps: undefined,
-        answer: '',
-      };
-    }
     case 'agent.phase': {
       const label = typeof payload.label === 'string' ? payload.label : '';
 
       // The core announces each step at least twice (started, completed); consecutive repeats are one step.
-      const steps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label].slice(-80);
+      const nextSteps = !label ? turn.steps : turn.steps.length && turn.steps[turn.steps.length - 1] === label ? turn.steps : [...turn.steps, label].slice(-80);
       // A distinct action separates a visible progress note from the next
       // answer. A status update or a chunk of tool output does not.
-      if (!payload.step) return { ...turn, steps };
+      if (!payload.step) return { ...turn, steps: nextSteps };
       const workWindow = new WorkStepWindow(LIVE_WORK_LIMIT, turn.workWindow);
-      const priorSegments = turn.segments;
+      const priorSegments = turn.priorSegments;
       if (!priorSegments?.length) {
         const actions = new Map(turn.workSteps?.map(step => [step.id, step]));
         const inserted = recordManagerWorkStep(actions, payload.step, turn.answer, workWindow);
         return {
-          ...turn, steps, workSteps: [...actions.values()], workWindow,
+          ...turn, steps: nextSteps, workSteps: [...actions.values()], workWindow,
           answer: inserted ? '' : turn.answer,
           ...(workWindow.partial ? { earlierSteps: true } : {}),
         };
       }
       // Share one retention window across all segments so updates to a step that started
-      // before a steer stay in its original segment without cutting the post-steer answer.
+      // before a steer stay in its original segment without clearing the post-steer answer.
       const owner = new Map<string, number>();
       const actions = new Map<string, ManagerWorkStep>();
       priorSegments.forEach((segment, index) => {
@@ -1433,10 +1509,15 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
           actions.set(step.id, step);
         }
       });
-      for (const step of turn.workSteps ?? []) {
+      const prevActive = turn.workSteps ?? [];
+      for (const step of prevActive) {
         owner.set(step.id, -1);
         actions.set(step.id, step);
       }
+      const rawStepId = typeof (payload.step as Record<string, unknown>).id === 'string'
+        ? (payload.step as Record<string, unknown>).id as string
+        : '';
+      const existingBucket = rawStepId ? owner.get(rawStepId) : undefined;
       const inserted = recordManagerWorkStep(actions, payload.step, turn.answer, workWindow);
       const nextBuckets: ManagerWorkStep[][] = priorSegments.map(() => []);
       const nextActive: ManagerWorkStep[] = [];
@@ -1445,40 +1526,118 @@ export function applyManagerEvent(turn: ManagerTurn, event: ManagerEvent): Manag
         if (bucket >= 0 && bucket < nextBuckets.length) nextBuckets[bucket]!.push(step);
         else nextActive.push(step);
       }
-      const segments = priorSegments.map((segment, index) => ({
-        ...segment,
-        workSteps: nextBuckets[index]!,
-        ...(workWindow.partial && nextBuckets[index]!.length < segment.workSteps.length ? { earlierSteps: true } : {}),
-      }));
+      const nextPriorSegments = priorSegments.map((segment, index) => {
+        const nextWorkSteps = nextBuckets[index]!;
+        const evicted = workWindow.partial && nextWorkSteps.length < segment.workSteps.length;
+        const unchanged = nextWorkSteps.length === segment.workSteps.length
+          && nextWorkSteps.every((step, i) => step === segment.workSteps[i]);
+        if (unchanged && (!evicted || segment.earlierSteps)) return segment;
+        return {
+          ...segment,
+          workSteps: nextWorkSteps,
+          ...(evicted || segment.earlierSteps ? { earlierSteps: true } : {}),
+        };
+      });
+      const addedActive = existingBucket === undefined && rawStepId !== '' && actions.has(rawStepId);
+      const activeEvicted = workWindow.partial && (nextActive.length < prevActive.length || (inserted && !addedActive));
+      const steps = existingBucket !== undefined && existingBucket >= 0 ? turn.steps : nextSteps;
       return {
         ...turn,
-        segments,
+        priorSegments: nextPriorSegments,
         steps,
         workSteps: nextActive,
         workWindow,
         answer: inserted ? '' : turn.answer,
-        ...(workWindow.partial ? { earlierSteps: true } : {}),
+        ...(activeEvicted || turn.earlierSteps ? { earlierSteps: true } : {}),
+      };
+    }
+    case 'turn.steered': {
+      const steer = parseTurnSteerMarker(event, `steer-${(turn.priorSegments?.length ?? 0) + 1}`);
+      if (turn.priorSegments?.some(seg => sameTurnSteerMarker(seg.steer, steer))) return turn;
+      const steeredAt = steer.createdAt;
+      const segment: ManagerTurnSegment = {
+        steps: turn.steps,
+        workSteps: turn.workSteps ?? [],
+        ...(turn.earlierSteps ? { earlierSteps: true } : {}),
+        answer: turn.answer,
+        ...(turn.segmentStartedAt ?? turn.startedAt ? { startedAt: turn.segmentStartedAt ?? turn.startedAt } : {}),
+        ...(steeredAt ? { endedAt: steeredAt } : {}),
+        steer,
+      };
+      return {
+        ...turn,
+        priorSegments: [...(turn.priorSegments ?? []), segment],
+        steps: [],
+        workSteps: [],
+        earlierSteps: false,
+        answer: '',
+        segmentStartedAt: steeredAt,
       };
     }
     case 'answer.delta': {
       const text = typeof payload.text === 'string' ? payload.text : '';
       return { ...turn, answer: turn.answer + text };
     }
-    case 'answer.final':
+    case 'git.changes': {
+      const parsed = parseManagerTurnChanges(payload);
+      return parsed ? { ...turn, gitChanges: parsed } : turn;
+    }
+    case 'answer.final': {
+      const response = payload.response as { message?: unknown; git_changes?: unknown } | undefined;
+      const finalMsg = typeof response?.message === 'string' && response.message ? response.message : '';
+      const gitChanges = parseManagerTurnChanges(response?.git_changes) ?? turn.gitChanges;
+      const gitPatch = gitChanges ? { gitChanges } : {};
+      if (!turn.priorSegments?.length) {
+        return { ...turn, answer: finalMsg || turn.answer, ...gitPatch };
+      }
+      if (!finalMsg) return gitChanges && gitChanges !== turn.gitChanges ? { ...turn, gitChanges } : turn;
+      const tail = stripPriorSegmentPrefix(finalMsg, turn.priorSegments);
+      if (tail !== null) return { ...turn, answer: tail || turn.answer, ...gitPatch };
+      // Adapters may send the full pre+post text on answer.final; never duplicate prior segments below a steer bubble.
+      if (turn.answer || turn.priorSegments.some(seg => seg.answer.trim())) {
+        return gitChanges && gitChanges !== turn.gitChanges ? { ...turn, gitChanges } : turn;
+      }
+      return { ...turn, answer: finalMsg, ...gitPatch };
+    }
     case 'turn.completed': {
-      const response = payload.response as { message?: unknown } | undefined;
-      const answer = typeof response?.message === 'string' && response.message ? response.message : turn.answer;
-      return event.kind === 'turn.completed'
-        ? { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined, answer }
-        : { ...turn, answer };
+      const response = payload.response as { message?: unknown; git_changes?: unknown } | undefined;
+      const finalMsg = typeof response?.message === 'string' && response.message ? response.message : '';
+      const gitChanges = parseManagerTurnChanges(response?.git_changes) ?? turn.gitChanges;
+      const mergedLive = turn.priorSegments?.length
+        ? [...turn.priorSegments.map(seg => seg.answer), turn.answer].filter(part => part.trim()).join('\n\n')
+        : turn.answer;
+      const answer = finalMsg || mergedLive;
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, priorSegments: undefined, segmentStartedAt: undefined, answer, ...(gitChanges ? { gitChanges } : {}) };
     }
     case 'turn.interrupted':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, priorSegments: undefined, segmentStartedAt: undefined };
     case 'turn.failed':
-      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), segments: [], steps: [], workSteps: [], workWindow: undefined, error: errorMessage(payload) ?? 'turn failed' };
+      return { ...turn, state: 'idle', endedAt: turn.endedAt ?? new Date().toISOString(), steps: [], workSteps: [], workWindow: undefined, priorSegments: undefined, segmentStartedAt: undefined, error: errorMessage(payload) ?? 'turn failed' };
     default:
       return turn;
   }
+}
+
+function stripPriorSegmentPrefix(full: string, priorSegments: readonly ManagerTurnSegment[]): string | null {
+  let rest = full;
+  let matchedAny = false;
+  for (const seg of priorSegments) {
+    const part = seg.answer;
+    if (!part) continue;
+    const trimmedRest = rest.trimStart();
+    const trimmedPart = part.trim();
+    if (!trimmedPart) continue;
+    if (rest.startsWith(part)) {
+      rest = rest.slice(part.length);
+      matchedAny = true;
+    } else if (trimmedRest.startsWith(trimmedPart)) {
+      rest = trimmedRest.slice(trimmedPart.length);
+      matchedAny = true;
+    } else {
+      return null;
+    }
+  }
+  return matchedAny ? rest.trimStart() : null;
 }
 
 function errorMessage(payload: Record<string, unknown>): string | null {
@@ -1496,7 +1655,7 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   const path = buildManagerTurnEventsPath(sessionId, turnId);
   const actions = new Map<string, ManagerWorkStep>();
   const stepSegment = new Map<string, number>();
-  const steers: ManagerTurnSteer[] = [];
+  const steers: ManagerTurnSteerMarker[] = [];
   let startedAt: string | undefined;
   let endedAt: string | undefined;
   let completed = false;
@@ -1505,18 +1664,19 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   let sawStructuredStep = false;
   let summary: ManagerEvent['stepOutcomes'];
   let pending = '';
-  const legacyPhases: Array<{ title: string; count: number }> = [];
+  const legacyPhases: Array<{ title: string; count: number; segment: number }> = [];
   const pushLegacyPhase = (rawLabel: string) => {
     const clean = rawLabel.trim().replace(/\s+/g, ' ');
     const key = clean.replace(/[.。…]+$/g, '').trim().toLowerCase();
     if (!key || STEWARD_NOISE_STATUS_LABELS.has(key)) return;
     const title = stripStewardStatusActorPrefix(clean).slice(0, 160);
     if (!title) return;
+    const segment = steers.length;
     const last = legacyPhases.at(-1);
-    if (last && last.title === title) {
+    if (last && last.segment === segment && last.title === title) {
       last.count += 1;
     } else if (legacyPhases.length < LIVE_WORK_LIMIT) {
-      legacyPhases.push({ title, count: 1 });
+      legacyPhases.push({ title, count: 1, segment });
     }
   };
   const workWindow = new WorkStepWindow(2048);
@@ -1526,8 +1686,8 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
       if (signal.aborted) return;
       if (event.kind === 'turn.started') startedAt ??= event.createdAt;
       if (event.kind === 'turn.steered') {
-        const steer = readTurnSteer(event);
-        if (!steers.some(prior => sameTurnSteer(prior, steer))) {
+        const steer = parseTurnSteerMarker(event, `steer-${steers.length + 1}`);
+        if (!steers.some(prior => sameTurnSteerMarker(prior, steer))) {
           steers.push(steer);
           // Pre-steer prose belongs before the steered user message, never to a post-steer step.
           pending = '';
@@ -1567,13 +1727,15 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   if (!completed || signal.aborted) throw new Error('Incomplete turn history');
   if (!sawStructuredStep && !actions.size && !summary?.count && legacyPhases.length > 0) {
     legacyPhases.forEach((entry, index) => {
+      const stepId = `phase-${index + 1}`;
       recordManagerWorkStep(actions, {
-        id: `phase-${index + 1}`,
+        id: stepId,
         kind: 'tool',
         state: terminalKind === 'turn.failed' && index === legacyPhases.length - 1 ? 'failed' : 'completed',
         title: entry.title,
         ...(entry.count > 1 ? { count: entry.count } : {}),
       }, '', workWindow);
+      if (actions.has(stepId)) stepSegment.set(stepId, entry.segment);
     });
   }
   const steps = [...actions.values()];

@@ -3,9 +3,11 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Thread } from '../api';
 import { GoalConversationsList, type GoalConversationActions } from './GoalConversationsList';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
-import { formatNumber, t } from '../i18n';
+import type { SinceChangeItem } from '../a2ui/since-last-view';
+import { formatDateTime, formatNumber, t } from '../i18n';
 import type { AcceptanceTreeView } from '../loopx/acceptance';
-import type { LoopxGoalDetail } from '../loopx/goal-detail';
+import type { LoopxGoalDetail, LoopxTodoItem } from '../loopx/goal-detail';
+import { isTaskDone } from '../loopx/tasks';
 import { goalHome, goalPulse, type HomeDestination, type HomeTarget } from '../loopx/goal-home';
 import { executionNext, executionSummary, goalDisplayTitle, progressSegments, selectGoalSummary } from '../loopx/goal-summary';
 import { formatWakeLabel } from '../loopx/next-wake';
@@ -32,8 +34,72 @@ export interface GoalSurfaceReader extends GoalConversationActions, GoalDispatch
   workspace?: string | null;
   tree: AcceptanceTreeView | null;
   turns?: GoalTurns;
+  openUserTodoCount?: number;
   cadence?: CadenceContext & { machineAvailable?: boolean };
   onOpen: (section: HomeDestination, target?: HomeTarget) => void;
+}
+
+export function pendingUserTodosOf(
+  detail?: LoopxGoalDetail,
+  fallbackOpenCount?: number,
+): { openCount: number; items: LoopxTodoItem[] } {
+  const openCount = detail ? Math.max(0, detail.userTodos.open) : Math.max(0, fallbackOpenCount ?? 0);
+  if (openCount <= 0) return { openCount: 0, items: [] };
+  const items = (detail?.userTodos.items ?? []).filter(
+    item => !isTaskDone(item.status) && item.status !== 'deferred' && item.status !== 'cancelled' && item.status !== 'archived',
+  );
+  return { openCount, items };
+}
+
+/** Quiet when 0 open user todos; keeps pending user todos visible on Goal overview even when a custom surface omits Checklist. */
+export function GoalPendingUserTodos({
+  detail,
+  fallbackOpenCount,
+  onOpen,
+}: {
+  detail?: LoopxGoalDetail;
+  fallbackOpenCount?: number;
+  onOpen: GoalSurfaceReader['onOpen'];
+}) {
+  const { openCount, items } = pendingUserTodosOf(detail, fallbackOpenCount);
+  if (openCount <= 0) return null;
+  const shown = items.slice(0, 3);
+  return (
+    <section className="gs-user-todos" data-testid="goal-surface-user-todos" aria-label={t('loopx.tasks.lane.needsYou')}>
+      <div className="gs-user-todos-head">
+        <span className="gs-user-todos-title">
+          <span className="gs-user-todos-count" aria-hidden="true">{openCount > 9 ? '9+' : openCount}</span>
+          <strong>{t('loopx.todoDock.summary', openCount)}</strong>
+        </span>
+        <button
+          type="button"
+          className="gs-user-todos-all"
+          data-testid="goal-surface-user-todos-open"
+          onClick={() => onOpen('tasks')}
+        >
+          <span>{t('loopx.tabTasks')}</span>
+          <IconChevron size={12} open={false} />
+        </button>
+      </div>
+      {shown.length > 0 && (
+        <ul className="gs-user-todos-list">
+          {shown.map(item => (
+            <li key={item.id}>
+              <button
+                type="button"
+                className="gs-user-todos-row"
+                data-testid={`goal-surface-user-todo-${item.id}`}
+                onClick={() => onOpen('tasks', { task: { todoId: item.id, role: 'user' } })}
+              >
+                <span className="gs-user-todos-text">{goalDisplayTitle(item.text)}</span>
+                <IconChevron size={12} open={false} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
 }
 
 export function CoreSummary({ turns }: { turns: GoalTurns }) {
@@ -54,6 +120,34 @@ export function CoreSummary({ turns }: { turns: GoalTurns }) {
     {tokensUsed != null && <p>loopx quota · {t('turns.usage', [tokensUsed, tokenBudget].filter(n => n != null).map(n => formatNumber(n)).join(' / '))}</p>}
     {stopConditions?.map(line => <p key={line}>{line}</p>)}
   </details>;
+}
+
+/** Quiet when unchanged; surfaces concrete diffs since last acknowledged view and recedes on mark-read. */
+export function SinceLastViewStrip({ seenAt, items, onAcknowledge }: {
+  seenAt: string;
+  items: readonly SinceChangeItem[];
+  onAcknowledge: () => void;
+}) {
+  if (!items.length) return null;
+  const parsed = Date.parse(seenAt);
+  const when = Number.isFinite(parsed) ? formatDateTime(parsed) : null;
+  return <section className="gs-since" data-testid="goal-since-changes" aria-label={t('a2ui.since.title')}>
+    <div className="gs-since-head">
+      <div className="gs-since-heading">
+        <strong>{t('a2ui.since.title')}</strong>
+        {when && <span className="gs-meta">{t('a2ui.since.from', when)}</span>}
+      </div>
+      <button type="button" className="ghost gs-since-ack" data-testid="goal-since-mark-read" onClick={onAcknowledge}>
+        {t('a2ui.since.markRead')}
+      </button>
+    </div>
+    <ul className="gs-since-list">
+      {items.map(item => <li key={item.kind} className="gs-since-item" data-tone={item.tone}>
+        <span className="gs-since-dot" aria-hidden="true" />
+        <span>{item.text}</span>
+      </li>)}
+    </ul>
+  </section>;
 }
 
 /** Compare once with the look that lands. Later changes stay unacknowledged until the next visit. */
@@ -193,11 +287,12 @@ function LongHorizonPulse({ goalId, token, detail, turns, latestProgress, latest
 }
 
 /** The reader owns navigation. A saved layout can neither supply this action nor run it. */
-export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
+export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges, children }: {
   reader: GoalSurfaceReader;
   token?: string;
   detail?: LoopxGoalDetail;
   data: GoalSurfaceDataModel;
+  sinceChanges?: { seenAt: string; items: readonly SinceChangeItem[]; onAcknowledge: () => void } | null;
   children: ReactNode;
 }) {
   const { goal, workspace, turns, onOpen } = reader;
@@ -274,7 +369,9 @@ export function GoalSurfaceOverview({ reader, token, detail, data, children }: {
         {workspace && <p>{t('loopx.goal.workspace')} · <code>{workspace}</code></p>}
       </div>}
     </header>
+    {sinceChanges && sinceChanges.items.length > 0 && <SinceLastViewStrip {...sinceChanges} />}
     <GoalDispatchOverview {...reader} goalId={goal.goalId} detail={detail} />
+    <GoalPendingUserTodos detail={detail} fallbackOpenCount={reader.openUserTodoCount} onOpen={onOpen} />
     <section className="gs-focus">
       <div className="gs-between">
         <strong><IconList size={16} />{t('loopx.accept.next')}</strong>

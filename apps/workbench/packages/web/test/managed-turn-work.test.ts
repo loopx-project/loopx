@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { setLocale } from '../src/i18n/index.js';
-import { applyManagerEvent, isSteeredManagerMessage, parseSseFrame, readManagerWork, resolveSteeredDisplay, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
+import { applyManagerEvent, parseSseFrame, readManagerWork, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
 import { resolveTurnTimeBounds, StoredTurnWork, storedTurnWork } from '../src/components/StoredTurnWork.js';
 import { setLoopxHostId } from '../src/loopx/host-url.js';
 import { FileLinkJump } from '../src/components/EntityMarkdown.js';
@@ -626,65 +626,151 @@ test('StoredTurnWork inside FileLinkJump shortens paths via roots while passing 
   assert.deepEqual(opened, [fullPath]);
 });
 
-test('multi-steer live SSE splits segments cleanly, dedupes repeats, keeps pre-steer step updates in place, and bounds total work', () => {
-  const steer = (id: string, ingress: string, messageId?: string, extra: Record<string, unknown> = {}): ManagerEvent => ({
-    id,
-    kind: 'turn.steered',
-    payload: { client_ingress_id: ingress, ...(messageId ? { message_id: messageId } : {}), ...extra },
+test('compactLive starts collapsed with a 3-line live preview, expands to scrollable history on click, and hides automatically when done', async t => {
+  setLocale('zh');
+  const turn = [
+    reasoning('r1', 'Earlier reasoning phase one', true),
+    work('c1', 'completed'),
+    work('c2', 'failed'),
+    reasoning('r2', 'Latest live reasoning phase two', true, 'running'),
+    work('c3', 'running'),
+  ].reduce(applyManagerEvent, idle);
+
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(React.createElement(StewardWorkSteps, { live: true, compactLive: true, steps: turn.workSteps! }));
   });
-  const events: ManagerEvent[] = [
-    delta('Pre note'),
-    work('pre-1', 'running'),
-    delta('Waiting note'),
-    steer('e1', 'ing-1', 'steer-1', { message: 'First steer' }),
-    steer('e1-dup', 'ing-1', 'steer-1', { message: 'First steer' }),
-    delta('Mid note'),
-    work('mid-1', 'completed'),
-    delta('Mid trailing'),
-    // Late completion of a pre-steer running command must update segment 0 in place
-    // without cutting the mid-steer answer or duplicating into segment 1.
-    work('pre-1', 'completed'),
-    steer('e2', 'ing-2', undefined, { queued_turn_id: 'q-9' }),
-    work('post-1', 'completed'),
-    delta('Final answer'),
-  ];
-  const folded = events.reduce(applyManagerEvent, idle);
-  assert.equal(folded.segments?.length, 2);
-  assert.deepEqual(folded.segments?.[0]?.workSteps.map(s => [s.id, s.note, s.state]), [
-    ['pre-1', 'Pre note', 'completed'],
-  ]);
-  assert.equal(folded.segments?.[0]?.answer, 'Waiting note');
-  assert.equal(folded.segments?.[0]?.steered.clientIngressId, 'ing-1');
-  assert.deepEqual(folded.segments?.[1]?.workSteps.map(s => [s.id, s.note, s.state]), [
-    ['mid-1', 'Mid note', 'completed'],
-  ]);
-  assert.equal(folded.segments?.[1]?.answer, 'Mid trailing');
-  assert.equal(folded.segments?.[1]?.steered.queuedTurnId, 'q-9');
-  assert.deepEqual(folded.workSteps?.map(s => [s.id, s.note, s.state]), [
-    ['post-1', undefined, 'completed'],
-  ]);
-  assert.equal(folded.answer, 'Final answer');
+  t.after(() => act(async () => ui.unmount()));
 
-  for (const kind of ['turn.completed', 'turn.failed', 'turn.interrupted']) {
-    const ended = applyManagerEvent(folded, { id: 'end', kind, payload: {} });
-    assert.deepEqual(ended.segments, []);
-    assert.deepEqual(ended.workSteps, []);
-  }
+  const trigger = () => ui.root.findByProps({ 'data-steward-progress-bar': 'steps' });
+  const snap = () => JSON.stringify(ui.toJSON());
 
-  // Overflow past LIVE_WORK_LIMIT (80) across segments still keeps total steps bounded at 80.
-  let overflow = idle;
-  for (let i = 0; i < 50; i++) overflow = applyManagerEvent(overflow, work(`a-${i}`));
-  overflow = applyManagerEvent(overflow, steer('s1', 'ing-overflow', 'steer-ov'));
-  for (let i = 0; i < 40; i++) overflow = applyManagerEvent(overflow, work(`b-${i}`));
-  const total = (overflow.segments?.reduce((sum, seg) => sum + seg.workSteps.length, 0) ?? 0) + (overflow.workSteps?.length ?? 0);
-  assert.equal(total, 80);
-  assert.equal(overflow.earlierSteps, true);
-  assert.equal(overflow.segments?.[0]?.workSteps.length, 40);
-  assert.equal(overflow.segments?.[0]?.workSteps[0]?.id, 'a-10');
-  assert.equal(overflow.workSteps?.length, 40);
+  // Default live state: trigger is collapsed (aria-expanded=false) while the 3-line live preview stays mounted underneath.
+  assert.equal(trigger().props['aria-expanded'], false);
+  const preview = ui.root.findByProps({ 'data-steward-live-preview': 'true' });
+  assert.equal(ui.root.findAllByProps({ 'data-steward-steps-panel': 'true' }).length, 0);
+  assert.match(snap(), /处理中.*3 步.*1 步失败.*Latest live reasoning phase two.*1 步 · 运行中/);
+
+  // Clicking the 3-line preview expands to the 15-line scrollable full timeline.
+  await act(async () => { preview.props.onClick(); });
+  assert.equal(trigger().props['aria-expanded'], true);
+  assert.equal(ui.root.findAllByProps({ 'data-steward-live-preview': 'true' }).length, 0);
+  const expanded = ui.root.findByProps({ 'data-steward-steps-panel': 'true' });
+  assert.match(expanded.props.className, /is-compact-expanded/);
+
+  // Clicking the top trigger collapses back to the 3-line live preview.
+  await press(trigger());
+  assert.equal(trigger().props['aria-expanded'], false);
+  assert.equal(ui.root.findAllByProps({ 'data-steward-live-preview': 'true' }).length, 1);
+
+  // Finishing the turn hides both the 3-line preview and the expanded timeline automatically.
+  await act(async () => {
+    ui.update(React.createElement(StewardWorkSteps, { live: false, compactLive: true, steps: turn.workSteps! }));
+  });
+  assert.equal(trigger().props['aria-expanded'], false);
+  assert.equal(ui.root.findAllByProps({ 'data-steward-live-preview': 'true' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ 'data-steward-steps-panel': 'true' }).length, 0);
+  assert.doesNotMatch(snap(), /Latest live reasoning phase two/);
+
+  // Re-opening after completion expands the normal historical timeline cleanly.
+  await press(trigger());
+  assert.equal(trigger().props['aria-expanded'], true);
+  assert.match(snap(), /Earlier reasoning phase one.*Latest live reasoning phase two/);
+});
+
+test('ManagedConversation renders live Loop turns in compact 3-line preview mode and toggles cleanly to 15-line expanded history', async t => {
+  localSession(t);
+  const { ManagedConversation } = await import('../src/components/OriginalConversations.js');
+  const base = '/api/loopx/api/chat/sessions';
+  const session = {
+    goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'editor', session_id: 'book-compact',
+    channel_id: 'agent.editor', session_mode: 'managed_runtime', status: 'busy', active_turn_id: 'compact-live',
+  };
+  const handoff = {
+    source: { goalId: 'book', agentId: 'editor', goalInstanceId: 'edition' },
+    sessionId: session.session_id, turnId: 'setup', priorPreparationTurnIds: [], model: 'example', effort: 'high', phase: 'completed' as const,
+  };
+  let liveStream!: ReadableStreamDefaultController<Uint8Array>;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), location.origin);
+    if (url.pathname === base) return Response.json({
+      ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', goal_instance_id: 'edition',
+      managed_agent_id: 'editor', sessions: [session],
+    });
+    if (url.pathname === base + '/book-compact') return Response.json({
+      ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
+        { role: 'user', turn_id: 'compact-live', message_id: 'u1', text: 'Keep live Loop progress compact' },
+      ],
+    });
+    if (url.pathname.endsWith('/native-turn')) return Response.json({
+      ok: true, available: true, session_id: 'book-compact', managed_agent_id: 'editor', continue_goal: true,
+    });
+    if (url.pathname.endsWith('/compact-live/events')) return new Response(new ReadableStream({ start(c) {
+      liveStream = c;
+      const started = frame({ id: '1', kind: 'turn.started', payload: {} }, { created_at: new Date(Date.now() - 95_000).toISOString() });
+      const payload = started
+        + frame(reasoning('r1', 'Inspecting repository structure first', true))
+        + frame(work('c1', 'completed'))
+        + frame(reasoning('r2', 'Drafting minimal patch and running tests', true, 'running'))
+        + frame(work('c2', 'running'));
+      c.enqueue(new TextEncoder().encode(payload));
+    } }));
+    throw new Error('Unexpected request: ' + url.pathname);
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(React.createElement(ManagedConversation, { handoff, active: true, readOnly: true, token: 'fixture' }));
+    await tick();
+  });
+  t.after(async () => { await act(async () => ui.unmount()); liveStream?.close(); });
+
+  const trigger = () => ui.root.findByProps({ 'data-steward-progress-bar': 'steps' });
+  assert.equal(trigger().props['aria-expanded'], false);
+  assert.equal(ui.root.findAllByProps({ 'data-steward-live-preview': 'true' }).length, 1);
+  assert.match(JSON.stringify(ui.toJSON()), /Drafting minimal patch and running tests.*1 步 · 运行中/);
+
+  await press(trigger());
+  assert.equal(trigger().props['aria-expanded'], true);
+  assert.equal(ui.root.findAllByProps({ 'data-steward-steps-panel': 'true' }).length, 1);
+});
+
+test('compactLive sets inner.inert when a live turn transitions from 0 steps to active steps and toggles true -> false -> true', async t => {
+  setLocale('zh');
+  const turn = [reasoning('r1', 'Streaming thought', true, 'running'), work('c1', 'running')].reduce(applyManagerEvent, idle);
+  const innerMock: { inert: boolean } = { inert: false };
+  const bodyMock = { scrollTop: 0, scrollHeight: 160, clientHeight: 74 };
+  const createNodeMock = (el: { props?: { className?: string } }) => {
+    const cls = el.props?.className ?? '';
+    if (cls.includes('core-work-timeline-inner')) return innerMock;
+    if (cls.includes('core-work-timeline-scroll')) return bodyMock;
+    return null;
+  };
+
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(
+      React.createElement(StewardWorkSteps, { live: true, compactLive: true, turnState: 'streaming', steps: [] }),
+      { createNodeMock },
+    );
+  });
+  t.after(() => act(async () => ui.unmount()));
+
+  // First step arrives after 0-step mount: inner container must become inert immediately.
+  await act(async () => {
+    ui.update(React.createElement(StewardWorkSteps, { live: true, compactLive: true, turnState: 'streaming', steps: turn.workSteps! }));
+  });
+  assert.equal(innerMock.inert, true);
+
+  // Expanding to 15-line scrollable view clears inert; collapsing restores inert.
+  const trigger = () => ui.root.findByProps({ 'data-steward-progress-bar': 'steps' });
+  await press(trigger());
+  assert.equal(innerMock.inert, false);
+  await press(trigger());
+  assert.equal(innerMock.inert, true);
 });
 
 test('readManagerWork and StoredTurnWork split pre/post steps around turn.steered without note bleed', async t => {
+  setLocale('zh');
   localSession(t);
   const events: ManagerEvent[] = [
     { id: '1', kind: 'turn.started', payload: {} },
@@ -712,10 +798,6 @@ test('readManagerWork and StoredTurnWork split pre/post steps around turn.steere
     { id: 'steer-1', role: 'user' as const, turnId: 't-steer', createdAt: null, text: 'Also check mobile' },
     { id: 'a1', role: 'agent' as const, turnId: 't-steer', createdAt: null, text: 'Final answer' },
   ];
-  assert.equal(isSteeredManagerMessage(history[1]!), true);
-  assert.equal(isSteeredManagerMessage(history[0]!), false);
-  assert.equal(resolveSteeredDisplay({ clientIngressId: 'ing-1', messageId: 'steer-1' }, history, [], 'fallback').text, 'Also check mobile');
-
   let ui!: ReactTestRenderer;
   await act(async () => {
     ui = create(storedTurnWork(history, 'tok', 'sess')(history[2]!)!);
@@ -725,4 +807,59 @@ test('readManagerWork and StoredTurnWork split pre/post steps around turn.steere
   const serialized = JSON.stringify(ui.toJSON());
   assert.match(serialized, /Pre progress.*已插入本轮.*Also check mobile.*已运行 1 条命令/);
   assert.doesNotMatch(serialized, /Unattached pre-steer prose/);
+});
+
+test('readManagerWork preserves segment ownership for legacy phase-only history across turn.steered', async t => {
+  localSession(t);
+  const events: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    { id: '2', kind: 'agent.phase', payload: { label: 'Before tool' } },
+    { id: '3', kind: 'turn.steered', payload: { client_ingress_id: 'ing-1', message_id: 'steer-1' } },
+    { id: '4', kind: 'agent.phase', payload: { label: 'After tool' } },
+    { id: '5', kind: 'manager.evidence_read', payload: { view: 'goal_status' } },
+  ];
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(e => frame(e)).join('') + terminal()));
+  const replay = await readManagerWork(undefined, 'sess', 't-legacy-steer', new AbortController().signal);
+  assert.equal(replay.segments?.length, 2);
+  assert.deepEqual(replay.segments?.map(seg => seg.steps.length), [1, 2]);
+  assert.deepEqual(replay.segments?.[0]?.steps.map(s => [s.id, s.title]), [['phase-1', 'Before tool']]);
+  assert.deepEqual(replay.segments?.[1]?.steps.map(s => [s.id, s.title]), [
+    ['phase-2', 'After tool'],
+    ['phase-3', 'goal_status'],
+  ]);
+  assert.equal(replay.steps.length, 3);
+  assert.equal(replay.count, 3);
+});
+
+test('readManagerWork does not merge identically named legacy phases across a turn.steered boundary', async t => {
+  localSession(t);
+  const events: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    { id: '2', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '3', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '4', kind: 'turn.steered', payload: { client_ingress_id: 'ing-1', message_id: 'steer-1' } },
+    { id: '5', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '6', kind: 'agent.phase', payload: { label: 'Working on task' } },
+  ];
+  const flatEvents: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    { id: '2', kind: 'agent.phase', payload: { label: 'Working on task' } },
+    { id: '3', kind: 'agent.phase', payload: { label: 'Working on task' } },
+  ];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const body = String(input).includes('t-legacy-flat') ? flatEvents : events;
+    return new Response(body.map(e => frame(e)).join('') + terminal());
+  });
+  const replay = await readManagerWork(undefined, 'sess', 't-legacy-same-label', new AbortController().signal);
+  assert.equal(replay.segments?.length, 2);
+  assert.deepEqual(replay.segments?.map(seg => seg.steps.length), [1, 1]);
+  assert.deepEqual(replay.segments?.[0]?.steps.map(s => [s.id, s.title, s.count]), [['phase-1', 'Working on task', 2]]);
+  assert.deepEqual(replay.segments?.[1]?.steps.map(s => [s.id, s.title, s.count]), [['phase-2', 'Working on task', 2]]);
+  assert.equal(replay.steps.length, 2);
+  assert.equal(replay.count, 2);
+
+  // Without turn.steered, adjacent same-label legacy phases keep collapsing into one flat unsegmented step.
+  const flat = await readManagerWork(undefined, 'sess', 't-legacy-flat', new AbortController().signal);
+  assert.equal(flat.segments, undefined);
+  assert.deepEqual(flat.steps.map(s => [s.id, s.title, s.count]), [['phase-1', 'Working on task', 2]]);
 });

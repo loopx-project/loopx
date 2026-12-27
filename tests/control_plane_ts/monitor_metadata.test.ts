@@ -301,3 +301,19 @@ test("timestamp codecs reject a second zone after a stranded z", () => {
   assert.equal(parseTodoTimestampMicros("1970-01-01T12:34:56+08:00"), 16496000000n);
   assert.equal(parseIsoTimestamp("1970-01-01T12:34:56+08:00")?.valueOf(), 16_496_000);
 });
+
+test("material observations consume a reached deadline without inventing a retry interval", () => {
+  const oneShot = {...existing, cadence: null, next_due_at: "2030-01-01T02:00:00+01:00"};
+  const observe = (row: JsonObject, extra: JsonObject = {}) =>
+    planMonitorMetadata(request({existing: row, observation: observation(extra)}));
+  const first = observe(oneShot);
+  assert.equal(first.metadata.next_due_at, null);
+  assert.equal(first.transition?.next_due_at, null);
+  assert.equal(observe({...oneShot, ...first.metadata}).transition?.provider_replayed, true);
+  const future = "2030-01-01T01:00:00.000001Z";
+  const early = {...oneShot, next_due_at: future};
+  assert.equal({...early, ...observe(early).metadata}.next_due_at, future);
+  assert.equal(observe(oneShot, {next_due_at: future}).metadata.next_due_at, future);
+  assert.equal(observe(oneShot, {cadence: "1h"}).metadata.next_due_at, "2030-01-01T02:00:00Z");
+  assert.throws(() => observe(oneShot, {material_change: false}), /requires --next-due-at/);
+});

@@ -12,6 +12,7 @@ import {TASK_LEASE_LIFECYCLE_REQUEST_SCHEMA, TASK_LEASE_CANONICAL_RENEW_REQUEST_
   TASK_LEASE_CANONICAL_LIFECYCLE_REQUEST_SCHEMA, TASK_LEASE_CANONICAL_CLAIM_TRANSFER_REQUEST_SCHEMA}
   from "../coordination/coordination_state_contract.generated.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
 export const TASK_LEASE_LIFECYCLE_REQUEST_SCHEMA_VERSION =
   TASK_LEASE_LIFECYCLE_REQUEST_SCHEMA;
@@ -166,8 +167,10 @@ function optionalDate(value: unknown, label: string): Date | null {
       "invalid_clock",
     );
   }
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.valueOf())) {
+  // Date.parse/new Date roll impossible calendars and treat a missing offset
+  // as local time. Lease expiry already uses the calendar-checked ISO codec.
+  const parsed = parseIsoTimestamp(value);
+  if (parsed === null) {
     throw new TaskLeaseLifecycleError(
       `${label} must be a valid ISO-8601 timestamp`,
       "invalid_clock",

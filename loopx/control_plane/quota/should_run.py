@@ -36,7 +36,7 @@ from ..quota.goal_boundary import (
 )
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..runtime.time import now_utc_iso
-from ..quota.selected_todo_projection import selected_todo_projection
+from ..quota.selected_todo_projection import raw_todo_rows, selected_todo_projection
 from ..quota.states import (
     AutomaticTurnPauseCause,
     automatic_turn_pause_cause,
@@ -483,10 +483,25 @@ def _apply_selected_todo_guards(
     # A compact legacy projection may legitimately omit every boundary field.
     goal_boundary = prepared.goal_boundary or {}
     captured_workspace: dict[str, Any] = {}
-    local_workspace = observe_goal_local_workspace(
-        prepared.item, selected_todo, goal_boundary.get("write_scope", []),
-        captured_out=captured_workspace,
-    )
+    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
+    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
+    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
+    if prepared.inbox_priority_due:
+        observe_goal_local_workspace(
+            prepared.item, selected_todo, goal_boundary.get("write_scope", []), captured_out=captured_workspace,
+        )
+    else:
+        workspace_guard = build_agent_workspace_guard(
+            prepared.item,
+            prepared.agent_identity,
+            agent_todo_summary=prepared.agent_todo_summary,
+            selected_todo=selected_todo,
+            current_path=workspace_path,
+            captured_out=captured_workspace,
+            allowed_write_scopes=goal_boundary.get("write_scope", []),
+            project_asset=prepared.project_asset,
+            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
+        )
     if captured_workspace:
         prepared.captured_local_workspace = captured_workspace
     if direct_sources is not None:
@@ -494,20 +509,6 @@ def _apply_selected_todo_guards(
             "delivery_workspace",
             last_read_at=now_utc_iso(),
             item_count=1 if selected_todo else 0,
-        )
-    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
-    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
-    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
-    if not prepared.inbox_priority_due:
-        workspace_guard = build_agent_workspace_guard(
-            prepared.item,
-            prepared.agent_identity,
-            agent_todo_summary=prepared.agent_todo_summary,
-            selected_todo=selected_todo,
-            current_path=workspace_path,
-            local_workspace=local_workspace,
-            project_asset=prepared.project_asset,
-            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
         )
     if not workspace_guard:
         return route
@@ -733,7 +734,7 @@ def build_quota_should_run(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
-    requires_separate_replan: bool = False,
+    native_validation_scope: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None = None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None = None,
@@ -890,9 +891,17 @@ def build_quota_should_run(
         if prepared.replan_obligation:
             candidate = prepared.receipt_bound_agent_next_action or prepared.requested_action_candidate or {}
             details = (receipt_event or {}).get("details") or {}
+            # The compact action omits validation metadata. Use the same Goal
+            # snapshot, never another host lookup or a sibling's declaration.
+            declared = next((
+                row.get("completion_validation_required")
+                for key, row in raw_todo_rows(prepared.item.get("agent_todos"))
+                if key == candidate.get("todo_id")
+            ), None) if candidate and native_validation_scope else None
             prepared.periodic_replan_work = {
                 "requested": prepared.requested_action_todo_id,
-                "requires_separate_replan": requires_separate_replan,
+                "native_validation_scope": native_validation_scope,
+                "completion_validation_required": declared,
                 "bound": receipt_bound_todo_id,
                 "phase": receipt_bound_replay_phase,
                 "receipt_action": (receipt_event or {}).get("status"),

@@ -32,11 +32,12 @@ function receiverFollowthrough(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("receiver evidence references need at most 16 opaque SHA256 identifiers");
   }
   const evidenceUnavailable = requireBoolean(params.evidence_unavailable, "receiver evidence availability");
-  const peerInputUnavailable = params.peer_input_unavailable === undefined ? false
-    : requireBoolean(params.peer_input_unavailable, "peer input availability");
   // Only explicit request links can establish its work. A busy Agent, a
   // matching title, and an unrelated rolling review task are not such links.
-  const recoverInput = kind === "awaiting_conclusion" && decision === "adopt" && peerInputUnavailable;
+  // A size limit leaves a digest unchecked. It does not establish a version conflict.
+  const recoverInput = kind === "awaiting_conclusion" && decision === "adopt"
+    && params.input_statuses !== undefined && (!Array.isArray(params.input_statuses)
+      || params.input_statuses.some(status => status !== "available" && status !== "too_large"));
   const step = kind === "receipt_unavailable" || evidenceUnavailable || recoverInput ? "recover_evidence"
     : kind === "settled" ? "inspect_recorded_result"
     : decision === null ? "assess_request"
@@ -49,13 +50,16 @@ function receiverFollowthrough(value: unknown): JsonObject {
     nextAction = "Recover the original input version or ask the requester to revise the request before continuing. "
       + "Preserve the recorded adoption and linked work.";
   } else if (reportHandoff) {
-    const remaining = work.some(item => item.status !== "done" && item.handoff_confirmed !== true);
+    const remaining = work.some(row => row.status === "unknown"
+      || (row.status !== "done" && row.handoff_confirmed !== true));
     nextAction = remaining
       ? "Report only confirmed handoffs to the original requester as progress with remaining_work. "
         + "Finish your work and verify unresolved links before a final conclusion."
       : "Review and report the handoff to the original requester. Keep the original adoption and work links.";
-    nextAction += " Only the direct requester receives a child request's reply. "
-      + "For a checked output, ask the original requester to contact the producer directly.";
+    if (params.source_kind === "peer") {
+      nextAction += " Only the direct requester receives a child request's reply. "
+        + "For a checked output, ask the original requester to contact the producer directly.";
+    }
   }
   return {
     step,

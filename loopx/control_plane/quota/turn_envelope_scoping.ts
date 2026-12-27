@@ -385,6 +385,13 @@ function replaceInlineOutcomeRequirements(
   };
 }
 
+/** A projection cannot choose between conflicting Agent identities. */
+export function capturedAgentId(payload: JsonObject): string | null {
+  const nested = object(payload.agent_identity).agent_id;
+  if (payload.agent_id != null && nested !== undefined && payload.agent_id !== nested) return null;
+  return nonEmptyString(payload.agent_id ?? nested);
+}
+
 /** Bind navigation to the captured provider, revision and work scope.
  * Only a caller with a separately verified Agent review may use null Todo scope. */
 export function capturedOutcomeSelection(payload: JsonObject, source: JsonObject,
@@ -392,8 +399,7 @@ export function capturedOutcomeSelection(payload: JsonObject, source: JsonObject
   const content = object(source.content);
   const navigation = object(content.outcome_context);
   const requirements = jsonObject(object(content.goal_acceptance_contract).outcome_requirements);
-  const identityAgent = object(payload.agent_identity).agent_id;
-  const agentId = payload.agent_id ?? identityAgent;
+  const agentId = capturedAgentId(payload);
   const todoId = object(payload.selected_todo).todo_id;
   const outcomes = requirements?.outcomes;
   const suggested = navigation.suggested_outcome_ids;
@@ -403,8 +409,7 @@ export function capturedOutcomeSelection(payload: JsonObject, source: JsonObject
     && requirements?.schema_version === GOAL_OUTCOMES_SCHEMA && requirements.current_lifetime === true
     && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA
     && typeof payload.goal_id === "string" && navigation.goal_id === payload.goal_id
-    && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
-    && (payload.agent_id == null || identityAgent === undefined || payload.agent_id === identityAgent)
+    && agentId !== null && navigation.agent_id === agentId
     && (agentScopedReview
       ? payload.selected_todo == null && navigation.todo_id === null
       : nonEmptyString(todoId) !== null && navigation.todo_id === todoId)

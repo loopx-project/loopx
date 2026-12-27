@@ -489,6 +489,13 @@ test('managed model pill & dial-only CSS rules stay 32px (<= 34px submit) and be
   assert.ok(32 <= submitMinHeight, `expected 32px dial/pill <= ${submitMinHeight}px submit`);
 });
 
+test('pop-scroll items do not shrink below wrapped text height inside flex-column lists', () => {
+  const stylesCss = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const match = stylesCss.match(/\.pop-scroll\s*>\s*\.pop-item\s*\{([^}]*)\}/);
+  assert.ok(match, 'expected .pop-scroll > .pop-item rule in styles.css');
+  assert.match(match[1]!, /(?:^|[;\s])(?:flex-shrink:\s*0|flex:\s*none)(?:[;\s]|$)/);
+});
+
 test('running toggle during catalog refresh clears loadingCatalog instead of getting stuck', async ctx => {
   const pendingRefresh = deferred<Response>();
   let catalogCalls = 0;

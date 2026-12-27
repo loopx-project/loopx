@@ -1,30 +1,23 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from enum import Enum
+from pathlib import Path
 from typing import Any, cast
-from .effective_action import EffectiveAction
-
 
 from .. import compact_control_plane_policy, control_plane_self_repair_allows
-from ..agents.capability_gate import (
-    CAPABILITY_OWNER_GATE_HINTS,
-    missing_required_capabilities,
-)
-from ..todos.contract import (
-    normalize_required_capabilities,
-    normalize_todo_action_kind,
-    normalize_todo_blocks_agent,
-    normalize_todo_claimed_by,
-    normalize_todo_decision_scope,
-    normalize_todo_global_gate,
-    normalize_todo_id,
-    normalize_todo_required_decision_scopes,
-)
+from ..effect_runtime import effect_runtime_result
+from .effective_action import EffectiveAction
 from ..todos.decision_scope import (
     build_required_decision_scope_consistency,
     build_required_decision_scope_repair_hint,
     standing_decision_authority_for_agent,
 )
 from ..todos.user_gate import open_todo_count, open_user_gate_todo_items
+
+QUOTA_STALL_REPAIR_METHOD = "quota.stall_repair.evaluate"
+QUOTA_STALL_REPAIR_REQUEST_SCHEMA = "quota_stall_repair_policy_request_v0"
+QUOTA_STALL_REPAIR_RESULT_SCHEMA = "quota_stall_repair_policy_result_v0"
 
 STALL_HEALTH_ITEM_COMPACT_FIELDS = (
     "goal_id",
@@ -44,6 +37,37 @@ TODO_PROJECTION_REPAIR_TRIGGERS = frozenset(
         RUNTIME_CAPABILITY_USER_GATE_REPAIR_TRIGGER,
     }
 )
+
+
+def _wire_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return _wire_value(value.value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(key): _wire_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_wire_value(item) for item in value]
+    return value
+
+
+def _call_policy(operation: str, payload: dict[str, Any]) -> Any:
+    response = effect_runtime_result(
+        QUOTA_STALL_REPAIR_METHOD,
+        {
+            "schema_version": QUOTA_STALL_REPAIR_REQUEST_SCHEMA,
+            "operation": operation,
+            **payload,
+        },
+    )
+    if (
+        not isinstance(response, Mapping)
+        or response.get("schema_version") != QUOTA_STALL_REPAIR_RESULT_SCHEMA
+    ):
+        raise RuntimeError(
+            "TypeScript quota.stall_repair.evaluate returned an invalid response"
+        )
+    return response.get("result")
 
 
 def standing_decision_authority_from_status_item(
@@ -77,27 +101,6 @@ def standing_decision_authority_payload_from_status_item(
         agent_id=agent_id,
     )
     return {"standing_decision_authority": authority} if authority else {}
-
-
-def _compact_health_items(
-    items: list[Any],
-    *,
-    limit: int = 3,
-) -> list[dict[str, Any]]:
-    compact: list[dict[str, Any]] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        payload = {
-            field: item.get(field)
-            for field in STALL_HEALTH_ITEM_COMPACT_FIELDS
-            if item.get(field)
-        }
-        if payload:
-            compact.append(payload)
-        if len(compact) >= limit:
-            break
-    return compact
 
 
 def _source_todo_items(
@@ -139,87 +142,29 @@ def build_runtime_capability_user_gate_repair_hint(
     available_capabilities: Any,
 ) -> dict[str, Any] | None:
     """Detect an execution request misclassified as an owner decision gate."""
-
-    normalized_agent_id = normalize_todo_claimed_by(agent_id)
-    if not normalized_agent_id:
+    if not agent_id:
         return None
-    agent_items = _source_todo_items(
-        agent_todo_summary,
-        agent_todo_source_items,
+    open_gates = open_user_gate_todo_items(
+        {"items": _source_todo_items(user_todo_summary, user_todo_source_items)}
     )
-    agent_items_by_id = {
-        todo_id: item
-        for item in agent_items
-        for todo_id in [normalize_todo_id(item.get("todo_id"))]
-        if todo_id
+    if not open_gates:
+        return None
+    result = _call_policy(
+        "runtime_capability_user_gate_repair",
+        {
+            "open_user_gates": _wire_value(open_gates),
+            "agent_todo_summary": _wire_value(agent_todo_summary),
+            "agent_todo_source_items": _wire_value(agent_todo_source_items),
+            "agent_id": _wire_value(agent_id),
+            "available_capabilities": _wire_value(available_capabilities),
+        },
+    )
+    if not isinstance(result, dict):
+        return None
+    return {
+        **result,
+        "effective_action": EffectiveAction.RUNTIME_USER_GATE_PROJECTION_REPAIR.value,
     }
-    user_summary = {
-        "items": _source_todo_items(user_todo_summary, user_todo_source_items)
-    }
-    for gate in open_user_gate_todo_items(user_summary):
-        if normalize_todo_global_gate(gate.get("global_gate")):
-            continue
-        blocks_agent = normalize_todo_blocks_agent(gate.get("blocks_agent"))
-        if blocks_agent and blocks_agent != normalized_agent_id:
-            continue
-        if normalize_todo_decision_scope(gate.get("decision_scope")):
-            continue
-        # The existing endpoint recovery action identifies a known repair path.
-        # Other user gates stay owner-gated even when their target has available tools.
-        if normalize_todo_action_kind(gate.get("action_kind")) != "restore_local_runtime_endpoint":
-            continue
-        target_todo_id = normalize_todo_id(gate.get("unblocks_todo_id"))
-        target = agent_items_by_id.get(cast(str, target_todo_id))
-        if not target:
-            continue
-        target_owner = normalize_todo_claimed_by(target.get("claimed_by"))
-        if target_owner and target_owner != normalized_agent_id:
-            continue
-        if normalize_todo_required_decision_scopes(
-            target.get("required_decision_scopes")
-        ):
-            continue
-        required_capabilities = normalize_required_capabilities(
-            target.get("required_capabilities")
-        )
-        if not required_capabilities:
-            continue
-        if set(required_capabilities) & CAPABILITY_OWNER_GATE_HINTS:
-            continue
-        if missing_required_capabilities(
-            target,
-            available_capabilities=available_capabilities,
-        ):
-            continue
-        gate_todo_id = normalize_todo_id(gate.get("todo_id"))
-        return {
-            "source": "quota.should-run",
-            "trigger": RUNTIME_CAPABILITY_USER_GATE_REPAIR_TRIGGER,
-            "schema_version": "runtime_capability_user_gate_repair_v0",
-            "recommended_mode": "repair_user_gate_projection",
-            "effective_action": EffectiveAction.RUNTIME_USER_GATE_PROJECTION_REPAIR.value,
-            "blocked_action_scope": "user_gate_projection",
-            "allowed": True,
-            "notify": "DONT_NOTIFY",
-            "reason": (
-                "a known runtime recovery user_gate without decision scope links to "
-                "this agent's capability-runnable todo"
-            ),
-            "repair_focus": (
-                "attempt the runtime recovery; on success complete or reclassify "
-                "the user_gate and resume the linked agent todo, otherwise write "
-                "the concrete capability blocker"
-            ),
-            "spend_policy": (
-                "append exactly one heartbeat spend only after the gate projection "
-                "repair or concrete blocker writeback is validated"
-            ),
-            "gate_todo_id": gate_todo_id,
-            "target_todo_id": target_todo_id,
-            "required_capabilities": required_capabilities,
-            "decision_scope_present": False,
-        }
-    return None
 
 
 def build_quota_stall_self_repair_hint(
@@ -237,7 +182,9 @@ def build_quota_stall_self_repair_hint(
     available_capabilities: Any = None,
 ) -> dict[str, Any] | None:
     coordination = (
-        cast(dict[str, Any], item.get("coordination")) if isinstance(item.get("coordination"), dict) else {}
+        cast(dict[str, Any], item.get("coordination"))
+        if isinstance(item.get("coordination"), dict)
+        else {}
     )
     decision_scope_consistency = build_required_decision_scope_consistency(
         agent_todo_summary,
@@ -267,74 +214,37 @@ def build_quota_stall_self_repair_hint(
     control_plane = compact_control_plane_policy(item.get("control_plane"))
     if not control_plane:
         return None
-
-    if not plan_ok and control_plane_self_repair_allows(
-        control_plane,
-        "health_blocker_repair",
-    ):
-        blockers = _compact_health_items(health_items)
-        if blockers:
-            return {
-                "source": "quota.should-run",
-                "trigger": "health_blocker",
-                "recommended_mode": "repair_control_plane_health",
-                "effective_action": EffectiveAction.CONTROL_PLANE_HEALTH_REPAIR.value,
-                "allowed": True,
-                "notify": "DONT_NOTIFY",
-                "reason": (
-                    "status or contract health blocks normal delivery; spend one "
-                    "bounded turn on control-plane repair instead of quiet spinning"
-                ),
-                "repair_focus": (
-                    "inspect the compact health blocker, repair registry/status/"
-                    "contract projection or public-boundary scan scope, validate, "
-                    "write a durable event, then spend once"
-                ),
-                "spend_policy": (
-                    "append exactly one heartbeat spend only after the health blocker "
-                    "is repaired, validated, and written back"
-                ),
-                "control_plane": control_plane,
-                "blocking_health_items": blockers,
-            }
-
-    waiting_on = str(item.get("waiting_on") or "")
-    has_user_todos = open_todo_count(user_todo_summary) > 0
-    has_agent_todos = open_todo_count(agent_todo_summary) > 0
-    has_next_action = bool(str(item.get("recommended_action") or "").strip())
-    has_project_asset = isinstance(item.get("project_asset"), dict)
-    unknown_waiting_owner = waiting_on in {"", "none", "unknown", "null"}
-    if (
-        control_plane_self_repair_allows(control_plane, "waiting_projection_repair")
-        and state == "waiting"
-        and unknown_waiting_owner
-        and not has_user_todos
-        and (has_next_action or has_agent_todos or has_project_asset)
-    ):
+    result = _call_policy(
+        "control_plane_stall_repair",
+        {
+            "item": _wire_value(item),
+            "state": state,
+            "plan_ok": bool(plan_ok),
+            "health_items": _wire_value(health_items),
+            "control_plane": _wire_value(control_plane),
+            "allow_health_blocker_repair": control_plane_self_repair_allows(
+                control_plane, "health_blocker_repair"
+            ),
+            "allow_waiting_projection_repair": control_plane_self_repair_allows(
+                control_plane, "waiting_projection_repair"
+            ),
+            "has_user_todos": open_todo_count(user_todo_summary) > 0,
+            "has_agent_todos": open_todo_count(agent_todo_summary) > 0,
+        },
+    )
+    if not isinstance(result, dict):
+        return None
+    if result.get("trigger") == "health_blocker":
         return {
-            "source": "quota.should-run",
-            "trigger": "waiting_without_owner_projection",
-            "recommended_mode": "repair_waiting_projection",
-            "effective_action": EffectiveAction.CONTROL_PLANE_PROJECTION_REPAIR.value,
-            "allowed": True,
-            "notify": "DONT_NOTIFY",
-            "reason": (
-                "goal is waiting without a concrete owner/evidence gate while current "
-                "action or agent backlog exists"
-            ),
-            "repair_focus": (
-                "rebase from registry, active state, status, and run history; either "
-                "project waiting_on=codex for safe agent work or write the concrete "
-                "user/controller/evidence blocker"
-            ),
-            "spend_policy": (
-                "append exactly one heartbeat spend only after the projection or "
-                "blocker writeback is validated"
-            ),
-            "control_plane": control_plane,
+            **result,
+            "effective_action": EffectiveAction.CONTROL_PLANE_HEALTH_REPAIR.value,
         }
-
-    return None
+    if result.get("trigger") == "waiting_without_owner_projection":
+        return {
+            **result,
+            "effective_action": EffectiveAction.CONTROL_PLANE_PROJECTION_REPAIR.value,
+        }
+    return cast(dict[str, Any], result)
 
 
 def apply_stall_repair_delivery_guard(
@@ -344,22 +254,33 @@ def apply_stall_repair_delivery_guard(
     recovery_allowed: bool,
     reason: str,
 ) -> tuple[bool, bool, str]:
-    if not repair or repair.get("trigger") not in TODO_PROJECTION_REPAIR_TRIGGERS:
+    if not repair:
         return normal_delivery_allowed, recovery_allowed, reason
-    return False, False, str(repair.get("reason") or reason)
+    result = _call_policy(
+        "delivery_guard",
+        {
+            "repair": _wire_value(repair),
+            "normal_delivery_allowed": bool(normal_delivery_allowed),
+            "recovery_allowed": bool(recovery_allowed),
+            "reason": reason,
+        },
+    )
+    return (
+        bool(result["normal_delivery_allowed"]),
+        bool(result["recovery_allowed"]),
+        str(result["reason"]),
+    )
 
 
 def stall_repair_blocked_action_scope(repair: dict[str, Any] | None) -> str | None:
-    if not repair or repair.get("trigger") not in TODO_PROJECTION_REPAIR_TRIGGERS:
+    if not repair:
         return None
-    value = str(repair.get("blocked_action_scope") or "").strip()
-    return value or None
+    result = _call_policy("blocked_action_scope", {"repair": _wire_value(repair)})
+    return result if isinstance(result, str) else None
 
 
 def stall_repair_payload(repair: dict[str, Any] | None) -> dict[str, Any]:
-    if not repair or repair.get("trigger") not in TODO_PROJECTION_REPAIR_TRIGGERS:
+    if not repair:
         return {}
-    consistency = repair.get("consistency")
-    if not isinstance(consistency, dict):
-        return {}
-    return {"todo_decision_scope_consistency": consistency}
+    result = _call_policy("repair_payload", {"repair": _wire_value(repair)})
+    return cast(dict[str, Any], result) if isinstance(result, dict) else {}

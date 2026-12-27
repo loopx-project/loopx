@@ -22,13 +22,19 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from tests.control_plane.host_process_fixture import (
     assert_host_capture_readback,
     assert_host_task_context,
 )
 from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="thin-delta-driver-rt-"):
+        yield
 
 
 def _fixture_module():
@@ -293,7 +299,6 @@ def test_thin_static_prefix_and_delta_offload_on_heavy_multisource_goal(tmp_path
     """A >250KB multi-source Goal compacts to <=8KB task_context with 100% static prefix and verified context-read."""
     if os.name != "posix" or not hasattr(os, "getuid"):
         pytest.skip("private capture context-read requires POSIX")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
     state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
@@ -1165,7 +1170,6 @@ def test_core_turn_quota_executor_handoff_convergence_and_zero_prior_work_safety
     )
     from loopx.status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     fixture = _fixture_module()
     workspace, runtime_root, _role_ws, registry_path = fixture._write_fixture(tmp_path, turn_count=1)
     goal_id = fixture.GOAL_ID

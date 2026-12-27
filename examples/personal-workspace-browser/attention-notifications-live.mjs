@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonScript, testPythonCommand } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
 
@@ -21,8 +21,9 @@ export const attentionNotificationsLiveScenario = {
   id: "attention-notifications-live",
   async run({ browser, collectCoverage, url }) {
     const root = await mkdtemp(join(tmpdir(), "loopx-notify-live-"));
-    const python = resolveTestPython({ repoRoot });
-    const child = spawn(python, ["-u", resolve(repoRoot, "examples/personal-workspace-browser/goal-workspace-todo-backend.py"), root], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot }, stdio: ["ignore", "pipe", "pipe"] });
+    const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/goal-workspace-todo-backend.py"), [root], { repoRoot });
+    const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()", { repoRoot });
+    const child = spawn(plan.command, plan.args, { cwd: repoRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
     const closed = once(child, "close");
     const lines = createInterface({ input: child.stdout });
     let diagnostics = "";
@@ -64,7 +65,7 @@ export const attentionNotificationsLiveScenario = {
 
       // An optional user action raised in the real Todo owner is listed but is
       // not a decision: the background re-read sees it and nothing notifies.
-      const optional = JSON.parse((await promisify(execFile)(python, ["-c", "from loopx.entrypoint import main; main()", "--format", "json", "--registry", ready.registry, "todo", "add", "--goal-id", "progress-projection", "--role", "user", "--task-class", "user_action", "--text", "Consider renaming the export folder"], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot } })).stdout);
+      const optional = JSON.parse((await promisify(execFile)(cliPlan.command, [...cliPlan.args, "--format", "json", "--registry", ready.registry, "todo", "add", "--goal-id", "progress-projection", "--role", "user", "--task-class", "user_action", "--text", "Consider renaming the export folder"], { cwd: repoRoot, env: process.env })).stdout);
       assert.equal(optional.ok, true);
       await page.clock.runFor(31_000);
       await page.waitForTimeout(1_500);
@@ -73,9 +74,9 @@ export const attentionNotificationsLiveScenario = {
       // A decision raised in the real Todo owner while the owner is away.
       // A second optional item first seen in the SAME read as the gate must
       // remain optional too; remembering an older optional identity alone is insufficient.
-      const simultaneous = JSON.parse((await promisify(execFile)(python, ["-c", "from loopx.entrypoint import main; main()", "--format", "json", "--registry", ready.registry, "todo", "add", "--goal-id", "progress-projection", "--role", "user", "--task-class", "user_action", "--text", "Consider grouping the export notes"], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot } })).stdout);
+      const simultaneous = JSON.parse((await promisify(execFile)(cliPlan.command, [...cliPlan.args, "--format", "json", "--registry", ready.registry, "todo", "add", "--goal-id", "progress-projection", "--role", "user", "--task-class", "user_action", "--text", "Consider grouping the export notes"], { cwd: repoRoot, env: process.env })).stdout);
       assert.equal(simultaneous.ok, true);
-      const { stdout } = await promisify(execFile)(python, ["-c", "from loopx.entrypoint import main; main()", "--format", "json", "--registry", ready.registry, "todo", "add", "--goal-id", "progress-projection", "--role", "user", "--task-class", "user_gate", "--text", gateText], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot } });
+      const { stdout } = await promisify(execFile)(cliPlan.command, [...cliPlan.args, "--format", "json", "--registry", ready.registry, "todo", "add", "--goal-id", "progress-projection", "--role", "user", "--task-class", "user_gate", "--text", gateText], { cwd: repoRoot, env: process.env });
       const added = JSON.parse(stdout);
       assert.equal(added.ok, true);
       await page.clock.runFor(31_000);

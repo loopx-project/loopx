@@ -177,6 +177,7 @@ def _workspace_source(path: Path) -> bool:
     return (
         path.as_posix() in WORKSPACE_MODULES
         or path.is_relative_to("loopx/chat")
+        or path.is_relative_to("loopx/managed_runtime")
         or (path.parent == Path("loopx") and path.name.startswith("chat_"))
     )
 
@@ -362,17 +363,47 @@ def prepare_meta_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     return output
 
 
+def prepare_node_runtime_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
+    # Packaging adapter only: the Desktop owner retains official pins, download
+    # and safe extraction. Its Core-only staging imports are lazy, so the sdist
+    # builds without Core or a source checkout and installs no build support.
+    repository = repository.resolve()
+    output = _stage_source(output, repository, "loopx-node-runtime", [])
+    for source, name in (
+        ("scripts/desktop_node_sidecar.py", "desktop_node_sidecar.py"),
+        ("packages/loopx-node-runtime/setup.py", "setup.py"),
+    ):
+        shutil.copyfile(repository / source, output / name)
+    version = run_path(str(repository / "loopx/__init__.py"))["__version__"]
+    (output / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    package = output / "loopx_node_runtime"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__main__.py").write_text(
+        'from pathlib import Path\nimport os\n'
+        'print(Path(__file__).resolve().with_name("node.exe" if os.name == "nt" else "node"))\n',
+        encoding="utf-8",
+    )
+    (output / "MANIFEST.in").write_text(
+        "include VERSION desktop_node_sidecar.py\nrecursive-include loopx_node_runtime *.py\n",
+        encoding="utf-8",
+    )
+    return output
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--distribution",
-        choices=["loopx", *SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION],
+        choices=["loopx", *SPLIT_RUNTIME_DISTRIBUTIONS, CLI_COMPAT_DISTRIBUTION, "loopx-node-runtime"],
         default="loopx-core",
     )
     args = parser.parse_args()
     if args.distribution == "loopx":
         output = prepare_meta_source(args.output)
+    elif args.distribution == "loopx-node-runtime":
+        output = prepare_node_runtime_source(args.output)
     elif args.distribution == "loopx-core":
         output = prepare_core_source(args.output)
     elif args.distribution == WORKSPACE_DISTRIBUTION:

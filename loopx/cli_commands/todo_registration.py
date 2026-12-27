@@ -4,8 +4,10 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.todos.contract import TODO_CONTINUATION_POLICY_VALUES
-from ..control_plane.todos.completed_archive import ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE
+from ..control_plane.todos.cli_constants import (
+    ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE,
+    TODO_CONTINUATION_POLICY_VALUES,
+)
 from .todo_argument_validation import (
     TODO_ACTION_FIELDS,
     register_todo_linkage_arguments,
@@ -60,6 +62,7 @@ def register_todo_command(
             "update",
             "complete",
             "supersede",
+            "supervise",
             "archive-completed",
             "plan",
             "plan-batch",

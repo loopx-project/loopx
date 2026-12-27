@@ -1279,3 +1279,89 @@ def test_pause_resume_cannot_let_old_collection_acquire_a_new_lease_generation(s
     assert "version" in str(result.get("error", "")).lower(), result
     assert monitor.current(actor).get("result_hash") == before.get("result_hash")
     assert capture.read_bytes() == calls
+
+
+def test_delegation_wake_service_notify_wakes_immediately_without_spinning(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.steward_monitor as steward_monitor
+    import loopx.chat.loopx_mode as loopx_mode
+
+    ticks = []
+    tick_events = [threading.Event(), threading.Event(), threading.Event()]
+    mid_tick_gate = threading.Event()
+    in_second_tick = threading.Event()
+
+    def fake_pump_wakes(*args, **kwargs):
+        return []
+
+    def fake_pump_monitors(controller, *, cancelled=None):
+        idx = len(ticks)
+        ticks.append(time.monotonic())
+        if idx == 1:
+            in_second_tick.set()
+            mid_tick_gate.wait(timeout=5.0)
+        if idx < len(tick_events):
+            tick_events[idx].set()
+        return []
+
+    monkeypatch.setattr(loopx_mode, "pump_delegation_wakes", fake_pump_wakes)
+    monkeypatch.setattr(steward_monitor, "pump_steward_monitors", fake_pump_monitors)
+
+    ctrl = SimpleNamespace(store=None)
+    service = DelegationWakeService(ctrl, interval=30.0).start()
+    try:
+        assert getattr(ctrl, "_steward_monitor_pump_notify", None) == service.notify
+        assert tick_events[0].wait(timeout=2.0), "initial tick did not run"
+        # Waking from an idle 30s wait must happen immediately, not after 30s.
+        t_wake = time.monotonic()
+        service.notify()
+        assert in_second_tick.wait(timeout=2.0), "notify did not wake sleeping pump"
+        assert time.monotonic() - t_wake < 1.0
+        # A notify arriving mid-tick must be coalesced and run exactly one follow-up tick.
+        service.notify()
+        mid_tick_gate.set()
+        assert tick_events[2].wait(timeout=2.0), "mid-tick notify was lost"
+        time.sleep(0.15)
+        assert len(ticks) == 3, f"pump busy-spun after notify: ticks={len(ticks)}"
+    finally:
+        mid_tick_gate.set()
+        t_close = time.monotonic()
+        service.close()
+        assert time.monotonic() - t_close < 2.0
+    assert getattr(ctrl, "_steward_monitor_pump_notify", None) is None
+
+
+def test_wake_managed_continuation_notifies_only_when_eligible():
+    from types import SimpleNamespace
+    import loopx.capabilities.native_chat.steward_monitor_pump as pump
+
+    notified = []
+    ctrl = SimpleNamespace(
+        store=SimpleNamespace(has_delivered_live_steer=lambda *_a, **_kw: False),
+        _steward_monitor_next_check={"session.s1": 9999.0, "stagger.s1": 9999.0, "failure.continuation.session.s1": 9999.0},
+        _steward_monitor_pump_notify=lambda: notified.append(True),
+    )
+
+    # Non-eligible turn (wait without live steer / replayed) must neither notify nor clear hints.
+    pump.wake_managed_continuation(
+        ctrl, "s1",
+        {"response": {"native_loopx": {"status": "stopped", "result_kind": "wait"}}},
+    )
+    assert notified == []
+    assert "session.s1" in ctrl._steward_monitor_next_check
+    assert "failure.continuation.session.s1" in ctrl._steward_monitor_next_check
+
+    # Eligible fresh committed validated_progress pops session/stagger hints, keeps failure deadline, and notifies.
+    pump.wake_managed_continuation(
+        ctrl, "s1",
+        {
+            "status": "completed",
+            "_automatic_continuation": True,
+            "response": {"native_loopx": {"status": "committed", "replayed": False, "result_kind": "validated_progress"}},
+        },
+    )
+    assert notified == [True]
+    assert "session.s1" not in ctrl._steward_monitor_next_check
+    assert "stagger.s1" not in ctrl._steward_monitor_next_check
+    assert "failure.continuation.session.s1" in ctrl._steward_monitor_next_check

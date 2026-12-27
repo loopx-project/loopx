@@ -1,14 +1,25 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 const EMPTY_SET: Set<string> = new Set();
-import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
+import type { ExternalSession, HostInfo, SearchHit, Section, StewardLedgerItem, StewardLedgerSnapshot, Thread } from '../api';
 import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, representedHostTurn, type DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
 import type { ManagerDelegation } from '../loopx/manager';
 import { dispatchLabel } from './GoalDispatchedAgentsStrip';
+import { ManagedSubagentsNotice } from './StewardWorkSteps';
 import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
-import type { LoopxGoal } from '../loopx/status';
+import type { LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import type { LoopxAttention, LoopxGoal } from '../loopx/status';
+import type { StewardBoardModel } from '../loopx/steward-board';
+import {
+  buildStewardSidebarModel,
+  type StewardSidebarDispatchEntry,
+  type StewardSidebarDispatchFilter,
+  type StewardSidebarGoalInput,
+  type StewardSidebarNeedEntry,
+} from '../loopx/steward-sidebar';
+import { StewardSidebar, StewardSidebarFooter } from './StewardSidebar';
 import { hasLinkedReceiver } from '../loopx/launch';
 import { countSidebarNeedsYou, isGoalPaused } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
@@ -16,7 +27,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarKindFilter, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
@@ -50,6 +61,32 @@ interface NavPage {
   /** What the live state says, shown on the dot and on hover. */
   liveLabel?: string;
   onOpen: () => void;
+}
+
+export interface StewardSidebarConfig {
+  goals: readonly StewardSidebarGoalInput[];
+  boardModel: StewardBoardModel;
+  attention?: readonly LoopxAttention[];
+  ledger?: StewardLedgerSnapshot | null;
+  bridgeSnap?: LarkBridgeSnapshot | null;
+  surfaceLoading?: boolean;
+  surfaceLoaded?: boolean;
+  surfaceError?: string | null;
+  coreFailure?: string | null;
+  corePending?: boolean;
+  activeGoalId?: string | null;
+  activeNeedId?: string | null;
+  activeDispatchId?: string | null;
+  onOpenGlobalSteward: () => void;
+  onOpenGoalSteward?: (goalId: string) => void;
+  onSelectNeed: (entry: StewardSidebarNeedEntry) => void;
+  onSelectDispatch: (entry: StewardSidebarDispatchEntry) => void;
+  onOpenReviewLane?: () => void;
+  onOpenMonitors?: () => void;
+  onOpenLarkBridge?: () => void;
+  onPeekTarget?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
+  onRetryCore?: () => void;
+  onRetrySurface?: () => void;
 }
 
 interface Props {
@@ -97,6 +134,7 @@ interface Props {
     delegationsByGoal?: ReadonlyMap<string, readonly ManagerDelegation[]>;
     hostSubagentsByGoal?: ReadonlyMap<string, readonly DispatchedAgentEntry[]>;
     selectedSubagentId?: string | null;
+    managedSubagentsNotice?: { status: 'error' | 'incomplete'; exhausted: boolean; onRetry: () => void } | null;
     openSubagent?: (entry: DispatchedAgentEntry) => void;
     openSteward?: (goalId: string) => void;
     needsCount?: number;
@@ -115,6 +153,7 @@ interface Props {
   /** Leaves Steward back to the thread list when the user switches to Chat or loop while Steward is active. */
   onLeaveSteward?: () => void;
   stewardActive?: boolean;
+  steward?: StewardSidebarConfig;
   needsYouGoals?: Set<string>;
   /** Pinned at the sidebar's foot, above the buttons: the login-link notice while a link is in use. */
   footerNotice?: ReactNode;
@@ -226,6 +265,7 @@ export function Sidebar({
   onOpenSteward,
   onLeaveSteward,
   stewardActive = false,
+  steward,
   needsYouGoals = EMPTY_SET,
   footerNotice,
   onOpenMachines,
@@ -258,19 +298,20 @@ export function Sidebar({
   onLoadMoreExternal,
   draftKeys,
 }: Props) {
+  const stewardPane = Boolean(stewardActive && steward);
   const [search, setSearch] = useState('');
   // What was said, looked up a moment after the typing stops. `for` is the search the hits answer.
   const [found, setFound] = useState<{ for: string; hits: SearchHit[] } | null>(null);
   const query = search.trim();
   useEffect(() => {
-    if (!onSearch || query.length < SEARCH_MIN) { setFound(null); return; }
+    if (!onSearch || stewardPane || query.length < SEARCH_MIN) { setFound(null); return; }
     let stale = false;
     const timer = setTimeout(() => {
       onSearch(query).then((hits) => { if (!stale) setFound({ for: query, hits }); }).catch(() => { if (!stale) setFound({ for: query, hits: [] }); });
     }, 220);
     return () => { stale = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query]);
+  }, [query, stewardPane]);
   // The search field is put away behind a button until it is asked for.
   const [searching, setSearching] = useState(false);
   // Where the nav's "more" pages menu opened from; null when closed.
@@ -290,6 +331,7 @@ export function Sidebar({
   // Finished work folds away closed on arrival — it is storage, not news — the count still saying
   // how much is in there, and the choice sticking per device. Like T3's Settled shelf.
   const [doneOpen, setDoneOpen] = useStoredFlag(`${storagePrefix}.doneOpen`);
+  const [stoppedGoalsOpen, setStoppedGoalsOpen] = useStoredFlag(`${storagePrefix}.stoppedGoalsOpen`);
   const [storedKind, setStoredKind] = useState<SidebarTabKind | null>(() => {
     try {
       return savedKindFilter(localStorage.getItem(`${storagePrefix}.kindFilter`));
@@ -301,6 +343,8 @@ export function Sidebar({
   const [wsMenu, setWsMenu] = useState<[number, number] | null>(null);
   const [wsSheetOpen, setWsSheetOpen] = useState(false);
   const [wsSecOpen, setWsSecOpen] = useState(false);
+  const [stewardDispatchFilter, setStewardDispatchFilter] = useState<StewardSidebarDispatchFilter>('all');
+  const [stewardGoalsExpanded, setStewardGoalsExpanded] = useState(false);
   const wsSheetTitleId = useId();
   // The list is read by what happened lately, newest first, and the few folders in it only line up
   // on ask: a conversation just talked with must not be torn apart across a dozen folder headings.
@@ -359,9 +403,10 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftNav?.seq, draftNav?.kind]);
   useEffect(() => {
+    if (stewardActive) return;
     if (coreDirectory?.active || coreDirectory?.selectedGoalId || coreDirectory?.selectedSubagentId) chooseKindFilter('main');
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [coreDirectory?.active, coreDirectory?.selectedGoalId, coreDirectory?.selectedSubagentId]);
+  }, [stewardActive, coreDirectory?.active, coreDirectory?.selectedGoalId, coreDirectory?.selectedSubagentId]);
   useEffect(() => {
     if (mainDraftActive && !prevMainDraftRef.current && storedKind === null) {
       chooseKindFilter('main');
@@ -393,7 +438,7 @@ export function Sidebar({
     members,
     forks,
   });
-  const showWsChips = workspaceChips.length >= 2;
+  const showWsChips = !stewardPane && workspaceChips.length >= 2;
   const activeWsFilter = !search.trim() && showWsChips && workspaceFilter && workspaceChips.some((c) => c.key === workspaceFilter) ? workspaceFilter : null;
   const wsPrimaryCount = workspaceChips.filter((c) => c.primary).length;
   const wsSlots = compact ? 5 : (wsPrimaryCount > 3 || workspaceChips.length > wsPrimaryCount ? 2 : 3);
@@ -444,6 +489,8 @@ export function Sidebar({
   const waitingOnYou = threads.filter((thread) => !thread.doneAt && thread.waiting).length + waitingDispatched + waitingForks + waitingMembers + needsYouGoals.size;
   // The machine on screen being down hides its list, unless every machine is listed.
   const down = hostDown && !mergedModel;
+  // Single truth condition: Steward mode is only active when its config is present and the host is reachable.
+  const stewardMode = stewardPane && !down;
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
@@ -938,7 +985,7 @@ export function Sidebar({
       </section>
     );
 
-  const directory = !merged && !down && !stewardActive
+  const directory = !merged && !down && !stewardPane
     && activeKindFilter !== 'ordinary' ? coreDirectory : undefined;
   const showGoalsEntry = Boolean(directory && !query && effectiveKind === 'main');
   const goalsEntryTotal = directory?.goals.length ?? 0;
@@ -1009,7 +1056,19 @@ export function Sidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedGroup, selectedId]);
 
-  const goalSections = goalGroups.map(group => {
+  const stoppedGoalIds = new Set<string>();
+  if (byGoal && !mergedModel && directory) {
+    for (const g of directory.goals) {
+      if (g.activationState === 'stopped' || g.status === 'stopped') stoppedGoalIds.add(g.goalId);
+    }
+  }
+  const { active: activeGoalGroups, stopped: stoppedGoalGroups } = partitionLoopGoalGroups(goalGroups, stoppedGoalIds);
+  const stoppedFoldOpen = Boolean(query) || stoppedGoalsOpen;
+  const visibleStoppedGoalGroups = stoppedFoldOpen
+    ? stoppedGoalGroups
+    : stoppedGoalGroups.filter(group => group.key === selectedGroup || directory?.selectedGoalId === group.goalId);
+
+  const renderGoalSection = (group: LoopGoalGroup) => {
     const allOriginals = group.hasOriginals ? visibleOriginals.get(group.goalId) ?? [] : [];
     const groupThreads = group.items.map(item => item.thread);
     const groupThreadById = new Map(groupThreads.map(th => [th.id, th]));
@@ -1122,6 +1181,7 @@ export function Sidebar({
     const chatReason = reason ?? (goal?.activationState !== 'active' || isGoalPaused(goal) ? t('sidebar.goalInactive')
       : directory?.capabilitiesPending ? t('sidebar.agentsPending') : directory?.retryCapabilities ? t('sidebar.agentsFailed')
       : !directory?.newChat ? t('loopx.newChat.noAgent') : undefined);
+    const isStoppedGoal = Boolean(goal && (goal.activationState === 'stopped' || goal.status === 'stopped'));
     const auto = !need && !running && goal?.activationState === 'active' && !isGoalPaused(goal) && sessions.some(row => row?.continueGoal);
     const renameReason = reason ?? (!onRenameGoal ? t('sidebar.goalReadOnly') : undefined);
     return (
@@ -1152,7 +1212,7 @@ export function Sidebar({
           {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
             reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
-        {directory && !directory.readOnly && chatReason && <div className="loop-goal-reason">
+        {directory && !directory.readOnly && chatReason && (!isStoppedGoal || reason) && <div className="loop-goal-reason">
           {chatReason}
           {!reason && goal?.activationState === 'active' && directory.retryCapabilities &&
             <button type="button" className="ghost" onClick={directory.retryCapabilities}>{t('common.retry')}</button>}
@@ -1182,7 +1242,9 @@ export function Sidebar({
               const icon = entry.source !== 'host_subagent' && agentById.get(entry.agentId)?.icon;
               const waiting = state === 'delivered' || state === 'read';
               const isSelectedSubagent = Boolean(directory?.selectedSubagentId && directory.selectedSubagentId === entry.id);
-              const fallbackParentThreadId = target.kind === 'host_subagent' ? target.threadId : entry.parentThreadId ?? null;
+              const fallbackParentThreadId = target.kind === 'host_subagent'
+                ? (target.source === 'managed_session' ? null : target.threadId)
+                : entry.parentThreadId ?? null;
               const fallbackParentAction = fallbackParentThreadId && groupThreadById.has(fallbackParentThreadId)
                 ? () => onSelect(fallbackParentThreadId)
                 : parentOriginal && directory?.openOriginal
@@ -1279,7 +1341,37 @@ export function Sidebar({
         </div>}
       </section>
     );
-  });
+  };
+  const stoppedGoalFold = stoppedGoalGroups.length > 0 && (
+    <section className="thread-group" data-testid="sidebar-stopped-goals">
+      <div className="group-head-row">
+        <button
+          type="button"
+          className="group-head"
+          data-testid="sidebar-stopped-goals-toggle"
+          aria-expanded={stoppedFoldOpen}
+          onClick={() => setStoppedGoalsOpen(!stoppedGoalsOpen)}
+        >
+          <IconChevron size={12} open={stoppedFoldOpen} />
+          <span className="group-name">{t('loopx.stoppedGoals', stoppedGoalGroups.length)}</span>
+        </button>
+      </div>
+      {visibleStoppedGoalGroups.map(renderGoalSection)}
+    </section>
+  );
+  const goalSections = (
+    <>
+      {directory?.managedSubagentsNotice ? (
+        <ManagedSubagentsNotice
+          status={directory.managedSubagentsNotice.status}
+          exhausted={directory.managedSubagentsNotice.exhausted}
+          onRetry={directory.managedSubagentsNotice.onRetry}
+        />
+      ) : null}
+      {activeGoalGroups.map(renderGoalSection)}
+      {stoppedGoalFold}
+    </>
+  );
 
   const groups = mergedModel ? (
     <nav className="thread-groups activity merged" aria-label={t('sidebar.merged.label')}>
@@ -1309,7 +1401,7 @@ export function Sidebar({
     </nav>
   ) : activityModel ? (
     <nav className="thread-groups activity" aria-label={t(byGoal ? 'sidebar.loopsByGoal' : 'sidebar.threadsByActivity')}>
-      {activityModel.count === 0 && !statusPartition?.need.length && !statusPartition?.working.length && !(query && goalSections.length) && empty}
+      {activityModel.count === 0 && !statusPartition?.need.length && !statusPartition?.working.length && !(query && goalGroups.length) && empty}
       {statusPartition && statusGroup('need', t('sidebar.statusGroup.need'), statusPartition.need)}
       {statusPartition && statusGroup('working', t('sidebar.statusGroup.working'), statusPartition.working)}
       {byGoal ? goalSections : <>
@@ -1431,11 +1523,16 @@ export function Sidebar({
   ];
   const { shown: pagesShown, hidden: pagesHidden } = navOverflow(pages);
 
+  const searchTitle = stewardPane
+    ? t('sidebar.stewardNav.searchPlaceholder')
+    : onSearch
+      ? t('sidebar.searchAll')
+      : t('sidebar.search');
   const searchInput = (
     <input
       type="search"
       className="sidebar-search"
-      placeholder={onSearch ? t('sidebar.searchAll') : t('sidebar.search')}
+      placeholder={searchTitle}
       value={search}
       onChange={(e) => setSearch(e.target.value)}
       aria-label={t('sidebar.search')}
@@ -1452,6 +1549,32 @@ export function Sidebar({
     </button>
   );
 
+  const stewardModel =
+    stewardMode && steward
+      ? buildStewardSidebarModel({
+          goals: steward.goals,
+          boardModel: steward.boardModel,
+          attention: steward.attention,
+          ledger: steward.ledger,
+          bridgeSnap: steward.bridgeSnap,
+          surfaceLoading: steward.surfaceLoading,
+          surfaceLoaded: steward.surfaceLoaded,
+          surfaceError: steward.surfaceError,
+          coreFailure: steward.coreFailure,
+          corePending: steward.corePending,
+          query,
+          dispatchFilter: stewardDispatchFilter,
+          activeGoalId: steward.activeGoalId ?? null,
+          activeNeedId: steward.activeNeedId ?? null,
+          activeDispatchId: steward.activeDispatchId ?? null,
+          goalsExpanded: stewardGoalsExpanded,
+        })
+      : null;
+  const showStewardFooter = Boolean(stewardMode && stewardModel && steward);
+  const stewardTabWaiting = steward
+    ? steward.boardModel.counts.needsYouCount > 0
+      || (Boolean(steward.surfaceLoading && !steward.surfaceLoaded) && needsYouGoals.size > 0)
+    : needsYouGoals.size > 0;
   const brandLoopState: LoopCycleState = (() => {
     const all = merged ? merged.flatMap((m) => m.threads) : threads;
     for (const th of all) {
@@ -1486,7 +1609,7 @@ export function Sidebar({
             <span className="sidebar-top-actions">
               {/* The bell switches the list between the time order (the default) and the folders,
                   and its dot says something waits on the person. The same bell in both orders. */}
-              {!down && !byGoal && (
+              {!down && !byGoal && !stewardMode && (
                 <button
                   type="button"
                   className={`round-btn activity-btn${byActivity ? ' on' : ''}`}
@@ -1504,7 +1627,7 @@ export function Sidebar({
                   {waitingOnYou > 0 && <span className="bell-dot" aria-hidden="true" />}
                 </button>
               )}
-              <button className="round-btn" aria-label={t('sidebar.search')} title={onSearch ? t('sidebar.searchAll') : t('sidebar.search')} onClick={() => setSearching(true)}>
+              <button className="round-btn" aria-label={t('sidebar.search')} title={searchTitle} onClick={() => setSearching(true)}>
                 <IconSearch size={compact ? 19 : 15} />
               </button>
               {!down && (
@@ -1589,7 +1712,7 @@ export function Sidebar({
                   title={t('sidebar.steward')}
                   onClick={onOpenSteward}
                 >
-                  {needsYouGoals && needsYouGoals.size > 0 && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
+                  {stewardTabWaiting && <span className="sidebar-ws-dot is-waiting" aria-hidden="true" />}
                   <span>{t('sidebar.modeSteward')}</span>
                 </button>
               )}
@@ -1772,6 +1895,23 @@ export function Sidebar({
             )}
           </div>
         )}
+        {stewardMode && stewardModel && steward ? (
+          <StewardSidebar
+            model={stewardModel}
+            dispatchFilter={stewardDispatchFilter}
+            onDispatchFilterChange={setStewardDispatchFilter}
+            goalsExpanded={stewardGoalsExpanded}
+            onToggleGoalsExpanded={() => setStewardGoalsExpanded((prev) => !prev)}
+            onOpenGlobalSteward={steward.onOpenGlobalSteward}
+            onOpenGoalSteward={steward.onOpenGoalSteward}
+            onSelectNeed={steward.onSelectNeed}
+            onSelectDispatch={steward.onSelectDispatch}
+            onOpenReviewLane={steward.onOpenReviewLane}
+            onRetryCore={steward.onRetryCore}
+            onRetrySurface={steward.onRetrySurface}
+          />
+        ) : (
+        <>
         {searchedCoreGoals.length > 0 && directory && (
           <nav aria-label={t('loopx.goalsPage.title')} className="thread-groups">
             <div className="group-label">{t('loopx.goalsPage.title')}</div>
@@ -1851,9 +1991,19 @@ export function Sidebar({
             )}
           </section>
         )}
+        </>
+        )}
       </div>
 
-      <div className="sidebar-float">
+      <div className={`sidebar-float${showStewardFooter ? ' has-steward-footer' : ''}`}>
+        {showStewardFooter && stewardModel && steward && (
+          <StewardSidebarFooter
+            model={stewardModel}
+            onOpenMonitors={steward.onOpenMonitors}
+            onOpenLarkBridge={steward.onOpenLarkBridge}
+            onPeekTarget={steward.onPeekTarget}
+          />
+        )}
         {/* Standing business that must not scroll away with the sessions: the login-link notice.
             It sits above the buttons, on the float's own fade. */}
         {footerNotice}

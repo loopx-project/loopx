@@ -73,7 +73,10 @@ def native_context_page_budget(max_page_output_bytes: int | None = None) -> tupl
 # settings are presentation opt-ins, never host authentication or authority.
 CONTEXT_DELIVERY_SETTINGS = ("off", "on", "auto")
 DELTA_DELIVERY_SETTINGS = ("off", "auto")
-CONTEXT_DELIVERY_SCENARIOS = ("codex_benchmark_heartbeat", "codex_app_heartbeat", "codex_app_ssh_goal")
+# Only these hosts can run the ordinary claim from a lifecycle hook.
+# A benchmark heartbeat still reads context and claims via its CLI.
+CODEX_APP_PREPARATION_SCENARIOS = ("codex_app_heartbeat", "codex_app_ssh_goal")
+CONTEXT_DELIVERY_SCENARIOS = ("codex_benchmark_heartbeat", *CODEX_APP_PREPARATION_SCENARIOS)
 
 
 def context_delivery_for_arguments(args: Any, *, codex_machine_preference: bool = False) -> dict[str, Any]:

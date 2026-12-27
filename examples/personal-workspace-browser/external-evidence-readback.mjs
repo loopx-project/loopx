@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonCommand } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { openWorkspacePage } from "./scenario-context.mjs";
 
@@ -10,7 +10,7 @@ export const externalEvidenceReadbackScenario = {
   async run({browser, collectCoverage, url}) {
     // Exercise the product's typed plan/admission and actual downstream ledger,
     // then hand the resulting shared readback to the existing answer surface.
-    const result = spawnSync(resolveTestPython(), ["-X", "utf8", "-c", `
+    const plan = testPythonCommand(`
 import tempfile
 from pathlib import Path
 from loopx.control_plane.effect_runtime import effect_runtime_result as effect
@@ -25,7 +25,8 @@ with tempfile.TemporaryDirectory(prefix="lxe-ui-") as folder:
     project=Path(folder)
     start_research(project, question=plan["request"]["objective"], max_sources=8, max_subquestions=4)
     print(render_readback(readback(plan, receipt, admission, project=project, execute=True)))
-`], {cwd:repoRoot, encoding:"utf8", env:{...process.env, PYTHONPATH:repoRoot}, timeout:45000});
+`, {repoRoot});
+    const result = spawnSync(plan.command, ["-X", "utf8", ...plan.args], {cwd:repoRoot, encoding:"utf8", env:process.env, timeout:45000});
     assert.equal(result.status, 0, result.stderr);
     const markdown = result.stdout;
     const context = await openWorkspacePage(browser, url, {collectCoverage});

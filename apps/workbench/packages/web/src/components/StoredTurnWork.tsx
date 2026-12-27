@@ -1,9 +1,10 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { getLoopxHostId } from '../loopx/host-url';
-import { readManagerWork, resolveSteeredDisplay, type ManagerMessage } from '../loopx/manager';
+import { matchesTurnSteerMarker, readManagerWork, type ManagerMessage } from '../loopx/manager';
+import { isSubagentSpawnStep } from '../loopx/managed-subagents';
 import { IconChevron } from './icons';
-import { CoreWorkTimeline } from './StewardWorkSteps';
+import { CoreWorkTimeline, type ManagedSubagentStepContext } from './StewardWorkSteps';
 import { HistoryMore, ResourceStatus, useWorkDuration } from './WorkTimeline';
 
 const PAGE_SIZE = 80;
@@ -13,6 +14,10 @@ export interface StoredTurnWorkOptions {
   roots?: readonly string[];
   /** Optional host file opener; falls back to copying the path when absent or on error. */
   onOpenFile?: (path: string) => Promise<void>;
+  /** Optional managed-session subagent observation context for inline clickable subagent cards. */
+  subagentContext?: ManagedSubagentStepContext;
+  /** Called once when a loaded stored turn contains at least one subagent spawn step. */
+  onSubagentStepDetected?: () => void;
 }
 
 function validTimeBounds(
@@ -85,6 +90,8 @@ export function storedTurnWork(
         endedAt={bounds.endedAt}
         roots={options?.roots}
         onOpenFile={options?.onOpenFile}
+        subagentContext={options?.subagentContext}
+        onSubagentStepDetected={options?.onSubagentStepDetected}
         messages={list}
       />
     );
@@ -103,6 +110,8 @@ export function StoredTurnWork({
   endedAt = null,
   roots,
   onOpenFile,
+  subagentContext,
+  onSubagentStepDetected,
   messages = [],
 }: {
   sessionId: string;
@@ -113,6 +122,8 @@ export function StoredTurnWork({
   endedAt?: string | null;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  subagentContext?: ManagedSubagentStepContext;
+  onSubagentStepDetected?: () => void;
   messages?: readonly ManagerMessage[];
 }) {
   const body = useRef<HTMLDivElement>(null);
@@ -142,6 +153,9 @@ export function StoredTurnWork({
       if (controller.signal.aborted || scope.host !== getLoopxHostId()) return;
       setVisible(PAGE_SIZE);
       setLoaded({ scope, data });
+      if (data?.steps.some(isSubagentSpawnStep)) {
+        onSubagentStepDetected?.();
+      }
     };
     const timeout = setTimeout(() => { finish(null); controller.abort(); }, 45_000);
     void readManagerWork(token, scope.sessionId, scope.turnId, controller.signal)
@@ -168,26 +182,59 @@ export function StoredTurnWork({
             : !result.steps.length ? <span className="muted">{t('loopx.workSteps.empty')}</span>
             : <>
               {result.partial && <span className="muted">{t('loopx.workSteps.partial')}</span>}
-              {result.segments?.length ? (() => {
+              {(() => {
+                const turnSubagentContext = subagentContext ? {
+                  ...subagentContext,
+                  turnWindow: {
+                    startedAt: activeBounds?.startedAt ?? null,
+                    endedAt: activeBounds?.endedAt ?? null,
+                  },
+                } : undefined;
+                if (!result.segments?.length) {
+                  return (
+                    <CoreWorkTimeline
+                      steps={result.steps.slice(0, visible)}
+                      live={false}
+                      roots={roots}
+                      onOpenFile={onOpenFile}
+                      subagentContext={turnSubagentContext}
+                    />
+                  );
+                }
                 let remaining = visible;
                 return result.segments.map((segment, index) => {
                   const priorRemaining = remaining;
                   const slice = remaining > 0 ? segment.steps.slice(0, remaining) : [];
                   remaining -= slice.length;
-                  const marker = segment.steered && priorRemaining > 0
-                    ? resolveSteeredDisplay(segment.steered, messages, [], '')
-                    : null;
-                  return <Fragment key={`seg-${index}`}>
-                    {slice.length > 0 && <CoreWorkTimeline steps={slice} live={false} roots={roots} onOpenFile={onOpenFile} />}
-                    {marker && (
-                      <div className="steward-work-steer-divider" data-work-steer-divider={marker.steerId ?? String(index)}>
-                        <span className="steward-work-steer-badge">{t('loopx.original.steeredBadge')}</span>
-                        {marker.text && <span className="steward-work-steer-text">{marker.text}</span>}
-                      </div>
-                    )}
-                  </Fragment>;
+                  const steer = segment.steered && priorRemaining > 0 && slice.length === segment.steps.length
+                    ? segment.steered
+                    : undefined;
+                  const matched = steer
+                    ? messages.find(message => matchesTurnSteerMarker(message, turnId, steer))
+                    : undefined;
+                  const steerText = matched?.text?.trim() || steer?.message?.trim() || '';
+                  const steerId = steer?.clientIngressId || steer?.messageId || steer?.queuedTurnId || steer?.eventId || steer?.id || String(index);
+                  return (
+                    <Fragment key={`seg-${index}`}>
+                      {slice.length > 0 && (
+                        <CoreWorkTimeline
+                          steps={slice}
+                          live={false}
+                          roots={roots}
+                          onOpenFile={onOpenFile}
+                          subagentContext={turnSubagentContext}
+                        />
+                      )}
+                      {steer && (
+                        <div className="steward-work-steer-divider" data-work-steer-divider={steerId}>
+                          <span className="steward-work-steer-badge">{t('loopx.original.steeredBadge')}</span>
+                          {steerText && <span className="steward-work-steer-text">{steerText}</span>}
+                        </div>
+                      )}
+                    </Fragment>
+                  );
                 });
-              })() : <CoreWorkTimeline steps={result.steps.slice(0, visible)} live={false} roots={roots} onOpenFile={onOpenFile} />}
+              })()}
               {result.steps.length > visible && <HistoryMore onClick={() => setVisible(n => n + PAGE_SIZE)} />}
             </>)}
         </div>

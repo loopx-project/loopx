@@ -235,6 +235,26 @@ def test_resolve_live_steered_wait_answer_blocks_truncated_control_json_and_unco
         == safe_markdown
     )
 
+    # Technical Markdown discussing loopx_turn_result_v0 / "result_kind" / inline JSON snippets
+    # must also be preserved across host-format fallback classifications after a confirmed steer.
+    technical_steered = (
+        '已完成修复：`parse_model_json` 不再把 `{"todo_id":"todo_1"}` 当成 `loopx_turn_result_v0`，'
+        '也不会因为提到 `"result_kind"` 而吞掉回答。'
+    )
+    assert _is_safe_visible_steered_answer(technical_steered) is True
+    for cls in ("no_typed_host_result", "unsupported_host_result_kind", "missing_host_execution_evidence"):
+        assert (
+            _resolve_live_steered_wait_answer(
+                store,
+                session_id=sid,
+                turn_id=tid,
+                built={"turn_key": "tk-1", "result_kind": "wait", "classification": cls},
+                response={"message": technical_steered},
+                managed_answer="",
+            )
+            == technical_steered
+        )
+
     # ...but MUST reject truncated or malformed Turn / ManagedInbox control JSON payloads.
     unsafe_payloads = (
         '{"schema_version": "loopx_turn_result_v0", "inbox_actions": [{"read_token": "abc',

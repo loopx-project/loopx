@@ -86,6 +86,20 @@ loopx doctor
 <focused-command-that-proves-the-affected-behavior>
 ```
 
+## Stability & Quality Improvements
+
+<!--
+Include this section right after `## Release Decision` whenever the final
+`vPREVIOUS..vX.Y.Z` tag range contains material user-visible stability,
+reliability, recovery, or usability fixes (omit only when none exist, e.g. a
+trivial hotfix with no separate quality fixes). Do not rely on Contributors,
+bare PR links, or buried technical bullets to communicate upgrade value.
+-->
+
+| User symptom / issue | Fix in vX.Y.Z | Boundary & verification | PR |
+| --- | --- | --- | --- |
+| <What broke for a user or operator> | <Observable fixed behavior> | <Scope and check> | [#PR](https://github.com/loopx-project/loopx/pull/PR) |
+
 ## State Kernel & Control Plane
 
 <Detailed: user-visible state, todo, quota, scheduler, gate, peer-routing, or
@@ -202,6 +216,18 @@ loopx doctor
 
 **贡献者：**<用 GitHub handle 列出 release maintainer 与 tag range 内的
 社区贡献者；若没有社区贡献者则明确说明。>
+
+### 稳定性与质量改进
+
+<!--
+当最终 `vPREVIOUS..vX.Y.Z` 标签范围内存在用户可感知的重要稳定性、可靠性或恢复
+修复时，紧跟在 `### 升级决策` 之后镜像此表；不得仅靠社区贡献者名单、裸 PR 链接
+或技术段落代替升级收益说明。
+-->
+
+| 用户遇到的问题 | vX.Y.Z 的改进 | 适用边界与验证 | PR |
+| --- | --- | --- | --- |
+| <用户/维护者遇到的具体症状> | <修复后的可观察结果> | <范围与验证方式> | [#PR](https://github.com/loopx-project/loopx/pull/PR) |
 
 <!-- 保留与英文相同的非空产品分组、PR 归因和边界，可以更短但不能弱化。 -->
 

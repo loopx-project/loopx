@@ -584,3 +584,72 @@ def test_private_capture_reads_the_complete_snapshot_without_reopening_inbox(ste
     assert "original Inbox command" not in opening["instruction"]
     assert _read_pages(opening) == {"pages": [first, second]}
     assert calls == [None, "next"]
+
+
+def test_deferred_inbox_read_retries_transient_goal_lock_timeout_and_distinguishes_exhaustion(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat import steward_turn_execution as execution
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, session, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    sid, agent = session["session_id"], actor["agent_id"]
+    _deliver(runtime, actor, allow_workspace=True)
+    waits: list[float] = []
+    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
+    monkeypatch.setattr(execution.time, "sleep", waits.append)
+
+    real_read = inbox.managed_inbox_read
+    attempts = 0
+
+    def flaky_read(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        receiver = kwargs.get("receiver")
+        if receiver is not None:
+            receiver.deferred_supply = True
+        if attempts < 3:
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="none")
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(inbox, "managed_inbox_read", flaky_read)
+    turn, _ = service.submit(sid, agent_id=agent, operation_id="inbox-lock-retry-ok", todo_id=todo)
+    result = finish(runtime, turn)
+    assert result["status"] == "completed", result.get("error")
+    assert result["response"]["native_loopx"]["status"] == "committed"
+    assert attempts == 3 and waits == [0.01, 0.02]
+
+
+def test_deferred_inbox_read_exhausted_lock_timeout_reports_goal_lock_wait(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat import steward_turn_execution as execution
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, session, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    sid, agent = session["session_id"], actor["agent_id"]
+    _deliver(runtime, actor, allow_workspace=True)
+    waits: list[float] = []
+    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
+    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    attempts = 0
+
+    def always_timeout(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        receiver = kwargs.get("receiver")
+        if receiver is not None:
+            receiver.deferred_supply = True
+        raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="none")
+
+    monkeypatch.setattr(inbox, "managed_inbox_read", always_timeout)
+    turn2, _ = service.submit(sid, agent_id=agent, operation_id="inbox-lock-timeout-exhausted", todo_id=todo)
+    result2 = finish(runtime, turn2)
+    response2 = result2["response"]
+    assert response2["native_loopx"]["status"] == "stopped"
+    assert response2["native_loopx"]["result_kind"] == "wait"
+    assert "Goal lock" in response2["message"]
+    assert "original receipts" not in response2["message"]
+    assert attempts == 3 and waits == [0.01, 0.02]

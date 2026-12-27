@@ -1224,6 +1224,25 @@ test('agent notices preserve their text and confirmation link marker without cha
   assert.equal(timeline.running, false);
 });
 
+test('a Goal permission refusal notice carries the blocked tool and the Goal permission level', () => {
+  const timeline = buildTimeline([
+    ev('turn.started', { text: 'List the open pull requests' }),
+    ev('agent.notice', { text: 'Run gh pr list', readonlyRefusal: true, permission: 'read_only', proactive: true }),
+    ev('turn.done', { stopReason: 'cancelled' }),
+  ]);
+  const refusal = timeline.items.find(item => item.kind === 'notice');
+  assert.ok(refusal?.kind === 'notice');
+  assert.equal(refusal.readonlyRefusal, true);
+  assert.equal(refusal.permission, 'read_only');
+  assert.equal(refusal.text, 'Run gh pr list');
+  assert.equal(refusal.confirmation, false);
+  assert.equal(timeline.running, false);
+  const plain = buildTimeline([ev('agent.notice', { text: 'The draft is ready.' })]).items.find(i => i.kind === 'notice');
+  assert.ok(plain?.kind === 'notice');
+  assert.equal(plain.readonlyRefusal, undefined, 'an ordinary notice stays an ordinary notice');
+  assert.equal(plain.permission, undefined);
+});
+
 test('a quota-resume marker divides the timeline where the daemon continued the thread by itself', () => {
   const timeline = buildTimeline([
     ev('turn.started', { text: 'keep working' }),

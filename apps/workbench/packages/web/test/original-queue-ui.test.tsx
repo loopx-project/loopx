@@ -29,7 +29,6 @@ function queueRow(turnId: string, text: string, revision = 0): QueueRow {
 
 function textOf(node: unknown): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(textOf).join('');
   if (!node || typeof node !== 'object') return '';
   const children = (node as { children?: unknown[] }).children;
   return Array.isArray(children) ? children.map(textOf).join('') : '';
@@ -41,7 +40,11 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   queue?: QueueRow[];
   steering?: boolean;
   queueInputGate?: Promise<Response>;
+  queueInputHandler?: (url: string, body: Record<string, unknown>) => Response;
+  queueReorderHandler?: (url: string, body: Record<string, unknown>) => Response;
   directMessageId?: string;
+  queuedText?: string;
+  readInputGate?: Promise<Response>;
 } = {}) {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
@@ -95,12 +98,23 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
     if (method === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       posts.push({ url, body });
+      if (url.endsWith('/queue/reorder')) {
+        if (options.queueReorderHandler) return options.queueReorderHandler(url, body);
+        const order = Array.isArray(body.turn_ids) ? body.turn_ids.map(String) : [];
+        const byId = new Map(queue.map(row => [String(row.turn_id), row]));
+        queue = [
+          ...order.map(id => byId.get(id)).filter((row): row is QueueRow => Boolean(row)),
+          ...queue.filter(row => !order.includes(String(row.turn_id))),
+        ];
+        return Response.json({ ok: true, session_id: 'second', turn_ids: queue.map(row => row.turn_id) });
+      }
       if (url.endsWith('/steer') && url.includes('/queue/')) {
         return Response.json({ ok: true, session_id: 'second', queued_turn_id: 'q-1',
           turn_id: body.target_turn_id, client_ingress_id: body.client_ingress_id,
           status: 'delivered' });
       }
       if (url.includes('/queue/') && url.endsWith('/input')) {
+        if (options.queueInputHandler) return options.queueInputHandler(url, body);
         if (options.queueInputGate) return options.queueInputGate;
         return Response.json({ ok: true, session_id: 'second',
           queued_turn_id: url.includes('/q-1/') ? 'q-1' : 'q-2',
@@ -151,6 +165,15 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
         goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
     }
+    if (url.includes('/api/chat/sessions/second?') && url.includes('turn_id=')) {
+      if (options.readInputGate) return options.readInputGate;
+      const id = new URL(url, 'http://fixture').searchParams.get('turn_id');
+      const row = queue.find(row => row.turn_id === id)!;
+      const stored = messages.find(message => message.role === 'user' && message.turn_id === id);
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session,
+        message_page: { turn_id: id }, messages: [{ ...stored, role: 'user', turn_id: id,
+          text: options.queuedText ?? stored?.text, queue_input_revision: row.input_revision }] });
+    }
     if (url.endsWith('/api/chat/sessions/second')) {
       return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages,
         message_page: { total: messages.length, offset: 0, order: 'tail', prev_cursor: null, next_cursor: null } });
@@ -180,12 +203,39 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
     queueText: () => textOf(ui.root.findByProps({ 'data-original-queue': 'true' })),
     historyText: () => textOf(ui.root.findByType('ol')),
     queueRows: () => ui.root.findAll(node => Boolean(node.props?.['data-queue-item'])),
+    expandQueue: async () => {
+      const summaries = ui.root.findAllByProps({ 'data-queue-summary': 'true' });
+      if (summaries.length && summaries[0]!.props['aria-expanded'] === false) {
+        await act(async () => { summaries[0]!.props.onClick(); });
+      }
+    },
   };
 }
+
+test('OriginalQueueTray collapses by default on desktop when turns.length > 1, shows next preview, and toggles cleanly', async ctx => {
+  const env = await mountConversation(ctx);
+  const { ui, act } = env;
+  const summary = ui.root.findByProps({ 'data-queue-summary': 'true' });
+  assert.equal(summary.props['aria-expanded'], false);
+  assert.equal(env.queueRows().length, 0);
+  assert.match(textOf(summary), /Full first queued text from history/);
+  assert.doesNotMatch(env.queueText(), /Second queued text/);
+  assert.doesNotMatch(ui.root.findByProps({ 'data-original-queue': 'true' }).props.className, /queue-expanded/);
+
+  await act(async () => { summary.props.onClick(); });
+  assert.equal(ui.root.findByProps({ 'data-queue-summary': 'true' }).props['aria-expanded'], true);
+  assert.equal(env.queueRows().length, 2);
+  assert.match(ui.root.findByProps({ 'data-original-queue': 'true' }).props.className, /queue-expanded/);
+
+  await act(async () => { ui.root.findByProps({ 'data-queue-summary': 'true' }).props.onClick(); });
+  assert.equal(ui.root.findByProps({ 'data-queue-summary': 'true' }).props['aria-expanded'], false);
+  assert.equal(env.queueRows().length, 0);
+});
 
 test('reloaded managed queue hides queued rows from transcript; edit/cancel use exact revisions and steer creates an outside user bubble', async ctx => {
   const env = await mountConversation(ctx);
   const { ui, act, flush } = env;
+  await env.expandQueue();
   assert.match(env.queueText(), /Full first queued text from history/);
   assert.match(env.queueText(), /Second queued text/);
   assert.doesNotMatch(env.historyText(), /Full first queued text from history/);
@@ -245,6 +295,7 @@ test('reloaded managed queue hides queued rows from transcript; edit/cancel use 
 
 test('agy-cli enables live insertion and the split steer menu instead of strict FIFO', async ctx => {
   const env = await mountConversation(ctx, { executor: 'agy-cli' });
+  await env.expandQueue();
   // The session advertises steering:true, so every queued row gets
   // its live "insert now" action and the strict-FIFO note is absent.
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length, 2);
@@ -276,22 +327,55 @@ test('agy-cli enables live insertion and the split steer menu instead of strict 
   assert.equal(env.posts.filter(post => post.url.includes(`/turns/${activeTurnId}/steer`)).length, 0);
 });
 
-test('an explicit steering:false agy-cli session stays strict FIFO', async ctx => {
+test('an explicit steering:false agy-cli session stays queue-only and hides strict-FIFO when reorderable', async ctx => {
   const env = await mountConversation(ctx, { executor: 'agy-cli', steering: false });
-  // The fallback already enables agy-cli; wait for the resolved explicit false
-  // capability to refine the verdict back to strict queue-only.
+  // Wait for the resolved explicit false capability to disable live steering.
   for (let i = 0; i < 8; i += 1) {
     await env.act(async () => { await env.flush(); });
-    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+    if (env.ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' }).length === 0
+      && env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length === 0) break;
   }
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length, 0);
-  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
+  // Two web queued items are reorderable, so the contradictory "strict FIFO" note is omitted.
+  assert.equal(env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length, 0);
   const textarea = env.ui.root.findByType('textarea');
   await env.act(async () => {
     textarea.props.onChange({ target: { value: 'Strict capability follow-up' } });
   });
   assert.equal(env.ui.root.findAllByProps({ 'data-testid': 'split-send-toggle' }).length, 0);
   assert.equal(env.ui.root.findByProps({ 'data-split-send': 'true' }).props['data-send-mode'], 'queue');
+});
+
+test('non-reorderable steering:false session still shows the strict-FIFO note', async ctx => {
+  const env = await mountConversation(ctx, {
+    executor: 'agy-cli',
+    steering: false,
+    queue: [queueRow('q-1', 'Only queued task', 0)],
+  });
+  for (let i = 0; i < 8; i += 1) {
+    await env.act(async () => { await env.flush(); });
+    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+  }
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
+});
+
+test('mixed non-web origin queue hides drag handles and shows strict-FIFO when steering is disabled', async ctx => {
+  const env = await mountConversation(ctx, {
+    executor: 'agy-cli',
+    steering: false,
+    queue: [
+      queueRow('q-1', 'Web queued task', 0),
+      { ...queueRow('q-2', 'Lark queued task', 0), origin: 'lark', input_mutation_allowed: false },
+    ],
+  });
+  for (let i = 0; i < 8; i += 1) {
+    await env.act(async () => { await env.flush(); });
+    if (env.ui.root.findAllByProps({ 'data-queue-strict-fifo': 'true' }).length) break;
+  }
+  await env.expandQueue();
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+  assert.ok(env.ui.root.findByProps({ 'data-queue-strict-fifo': 'true' }));
 });
 
 test('a newly queued composer submission enters the tray immediately and never appears as delivered chat', async ctx => {
@@ -393,6 +477,7 @@ test('header Stop mid queue-mutation never aborts the queue lane or deadlocks tr
   const editGate = new Promise<Response>(resolve => { resolveEdit = resolve; });
   const env = await mountConversation(ctx, { queueInputGate: editGate });
   const { ui, act, flush } = env;
+  await env.expandQueue();
 
   // Wait for the composer stop slot (running turn).
   let stopButton: ReturnType<typeof ui.root.findAll> | undefined;
@@ -440,6 +525,7 @@ test('active false→true toggle during an in-flight queue mutation unlocks the 
   const mutationGate = new Promise<Response>(resolve => { resolveMutation = resolve; });
   const env = await mountConversation(ctx, { queueInputGate: mutationGate });
   const { ui, act, flush, posts } = env;
+  await env.expandQueue();
   const React = await import('react');
   const { OriginalConversations } = await import('../src/components/OriginalConversations');
 
@@ -467,6 +553,7 @@ test('active false→true toggle during an in-flight queue mutation unlocks the 
   await renderWithActive(false);
   await renderWithActive(true);
   await act(async () => { await flush(); await flush(); });
+  await env.expandQueue();
 
   assert.ok(cancelButtons().length === 2, 'both queued rows still render after the toggle');
   assert.ok(cancelButtons().every(button => button.props.disabled === false),
@@ -500,6 +587,7 @@ test('choose() through back-to-list and reselect clears a stale queue busy id fo
   const mutationGate = new Promise<Response>(resolve => { resolveMutation = resolve; });
   const env = await mountConversation(ctx, { queueInputGate: mutationGate });
   const { ui, act, flush } = env;
+  await env.expandQueue();
 
   // Start a gated cancel on q-1 and confirm the tray is locked.
   await act(async () => {
@@ -526,6 +614,7 @@ test('choose() through back-to-list and reselect clears a stale queue busy id fo
     await act(async () => { await flush(); });
     if (ui.root.findAllByProps({ 'data-original-queue': 'true' }).length) break;
   }
+  await env.expandQueue();
   const cancels = ui.root.findAllByProps({ 'data-queue-cancel': 'true' });
   assert.ok(cancels.length >= 2, 'the queue tray is back for the reselected session');
   assert.ok(cancels.every(button => button.props.disabled === false),
@@ -540,7 +629,79 @@ test('choose() through back-to-list and reselect clears a stale queue busy id fo
     .every(button => button.props.disabled === false));
 });
 
-test('live SSE turn.steered interleaves pre-steer, steered user bubble, post-steer steps and answer in chronological order (both modes, multi-steer, mid-turn reload)', async ctx => {
+
+test('editing an input outside loaded history reads full text without writing and keeps the opened revision', async ctx => {
+  const text = 'Keep complete requirements. '.repeat(30) + 'Last acceptance condition';
+  const env = await mountConversation(ctx, { messages: [], queuedText: text,
+    queue: [queueRow('q-1', text, 4)] });
+  await env.act(async () => { env.ui.root.findByProps({ 'data-queue-edit': 'true' }).props.onClick(); });
+  const editor = env.ui.root.findByProps({ 'data-queue-edit-input': 'true' });
+  assert.equal(editor.props.value, text);
+  assert.equal(env.posts.length, 0);
+  await env.act(async () => {
+    editor.props.onChange({ target: { value: text + ' Edited.' } });
+  });
+  await env.act(async () => { env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick(); });
+  assert.equal(env.posts.length, 1);
+  assert.equal(env.posts[0]!.body.expected_revision, 4);
+  assert.equal(env.posts[0]!.body.message, text + ' Edited.');
+});
+
+test('cancelled input reads cannot reopen an editor or write', async ctx => {
+  let release!: (response: Response) => void;
+  const gate = new Promise<Response>(resolve => { release = resolve; });
+  const env = await mountConversation(ctx, { readInputGate: gate });
+  await env.expandQueue();
+  await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
+  assert.equal(env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.disabled, true);
+  await env.act(async () => { env.ui.root.findByProps({ 'data-queue-edit-cancel': 'true' }).props.onClick(); });
+  await env.act(async () => {
+    release(Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: makeSession(),
+      message_page: { turn_id: 'q-1' }, messages: [{ role: 'user', turn_id: 'q-1',
+        text: 'Full first queued text from history', queue_input_revision: 3 }] }));
+    await env.flush();
+  });
+  assert.equal(env.ui.root.findAllByProps({ 'data-queue-edit-input': 'true' }).length, 0);
+  assert.equal(env.posts.length, 0);
+});
+
+test('queued tray renders drag handles for multiple items and reorders via keyboard', async ctx => {
+  const env = await mountConversation(ctx, {
+    queue: [
+      queueRow('q-1', 'First waiting task', 0),
+      queueRow('q-2', 'Second waiting task', 0),
+      queueRow('q-3', 'Third waiting task', 0),
+    ],
+  });
+  await env.expandQueue();
+  const grips = env.ui.root.findAllByProps({ className: 'queue-grip' });
+  assert.equal(grips.length, 3);
+  assert.deepEqual(
+    env.ui.root.findAll(n => typeof n.props?.['data-queue-turn'] === 'string').map(n => n.props['data-queue-turn']),
+    ['q-1', 'q-2', 'q-3'],
+  );
+
+  // Move q-2 up with ArrowUp on its grip button.
+  await env.act(async () => {
+    grips[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+    await env.flush();
+    await env.flush();
+  });
+  assert.equal(env.posts.length, 1);
+  assert.equal(env.posts[0]!.url, `${queuePath}/reorder`);
+  assert.deepEqual(env.posts[0]!.body, { turn_ids: ['q-2', 'q-1', 'q-3'] });
+  assert.deepEqual(
+    env.ui.root.findAll(n => typeof n.props?.['data-queue-turn'] === 'string').map(n => n.props['data-queue-turn']),
+    ['q-2', 'q-1', 'q-3'],
+  );
+});
+
+test('single queued item hides the drag handle to stay quiet', async ctx => {
+  const env = await mountConversation(ctx, { queue: [queueRow('q-1', 'Sole queued task', 0)] });
+  assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
+});
+
+async function mountSteerTimelineConversation(ctx: import('node:test').TestContext) {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { OriginalConversations } = await import('../src/components/OriginalConversations');
@@ -570,94 +731,508 @@ test('live SSE turn.steered interleaves pre-steer, steered user bubble, post-ste
     else Reflect.deleteProperty(globalThis, 'sessionStorage');
   });
 
+  const session = { ...makeSession('codex'), steering: true };
+  let messages: Record<string, unknown>[] = [
+    { message_id: 'msg-active', role: 'user', text: 'Initial prompt', turn_id: activeTurnId,
+      created_at: '2026-12-26T01:00:00Z' },
+  ];
   const encoder = new TextEncoder();
-  const sseFrame = (id: string, kind: string, payload: Record<string, unknown>) =>
-    encoder.encode(`id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify({ kind, payload })}\n\n`);
-
-  for (const mode of ['directReader', 'chronological'] as const) {
-    const session = { ...makeSession('codex'), steering: true };
-    // Simulate mid-turn reload: steer-1 is already persisted in history (without client_ingress_id),
-    // while steer-2 carries inline message text over SSE.
-    const messages = [
-      { message_id: 'msg-active', role: 'user', text: 'Initial prompt', turn_id: activeTurnId, created_at: '2026-12-20T08:58:00Z' },
-      { message_id: 'steer-1', role: 'user', text: 'First persisted steer', turn_id: activeTurnId, created_at: '2026-12-20T08:59:00Z' },
-    ];
-    const streamControllers: ReadableStreamDefaultController<Uint8Array>[] = [];
-    ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
-      const url = String(input);
-      if (url.includes(`/turns/${activeTurnId}/events`)) {
-        return new Response(new ReadableStream<Uint8Array>({
-          start(controller) {
-            streamControllers.push(controller);
-            controller.enqueue(sseFrame('1', 'agent.phase', {
-              label: 'Pre step',
-              step: { id: 'pre-1', kind: 'command', state: 'completed', title: 'PRE_STEP_MARKER' },
-            }));
-            controller.enqueue(sseFrame('2', 'answer.delta', { text: 'PRE_ANSWER_MARKER' }));
-            controller.enqueue(sseFrame('3', 'turn.steered', { client_ingress_id: 'ing-1', message_id: 'steer-1' }));
-            controller.enqueue(sseFrame('4', 'agent.phase', {
-              label: 'Mid step',
-              step: { id: 'mid-1', kind: 'command', state: 'completed', title: 'MID_STEP_MARKER' },
-            }));
-            controller.enqueue(sseFrame('5', 'answer.delta', { text: 'MID_ANSWER_MARKER' }));
-            controller.enqueue(sseFrame('6', 'turn.steered', { client_ingress_id: 'ing-2', message: 'Second inline steer' }));
-            controller.enqueue(sseFrame('7', 'agent.phase', {
-              label: 'Post step',
-              step: { id: 'post-1', kind: 'command', state: 'running', title: 'POST_STEP_MARKER' },
-            }));
-            controller.enqueue(sseFrame('8', 'answer.delta', { text: 'POST_ANSWER_MARKER' }));
-          },
-        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
-      }
-      if (url === queuePath) return Response.json({ ok: true, session_id: 'second', active_turn_id: activeTurnId, turns: [] });
-      if (url.includes('/native-turn?')) return Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer', available: true, continue_goal: false, reply_routes: [] });
-      if (url.includes('/api/chat/sessions?')) return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
-      if (url.includes('/api/chat/sessions/second')) return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages, message_page: { total: messages.length, offset: 0, order: 'tail', prev_cursor: null, next_cursor: null } });
-      return Response.json({ ok: true });
-    });
-
-    let ui!: ReturnType<typeof create>;
-    const original = mode === 'chronological'
-      ? { goalId: 'goal', agentId: 'writer', instance: 'lifetime', sessionId: 'second', updatedAt: null }
-      : undefined;
-    await act(async () => {
-      ui = create(React.createElement(OriginalConversations, {
-        goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true, original,
-      }));
-    });
-    const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
-    for (let i = 0; i < 10; i += 1) {
-      await act(async () => { await flush(); });
-      if (textOf(ui.toJSON()).includes('POST_ANSWER_MARKER')) break;
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const fetchMock = async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if ((init?.method ?? 'GET') === 'POST' && url.includes(`/turns/${activeTurnId}/steer`)) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return Response.json({ ok: true, session_id: 'second', turn_id: activeTurnId,
+        client_ingress_id: body.client_ingress_id, message_id: 'steer-opt-1', status: 'delivered', created: true });
     }
-    try {
-      const rendered = textOf(ui.toJSON());
-      // Exact persisted text hydrated for steer-1 and rendered exactly ONCE (never duplicated in <ol>).
-      assert.equal(rendered.split('First persisted steer').length - 1, 1, `${mode}: steer-1 appears once`);
-      assert.equal(rendered.split('Second inline steer').length - 1, 1, `${mode}: steer-2 appears once`);
-      // Chronological order strictly preserved inside live turn segments.
-      const order = [
-        rendered.indexOf('PRE_ANSWER_MARKER'),
-        rendered.indexOf('First persisted steer'),
-        rendered.indexOf('MID_ANSWER_MARKER'),
-        rendered.indexOf('Second inline steer'),
-        rendered.indexOf('POST_ANSWER_MARKER'),
-      ];
-      assert.ok(order.every(index => index >= 0), `${mode}: all markers present: ${JSON.stringify(order)}`);
-      for (let i = 1; i < order.length; i += 1) {
-        assert.ok(order[i - 1]! < order[i]!, `${mode}: out-of-order markers ${JSON.stringify(order)}`);
-      }
-      // Steered bubbles are never nested inside .original-live-surface.
-      for (const surface of ui.root.findAllByProps({ className: 'original-live-surface' })) {
-        assert.equal(surface.findAllByProps({ 'data-original-steered': 'true' }).length, 0,
-          `${mode}: steered bubble must sit outside .original-live-surface`);
-      }
-      assert.equal(ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 2, `${mode}: two live steered bubbles`);
-      // Persisted steer-1 is removed from <ol> while owned by liveTurn.segments.
-      assert.equal(ui.root.findAllByProps({ 'data-original-steered-message': 'true' }).length, 0, `${mode}: no duplicate history steer while live`);
-    } finally {
-      for (const controller of streamControllers) { try { controller.close(); } catch { /* already closed */ } }
-      await act(async () => ui.unmount());
+    if (url.includes(`/turns/${activeTurnId}/events`)) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) { streamController = controller; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
     }
+    if (url.endsWith('/api/chat/capabilities')) {
+      return Response.json({ ok: true, adapters: [{ agent_id: 'codex', available: true, steering: true }] });
+    }
+    if (url === queuePath) {
+      return Response.json({ ok: true, session_id: 'second', active_turn_id: activeTurnId, turns: [] });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer',
+        available: true, continue_goal: false, reply_routes: [] });
+    }
+    if (url.includes('/api/chat/sessions?')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
+    }
+    if (url.endsWith('/api/chat/sessions/second')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages,
+        message_page: { total: messages.length, offset: 0, order: 'tail', prev_cursor: null, next_cursor: null } });
+    }
+    return Response.json({ ok: true });
+  };
+  ctx.mock.method(globalThis, 'fetch', fetchMock);
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true,
+    }));
+  });
+  const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  for (let i = 0; i < 10; i += 1) {
+    await act(async () => { await flush(); });
+    if (streamController && ui.root.findAllByProps({ 'data-live-turn': activeTurnId }).length) break;
   }
+  ctx.after(() => {
+    if (streamController) { try { streamController.close(); } catch { /* already closed */ } }
+    act(() => ui.unmount());
+  });
+
+  const emit = async (id: string, kind: string, payload: Record<string, unknown>, createdAt?: string) => {
+    await act(async () => {
+      streamController!.enqueue(encoder.encode(
+        `id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify({ kind, payload, ...(createdAt ? { created_at: createdAt } : {}) })}\n\n`,
+      ));
+      await flush();
+    });
+  };
+  const walkTree = (node: unknown, out: Array<{ props: Record<string, unknown>; text: string }> = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) { for (const child of node) walkTree(child, out); return out; }
+    const el = node as { props?: Record<string, unknown>; children?: unknown[] };
+    if (el.props) out.push({ props: el.props, text: textOf(el) });
+    if (Array.isArray(el.children)) for (const child of el.children) walkTree(child, out);
+    return out;
+  };
+  return { ui, act, flush, emit, walkTree };
+}
+
+test('live turn.steered places pre-steer segment above steer bubble and post-steer work/reply below (single & consecutive double steer)', async ctx => {
+  const env = await mountSteerTimelineConversation(ctx);
+
+  await env.emit('1', 'agent.phase', {
+    label: 'Reading',
+    step: { id: 's0', kind: 'command', state: 'completed', title: 'Inspect layout', verb: 'read', detail: 'cat layout.css' },
+  }, '2026-12-26T01:00:05Z');
+  await env.emit('2', 'answer.delta', { text: 'Pre-steer analysis.' }, '2026-12-26T01:00:08Z');
+  await env.emit('3', 'turn.steered', {
+    client_ingress_id: 'cid-1', message_id: 'steer-1', message: 'First steer instruction',
+  }, '2026-12-26T01:00:12Z');
+  await env.emit('4', 'agent.phase', {
+    label: 'Running',
+    step: { id: 's1', kind: 'command', state: 'completed', title: 'Run check', verb: 'run', detail: 'npm test' },
+  }, '2026-12-26T01:00:15Z');
+  await env.emit('5', 'answer.delta', { text: 'After first steer.' }, '2026-12-26T01:00:18Z');
+
+  let nodes = env.walkTree(env.ui.toJSON());
+  let seg0 = nodes.findIndex(n => n.props['data-live-turn-segment'] === 0);
+  let steer1 = nodes.findIndex(n => n.props['data-original-steered'] === 'true' && n.props['data-steer-id'] === 'cid-1');
+  let active = nodes.findIndex(n => n.props['data-live-turn'] === activeTurnId);
+  assert.ok(seg0 >= 0 && steer1 > seg0 && active > steer1,
+    `expected strict order seg0(${seg0}) < steer1(${steer1}) < active(${active})`);
+  assert.match(nodes[seg0]!.text, /Pre-steer analysis\./);
+  assert.match(nodes[steer1]!.text, /First steer instruction/);
+  assert.match(nodes[active]!.text, /After first steer\./);
+
+  // Second consecutive steer seals segment 1 and pushes active segment further down.
+  await env.emit('6', 'turn.steered', {
+    client_ingress_id: 'cid-2', message_id: 'steer-2', message: 'Second steer instruction',
+  }, '2026-12-26T01:00:22Z');
+  await env.emit('7', 'agent.phase', {
+    label: 'Verifying',
+    step: { id: 's2', kind: 'command', state: 'running', title: 'Verify screenshot', verb: 'run', detail: 'node verify.mjs' },
+  }, '2026-12-26T01:00:25Z');
+  await env.emit('8', 'answer.delta', { text: 'After second steer.' }, '2026-12-26T01:00:28Z');
+
+  nodes = env.walkTree(env.ui.toJSON());
+  seg0 = nodes.findIndex(n => n.props['data-live-turn-segment'] === 0);
+  steer1 = nodes.findIndex(n => n.props['data-original-steered'] === 'true' && n.props['data-steer-id'] === 'cid-1');
+  const seg1 = nodes.findIndex(n => n.props['data-live-turn-segment'] === 1);
+  const steer2 = nodes.findIndex(n => n.props['data-original-steered'] === 'true' && n.props['data-steer-id'] === 'cid-2');
+  active = nodes.findIndex(n => n.props['data-live-turn'] === activeTurnId);
+  assert.ok(seg0 >= 0 && steer1 > seg0 && seg1 > steer1 && steer2 > seg1 && active > steer2,
+    `expected strict double-steer order: seg0(${seg0}) < steer1(${steer1}) < seg1(${seg1}) < steer2(${steer2}) < active(${active})`);
+  assert.match(nodes[seg1]!.text, /After first steer\./);
+  assert.match(nodes[steer2]!.text, /Second steer instruction/);
+  assert.match(nodes[active]!.text, /After second steer\./);
+});
+
+test('optimistic steer sits below active segment until SSE turn.steered claims it without duplication', async ctx => {
+  const env = await mountSteerTimelineConversation(ctx);
+  await env.emit('1', 'answer.delta', { text: 'Working on step one.' }, '2026-12-26T01:00:05Z');
+
+  // Send an optimistic steer directly via composer split-send -> steer.
+  const textarea = env.ui.root.findByType('textarea');
+  await env.act(async () => {
+    textarea.props.onChange({ target: { value: 'Check mobile dark theme' } });
+  });
+  await env.act(async () => {
+    textarea.props.onKeyDown({
+      key: 'Enter', metaKey: true, ctrlKey: false, shiftKey: false, altKey: false,
+      nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {},
+    });
+    await env.flush(); await env.flush();
+  });
+
+  // Before SSE turn.steered arrives: active segment is above optimistic steer bubble.
+  let nodes = env.walkTree(env.ui.toJSON());
+  let steeredNodes = nodes.filter(n => n.props['data-original-steered'] === 'true');
+  assert.equal(steeredNodes.length, 1);
+  let activeIdx = nodes.findIndex(n => n.props['data-live-turn'] === activeTurnId);
+  let optIdx = nodes.findIndex(n => n.props['data-original-steered'] === 'true');
+  assert.ok(activeIdx >= 0 && optIdx > activeIdx, 'optimistic steer should appear below active segment');
+
+  // SSE turn.steered arrives and claims the optimistic steer; post-steer reply now renders below it.
+  await env.emit('2', 'turn.steered', {
+    client_ingress_id: 'cid-sse-1', message_id: 'steer-opt-1', message: 'Check mobile dark theme',
+  }, '2026-12-26T01:00:10Z');
+  await env.emit('3', 'answer.delta', { text: 'Checking mobile dark theme now.' }, '2026-12-26T01:00:12Z');
+
+  nodes = env.walkTree(env.ui.toJSON());
+  steeredNodes = nodes.filter(n => n.props['data-original-steered'] === 'true');
+  assert.equal(steeredNodes.length, 1, 'claimed optimistic steer must render exactly once');
+  const seg0 = nodes.findIndex(n => n.props['data-live-turn-segment'] === 0);
+  const steerIdx = nodes.findIndex(n => n.props['data-original-steered'] === 'true');
+  activeIdx = nodes.findIndex(n => n.props['data-live-turn'] === activeTurnId);
+  assert.ok(seg0 >= 0 && steerIdx > seg0 && activeIdx > steerIdx,
+    `expected seg0(${seg0}) < steer(${steerIdx}) < active(${activeIdx})`);
+  assert.match(nodes[seg0]!.text, /Working on step one\./);
+  assert.match(nodes[activeIdx]!.text, /Checking mobile dark theme now\./);
+});
+
+test('mid-turn history containing a persisted steer-* row claimed by live priorSegments never duplicates or jumps', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true, value: new URL('http://127.0.0.1:8796/'),
+  });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const session = { ...makeSession('codex'), steering: true };
+  const storage = new Map<string, string>();
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+  // Persisted steer-persisted-1 is already present in view.messages when attaching to the active turn.
+  const messages = [
+    { message_id: 'msg-active', role: 'user', text: 'Initial prompt', turn_id: activeTurnId,
+      created_at: '2026-12-26T01:00:00Z' },
+    { message_id: 'steer-persisted-1', role: 'user', text: 'Persisted mid-turn steer', turn_id: activeTurnId,
+      client_ingress_id: 'cid-persisted-1', created_at: '2026-12-26T01:00:10Z' },
+  ];
+  const encoder = new TextEncoder();
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes(`/turns/${activeTurnId}/events`)) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          const frames = [
+            { id: '1', kind: 'answer.delta', created_at: '2026-12-26T01:00:05Z', payload: { text: 'Before steer.' } },
+            { id: '2', kind: 'turn.steered', created_at: '2026-12-26T01:00:10Z',
+              payload: { client_ingress_id: 'cid-persisted-1', message_id: 'steer-persisted-1', message: 'Persisted mid-turn steer' } },
+            { id: '3', kind: 'answer.delta', created_at: '2026-12-26T01:00:15Z', payload: { text: 'After steer.' } },
+          ];
+          for (const frame of frames) {
+            controller.enqueue(encoder.encode(
+              `id: ${frame.id}\nevent: ${frame.kind}\ndata: ${JSON.stringify(frame)}\n\n`,
+            ));
+          }
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/api/chat/capabilities')) {
+      return Response.json({ ok: true, adapters: [{ agent_id: 'codex', available: true, steering: true }] });
+    }
+    if (url === queuePath) {
+      return Response.json({ ok: true, session_id: 'second', active_turn_id: activeTurnId, turns: [] });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer',
+        available: true, continue_goal: false, reply_routes: [] });
+    }
+    if (url.includes('/api/chat/sessions?')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
+    }
+    if (url.endsWith('/api/chat/sessions/second')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages,
+        message_page: { total: messages.length, offset: 0, order: 'tail', prev_cursor: null, next_cursor: null } });
+    }
+    return Response.json({ ok: true });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true,
+    }));
+  });
+  const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  for (let i = 0; i < 10; i += 1) {
+    await act(async () => { await flush(); });
+    if (ui.root.findAllByProps({ 'data-live-turn-segment': 0 }).length) break;
+  }
+  ctx.after(() => {
+    if (streamController) { try { streamController.close(); } catch { /* already closed */ } }
+    act(() => ui.unmount());
+  });
+
+  const liveSteers = ui.root.findAllByProps({ 'data-original-steered': 'true' });
+  const historySteers = ui.root.findAllByProps({ 'data-original-steered-message': 'true' });
+  assert.equal(liveSteers.length, 1, 'persisted steer must render once in the live segment slot');
+  assert.equal(historySteers.length, 0, 'claimed steer must be filtered from visibleMessages');
+  // In directReader mode, once steered, the active turn's initial prompt moves above liveBubble.
+  const initialNodes = ui.root.findAllByProps({ 'data-live-turn-initial': activeTurnId });
+  assert.equal(initialNodes.length, 1);
+  assert.match(textOf(initialNodes[0]), /Initial prompt/);
+  assert.equal(ui.root.findAllByType('ol').length, 0, 'no redundant history list when only active turn rows exist');
+});
+
+test('real Core promoted queued_turn_id steer (no payload.message, no client_ingress_id) recovers text/image, places image outside .bubble, and groups initial prompt above', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true, value: new URL('http://127.0.0.1:8796/'),
+  });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const storage = new Map<string, string>();
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const session = { ...makeSession('codex'), steering: true };
+  // Matches real Core persistence: promoted message keeps its original turn_id (q-promoted), no client_ingress_id.
+  const messages = [
+    { message_id: 'msg-older', role: 'user', text: 'Older turn prompt', turn_id: 'turn-old',
+      created_at: '2026-12-26T00:50:00Z' },
+    { message_id: 'msg-active', role: 'user', text: 'Active initial prompt', turn_id: activeTurnId,
+      created_at: '2026-12-26T01:00:00Z' },
+    { message_id: 'msg-q-promoted', role: 'user', text: '', turn_id: 'q-promoted',
+      attachments: [{ data_url: tinyPng, name: 'only-image.png' }],
+      created_at: '2026-12-26T01:00:10Z' },
+  ];
+  const encoder = new TextEncoder();
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes(`/turns/${activeTurnId}/events`)) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          // Real Core payload: NO payload.message and NO message_id for promoted queued turns.
+          const frames = [
+            { id: '1', kind: 'answer.delta', created_at: '2026-12-26T01:00:05Z', payload: { text: 'Before promoted steer.' } },
+            { id: '2', kind: 'turn.steered', created_at: '2026-12-26T01:00:10Z',
+              payload: { client_ingress_id: 'cid-promoted-1', queued_turn_id: 'q-promoted' } },
+            { id: '3', kind: 'answer.delta', created_at: '2026-12-26T01:00:15Z', payload: { text: 'After promoted steer.' } },
+          ];
+          for (const frame of frames) {
+            controller.enqueue(encoder.encode(
+              `id: ${frame.id}\nevent: ${frame.kind}\ndata: ${JSON.stringify(frame)}\n\n`,
+            ));
+          }
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/api/chat/capabilities')) {
+      return Response.json({ ok: true, adapters: [{ agent_id: 'codex', available: true, steering: true }] });
+    }
+    if (url === queuePath) {
+      return Response.json({ ok: true, session_id: 'second', active_turn_id: activeTurnId, turns: [] });
+    }
+    if (url.includes('/native-turn?')) {
+      return Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer',
+        available: true, continue_goal: false, reply_routes: [] });
+    }
+    if (url.includes('/api/chat/sessions?')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
+        goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
+    }
+    if (url.endsWith('/api/chat/sessions/second')) {
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages,
+        message_page: { total: messages.length, offset: 0, order: 'tail', prev_cursor: null, next_cursor: null } });
+    }
+    return Response.json({ ok: true });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversations, {
+      goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true,
+    }));
+  });
+  const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+  for (let i = 0; i < 10; i += 1) {
+    await act(async () => { await flush(); });
+    if (ui.root.findAllByProps({ 'data-live-turn-segment': 0 }).length) break;
+  }
+  ctx.after(() => {
+    if (streamController) { try { streamController.close(); } catch { /* already closed */ } }
+    act(() => ui.unmount());
+  });
+
+  const walkTree = (node: unknown, out: Array<{ type: string; props: Record<string, unknown>; text: string }> = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) { for (const child of node) walkTree(child, out); return out; }
+    const el = node as { type?: unknown; props?: Record<string, unknown>; children?: unknown[] };
+    if (el.props) out.push({ type: String(el.type ?? ''), props: el.props, text: textOf(el) });
+    if (Array.isArray(el.children)) for (const child of el.children) walkTree(child, out);
+    return out;
+  };
+  const nodes = walkTree(ui.toJSON());
+  const initIdx = nodes.findIndex(n => n.props['data-live-turn-initial'] === activeTurnId);
+  const seg0Idx = nodes.findIndex(n => n.props['data-live-turn-segment'] === 0);
+  const steerIdx = nodes.findIndex(n => n.props['data-original-steered'] === 'true');
+  const activeIdx = nodes.findIndex(n => n.props['data-live-turn'] === activeTurnId);
+  const olIdx = nodes.findIndex(n => n.type === 'ol');
+  assert.ok(initIdx >= 0 && seg0Idx > initIdx && steerIdx > seg0Idx && activeIdx > steerIdx && olIdx > activeIdx,
+    `expected initial(${initIdx}) < seg0(${seg0Idx}) < steer(${steerIdx}) < active(${activeIdx}) < olderHistory(${olIdx})`);
+
+  // Image-only steered bubble renders image OUTSIDE .bubble and has NO fake steerSent text.
+  const steerInst = ui.root.findByProps({ 'data-original-steered': 'true' });
+  assert.equal(steerInst.findAllByType('img').length, 1);
+  assert.equal(steerInst.findAllByProps({ className: 'bubble' }).length, 0,
+    'image-only steer must not render an empty or fake-text .bubble');
+  assert.doesNotMatch(textOf(steerInst), new RegExp(t('loopx.original.steerSent')));
+  assert.equal(ui.root.findAllByProps({ 'data-original-steered-message': 'true' }).length, 0);
+  assert.match(textOf(ui.root.findByType('ol')), /Older turn prompt/);
+  assert.doesNotMatch(textOf(ui.root.findByType('ol')), /Active initial prompt/);
+});
+
+test('failed queue reorder displays localized error without clearing it or leaking snake_case error_code', async ctx => {
+  const env = await mountConversation(ctx, {
+    queue: [
+      queueRow('q-1', 'First waiting task', 0),
+      queueRow('q-2', 'Second waiting task', 0),
+    ],
+    queueReorderHandler: () => Response.json(
+      { ok: false, error: 'queue_steering_in_progress', error_code: 'queue_steering_in_progress' },
+      { status: 409 },
+    ),
+  });
+  await env.expandQueue();
+  const grips = env.ui.root.findAllByProps({ className: 'queue-grip' });
+  await env.act(async () => {
+    grips[1]!.props.onKeyDown({ key: 'ArrowUp', preventDefault() {} });
+    await env.flush();
+    await env.flush();
+  });
+  assert.equal(env.posts.length, 1);
+  assert.equal(env.posts[0]!.url, `${queuePath}/reorder`);
+  const alert = env.ui.root.findByProps({ role: 'alert' });
+  assert.equal(textOf(alert), t('loopx.original.queueErrorSteeringInProgress'));
+  assert.doesNotMatch(textOf(alert), /queue_steering_in_progress/);
+});
+
+test('queue mutation errors show localized copy without exposing snake_case codes, and cancel/Esc clears them', async ctx => {
+  const { formatQueueMutationError } = await import('../src/components/OriginalQueueTray');
+  const { OriginalQueueMutationError } = await import('../src/loopx/original-conversations');
+  for (const code of [
+    'queue_mutation_source_unavailable',
+    'queue_steering_source_unavailable',
+    'queue_turn_already_started',
+    'queue_input_revision_conflict',
+    'queue_mutation_in_progress',
+    'queue_steering_in_progress',
+    'queue_mutation_identity_conflict',
+    'session_closed',
+    'unknown_internal_snake_code',
+  ]) {
+    const formatted = formatQueueMutationError(new OriginalQueueMutationError(code, 409, code));
+    assert.ok(formatted.length > 0);
+    assert.doesNotMatch(formatted, /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/);
+    assert.ok(!formatted.includes(code), `must not expose raw code ${code}`);
+  }
+  // Prototype keys must never resolve through `in` or throw inside `t(...)`.
+  assert.equal(formatQueueMutationError(new OriginalQueueMutationError('constructor', 409, 'toString')), 'constructor');
+  assert.equal(formatQueueMutationError(new OriginalQueueMutationError('', 409, '__proto__')), t('loopx.original.queueActionFailed'));
+
+  let failOnce = true;
+  const env = await mountConversation(ctx, {
+    queueInputHandler: (_url, body) => {
+      if (failOnce) {
+        failOnce = false;
+        return Response.json(
+          { ok: false, error: 'queue_mutation_source_unavailable', error_code: 'queue_mutation_source_unavailable' },
+          { status: 409 },
+        );
+      }
+      return Response.json({
+        ok: true, session_id: 'second', queued_turn_id: 'q-1',
+        operation_id: body.operation_id, action: body.action,
+        input_revision: Number(body.expected_revision) + 1, status: 'applied',
+      });
+    },
+  });
+  await env.expandQueue();
+  await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
+  const editor = env.ui.root.findByProps({ 'data-queue-edit-input': 'true' });
+  assert.doesNotMatch(String(editor.props.className), /\bqueue-text\b/);
+  assert.equal(editor.props.rows, 2);
+  await env.act(async () => { editor.props.onChange({ target: { value: 'Updated message\nSecond line' } }); });
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick();
+    await env.flush(); await env.flush();
+  });
+  const alert = env.ui.root.findByProps({ role: 'alert' });
+  assert.doesNotMatch(textOf(alert), /queue_mutation_source_unavailable/);
+  assert.match(textOf(alert), /无法|不支持|cannot|編集|削除|更新/);
+
+  // Cancelling via Escape clears the stale error alert.
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-edit-input': 'true' }).props.onKeyDown({
+      key: 'Escape', preventDefault() {},
+    });
+  });
+  assert.equal(env.ui.root.findAllByProps({ role: 'alert' }).length, 0);
+
+  // User can reopen edit and save cleanly after a prior failure.
+  await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-edit-input': 'true' }).props.onChange({ target: { value: 'Saved after retry' } });
+  });
+  await env.act(async () => {
+    env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick();
+    await env.flush(); await env.flush();
+  });
+  assert.equal(env.ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.match(env.queueText(), /Saved after retry/);
 });

@@ -85,7 +85,7 @@ import { ImageStrip } from './ImageStrip';
 import { ImageQuoteOverlay, PictureQuotes } from './NoteImageThumb';
 import { extractWorkImagePaths } from '../work-images';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
-import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
+import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconPaperclip, IconQuote, IconRead, IconShield, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 
@@ -261,6 +261,21 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     setLightbox(null);
     release();
   }, []);
+  const openSentImage = useCallback(
+    async (images: readonly ImageRef[], index: number) => {
+      const target = images[index];
+      if (!target) return;
+      try {
+        const url = URL.createObjectURL(await loadImage(target.id));
+        release();
+        fetched.current = url;
+        setLightbox({ url, quoteImage: { kind: 'attachment', id: target.id } });
+      } catch {
+        // Ignore missing/unreadable attachments.
+      }
+    },
+    [loadImage],
+  );
   const openPicture = useCallback(
     async (path: string) => {
       const url = await pictureUrl(await loadFile(path));
@@ -380,6 +395,17 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;
         case 'handover-summary': return <HandoverSummary key={item.key} item={item} />;
         case 'notice': {
+          // A Goal permission refusal names what was blocked and states the permission in force,
+          // so a settled turn never reads as a stuck chat. Only a level that can still be raised
+          // points at the permission selector: at full access the selector has nothing higher,
+          // and when the level is unknown the line says the fact and stops there.
+          if (item.readonlyRefusal) {
+            const level = item.permission === 'read_only' || item.permission === 'workspace_auto' || item.permission === 'full_access'
+              ? t(`loopx.goal.perm.${item.permission}`) : '';
+            const raisable = !!level && item.permission !== 'full_access';
+            return <div key={item.key} className="agent-notice" data-readonly-refusal="true"><IconShield size={14} />
+              <span>{t('turns.readonlyRefused', item.text, level)}{raisable && <> · {t('turns.readonlyRefused.hint')}</>}</span></div>;
+          }
           const title = item.confirmation ? item.text.replace(new RegExp(`^${PERSONAL_CONFIRMATION_TEXT}[：:]?`), '') : item.text;
           // In her own conversation a matter to confirm is looked at on the desk, among the new finds.
           const go = onOpenFinds ? <button type="button" className="agent-notice-link" onClick={onOpenFinds}>{t('personal.openFinds')}</button> : <a href="#/todos">{t('personal.openPlans')}</a>;
@@ -426,7 +452,16 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
                 </div>
               )}
               <ReferenceChips references={draft.references} />
-              {draft.notes.length > 0 && <SentNotes notes={draft.notes} loadFile={loadFile} loadImage={loadImage} onOpen={show} />}
+              {draft.notes.length > 0 && (
+                <SentNotes
+                  notes={draft.notes}
+                  images={item.images.map((img) => ({ name: img.id }))}
+                  loadFile={loadFile}
+                  loadImage={loadImage}
+                  onOpen={show}
+                  onOpenImage={item.images.length ? (imgIdx) => void openSentImage(item.images, imgIdx) : undefined}
+                />
+              )}
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>

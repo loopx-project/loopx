@@ -76,10 +76,25 @@ def validate_public_safe_text(label: str, value: str | None) -> None:
 
 
 def _unwrap(value: object) -> object:
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is bool or value_type is float or value is None:
+        return value
     return value.value if isinstance(value, Enum) else value
 
 
 def _wire_json(value: object) -> object:
+    value_type = type(value)
+    if value_type is str or value_type is int or value_type is bool or value is None:
+        return value
+    if value_type is float:
+        return value if math.isfinite(value) else str(value)
+    if value_type is dict:
+        return {
+            key if type(key) is str else str(key): _wire_json(entry)
+            for key, entry in value.items()
+        }
+    if value_type is list or value_type is tuple:
+        return [_wire_json(entry) for entry in value]
     if isinstance(value, Mapping):
         return {str(key): _wire_json(entry) for key, entry in value.items()}
     if isinstance(value, (list, tuple)):

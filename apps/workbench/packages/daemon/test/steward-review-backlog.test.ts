@@ -192,12 +192,13 @@ test('dismiss preserves prior review evidence, reviews and memory and cannot be 
     assert.equal((await h.surface()).stewardReviewing.some(x => x.threadId === item.threadId), false);
   } finally { await h.cleanup(); }
 });
-test('owner dismissal during independent automatic review prevents stale acceptance from committing', async () => {
+test('owner dismissal during evidence collection prevents a stale observation from committing', async () => {
   const h = await harness();
   let entered = false; let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const auto = new StewardLedgerService({ ...h.options, supervision: { ...h.options.supervision, autoReviewOnIdle: true,
-    independentReviewer: async () => { entered = true; await gate; return { verdict: 'accepted', summary: 'Stale acceptance', findings: [] }; } } });
+  const auto = new StewardLedgerService({ ...h.options, supervision: { ...h.options.supervision, autoReviewOnIdle: true } });
+  const reader = auto.supervision as unknown as { collectReadonlyGitEvidence(): Promise<string | null> };
+  reader.collectReadonlyGitEvidence = async () => { entered = true; await gate; return null; };
   let ticking: ReturnType<typeof auto.supervision.tick> | undefined;
   try {
     const item = await h.task(); h.ledger.supervision.grantTaskSupervision(item.id, { actions: ['review'] });
@@ -224,7 +225,7 @@ test('a plain reply stays unverified and read-only tasks cannot be sent for rewo
   } finally { await h.cleanup(); }
 });
 
-test('manual and automatic reviewers cannot dispatch the same rework round twice', async () => {
+test('owner and steward cannot dispatch the same rework round twice', async () => {
   const h = await harness();
   const original = h.ledger.dispatch.agentSend.bind(h.ledger.dispatch);
   let sends = 0;
@@ -240,7 +241,7 @@ test('manual and automatic reviewers cannot dispatch the same rework round twice
       if (sends === 1) await gate;
       return original(...args);
     };
-    first = h.ledger.supervision.reviewTask(item.id, { verdict: 'rework', automatic: true });
+    first = h.ledger.supervision.resolveEscalatedReview(item.id, 'rework');
     await waitFor(() => sends > 0);
     await assert.rejects(h.ledger.supervision.reviewTask(item.id, { verdict: 'rework' }), /task_review_inactive/);
     release();
@@ -293,7 +294,7 @@ for (const intervention of ['dismiss', 'task_fence', 'thread_fence', 'thread_pro
     const loopx = new LoopxService({ dataDir: h.dataDir, adapters: h.options.adapters, dirs: new Workdirs([h.cwd]) });
     loopx.attach(h.manager); h.manager.loopx = loopx;
     adapter.sessionLocation = async () => { entered = true; await gate; return { configDir: join(h.dataDir, 'fake-config'), sessionPath: null }; };
-    review = h.ledger.supervision.reviewTask(item.id, { verdict: 'rework', summary: 'Needs correction', automatic: intervention === 'revoke_grant' });
+    review = h.ledger.supervision.reviewTask(item.id, { verdict: 'rework', summary: 'Needs correction' });
     const settled = review.then(() => null, error => error); await waitFor(() => entered);
     if (intervention === 'dismiss') assert.deepEqual((await h.post({ taskIds: [item.id], action: 'dismiss' })).body, result('dismiss', [item.id]));
     if (intervention === 'task_fence') h.store.db.prepare('UPDATE steward_tasks SET supervision_fenced = 1 WHERE id = ?').run(item.id);
@@ -400,6 +401,43 @@ for (const action of ['accept', 'dismiss'] as const) test(`batch ${action} isola
     assert.ok(h.ledger.supervision.memory.list({ projectRoot: h.cwd }).every(x => x.taskId !== broken.id));
   } finally { await h.cleanup(); }
 });
+test('a fresh service reuses the pending receipt and never overwrites a later escalation', async () => {
+  const h = await harness();
+  try {
+    const item = await h.task();
+    const report = await h.ledger.supervision.reviewTask(item.id);
+    const reopened = new StewardLedgerService(h.options);
+    try {
+      const service = reopened.supervision;
+      const reader = service as unknown as { collectReadonlyGitEvidence(): Promise<string | null> };
+      reader.collectReadonlyGitEvidence = async () => { throw new Error('duplicate evidence read'); };
+      assert.equal((await service.reviewTask(item.id)).id, report.id);
+      const decision = await h.ledger.supervision.reviewTask(item.id, { verdict: 'rework', forceEscalate: true });
+      assert.equal((await service.reviewTask(item.id)).id, decision.id);
+      assert.equal(h.row(item.id)?.review_status, 'escalated');
+      assert.deepEqual(service.listTaskReviews(item.id).map(r => r.id), [decision.id, report.id]);
+      assert.equal(h.adapter.prompts.length, 1);
+    } finally { reopened.dispose(); }
+  } finally { await h.cleanup(); }
+});
+
+test('single review write failures leave no pending, escalation or acceptance effects', async () => {
+  const h = await harness();
+  try {
+    const item = await h.task();
+    h.store.db.exec(`CREATE TEMP TRIGGER fail_single BEFORE INSERT ON steward_task_reviews
+      BEGIN SELECT RAISE(ABORT, 'synthetic record failure'); END`);
+    for (const body of [{}, { verdict: 'accepted' }, { verdict: 'rework', forceEscalate: true }]) {
+      const response = await h.post(body, `/api/steward/tasks/${item.id}/review`);
+      assert.equal(response.status, 500);
+      assert.equal(h.row(item.id), undefined);
+      assert.equal(h.ledger.dispatch.getTask(item.id)?.status, 'idle');
+      assert.deepEqual(h.ledger.supervision.listTaskReviews(item.id), []);
+      assert.deepEqual(h.ledger.supervision.memory.list({ projectRoot: h.cwd }), []);
+    }
+  } finally { await h.cleanup(); }
+});
+
 test('batch accept rolls back all acceptance effects when review INSERT fails and continues with the good item', async () => {
   const h = await harness();
   try {

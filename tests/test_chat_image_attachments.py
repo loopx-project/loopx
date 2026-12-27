@@ -5,8 +5,14 @@ import json
 
 import pytest
 
-from loopx.chat.attachments import normalize_chat_image_attachments
-from loopx.chat.attachments import CHAT_TURN_MAX_BODY_BYTES, validate_chat_turn_envelope
+from loopx.chat.attachments import (
+    CHAT_IMAGE_MAX_COUNT,
+    CHAT_IMAGE_MAX_TOTAL_BYTES,
+    CHAT_TURN_MAX_BODY_BYTES,
+    normalize_chat_attachments,
+    normalize_chat_image_attachments,
+    validate_chat_turn_envelope,
+)
 
 
 PNG_BYTES = base64.b64decode(
@@ -70,8 +76,12 @@ def test_normalize_chat_image_attachment_limits_count() -> None:
         "name": "screen.png",
         "size": len(PNG_BYTES),
     }
-    with pytest.raises(ValueError, match="at most 4"):
-        normalize_chat_image_attachments([attachment] * 5)
+    assert len(normalize_chat_image_attachments([attachment] * CHAT_IMAGE_MAX_COUNT)) == 20
+    assert len(normalize_chat_attachments([attachment] * CHAT_IMAGE_MAX_COUNT)) == 20
+    with pytest.raises(ValueError, match="at most 20 image attachments"):
+        normalize_chat_image_attachments([attachment] * (CHAT_IMAGE_MAX_COUNT + 1))
+    with pytest.raises(ValueError, match="at most 20 attachments"):
+        normalize_chat_attachments([attachment] * (CHAT_IMAGE_MAX_COUNT + 1))
 
 
 def test_image_transport_budget_preserves_decoded_limits() -> None:
@@ -83,15 +93,15 @@ def test_image_transport_budget_preserves_decoded_limits() -> None:
             "size": len(data),
         }
 
-    maximum = [image(5), image(5), image(2)]
+    maximum = [image(5) for _ in range(8)]
     body = {"message": "Inspect these images.", "attachments": maximum}
     assert len(json.dumps(body).encode("utf-8")) <= CHAT_TURN_MAX_BODY_BYTES
     validate_chat_turn_envelope(body)
     assert (
         sum(row["size"] for row in normalize_chat_image_attachments(maximum))
-        == 12 * 1024 * 1024
+        == CHAT_IMAGE_MAX_TOTAL_BYTES
     )
     with pytest.raises(ValueError, match="5MB"):
         normalize_chat_image_attachments([image(5, 1)])
-    with pytest.raises(ValueError, match="12MB"):
-        normalize_chat_image_attachments([image(5), image(5), image(2, 1)])
+    with pytest.raises(ValueError, match="40MB"):
+        normalize_chat_image_attachments([*maximum[:-1], image(5), image(0, 1)])

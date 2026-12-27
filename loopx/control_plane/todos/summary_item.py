@@ -212,6 +212,11 @@ TODO_PLANNING_SOURCE_KEYS = (
     "blocker_items",
     "monitor_open_items",
 )
+_ALL_DISPLAY_SOURCE_KEYS = tuple(dict.fromkeys((*TODO_SUMMARY_SOURCE_KEYS, *TODO_PLANNING_SOURCE_KEYS)))
+
+
+def _slice_display_source(value: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: value[key] for key in keys if key in value and value[key]}
 
 
 def todo_text_content_revision(value: Any) -> str | None:
@@ -267,15 +272,17 @@ def compact_todo_summary_item(item: dict[str, Any], *, text: str | None = None) 
 def todo_summary_source_items(value: dict[str, Any]) -> list[dict[str, Any]]:
     from .handoff_gate import todo_summary_handoff_gates
 
-    if not any(value.get(key) for key in TODO_SUMMARY_SOURCE_KEYS):
+    sliced = _slice_display_source(value, TODO_SUMMARY_SOURCE_KEYS)
+    if not sliced:
         return []
-    return _project({"source": todo_read_source(value), "handoff_gates": todo_summary_handoff_gates(value)})
+    return _project({"source": todo_read_source(sliced), "handoff_gates": todo_summary_handoff_gates(value)})
 
 
 def todo_planning_source_items(value: dict[str, Any], *, include_terminal: bool = False) -> list[dict[str, Any]]:
-    if not any(value.get(key) for key in TODO_PLANNING_SOURCE_KEYS):
+    sliced = _slice_display_source(value, TODO_PLANNING_SOURCE_KEYS)
+    if not sliced:
         return []
-    return _project({"source": todo_read_source(value), "include_terminal": include_terminal})
+    return _project({"source": todo_read_source(sliced), "include_terminal": include_terminal})
 
 
 def todo_source_display_views(value: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -287,8 +294,9 @@ def todo_source_display_views(value: dict[str, Any]) -> dict[str, list[dict[str,
     has_planning = any(value.get(key) for key in TODO_PLANNING_SOURCE_KEYS)
     if not has_summary and not has_planning:
         return {"summary": [], "planning": [], "terminal": []}
+    sliced = _slice_display_source(value, _ALL_DISPLAY_SOURCE_KEYS)
     request = {"summary_display_views": {
-        "source": todo_read_source(value), "handoff_gates": todo_summary_handoff_gates(value),
+        "source": todo_read_source(sliced), "handoff_gates": todo_summary_handoff_gates(value),
     }}
     # This bounds the opt-in batch input; it does not predict response size or
     # promise inline transport. Large sources retain the existing view limits.

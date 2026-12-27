@@ -771,7 +771,7 @@ def test_receiver_keeps_unavailable_work_unknown_without_replaying_or_hiding_oth
     link(root, registry, "research", "worker", rid, ["todo_current"], [])
     path = _root(root) / "links" / (rid + ".json")
     original = path.read_bytes()
-    core["todos"][0].update(claimed_by="peer", text="Other owner's private work")
+    core["todos"][0].update(claimed_by=None, text="Other owner's private work")
     reads.clear()
     page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
     unavailable = page[rid]["receiver_followthrough"]
@@ -783,6 +783,13 @@ def test_receiver_keeps_unavailable_work_unknown_without_replaying_or_hiding_oth
     assert path.read_bytes() == original
     row = query(root, registry, goal_ids=["research"], owner_scope=True, request_id=rid)["rows"][0]
     assert row["linked_todos"][0]["status"] == "unknown"
+    core["todos"][0]["claimed_by"] = "peer"
+    page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
+    transferred = page[rid]["receiver_followthrough"]
+    assert transferred["step"] == "review_request_work" and transferred["answer_owed"]
+    assert transferred["linked_todos"] == [{"todo_id": "todo_current", "status": "unknown", "handoff_confirmed": True}]
+    assert "Other owner's private work" not in json.dumps(page)
+    assert path.read_bytes() == original
     core["todos"][0].update(claimed_by="worker", text="api_key=synthetic-secret")
     page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
     assert page[rid]["receiver_followthrough"]["linked_todos"][0]["title"] is None

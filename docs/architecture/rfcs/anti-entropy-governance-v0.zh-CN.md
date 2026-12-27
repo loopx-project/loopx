@@ -210,7 +210,7 @@ flowchart LR
    - 当非 Goal `supervised` 任务进入 `reviewTask` 且其变更命中 `retirement-registry.yaml` 或任务描述含重构/清理意图时，只读执行 `loopx anti-entropy inspect --workspace <worktree> --format json`（实测暖启动 P50 `353.40 ms` / P95 `374.76 ms`，超时上限 `<= 5s`，失败不破坏本地 SQLite 状态，记录结构化事件至 `steward_supervision_events`）。
    - Phase 1 仅输出 advisory 证据。任何未来阻断或自动返工都须先完成 TypeScript Compiler API 升级、盲测证据与维护者明确晋升；试点不会自动晋升。
 4. **Tier 2 语义车道（`pr-review slow_lane`，优先落地）**：
-   - 沿用 `#11621` `classifyPrReviewRiskLane`，当 PR 触发 `slow_lane`（`> 10` 文件、`> 500` 净增、跨 Core/Workbench 目录、或命中 Open PR 撞车），强制附加 4 项反熵增审查清单：双栈重复检查、单一权威源检查、Delete-First 核查、临时目录 TTL 检查。发现以架构违规为先。
+   - 沿用 `#11621` `classifyPrReviewRiskLane`，4 项反熵增审查清单为显式 opt-in（`--anti-entropy-review` / 请求 `anti_entropy_review: true`）。仅当显式开启且 PR 触发 `slow_lane`（`> 10` 文件、`> 500` 净增、跨 Core/Workbench 目录、或命中 Open PR 撞车）时，packet 才附加 4 项 advisory 反熵增审查清单：双栈重复检查、单一权威源检查、Delete-First 核查、临时目录 TTL 检查。默认关闭时 `fast_lane` 与 `slow_lane` 输出保持不变；即使开启，`fast_lane` 也不接收清单；阈值与阻塞门禁不变。发现以架构违规为先。
 5. **原生 Governance `Loop` 周期事件**：
    - 每周定时唤醒一次（只读巡检 Turn）：比对全仓水位线、`retirement-registry.yaml` 到期项、未落地/历史 RFC 僵尸度（基线 65 篇英文主 RFC 中 27 篇）及过去 7 天 `pr-review` 高频 `[P1]` 标签；
    - 产出只读体检报告，并为到期项创建最多 N 条受控清理 Todo/PR 草案（严禁自审、自批、自合并）。

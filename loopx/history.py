@@ -50,11 +50,10 @@ from .control_plane.runtime.run_context_retention import (
 from .control_plane.runtime.run_index_duplicates import (
     classify_index_duplicate_records,
     duplicate_repair_decision,
-    index_identity,
 )
 from .control_plane.runtime.json_clone import clone_json_value
 from .control_plane.runtime.run_index_source import (
-    RunIndexObserver, RunIndexSnapshot, TurnHistorySource, read_run_index_snapshot,
+    RunIndexObserver, RunIndexSnapshot, TurnHistoryEntry, TurnHistorySource, read_run_index_snapshot,
 )
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
@@ -157,24 +156,6 @@ def _index_command_payload(
         "ok": True, "registry": str(registry_path), "runtime_root": str(runtime_root),
         "goal_filter": goal_id, "checked_goal_count": checked_goal_count, **extra,
     }
-
-
-def _group_index_lines(
-    lines: Iterable[str],
-) -> tuple[int, dict[tuple[str, str, str], list[tuple[int, dict[str, object]]]]]:
-    raw_count = 0
-    grouped: dict[tuple[str, str, str], list[tuple[int, dict[str, object]]]] = {}
-    for line_number, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        raw_count += 1
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(item, dict):
-            grouped.setdefault(index_identity(item), []).append((line_number, item))
-    return raw_count, grouped
 
 
 def goal_registry_digest(goal: Mapping[str, object]) -> str:
@@ -583,7 +564,6 @@ def load_index_snapshot(
     return snapshot
 
 
-
 def load_index(
     path: Path,
     *,
@@ -683,7 +663,7 @@ def collect_history(
                 observe_source_revision=index_observer is not None,
             )
             if source and index_snapshot.source_revision is not None:
-                source.entry = index_path, index_snapshot
+                source.entry = TurnHistoryEntry(index_path, index_snapshot)
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
@@ -731,7 +711,12 @@ def collect_history(
             limit=limit,
             agent_lane_id=None if scoped_agent_id else agent_lane_id,
         )
-        semantic_history = goal_semantic_history_from_runs(runs)
+        # Only the complete, identically ordered Goal history shares positions.
+        # A lane window changes latest_runs, never the semantic source.
+        entry = source.entry if source and not scoped_agent_id and not time_filtered else None
+        semantic_history = goal_semantic_history_from_runs(
+            runs, _indexes=entry.semantic_indexes if entry and entry.snapshot is index_snapshot else None,
+        )
         if time_filtered:
             # Active retry is a current fact, not an as-of-window state. Later
             # progress outside the display range must still supersede an old

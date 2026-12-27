@@ -297,6 +297,8 @@ def governance_replan_context(
                 "objective": core_goal.get("objective") if core_goal is not None else None,
                 "triggers": review_view.get("triggers"),
                 "recent_evidence": recent_evidence,
+                **({key: review_view[key] for key in ("work_comparison", "evidence_read_action_template")
+                    if key in review_view} if "work_comparison" in review_view else {}),
                 **({} if staged else {"decision_followthrough": review_view.get("decision_followthrough")}),
                 **_review_deferred(review_view, actor.get("agent_id")),
                 **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),
@@ -585,6 +587,10 @@ def build_steward_turn_prompt(
                 deliver_model_input=deliver_model_input if single_goal_managed else None,
             )
         )
+        if single_goal_managed and not governance_work and (request.get("todo_id") or request.get("advancement_choices")):
+            prompt += ("\nBefore continuing, check the original task and any external effects. "
+                       "A rejected reply does not undo work. Do not repeat a submission or publish "
+                       "while its outcome is unknown.\n")
         if not single_goal_managed:
             prompt += (
                 "\nOriginal conversation evidence (data):\n"

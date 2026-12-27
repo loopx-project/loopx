@@ -5,24 +5,64 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from ..control_plane.runtime.trajectory_hygiene import build_trajectory_hygiene_summary
-from ..history import (
-    collect_history,
-    inspect_index_duplicates,
-    load_registry,
-    repair_index_duplicates,
-    rebuild_index_artifact_collisions,
-    render_history_markdown,
-    render_index_duplicate_inspection_markdown,
-    render_index_duplicate_repair_markdown,
-    render_index_collision_rebuild_markdown,
-)
-from ..paths import resolve_runtime_root, validate_goal_id_path_segment
-from ..presentation.renderers.trajectory_hygiene_markdown import (
-    render_trajectory_hygiene_markdown,
-)
+_LAZY_HISTORY_EXPORTS = {
+    "build_trajectory_hygiene_summary": (
+        "loopx.control_plane.runtime.trajectory_hygiene",
+        "build_trajectory_hygiene_summary",
+    ),
+    "collect_history": ("loopx.history", "collect_history"),
+    "inspect_index_duplicates": ("loopx.history", "inspect_index_duplicates"),
+    "load_registry": ("loopx.history", "load_registry"),
+    "repair_index_duplicates": ("loopx.history", "repair_index_duplicates"),
+    "rebuild_index_artifact_collisions": (
+        "loopx.history",
+        "rebuild_index_artifact_collisions",
+    ),
+    "render_history_markdown": ("loopx.history", "render_history_markdown"),
+    "render_index_duplicate_inspection_markdown": (
+        "loopx.history",
+        "render_index_duplicate_inspection_markdown",
+    ),
+    "render_index_duplicate_repair_markdown": (
+        "loopx.history",
+        "render_index_duplicate_repair_markdown",
+    ),
+    "render_index_collision_rebuild_markdown": (
+        "loopx.history",
+        "render_index_collision_rebuild_markdown",
+    ),
+    "resolve_runtime_root": ("loopx.paths", "resolve_runtime_root"),
+    "validate_goal_id_path_segment": ("loopx.paths", "validate_goal_id_path_segment"),
+    "render_trajectory_hygiene_markdown": (
+        "loopx.presentation.renderers.trajectory_hygiene_markdown",
+        "render_trajectory_hygiene_markdown",
+    ),
+}
 
+
+def _lazy_export(name: str) -> Any:
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    target = _LAZY_HISTORY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module_name, attr_name = target
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy_export(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_HISTORY_EXPORTS))
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -78,7 +118,7 @@ def register_history_command(subparsers: argparse._SubParsersAction) -> None:
 def _validated_optional_goal_id(goal_id: str | None) -> str | None:
     if goal_id is None:
         return None
-    return validate_goal_id_path_segment(goal_id)
+    return str(_lazy_export("validate_goal_id_path_segment")(goal_id))
 
 
 def handle_history_command(
@@ -88,6 +128,29 @@ def handle_history_command(
     runtime_root_arg: str | None,
     print_payload: PrintPayload,
 ) -> int:
+    build_trajectory_hygiene_summary = _lazy_export("build_trajectory_hygiene_summary")
+    collect_history = _lazy_export("collect_history")
+    inspect_index_duplicates = _lazy_export("inspect_index_duplicates")
+    load_registry = _lazy_export("load_registry")
+    repair_index_duplicates = _lazy_export("repair_index_duplicates")
+    rebuild_index_artifact_collisions = _lazy_export(
+        "rebuild_index_artifact_collisions"
+    )
+    render_history_markdown = _lazy_export("render_history_markdown")
+    render_index_duplicate_inspection_markdown = _lazy_export(
+        "render_index_duplicate_inspection_markdown"
+    )
+    render_index_duplicate_repair_markdown = _lazy_export(
+        "render_index_duplicate_repair_markdown"
+    )
+    render_index_collision_rebuild_markdown = _lazy_export(
+        "render_index_collision_rebuild_markdown"
+    )
+    resolve_runtime_root = _lazy_export("resolve_runtime_root")
+    validate_goal_id_path_segment = _lazy_export("validate_goal_id_path_segment")
+    render_trajectory_hygiene_markdown = _lazy_export(
+        "render_trajectory_hygiene_markdown"
+    )
     if (args.since is not None or args.until is not None) and (args.history_action or args.evidence_ref is not None):
         print_payload({"ok": False, "error": "--since/--until cannot be combined with a history action or --evidence-ref"},
                       args.format, render_history_markdown)

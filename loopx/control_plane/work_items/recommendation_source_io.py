@@ -26,11 +26,10 @@ from ..todos.frontier_revision import FRONTIER_REVISION_FIELDS
 from ..todos.projection_document import TodoProjectionDocument
 from ..todos.resume_condition import TodoResumeRolloutEvents
 
+from .refresh_cli_constants import DEFAULT_REFRESH_ACTION as DEFAULT_REFRESH_ACTION
+
 REFRESH_RECOMMENDATION_REQUEST_SCHEMA_VERSION = "refresh_recommendation_request_v0"
 REFRESH_RECOMMENDATION_SCHEMA_VERSION = "refresh_recommendation_v0"
-DEFAULT_REFRESH_ACTION = (
-    "inspect refreshed active goal state and continue the next bounded progress segment"
-)
 RECOMMENDED_ACTION_SOURCE_EXPLICIT = "explicit_arg"
 RECOMMENDED_ACTION_SOURCE_SETTLEMENT_BOUND_TODO = "settlement_bound_todo"
 RECOMMENDED_ACTION_SOURCE_AGENT_LANE_SELECTED_TODO = "agent_lane_selected_todo"

@@ -13,9 +13,10 @@ import { clockLabel, splitNotes, splitUserQuote, withNotes } from '../timeline';
 import { buildEntityLinkIndex, type EntityLinkItem } from '../markdown-links';
 import { EntityMarkdown, type EntityTarget } from './EntityMarkdown';
 import { LoopCycleIcon } from './LoopCycleIcon';
-import type { DraftNote } from './Composer';
+import { addNoteWithImages, removeDraftImage, removeDraftNote, resolveDraftNotesForSend, type DraftNote } from './draft-notes';
 import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
+import { Lightbox } from './Lightbox';
 import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { editMemberMention, memberMentions, mentionAt } from '../mentions';
 import { IconCheck, IconClose, IconCopy, IconFile, IconImage, IconPlus, IconQuote, IconRead, IconSend, IconStop } from './icons';
@@ -40,16 +41,17 @@ import { storedTurnWork } from './StoredTurnWork';
 import { ContextUsageMeter } from './ContextUsageMeter';
 import type { ContextUsageSnapshot } from '../loopx/context-usage';
 import {
-  applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
-  hasPendingGoalReturns, interruptManagerTurn, isSteeredManagerMessage, loadOlderManagerHistory, managerCardMessages,
-  matchesSteeredMessage, openGoalStewardSession, openManagerSession,
+  MAX_STEWARD_IMAGES, applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
+  matchesTurnSteerMarker,
+  hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
   readManagerCapabilities, readManagerQueue, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
-  resolveSteeredDisplay, restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
+  restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, requiresRestrictedProfile,
+  type ChatImage,
   type ChatUpload,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
-  type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot, type SteeredInputLike, type StewardRuntimeProfile,
+  type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot, type StewardRuntimeProfile,
   type ManagerDelegation, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
@@ -178,8 +180,9 @@ function StewardMessageActions({
   );
 }
 
-function messageBody(text: string, notes: DraftNote[]) {
-  return notes.length ? withNotes(notes, text.trim()) : text.trim();
+function messageBody(text: string, notes: DraftNote[], images: readonly { id: string }[] = []) {
+  const resolved = resolveDraftNotesForSend(notes, images);
+  return resolved.length ? withNotes(resolved, text.trim()) : text.trim();
 }
 
 function attachmentIds(images: ComposerAttachments['images'], uploads: ChatUpload[]) {
@@ -286,6 +289,8 @@ export function StewardConversation({
   const onNotesChangeRef = useRef(onNotesChange);
   onNotesChangeRef.current = onNotesChange;
   const [selectionSheetText, setSelectionSheetText] = useState<string | null>(null);
+  const [notePreviewIndex, setNotePreviewIndex] = useState<number | null>(null);
+  const [sentNoteGallery, setSentNoteGallery] = useState<{ images: { name: string; url: string }[]; index: number } | null>(null);
   const [contextMenu, setContextMenu] = useState<{ text: string; x: number; y: number; nonce: number } | null>(null);
   const [mentionRange, setMentionRange] = useState<{ start: number; end: number; query: string } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -435,13 +440,11 @@ export function StewardConversation({
   const activeId = stoppable ? turn?.turnId : undefined;
   const [steerTurn, setSteerTurn] = useState<string>();
   const [steered, setSteered] = useState<string>();
-  const [steeredUpdates, setSteeredUpdates] = useState<SteeredInputLike[]>([]);
-  useLayoutEffect(() => {
-    setSteeredUpdates([]);
-  }, [sessionId, activeId]);
+  const steeredInputsRef = useRef<Array<{ id: string; turnId: string; message: string; images?: ChatImage[]; uploads?: ChatUpload[] }>>([]);
+  const observedSteerIdsRef = useRef<Set<string>>(new Set());
   const pending = unconfirmedPost.current;
   const retryPost = !followUpSending && pending && pending.sessionId === writableSession && !uploads.length
-    && pending.message === messageBody(draft, notes) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
+    && pending.message === messageBody(draft, notes, images) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
   const retryTarget = retryPost?.steerTarget;
   const canSteer = Boolean(activeId && canQueue && !retryPost && !uploads.length && modelSettings?.steering
     && (!images.length || modelSettings.steering.images));
@@ -512,8 +515,22 @@ export function StewardConversation({
 
   const removeNote = React.useCallback((id: string) => {
     unconfirmedPost.current = null;
-    updateNotes(notesRef.current.filter(item => item.id !== id));
-  }, [updateNotes]);
+    const next = removeDraftNote(notesRef.current, files.snapshot().images, id);
+    updateNotes(next.notes);
+    if (next.removedImages.length) {
+      files.remove({ images: next.removedImages, uploads: [] });
+      setNotePreviewIndex(null);
+    }
+  }, [files, updateNotes]);
+
+  const removeImageFromDraft = React.useCallback((targetImage: { id: string }) => {
+    unconfirmedPost.current = null;
+    const currentImages = files.snapshot().images;
+    const next = removeDraftImage(notesRef.current, currentImages, targetImage.id);
+    if (next.removed) files.remove({ images: [next.removed], uploads: [] });
+    if (next.notes !== notesRef.current) updateNotes(next.notes);
+    setNotePreviewIndex(null);
+  }, [files, updateNotes]);
 
   useLayoutEffect(() => bind(writableSession), [bind, writableSession]);
 
@@ -530,11 +547,44 @@ export function StewardConversation({
       ...(note.file ? { file: note.file } : {}),
       ...(note.source ? { source: note.source } : {}),
       ...(note.reference ? { reference: note.reference } : {}),
+      ...(note.attachedImageIds?.length ? { attachedImageIds: note.attachedImageIds } : {}),
     };
-    updateNotes([...notesRef.current.filter(item => item.id !== incoming.id), incoming]);
+    const pending = note.pendingImages ?? [];
+    const currentImages = files.snapshot().images;
+    const merged = addNoteWithImages(notesRef.current, currentImages, incoming, MAX_STEWARD_IMAGES, 0, pending);
+    if (!merged.addedNote) {
+      merged.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
+      onNoteConsumed?.(note.id);
+      textareaRef.current?.focus?.();
+      return;
+    }
+    const existingIds = new Set(currentImages.map(img => img.id));
+    const acceptedNewIds = new Set(merged.images.filter(img => !existingIds.has(img.id)).map(img => img.id));
+    const toAdd = pending.filter(img => acceptedNewIds.has(img.id));
+    let finalNotes = merged.notes;
+    if (toAdd.length) {
+      const stored = files.addPreparedImages(toAdd);
+      stored.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
+      if (stored.rejectedUrls.length > 0 || stored.accepted.length !== toAdd.length) {
+        const storedIds = new Set(stored.accepted.map(img => img.id));
+        const rejectedIds = new Set(toAdd.filter(img => !storedIds.has(img.id)).map(img => img.id));
+        if (rejectedIds.size > 0) {
+          finalNotes = merged.notes.map(n => {
+            if (n.id !== incoming.id || !n.attachedImageIds?.length) return n;
+            const kept = n.attachedImageIds.filter(id => !rejectedIds.has(id));
+            if (kept.length === n.attachedImageIds.length) return n;
+            if (kept.length) return { ...n, attachedImageIds: kept };
+            const { attachedImageIds: _dropped, ...rest } = n;
+            return rest;
+          });
+        }
+      }
+    }
+    merged.rejectedUrls.forEach(url => URL.revokeObjectURL(url));
+    updateNotes(finalNotes);
     onNoteConsumed?.(note.id);
     textareaRef.current?.focus?.();
-  }, [note, onNoteConsumed, updateNotes]);
+  }, [note, files, onNoteConsumed, updateNotes]);
 
   turnRef.current = turn;
   /** Sets the live turn and its ref together, so code that runs before the next render sees it. */
@@ -633,7 +683,8 @@ export function StewardConversation({
     setQueuePage(undefined);
     setSteerTurn(undefined);
     setSteered(undefined);
-    setSteeredUpdates([]);
+    steeredInputsRef.current = [];
+    observedSteerIdsRef.current.clear();
     attemptRef.current++;
     sendAbort.current?.abort();
     streamAbort.current?.abort();
@@ -880,7 +931,7 @@ export function StewardConversation({
     }
     if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.segments?.length, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable,
+  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.priorSegments?.length, turn?.answer, composerUnavailable,
     streamCardCount, recordScrollEnd, collapsed, queue?.length, notes.length, images.length, uploads.length, files.error]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
@@ -1223,6 +1274,11 @@ export function StewardConversation({
           onEvent: (event: ManagerEvent) => {
             if (!ownsTurn()) return;
             if (event.id) cursorRef.current = event.id;
+            if (event.kind === 'turn.steered') {
+              const ingress = event.payload?.client_ingress_id;
+              if (typeof ingress === 'string' && ingress) observedSteerIdsRef.current.add(ingress);
+              setSteered(undefined);
+            }
             // Folded here, not in a state updater (React may defer those to the next render): when the
             // stream closes, finishTurn reads the ref before any render.
             showTurn(applyManagerEvent(turnRef.current!, event));
@@ -1273,7 +1329,7 @@ export function StewardConversation({
     text: string, attachments?: ComposerAttachments, followUp?: AbortSignal, steerTarget?: string,
   ) => {
     const pendingNotes = notesRef.current;
-    const body = messageBody(text, pendingNotes);
+    const body = messageBody(text, pendingNotes, attachments?.images ?? []);
     const imageInput = attachments?.images.map(image => ({
       name: image.name, data_url: `data:${image.mimeType};base64,${image.data}`,
     })) ?? [];
@@ -1328,25 +1384,21 @@ export function StewardConversation({
       try {
         setSteered(undefined);
         if (steerTarget) {
-          const receipt = await steerOriginalTurn({ sessionId: id }, token, steerTarget, body, clientTurnId, followUp, imageInput);
+          steeredInputsRef.current = [
+            ...steeredInputsRef.current.filter(item => item.id !== clientTurnId),
+            { id: clientTurnId, turnId: steerTarget, message: body, images: imageInput, uploads: sentUploads },
+          ];
+          try {
+            await steerOriginalTurn({ sessionId: id }, token, steerTarget, body, clientTurnId, followUp, imageInput);
+          } catch (steerErr) {
+            steeredInputsRef.current = steeredInputsRef.current.filter(item => item.id !== clientTurnId);
+            throw steerErr;
+          }
           if (followUp.aborted || sessionRef.current !== id) return;
           confirmed();
-          setSteeredUpdates(previous => {
-            const next: SteeredInputLike = {
-              id: clientTurnId,
-              clientIngressId: receipt.clientIngressId,
-              ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
-              message: body,
-              ...(imageInput.length ? { images: imageInput } : {}),
-              turnId: steerTarget,
-            };
-            const same = (row: SteeredInputLike) =>
-              (receipt.messageId && row.messageId === receipt.messageId)
-              || row.clientIngressId === receipt.clientIngressId
-              || row.id === clientTurnId;
-            return previous.some(same) ? previous.map(row => same(row) ? { ...row, ...next } : row) : [...previous, next];
-          });
-          setSteered(steerTarget);
+          const alreadyObserved = observedSteerIdsRef.current.has(clientTurnId)
+            || Boolean(turnRef.current?.priorSegments?.some(seg => seg.steer.clientIngressId === clientTurnId));
+          if (!alreadyObserved) setSteered(steerTarget);
           return;
         }
         const accepted = await post(followUp);
@@ -1600,15 +1652,8 @@ export function StewardConversation({
   );
   const hasInlineCards = streamCards.length > 0 || retainedEscalationReceipts.length > 0;
   const empty = messages !== null && messages.length === 0 && !turn && !hasInlineCards;
-  const activeSteers = turn && (turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping')
-    ? (turn.segments ?? []).map(segment => segment.steered)
-    : [];
   const waiting = new Set(queue?.map(row => row.turnId));
-  const visible = messages?.filter(message => {
-    if (message.role === 'user' && waiting.size && message.turnId && waiting.has(message.turnId)) return false;
-    if (activeSteers.length && activeSteers.some(steer => matchesSteeredMessage(message, steer))) return false;
-    return true;
-  }) ?? null;
+  const visible = waiting.size ? messages?.filter(m => m.role !== 'user' || !m.turnId || !waiting.has(m.turnId)) : messages;
   const groupedMessages = visible ? groupStewardMessages(managerCardMessages(visible)) : null;
   const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd, {
     roots,
@@ -1678,7 +1723,12 @@ export function StewardConversation({
         </div>
       ) : null}
       {groupedMessages === null ? <p className="steward-hint">{t('common.loading')}</p>
-        : groupedMessages.map(entry => entry.kind === 'background_fold'
+        : groupedMessages
+          .filter(entry => {
+            if (!turn?.priorSegments?.length || entry.kind === 'background_fold') return true;
+            return !turn.priorSegments.some(segment => matchesTurnSteerMarker(entry.message, turn.turnId, segment.steer));
+          })
+          .map(entry => entry.kind === 'background_fold'
           ? (
             <details key={entry.id} className="steward-bg-fold">
               <summary className="steward-bg-fold-summary">{t('loopx.stewardFold.background', entry.messages.length)}</summary>
@@ -1708,18 +1758,18 @@ export function StewardConversation({
             ? (() => {
                 const noted = splitNotes(entry.message.text);
                 const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
-                const isSteered = isSteeredManagerMessage(entry.message);
                 return (
-                  <div
-                    key={entry.message.id}
-                    className={`row user${isSteered ? ' original-steered-message' : ''}`}
-                    data-message-key={entry.message.id}
-                    data-original-steered-message={isSteered ? 'true' : undefined}
-                  >
-                    {isSteered && <span className="original-steered-badge" data-original-steered-badge="true">
-                      {t('loopx.original.steeredBadge')}
-                    </span>}
-                    {noted.notes.length > 0 ? <SentNotes notes={noted.notes} /> : null}
+                  <div key={entry.message.id} className="row user" data-message-key={entry.message.id}>
+                    {noted.notes.length > 0 ? (
+                      <SentNotes
+                        notes={noted.notes}
+                        images={entry.message.images?.map(image => ({ name: image.name, url: image.data_url }))}
+                        onOpenImage={entry.message.images?.length ? (imgIdx) => setSentNoteGallery({
+                          images: entry.message.images!.map(image => ({ name: image.name, url: image.data_url })),
+                          index: imgIdx,
+                        }) : undefined}
+                      />
+                    ) : null}
                     {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
                     {entry.message.images?.length ? <ImageStrip images={entry.message.images.map(image => ({
                       name: image.name, url: image.data_url,
@@ -1757,57 +1807,94 @@ export function StewardConversation({
                 />
               </Fragment>)}
       {turn ? <>
-        {(turn.segments ?? []).map((segment, index) => {
-          const item = resolveSteeredDisplay(segment.steered, messages ?? [], steeredUpdates, t('loopx.original.steerSent'));
-          const segmentLive = segment.workSteps.some(step => step.state === 'running');
-          return <Fragment key={`${turn.turnId}:seg:${index}`}>
-            {segment.workSteps.length > 0 ? (
-              <StewardWorkSteps
-                key={`${turn.turnId}:steps:${index}`}
-                statusSteps={segmentLive ? segment.steps : []}
-                steps={segment.workSteps}
-                earlierSteps={segment.earlierSteps}
-                live={segmentLive}
-                startedAt={index === 0 ? turn.startedAt : undefined}
-                roots={roots}
-                onOpenFile={onOpenFile}
-              />
-            ) : null}
-            {segment.answer ? <div className="row assistant">
-              <EntityMarkdown
-                text={segment.answer}
-                done
-                entityIndex={entityIndex}
-                onOpenEntity={handleEntityOpen}
-                onOpenThread={onOpenThread}
-                className="markdown"
-              />
-            </div> : null}
-            <div
-              className="row user original-steered-message original-steered-live"
-              data-original-steered="true"
-              data-steer-id={item.steerId}
-            >
-              <span className="original-steered-badge" data-original-steered-badge="true">
-                {t('loopx.original.steeredBadge')}
-              </span>
-              {item.images?.length ? <ImageStrip images={item.images.map(image => ({
-                name: image.name, url: image.data_url,
-              }))} /> : null}
-              <div className="bubble">{item.text}</div>
-            </div>
-          </Fragment>;
+        {turn.priorSegments?.map((segment, index) => {
+          const matchedMsg = messages?.find(message => matchesTurnSteerMarker(message, turn.turnId, segment.steer));
+          const cached = segment.steer.clientIngressId
+            ? steeredInputsRef.current.find(item => item.turnId === turn.turnId && item.id === segment.steer.clientIngressId)
+            : undefined;
+          const rawText = matchedMsg?.text?.trim()
+            ? matchedMsg.text
+            : cached?.message?.trim()
+              ? cached.message
+              : segment.steer.message?.trim()
+                ? segment.steer.message
+                : '';
+          const steerImages = matchedMsg?.images?.length ? matchedMsg.images : cached?.images;
+          const steerUploads = matchedMsg?.uploads?.length ? matchedMsg.uploads : cached?.uploads;
+          const noted = splitNotes(rawText);
+          const { quote, body } = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
+          const hasMedia = Boolean(steerImages?.length || steerUploads?.length);
+          return (
+            <Fragment key={`${turn.turnId}:seg:${index}:${segment.steer.id}`}>
+              {segment.workSteps.length > 0 ? (
+                <StewardWorkSteps
+                  statusSteps={segment.steps}
+                  steps={segment.workSteps}
+                  earlierSteps={segment.earlierSteps}
+                  turnState="idle"
+                  live={false}
+                  startedAt={segment.startedAt}
+                  endedAt={segment.endedAt}
+                  roots={roots}
+                  onOpenFile={onOpenFile}
+                />
+              ) : null}
+              {segment.answer ? <div className="row assistant">
+                <EntityMarkdown
+                  text={segment.answer}
+                  done
+                  entityIndex={entityIndex}
+                  onOpenEntity={handleEntityOpen}
+                  onOpenThread={onOpenThread}
+                  className="markdown"
+                />
+              </div> : null}
+              <div
+                className="row user original-steered-message original-steered-live"
+                data-original-steered="true"
+                data-steer-id={segment.steer.clientIngressId || segment.steer.id || undefined}
+              >
+                <span className="original-steered-badge" data-original-steered-badge="true">
+                  {t('loopx.original.steeredBadge')}
+                </span>
+                {noted.notes.length > 0 ? (
+                  <SentNotes
+                    notes={noted.notes}
+                    images={steerImages?.map(image => ({ name: image.name, url: image.data_url }))}
+                    onOpenImage={steerImages?.length ? (imgIdx) => setSentNoteGallery({
+                      images: steerImages.map(image => ({ name: image.name, url: image.data_url })),
+                      index: imgIdx,
+                    }) : undefined}
+                  />
+                ) : null}
+                {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
+                {steerImages?.length ? <ImageStrip images={steerImages.map(image => ({
+                  name: image.name, url: image.data_url,
+                }))} /> : null}
+                {steerUploads?.length ? <div className="steward-history-files">
+                  {steerUploads.map(upload => <HistoryUploadChip key={upload.id} upload={upload} token={token} />)}
+                </div> : null}
+                {body
+                  ? <div className="bubble">{body}</div>
+                  : !hasMedia
+                    ? <div className="bubble">{matchedMsg?.hasAttachments
+                        ? <span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span>
+                        : t('loopx.original.steerSent')}</div>
+                    : null}
+              </div>
+            </Fragment>
+          );
         })}
         {turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping' || turn.steps.length > 0 || (turn.workSteps?.length ?? 0) > 0 ? (
           <StewardWorkSteps
-            key={`${turn.turnId}:steps:${(turn.segments ?? []).length}`}
+            key={`${turn.turnId}:seg:${turn.priorSegments?.length ?? 0}`}
             statusSteps={turn.steps}
             steps={turn.workSteps ?? []}
             earlierSteps={turn.earlierSteps}
             turnState={turn.state}
             live={turn.state === 'sending' || turn.state === 'streaming' || turn.state === 'stopping'}
             stopping={turn.state === 'stopping'}
-            startedAt={turn.startedAt}
+            startedAt={turn.segmentStartedAt ?? turn.startedAt}
             endedAt={turn.endedAt}
             roots={roots}
             onOpenFile={onOpenFile}
@@ -1825,7 +1912,7 @@ export function StewardConversation({
         </div> : null}
         {turn.error ? <div className="row channel-note"><span role="alert">{turn.error}</span></div> : null}
       </> : null}
-      {steered && steered === activeId && !hasComposerContent && activeSteers.length === 0 ? <div className="row channel-note"><span role="status">{t('loopx.original.steerSent')}</span></div> : null}
+      {steered && steered === activeId && !hasComposerContent ? <div className="row channel-note"><span role="status">{t('loopx.original.steerSent')}</span></div> : null}
       {error && sessionId ? <div className="row channel-note"><span role="alert">{error}</span></div> : null}
       <StewardInlineCards
         cards={streamCards}
@@ -2035,7 +2122,14 @@ export function StewardConversation({
               </button>}
               {notes.length > 0 ? (
                 <div className="notes" aria-label={t('composer.notes', notes.length)}>
-                  {notes.map((n, i) => (
+                  {notes.map((n, i) => {
+                    const boundImages = (n.attachedImageIds ?? [])
+                      .map((imgId) => {
+                        const idx = files.images.findIndex(img => img.id === imgId);
+                        return idx >= 0 ? { image: files.images[idx]!, index: idx } : null;
+                      })
+                      .filter((entry): entry is { image: (typeof files.images)[number]; index: number } => entry !== null);
+                    return (
                     <div key={n.id} className="note-strip">
                       <span className="note-num">{i + 1}</span>
                       <span className="note-body">
@@ -2043,6 +2137,23 @@ export function StewardConversation({
                         <span className="note-quote" title={n.quote}>{n.quote}</span>
                         {n.comment ? <span className="note-comment">{n.comment}</span> : null}
                       </span>
+                      {boundImages.length > 0 && (
+                        <button
+                          type="button"
+                          className="note-attached-chip with-thumbs"
+                          aria-label={t('composer.noteAttachedLabel', boundImages.length)}
+                          title={t('files.preview')}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setNotePreviewIndex(boundImages[0]!.index)}
+                        >
+                          <span className="note-attached-thumbs">
+                            {boundImages.slice(0, 3).map(entry => (
+                              <img key={entry.image.id} src={entry.image.previewUrl} alt="" draggable={false} />
+                            ))}
+                          </span>
+                          <span>{t('composer.noteAttached', boundImages.length)}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="quote-remove"
@@ -2053,10 +2164,18 @@ export function StewardConversation({
                         <IconClose size={13} />
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : null}
-              <AttachmentDraft files={files} session={writableSession} />
+              <AttachmentDraft files={files} session={writableSession} onRemoveImage={removeImageFromDraft} />
+              {notePreviewIndex !== null && files.images[notePreviewIndex] ? (
+                <Lightbox
+                  images={files.images.map(image => ({ name: image.name, url: image.previewUrl }))}
+                  initialIndex={notePreviewIndex}
+                  onClose={() => setNotePreviewIndex(null)}
+                />
+              ) : null}
               <textarea
                 ref={textareaRef}
                 rows={1}
@@ -2234,6 +2353,13 @@ export function StewardConversation({
         text={selectionSheetText}
         onQuote={(picked) => addLocalNote(picked)}
         onClose={() => setSelectionSheetText(null)}
+      />
+    ) : null}
+    {sentNoteGallery ? (
+      <Lightbox
+        images={sentNoteGallery.images}
+        initialIndex={sentNoteGallery.index}
+        onClose={() => setSentNoteGallery(null)}
       />
     ) : null}
   </div>;

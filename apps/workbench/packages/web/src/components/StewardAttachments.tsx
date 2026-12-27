@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import { sizeLabel } from '../files';
 import { downloadBlob, prepareImage, type PreparedImage } from '../images';
 import {
-  MAX_STEWARD_IMAGES, MAX_STEWARD_UPLOADS, MAX_STEWARD_UPLOAD_BYTES,
+  MAX_STEWARD_IMAGES, MAX_STEWARD_IMAGE_TOTAL_BYTES, MAX_STEWARD_UPLOADS, MAX_STEWARD_UPLOAD_BYTES,
   proxyPathOfCorePath, uploadStewardFile, type ChatUpload,
 } from '../loopx/manager';
 import { IconClose, IconFile, IconRefresh } from './icons';
@@ -86,7 +86,7 @@ export function useStewardAttachments(token: string | undefined) {
         return sum + data.length * 3 / 4 - padding;
       }, 0);
       if (failed) setError(failed.reason instanceof Error ? failed.reason.message : t('images.unreadable'));
-      else if (size > 12 * 1024 * 1024) setError(t('loopx.stewardImagesTooLarge'));
+      else if (size > MAX_STEWARD_IMAGE_TOTAL_BYTES) setError(t('loopx.stewardImagesTooLarge'));
       else return replaceImages(next);
     }
     for (const image of prepared) URL.revokeObjectURL(image.previewUrl);
@@ -155,6 +155,28 @@ export function useStewardAttachments(token: string | undefined) {
     if (session) for (const row of accepted) void upload(row, session);
   }
 
+  function addPreparedImages(incoming: PreparedImage[]): { accepted: PreparedImage[]; droppedCount: number; rejectedUrls: string[]; overBudget: boolean } {
+    const existingIds = new Set(draft.current.images.map(img => img.id));
+    const fresh = incoming.filter(img => !existingIds.has(img.id));
+    if (!fresh.length) return { accepted: [], droppedCount: 0, rejectedUrls: [], overBudget: false };
+    const room = Math.max(0, MAX_STEWARD_IMAGES - draft.current.images.length - pendingImages.current);
+    const accepted = fresh.slice(0, room);
+    const dropped = fresh.slice(room);
+    const next = [...draft.current.images, ...accepted];
+    const size = next.reduce((sum, { data }) => {
+      const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+      return sum + data.length * 3 / 4 - padding;
+    }, 0);
+    if (size > MAX_STEWARD_IMAGE_TOTAL_BYTES) {
+      setError(t('loopx.stewardImagesTooLarge'));
+      return { accepted: [], droppedCount: fresh.length, rejectedUrls: fresh.map(img => img.previewUrl), overBudget: true };
+    }
+    if (dropped.length > 0) setError(t('loopx.stewardMaxImages', MAX_STEWARD_IMAGES));
+    else setError(null);
+    if (accepted.length) replaceImages(next);
+    return { accepted, droppedCount: dropped.length, rejectedUrls: dropped.map(img => img.previewUrl), overBudget: false };
+  }
+
   function remove(sent: ComposerAttachments) {
     const keys = new Set(sent.uploads.map(row => row.key));
     for (const key of keys) {
@@ -166,7 +188,7 @@ export function useStewardAttachments(token: string | undefined) {
     setError(null);
   }
 
-  return { images, uploads, error, preparing, addImages, addFiles, upload, bind, remove,
+  return { images, uploads, error, preparing, addImages, addPreparedImages, addFiles, upload, bind, remove,
     blocked: preparing || uploads.some(row => row.status === 'uploading' || row.status === 'error'),
     snapshot: () => ({ ...draft.current }) };
 }
@@ -223,16 +245,22 @@ export function HistoryUploadChip({ upload, token }: { upload: ChatUpload; token
   </button>;
 }
 
-export function AttachmentDraft({ files, session }: {
+export function AttachmentDraft({ files, session, onRemoveImage }: {
   files: ReturnType<typeof useStewardAttachments>;
   session: string | null;
+  onRemoveImage?: (image: PreparedImage) => void;
 }) {
   const { images, uploads, error, remove, upload } = files;
   return <>
     {error ? <p className="steward-attach-error" role="alert">{error}</p> : null}
     {images.length ? <ImageStrip images={images.map(image => ({
       name: image.name, url: image.previewUrl,
-    }))} onRemove={index => remove({ images: [images[index]!], uploads: [] })} /> : null}
+    }))} onRemove={index => {
+      const target = images[index];
+      if (!target) return;
+      if (onRemoveImage) onRemoveImage(target);
+      else remove({ images: [target], uploads: [] });
+    }} /> : null}
     {uploads.length ? <div className="steward-file-chips" aria-label={t('composer.attachments')}>
       {uploads.map(row => {
         const name = row.file.name || 'upload.bin';

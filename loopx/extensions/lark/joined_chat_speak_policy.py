@@ -226,6 +226,13 @@ def parse_joined_chats_policy(
             reply_tpl["sender_profile"] = tpl_profile
         reply_tpl.setdefault("sender_identity", "bot")
         reply_tpl.setdefault("placement_policy", "source_thread")
+        if "default_content_format" in reply_tpl and reply_tpl["default_content_format"] is not None:
+            default_fmt = str(reply_tpl["default_content_format"]).strip()
+            if default_fmt not in {"text", "markdown"}:
+                raise ValueError(
+                    "collector joined_chats_policy.reply_template.default_content_format must be text or markdown"
+                )
+            reply_tpl["default_content_format"] = default_fmt
         if not str(reply_tpl.get("bot_display_name") or "").strip():
             raise ValueError("enabled joined_chats_policy requires reply_template.bot_display_name")
     return {

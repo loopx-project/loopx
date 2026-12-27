@@ -272,3 +272,90 @@ test('@loopx/lark boundary purity, Core peer adapter fallback, and durable card 
   assert.equal(await afterRestart.settleInteractiveCardAction(click), true);
   assert.deepEqual(resolvedApprovals, ['ap_persist_1']);
 });
+
+test('bound interactive cards refuse mismatched callbacks before live approval recovery', async () => {
+  const effects: string[] = [];
+  const tracker = new LarkInteractiveCardTracker({
+    findLiveApproval: id => ({
+      approvalId: id, threadId: 'th', threadTitle: 'Thread', title: 'Request',
+      options: ['allow', 'b', 'c', 'd', 'e', 'f', 'hidden'].map(optionId => ({ optionId, name: optionId, kind: 'allow_once' })),
+    }),
+    resolveApproval: id => { effects.push(id); return true; },
+    answerInput: () => assert.fail('unexpected input'),
+    updateCard: async id => { effects.push(id); },
+    handledActionStore: { save: () => effects.push('saved') },
+  });
+  tracker.bindCardMessage('om_input', 'input', 'a');
+  tracker.bindCardMessage('om_other', 'approval', 'b');
+  tracker.recordRecentlyClosed('om_done', 'approval', 'th', 'done');
+  const submit = (message_id: string, opt = 'allow') => tracker.settleInteractiveCardAction(cardActionOf({
+    type: 'card.action.trigger', operator_id: 'ou_owner', message_id,
+    action_value: { a: 'approval', id: 'a', opt },
+  })!);
+  for (const message of ['om_input', 'om_other', 'om_done']) assert.equal(await submit(message), true);
+  await submit('om_recovered', 'removed-option');
+  await submit('om_recovered', 'hidden');
+  await submit('om_recovered', '__cancel__');
+  assert.deepEqual(effects, []);
+  await submit('om_recovered');
+  await submit('om_recovered');
+  assert.deepEqual(effects, ['saved', 'a', 'om_recovered']);
+});
+
+test('unrelated input callbacks cannot consume a question or redirect its custom field', async () => {
+  const answers: unknown[] = [];
+  const tracker = new LarkInteractiveCardTracker({
+    resolveApproval: () => assert.fail('unexpected approval'),
+    answerInput: (_, answer) => { answers.push(answer); return true; },
+    updateCard: async () => {},
+  });
+  tracker.inputs.set('i', {
+    inputId: 'i', threadId: 'th', threadTitle: 'Thread', turnId: 'turn', title: 'Request', kind: 'question',
+    questions: [{ id: 'q', question: 'Which?', options: [{ label: 'One', value: '1' }], customFieldId: 'other' }],
+    cardMessageId: 'om_question', sending: Promise.resolve(), resolvedLocally: false, closed: false, at: 0,
+  });
+  tracker.bindCardMessage('om_question', 'input', 'i');
+  const submit = (action_value: object, message_id = 'om_question') => tracker.settleInteractiveCardAction(cardActionOf({
+    type: 'card.action.trigger', operator_id: 'ou_owner', message_id, action_value, form_value: { custom_text: 'Two' },
+  })!);
+  await submit({ id: 'other-input' });
+  await submit({ a: 'input_cancel', id: 'i' }, 'om_other');
+  await submit({ a: 'input_opt', id: 'i', q: 'gone', v: '1' });
+  await submit({ a: 'input_opt', id: 'i', q: 'q', v: 'gone' });
+  await submit({ a: 'input_custom', id: 'i', q: 'q', cf: 'gone' });
+  assert.deepEqual(answers, []);
+  await submit({});
+  assert.deepEqual(answers, [{ answers: { other: ['Two'] } }]);
+});
+
+test('a click racing the send acknowledgement waits for both the binding and current permission', async () => {
+  for (const outcome of ['sent', 'wrong-message', 'revoked', 'failed']) {
+    const effects: string[] = [];
+    const tracker = new LarkInteractiveCardTracker({
+      resolveApproval: id => { effects.push(id); return true; },
+      answerInput: () => assert.fail('unexpected input'),
+      updateCard: async id => { effects.push(id); },
+    });
+    const delivery = Promise.withResolvers<void>();
+    tracker.approvals.set('a', {
+      approvalId: 'a', threadId: 'th', threadTitle: 'Thread', turnId: 'turn', title: 'Request',
+      options: [], cardMessageId: null, sending: delivery.promise, closed: false, resolvedLocally: false, at: 0,
+    });
+    const action = cardActionOf({
+      type: 'card.action.trigger', operator_id: 'ou_owner', message_id: 'om_pending',
+      action_value: { a: 'approval', id: 'a', opt: '__cancel__' },
+    })!;
+    let allowed = true;
+    const result = tracker.settleInteractiveCardAction(action, () => allowed);
+    assert.deepEqual(effects, []);
+    allowed = outcome !== 'revoked';
+    if (outcome !== 'failed') {
+      const id = outcome === 'wrong-message' ? 'om_elsewhere' : 'om_pending';
+      tracker.approvals.get('a')!.cardMessageId = id;
+      tracker.bindCardMessage(id, 'approval', 'a');
+    }
+    delivery.resolve();
+    assert.equal(await result, true);
+    assert.deepEqual(effects, outcome === 'sent' ? ['a', 'om_pending'] : [], outcome);
+  }
+});

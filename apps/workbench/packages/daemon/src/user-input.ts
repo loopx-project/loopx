@@ -14,6 +14,9 @@ export interface InputSubmission {
 
 /** Pending native questions live only as long as their owning turn. The log survives reconnects. */
 export class UserInputs {
+  private changes = 0;
+  get pendingRevision(): number { return this.changes; }
+
   private pending = new Map<string, { threadId: string; turnId: string; request: UserInputRequest; promise: Promise<UserInputAnswer>; resolve: (answer: UserInputAnswer) => void }>();
   constructor(
     private emit: (threadId: string, turnId: string, type: EventType, data: Record<string, unknown>) => void,
@@ -55,6 +58,7 @@ export class UserInputs {
     let resolve!: (answer: UserInputAnswer) => void;
     const promise = new Promise<UserInputAnswer>(r => { resolve = r; });
     this.pending.set(id, { threadId, turnId, request, promise, resolve });
+    this.changes++;
     this.emit(threadId, turnId, 'input.request', { inputId: id, ...request });
     return promise;
   }
@@ -90,6 +94,7 @@ export class UserInputs {
     // A failed writer must leave the question answerable, without resolving the provider's promise.
     if (!accepted) this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer });
     this.pending.delete(id);
+    this.changes++;
     p.resolve(accepted?.answer ?? answer);
     accepted?.publish();
     return true;
@@ -100,6 +105,7 @@ export class UserInputs {
     for (const [id, p] of this.pending) {
       if (p.threadId !== threadId || (nativeId !== undefined && p.request.id !== nativeId)) continue;
       this.pending.delete(id);
+      this.changes++;
       const answer: UserInputAnswer = { cancelled: true };
       this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer, ...(ended ? { reason: 'ended' } : {}) });
       p.resolve(answer);

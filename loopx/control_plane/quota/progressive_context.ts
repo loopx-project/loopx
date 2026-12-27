@@ -22,7 +22,7 @@ import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
 import {capturedContextSelection} from "./context_selection.ts";
 import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
 import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
-import {capturedOutcomeSelection, compactOutcomeSummary, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
+import {capturedAgentId, capturedOutcomeSelection, compactOutcomeSummary, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
 
@@ -1668,10 +1668,8 @@ function openQuestion(scope: NonNullable<ReturnType<typeof boundReplanReview>>) 
 export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || decision.normal_delivery_allowed !== true) return;
   const todoId = jsonObject(decision.selected_todo)?.todo_id;
-  const identityAgent = jsonObject(decision.agent_identity)?.agent_id;
-  const agentId = decision.agent_id ?? identityAgent;
-  if (typeof todoId !== "string" || typeof decision.goal_id !== "string" || typeof agentId !== "string" ||
-      (identityAgent !== undefined && identityAgent !== agentId)) return;
+  const agentId = capturedAgentId(decision);
+  if (typeof todoId !== "string" || typeof decision.goal_id !== "string" || agentId === null) return;
   const agent = jsonObject(jsonObject(decision.interaction_contract)?.agent_channel);
   const work = jsonObject(agent?.work_context);
   const question = jsonObject(work?.stride_meta_goal);
@@ -2130,11 +2128,25 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
       include(...source, "content", "packs");
     }
     const sourceRow = object(_source), content = object(sourceRow?.content);
-    const requirements = object(object(content?.goal_acceptance_contract)?.outcome_requirements);
+    const contract = object(content?.goal_acceptance_contract);
+    const basis = [...source, "content", "goal_acceptance_contract"];
+    // The registered Goal text can predate an amendment. Its current objective
+    // and owner hold apply even when no outcome can be selected safely.
+    if (sourceRow?.source === "goal_acceptance" && contract) {
+      const goal = [...basis, "goal_objective"];
+      for (const field of ["objective", "revision", "digest"]) include(...goal, field);
+      const adoption = object(contract.goal_objective)?.peer_adoption;
+      const actor = capturedAgentId(context);
+      if (actor !== null && Array.isArray(adoption)) adoption.forEach((row, index) => {
+        if (object(row)?.agent_id === actor) include(...goal, "peer_adoption", index);
+      });
+      include(...basis, "acceptance_tree", "pending_owner_gate");
+    }
+    const requirements = object(contract?.outcome_requirements);
     const outcomes = requirements?.outcomes;
     // Use the same captured relationship basis as staged review.
     const expanded = capturedOutcomeSelection(context, sourceRow ?? {})?.expanded ?? new Set<string>();
-    const requirementsPath = [...source, "content", "goal_acceptance_contract", "outcome_requirements"];
+    const requirementsPath = [...basis, "outcome_requirements"];
     if (requirements?.projection_mode === SCOPED_OUTCOME_PROJECTION_MODE) {
       for (const field of [
         "schema_version", "revision", "outcome_revision", "current_lifetime",

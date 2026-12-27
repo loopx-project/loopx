@@ -7,9 +7,15 @@ import pytest
 
 from loopx.control_plane.quota import turn_envelope as turn
 from loopx.control_plane.turn_driver.host_candidate import complete_host_input
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_complete_turn_decision import _complete_digest
 from tests.control_plane.test_replan_host_context_projection import _quota_payload
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="complete-num-tx-rt-"):
+        yield
 
 
 def _json(value):
@@ -96,7 +102,6 @@ def test_prior_complete_numeric_binding_needs_its_pinned_reader():
 
 
 def test_complete_numeric_observations_keep_full_transport_cost_proportional(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     original_rpc, costs = turn.effect_runtime_projection_result, []
 
     def measured_rpc(method, params, **kwargs):
@@ -139,7 +144,6 @@ def test_complete_numeric_observations_keep_full_transport_cost_proportional(tmp
 
 
 def test_bounded_guard_transport_matches_inline_through_native_readback(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     source = _quota_payload()
     source["observations"] = {"text": "repeatable synthesis evidence. " * 960,
                               "values": [-0.0, 1.0, 2**60 + 1]}

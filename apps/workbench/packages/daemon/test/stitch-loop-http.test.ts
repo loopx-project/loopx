@@ -223,6 +223,89 @@ test('live progress reads scoped dispatches and the bound answer with no Core ac
   assert.equal(detached.latestProgress, undefined);
 });
 
+test('Goal activity and delivery checks follow each Main dispatch across a parent rebind', async t => {
+  const dataDir = join(scratch, 'progress-rebind');
+  const store = new Store(dataDir);
+  const loopx = new LoopxService({ dataDir, dirs: new Workdirs([]), adapters: new Map() });
+  const { bindings } = loopx;
+  const manager = { subscribe: () => () => {} } as unknown as ThreadManager;
+  const dispatch = new StewardDispatchService({ store, manager, loopx });
+  t.after(() => { dispatch.dispose(); store.close(); });
+  const bind = (parent: string, goalInstanceId: string | null) =>
+    bindings.set(parent, { goalId: 'g', goalAgentId: 'test', managedAgentId: null, goalInstanceId,
+      workspace: scratch, permission: 'read_only' });
+  const insert = store.db.prepare(`INSERT INTO steward_tasks
+    (id, title, objective, done_when_json, agent, source_cwd, resolved_cwd, workspace_policy, workspace_resolved_json,
+     parent_goal_id, parent_thread_id, return_route_json, status, result_summary, created_at, updated_at)
+    VALUES (?, ?, '', '[]', 'test', '', '', 'none', '{}', 'g', ?, ?, ?, ?, '00', ?)`);
+  const add = (id: string, parent: string, status: string, instance: string | null) =>
+    insert.run(id, id, parent, JSON.stringify({ channel: 'main_conversation', goalId: 'g', parentThreadId: parent,
+      ...(instance && { goalInstanceId: instance }) }), status, status === 'idle' ? 'Ready' : null, id);
+  const { api } = await startApi(undefined, undefined, undefined, dataDir, { store, bindings });
+  const path = '/api/loopx/goal-surfaces';
+  const prepare = store.db.prepare.bind(store.db);
+  const progressQueries = new Set<string>();
+  const capture = t.mock.method(store.db, 'prepare', (sql: string) => {
+    if (sql.includes('FROM steward_tasks') && sql.includes('$parents')) progressQueries.add(sql);
+    return prepare(sql);
+  });
+  const read = async () => {
+    const summary = (await api(path + '?goal_id=g')).goals[0].executionTasks;
+    const { executionTasks, deliveryChecks } = (await api(path + '/g')).dataModel;
+    const { items, focus, ...counts } = executionTasks ?? {};
+    assert.deepEqual(summary, executionTasks && counts);
+    assert.equal(summary?.total ?? 0, dispatch.goalTasks('g').length);
+    assert.deepEqual(deliveryChecks.map((check: { id: string }) => check.id),
+      (items ?? []).map((item: { id: string }) => item.id));
+    return executionTasks;
+  };
+
+  bind('main', 'old');
+  add('01', 'main', 'failed', 'old');
+  assert.equal((await read()).failed, 1);
+  capture.mock.restore();
+  assert.equal(progressQueries.size, 3, 'counts, recent tasks and focus all use the live parent scope');
+  for (const sql of progressQueries) {
+    const plan = prepare('EXPLAIN QUERY PLAN ' + sql).all({
+      $goal: 'g', $thread: 'main', $parents: JSON.stringify([['main', 'old']]),
+    }).map(row => String(row.detail));
+    assert.ok(!plan.some(line => line.startsWith('SCAN steward_tasks')), plan.join('\n'));
+    assert.ok(plan.some(line => line.includes('idx_steward_goal_recent') || line.includes('idx_steward_parent_recent')),
+      plan.join('\n'));
+  }
+  bind('main', 'new');
+  assert.equal(await read(), undefined);
+  for (const id of ['fenced', 'promoted', 'wrong-parent', 'wrong-goal']) add(id, 'main', 'failed', 'new');
+  store.db.exec(`
+    UPDATE steward_tasks SET supervision_fenced = 1 WHERE id = 'fenced';
+    UPDATE steward_tasks SET promoted_goal_id = 'elsewhere' WHERE id = 'promoted';
+    UPDATE steward_tasks SET return_route_json = json_set(return_route_json, '$.parentThreadId', 'other') WHERE id = 'wrong-parent';
+    UPDATE steward_tasks SET return_route_json = json_set(return_route_json, '$.goalId', 'other') WHERE id = 'wrong-goal';
+  `);
+  assert.equal(await read(), undefined);
+  add('02', 'main', 'idle', 'new');
+  assert.equal((await read()).items[0].awaitingReview, true);
+  bind('sibling', 'new');
+  for (let i = 10; i <= 30; i++) add(String(i), 'sibling', 'completed', 'new');
+  // A late update to an obsolete receipt must not displace a live row or set updatedAt.
+  add('99', 'main', 'running', 'old');
+  const current = await read();
+  assert.deepEqual([current.failed, current.running, current.awaitingReview, current.completed, current.updatedAt],
+    [0, 0, 1, 21, '30']);
+  assert.deepEqual(current.items.map((item: { id: string }) => item.id), Array.from({ length: 20 }, (_, i) => String(30 - i)));
+  assert.equal(current.focus.id, '02', 'the current delivery outranks a failure from a retired instance');
+  assert.equal(dispatch.getTask('01')?.status, 'failed', 'the old receipt is still in history');
+
+  // Each sibling needs its own live parent. A missing instance only matches a legacy binding.
+  bindings.update('sibling', { goalMissing: true });
+  add('03', 'main', 'failed', null);
+  assert.equal((await read()).total, 1);
+  bind('main', null);
+  assert.deepEqual((await read()).items.map((item: { id: string }) => item.id), ['03']);
+  bindings.delete('main');
+  assert.equal(await read(), undefined);
+});
+
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
   const { service, api } = await startApi();
   const goal = encodeURIComponent('goal/with slash');

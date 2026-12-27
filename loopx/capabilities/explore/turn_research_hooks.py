@@ -413,11 +413,6 @@ def _estimate_open_todos_remaining(
     return 0
 
 
-def _sanitize_token(raw: str) -> str:
-    cleaned = "".join(ch if (ch.isalnum() or ch in "._:-") else "_" for ch in raw.strip())
-    return (cleaned[:48] or "unit")
-
-
 def _checkpoint_id_for_turn(*, todo_id: str | None, turn_key: str) -> str:
     """Derive a collision-resistant, Git-ref-safe checkpoint ID from full turn_key.
 

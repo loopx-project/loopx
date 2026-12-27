@@ -13,16 +13,14 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.cli import main as loopx_cli_main
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted,
 )
 from loopx.control_plane.effect_runtime import (
     EffectRuntimeResponseAmbiguous,
-    close_stale_cleanup_sweeps,
     effect_runtime_result,
-    restart_effect_runtime,
 )
 from loopx.control_plane.coordination.authority_source_capture import authority_registry_source
 from loopx.control_plane.todos import provider_create, provider_update
@@ -73,20 +71,16 @@ def _invoke_loopx_cli(
     return json.loads(out)
 
 
-def _teardown_sqlite_runtime() -> None:
-    restart_effect_runtime(wait_for_exit=True)
-    close_stale_cleanup_sweeps()
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "validated-create-recovery-runtime"):
+        yield
 
 
 @pytest.fixture(params=["file", "sqlite"])
-def promoted(request, tmp_path, monkeypatch):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-    try:
-        yield promoted_create_fixture(tmp_path, provider=request.param)
-    finally:
-        if request.param == "sqlite":
-            _teardown_sqlite_runtime()
+def promoted(request, tmp_path):
+    yield promoted_create_fixture(tmp_path, provider=request.param)
 
 
 def read(runtime):
@@ -372,13 +366,13 @@ add_goal_todo(registry_path=Path(sys.argv[1]), goal_id="goal-a", role="agent",
 def test_create_transaction_does_not_prefetch_the_complete_source(promoted, monkeypatch):
     registry, runtime, _ = promoted
     reads = []
-    real = provider_create.read_canonical_todos_if_promoted
+    real = provider_create.read_canonical_todo
 
     def observe(**kwargs):
         reads.append(kwargs)
         return real(**kwargs)
 
-    monkeypatch.setattr(provider_create, "read_canonical_todos_if_promoted", observe)
+    monkeypatch.setattr(provider_create, "read_canonical_todo", observe)
     created = add_goal_todo(**intent(registry))
     current = read(runtime)
     assert current["todos"][0]["todo_id"] == created["todo_id"]
@@ -388,6 +382,7 @@ def test_create_transaction_does_not_prefetch_the_complete_source(promoted, monk
     assert reads == []
     add_goal_todo(**intent(registry))
     assert len(reads) == 1  # Validator replay still verifies the current digest.
+    assert reads[0]["todo_id"] == created["todo_id"]
     assert read(runtime) == current
 
 

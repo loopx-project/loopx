@@ -123,11 +123,13 @@ class ValidatedTurnReceipt:
     def from_execution(
         cls, execution_payload: Mapping[str, Any], *, request_identity: SettlementIdentity | None = None,
         interrupted: Mapping[str, Any] | None = None, original_task: Mapping[str, Any] | None = None,
+        retirement: Mapping[str, Any] | None = None,
     ) -> ValidatedTurnReceipt:
         value = _controller_result("receipt", execution=(
             dict(execution_payload) if isinstance(execution_payload, Mapping) else {}
         ), **({"request_identity": request_identity.as_dict()} if request_identity is not None else {}),
            **({"original_task": dict(original_task)} if original_task is not None else {}),
+           **({"retirement": dict(retirement)} if retirement is not None else {}),
            **_interrupted_facts(interrupted))
         return cls._from_qualified(value)
 
@@ -318,9 +320,13 @@ def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) 
         if retry:
             facts.update({k: row.get(k) for k in ("schema_version", "phase", "status")})
             facts["has_error"] = row.get("error_code") is not None
+            if isinstance(row.get("agent_read_required"), bool):
+                facts["agent_read_required"] = row["agent_read_required"]
             readback = row.get("readback")
             if isinstance(readback, Mapping):
                 facts["readback"] = {k: readback.get(k) for k in ("ok", "state_written", "todo_write_performed")}
+                if isinstance(readback.get("degraded"), bool):
+                    facts["readback"]["degraded"] = readback["degraded"]
         return facts
 
     results = dispatch.get("results")
@@ -350,19 +356,16 @@ class ScheduledTurnCheck(NamedTuple):
             result["journal_observation"] = self.execution["journal_observation"]
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
-        if self.watch_observation or self.review_observation:
-            result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
-            for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
-                if optional_key in self.execution:
-                    result[optional_key] = self.execution[optional_key]
-        if "error_code" in self.execution:
-            result["error_code"] = self.execution.get("error_code")
-        if "quota_reset_seconds" in self.execution:
-            result["quota_reset_seconds"] = self.execution.get("quota_reset_seconds")
-        if self.execution.get("status") == "failed" and "host_failure" in self.execution:
+        failed_stop = self.stop_observation and self.execution.get("status") == "failed"
+        if self.watch_observation or self.review_observation or failed_stop:
+            result.update({k: self.execution[k] for k in (
+                "mode", "host", "resume_turn_key", "host_failure", "validation_stage", "validation", "admission",
+            ) if k in self.execution})
+        if failed_stop:
+            result.update(turn_start_hook_facts(self.execution, retry=True))
+        elif self.execution.get("status") == "failed" and "host_failure" in self.execution:
             result["host_failure"] = self.execution["host_failure"]
-            if self.stop_observation:
-                result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
+        result.update({k: self.execution[k] for k in ("error_code", "quota_reset_seconds") if k in self.execution})
         if self.watch_observation:
             check["watch_observation"] = self.watch_observation
         if self.review_observation:
@@ -411,8 +414,11 @@ def scheduled_turn_followups(
     """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
     if not executions:
         return []
+    from ..quota.live_decision_turn_reads import review_delegations
+
     result = _controller_result(
         "scheduled_followup", decision=decision, obligation=obligation, wait_count=wait_count,
+        pending_delegation=review_delegations(decision, actor.get("agent_id", "")) if obligation else None,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
         checks=[check.facts() for check in executions],
     )
@@ -441,7 +447,11 @@ def decide_loop_disposition(
 _DecisionBuilder = Callable[[], Mapping[str, Any] | None]
 
 
-def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+def _progress_facts(
+    execution: Mapping[str, Any], observation: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if observation and execution.get("status") == "failed":
+        return ScheduledTurnCheck(execution, stop_observation=observation).facts()["execution"]
     if "status" not in execution:
         return _interrupted_facts(execution)["interrupted"]
     facts = _execution_facts(execution)
@@ -475,7 +485,7 @@ def resolve_validated_progress_continuation_step(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
-    on_stop: Callable[[ValidatedTurnReceipt | None], None] | None = None,
+    on_stop: Callable[[ValidatedTurnReceipt | None, Mapping[str, Any] | None], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
     closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
@@ -513,7 +523,11 @@ def resolve_validated_progress_continuation_step(
     with effect_runtime_request_scope():
         if any(not isinstance(execution, Mapping) for execution in prior_executions):
             return None
-        runs = [_progress_facts(execution) for execution in prior_executions]
+        runs = [
+            _progress_facts(run, stop_observation if i == len(prior_executions) - 1
+                            else (closed_windows or {}).get(str(run.get("resume_turn_key"))))
+            for i, run in enumerate(prior_executions)
+        ]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
         if quota_bound and closed_windows:
@@ -529,7 +543,7 @@ def resolve_validated_progress_continuation_step(
             history = _controller_result("progress_history", executions=runs, budget=budget._transport(), **args)
             if history.get("requires_window") is True:
                 if quota_bound and on_stop is not None:
-                    on_stop(None)
+                    on_stop(None, None)
                 return None
             latest = [ValidatedTurnReceipt._from_qualified(record) for record in history["latest"]]
             receipts = {r.lineage["todo_id"]: r for r in latest}
@@ -539,10 +553,9 @@ def resolve_validated_progress_continuation_step(
         except (ValueError, KeyError, TypeError):
             return None
         final = receipts[expected_todo]
-        if (final.status == "stopped" or final.result_kind == LoopXTurnResultKind.REPAIR_REQUIRED
-                or history.get("exhausted") is True):
+        if final.status == "stopped" or history.get("exhausted") is True:
             if on_stop is not None:
-                on_stop(final)
+                on_stop(final, history.get("incomplete_retry"))
             return None
         if history.get("exhausted") is not False:
             return None

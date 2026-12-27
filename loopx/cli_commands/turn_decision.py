@@ -293,7 +293,7 @@ def _build_turn_decision(
             scheduler_execution_context=scheduler_execution_context,
             operator_inbox_urgency_projector=operator_inbox_urgency_projector,
             requested_action_todo_id=requested_action_todo_id,
-            requires_separate_replan=getattr(args, "requires_separate_replan", False),
+            native_validation_scope=getattr(args, "native_validation_scope", None),
             retained_action_selection_todo_id=retained_action_selection_todo_id,
             receipt_bound_todo_id=receipt_bound_todo_id,
             receipt_bound_replan_obligation_id=receipt_bound_replan_obligation_id,
@@ -411,6 +411,13 @@ class FreshTurnDecisionOwner:
                 }))
             selected["selected_by"] = "turn_explicit_todo"
             return decision
+
+
+def resolve_turn_read(
+    read_owner: Callable[[], FreshTurnDecisionOwner],
+) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
+    """Refresh only a rejected read. Keep the owner that produced the accepted decision."""
+    return read_live_quota_snapshot(read_owner(), lambda owner: owner.resolve(), read_owner)
 
 
 def build_fresh_turn_decision_owner(
@@ -715,16 +722,10 @@ def build_fresh_envelope_for_managed_step(
     """
 
     with effect_runtime_request_scope():
-        owner = build_fresh_turn_decision_owner(
-            args,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            runtime_root_arg=runtime_root_arg,
-        )
-        return compose_turn_decision(
-            owner.resolve(),
-            scheduler_execution_context=owner.scheduler_execution_context,
-        )
+        owner, decision = resolve_turn_read(lambda: build_fresh_turn_decision_owner(
+            args, registry_path=registry_path, runtime_root=runtime_root, runtime_root_arg=runtime_root_arg,
+        ))
+        return compose_turn_decision(decision, scheduler_execution_context=owner.scheduler_execution_context)
 
 
 __all__ = [
@@ -734,4 +735,5 @@ __all__ = [
     "build_fresh_envelope_for_managed_step",
     "build_fresh_turn_decision_owner",
     "collect_turn_status_payload",
+    "resolve_turn_read",
 ]
