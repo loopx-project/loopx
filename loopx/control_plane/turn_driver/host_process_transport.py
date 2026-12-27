@@ -298,6 +298,17 @@ def _host_process_request(
     return request
 
 
+def _bridge_launch(guarded: bool, timeout_seconds: float | None) -> tuple[list[str], float | None]:
+    # A handshake is required for every guarded launch, even with no deadline.
+    if not guarded:
+        return [], None
+    args = ["--guarded-launch"]
+    if timeout_seconds is None:
+        return args, None
+    budget = max(1.0, timeout_seconds)
+    return [*args, str((time.time() + budget) * 1000)], time.monotonic() + budget
+
+
 def run_host_process(
     argv: Sequence[str],
     *,
@@ -338,10 +349,8 @@ def run_host_process(
         request["interrupt_before_terminate"] = True
     bridge = Path(__file__).with_name("host_process_bridge.ts")
     bridge_environment, record_value, record_path, supervision, supervises = _bridge_record_scope(environment, delegated_lease)
-    launch_budget = max(1.0, timeout_seconds) if timeout_seconds is not None else 30.0
-    launch_deadline = time.monotonic() + launch_budget if launch_guard is not None else None
-    launch_arguments = (["--guarded-launch", str((time.time() + launch_budget) * 1000)]
-                        if launch_guard is not None else [])
+    launch_pending = launch_guard is not None
+    launch_arguments, launch_deadline = _bridge_launch(launch_pending, timeout_seconds)
     from ...extensions.process_runtime import no_console_creationflags
 
     with ExitStack() as containment:
@@ -374,10 +383,14 @@ def run_host_process(
         launch_scope = ExitStack()
         guarded = (GuardedHostBridge(proc, deadline=launch_deadline,
                    cleanup_timeout=8 if delegated_lease is not None else 5)
-                   if launch_deadline is not None else None)
+                   if launch_pending else None)
         try:
             if windows_job is not None:
                 windows_job.assign(proc)
+            # A slow bridge has no input or authority yet. Do not lock the Goal
+            # while waiting for it to start when no deadline was requested.
+            if guarded is not None and launch_deadline is None:
+                guarded.wait_ready()
             if launch_guard is not None:
                 launch_scope.enter_context(launch_guard())
             record = _begin_host_process_record(record_path, record_value=record_value,
@@ -395,7 +408,7 @@ def run_host_process(
                 proc.stdin.flush()
             while True:
                 if guarded is not None:
-                    running = check_running if launch_deadline is None and result is None else None
+                    running = check_running if not launch_pending and result is None else None
                     event = guarded.next(deadline=launch_deadline, check_running=running)
                 else:
                     line = next(proc.stdout, None)
@@ -410,6 +423,7 @@ def run_host_process(
                         record.update(phase="spawned", host_pid=event["pid"],
                                       process_group=group if isinstance(group, int) else None)
                         _write_host_process_record(record_path, record)
+                    launch_pending = False
                     launch_deadline = None
                     launch_scope.close()
                 elif kind in {"stdout", "stderr"} and isinstance(event.get("text"), str):
@@ -424,6 +438,7 @@ def run_host_process(
                     "spawn_failed",
                 }:
                     result = event
+                    launch_pending = False
                     launch_deadline = None
                     launch_scope.close()
                 elif kind == "not_launched" and guarded is not None:
@@ -434,14 +449,14 @@ def run_host_process(
         finally:
             try:
                 if guarded is not None and (
-                    launch_deadline is not None
+                    launch_pending
                     or (supervision == "direct" and sys.exc_info()[0] is not None)
                 ):
                     # A failed handoff still owns the Goal fence. The TS bridge must
                     # report no launch or finish its Host cleanup before it releases.
                     _cancel_guarded_host(
                         guarded, record_path=record_path, record=record,
-                        require_host_return=interrupt_before_terminate and launch_deadline is None and result is None,
+                        require_host_return=interrupt_before_terminate and not launch_pending and result is None,
                     )
                 else:
                     # EOF asks the TS supervisor to clean its Host, also on a

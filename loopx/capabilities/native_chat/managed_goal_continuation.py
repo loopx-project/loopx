@@ -583,7 +583,7 @@ def _next_advancement(
             cache.get(operation) if candidate_operation is not None else None
         )
         original = result = _completed_native_execution(turn)
-        if result and result.get("ok") is False:
+        if (result and result.get("ok") is False) or (result is None and turn.get("status") == "failed"):
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn, controller=controller)
             if i == len(attempts) - 1:
@@ -1042,6 +1042,13 @@ def advance_idle_session(
             return None
         operation = _pending_replan(service, actor, guard, obligation)
         if not operation:
+            from .managed_progress import settle_interrupted_review
+
+            packet = guard.get("replan_action_packet")
+            if (session_row.get("last_error_code") == "server_restarted" and isinstance(packet, dict)
+                    and not cancelled() and settle_interrupted_review(service, actor, packet)):
+                record_check(service.controller, session, "checking")
+                return None
             return material_review(guard)
         return _submit_replan(service, actor, operation, session_row.get("last_activity_at"))
     if action not in ("normal_run", "monitor_due"):

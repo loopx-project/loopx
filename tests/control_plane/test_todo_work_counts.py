@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from loopx.control_plane.todos.todo_summary import compact_todo_group
-from loopx.control_plane.todos.todo_semantics import todo_summary_open_task_counts
+from loopx.control_plane.todos.todo_semantics import read_todo_summary
 from loopx.control_plane.todos.quota_summary import (
     summarize_user_todos_for_quota, compact_quota_todo_summary_for_payload,
 )
@@ -17,7 +17,7 @@ def work(index, **fields):
 def test_complete_counts_do_not_equal_backlog_display_length():
     summary = compact_todo_group([work(i) for i in range(21)], source_section="Agent Todo", role="agent")
     assert len(summary["executable_backlog_items"]) == 8
-    assert todo_summary_open_task_counts(summary)["advancement"] == 21
+    assert read_todo_summary(summary).counts["advancement"] == 21
 
 
 def test_scoped_counts_survive_quota_payload_compaction():
@@ -26,12 +26,12 @@ def test_scoped_counts_survive_quota_payload_compaction():
     scoped = summarize_user_todos_for_quota(summary, agent_identity={"agent_id": "agent-a"})
     compact = compact_quota_todo_summary_for_payload(scoped)
     assert len(compact["executable_backlog_items"]) == 2
-    assert todo_summary_open_task_counts(compact)["advancement"] == 21
+    assert read_todo_summary(compact).counts["advancement"] == 21
 
 
 def test_incomplete_legacy_summary_cannot_invent_hidden_advancement():
     summary = {"open_count": 10, "first_open_items": [work(0, task_class="blocker", status="blocked")]}
-    counts = todo_summary_open_task_counts(summary)
+    counts = read_todo_summary(summary).counts
     assert counts["advancement"] == 0
     assert counts["complete"] is False
 
@@ -41,26 +41,24 @@ def test_status_compactor_preserves_semantic_counts():
 
     summary = compact_todo_group([work(i) for i in range(21)], source_section="Agent Todo", role="agent")
     projected = _compact_agent_lane_status_todo_summary(summary, role="agent")
-    assert todo_summary_open_task_counts(projected)["advancement"] == 21
+    assert read_todo_summary(projected).counts["advancement"] == 21
     assert projected["work_counts"]["complete"] is True
 
 
 def test_incomplete_scoped_snapshot_does_not_certify_monitor_only():
-    from loopx.control_plane.scheduler.external_evidence_observation import scoped_monitor_watch_without_advancement
-    from loopx.control_plane.todos.todo_semantics import todo_summary_has_only_future_scoped_monitor_work
 
     monitor = work(0, task_class="continuous_monitor", claimed_by="agent-a", next_due_at="2099-01-01T00:00:00Z")
     scoped = summarize_user_todos_for_quota({"schema_version": "todo_summary_v0", "open_count": 12,
         "items": [monitor]}, agent_identity={"agent_id": "agent-a"})
     assert scoped["work_counts"]["complete"] is False
-    assert scoped_monitor_watch_without_advancement(scoped) is False
-    assert todo_summary_has_only_future_scoped_monitor_work(scoped) is False
+    assert read_todo_summary(scoped).scoped_watch is False
+    assert read_todo_summary(scoped).future_only is False
     repeated = summarize_user_todos_for_quota(scoped, agent_identity={"agent_id": "agent-a"})
     assert repeated["work_counts"]["complete"] is False
-    assert todo_summary_has_only_future_scoped_monitor_work(repeated) is False
+    assert read_todo_summary(repeated).future_only is False
     complete = summarize_user_todos_for_quota({"schema_version": "todo_summary_v0", "open_count": 1,
         "items": [monitor]}, agent_identity={"agent_id": "agent-a"})
-    assert todo_summary_has_only_future_scoped_monitor_work(complete) is True
+    assert read_todo_summary(complete).future_only is True
 
 
 def test_wrong_scope_count_envelope_is_not_reused():
@@ -68,7 +66,7 @@ def test_wrong_scope_count_envelope_is_not_reused():
     summary = compact_todo_group([work(0)], source_section="Agent Todo", role="agent")
     summary["claim_scope"] = {"schema_version": "agent_claim_scope_v0", "agent_id": "agent-b"}
     with pytest.raises(ValueError, match="differently scoped"):
-        todo_summary_open_task_counts(summary)
+        read_todo_summary(summary).counts
 
 
 def test_real_cli_count_contract_after_promoted_display_loss(tmp_path, monkeypatch):
