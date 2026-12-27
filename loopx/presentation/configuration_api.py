@@ -63,6 +63,7 @@ class ChatConfigurationRequestMixin(
             machine_api.CHAT_MACHINE_CONFIGURATION_PATH: self._machine_configuration_inspect,
             operator_api.CHAT_OPERATOR_PROVIDER_PATH: self._operator_provider_status,
             usage_api.CHAT_USAGE_STATISTICS_PATH: self._usage_statistics_status,
+            "/api/chat/goal-managed-operators": self._goal_managed_operators_read,
         }
 
     def _configuration_post_routes(self) -> dict[str, Callable[[], None]]:
@@ -111,6 +112,7 @@ class ChatConfigurationRequestMixin(
             machine_api.CHAT_MACHINE_CONFIGURATION_ROLLBACK_PATH: self._machine_configuration_rollback,
             operator_api.CHAT_OPERATOR_PROVIDER_PATH: self._operator_provider_update,
             usage_api.CHAT_USAGE_STATISTICS_PATH: self._usage_statistics_update,
+            "/api/chat/goal-managed-operators": self._goal_managed_operators_write,
         }
 
 

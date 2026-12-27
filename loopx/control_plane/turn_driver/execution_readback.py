@@ -115,6 +115,26 @@ def execution_payload(
     )
     recovery = journal.get("recovery_audit")
     host_result = _mapping(journal.get("host_result"))
+    receipt = _mapping(journal.get("receipt"))
+    lineage = _mapping(receipt.get("lineage"))
+    planned_route = _mapping(plan.get("route"))
+    planned_selected_todo = _mapping(planned_route.get("selected_todo"))
+    raw_delivery_outcome = writeback.get("delivery_outcome") or host_result.get("delivery_outcome")
+    verified_delivery_outcome = (
+        raw_delivery_outcome.strip()
+        if isinstance(raw_delivery_outcome, str) and raw_delivery_outcome.strip()
+        else None
+    )
+    raw_todo_id = (
+        lineage.get("todo_id")
+        or writeback.get("todo_id")
+        or planned_selected_todo.get("todo_id")
+    )
+    verified_todo_id = (
+        raw_todo_id.strip()
+        if isinstance(raw_todo_id, str) and raw_todo_id.strip()
+        else None
+    )
     host_evidence = {
         field: list(host_result[field])
         for field in ("work_evidence", "validation_evidence")
@@ -148,6 +168,8 @@ def execution_payload(
             "would_invoke_host": plan["route"]["would_invoke_host"],
         }} if not execute else {}),
         "result_kind": journal.get("result_kind"),
+        **({"delivery_outcome": verified_delivery_outcome} if verified_delivery_outcome else {}),
+        **({"todo_id": verified_todo_id} if verified_todo_id else {}),
         **({"host_evidence": host_evidence} if host_evidence else {}),
         "validation": journal.get("task_validation"),
         **({"validation_stage": journal["validation_stage"]} if journal.get("validation_stage") else {}),

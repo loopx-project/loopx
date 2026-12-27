@@ -198,9 +198,15 @@ def _machine_default(
     return cadence_configuration_value(raw)
 
 
+def raw_profile_keys(raw_profile: Any) -> set[str]:
+    return {str(k) for k in raw_profile} if isinstance(raw_profile, Mapping) else set()
+
+
 def apply_todo_replan_cadence_machine_default(
     goal: Mapping[str, Any],
     machine_configuration: Mapping[str, Any] | None,
+    *,
+    session_stride: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project the live machine default without overwriting a Goal override."""
 
@@ -219,6 +225,23 @@ def apply_todo_replan_cadence_machine_default(
         if profile != raw_profile:
             projected["execution_profile"] = profile
         return projected
+    from ..managed_operator_config import resolve_goal_managed_stride_override
+
+    has_managed_stride, managed_cadence, managed_yardstick = resolve_goal_managed_stride_override(
+        goal,
+        session_stride=session_stride,
+    )
+    if has_managed_stride:
+        if managed_cadence is not None:
+            profile["replan_after_effective_turns"] = managed_cadence
+        if "yardstick_enabled" not in raw_profile_keys(raw_profile) and managed_yardstick is not None:
+            if managed_yardstick is True:
+                profile["yardstick_enabled"] = True
+            else:
+                profile.pop("yardstick_enabled", None)
+        if profile:
+            projected["execution_profile"] = profile
+        return projected
     field = (
         "replan_after_effective_turns"
         if cadence["count_unit"] == ReplanCadenceUnit.EFFECTIVE_TURNS.value
@@ -232,7 +255,10 @@ def apply_todo_replan_cadence_machine_default(
 
 
 def resolve_todo_replan_cadence_goal(
-    goal: Mapping[str, Any], runtime_root: Path | None,
+    goal: Mapping[str, Any],
+    runtime_root: Path | None,
+    *,
+    session_stride: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve live cadence for raw-registry writeback callers, without writes.
 
@@ -246,7 +272,9 @@ def resolve_todo_replan_cadence_goal(
         "replan_after_effective_turns" in profile
         or "replan_after_completed_todos" in profile
     ):
-        return apply_todo_replan_cadence_machine_default(goal, None)
+        return apply_todo_replan_cadence_machine_default(
+            goal, None, session_stride=session_stride
+        )
     from ..machine_configuration.builtins import build_builtin_machine_configuration_registry
     from ..machine_configuration.store import read_machine_configuration
 
@@ -256,7 +284,9 @@ def resolve_todo_replan_cadence_goal(
             namespace_ids=("todo_replan_cadence",),
         ) if runtime_root is not None else None
     )
-    return apply_todo_replan_cadence_machine_default(goal, machine)
+    return apply_todo_replan_cadence_machine_default(
+        goal, machine, session_stride=session_stride
+    )
 
 
 def work_yardstick_enabled(goal: dict[str, Any], runtime_root: Path | None) -> bool:

@@ -70,6 +70,68 @@ class GoalConfigurationRequestMixin:
     def _goal_configuration_writer(self) -> GoalConfigurationWriter:
         return configure_goal_with_global_sync
 
+    def _goal_managed_operators_read(self) -> None:
+        from ..capabilities.managed_operator_config import (
+            managed_operator_catalog,
+            read_goal_managed_operators,
+        )
+
+        try:
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            if "catalog_only" in query and query.get("catalog_only") == ["true"]:
+                self._send_json({"ok": True, "catalog": managed_operator_catalog()})
+                return
+            goals = query.get("goal_id", [])
+            if len(goals) != 1 or not goals[0].strip():
+                raise ValueError("goal_id query parameter is required")
+            payload = read_goal_managed_operators(
+                registry_path=self.server.registry_path,
+                goal_id=goals[0].strip(),
+            )
+        except KeyError:
+            self._send_error(
+                "goal_id was not found in the active LoopX registry",
+                status=404,
+                error_code="goal_not_found",
+            )
+            return
+        except (TypeError, ValueError) as exc:
+            self._send_error(str(exc), status=400, error_code="invalid_managed_operator_request")
+            return
+        self._send_json(payload)
+
+    def _goal_managed_operators_write(self) -> None:
+        from ..capabilities.managed_operator_config import configure_goal_managed_operators
+
+        try:
+            body = self._read_json()
+            goal_id = body.get("goal_id") if "goal_id" in body else body.get("goalId")
+            if not isinstance(goal_id, str) or not goal_id.strip():
+                raise ValueError("goal_id is required")
+            payload = configure_goal_managed_operators(
+                registry_path=self.server.registry_path,
+                goal_id=goal_id.strip(),
+                body=body,
+            )
+        except KeyError:
+            self._send_error(
+                "goal_id was not found in the active LoopX registry",
+                status=404,
+                error_code="goal_not_found",
+            )
+            return
+        except (TypeError, ValueError) as exc:
+            self._send_error(str(exc), status=400, error_code="invalid_managed_operator_request")
+            return
+        except OSError:
+            self._send_error(
+                "Goal operator configuration could not be saved.",
+                status=503,
+                error_code="goal_operator_save_unavailable",
+            )
+            return
+        self._send_json(payload)
+
     def _goal_remote_authority_inspect(self) -> None:
         """Explicit, origin-guarded read through the same owner as the CLI."""
         from ..control_plane.coordination.remote_authority_gateway import inspect_remote_authority
