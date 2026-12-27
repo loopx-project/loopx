@@ -1421,7 +1421,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from ..managed_runtime import delivered_context, previous_context
 
-                        message = previous_context(self.store, session, adapter, message)
+                        message = previous_context(self, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)

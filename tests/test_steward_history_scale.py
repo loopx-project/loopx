@@ -257,21 +257,41 @@ def test_plain_terminal_turn_cache_and_original_turn_reader_reuse_stat_fingerpri
         store.append_message(sid, role="agent", turn_id=tid, message_id=f"ans-{idx}", text=f"answer {idx}")
 
     messages = store.messages(sid, strict=True)
-    load_calls = 0
-    original_load_turn = store.load_turn
+    from loopx.chat import store_turns
 
-    def counting_load_turn(session_id: str, turn_id: str) -> dict[str, object] | None:
-        nonlocal load_calls
-        load_calls += 1
-        return original_load_turn(session_id, turn_id)
+    batches = []
+    transact = store_turns.chat_store_transact
 
-    monkeypatch.setattr(store, "load_turn", counting_load_turn)
+    def count(root, operation, params):
+        if operation == "turn.history" and params.get("collaboration"):
+            batches.append(params["turn_ids"])
+        return transact(root, operation, params)
+
+    monkeypatch.setattr(store_turns, "chat_store_transact", count)
     with effect_runtime_request_scope():
         project_collaboration(store, runtime_root, sid, messages, registry=registry)
-        assert load_calls == 6
-        load_calls = 0
+        assert batches == [[f"turn-{i}" for i in range(6)]]
+        batches.clear()
         project_collaboration(store, runtime_root, sid, messages, registry=registry)
-        assert load_calls == 0
+        assert not batches
+        changed = turns_dir / "turn-1.json"
+        row = json.loads(changed.read_text())
+        row["response"]["context_handoff_receipts"] = []
+        changed.write_text(json.dumps(row))
+        for _ in range(2):
+            project_collaboration(store, runtime_root, sid, messages, registry=registry)
+        assert batches == [["turn-1"], ["turn-1"]]
+        row["response"]["context_handoff_receipts"] = [{"value": 1.0}]
+        changed.write_text(json.dumps(row))
+        page = store.collaboration_turns(sid, ["turn-0", "absent", "turn-1"])
+        assert page["absent"] == {} and page["turn-0"]["response"] == {}
+        assert "message" not in page["turn-1"]
+        assert page["turn-1"]["response"] == {"context_handoff_receipts": [{"value": 1.0}]}
+        assert isinstance(page["turn-1"]["response"]["context_handoff_receipts"][0]["value"], float)
+        changed.write_text(json.dumps(dict(row, session_id="another")))
+        with pytest.raises(ValueError, match="identity"):
+            store.collaboration_turns(sid, ["turn-0", "turn-1"])
+        changed.write_text(json.dumps(row))
 
     # Warm terminal turn discovery avoids re-parsing unchanged turn JSON files while re-reading matched turns fresh.
     reader_cold = original_turn_reader(store, sid)
@@ -291,8 +311,8 @@ def test_socket_disconnect_during_response_does_not_emit_secondary_503() -> None
                     return {"session_id": "s1", "active_turn_id": None}
 
                 @staticmethod
-                def queued_turns(_sid: str, **_kwargs: object) -> list[dict[str, object]]:
-                    return []
+                def queued_turns_with_mutation_allowed(_sid: str, **_kwargs: object):
+                    return [], set()
 
             class runtime_controller:
                 project_contexts = None

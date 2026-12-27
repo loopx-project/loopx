@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -145,7 +144,10 @@ def _original_journal(
     return registry, root, identity, journal
 
 
-def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore, *, status: str = "completed") -> bool:
+def same_managed_session(
+    turn: Mapping[str, object], store: ChatSessionStore, *, status: str = "completed",
+    session: Mapping[str, object] | None = None,
+) -> bool:
     session_id = turn.get("session_id")
     request = turn.get("loopx_request")
     actor = request.get("actor") if isinstance(request, Mapping) else None
@@ -153,7 +155,8 @@ def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore, *,
             or not isinstance(session_id, str) or actor.get("session_id") != session_id):
         return False
     try:
-        session = store.load_session(session_id)
+        if session is None:
+            session = store.load_session(session_id)
         if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
             ("session_id", "session_id"), ("goal_id", "goal_id"),
             ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
@@ -166,13 +169,14 @@ def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore, *,
 
 def stopped_wait_reason(
     controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, object], result: Mapping[str, object],
+    *, session: Mapping[str, object] | None = None,
 ) -> str | None:
     """Read the original unspent wait for both presentation and thread recovery."""
     from ...control_plane.turn_driver.host_candidate import stopped_result_reason
 
     if (result.get("schema_version") != "loopx_turn_execution_v0" or result.get("ok") is not True
             or result.get("result_kind") != "wait" or result.get("status") != "stopped"
-            or not same_managed_session(turn, store)):
+            or not same_managed_session(turn, store, session=session)):
         return None
     receipt, effects = result.get("receipt"), result.get("effects")
     if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
@@ -677,7 +681,7 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
 
 
 def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any]) -> bool:
-    previous = next(service.store.previous_reply_turns(actor["session_id"], errors_only=True), None)
+    previous = next(service.store.previous_reply_turns(actor["session_id"], errors_only=True, limit=1), None)
     if not previous or (previous.get("loopx_request") or {}).get("actor") != actor:
         return False
     return _settle(service, actor, previous, [], review=packet)
@@ -701,12 +705,12 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             return False
         if later:
             # Recheck the contiguous window under the same locks as settlement.
-            window = list(islice(store.previous_reply_turns(sid), len(later) + 1))
+            window = list(store.previous_reply_turns(sid, limit=len(later) + 1))
             if window != [*later, previous]:
                 return False
             turn = window[-1]
         elif review is not None:
-            turn = next(store.previous_reply_turns(sid, errors_only=True), None)
+            turn = next(store.previous_reply_turns(sid, errors_only=True, limit=1), None)
             if turn != previous:
                 return False
         else:

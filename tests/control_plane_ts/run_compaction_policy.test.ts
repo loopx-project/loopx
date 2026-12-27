@@ -261,3 +261,23 @@ test("a partial run projection cannot derive lifecycle from missing evidence", (
     human_reward: {decision: "approve"}, agent_vision: {agent_id: "agent"},
   });
 });
+
+test("run batches use complete scalar semantics in input order and reject invalid groups", () => {
+  const base = {
+    schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+    lifecycle_priority: ["reward_judged", "run_recorded"],
+  };
+  const reward = {human_reward: {decision: "approve"}};
+  const runs: JsonObject[] = [reward, {classification: "quota_monitor_poll"}, reward];
+  const request = {...base, operation: "compact_run_batch", runs};
+  assert.deepEqual(evaluateRunCompactionPolicy(request).result, {
+    items: runs.map(run => evaluateRunCompactionPolicy({...base, operation: "compact_run_fields", run}).result),
+  });
+  for (const invalid of [
+    {...request, runs: []}, {...request, runs: Array(9).fill(reward)},
+    {...request, runs: [reward, null]}, {...request, include_fields: []},
+    {...request, lifecycle_priority: null}, {...request, lifecycle_priority: [1]},
+  ]) {
+    assert.throws(() => evaluateRunCompactionPolicy(invalid), EffectRuntimeRequestError);
+  }
+});
