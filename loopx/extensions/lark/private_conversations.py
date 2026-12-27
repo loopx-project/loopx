@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import cached_property, partial
 import hashlib
@@ -671,6 +672,11 @@ class LarkPrivateConversations(
             binding_id=_str_field(binding, "binding_id"), source=source,
             request_ref=request, message=text, source_created_at=created, source_preflight=verify_history,
         )
+        # A first history pickup can wait behind another Turn. Only acknowledge
+        # after Core has verified both provider reads and the original binding.
+        if (record["status"] == "captured" and record.get("context_recovery") is None
+                and (admitted["status"] == "accepted" or admitted.get("history_answer_hold") == "session_busy")):
+            self._acknowledge_input(path, record, selected)
         if admitted["status"] == "prepared":
             record["history_answer_hold"] = admitted.get("history_answer_hold", "original_reservation_unavailable")
             _atomic_write_json(path, record)
@@ -891,12 +897,19 @@ class LarkPrivateConversations(
                     native_mention = private_mention_topics.steer_in_topic(self, path, record, binding)
                 raw_capture = record.get("mention_capture")
                 mention_arg = dict(raw_capture) if isinstance(raw_capture, Mapping) else None
-                admitted = self.core.admit(
-                    binding_id=binding_id, source=source, request_ref=request, message=text,
-                    command=command, attachments=attachments, defer_background_stop=defer_background_stop,
-                    source_preflight=preflight, native_mention=native_mention,
-                    native_mention_capture=mention_arg,
+                # Receipt acknowledges verified durable input, never a queued or running Turn.
+                early_receipt = (
+                    owner and binding.get("context_kind") == "steward" and event.get("chat_type") == "p2p"
+                    and command is None and not native_mention and message_type == "text" and not attachments
+                    and source_message.get("content") == event.get("content")
                 )
+                with self._capture_receipt(path, record, selected, enabled=early_receipt):
+                    admitted = self.core.admit(
+                        binding_id=binding_id, source=source, request_ref=request, message=text,
+                        command=command, attachments=attachments, defer_background_stop=defer_background_stop,
+                        source_preflight=preflight, native_mention=native_mention,
+                        native_mention_capture=mention_arg,
+                    )
                 record_event_timing(profile, message_id, "core_admission_returned")
             except PrivateSourceUnavailable:
                 return {"status": "source_verification_failed"}
@@ -953,8 +966,30 @@ class LarkPrivateConversations(
             raise ValueError("original private return source changed")
         return self._inbox(record), record
 
+    def _acknowledge_input(self, path: Path, record: Payload, selected: PayloadView) -> None:
+        try:
+            self._feedback(path, record, inbox=lambda: self._inbox(
+                record, observation=_mapping(selected["observation"])))
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # Accepted requests still reconcile against the same Inbox reaction journal.
+            pass
+
+    @contextmanager
+    def _capture_receipt(
+        self, path: Path, record: Payload, selected: PayloadView, *, enabled: bool,
+    ) -> Iterator[None]:
+        if (not enabled or not self.reaction_feedback or record.get("status") != "captured"
+                or _mapping(_mapping(record.get("feedback")).get("received")).get("ok")):
+            yield
+            return
+        # Only the receipt worker touches the delivery record. Join before the
+        # admission result (including rejection) can replace that same file.
+        with ThreadPoolExecutor(max_workers=1) as feedback:
+            feedback.submit(self._acknowledge_input, path, record, selected)
+            yield
+
     def _feedback(self, path: Path, record: Payload, *, inbox: Callable[[], Path], processing: bool = False) -> None:
-        """Render observed Core admission/execution through the shared Inbox owner."""
+        """Render verified receipt or observed execution through the shared Inbox owner."""
         if not self.reaction_feedback or record.get("context_recovery"):
             return
         phase = "processing" if processing else "received"
