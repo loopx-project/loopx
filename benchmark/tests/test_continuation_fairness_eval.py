@@ -470,7 +470,7 @@ def test_cli_paired_measurements(tmp_path: Path, metric: str, value: int, gain: 
     del common[metric]
 
     def run(before: int | None, after: int | None) -> subprocess.CompletedProcess[str]:
-        paths = [tmp_path / "baseline.json", tmp_path / "treatment.json"]
+        paths = (tmp_path / "baseline.json", tmp_path / "treatment.json")
         for path, count in zip(paths, (before, after), strict=True):
             case = common if count is None else {**common, metric: count}
             path.write_text(json.dumps({"arm_id": path.stem, "cases": [case]}), encoding="utf-8")
