@@ -3833,6 +3833,8 @@ export const zh = {
     missing
       ? `验收信息仅部分可读（缺失：${missing}），可能还有未展示的关联成果。`
       : '验收信息仅部分可读，可能还有未展示的关联成果。',
+  'loopx.tasks.outcomes.candidateRange': (missing: boolean, mismatch: boolean) =>
+    (missing ? '已通过检查的候选版本不明' : '已通过检查涉及多个候选版本') + (mismatch ? '，基准已变化，需复验' : ''),
   'loopx.tasks.outcomes.candidateNote': (ref: string, date: string, mismatch: boolean) =>
     `${mismatch ? '技术质量检查基准已变化，需复验（原候选' : '技术质量检查对应候选'} ${ref}${date ? ` · ${date}` : ''}${mismatch ? '）' : ''}`,
   'loopx.tasks.history.open': '搜索已完成历史',

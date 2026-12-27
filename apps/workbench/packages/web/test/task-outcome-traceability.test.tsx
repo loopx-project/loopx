@@ -160,6 +160,29 @@ test('classifyRequirementLayer and parseTaskOutcomeIndex preserve 4 verification
   assert.equal(index.gateScope.hasBasisMismatch, true);
 });
 
+test('the task inspector never pairs a first candidate or date with unrelated passes', () => {
+  setLocale('zh');
+  const payload = sampleAcceptancePayload();
+  const gates = payload.goal_acceptance_contract.acceptance_tree.gates;
+  const original = gates[0];
+  const scopeText = () => {
+    const view = create(<TaskLinkedOutcomesSection todoId="todo-alpha"
+      outcomeIndex={parseTaskOutcomeIndex('goal-demo', payload)} />);
+    try {
+      return view.root.findByProps({ 'data-testid': 'todo-outcomes-candidate-scope' }).children.join('');
+    } finally { view.unmount(); }
+  };
+  gates.push({ ...original, id: 'second', verified_candidate_ref: 'ffeeddccbbaa', verified_at: '2026-12-12' });
+  assert.match(scopeText(), /多个候选/);
+  assert.doesNotMatch(scopeText(), /ed0cb36|2026-12/);
+  gates[1].verified_candidate_ref = '';
+  assert.match(scopeText(), /候选版本不明/);
+  gates[1].verified_candidate_ref = original.verified_candidate_ref;
+  assert.doesNotMatch(scopeText(), /2026-12/);
+  gates[1].verdict = 'failed';
+  assert.match(scopeText(), /ed0cb36.*2026-12-11/);
+});
+
 test('parseTaskOutcomeIndex and fetchTaskOutcomeIndex fail closed on goal mismatch, 403 permission restriction, and 500 outages', async () => {
   const mismatch = parseTaskOutcomeIndex('goal-expected', sampleAcceptancePayload('goal-other'));
   assert.equal(mismatch.status, 'unavailable');
@@ -336,13 +359,15 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
     const url = String(input);
     requestedUrls.push(url);
     if (url.includes('/api/loopx/api/chat/goal-acceptance')) {
+      if (url.includes('goal-other')) return new Response('{}', { status: 403 });
       return new Response(JSON.stringify(sampleAcceptancePayload('goal-demo')), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
     }
     if (url.includes('/api/loopx/status.json')) {
-      return new Response(JSON.stringify(tasksPayload), {
+      const tasks = JSON.stringify(tasksPayload);
+      return new Response(url.includes('goal-other') ? tasks.replaceAll('goal-demo', 'goal-other') : tasks, {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -396,11 +421,43 @@ test('GoalTasks renders linked outcome pill on task cards, displays reverse link
     assert.equal(pills.length, 1);
     assert.equal(pills[0].props['data-layer'], 'agent_self_review');
 
+    // Same mounted inspector, same refresh key. Only the parent's observation changes.
+    const partial: Observation = {
+      goalId: 'goal-demo', coverage: 'partial', truncated: true, missingSources: [],
+      historicalCount: 0, gaps: [], guards: [], nextAction: null, contract: null,
+    };
+    const updateCoverage = async (observation: Observation | null, expected: boolean) => {
+      await act(async () => {
+        wired!.update(<GoalTasks token="tok" goalId="goal-demo" acceptanceObservation={observation}
+          onOpenAcceptanceOutcome={target => openedAcceptance.push(target)} />);
+      });
+      const warnings = wired!.root.findAllByProps({ 'data-testid': 'todo-outcomes-partial' });
+      assert.equal(warnings.length, Number(expected));
+      assert.equal(requestedUrls.filter(url => url.includes('/api/chat/goal-acceptance')).length, 1);
+      return warnings[0];
+    };
+    await updateCoverage(partial, true);
+    await updateCoverage({ ...partial, truncated: false }, false);
+    const missing = await updateCoverage({ ...partial, truncated: false, missingSources: ['suite-a'] }, true);
+    assert.match(missing.children.join(''), /suite-a/);
+    await updateCoverage({ ...partial, goalId: 'another-goal' }, false);
+    await updateCoverage({ ...partial, truncated: false, coverage: 'unavailable' }, true);
+    await updateCoverage(null, false);
+
     const jumpBtn = wired!.root.findByProps({ 'data-testid': 'open-outcome-in-acceptance-outcome-self-review' });
     act(() => {
       jumpBtn.props.onClick();
     });
     assert.deepEqual(openedAcceptance, [{ todoId: 'todo-alpha', outcomeId: 'outcome-self-review' }]);
+
+    // A new goal cannot inherit the previous links or replace a permission error with a coverage warning.
+    await act(async () => {
+      wired!.update(<GoalTasks token="tok" goalId="goal-other" focusTask={{ todoId: 'todo-alpha', role: 'agent' }}
+        acceptanceObservation={{ ...partial, goalId: 'goal-other' }} />);
+    });
+    assert.equal(wired!.root.findAllByProps({ 'data-testid': 'task-linked-outcomes-pill' }).length, 0);
+    assert.equal(wired!.root.findAllByProps({ 'data-testid': 'todo-outcomes-partial' }).length, 0);
+    assert.ok(wired!.root.findByProps({ 'data-testid': 'todo-outcomes-permission-restricted' }));
   } finally {
     while (mounted.length > 0) mounted.pop()?.unmount();
     globalThis.fetch = originalFetch;

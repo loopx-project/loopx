@@ -264,18 +264,17 @@ export function TaskLinkedOutcomesSection({
             </p>
           ) : null}
 
-          {gateScope && gateScope.candidateRefs.length > 0 ? (
+          {gateScope && gateScope.passed > 0 ? (
             <p
               className="goal-todo-outcome-notice"
               data-tone={gateScope.hasBasisMismatch ? 'warn' : undefined}
               data-testid="todo-outcomes-candidate-scope"
             >
-              {t(
-                'loopx.tasks.outcomes.candidateNote',
-                gateScope.candidateRefs[0].slice(0, 12),
-                gateScope.verifiedDates[0] ?? '',
-                gateScope.hasBasisMismatch,
-              )}
+              {gateScope.missingCandidate || gateScope.candidateRefs.length !== 1
+                ? t('loopx.tasks.outcomes.candidateRange', gateScope.missingCandidate, gateScope.hasBasisMismatch)
+                : t('loopx.tasks.outcomes.candidateNote', gateScope.candidateRefs[0].slice(0, 12),
+                    !gateScope.missingDate && gateScope.verifiedDates.length === 1 ? gateScope.verifiedDates[0] : '',
+                    gateScope.hasBasisMismatch)}
             </p>
           ) : null}
 

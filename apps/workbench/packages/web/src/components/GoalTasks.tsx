@@ -2,6 +2,7 @@ import { TodoResumeCondition } from './TodoResumeCondition';
 import type { Observation } from '../loopx/acceptance';
 import {
   fetchTaskOutcomeIndex,
+  taskOutcomeCoverage,
   linkedOutcomesForTodo,
   type TaskLinkedOutcome,
   type TaskOutcomeIndexState,
@@ -961,7 +962,13 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   const effectiveRefresh = refreshKey + localRefresh;
   const { data, failure, loading } = useGoalTasks(token, goalId, effectiveRefresh);
   const showOutcomeLinks = acceptanceObservation !== undefined || onOpenAcceptanceOutcome !== undefined;
-  const [outcomeIndex, setOutcomeIndex] = useState<TaskOutcomeIndexState | null>(null);
+  const [cachedIndex, setOutcomeIndex] = useState<TaskOutcomeIndexState | null>(null);
+  const outcomeIndex = useMemo(() => {
+    if (!showOutcomeLinks || cachedIndex?.goalId !== goalId) return null;
+    return cachedIndex.status === 'ready'
+      ? { ...cachedIndex, ...taskOutcomeCoverage(goalId, acceptanceObservation) }
+      : cachedIndex;
+  }, [showOutcomeLinks, cachedIndex, goalId, acceptanceObservation]);
   const outcomesRequestedKeyRef = useRef<string | null>(null);
   const taskActivity = useGoalTaskActivity({
     token, goalId, enabled: Boolean(onOpenTaskSession), refreshNonce: effectiveRefresh, includeTasks: false,
@@ -1015,7 +1022,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
     let settled = false;
     outcomesRequestedKeyRef.current = outcomeScopeKey;
     setOutcomeIndex(prev => (prev && prev.goalId === requestGoalId ? prev : { status: 'loading', goalId: requestGoalId }));
-    void fetchTaskOutcomeIndex(token, requestGoalId, acceptanceObservation, controller.signal)
+    void fetchTaskOutcomeIndex(token, requestGoalId, controller.signal)
       .then(result => {
         if (controller.signal.aborted || activeGoalIdRef.current !== requestGoalId) return;
         settled = true;
@@ -1033,7 +1040,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
         outcomesRequestedKeyRef.current = null;
       }
     };
-  }, [showOutcomeLinks, hasInspected, token, goalId, outcomeScopeKey, acceptanceObservation]);
+  }, [showOutcomeLinks, hasInspected, token, goalId, outcomeScopeKey]);
   const section = useRef<HTMLElement>(null);
   const [cardMutation, setCardMutation] = useState<CardMutationState | null>(null);
   const [inFlightByCard, setInFlightByCard] = useState<Record<string, InFlightCardMutation>>({});

@@ -53,6 +53,8 @@ export interface TaskLinkedOutcome {
 export interface TaskGateScopeSummary {
   passed: number;
   total: number;
+  missingCandidate: boolean;
+  missingDate: boolean;
   candidateRefs: string[];
   verifiedDates: string[];
   hasBasisMismatch: boolean;
@@ -152,20 +154,22 @@ function parseGateScope(rawTree: unknown): TaskGateScopeSummary | null {
   if (rawGates.length === 0) return null;
   let passed = 0;
   let hasBasisMismatch = false;
+  let missingCandidate = false;
+  let missingDate = false;
   const candidateRefs = new Set<string>();
   const verifiedDates = new Set<string>();
 
   for (const item of rawGates) {
     const gate = asRecord(item);
-    if (gate.verdict === 'passed') passed += 1;
-    const singleRef = asText(gate.verified_candidate_ref);
-    if (singleRef) candidateRefs.add(singleRef);
-    for (const ref of asList(gate.verified_candidate_refs)) {
-      const r = asText(ref);
-      if (r) candidateRefs.add(r);
-    }
+    if (gate.verdict !== 'passed') continue;
+    passed += 1;
+    const refs = [gate.verified_candidate_ref, ...asList(gate.verified_candidate_refs)]
+      .map(value => asText(value)?.replace(/^git:/i, '').trim()).filter((ref): ref is string => Boolean(ref));
+    if (!refs.length) missingCandidate = true;
+    for (const ref of refs) candidateRefs.add(ref);
     const verifiedAt = asText(gate.verified_at) ?? asText(gate.last_verified_at);
-    if (verifiedAt) {
+    if (!verifiedAt) missingDate = true;
+    else {
       const dateMatch = verifiedAt.match(/^\d{4}-\d{2}-\d{2}/);
       verifiedDates.add(dateMatch ? dateMatch[0] : verifiedAt);
     }
@@ -179,6 +183,8 @@ function parseGateScope(rawTree: unknown): TaskGateScopeSummary | null {
   return {
     passed,
     total: rawGates.length,
+    missingCandidate,
+    missingDate,
     candidateRefs: [...candidateRefs],
     verifiedDates: [...verifiedDates],
     hasBasisMismatch,
@@ -283,20 +289,23 @@ export function parseTaskOutcomeIndex(
   }
 
   const gateScope = parseGateScope(contract.acceptance_tree);
-  const missingSources = observation?.goalId === goalId ? [...observation.missingSources] : [];
-  const truncated = observation?.goalId === goalId && observation.truncated === true;
-  const partial =
-    truncated
-    || missingSources.length > 0
-    || (observation?.goalId === goalId && observation.coverage === 'unavailable');
-
   return {
     status: 'ready',
     goalId,
     outcomes,
     byTodoId,
     gateScope,
-    partial,
+    ...taskOutcomeCoverage(goalId, observation),
+  };
+}
+
+// Scope live coverage separately from the cached Core links.
+export function taskOutcomeCoverage(goalId: string, observation?: Observation | null) {
+  const current = observation?.goalId === goalId ? observation : null;
+  const missingSources = current?.missingSources ?? [];
+  const truncated = current?.truncated === true;
+  return {
+    partial: truncated || missingSources.length > 0 || current?.coverage === 'unavailable',
     truncated,
     missingSources,
   };
@@ -313,7 +322,6 @@ export function linkedOutcomesForTodo(
 export async function fetchTaskOutcomeIndex(
   token: string | undefined,
   goalId: string,
-  observation?: Observation | null,
   signal?: AbortSignal,
 ): Promise<TaskOutcomeIndexState> {
   const headers: Record<string, string> = {};
@@ -351,5 +359,5 @@ export async function fetchTaskOutcomeIndex(
     };
   }
 
-  return parseTaskOutcomeIndex(goalId, raw, observation);
+  return parseTaskOutcomeIndex(goalId, raw);
 }

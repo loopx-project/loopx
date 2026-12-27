@@ -3835,6 +3835,8 @@ export const en: Messages = {
     missing
       ? `Partial acceptance readback (missing: ${missing}); additional linked outcomes may not be shown.`
       : 'Partial acceptance readback; additional linked outcomes may not be shown.',
+  'loopx.tasks.outcomes.candidateRange': (missing: boolean, mismatch: boolean) =>
+    (missing ? 'Passing checks have incomplete candidate records' : 'Checks passed on multiple candidates') + (mismatch ? '. The basis changed. Recheck the current build.' : ''),
   'loopx.tasks.outcomes.candidateNote': (ref: string, date: string, mismatch: boolean) =>
     `${mismatch ? 'Technical checks need re-verification' : 'Technical checks verified on candidate'} ${ref}${date ? ` (${date})` : ''}`,
   'loopx.tasks.history.open': 'Search completed history',

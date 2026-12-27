@@ -3831,6 +3831,8 @@ export const ja: Messages = {
     missing
       ? `受け入れ情報は一部のみ取得（不足: ${missing}）。未表示の関連成果がある可能性があります。`
       : '受け入れ情報は一部のみ取得されました。未表示の関連成果がある可能性があります。',
+  'loopx.tasks.outcomes.candidateRange': (missing: boolean, mismatch: boolean) =>
+    (missing ? '合格した候補は不明' : '複数の候補で合格') + (mismatch ? '。基準変更のため再検証が必要です' : ''),
   'loopx.tasks.outcomes.candidateNote': (ref: string, date: string, mismatch: boolean) =>
     `${mismatch ? '技術チェックは再検証が必要です（対象候補' : '技術チェックの検証候補'} ${ref}${date ? ` · ${date}` : ''}${mismatch ? '）' : ''}`,
   'loopx.tasks.history.open': '完了履歴を検索',
