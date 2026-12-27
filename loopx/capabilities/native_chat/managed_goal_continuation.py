@@ -361,8 +361,7 @@ def _resolve_managed_advancement_operation_id(
     revision: str | None = None,
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
-    on_wait: Callable[[bool, int | None], None] | None = None,
-    on_user_action_stop: Callable[[], None] | None = None,
+    on_wait: Callable[[bool, Mapping[str, Any] | None], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
@@ -375,7 +374,7 @@ def _resolve_managed_advancement_operation_id(
         store, actor, base=revision or advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns, on_wait=on_wait, on_user_action_stop=on_user_action_stop, on_limit=on_limit,
+        ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit,
         recover=recover, quota_recover=quota_recover, controller=controller, index=index,
         wake_decision=wake_decision, owner_wake=owner_wake,
     )
@@ -468,8 +467,7 @@ def _next_advancement(
     on_retained: Callable[[str, Mapping[str, Any], bool, Mapping[str, Any] | None], None] | None = None,
     controller: Any = None, choices: Mapping[str, str] | None = None, index: ManagedHistory | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
-    on_wait: Callable[[bool, int | None], None] | None = None,
-    on_user_action_stop: Callable[[], None] | None = None,
+    on_wait: Callable[[bool, Mapping[str, Any] | None], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
@@ -679,7 +677,7 @@ def _next_advancement(
             last = executions[-1]
             if receipt and receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
                 return
-            deadline = None
+            window = retry
             if wake_decision and not choices and candidate_operation and max_turns is None:
                 from .managed_route import reviewed_after_wait
 
@@ -688,10 +686,7 @@ def _next_advancement(
                     last, owner_wake, index, (proof or {}).get("stop") or final_turn.get("completed_at"),
                 )
                 nominated = (decision.get("selected_todo") or {}).get("todo_id") == final_todo
-                if retry is not None and not reopened and not retry.get("recheck"):
-                    # Even a fresh nomination of this same task must honor the window.
-                    deadline = retry.get("next_eligible_at_ms")
-                else:
+                if reopened or retry is None or retry.get("recheck"):
                     if not nominated and (reopened or (proof and (
                         receipt is None or retry is not None or (
                             receipt.result_kind == "wait"
@@ -715,13 +710,11 @@ def _next_advancement(
                             due = True
                             return
                         if followup:
-                            deadline = followup[0].get("next_eligible_at_ms")
+                            window = followup[0]
             if on_retained:
                 on_retained(previous, final_turn, False, proof)
-            if on_user_action_stop and receipt is not None and receipt.result_kind == "user_action_required":
-                on_user_action_stop()
             if on_wait:
-                on_wait(last.get("task_read_only") is True, deadline)
+                on_wait(last.get("task_read_only") is True, window)
         elif candidate_operation is None and receipt.result_kind == "validated_progress":
             if on_retained:
                 on_retained(operation, final_turn, True, final_recovery)
@@ -824,21 +817,30 @@ def _unbound_advancement_choice(guard: Mapping[str, Any]) -> bool:
     )
 
 
-def _alternative_workspace_repair(
+def workspace_repair_decision(
     service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
-    routes: Sequence[str],
+    routes: Sequence[str], *, first: bool,
 ) -> Mapping[str, Any] | None:
-    """The recommended read and an eligible repository edit can need different checkouts."""
-    from ...control_plane.agents.workspace_guard import peer_candidate_requires_worktree
-
+    """Use the same repair selection before opening a thread and on continuation."""
+    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+    if guard.get("should_run") is not True or eligibility.get("eligible_now") is False:
+        return None
+    if guard.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+        return guard
+    # Only a real selection between peer tasks can replace the recommendation.
     peers = (guard.get("agent_identity") or {}).get("registered_agents")
     selected = guard.get("selected_todo") or {}
-    unbound_choice = _unbound_advancement_choice(guard)
-    if (session.get("managed_worktree") or not isinstance(peers, list) or len(peers) < 2
-            or (not unbound_choice and (
-                selected.get("task_class") != "advancement_task"
-                or selected.get("claimed_by") != actor["agent_id"]
+    if (not first or session.get("managed_worktree") or not isinstance(peers, list) or len(peers) < 2
+            or guard.get("effective_action") != EffectiveAction.NORMAL_RUN.value
+            or not action_portfolio_requires_explicit_selection(guard)
+            or not (_unbound_advancement_choice(guard) or (
+                selected.get("task_class") == "advancement_task" and selected.get("claimed_by") == actor["agent_id"]
             ))):
+        return None
+    from ...control_plane.agents.workspace_guard import peer_candidate_requires_worktree
+    from ...repository_identity import has_git_marker
+
+    if not has_git_marker(Path(actor["workspace_path"])):
         return None
     rows = native_agent_todos(service.controller, actor)
     snapshots: _BoundDecisionSnapshotCache = {}
@@ -858,21 +860,6 @@ def _alternative_workspace_repair(
                 and (preview.get("workspace_guard") or {}).get("current_workspace") == "canonical_checkout"
                 and eligibility.get("eligible_now") is not False):
             return preview
-    return None
-
-
-def workspace_repair_decision(
-    service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
-    routes: Sequence[str], *, first: bool,
-) -> Mapping[str, Any] | None:
-    """Use the same repair selection before opening a thread and on continuation."""
-    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
-    if guard.get("should_run") is not True or eligibility.get("eligible_now") is False:
-        return None
-    if guard.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
-        return guard
-    if first and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value:
-        return _alternative_workspace_repair(service, actor, session, guard, routes)
     return None
 
 
@@ -1119,16 +1106,13 @@ def advance_idle_session(
     # Only observed stops permit an idle intake check. An empty snapshot,
     # failed admission or unavailable lease alone is insufficient.
     has_wait = False
-    has_user_action_stop = False
+    has_frontier_hold = False
 
-    def mark_user_action_stop() -> None:
-        nonlocal has_user_action_stop
-        has_user_action_stop = True
-
-    def retained_wait(read_only: bool, deadline: int | None = None) -> None:
-        nonlocal has_wait
-        # A deadline defers this task, not intake for a new delegation.
+    def retained_wait(read_only: bool, window: Mapping[str, Any] | None = None) -> None:
+        nonlocal has_wait, has_frontier_hold
         has_wait = True
+        has_frontier_hold |= (window or {}).get("review_if_idle") is True
+        deadline = (window or {}).get("next_eligible_at_ms")
         record_check(
             service.controller,
             session,
@@ -1192,7 +1176,7 @@ def advance_idle_session(
         renewed=resumed_choices, owner_wake=owner_wake, user_action_held=user_action_held,
     )
     if user_action_held:
-        has_user_action_stop = True
+        has_frontier_hold = True
     if held:
         retained_wait(False)
         rows = [row for row in rows if row["todo_id"] not in held]
@@ -1216,7 +1200,7 @@ def advance_idle_session(
             if review is not None:
                 return review
             if (
-                has_user_action_stop and had_open_rows
+                has_frontier_hold and had_open_rows
                 and getattr(service.controller, "registry_path", None) is not None
                 and guard.get("should_run") is True
                 and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
@@ -1237,7 +1221,6 @@ def advance_idle_session(
         try:
             candidate = _resolve_managed_advancement_operation_id(
                 service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
-                on_user_action_stop=mark_user_action_stop,
                 recover=recovery_probe(service, actor, todo_id=tid),
                 quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
                 decision_builder=partial(decision_for, tid), controller=service.controller, index=index,
@@ -1273,7 +1256,7 @@ def advance_idle_session(
 
         operation = _next_advancement(
             service.store, actor, base=choice_operation(choices), todo_ids=set(choices),
-            decision_for=decision_for, on_wait=retained_wait, on_user_action_stop=mark_user_action_stop,
+            decision_for=decision_for, on_wait=retained_wait,
             recover=recovery_probe(service, actor, choices=choices),
             quota_recover=quota_recovery_probe(service, actor, choices=choices),
             on_retained=retain, controller=service.controller, choices=choices, index=index,

@@ -12,7 +12,7 @@ import subprocess
 from ...agent_registry import registered_agent_ids_for_goal
 from ...repository_identity import (
     normalize_repository_identity,
-    resolve_project_identity,
+    has_git_marker,
     workspace_git_environment,
 )
 from ..todos.contract import normalize_todo_claimed_by, normalize_todo_task_repository
@@ -143,32 +143,13 @@ def _capture_local_goal_workspace(
         path, local_project_root
     ):
         return None
-    try:
-        workspace_identity = resolve_project_identity(
-            path,
-            loopx_project_id=local_goal_id,
-        )
-    except ValueError:
-        return None
-    if not workspace_identity.startswith("loopx:"):
-        return None
     return build_delivery_workspace_snapshot(
-        workspace_identity=workspace_identity,
+        workspace_identity=f"loopx:{local_goal_id.strip()}",
         identity_kind="local_goal",
         repository_source=repository_source or "goal_id_fallback",
         workspace_kind="local_goal_workspace",
         peer_independent_worktree_required=False,
     )
-
-
-def _has_git_marker(path: Path, project: Path | None) -> bool:
-    """Check the registered subtree without inheriting a containing checkout."""
-    try:
-        current = path.resolve()
-        root = project.expanduser().resolve() if project else current
-    except (OSError, RuntimeError, ValueError):
-        return True
-    return any(os.path.lexists(base / ".git") for base in (current, *current.parents) if base.is_relative_to(root))
 
 
 def capture_delivery_workspace(
@@ -189,9 +170,7 @@ def capture_delivery_workspace(
     """
 
     path = current_path or Path.cwd()
-    # Keep plain directories on the root-only probe. A Git marker or a discovered
-    # parent checkout requires a valid layout before any local fallback.
-    if local_goal_id and not _has_git_marker(path, local_project_root) and _git_worktree_root(path) is None:
+    if not has_git_marker(path):
         return _capture_local_goal_workspace(
             path, local_goal_id=local_goal_id, local_project_root=local_project_root,
             peer_independent_worktree_required=peer_independent_worktree_required,

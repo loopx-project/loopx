@@ -421,6 +421,21 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
     assert facts["lease"]["status"] == "released" and not facts["lease_active"]
     _assert_original_writeback_due(service, req, facts)
     assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    # Transport may fail before the acknowledgement. The original prepared
+    # write and the current absence proof, never the error text, authorize repair.
+    if kind == "validated_progress":
+        for code in ("request_too_large", None):
+            lost = deepcopy(turn)
+            payload = lost["response"]["native_loopx"]
+            payload.pop("error_code")
+            if code:
+                payload["error_code"] = code
+            payload["error"] = "reply unavailable"
+            assert progress._failure(lost) == payload
+            evidence = progress._settlement_facts(service, lost, payload, root)
+            assert service.admit(req, progress_settlement=evidence)["resume_progress"]
+            evidence["observed_effects"]["recorded"] = True
+            assert not service.admit(req, progress_settlement=evidence)["resume_progress"]
     for group, field, invalid in (
         ("failure", "error_code", "runtime_error"), ("failure", "status", "failed"),
         ("writeback_attempt", "status", "aborted"), ("writeback_attempt", "effect_ref", "another"),

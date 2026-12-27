@@ -916,7 +916,9 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
     stopped = "2026-01-01T00:00:00Z"
     end_ms = int(datetime.fromisoformat(stopped).timestamp() * 1000)
 
-    def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False):
+    reviews = []
+
+    def run(count, elapsed, *, nominated="todo_other", reset=False, steer=False, dependency=False):
         waits, rechecked, executions, proofs = [], [], [], {}
         lineage = {"todo_id": "todo_a", "agent_id": "review-a", "goal_id": "g1"}
         effects = dict(host_invoked=True, state_written=False, quota_spent=False, scheduler_acknowledged=False)
@@ -939,7 +941,8 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
                 inspection=dict(schema_version="loopx_turn_journal_inspection_v1", journal_consistent=True,
                                 replay_legal=True, journal_status="stopped", turn_key_matches=True, goal_matches=True,
                                 owner_matches=True, recorded_effects=effects),
-                incomplete_result=not reset or i == count - 1, delivered_live_steer=steer and i == count - 1,
+                incomplete_result=not dependency and (not reset or i == count - 1),
+                delivered_live_steer=steer and i == count - 1,
                 stop=stopped, observed_at_ms=end_ms + elapsed,
             )
         turns = {
@@ -975,11 +978,16 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
             rechecked.append(tid)
             return {"selected_todo": {"todo_id": tid}, "rechecked": True}
 
+        def observe(ro, window):
+            waits.append((ro, (window or {}).get("next_eligible_at_ms")))
+            if (window or {}).get("review_if_idle"):
+                reviews.append(count)
+
         op = continuation._next_advancement(
             store, actor, base="advancement." + "a" * 40, todo_ids={"todo_a"},
             controller=SimpleNamespace(),
             decision_for=dec_for,
-            on_wait=lambda ro, dl: waits.append((ro, dl)),
+            on_wait=observe,
             wake_decision={"selected_todo": {"todo_id": nominated}},
             index=SimpleNamespace(
                 attempt_count=count,
@@ -1002,6 +1010,16 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
         assert run(5, 3_600_000, nominated=nomination) == (None, [], [(False, None)])
     assert run(5, 0, reset=True)[1] == ["todo_a"]
     assert run(5, 0, steer=True, nominated="todo_a")[0].endswith(".progress.5")
+    assert not reviews
+
+    # Genuine waits yield to other work or a Goal review. Even a very
+    # long run of unchanged waits must retain a bounded path back.
+    assert run(1, 0, dependency=True, nominated="todo_a")[0].endswith(".progress.1")
+    for count, delay in [(2, 120_000), (3, 240_000), (8, 3_600_000)]:
+        assert run(count, delay - 1, dependency=True, nominated="todo_a") == (None, [], [(False, end_ms + delay)])
+        assert run(count, delay, dependency=True, nominated="todo_a")[0].endswith(f".progress.{count}")
+    assert run(3, 0, dependency=True, steer=True, nominated="todo_a")[0].endswith(".progress.3")
+    assert reviews == [2, 3, 8]
 
 
 def test_quota_recovery_distinguishes_partial_observation_from_uncertain_effects():

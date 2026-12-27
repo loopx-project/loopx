@@ -45,8 +45,8 @@ from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
-# Local options and plugins can silently deselect tests in both preflight and shards.
-_PYTEST_SELECTION_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
+# Local options can deselect tests or strip assertions from imported helpers.
+_PYTEST_EXCLUDED_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONOPTIMIZE")
 _MAX_DEFAULT_SHARDS = 12
 _MAX_DARWIN_DEFAULT_SHARDS = 8
 _MAX_SHARD_TEMP_BASE_DIR_LEN = 32
@@ -350,8 +350,7 @@ def _isolated_env(
     root: Path,
     *,
     repo_root: Path,
-    python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
 ) -> dict[str, str]:
     home = root / "home"
     tmp = root / "tmp"
@@ -377,15 +376,12 @@ def _isolated_env(
         key: value
         for key, value in os.environ.items()
         if key != "PYTHONHOME"
-        and key not in _PYTEST_SELECTION_ENV
+        and key not in _PYTEST_EXCLUDED_ENV
         and not key.startswith(_STRIPPED_ENV_PREFIXES)
     }
-    path_parts = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
-    if env.get("PATH"):
-        path_parts.append(env["PATH"])
     env.update(
         {
-            "PATH": os.pathsep.join(path_parts),
+            "PATH": tool_path,
             "PYTHONPATH": str(repo_root),
             "HOME": str(home),
             "USERPROFILE": str(home),
@@ -474,20 +470,25 @@ def _split_inputs(
 
 def shard_selection_fingerprint(
     *,
+    python_bin: Path,
+    tool_path: str,
     shards: int,
     split_algorithm: str | None,
     seed: bytes | None,
     extra_pytest_args: Sequence[str],
 ) -> str:
-    """Bind resume to the algorithm and bytes actually supplied to every worker."""
+    """Bind resume to the worker command, search path and frozen partition inputs."""
     return _canonical_sha256(
         {
+            # Keep the launch path: different virtualenvs can symlink the same interpreter.
+            "python": str(python_bin),
+            "path": tool_path,
             "shards": shards,
             "split_algorithm": split_algorithm,
             "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
             "extra_pytest_args": list(extra_pytest_args),
-            # Earlier shards could have run with unrecorded operator filters.
-            "excluded_pytest_env": _PYTEST_SELECTION_ENV,
+            # Invalidate shards run before the current isolation rules.
+            "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
             "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
         }
     )
@@ -602,17 +603,14 @@ def _ensure_chat_bundle(
     repo_root: Path,
     python_bin: Path,
     allow_build: bool,
-    extra_bin_dirs: Sequence[Path] = (),
+    tool_path: str,
 ) -> None:
     """Check source assets before the wave. Only explicit repair may install dependencies."""
     script_path = repo_root / "scripts" / "chat_bundle.py"
     if not script_path.is_file():
         raise RuntimeError(f"chat bundle script not found: {script_path}")
     env = dict(os.environ)
-    prefix_bins = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
-    if env.get("PATH"):
-        prefix_bins.append(env["PATH"])
-    env["PATH"] = os.pathsep.join(prefix_bins)
+    env["PATH"] = tool_path
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -679,7 +677,7 @@ def run_preflight(
     repo_root: Path,
     output_dir: Path,
     python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
     git_ref: str,
     runtime_stopper: Any,
     keep_failed_namespaces: bool = True,
@@ -702,7 +700,7 @@ def run_preflight(
         return receipt
     with _PytestNamespace("lxq-preflight-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
-        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         cmd = attempt.command(python_bin)
         cmd.extend(["--junitxml=" + str(root / "report.xml"), *selected])
         start = time.perf_counter()
@@ -735,7 +733,7 @@ def _run_shard(
     repo_root: Path,
     output_dir: Path,
     python_bin: Path,
-    extra_bin_dirs: Sequence[Path],
+    tool_path: str,
     source: Mapping[str, Any],
     selection_fingerprint: str,
     split_algorithm: str | None,
@@ -772,7 +770,7 @@ def _run_shard(
     xml_path.unlink(missing_ok=True)
     with _PytestNamespace(f"lxq-{group}-", keep_failed=keep_failed_namespaces) as attempt:
         root = attempt.root
-        env = _isolated_env(root, repo_root=repo_root, python_bin=python_bin, extra_bin_dirs=extra_bin_dirs)
+        env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
         cmd = attempt.command(python_bin)
         if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
@@ -973,7 +971,11 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     shards, workers = _pytest_layout(args.shards, args.max_workers)
     repo_root = args.repo_root.expanduser().resolve()
     python_bin = Path(os.path.abspath(os.fspath(args.python.expanduser())))
-    extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
+    # Freeze the same search order for Chat, preflight and every pytest worker.
+    bins = [str(python_bin.parent), *(str(path.expanduser().resolve()) for path in args.extra_bin_dir)]
+    if inherited := os.environ.get("PATH"):
+        bins.append(inherited)
+    tool_path = os.pathsep.join(bins)
 
     source = _require_clean_source(repo_root)
     if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
@@ -981,7 +983,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             allow_build=args.ensure_chat_bundle,
             repo_root=repo_root,
             python_bin=python_bin,
-            extra_bin_dirs=extra_bins,
+            tool_path=tool_path,
         )
         post_bundle_source = _require_clean_source(repo_root)
         if post_bundle_source != source:
@@ -1039,7 +1041,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             repo_root=repo_root,
             output_dir=output_dir,
             python_bin=python_bin,
-            extra_bin_dirs=extra_bins,
+            tool_path=tool_path,
             git_ref=args.preflight_since,
             keep_failed_namespaces=not args.no_keep_failed_namespaces,
             runtime_stopper=stopper,
@@ -1059,6 +1061,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
             store_durations=store_durations,
         )
     selection_fp = shard_selection_fingerprint(
+        python_bin=python_bin,
+        tool_path=tool_path,
         shards=shards,
         split_algorithm=split_algorithm,
         seed=seed,
@@ -1073,7 +1077,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
                 repo_root=repo_root,
                 output_dir=output_dir,
                 python_bin=python_bin,
-                extra_bin_dirs=extra_bins,
+                tool_path=tool_path,
                 source=source,
                 selection_fingerprint=selection_fp,
                 split_algorithm=split_algorithm,
