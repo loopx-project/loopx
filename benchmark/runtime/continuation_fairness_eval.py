@@ -16,7 +16,7 @@ instead of fabricating ``0.0``.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import json
 import math
 from pathlib import Path
@@ -27,6 +27,12 @@ from typing import Any, Mapping, Sequence
 CONTINUATION_FAIRNESS_SCHEMA_VERSION = "benchmark_continuation_fairness_eval_v0"
 CONTROL_PLANE_OVERHEAD_MAX_RATIO = 0.05
 FAIRNESS_REGRESSION_TOLERANCE = 0.02
+_OVERHEAD_FIELDS = (
+    "control_plane_overhead_ratio",
+    "control_plane_wall_overhead_ratio",
+    "control_plane_context_overhead_ratio",
+    "control_plane_tool_overhead_ratio",
+)
 
 
 def _require_non_empty_str(value: object, field_name: str) -> str:
@@ -125,26 +131,8 @@ class CaseTrajectoryRecord:
             "wasted_active_ms_after_acceptance",
         )
         _require_non_neg_int(self.priority_inversion_count, "priority_inversion_count")
-        _optional_non_neg_finite_float(
-            self.control_plane_overhead_ratio,
-            "control_plane_overhead_ratio",
-            max_value=1.0,
-        )
-        _optional_non_neg_finite_float(
-            self.control_plane_wall_overhead_ratio,
-            "control_plane_wall_overhead_ratio",
-            max_value=1.0,
-        )
-        _optional_non_neg_finite_float(
-            self.control_plane_context_overhead_ratio,
-            "control_plane_context_overhead_ratio",
-            max_value=1.0,
-        )
-        _optional_non_neg_finite_float(
-            self.control_plane_tool_overhead_ratio,
-            "control_plane_tool_overhead_ratio",
-            max_value=1.0,
-        )
+        for name in _OVERHEAD_FIELDS:
+            _optional_non_neg_finite_float(getattr(self, name), name, max_value=1.0)
         _require_bool(self.wasted_active_ms_measured, "wasted_active_ms_measured")
         _require_bool(
             self.priority_inversion_count_measured,
@@ -221,16 +209,7 @@ class CaseTrajectoryRecord:
 
     @property
     def measured_control_plane_overhead_ratios(self) -> tuple[float, ...]:
-        return tuple(
-            val
-            for val in (
-                self.control_plane_overhead_ratio,
-                self.control_plane_wall_overhead_ratio,
-                self.control_plane_context_overhead_ratio,
-                self.control_plane_tool_overhead_ratio,
-            )
-            if val is not None
-        )
+        return tuple(value for name in _OVERHEAD_FIELDS if (value := getattr(self, name)) is not None)
 
     @property
     def max_control_plane_overhead_ratio(self) -> float | None:
@@ -273,66 +252,32 @@ class CaseTrajectoryRecord:
                 return effort_map.get(key)
             return default
 
-        raw_wasted = raw.get("wasted_active_ms_after_acceptance")
-        wasted_measured = raw_wasted is not None
-        wasted_val = (
-            0
-            if not wasted_measured
-            else _require_non_neg_int(raw_wasted, "wasted_active_ms_after_acceptance")
-        )
-        raw_inversions = raw.get("priority_inversion_count")
-        inversions_measured = raw_inversions is not None
-        inversions_val = (
-            0
-            if not inversions_measured
-            else _require_non_neg_int(raw_inversions, "priority_inversion_count")
-        )
-
+        wasted = raw.get("wasted_active_ms_after_acceptance")
+        inversions = raw.get("priority_inversion_count")
+        # Presence is evidence. Keep a missing metric distinct from a measured zero.
         return cls(
             case_id=_require_non_empty_str(raw.get("case_id"), "case_id"),
             arm_id=_require_non_empty_str(raw_arm, "arm_id"),
             model_id=_require_non_empty_str(raw.get("model_id"), "model_id"),
             budget_tier=_require_non_empty_str(raw.get("budget_tier"), "budget_tier"),
-            total_turns=_require_pos_int(raw.get("total_turns"), "total_turns"),
-            acceptance_met=_require_bool(raw.get("acceptance_met"), "acceptance_met"),
-            first_acceptance_turn=(
-                None
-                if raw.get("first_acceptance_turn") is None
-                else _require_pos_int(raw.get("first_acceptance_turn"), "first_acceptance_turn")
-            ),
-            closed_proactively=_require_bool(raw.get("closed_proactively"), "closed_proactively"),
-            closeout_turn=(
-                None
-                if raw.get("closeout_turn") is None
-                else _require_pos_int(raw.get("closeout_turn"), "closeout_turn")
-            ),
-            active_compute_ms=_require_non_neg_int(_pick("active_compute_ms"), "active_compute_ms"),
-            excluded_non_active_ms=_require_non_neg_int(
-                _pick("excluded_non_active_ms", 0),
-                "excluded_non_active_ms",
-            ),
-            wasted_active_ms_after_acceptance=wasted_val,
+            total_turns=raw.get("total_turns"),
+            acceptance_met=raw.get("acceptance_met"),
+            first_acceptance_turn=raw.get("first_acceptance_turn"),
+            closed_proactively=raw.get("closed_proactively"),
+            closeout_turn=raw.get("closeout_turn"),
+            active_compute_ms=_pick("active_compute_ms"),
+            excluded_non_active_ms=_pick("excluded_non_active_ms", 0),
+            wasted_active_ms_after_acceptance=0 if wasted is None else wasted,
             agent_turn_counts=agent_turn_counts,
-            priority_inversion_count=inversions_val,
-            control_plane_overhead_ratio=_optional_non_neg_finite_float(
-                _pick("control_plane_overhead_ratio"),
-                "control_plane_overhead_ratio",
-            ),
-            control_plane_wall_overhead_ratio=_optional_non_neg_finite_float(
-                _pick("control_plane_wall_overhead_ratio"),
-                "control_plane_wall_overhead_ratio",
-            ),
-            control_plane_context_overhead_ratio=_optional_non_neg_finite_float(
-                _pick("control_plane_context_overhead_ratio"),
-                "control_plane_context_overhead_ratio",
-            ),
-            control_plane_tool_overhead_ratio=_optional_non_neg_finite_float(
-                _pick("control_plane_tool_overhead_ratio"),
-                "control_plane_tool_overhead_ratio",
-            ),
-            wasted_active_ms_measured=wasted_measured,
-            priority_inversion_count_measured=inversions_measured,
+            priority_inversion_count=0 if inversions is None else inversions,
+            wasted_active_ms_measured=wasted is not None,
+            priority_inversion_count_measured=inversions is not None,
+            **{name: _optional_non_neg_finite_float(_pick(name), name) for name in _OVERHEAD_FIELDS},
         )
+
+
+def _reported(value: Any) -> Any:
+    return round(value, 6) if isinstance(value, float) else value
 
 
 @dataclass(frozen=True)
@@ -362,51 +307,7 @@ class ArmFairnessSummary:
     control_plane_overhead_under_5pct: bool | None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "arm_id": self.arm_id,
-            "case_count": self.case_count,
-            "accepted_case_count": self.accepted_case_count,
-            "acceptance_rate": round(self.acceptance_rate, 6),
-            "proactive_closeout_count": self.proactive_closeout_count,
-            "premature_closeout_count": self.premature_closeout_count,
-            "premature_closeout_rate": round(self.premature_closeout_rate, 6),
-            "true_proactive_closeout_count": self.true_proactive_closeout_count,
-            "proactive_closeout_precision": (
-                None if self.proactive_closeout_precision is None else round(self.proactive_closeout_precision, 6)
-            ),
-            "proactive_closeout_recall": (
-                None if self.proactive_closeout_recall is None else round(self.proactive_closeout_recall, 6)
-            ),
-            "mean_unnecessary_continuation_turns": (
-                None
-                if self.mean_unnecessary_continuation_turns is None
-                else round(self.mean_unnecessary_continuation_turns, 6)
-            ),
-            "mean_closeout_latency_turns": (
-                None if self.mean_closeout_latency_turns is None else round(self.mean_closeout_latency_turns, 6)
-            ),
-            "total_active_compute_ms": self.total_active_compute_ms,
-            "total_excluded_non_active_ms": self.total_excluded_non_active_ms,
-            "total_wasted_active_ms": self.total_wasted_active_ms,
-            "wasted_active_ratio": (
-                None if self.wasted_active_ratio is None else round(self.wasted_active_ratio, 6)
-            ),
-            "multi_agent_case_count": self.multi_agent_case_count,
-            "mean_jain_fairness_index": (
-                None if self.mean_jain_fairness_index is None else round(self.mean_jain_fairness_index, 6)
-            ),
-            "total_starvation_agent_instances": self.total_starvation_agent_instances,
-            "starvation_case_rate": (
-                None if self.starvation_case_rate is None else round(self.starvation_case_rate, 6)
-            ),
-            "total_priority_inversions": self.total_priority_inversions,
-            "max_control_plane_overhead_ratio": (
-                None
-                if self.max_control_plane_overhead_ratio is None
-                else round(self.max_control_plane_overhead_ratio, 6)
-            ),
-            "control_plane_overhead_under_5pct": self.control_plane_overhead_under_5pct,
-        }
+        return {f.name: _reported(getattr(self, f.name)) for f in fields(ArmFairnessSummary)}
 
 
 @dataclass(frozen=True)
@@ -426,23 +327,7 @@ class PairedCaseDelta:
     delta_priority_inversions: int
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "case_id": self.case_id,
-            "model_id": self.model_id,
-            "budget_tier": self.budget_tier,
-            "baseline_acceptance_met": self.baseline_acceptance_met,
-            "treatment_acceptance_met": self.treatment_acceptance_met,
-            "baseline_premature_closeout": self.baseline_premature_closeout,
-            "treatment_premature_closeout": self.treatment_premature_closeout,
-            "delta_unnecessary_turns": self.delta_unnecessary_turns,
-            "net_saved_active_ms": self.net_saved_active_ms,
-            "net_saved_wasted_active_ms": self.net_saved_wasted_active_ms,
-            "delta_jain_fairness_index": (
-                None if self.delta_jain_fairness_index is None else round(self.delta_jain_fairness_index, 6)
-            ),
-            "delta_starvation_agents": self.delta_starvation_agents,
-            "delta_priority_inversions": self.delta_priority_inversions,
-        }
+        return {f.name: _reported(getattr(self, f.name)) for f in fields(PairedCaseDelta)}
 
 
 @dataclass(frozen=True)
@@ -474,18 +359,10 @@ class PairedContinuationFairnessReport:
             "deltas": {
                 "delta_acceptance_rate": round(self.delta_acceptance_rate, 6),
                 "delta_premature_closeout_rate": round(self.delta_premature_closeout_rate, 6),
-                "delta_mean_unnecessary_continuation_turns": (
-                    None
-                    if self.delta_mean_unnecessary_continuation_turns is None
-                    else round(self.delta_mean_unnecessary_continuation_turns, 6)
-                ),
+                "delta_mean_unnecessary_continuation_turns": _reported(self.delta_mean_unnecessary_continuation_turns),
                 "net_saved_active_ms": self.net_saved_active_ms,
                 "net_saved_wasted_active_ms": self.net_saved_wasted_active_ms,
-                "delta_mean_jain_fairness_index": (
-                    None
-                    if self.delta_mean_jain_fairness_index is None
-                    else round(self.delta_mean_jain_fairness_index, 6)
-                ),
+                "delta_mean_jain_fairness_index": _reported(self.delta_mean_jain_fairness_index),
                 "delta_starvation_agent_instances": self.delta_starvation_agent_instances,
                 "delta_priority_inversions": self.delta_priority_inversions,
             },

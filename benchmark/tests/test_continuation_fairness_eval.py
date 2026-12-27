@@ -252,6 +252,17 @@ def test_jain_fairness_index_and_single_agent_unmeasured_preservation() -> None:
     assert report.baseline.control_plane_overhead_under_5pct is None
 
 
+def _run_cli(baseline: Path, treatment: Path, *options: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable, "-m", "benchmark.runtime.continuation_fairness_eval",
+            "--baseline", str(baseline), "--treatment", str(treatment),
+            *options, "--fail-on-regression",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+
+
 def test_cli_json_markdown_and_fail_on_regression_exit_code(tmp_path: Path) -> None:
     base_json = tmp_path / "baseline.json"
     treat_json = tmp_path / "treatment.json"
@@ -299,43 +310,13 @@ def test_cli_json_markdown_and_fail_on_regression_exit_code(tmp_path: Path) -> N
     treat_json.write_text(json.dumps({"arm_id": "treatment", "cases": [good_treat]}), encoding="utf-8")
     reg_json.write_text(json.dumps({"arm_id": "treatment", "cases": [bad_treat]}), encoding="utf-8")
 
-    ok_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "benchmark.runtime.continuation_fairness_eval",
-            "--baseline",
-            str(base_json),
-            "--treatment",
-            str(treat_json),
-            "--fail-on-regression",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    ok_proc = _run_cli(base_json, treat_json)
     assert ok_proc.returncode == 0, ok_proc.stderr
     parsed = json.loads(ok_proc.stdout)
     assert parsed["verdict"] == "improved"
     assert str(tmp_path) not in ok_proc.stdout
 
-    reg_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "benchmark.runtime.continuation_fairness_eval",
-            "--baseline",
-            str(base_json),
-            "--treatment",
-            str(reg_json),
-            "--format",
-            "markdown",
-            "--fail-on-regression",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    reg_proc = _run_cli(base_json, reg_json, "--format", "markdown")
     assert reg_proc.returncode == 2
     assert "premature_closeout_regressed" in reg_proc.stdout
     assert str(tmp_path) not in reg_proc.stdout
@@ -540,35 +521,18 @@ def test_omitted_treatment_wasted_active_ms_cannot_claim_savings(tmp_path: Path)
         encoding="utf-8",
     )
 
-    def _run(treat_p: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "benchmark.runtime.continuation_fairness_eval",
-                "--baseline",
-                str(base_path),
-                "--treatment",
-                str(treat_p),
-                "--fail-on-regression",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
     # 1. 400 vs 400 -> neutral (exit 0).
-    p_same = _run(same_path)
+    p_same = _run_cli(base_path, same_path)
     assert p_same.returncode == 0, p_same.stderr
     assert json.loads(p_same.stdout)["verdict"] == "neutral"
 
     # 2. 400 vs omitted -> fail closed (non-zero exit, never credits wasted_active_compute_saved).
-    p_miss = _run(missing_path)
+    p_miss = _run_cli(base_path, missing_path)
     assert p_miss.returncode != 0
     assert "wasted_active_ms_after_acceptance measurement mismatch" in p_miss.stderr
 
     # 3. 400 vs explicit 0 -> improved with wasted_active_compute_saved (exit 0).
-    p_zero = _run(zero_path)
+    p_zero = _run_cli(base_path, zero_path)
     assert p_zero.returncode == 0, p_zero.stderr
     parsed_zero = json.loads(p_zero.stdout)
     assert parsed_zero["verdict"] == "improved"
@@ -603,40 +567,23 @@ def test_omitted_priority_inversion_count_cannot_claim_improvement_or_regression
     treat_omit.write_text(json.dumps({"arm_id": "treatment", "cases": [dict(common)]}), encoding="utf-8")
     treat_0.write_text(json.dumps({"arm_id": "treatment", "cases": [{**common, "priority_inversion_count": 0}]}), encoding="utf-8")
 
-    def _run(bp: Path, tp: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "benchmark.runtime.continuation_fairness_eval",
-                "--baseline",
-                str(bp),
-                "--treatment",
-                str(tp),
-                "--fail-on-regression",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
     # 1. 2 vs 2 -> neutral (exit 0).
-    p_same = _run(base_2, treat_2)
+    p_same = _run_cli(base_2, treat_2)
     assert p_same.returncode == 0, p_same.stderr
     assert json.loads(p_same.stdout)["verdict"] == "neutral"
 
     # 2. 2 vs omitted treatment -> fail closed (never claims priority_inversions_reduced).
-    p_omit_treat = _run(base_2, treat_omit)
+    p_omit_treat = _run_cli(base_2, treat_omit)
     assert p_omit_treat.returncode != 0
     assert "priority_inversion_count measurement mismatch" in p_omit_treat.stderr
 
     # 3. omitted baseline vs 2 -> fail closed (never falsely reports regression / exit 2 from regression).
-    p_omit_base = _run(base_omit, treat_2)
+    p_omit_base = _run_cli(base_omit, treat_2)
     assert p_omit_base.returncode != 0
     assert "priority_inversion_count measurement mismatch" in p_omit_base.stderr
 
     # 4. 2 vs explicit 0 -> improved with priority_inversions_reduced (exit 0).
-    p_zero = _run(base_2, treat_0)
+    p_zero = _run_cli(base_2, treat_0)
     assert p_zero.returncode == 0, p_zero.stderr
     parsed_zero = json.loads(p_zero.stdout)
     assert parsed_zero["verdict"] == "improved"
