@@ -1190,6 +1190,9 @@ export async function sendManagedInstruction(
     }),
   });
   const result: unknown = await response.json();
+  if (!response.ok && object(result) && result.error_code === 'runtime_response_ambiguous') {
+    throw new Error(t('loopx.original.receiptTimeout'));
+  }
   if (!response.ok || !object(result) || result.ok !== true || result.session_id !== target.sessionId
       || result.client_turn_id !== 'managed.input.' + operationId || typeof result.turn_id !== 'string'
       || !result.turn_id || typeof result.status !== 'string') {

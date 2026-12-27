@@ -164,6 +164,7 @@ export interface OriginalConversationComposerProps {
   active?: boolean;
   permissionControl?: React.ReactNode;
   handoffPending?: boolean;
+  onSendLocked?: (locked: boolean) => void;
   /** Occasional managed controls, rendered inside the + menu. */
   toolsMenu?: ReactNode | ((close: () => void) => ReactNode);
   /** Quick stop button supplied by the managed header logic. */
@@ -224,6 +225,14 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   const [menuOpen, setMenuOpen] = useState(false);
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
+  const savedAttempt = useRef(retry);
+  savedAttempt.current = retry;
+  const sendLocked = busy || !!retry;
+  useLayoutEffect(() => {
+    if (!sendLocked) return;
+    props.onSendLocked?.(true);
+    return () => props.onSendLocked?.(false);
+  }, [props.onSendLocked, sendLocked]);
   const [images, setImages] = useState<DraftChatImage[]>([]);
   const imagesRef = useRef<DraftChatImage[]>([]);
   imagesRef.current = images;
@@ -440,7 +449,15 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         setDraft(saved.message);
       }
     } catch { setStorageFailed(true); }
-    return () => controller.current?.abort();
+    return () => {
+      // External permission changes can retain this editor across storage keys.
+      controller.current?.abort();
+      controller.current = null;
+      setBusy(false);
+      setError(null);
+      // Never turn a saved attempt into a new operation on another binding.
+      if (savedAttempt.current) setDraft('');
+    };
   }, [storageKey]);
 
   useEffect(() => {
@@ -671,8 +688,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         setError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'));
       }
     } finally {
-      controller.current = null;
-      if (!action.signal.aborted) setBusy(false);
+      if (controller.current === action) {
+        controller.current = null;
+        setBusy(false);
+      }
     }
   }
 

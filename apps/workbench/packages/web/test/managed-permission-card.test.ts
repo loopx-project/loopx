@@ -124,7 +124,7 @@ test('OriginalConversations keeps the composer draft across shield permission ch
   assert.ok(shieldStart >= 0, 'ManagedPermissionShield is mounted');
   const shield = source.slice(shieldStart, shieldStart + 700);
   assert.match(source, /const controlBusy = handoffPending \|\|/);
-  assert.match(shield, /blocked=\{controlBusy \|\| refreshError\}/,
+  assert.match(shield, /blocked=\{sendLocked \|\| controlBusy \|\| refreshError\}/,
     'handoffPending must block the permission shield');
   assert.match(shield, /handedOff\.current = row;/,
     'shield onRead must mark the route retained so the composer draft/images/notes survive');

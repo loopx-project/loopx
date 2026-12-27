@@ -387,3 +387,33 @@ test('lost acceptance receipt releases the composer and retries one frozen opera
   assert.equal(onTurnStarted.mock.calls.length, 1);
   assert.equal(sessionStorage.getItem(retryStorageKey), null);
 });
+
+test('a binding change releases the old pending request without reissuing its draft', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const locks: boolean[] = [];
+  const onSendLocked = (locked: boolean) => locks.push(locked);
+  let signal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({ ok: true, adapters: [] });
+    signal = init.signal!;
+    return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+  });
+  const render = (requiredMode: 'workspace_write' | 'unrestricted_explicit') =>
+    React.createElement(OriginalConversationComposer, {
+      target: { ...retryTarget, requiredMode }, onHistory() {}, onSendLocked,
+    });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render('workspace_write')); });
+  ctx.after(() => act(() => ui.unmount()));
+  await act(async () => { ui.root.findByType('textarea').props.onChange({ target: { value: 'Pending' } }); });
+  await act(async () => { ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await flushTicks(); });
+  assert.equal(locks.at(-1), true);
+  await act(async () => { ui.update(render('unrestricted_explicit')); await flushTicks(); });
+  assert.equal(signal?.aborted, true);
+  assert.equal(locks.at(-1), false);
+  assert.equal(ui.root.findByType('textarea').props.value, '');
+  assert.equal(ui.root.findByType('textarea').props.disabled, false);
+  assert.equal(JSON.parse(sessionStorage.getItem(retryStorageKey)!).message, 'Pending');
+});

@@ -667,6 +667,7 @@ function AgentConversations({
   selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [sendLocked, setSendLocked] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
   useEffect(() => {
     if (!receipt) return;
@@ -1722,7 +1723,7 @@ function AgentConversations({
   const executorHandoff = useManagedExecutorHandoff({
     source: !activeTurn && active && token && currentRoute ? currentRoute : null,
     token: token ?? '',
-    blocked: controlBusy || refreshError,
+    blocked: sendLocked || controlBusy || refreshError,
     onPending: setHandoffPending,
     continuation: <>
       <span>{t(control?.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
@@ -1987,7 +1988,7 @@ function AgentConversations({
         steering={view.steering}
         modelHandoff={canManage && active && token && currentRoute?.executorId ? {
           running: Boolean(activeTurn),
-          blocked: controlBusy || refreshError,
+          blocked: sendLocked || controlBusy || refreshError,
           onPending: setHandoffPending,
           onConflict: () => manualRefreshRef.current?.(),
           onRead: row => {
@@ -2000,10 +2001,11 @@ function AgentConversations({
           },
         } : undefined}
         handoffPending={handoffPending}
+        onSendLocked={setSendLocked}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}
-            blocked={controlBusy || refreshError}
+            blocked={sendLocked || controlBusy || refreshError}
             onRead={row => {
               // Mark this route retained so the polling effect keeps the mounted composer
               // (unsent draft, images and selection notes) instead of reloading to a blank canvas.
