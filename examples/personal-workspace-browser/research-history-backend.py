@@ -214,7 +214,7 @@ def main():
         server.assets_dir = args.assets_dir or default_chat_assets_dir()
         # Native empty stores keep ordinary read-only workspace hydration real.
         # No captured execution state or machine runtime is admitted here.
-        server.chat_store = ChatSessionStore(runtime)
+        server.chat_store = ChatSessionStore(runtime, startup_maintenance=False)
         server.action_store = ChatActionStore(runtime / "chat/actions")
         unavailable = str(root / "no-execution-binary")
         server.runtime_controller = ChatRuntimeController(store=server.chat_store, registry_path=registry,

@@ -74,7 +74,8 @@ def main():
         server.registry_path = registry
         server.assets_dir = Path(os.environ["LOOPX_MATERIAL_ASSETS"]) if os.environ.get("LOOPX_MATERIAL_ASSETS") else default_chat_assets_dir()
         server.runtime_root = runtime
-        server.chat_store = ChatSessionStore(runtime)
+        # The temporary catalog has no chat history to compact or recover.
+        server.chat_store = ChatSessionStore(runtime, startup_maintenance=False)
         server.action_store = ChatActionStore(runtime / "chat/actions")
         server.runtime_controller = ChatRuntimeController(store=server.chat_store, registry_path=registry, codex_bin="unused-synthetic-host")
         server.runtime_root_override = str(runtime)
