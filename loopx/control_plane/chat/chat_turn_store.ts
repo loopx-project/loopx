@@ -170,6 +170,36 @@ export async function historyTurns(params: JsonObject): Promise<JsonObject> {
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const ids = params.turn_ids;
   if (!Array.isArray(ids) || ids.length > 200) throwChatValueError("expected a bounded history page");
+  if (params.collaboration === true) {
+    // Preserve positional misses and receipt number tokens. Keep message bodies,
+    // executor results and launch inputs out of this projection.
+    const turns: (JsonObject | null)[] = [];
+    const numbers: SourceNumbers = new WeakMap();
+    for (let i = 0; i < ids.length; i += 4) {
+      turns.push(...await Promise.all(ids.slice(i, i + 4).map(async id => {
+        const tid = requireNonEmptyString(id, "turn_id");
+        const path = turnPath(paths, sessionId, tid);
+        const parsed = await loadTurnFromPath(path, paths);
+        if (!parsed) return null;
+        const turn = parsed.value;
+        if (turn.session_id !== sessionId || turn.turn_id !== tid) {
+          throwChatValueError("collaboration Turn identity changed");
+        }
+        let response: JsonObject | null = null;
+        if (isRecord(turn.response)) {
+          response = {};
+          for (const key of ["context_handoff_receipt", "context_handoff_receipts"]) {
+            if (Object.hasOwn(turn.response, key)) response[key] = turn.response[key];
+          }
+        }
+        const row = { turn_id: tid, status: turn.status, origin: turn.origin,
+          client_turn_id: turn.client_turn_id, response };
+        copySourceNumbersForTree(row, parsed.numbers, numbers);
+        return row;
+      })));
+    }
+    return { turns, source_number_tokens: collectOutputNumberTokens({ turns }, numbers) };
+  }
   const turns: JsonObject[] = [];
   for (const id of new Set(ids)) {
     const turnId = requireNonEmptyString(id, "turn_id");
