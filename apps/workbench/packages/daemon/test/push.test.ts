@@ -34,7 +34,7 @@ async function setup(options: { executable?: string; timeoutMs?: number; start?:
   const adapters = new Map([['claude', new ClaudeAcpAdapter([process.execPath, resolve('test/fixtures/fake-acp.mjs')])]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
   let now = start ?? Date.now();
-  const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), timeoutMs: 1000, retryMs: 1, ...pushOptions,
+  const push = new PushService(store, manager, { executable: resolve('test/fixtures/fake-lark-cli.mjs'), retryMs: 1, ...pushOptions,
     env: { ...process.env, FAKE_LARK_LOG: log, FAKE_LARK_CONFIG: config, LOOPX_WORKBENCH_TOKEN: 'secret', LOOPX_WORKBENCH_TOOLS_KEY: 'secret', LOOCHAT_TOKEN: 'secret', LOOCHAT_TOOLS_KEY: 'secret', LOOCHAT_OTHER: 'secret' }, now: () => now });
   const service = new BorrowingService(store, manager, adapters, dir, join(dir, 'tools.sock'));
   const socket = borrowingServer(service); await listenPrivate(socket, service.socket);
@@ -858,11 +858,14 @@ test('a failure the chat gives up on long after is news, and costs a newer turn 
     // A newer turn of the same thread is waiting by the time word comes that the chat could not say the old one's failure.
     h.emit('turn.started', {}, 'new'); h.emit('input.request', { inputId: 'r' }, 'new');
     assert.equal(h.sent().length, 0);
-    h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'turn.error')[0]); await wait(() => h.sent().length === 1);
+    await h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'turn.error')[0]);
+    await h.push.settle();
+    assert.equal(h.sent().length, 1);
     assert.match(h.sent()[0].input, /一轮失败 · Reminder/);
     // The newer turn's question is the push's after all: what the thread waits for was not cleared with the old turn's news.
-    h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'input.request').find(e => e.data.inputId === 'r')!);
-    await wait(() => h.sent().length === 2); await wait(async () => (await records(h)).slice(0, 2).every(record => record.result === 'sent'));
+    await h.push.coverFailed(h.store.listEventsOfType(h.thread.id, 'input.request').find(e => e.data.inputId === 'r')!);
+    await h.push.settle();
+    assert.equal(h.sent().length, 2);
     assert.match(h.sent()[1].input, /等你回答 · Reminder/);
     const all = (await records(h));
     assert.deepEqual(all.slice(0, 4).map(({ kind, result, reason }) => [kind, result, reason]), [['question', 'sent', null], ['failure', 'sent', null], ['question', 'dropped', 'covered_by_feishu_chat'], ['failure', 'dropped', 'covered_by_feishu_chat']]);
