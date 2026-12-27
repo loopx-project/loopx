@@ -107,16 +107,27 @@ export const researchDisplayLanguageScenario = {
         const context = page.context();
         // Model an appended analysis version becoming visible in the same
         // real owner's catalog after this page has already read its snapshot.
-        let newVersionVisible = false, rejectedSubmission = false;
-        await page.route(url => url.pathname === "/api/chat/research-analysis", async route => {
-          if (route.request().method() !== "GET") return route.continue();
+        const analysisUrl = url => url.origin === owner.base && url.pathname === "/api/chat/research-analysis";
+        function analysisRead(request, packId, language) {
+          const url = new URL(request.url());
+          return request.method() === "GET" && analysisUrl(url) && !url.searchParams.has("compare_pack_id")
+            && url.searchParams.get("goal_id") === owner.goal_id && url.searchParams.get("pack_id") === packId
+            && url.searchParams.get("output_language") === language;
+        }
+        let newVersionVisible = false, retryPackId;
+        await page.route(analysisUrl, async route => {
+          const request = route.request();
+          if (request.method() !== "GET") return route.continue();
+          // Only the desktop partial snapshot needs to offer a retry. All later
+          // reads, including recovery after refusal, use the real response.
+          const offerRetry = retryPackId && analysisRead(request, retryPackId, "zh");
+          if (newVersionVisible && !offerRetry) return route.continue();
+          if (offerRetry) retryPackId = undefined;
           const response = await route.fetch();
           if (!response.ok()) return route.fulfill({response});
           const value = await response.json();
-          if (!newVersionVisible) value.catalog.packs = value.catalog.packs.filter(pack => pack.title !== "部分译文");
-          // Fault-inject advertised analysis availability for the refusal
-          // case only. The real fixture HTTP owner still rejects every POST.
-          if (rejectedSubmission) value.execution_enabled = true;
+          if (offerRetry) value.execution_enabled = true;
+          else value.catalog.packs = value.catalog.packs.filter(pack => pack.title !== "部分译文");
           await route.fulfill({response, json: value});
         });
         const url = `${owner.base}/chat/?goalId=${owner.goal_id}&view=research&statusUrl=%2Fstatus.json`;
@@ -350,22 +361,18 @@ export const researchDisplayLanguageScenario = {
         async function checkAnalysisRead(packId, language, action) {
           assert.ok(packId);
           const [response] = await Promise.all([
-            page.waitForResponse(candidate => {
-              const url = new URL(candidate.url());
-              return candidate.request().method() === "GET" && url.origin === owner.base
-                && url.pathname === "/api/chat/research-analysis" && !url.searchParams.has("compare_pack_id")
-                && url.searchParams.get("goal_id") === owner.goal_id && url.searchParams.get("pack_id") === packId
-                && url.searchParams.get("output_language") === language;
-            }),
+            page.waitForResponse(candidate => analysisRead(candidate.request(), packId, language)),
             action(),
           ]);
           if (!response.ok()) throw new Error(`Analysis read failed (${language}, ${width}px): HTTP ${response.status()}`);
+          return response;
         }
-        async function selectAnalysis(label) {
+        async function selectAnalysis(label, offerRetry = false) {
           const packId = await scope.getByRole("option", {name: label, exact: true}).getAttribute("value");
-          await checkAnalysisRead(packId, "zh", () => scope.selectOption({value: packId}));
+          if (offerRetry) retryPackId = packId;
+          return checkAnalysisRead(packId, "zh", () => scope.selectOption({value: packId}));
         }
-        await selectAnalysis("部分译文");
+        const partial = await selectAnalysis("部分译文", width === 1440);
         await history.locator(".research-display-language > span").filter({hasText: /译文 \d+ \/ \d+/}).waitFor();
         assert.match(await history.locator(".research-route-caption").first().innerText(), /Does V18/, "Missing/invalid title remains original");
         await allRecords.locator(":scope > summary").click();
@@ -385,10 +392,27 @@ export const researchDisplayLanguageScenario = {
         if (width === 1440) {
           const before = await readFixture();
           assert.equal(before.mutation_attempts, 0, "Reading, language and original toggles never execute");
-          rejectedSubmission = true;
-          await history.getByRole("button", {name: "刷新记录", exact: true}).click();
+          const {pack} = await partial.json();
+          assert.ok(pack.analysis_key);
+          assert.equal(pack.pack_id, await scope.inputValue());
           await history.locator(".research-analysis-entry-actions > button").click();
-          await history.getByRole("button", {name: "重新分析并补全译文", exact: true}).click();
+          const recovery = await checkAnalysisRead(pack.pack_id, "zh", async () => {
+            // A generic error alert also appears for server failures and wrong requests.
+            const [refusal] = await Promise.all([
+              page.waitForResponse(response => response.request().method() === "POST" && analysisUrl(new URL(response.url()))),
+              history.getByRole("button", {name: "重新分析并补全译文", exact: true}).click(),
+            ]);
+            assert.equal(refusal.status(), 405, "The read-only owner must refuse the retry");
+            const request = refusal.request().postDataJSON();
+            assert.equal(request.goal_id, owner.goal_id);
+            assert.equal(request.pack_id, pack.pack_id);
+            assert.equal(request.analysis_key, pack.analysis_key);
+            assert.equal(request.output_language, "zh");
+            assert.equal(request.retry, true);
+          });
+          const saved = await recovery.json();
+          assert.notEqual(saved.execution_enabled, true);
+          assert.equal(saved.pack.analysis_key, pack.analysis_key);
           await history.getByRole("alert").filter({hasText: "分析请求未完成，已保存结果保留。"}).waitFor();
           assert.match(await history.locator(".research-display-language").innerText(), /译文 \d+ \/ \d+/);
           await history.getByRole("button", {name: "关闭分析", exact: true}).click();
