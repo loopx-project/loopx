@@ -88,10 +88,8 @@ def quota_cooldown_due_ms(turn: Mapping[str, Any], *, quota_attempt: int = 1) ->
 
 
 def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
-    return (
-        execution.get("result_kind") in ("validation_failed", "writeback_failed")
-        or (execution.get("result_kind") == "host_failure" and _is_quota_exhausted_native(execution))
-    )
+    # Supply evidence only. The Turn controller decides whether a new review is due.
+    return execution.get("result_kind") in ("validation_failed", "writeback_failed", "host_failure")
 
 
 def _executor_handoffs(
