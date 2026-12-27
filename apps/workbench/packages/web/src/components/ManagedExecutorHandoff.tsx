@@ -193,7 +193,7 @@ function ManagedPermissionPopover({ source, token, blocked, running, onPending, 
     if (review && !changed && idle && revision === null) setReview({ ...review, revision: source.updatedAt });
   }, [review, changed, idle, revision, source.updatedAt]);
 
-  const locked = failed || changed || blocked || !review || (!active && !idle);
+  const locked = failed || changed || blocked || (!active && !idle);
   const canSave = !locked && idle && !!revision;
   const save = (next: PermissionMode, close: () => void) => {
     if (!canSave) return;
@@ -233,7 +233,7 @@ function ManagedPermissionPopover({ source, token, blocked, running, onPending, 
           checked={option === (changed ? mode : draft ?? mode)}
           disabled={locked}
           onSelect={next => {
-            if (locked) return;
+            if (locked || !review) return;
             if (active || draft) setReview({ opened, revision, draft: next === mode ? undefined : next });
             else save(next, close);
           }}
