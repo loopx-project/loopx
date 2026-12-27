@@ -295,3 +295,70 @@ def test_public_cli_owner_save_restart_cross_goal_and_clear(tmp_path, capsys, mo
     saved = json.loads(registry.read_text())["goals"][0]["control_plane"]["pull_request_review"]
     assert saved["owner_logins"] == []
     assert saved["agent_orders"] == {"a": "forward", "b": "reverse"}
+
+
+def test_pr_review_packet_projects_goal_agent_profile_role_and_agy_thread_binding(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(tmp_path / "runtime"),
+                "goals": [
+                    {
+                        "id": "maint",
+                        "repo": str(tmp_path),
+                        "coordination": {
+                            "registered_agents": ["review-a", "review-b"],
+                            "agent_profiles": {
+                                "review-a": {
+                                    "schema_version": "agent_profile_v1",
+                                    "agent_id": "review-a",
+                                    "profile_role": "gemini-fast-lane-reviewer-and-router",
+                                },
+                                "review-b": {
+                                    "schema_version": "agent_profile_v1",
+                                    "agent_id": "review-b",
+                                    "profile_role": "gpt-red-line-and-post-merge-sweeper",
+                                },
+                            },
+                            "thread_agent_bindings": [
+                                {
+                                    "host_surface": "agy",
+                                    "thread_id": "agy-conv-1",
+                                    "agent_id": "review-a",
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+    )
+    fixture = tmp_path / "prs.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "repository": "owner/repo",
+                "reviewer_login": "reviewer",
+                "pull_requests": _queue()[:2],
+            }
+        )
+    )
+    common = ["--registry", str(registry), "--runtime-root", str(tmp_path / "runtime"), "--format", "json"]
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-1")
+    assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "maint"]) == 0
+    packet = json.loads(capsys.readouterr().out)
+    assert packet["request"]["agent_id"] == "review-a"
+    assert packet["request"]["reviewer_role"] == "gemini-fast-lane-reviewer-and-router"
+    actionable = [row for row in packet["pull_requests"] if row.get("review_plan")]
+    assert actionable
+    assert (
+        actionable[0]["review_plan"]["result_template"]["reviewer"]["declared_review_role"]
+        == "gemini-fast-lane-reviewer-and-router"
+    )
+    assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "maint", "--agent-id", "review-b"]) == 1
+    assert "conflicts" in json.loads(capsys.readouterr().out)["error"]
