@@ -75,17 +75,18 @@ export function GoalsPage({
     onQueryChange?.(next);
   };
 
+  const preview = pending && goals.length > 0 && goals.every(goal => goal.activationState === 'unknown');
   const items = useMemo(() => buildGoalsDirectory(goals, attention, threads), [goals, attention, threads]);
   const counts = useMemo(() => countGoalsByFilter(items), [items]);
   const visibleFilterIds = useMemo(() => visibleGoalFilterIds(counts), [counts]);
   const filter = useMemo(() => resolveActiveGoalFilter(requestedFilter, counts), [requestedFilter, counts]);
 
   useEffect(() => {
-    if (filter !== requestedFilter) {
+    if (!pending && filter !== requestedFilter) {
       setLocalFilter(filter);
       onFilterChange?.(filter);
     }
-  }, [filter, requestedFilter, onFilterChange]);
+  }, [filter, requestedFilter, onFilterChange, pending]);
 
   const visible = useMemo(() => filterGoalsDirectory(items, filter, query), [items, filter, query]);
   const duplicateSuffixes = useMemo(() => duplicateGoalDisambiguators(visible), [visible]);
@@ -113,7 +114,7 @@ export function GoalsPage({
         </div>
       )}
 
-      {!showInitialLoading && !showHardFailure && (
+      {!showInitialLoading && !showHardFailure && !preview && (
         <div className="goals-toolbar">
           <div
             className="goals-filter-track"
@@ -168,7 +169,20 @@ export function GoalsPage({
         </div>
       )}
 
-      {showInitialLoading ? (
+      {preview ? (
+        <>
+          <div className="goals-toolbar" role="status">{t('sidebar.goalPending')}</div>
+          <ul className="goals-list" aria-busy="true">
+            {items.map(item => (
+              <li key={item.goal.goalId} className="goals-row">
+                <button type="button" className="goals-row-trigger" onClick={() => (onOpenGoalDetail ?? onOpenGoal)(item)}>
+                  <span className="goals-row-head"><strong className="goals-row-title">{item.title}</strong></span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : showInitialLoading ? (
         <div className="goals-empty" role="status" data-testid="goals-loading">
           <p>{t('common.loading')}</p>
         </div>
