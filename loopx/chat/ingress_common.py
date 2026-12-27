@@ -558,8 +558,9 @@ def chat_store_transact(
         if tokens:
             payload["source_number_tokens"] = tokens
     try:
-        # Keep the bridge connected through both required progress writes.
-        stream_write = op in {"turn.update", "session.update", "event.append_batch", "turn.checkpoint_progress"}
+        # Keep the bridge connected while canonical writes wait for a lock.
+        durable_write = op in {"turn.update", "session.update", "event.append_batch", "turn.checkpoint_progress",
+                               "session.handoff_check", "session.handoff_commit", "queue.create"}
         # The transport otherwise creates a private file for every small read.
         # A reply over the frame limit closes the connection without a frame.
         # Only pure reads can be repeated after such an ambiguous response.
@@ -567,7 +568,7 @@ def chat_store_transact(
         try:
             raw: object = effect_runtime_result(
                 "chat.store.transact", payload, large_local_snapshot=not inline,
-                timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS if stream_write else None,
+                timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS if durable_write else None,
             )
         except (EffectRuntimeResponseAmbiguous, EffectRuntimeRejected) as exc:
             if not inline or (isinstance(exc, EffectRuntimeRejected) and exc.diagnostic_code != "request_too_large"):

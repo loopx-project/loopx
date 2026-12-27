@@ -704,3 +704,36 @@ def test_chat_store_never_replays_writes_or_semantic_rejections(tmp_path: Path, 
     with pytest.raises(EffectRuntimeRejected):
         chat_store_transact(tmp_path, "session.load")
     assert calls == [("session.update", True), ("session.load", False)]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_managed_queue_lost_reply_only_recovers_an_exact_receipt(tmp_path, monkeypatch, committed):
+    from loopx.chat import ingress_queue
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+
+    store, sid = _dedup_store(tmp_path)
+    original = ingress_queue.chat_store_transact
+    witnesses = []
+
+    def lose_reply(root, op, payload, **options):
+        if op == "queue.create":
+            witnesses.append(payload["validated_session"] is not None)
+            if witnesses[-1]:
+                if committed:
+                    original(root, op, payload, **options)
+                raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=1)
+        return original(root, op, payload, **options)
+
+    monkeypatch.setattr(ingress_queue, "chat_store_transact", lose_reply)
+    request = dict(client_turn_id="managed.input.one", message="Hello", origin="web",
+                   managed_instruction={"work_kind": "owner_instruction"}, validate_session=lambda session: None,
+                   session_snapshot=store.load_session(sid))
+    if committed:
+        turn, created = store.create_queued_turn(sid, **request)
+        assert not created and turn["client_turn_id"] == request["client_turn_id"]
+        assert [row["turn_id"] for row in store.queued_turns(sid)] == [turn["turn_id"]]
+    else:
+        with pytest.raises(EffectRuntimeResponseAmbiguous):
+            store.create_queued_turn(sid, **request)
+        assert store.turn_for_client(sid, request["client_turn_id"]) is None
+    assert witnesses == [True, False]
