@@ -878,13 +878,15 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
             return None
 
         monkeypatch.setattr(continuation, "_resolve_managed_advancement_operation_id", fake_resolve)
-        monkeypatch.setattr(
-            continuation,
-            "_submit_idle_replan",
-            lambda _svc, _act, *, evidence=None, bypass_digest=None, observed=None: (
-                (bypass_calls.append(bypass_digest), {"turn_id": "t_bypass"})[1] if bypass_digest else None
-            ),
-        )
+
+        def submit(_svc, _act, *, bypass_digest=None, observed=None, cancelled=None):
+            if not bypass_digest:
+                return None
+            assert callable(cancelled) and not cancelled()
+            bypass_calls.append(bypass_digest)
+            return {"turn_id": "t_bypass"}
+
+        monkeypatch.setattr(continuation, "_submit_idle_replan", submit)
         return continuation.advance_idle_session(service, actor), bypass_calls
 
     res_ua, calls_ua = _run_idle("user_action_required")

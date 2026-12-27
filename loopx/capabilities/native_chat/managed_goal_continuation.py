@@ -154,6 +154,7 @@ def _submit_replan(
 def _submit_idle_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], *, evidence: dict[str, str] | None = None,
     bypass_digest: str | None = None, observed: str | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any] | None:
     from ...control_plane.quota.live_decision_turn_reads import (
         held_frontier_bypass_review,
@@ -190,6 +191,15 @@ def _submit_idle_replan(
             bypass = {"held_advancement_digest": bypass_digest} if bypass_digest else None
             operation = _pending_replan(service, actor, guard, obligation, evidence=evidence, bypass=bypass)
             return _submit_replan(service, actor, operation, observed, evidence=evidence, bypass=bypass) if operation else None
+    if bypass_digest and action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
+        if cancelled():
+            return None
+        state = _reopen_ready_deferred_successor(service, actor, guard, _inbox_binding_drift_facts(guard))
+        if state != "reopened" or cancelled():
+            return None
+        # A lifecycle update grants no Turn. Re-enter normal admission once,
+        # outside the held-frontier scope and without waiting for another poll.
+        return advance_idle_session(service, actor, cancelled=cancelled, _after_reopen=True)
     if bypass_digest or action != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value:
         return None
     from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
@@ -929,6 +939,7 @@ def advance_idle_session(
     actor: dict[str, Any],
     *,
     cancelled: Callable[[], bool] = lambda: False,
+    _after_reopen: bool = False,
 ) -> dict[str, Any] | None:
     owner_wake = bool(getattr(service, "_wake_id", None))
     agent = actor["agent_id"]
@@ -1200,14 +1211,15 @@ def advance_idle_session(
             if review is not None:
                 return review
             if (
-                has_frontier_hold and had_open_rows
+                not _after_reopen and has_frontier_hold and had_open_rows
                 and getattr(service.controller, "registry_path", None) is not None
                 and guard.get("should_run") is True
                 and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
             ):
                 bypass_digest = advancement_snapshot_digest(all_todos, agent)
                 if bypass_digest:
-                    return _submit_idle_replan(service, actor, bypass_digest=bypass_digest, observed=observed)
+                    return _submit_idle_replan(service, actor, bypass_digest=bypass_digest, observed=observed,
+                                               cancelled=cancelled)
             return None
         return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
 
