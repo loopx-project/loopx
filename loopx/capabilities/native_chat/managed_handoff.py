@@ -108,8 +108,10 @@ def _admit(controller: Any, row: dict[str, Any], selection: dict[str, Any]) -> P
         capacity_at = None if "reconnect_after_turn_id" in selection else datetime.now(timezone.utc).isoformat()
         if (controller.closed.is_set() or row.get("session_id") != selection["session_id"]
                 or not row.get("managed_agent_id") or not row.get("managed_workspace_path")
-                or controller.store.queued_turns(selection["session_id"], strict=True, include_reserved=True,
-                                                 capacity_at=capacity_at)):
+                # Permission edits launch nothing. The locked handoff check owns
+                # their strict queue admission; transfers also need preflight.
+                or (not selection.get("permission_only") and controller.store.queued_turns(
+                    selection["session_id"], strict=True, include_reserved=True, capacity_at=capacity_at))):
             raise ValueError("the session is unavailable")
         if "reconnect_after_turn_id" in selection and "reconnect_evidence" not in selection:
             selection["reconnect_evidence"] = _reconnect_evidence(

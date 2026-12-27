@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import type { JsonObject } from "../effect_program.ts";
+import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   planQueuedChatClaim,
   planQueuedChatInputRecovery,
@@ -11,6 +12,7 @@ import {
 } from "../turn_driver/chat_queue_steering.ts";
 import { dropHistoryCacheForSession } from "./chat_session_history.ts";
 import {
+  CHAT_ERROR_CODES,
   CHAT_SESSION_MODE_MANAGED,
   CHAT_TURN_SCHEMA_VERSION,
   MESSAGE_PAYLOAD_FIELDS,
@@ -1469,6 +1471,7 @@ export async function settleExpiredQueuedTurnsUnlocked(
   nowMs: number,
   options: {
     recoverMutations?: boolean;
+    requireIdle?: boolean;
     sessionParsed?: { value: JsonObject; numbers: SourceNumbers };
   } = {},
 ): Promise<{ turns: JsonObject[]; numbers: SourceNumbers; droppedKeys: [string, string][] }> {
@@ -1552,7 +1555,23 @@ export async function settleExpiredQueuedTurnsUnlocked(
     return { turns: liveTurns, numbers: liveNumbers, droppedKeys };
   }
 
-  const { rows: candidates } = await queuedTurnsUnlocked(paths, sessionId);
+  const { rows: candidates } = await queuedTurnsUnlocked(paths, sessionId,
+    options.requireIdle ? { strict: true, includeReserved: true } : {}).catch((error: unknown) => {
+      // Preserve the original admission conflict for unreadable Turn records.
+      // Errors writing expiry receipts below remain storage failures.
+      if (options.requireIdle && error instanceof EffectRuntimeRequestError &&
+          (error.code === CHAT_ERROR_CODES.os || error.code === CHAT_ERROR_CODES.value)) {
+        throwChatRuntimeError("managed_session_changed");
+      }
+      throw error;
+    });
+  // Handoff holds the session lock. Use the same strict snapshot for admission
+  // and expiry. A reserved input still blocks even past its ordinary expiry.
+  if (options.requireIdle && selectQueuedTurnsInProcess(candidates, null, {
+    includeReserved: true, capacityAt: new Date(nowMs).toISOString(),
+  }).turnIds.size) {
+    throwChatRuntimeError("managed_session_changed");
+  }
   for (const turn of candidates) {
     const turnId = String(turn.turn_id);
     const tPath = turnPath(paths, sessionId, turnId);

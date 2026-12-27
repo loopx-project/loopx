@@ -1209,6 +1209,24 @@ def test_idle_codex_permission_is_versioned_and_bound_to_original_member(steward
     with pytest.raises(ValueError, match="unsupported chat session fields"):
         store.update_session(sid, managed_permission_mode="unrestricted_explicit")
 
+    # Even an expired reservation blocks the change until steering settles.
+    queued, _ = store.create_queued_turn(sid, client_turn_id="followup", message="Please wait.")
+    path = store._turn_path(sid, queued["turn_id"])
+    idle = store.load_session(sid)
+    pending = json.loads(path.read_text())
+    expired = {**pending, "expires_at": "2000-01-01T00:00:00Z"}
+    reservation = {"schema_version": "loopx_chat_queue_steering_v1", "status": "pending",
+                   "client_ingress_id": "input", "target_turn_id": "prior", "operation_id": "steer"}
+    for blocked in (pending, {**expired, "_queue_steering": reservation},
+                    {**expired, "session_id": "another"}):
+        path.write_text(json.dumps(blocked))
+        assert post(**request)[0] == 409
+        assert store.load_session(sid) == idle
+        assert json.loads(path.read_text()) == blocked
+    path.write_text(json.dumps(expired))
+    assert post(**request)[0] == 200
+    assert json.loads(path.read_text())["status"] == "timed_out"
+
 
 def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_members(tmp_path):
     from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry

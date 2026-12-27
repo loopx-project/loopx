@@ -27,6 +27,7 @@ import {
   originalHistory,
   readOriginalHistory,
   OriginalSteerRefused,
+  OriginalReceiptUnknown,
   steerOriginalTurn,
   sendManagedInstruction,
   type OriginalConversation,
@@ -163,6 +164,8 @@ export interface OriginalConversationComposerProps {
   /** Whether this receiver surface is the visible one. Inactive (hidden) receivers must not consume notes. */
   active?: boolean;
   permissionControl?: React.ReactNode;
+  handoffPending?: boolean;
+  onSendLocked?: (locked: boolean) => void;
   /** Occasional managed controls, rendered inside the + menu. */
   toolsMenu?: ReactNode | ((close: () => void) => ReactNode);
   /** Quick stop button supplied by the managed header logic. */
@@ -223,6 +226,14 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   const [menuOpen, setMenuOpen] = useState(false);
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
+  const savedAttempt = useRef(retry);
+  savedAttempt.current = retry;
+  const sendLocked = busy || !!retry;
+  useLayoutEffect(() => {
+    if (!sendLocked) return;
+    props.onSendLocked?.(true);
+    return () => props.onSendLocked?.(false);
+  }, [props.onSendLocked, sendLocked]);
   const [images, setImages] = useState<DraftChatImage[]>([]);
   const imagesRef = useRef<DraftChatImage[]>([]);
   imagesRef.current = images;
@@ -439,7 +450,15 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         setDraft(saved.message);
       }
     } catch { setStorageFailed(true); }
-    return () => controller.current?.abort();
+    return () => {
+      // External permission changes can retain this editor across storage keys.
+      controller.current?.abort();
+      controller.current = null;
+      setBusy(false);
+      setError(null);
+      // Never turn a saved attempt into a new operation on another binding.
+      if (savedAttempt.current) clearComposer();
+    };
   }, [storageKey]);
 
   useEffect(() => {
@@ -486,7 +505,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   // A saved retry carries its own exact message; even if the editable draft is empty (locked
   // readOnly box / cleared state), the retry must remain submittable and resend that message.
   const retryHasMessage = Boolean(retry?.message);
-  const baseDisabled = needsPermission || busy || storageFailed || preparing || missingImages
+  const baseDisabled = props.handoffPending || needsPermission || busy || storageFailed || preparing || missingImages
     || (!accepted && !draft.trim() && !images.length && notes.length === 0 && !retryHasMessage)
     || (images.length > 0 && !imagesEnabled);
   const canSubmitMode = (mode: ComposerSubmitMode): boolean => {
@@ -541,6 +560,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   function forgetAttempt() {
     sessionStorage.removeItem(storageKey);
     setRetry(null);
+    clearComposer();
+  }
+
+  function clearComposer() {
     updateImages([]);
     setNotePreviewIndex(null);
     setPasteBlocked(false);
@@ -613,7 +636,15 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         // Retry resends the exact frozen attempt.message (same operation_id); only a brand-new
         // attempt uses the freshly composed draft/notes `message`.
         const text = attempt.message || t('images.image');
-        const ack = await sendManagedInstruction(target, token, text, attempt.id, action.signal, plainImages);
+        // Bound only the acceptance receipt, never the lifetime of the Turn.
+        // A lost response leaves the frozen operation id available for replay.
+        const deadline = AbortSignal.timeout(30_000);
+        const signal = AbortSignal.any([action.signal, deadline]);
+        const ack = await sendManagedInstruction(target, token, text, attempt.id, signal, plainImages)
+          .catch(cause => {
+            if (deadline.aborted || cause instanceof OriginalReceiptUnknown) throw new Error(t('loopx.original.receiptTimeout'));
+            throw cause;
+          });
         if (action.signal.aborted) return;
         const createdAt = new Date().toISOString();
         const input: ManagerMessage = {
@@ -662,8 +693,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         setError(cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'));
       }
     } finally {
-      controller.current = null;
-      if (!action.signal.aborted) setBusy(false);
+      if (controller.current === action) {
+        controller.current = null;
+        setBusy(false);
+      }
     }
   }
 

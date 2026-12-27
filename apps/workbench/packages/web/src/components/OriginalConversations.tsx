@@ -133,8 +133,8 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
 }
 
 type View =
-  | { kind: 'loading' }
-  | { kind: 'error'; status?: number }
+  | { kind: 'loading'; slow?: boolean }
+  | { kind: 'error'; status?: number; timedOut?: boolean }
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
   | ({ kind: 'history'; imagesEnabled: boolean; steering?: { images: boolean } } & ManagerHistoryReconcileResult);
 
@@ -667,6 +667,7 @@ function AgentConversations({
   selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [sendLocked, setSendLocked] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
   useEffect(() => {
     if (!receipt) return;
@@ -726,7 +727,7 @@ function AgentConversations({
   );
   const actionControllerRef = useRef<AbortController | null>(null);
   const actionGenRef = useRef(0);
-  const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
+  const controlBusy = handoffPending || Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
   // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
   const suspendObservation = handoffPending || (controlBusy && !!(initial || control?.canPrepare || control?.continuation));
   // Core admits a new enrollment only when idle. Pausing does not interrupt a live turn.
@@ -897,7 +898,14 @@ function AgentConversations({
       if (!initial) return readOriginalHistory(target, token, controller.signal, revision, setObserved);
       const deadline = new AbortController();
       const signal = AbortSignal.any([controller.signal, deadline.signal]);
-      const timeout = setTimeout(() => deadline.abort(), 15_000);
+      // The first projection can outlast a poll, even for a short tail. Keep
+      // the verified request alive without overlapping it with another read.
+      const opening = !loadedHistory && !cursor;
+      const slow = opening ? setTimeout(() => {
+        if (!signal.aborted) setView(prev => prev.kind === 'loading' ? { ...prev, slow: true } : prev);
+      }, 8_000) : undefined;
+      const timeout = setTimeout(() => deadline.abort(new DOMException('History read timed out', 'TimeoutError')),
+        opening ? 45_000 : 15_000);
       let aborted!: () => void;
       const cancelled = new Promise<never>((_, reject) => {
         aborted = () => reject(signal.reason);
@@ -908,6 +916,7 @@ function AgentConversations({
         return await Promise.race([cancelled, readOriginalHistory(target, token, signal, revision,
           cursor ? undefined : setObserved, page)]);
       } finally {
+        clearTimeout(slow);
         clearTimeout(timeout);
         signal.removeEventListener('abort', aborted);
       }
@@ -996,7 +1005,10 @@ function AgentConversations({
           } else {
             consecutiveFailures += 1;
           }
-          setView({ kind: 'error', status: err instanceof OriginalConversationReadError ? err.status : undefined });
+          setView({
+            kind: 'error', status: err instanceof OriginalConversationReadError ? err.status : undefined,
+            timedOut: err instanceof DOMException && err.name === 'TimeoutError',
+          });
         }
       } finally {
         inFlight = false;
@@ -1711,7 +1723,7 @@ function AgentConversations({
   const executorHandoff = useManagedExecutorHandoff({
     source: !activeTurn && active && token && currentRoute ? currentRoute : null,
     token: token ?? '',
-    blocked: controlBusy || refreshError,
+    blocked: sendLocked || controlBusy || refreshError,
     onPending: setHandoffPending,
     continuation: <>
       <span>{t(control?.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
@@ -1885,9 +1897,16 @@ function AgentConversations({
     superviseAbortRef.current = null;
   }, [selected?.sessionId]);
 
+  // A mixed task plan may await earlier edits before calling its captured sender.
+  const superviseTarget = currentRoute ?? selected;
+  const superviseEnabled = canReply && !handoffPending && canSendManagedInstruction(superviseTarget);
+  const liveSupervise = useRef<OriginalConversation | null>(null);
+  liveSupervise.current = superviseEnabled ? superviseTarget : null;
   async function handleAutoSuperviseInstruction(text: string): Promise<void> {
-    const target = currentRoute ?? selected;
-    if (!target || !canReply || !canSendManagedInstruction(target)) {
+    const target = liveSupervise.current;
+    if (!target || target.sessionId !== superviseTarget?.sessionId || target.instance !== superviseTarget.instance
+        || target.executorId !== superviseTarget.executorId || target.requiredMode !== superviseTarget.requiredMode
+        || selectedRef.current?.sessionId !== target.sessionId) {
       throw new Error(t('loopx.original.sendError'));
     }
     const sessionId = target.sessionId;
@@ -1942,7 +1961,7 @@ function AgentConversations({
         token={token}
         hostId={getLoopxHostId()}
         attentionOpenCount={goalTodoCount}
-        canReply={Boolean(canReply && canSendManagedInstruction(currentRoute ?? selected))}
+        canReply={superviseEnabled}
         writable={Boolean(canManage && !goalStopped)}
         activeTurn={Boolean(activeTurn)}
         queuedCount={queue.count}
@@ -1969,7 +1988,7 @@ function AgentConversations({
         steering={view.steering}
         modelHandoff={canManage && active && token && currentRoute?.executorId ? {
           running: Boolean(activeTurn),
-          blocked: controlBusy || refreshError,
+          blocked: sendLocked || controlBusy || refreshError,
           onPending: setHandoffPending,
           onConflict: () => manualRefreshRef.current?.(),
           onRead: row => {
@@ -1981,10 +2000,12 @@ function AgentConversations({
             select(row);
           },
         } : undefined}
+        handoffPending={handoffPending}
+        onSendLocked={setSendLocked}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}
-            blocked={controlBusy || refreshError || handoffPending}
+            blocked={sendLocked || controlBusy || refreshError}
             onRead={row => {
               // Mark this route retained so the polling effect keeps the mounted composer
               // (unsent draft, images and selection notes) instead of reloading to a blank canvas.
@@ -2057,10 +2078,11 @@ function AgentConversations({
     {view.kind === 'history' && selected && canManage && activeControlError && activeControlError !== activeStartContinueError && (
       <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
-    {view.kind === 'loading' && (initial ? <ConversationSkeleton /> : <p role="status" className="goal-empty">{t('common.loading')}</p>)}
+    {view.kind === 'loading' && (initial && !view.slow ? <ConversationSkeleton />
+      : <p role="status" className="goal-empty">{t(view.slow ? 'loopx.original.loadingHistory' : 'common.loading')}</p>)}
     {view.kind === 'error' && (stoppedDirectory && view.status === 409
       ? <p role="status" className="goal-empty">{t('loopx.original.stoppedDirectory')}</p>
-      : <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
+      : <p role="alert" className="goal-failure">{t(view.timedOut || view.status === 504 ? 'loopx.original.historyTimeout' : 'loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
     {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
     {shouldObserveSubagents && (managedSubagentsState.status === 'error' || managedSubagentsState.status === 'incomplete') && (
       <ManagedSubagentsNotice

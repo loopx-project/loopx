@@ -333,6 +333,7 @@ REVIEWER_DECLARATION = {
     "declaration_sources": list(REVIEWER_DECLARATION_SOURCES),
     "fields": ["actor_kind", "declaration_source"],
     "model_agent_fields": ["declared_model", "declared_provider"],
+    "optional_role_field": "declared_review_role",
     "body_marker": "Reviewer:",
     "rule": (
         "Every result names who wrote it. actor_kind is model_agent or human_operator. "
@@ -341,7 +342,12 @@ REVIEWER_DECLARATION = {
         "provider as separate fields on exactly one visible `Reviewer:` line "
         "(for example, `Reviewer: model_agent · MODEL · PROVIDER · self_reported`), so a reader on another host "
         "or organization can tell a model wrote the review and weigh it without private "
-        "context. declaration_source records whether the host runtime reported the "
+        "context. When `request.reviewer_role` (or `declared_review_role` in `result_template.reviewer`) "
+        "is present for a Goal-bound review Agent profile, retain `declared_review_role` and publish "
+        "`role=<declared_review_role>` on that same `Reviewer:` line (for example, "
+        "`Reviewer: model_agent · MODEL · PROVIDER · runtime_reported · EFFORT · role=ROLE`); "
+        "standalone or non-profile callers omit it. "
+        "declaration_source records whether the host runtime reported the "
         "identity or the reviewer stated it; a reviewer that cannot observe its exact "
         "build names the family it knows instead of inventing a version. The declaration "
         "is provenance, not a credential: it authenticates nothing, authorizes no private "
@@ -541,7 +547,8 @@ def build_review_template(item: Mapping[str, Any]) -> dict[str, Any]:
         "output_hint": (
             "Render the verified structured result using the five sections. "
             "Open the body with one `Reviewer:` line (reviewer_declaration.body_marker) "
-            "carrying result.reviewer's actor_kind, model and provider. "
+            "carrying result.reviewer's actor_kind, model and provider (plus runtime_reported/self_reported, "
+            "effort when runtime_reported, and `role=<declared_review_role>` when declared_review_role is set). "
             "Write the main narrative, analysis, evidence and conclusion in connected Chinese prose. "
             "Keep accurate English technical terms, symbols and commands where useful; explain "
             "unfamiliar terms once. Bilingual headings, short finding titles and optional "
