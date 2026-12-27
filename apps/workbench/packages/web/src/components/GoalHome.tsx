@@ -284,7 +284,6 @@ export function GoalHome({ token, goalId, detail, goal, tree, observations, prev
                   points: reading.history,
                   direction: reading.direction,
                   target: reading.target,
-                  watchVerdict: reading.watch?.verdict,
                 })} />
                 {reading.target != null && <span>{t('a2ui.metric.target', [metricNumber(reading.target), reading.unit].filter(Boolean).join(' '))}</span>}
                 {delta && <span>{delta}</span>}

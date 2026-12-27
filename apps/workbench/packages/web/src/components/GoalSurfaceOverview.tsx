@@ -386,7 +386,6 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
           points: reading.history,
           direction: reading.direction,
           target: reading.target,
-          watchVerdict: reading.watch?.verdict,
         })} />}
       </div>}
       {basis && <p className="gs-proof">{proof}</p>}

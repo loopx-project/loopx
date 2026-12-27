@@ -325,7 +325,7 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
     points: spark,
     direction,
     target,
-    watchVerdict: ownsWatch && (sparkBind === undefined || sparkBind === '/metric/watchHistory') ? watch?.verdict : null,
+    watchVerdict: ownsWatch && sparkBind === '/metric/watchHistory' ? watch?.verdict : null,
   });
   const observedAt = moment(resolve(component.observedAt));
   const note = text(resolve(component.note));

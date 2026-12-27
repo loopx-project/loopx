@@ -22,6 +22,7 @@ import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSu
 import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/components/GoalSurfaceInspector';
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
+import { GoalHome } from '../src/components/GoalHome';
 import { GoalItemActions } from '../src/components/GoalItemActions';
 import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
 import { IconSparkle } from '../src/components/icons';
@@ -2527,4 +2528,47 @@ test('DiffPreview distinguishes attached PR without diff from missing PR and loc
     }),
   }));
   assert.ok(says(withLines.root).includes(t('a2ui.pr.stats', 2, 18, 4)), 'localizes file/line stats');
+});
+
+test('GoalSurfaceOverview and GoalHome live reading.history Sparklines report danger on live regression regardless of watch.verdict', async testCtx => {
+  testCtx.after(unmountAll);
+  const overviewGoal: LoopxGoal = {
+    goalId: 'g', title: 'Latency budget', status: 'active', activationState: 'active',
+    objective: 'Keep p95 latency below 80ms', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
+  };
+  const emptyDetail: LoopxGoalDetail = {
+    goalId: 'g', title: 'Latency budget', activationState: 'active', status: 'active', waitingOn: null,
+    recommendedAction: null, hostTurns: null, channel: null, monitors: [],
+    userTodos: { items: [], total: 0, done: 0, open: 0, complete: true },
+    agentTodos: { items: [], total: 0, done: 0, open: 0, complete: true },
+  };
+  for (const verdict of ['improved', 'inconclusive'] as const) {
+    const regressedData: GoalSurfaceDocument['dataModel'] = {
+      goal: { id: 'g', title: 'Latency budget', stage: 'explore', status: 'active' },
+      metric: metric({
+        label: 'p95 latency', current: 120, unit: 'ms', target: 80, direction: 'lower_is_better',
+        freshness: 'fresh', history: [42, 120],
+        watch: {
+          cycleId: 'cyc-prev', verdict, beforeValue: 186, afterValue: 100,
+          freshness: verdict === 'inconclusive' ? 'stale' : 'fresh',
+        },
+      }),
+      evidence: [], solutions: [], selectedSolutionId: null, pr: null, loop: null,
+    };
+    const ov = await render(React.createElement(GoalItemActions.Provider, { value: { discuss() {} } },
+      React.createElement(GoalSurfaceOverview, {
+        reader: { goal: overviewGoal, tree: null, onOpen() {} },
+        detail: emptyDetail, data: regressedData, children: null,
+      })));
+    assert.equal(ov.root.findByProps({ className: 'gs-spark' }).props['data-tone'], 'danger');
+    await unmountAll();
+
+    const home = await render(React.createElement(GoalItemActions.Provider, { value: { discuss() {} } },
+      React.createElement(GoalHome, {
+        goalId: 'g', refreshKey: 1, detail: emptyDetail, goal: overviewGoal, tree: null,
+        observations: regressedData, draftEdits: {}, onChoose() {}, onDraft() {}, onOpen() {},
+      })));
+    assert.equal(home.root.findByProps({ className: 'gs-spark' }).props['data-tone'], 'danger');
+    await unmountAll();
+  }
 });
