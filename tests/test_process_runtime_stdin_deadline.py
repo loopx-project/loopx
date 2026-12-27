@@ -131,7 +131,8 @@ def test_native_stdin_large_unicode_frame_preserves_wire_text():
         _close_child(process)
 
 
-def test_native_stdin_backpressure_cancels_peer_and_joins_writer():
+@pytest.mark.parametrize("explicit", [True, False])
+def test_native_stdin_backpressure_cancels_peer_and_joins_writer(explicit):
     process = subprocess.Popen(
         [sys.executable, "-c", "import sys, time; print('ready', flush=True); time.sleep(60)"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -146,10 +147,15 @@ def test_native_stdin_backpressure_cancels_peer_and_joins_writer():
 
     try:
         assert process.stdout.readline() == "ready\n"
-        with pytest.raises(TimeoutError, match="dispatch deadline"):
+        def stop():
+            raise InterruptedError("owner stopped")
+
+        with process_runtime.executor_wait_scope(stop), pytest.raises(
+            TimeoutError if explicit else InterruptedError, match="dispatch deadline" if explicit else "owner stopped",
+        ):
             process_runtime.write_process_stdin_before_deadline(
                 process, "x" * (8 * 1024 * 1024) + "\n",
-                deadline=time.monotonic() + 0.05, cancel_and_reap=cancel,
+                deadline=time.monotonic() + 0.05 if explicit else None, cancel_and_reap=cancel,
             )
         assert process.poll() is not None
         assert cancellations == ["cancelled"]

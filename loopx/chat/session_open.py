@@ -619,7 +619,7 @@ class ChatSessionLifecycleMixin:
         codex_home: Path
         claude_bin: str
         kiro_cli_bin: str
-        acp_startup_timeout_sec: float | None
+        startup_timeout_sec: float | None
         idle_timeout_sec: float | None
         hard_timeout_sec: float | None
         endpoint_registry: Any
@@ -684,7 +684,7 @@ class ChatSessionLifecycleMixin:
             # The endpoint contract specifies stdio, including cwd mapping and resume.
             allow_oar=False,
             **({"agent_work_dir": agent_work_dir} if agent_work_dir is not None else {}),
-            resume_thread_id=resume_thread_id, startup_timeout_sec=self.acp_startup_timeout_sec,
+            resume_thread_id=resume_thread_id, startup_timeout_sec=self.startup_timeout_sec,
             idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
             execution_mode=execution_mode, config_values=agent_config,
         )
@@ -1642,19 +1642,24 @@ class ChatSessionLifecycleMixin:
             )
 
             def start_adapter(resume_thread_id: str | None) -> ChatRuntimeAdapter:
-                return self._start_adapter(**start_kwargs, resume_thread_id=resume_thread_id)
+                from ..extensions.process_runtime import executor_wait_scope
+
+                with self.lock:
+                    self.compacting_history.add(session_id)
+                with executor_wait_scope(history_restore.check_stop):
+                    return self._start_adapter(**start_kwargs, resume_thread_id=resume_thread_id)
 
             try:
                 adapter = start_adapter(None if oar_bloat_rotated else native_resume)
             except Exception as exc:
                 is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
-                host_failure = _oar_host_failure(exc)
 
+                resume_host = _oar_host_failure(exc)
                 def unprompted() -> bool:
                     return _can_recover_empty_oar_resume(
                         self, session, selected_agent=str(selected_agent), native_resume=native_resume,
                         accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
-                        host=host_failure, work_dir=work_dir,
+                        host=resume_host, work_dir=work_dir,
                     )
 
                 recovered_empty_oar_resume = is_resume_cwd and unprompted()

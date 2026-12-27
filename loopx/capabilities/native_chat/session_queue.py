@@ -496,39 +496,25 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                             return
                         turn = active
                 else:
-                    if (
-                        active
-                        and active.get("status") == "interrupting"
-                        and active.get("started_at") is None
-                        and active.get("upstream_turn_id") is None
-                        and _turn_cancelled(controller, session_id, active_turn_id)
-                    ):
-                        controller.closed.wait(0.02)
-                        continue
                     with controller.lock:
                         attached = controller.adapters.get(session_id)
                         live_worker = controller._has_live_turn_worker(session, active)
-                    unconfirmed_stop_held = bool(
-                        active
-                        and active.get("status") == "interrupting"
-                        and attached is not None
-                    )
+                    # A terminal claim or a stop before dispatch has no native
+                    # work to recover. Never open another executor to release it.
+                    stopping = active and active.get("status") == "interrupting"
                     if (
-                        not live_worker
-                        and not unconfirmed_stop_held
-                        and not _is_observation_only_monitor_turn(active)
+                        active and active.get("status") not in TERMINAL_TURN_STATES
+                        and not live_worker and not _is_observation_only_monitor_turn(active)
+                        and not (stopping and (attached is not None or (
+                            active.get("started_at") is None and active.get("upstream_turn_id") is None)))
+                        and (attached is None or not attached.healthcheck())
                     ):
-                        if attached is None or not attached.healthcheck():
-                            try:
-                                controller._ensure_adapter(
-                                    session,
-                                    work_dir=work_dir,
-                                    objective=objective,
-                                )
-                            except Exception as exc:
-                                controller._fail_queue_preparation(session_id, active_turn_id, exc)
-                            else:
-                                continue
+                        try:
+                            controller._ensure_adapter(session, work_dir=work_dir, objective=objective)
+                        except Exception as exc:
+                            controller._fail_queue_preparation(session_id, active_turn_id, exc)
+                        else:
+                            continue
                     active = controller.store.load_turn(session_id, active_turn_id)
                     if active and active.get("status") not in TERMINAL_TURN_STATES:
                         wakeup.wait(timeout=0.05)

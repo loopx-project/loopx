@@ -4097,6 +4097,12 @@ a.pop-item {
 .attached-history .row .ghost { align-self: flex-start; margin-top: 8px; }
 .attached-history .row.user .ghost { align-self: flex-end; }
 .attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
+.original-preview .original-answer { white-space: pre-wrap; line-height: 1.6; }
+.original-sync {
+  position: sticky; bottom: 0; background: var(--bg); color: var(--muted);
+  text-align: center; font-size: 13px; padding: 8px; overflow-wrap: anywhere;
+}
+.original-sync .ghost { margin-inline-start: 8px; }
 .receiver-reply-slot:empty { display: none; }
 .receiver-reply-slot .original-composer { margin: 0; max-height: 42dvh; overflow-y: auto; }
 .receiver-reply-slot .original-composer textarea { font-size: 15px; }
@@ -16845,10 +16851,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   margin-top: 0;
 }
 
-.permission-mode-item.is-pending {
-  background: color-mix(in srgb, var(--warn) 10%, transparent);
-}
-
 .permission-shield-note {
   margin: 4px 10px 6px;
   color: var(--muted);
@@ -16869,55 +16871,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   font-size: 12.5px;
   line-height: 1.5;
 }
-
-.permission-full-confirm {
-  margin: 6px 4px 4px;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
-}
-
-.permission-full-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin: 0;
-  color: var(--text);
-  font-size: 12.5px;
-  line-height: 1.5;
-}
-
-.permission-full-note svg {
-  flex: none;
-  margin-top: 1px;
-  color: var(--warn);
-}
-
-.permission-full-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.permission-full-actions .ghost {
-  min-height: 32px;
-  padding: 4px 12px;
-}
-
-.permission-full-allow {
-  min-height: 32px;
-  padding: 4px 14px;
-  border-radius: 999px;
-  background: var(--danger);
-  border-color: var(--danger);
-  color: var(--on-color, #fff);
-}
-
-.permission-full-allow:hover:not(:disabled) { opacity: .9; }
 
 @media (max-width: 640px) {
   .permission-shield-panel { width: min(320px, calc(100vw - 24px)); }

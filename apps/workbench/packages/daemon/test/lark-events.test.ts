@@ -24,7 +24,7 @@ function setup(initial: object, missing = false) {
   const options = { executable: missing ? join(dir, 'missing') : resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, LOOCHAT_TEST_SECRET: 'must-be-stripped', FAKE_LARK_DATA: data, FAKE_LARK_LOG: log } };
   const channel = new LarkChannel(store, personal, options); channel.save(settings);
   const retries: Array<{ callback: () => void; ms: number; due: number; cancelled: boolean }> = []; let clock = 0;
-  const events = new LarkEvents(channel, { ...options, schedule: (callback, ms) => { const retry = { callback, ms, due: clock + ms, cancelled: false }; retries.push(retry); return () => { retry.cancelled = true; }; } });
+  const events = new LarkEvents(channel, { ...options, leaseDir: dir, schedule: (callback, ms) => { const retry = { callback, ms, due: clock + ms, cancelled: false }; retries.push(retry); return () => { retry.cancelled = true; }; } });
   const calls = () => { try { return readFileSync(log, 'utf8').trim().split('\n').map(s => JSON.parse(s) as string[]); } catch { return []; } };
   const consumeCalls = () => calls().filter(args => args[0] === 'event' && !args.includes('--dry-run'));
   const advance = (ms: number) => { clock += ms; for (const retry of [...retries]) if (!retry.cancelled && retry.due <= clock) { retry.cancelled = true; retry.callback(); } };
@@ -41,6 +41,20 @@ test('live NDJSON reaches Router immediately outside work hours, and polling dup
     await h.channel.run(); assert.equal(h.sent.length, 1); assert.equal(h.store.listSignals().length, 1);
     assert.deepEqual(h.store.getSignal('lark-message:om_live')?.disposition, { outcome: 'router', pending: false, matterIds: [], threadId: 'router' });
     assert.ok(h.consumeCalls()[0].includes('bot'));
+  } finally { await h.close(); }
+});
+
+test('an unresolved App never spawns a bot, then reconnects with a verified lease', async () => {
+  const h = setup({ appId: 'invalid', realtime: { events: [message] } });
+  try {
+    h.events.start();
+    await waitFor(() => h.retries.length > 0 || h.sent.length > 0);
+    assert.equal(h.calls().some(args => args.includes('consume')), false);
+    assert.equal((await h.channel.status()).realtime, 'unavailable');
+    h.config({ realtime: { events: [message] } });
+    h.advance(h.retries[0].ms);
+    await waitFor(() => h.sent.length === 1);
+    assert.equal(h.consumeCalls().length, 1);
   } finally { await h.close(); }
 });
 

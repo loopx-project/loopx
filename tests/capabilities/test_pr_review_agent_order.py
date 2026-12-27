@@ -354,6 +354,24 @@ def test_pr_review_packet_projects_goal_agent_profile_role_and_agy_thread_bindin
     packet = json.loads(capsys.readouterr().out)
     assert packet["request"]["agent_id"] == "review-a"
     assert packet["request"]["reviewer_role"] == "gemini-fast-lane-reviewer-and-router"
+
+    def check_header(payload, agent):
+        plans = [row for row in payload["pull_requests"] if row.get("review_plan")]
+        assert plans
+        for row in plans:
+            header = row["review_plan"]["result_template"]["review_body"].splitlines()
+            assert header[0].rstrip().endswith("role=" + payload["request"]["reviewer_role"])
+            assert [line.rstrip() for line in header[1:4]] == [
+                "Reviewer-Role: review_agent", "Review-Agent: " + agent, "Head: " + row["head_oid"],
+            ]
+
+    check_header(packet, "review-a")
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    assert main([*common, "pr-review", "--fixture", str(fixture), "--goal-id", "maint", "--agent-id", "review-b"]) == 0
+    b_packet = json.loads(capsys.readouterr().out)
+    assert b_packet["request"]["reviewer_role"] == "gpt-red-line-and-post-merge-sweeper"
+    check_header(b_packet, "review-b")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-conv-1")
     actionable = [row for row in packet["pull_requests"] if row.get("review_plan")]
     assert actionable
     assert (
