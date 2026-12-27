@@ -253,7 +253,9 @@ export type RuntimeResolver = (runtimeId: string, clientEnvironment?: OarEnviron
 export type StreamEventSink = (event: Record<string, unknown>) => void;
 
 const DEFAULT_MAX_BUFFERED_RECORDS = 4_096;
-const DEFAULT_ABORT_GRACE_MS = 5_000;
+// Leave time for disposal and terminal delivery within Chat's 5s Stop window.
+// This grace only starts after cancellation, never from a lack of events.
+const DEFAULT_ABORT_GRACE_MS = 2_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_PERMISSION_MODES = new Set<string>([
   "read_only",
