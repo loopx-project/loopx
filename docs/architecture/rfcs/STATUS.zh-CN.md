@@ -15,10 +15,11 @@
 
 [English](STATUS.md) 与本文互为语义镜像。
 
-## 已接受 (64)
+## 已接受 (65)
 
 | RFC | 头部状态 | 替代 / 关闭 | Ledger |
 | --- | --- | --- | --- |
+| [RFC：可执行建议队列与轨迹驱动自改进闭环（v0）](actionable-suggestions-and-rsi-loop-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC: Agent IM, LoopX, And OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md) | 已接受 | none | — |
 | [RFC：Agent Loop Effect Interpreter（v0）](agent-loop-effect-interpreter-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Agent 会话执行模式（v0）](agent-session-execution-modes-v0.zh-CN.md) | 已接受 | 无 | — |
