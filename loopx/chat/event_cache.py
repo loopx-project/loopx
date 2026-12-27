@@ -10,6 +10,7 @@ import threading
 from typing import TYPE_CHECKING, Any, Iterator, Protocol
 import uuid
 
+from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..file_lock import exclusive_cross_runtime_file_lock
 from .ingress_common import chat_store_transact, store_cache_dropper, track_held_chat_lock
 
@@ -214,6 +215,7 @@ class ChatEventStreamMixin:
         except (OSError, ValueError):
             return []
 
+    @effect_runtime_request_scope()
     def compact_completed_events(self, *, older_than_hours: float = 24.0) -> int:
         """Drop replay-only deltas directly in the TypeScript store."""
         with self._event_lock:
