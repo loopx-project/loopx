@@ -29,8 +29,7 @@ from ..periodic_report.goal_configuration import configuration_summary
 from ..periodic_report.machine_defaults import resolve_active_goal_periodic_report_subscription
 from ..periodic_report.pending_intent import _canonical_digest
 from ..periodic_report.private_generation import attempt_directory
-from .project_context import native_goal_source
-from .steward_commands import native_command
+from .steward_commands import native_command, native_goal_source
 from .steward_reports import ManagedSessionReports
 from .steward_turn_common import (
     as_dict,

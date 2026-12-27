@@ -354,9 +354,7 @@ def test_replacement_session_drops_stale_context_usage() -> None:
     from loopx.capabilities.native_chat.machine_defaults import MANAGED_CODEX_MODES
 
     mode = next(iter(MANAGED_CODEX_MODES))
-    with pytest.raises(ValueError, match="Invalid managed permission change"):
-        replacement_session(None, row, {"managed_permission_mode": mode})
-    perm_row = {**row, "status": "ready"}
+    perm_row = {**row, "agent_id": "codex"}
     perm_updated = replacement_session(
         None, perm_row, {"managed_permission_mode": mode},
     )

@@ -1231,23 +1231,16 @@ def test_bind_agent_thread_fails_closed_with_typed_error_kinds_for_broken_routes
         assert "thread_agent_bindings" not in g["coordination"]
 
 
-@pytest.fixture
-def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def _default_runtime_project_and_global_registries(tmp_path: Path) -> tuple[Path, Path]:
     from loopx import paths
 
-    root = tmp_path / "home" / ".loopx"
-    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", root)
-    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", root.parent / ".codex" / "loopx")
-    return root
-
-
-def _default_runtime_project_and_global_registries(tmp_path: Path, runtime: Path) -> tuple[Path, Path]:
     repo = tmp_path / "repo"
     source = _registry(repo, ["agent-a"])
     data = json.loads(source.read_text(encoding="utf-8"))
     data["goals"][0]["repo"] = str(repo)
     assert "common_runtime_root" not in data
     source.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    runtime = paths.DEFAULT_RUNTIME_ROOT
     assert sync_project_registry_to_global(
         registry_path=source, runtime_root_override=str(runtime), goal_id="goal"
     )["ok"]
@@ -1262,9 +1255,9 @@ def _run_cli_json(argv: list[str]) -> tuple[int, dict[str, object]]:
 
 
 def test_bind_agent_thread_explicit_project_registry_syncs_when_global_registers_goal(
-    tmp_path: Path, isolated_runtime: Path,
+    tmp_path: Path,
 ) -> None:
-    source, global_path = _default_runtime_project_and_global_registries(tmp_path, isolated_runtime)
+    source, global_path = _default_runtime_project_and_global_registries(tmp_path)
 
     code, bound = _run_cli_json([
         "--registry", str(source),
@@ -1299,9 +1292,9 @@ def test_bind_agent_thread_explicit_project_registry_syncs_when_global_registers
 
 
 def test_unbind_agent_thread_explicit_project_registry_without_runtime_root_clears_global(
-    tmp_path: Path, isolated_runtime: Path,
+    tmp_path: Path,
 ) -> None:
-    source, global_path = _default_runtime_project_and_global_registries(tmp_path, isolated_runtime)
+    source, global_path = _default_runtime_project_and_global_registries(tmp_path)
 
     bind_code, bound = _run_cli_json([
         "--runtime-root", str(global_path.parent),
@@ -1346,9 +1339,9 @@ def test_unbind_agent_thread_explicit_project_registry_without_runtime_root_clea
 
 
 def test_bind_agent_thread_explicit_project_registry_ignores_colliding_global_goal_from_other_repo(
-    tmp_path: Path, isolated_runtime: Path,
+    tmp_path: Path,
 ) -> None:
-    _source_a, global_path = _default_runtime_project_and_global_registries(tmp_path, isolated_runtime)
+    _source_a, global_path = _default_runtime_project_and_global_registries(tmp_path)
     global_before = global_path.read_bytes()
 
     repo_b = tmp_path / "repo-b"
@@ -1378,9 +1371,11 @@ def test_bind_agent_thread_explicit_project_registry_ignores_colliding_global_go
 
 
 def test_bind_agent_thread_standalone_registry_succeeds_when_default_global_is_corrupt(
-    tmp_path: Path, isolated_runtime: Path,
+    tmp_path: Path,
 ) -> None:
-    global_path = global_registry_path(isolated_runtime)
+    from loopx import paths
+
+    global_path = global_registry_path(paths.DEFAULT_RUNTIME_ROOT)
     global_path.parent.mkdir(parents=True, exist_ok=True)
     global_path.write_text("{not-valid-json\n", encoding="utf-8")
 

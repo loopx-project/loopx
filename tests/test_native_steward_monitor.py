@@ -681,10 +681,10 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     if stopped_recovery is not None:
         assert store.load_turn(sid, stopped_recovery["turn_id"]) == stopped_recovery
     if background_recovered:
-        # Queued input joins the journal only at dequeue.
+        # The owning App conversation still mirrors the queued user input.
         # The background observation must not add a provider message of its own.
         transport._web_projection_scan_at = 0
-
+        writes.append(("steward-app", "**你（App）**\n\n" + queued_request["message"]))
     transport.reconcile()
     transport.reconcile()
     assert capture.read_bytes() == calls and steward[2].writes == writes
