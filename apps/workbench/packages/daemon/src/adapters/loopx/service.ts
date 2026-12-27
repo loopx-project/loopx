@@ -11,7 +11,7 @@ import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor,
 import { AttachmentStore, imagePathNote } from '../../attachments.js';
 import { MAX_FILE_BYTES, MAX_UPLOADS, MAX_VIDEO_BYTES } from '../../videos.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, defaultGoalTitle, CORE_GOAL_TEXT_MAX, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, defaultGoalTitle, CORE_GOAL_TEXT_MAX, CoreError, coreJson, coreRegistryIdentity, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, sessionCoreCli, laneOf, workspaceRef, type GoalDraft } from './core.js';
 import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import type { PermissionMode as ManagedPermissionMode } from './handoff-destination.js';
@@ -157,6 +157,20 @@ function send(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(value));
 }
+
+/** How long a conversation Core could not bind waits before it is asked again. */
+const LANE_RETRY_MS = 60_000;
+
+function laneBindingVersion(binding: LoopxBinding): string {
+  return [
+    binding.goalId, binding.goalAgentId, binding.managedAgentId ?? '', binding.workspace, binding.permission,
+    binding.goalMissing ? 'goal-missing' : '', binding.managedLaunch ? 'managed' : '', binding.handoff ? 'handoff' : '',
+  ].join('\0');
+}
+
+/** What only an agent that was asked can produce. Session start-up notices are not among them. */
+const AGENT_OUTPUT = new Set(['message.delta', 'message.replace', 'reasoning.delta', 'tool.start', 'tool.update', 'tool.end',
+  'plan.updated', 'plan.delta', 'plan.completed', 'input.request', 'approval.request']);
 
 export interface PendingGoalCreatePromotion {
   mode: 'create';
@@ -509,20 +523,101 @@ export class LoopxService implements LoopxHooks {
   }
 
   async context(threadId: string): Promise<string> {
-    const binding = this.bindings.get(threadId);
-    if (!binding) return '';
+    const initial = this.bindings.get(threadId);
+    if (!initial) return '';
     const refs = this.manager?.references;
     const sessionRetrievalEnabled = refs?.isSessionRetrievalEnabled() === true;
     const sessionRetrievalPromptMode = sessionRetrievalEnabled ? (refs?.sessionRetrievalPromptMode() ?? 'off') : 'off';
-    const opts = {
-      sessionRetrievalEnabled,
-      sessionRetrievalPromptMode,
-      ...(sessionRetrievalPromptMode === 'gated'
-        ? { sessionRetrievalGatedHints: refs?.gatedRetrievalHints(threadId, binding) }
-        : {}),
-    };
-    try { return goalContextBlock(binding, await this.states.get(binding.goalId), undefined, opts); }
-    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), opts); }
+    // State and lane reads can suspend while the CLI identity changes. Retry once
+    // against the new Core, then fail closed instead of rendering stale authority.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const binding = this.bindings.get(threadId);
+      if (!binding) return '';
+      const bindingVersion = laneBindingVersion(binding);
+      const registry = coreRegistryIdentity(this.cli);
+      const opts = {
+        sessionRetrievalEnabled,
+        sessionRetrievalPromptMode,
+        ...(sessionRetrievalPromptMode === 'gated'
+          ? { sessionRetrievalGatedHints: refs?.gatedRetrievalHints(threadId, binding) }
+          : {}),
+        coreCli: sessionCoreCli(this.cli),
+      };
+      await this.coreLane(threadId, binding, registry);
+      let state: GoalState | null = null;
+      let unavailable: string | undefined;
+      try { state = await this.states.get(binding.goalId); }
+      catch (err) { unavailable = err instanceof Error ? err.message : String(err); }
+      const latest = this.bindings.get(threadId);
+      if (!latest) return '';
+      if (coreRegistryIdentity(this.cli) !== registry || laneBindingVersion(latest) !== bindingVersion) continue;
+      const current = latest.coreBinding && latest.coreRegistry !== registry
+        ? { ...latest, coreBinding: undefined }
+        : latest;
+      return goalContextBlock(current, state, unavailable, opts);
+    }
+    const binding = this.bindings.get(threadId);
+    if (!binding) return '';
+    return goalContextBlock(
+      { ...binding, coreBinding: undefined }, null, 'core_changed',
+      {
+        sessionRetrievalEnabled,
+        sessionRetrievalPromptMode,
+        ...(sessionRetrievalPromptMode === 'gated'
+          ? { sessionRetrievalGatedHints: refs?.gatedRetrievalHints(threadId, binding) }
+          : {}),
+        coreCli: false,
+      },
+    );
+  }
+
+  private laneReads = new Map<string, Promise<LoopxBinding | null>>();
+  private laneRefusals = new Map<string, number>();
+
+  /**
+   * Core's record of a conversation that does its own work, as an Agent lane of its Goal. Core is
+   * asked once per conversation and again a minute after a refusal. A confirmation is valid only
+   * for the registry that recorded it: switching Core with the same Goal id must reconfirm. A
+   * conversation Core manages or hands off executes nothing and is never bound.
+   */
+  private coreLane(threadId: string, binding: LoopxBinding, registry: string): Promise<LoopxBinding | null> {
+    const laneIdentity = laneBindingVersion(binding);
+    const managed = binding.goalMissing || binding.managedLaunch || binding.handoff;
+    const confirmed = !managed && binding.coreBinding && binding.coreRegistry === registry
+      && binding.coreBindingVersion === laneIdentity;
+    if (confirmed) return Promise.resolve(null);
+    if (binding.coreBinding || binding.coreRegistry || binding.coreBindingVersion) {
+      this.bindings.update(threadId, {
+        coreBinding: undefined, coreRegistry: undefined, coreBindingVersion: undefined,
+      });
+      binding = this.bindings.get(threadId) ?? {
+        ...binding, coreBinding: undefined, coreRegistry: undefined, coreBindingVersion: undefined,
+      };
+    }
+    if (managed) return Promise.resolve(null);
+    const currentLaneIdentity = laneBindingVersion(binding);
+    const laneKey = `${threadId}\0${registry}\0${currentLaneIdentity}`;
+    const refused = this.laneRefusals.get(laneKey);
+    if (refused !== undefined && Date.now() - refused < LANE_RETRY_MS) return Promise.resolve(null);
+    let read = this.laneReads.get(laneKey);
+    if (!read) {
+      read = recordWorkbenchThreadBinding(this.cli, binding.goalId, threadId, binding.managedAgentId || binding.goalAgentId)
+        .then(result => {
+          if (result.status !== 'recorded') { this.laneRefusals.set(laneKey, Date.now()); return null; }
+          const current = this.bindings.get(threadId);
+          const currentIdentity = current ? laneBindingVersion(current) : null;
+          // A late reply from the previous Core or an obsolete binding version
+          // must not become this conversation's current write authority.
+          if (coreRegistryIdentity(this.cli) !== registry || currentIdentity !== currentLaneIdentity) return null;
+          this.bindings.update(threadId, {
+            coreBinding: laneOf(result), coreRegistry: registry, coreBindingVersion: currentLaneIdentity,
+          });
+          return this.bindings.get(threadId);
+        })
+        .finally(() => { this.laneReads.delete(laneKey); });
+      this.laneReads.set(laneKey, read);
+    }
+    return read;
   }
 
   refuse(threadId: string, request: ApprovalRequest): { optionId: string } | { cancelled: true } | null {
@@ -1497,7 +1592,23 @@ export class LoopxService implements LoopxHooks {
       this.bindings.set(thread.id, { ...binding, goalTitle: state.title, basis: 'workbench', source: 'join' });
       manager.announceLoopx(thread.id);
       manager.autoHandover.setOverride(thread.id, false);
-      const coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
+      const joinRegistry = coreRegistryIdentity(this.cli);
+      const joinVersion = laneBindingVersion(this.bindings.get(thread.id)!);
+      let coreBinding = await recordWorkbenchThreadBinding(this.cli, goalId, thread.id, managedAgentId || goalAgentId);
+      const currentBinding = this.bindings.get(thread.id);
+      const sameCore = coreRegistryIdentity(this.cli) === joinRegistry;
+      const sameVersion = currentBinding !== null && laneBindingVersion(currentBinding) === joinVersion;
+      if (coreBinding.status === 'recorded' && (!sameCore || !sameVersion)) {
+        coreBinding = {
+          ...coreBinding, status: 'unavailable',
+          reason: sameCore ? 'binding_changed_during_core_join' : 'core_changed_during_core_join',
+        };
+      }
+      if (coreBinding.status === 'recorded') {
+        this.bindings.update(thread.id, {
+          coreBinding: laneOf(coreBinding), coreRegistry: joinRegistry, coreBindingVersion: joinVersion,
+        });
+      }
       const started = text ? await manager.startTurn(thread.id, { text, fromUser: true } as never) : null;
       const receipt = { threadId: thread.id, coreBinding, ...(started && 'turnId' in started ? { turnId: started.turnId } : {}) };
       attempt?.complete(receipt);
