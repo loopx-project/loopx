@@ -74,13 +74,118 @@ def _is_safe_visible_steered_answer(raw_visible: str) -> bool:
     return not any(marker in lowered for marker in _INTERNAL_CONTROL_PAYLOAD_MARKERS)
 
 
-def _managed_answer(built: Mapping[str, object]) -> str:
+_MANAGED_RESULT_LABELS: dict[str, dict[str, str]] = {
+    "zh": {
+        "validated_progress": "已推进",
+        "validated_completion": "已完成",
+        "user_action_required": "需要你拍板",
+        "replan_required": "已完成重规划",
+        "repair_required": "需修复",
+        "iteration_failed": "本轮失败",
+        "evidence": "关键产出",
+        "next": "下一步",
+        "action": "需要你处理",
+    },
+    "en": {
+        "validated_progress": "Progress",
+        "validated_completion": "Completed",
+        "user_action_required": "Action needed",
+        "replan_required": "Replanned",
+        "repair_required": "Repair needed",
+        "iteration_failed": "Iteration failed",
+        "evidence": "Key updates",
+        "next": "Next step",
+        "action": "Action required",
+    },
+    "ja": {
+        "validated_progress": "進捗あり",
+        "validated_completion": "完了",
+        "user_action_required": "確認が必要",
+        "replan_required": "再計画済み",
+        "repair_required": "修復が必要",
+        "iteration_failed": "実行失敗",
+        "evidence": "主な成果",
+        "next": "次のステップ",
+        "action": "対応が必要",
+    },
+}
+
+
+def _detect_display_locale(*texts: str) -> str:
+    combined = "\n".join(t for t in texts if t)
+    if any("\u3040" <= ch <= "\u30ff" for ch in combined):
+        return "ja"
+    if any("\u4e00" <= ch <= "\u9fff" for ch in combined):
+        return "zh"
+    return "en" if combined.strip() else "zh"
+
+
+def _request_language_hint(native_request: Mapping[str, object] | None) -> str:
+    if not isinstance(native_request, Mapping):
+        return ""
+    task_ctx = as_mapping(native_request.get("task_context"))
+    parts: list[str] = []
+    selected = as_mapping(task_ctx.get("selected_todo"))
+    if isinstance(selected.get("text"), str):
+        parts.append(selected["text"])
+    replan_obl = as_mapping(task_ctx.get("autonomous_replan_obligation"))
+    core_goal = as_mapping(as_mapping(replan_obl.get("replan_context")).get("core_goal"))
+    if isinstance(core_goal.get("objective"), str):
+        parts.append(core_goal["objective"])
+    agent_ch = as_mapping(as_mapping(task_ctx.get("interaction_contract")).get("agent_channel"))
+    if isinstance(agent_ch.get("primary_action"), str):
+        parts.append(agent_ch["primary_action"])
+    return "\n".join(parts)
+
+
+def _managed_answer(built: Mapping[str, object], *, context_text: str = "") -> str:
     from ...control_plane.content_digest import ENVELOPED_SHA256_PATTERN
 
-    summary = str(built.get("summary") or "")
-    if built.get("result_kind") == "wait" and ENVELOPED_SHA256_PATTERN.fullmatch(summary):
-        return str(built.get("next_action") or "")
-    return summary
+    kind = str(built.get("result_kind") or "").strip()
+    summary = str(built.get("summary") or "").strip()
+    next_action = str(built.get("next_action") or "").strip()
+    if kind == "wait":
+        if ENVELOPED_SHA256_PATTERN.fullmatch(summary):
+            return next_action
+        return summary
+
+    raw_evidence = built.get("work_evidence")
+    evidence: list[str] = []
+    if isinstance(raw_evidence, list):
+        for entry in raw_evidence:
+            if not isinstance(entry, str):
+                continue
+            item = entry.strip()
+            if item and item != summary and item not in evidence:
+                evidence.append(item)
+            if len(evidence) >= 3:
+                break
+
+    if not summary and not next_action and not evidence:
+        return ""
+
+    # Prefer the Goal's language when present; otherwise follow the reply prose itself.
+    locale = _detect_display_locale(context_text) if context_text.strip() else _detect_display_locale(summary, next_action, *evidence)
+    labels = _MANAGED_RESULT_LABELS.get(locale, _MANAGED_RESULT_LABELS["zh"])
+    status_label = labels.get(kind)
+
+    sections: list[str] = []
+    if status_label and summary:
+        sections.append(f"**{status_label}**\n\n{summary}")
+    elif summary:
+        sections.append(summary)
+    elif status_label:
+        sections.append(f"**{status_label}**")
+
+    if evidence:
+        bullets = "\n".join(f"- {item}" for item in evidence)
+        sections.append(f"**{labels['evidence']}**\n{bullets}")
+
+    if next_action and next_action != summary:
+        next_heading = labels["action"] if kind == "user_action_required" else labels["next"]
+        sections.append(f"**{next_heading}**\n{next_action}")
+
+    return "\n\n".join(sections)
 
 
 def _resolve_live_steered_wait_answer(
@@ -1014,7 +1119,7 @@ def execute_steward_turn(
             may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
                            and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
-            managed_answer = _managed_answer(built)
+            managed_answer = _managed_answer(built, context_text=_request_language_hint(native_request))
         # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
@@ -1040,9 +1145,6 @@ def execute_steward_turn(
             # An observation in the original Chat result, never a grant for a later task.
             read_only = managed_policy is not None and managed_policy.get("type") == "readOnly"
             stopped_answer = managed_answer if kind == "user_action_required" or observation_only else ""
-            next_action = built.get("next_action")
-            if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
-                stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             if kind == "wait" and not stopped_answer:
                 stopped_answer = _resolve_live_steered_wait_answer(
                     host.store,
@@ -1147,12 +1249,9 @@ def execute_steward_turn(
         if built.get("result_kind") != raw_kind:
             return None
         if managed_turn or steward_advancement:
-            managed_answer = _managed_answer(built)
+            managed_answer = _managed_answer(built, context_text=_request_language_hint(native_request))
         if managed_native and not dispatch_governance and raw_kind in ("user_action_required", "wait"):
-            next_action = built.get("next_action")
             stopped_answer = managed_answer if raw_kind == "user_action_required" else ""
-            if raw_kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
-                stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             stop_answers[(built["turn_key"], raw_kind)] = (stopped_answer, True)
         return built
 

@@ -312,6 +312,14 @@ STRUCTURED_RESULT_RULE = (
     "No Markdown fence. Omit unused optional fields."
 )
 
+HUMAN_READABLE_RESULT_LANGUAGE_RULE = (
+    "Write human-facing prose fields (summary, next_action, work_evidence, validation_evidence) "
+    "in the Goal objective's language (concise Chinese when the Goal is Chinese or unspecified); "
+    "state what changed and what decision or check is needed plainly without dumping raw internal IDs "
+    "(such as todo_<hex> or goal-<uuid>). Keep machine enum/ID fields (result_kind, delivery_batch_scale, "
+    "delivery_outcome, evidence_ids) in exact ASCII contract tokens."
+)
+
 STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
     "- work_evidence: material work requires 1-8 public-safe strings (<=240 characters each, "
     "<=1200 total). validation_evidence is optional. Omit both for wait, user_action_required "
@@ -337,6 +345,7 @@ def build_codex_material_result_instructions(
         "validated_completion, repair_required and replan_required. "
         "Leave progress_observation_json empty unless required.",
         EXECUTION_PROFILE_EVIDENCE_RULE,
+        HUMAN_READABLE_RESULT_LANGUAGE_RULE,
         PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE,
         MATERIAL_PATH_DELTA_MODE_RULE,
         UNCHANGED_PATH_DELTA_MODE_RULE,
@@ -365,6 +374,7 @@ def build_structured_result_schema_rules(
         + (STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE + "\n" if has_execution_profile else "")
         + "- summary: what changed or why stopped (<=400 chars, optional for wait)\n"
         "- next_action: concrete next step (<=1200 chars). For wait, give the reason and resume condition here once.\n"
+        f"{HUMAN_READABLE_RESULT_LANGUAGE_RULE}\n"
         f"- delivery_batch_scale (material results): {' | '.join(DELIVERY_BATCH_SCALE_CHOICES)}\n"
         f"- delivery_outcome (material results): {' | '.join(_SETTLEABLE_DELIVERY_OUTCOME_CHOICES)} (surface_only cannot settle)\n"
         "- vision_unchanged_reason: for material work on the same path without a Vision update, "

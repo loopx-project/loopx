@@ -1498,7 +1498,95 @@ button.goal-task-session { padding-inline: 7px; }
 .original-fail-card .goal-failure { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .original-fail-hint { margin: 0; color: var(--text); font-size: 12px; }
 .original-attachment-placeholder { color: var(--text); font-size: 13px; }
-.turn-result-source { color: var(--muted); font-size: 13px; }
+.turn-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.turn-result-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.turn-result-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1;
+}
+.turn-result-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+}
+.turn-result-status.is-done {
+  color: var(--text);
+}
+.turn-result-status.is-done .turn-result-dot {
+  background: var(--positive, #2f7d5b);
+}
+.turn-result-status.is-attention {
+  color: var(--wb-amber, #b97336);
+  border-color: color-mix(in srgb, var(--wb-amber, #b97336) 28%, var(--border));
+}
+.turn-result-status.is-attention .turn-result-dot {
+  background: var(--wb-amber-dot, #c98648);
+}
+.turn-result-status.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border));
+}
+.turn-result-status.is-error .turn-result-dot {
+  background: var(--danger);
+}
+.turn-result-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.turn-result-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.turn-result-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.turn-result-list li > .turn-result-item > p {
+  margin: 0;
+}
+.turn-result-next-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-strong);
+}
+.turn-result-next-block.is-attention {
+  border-left-color: var(--wb-amber-dot, #c98648);
+}
+.turn-result-next-body > p:first-child {
+  margin-top: 0;
+}
+.turn-result-next-body > p:last-child {
+  margin-bottom: 0;
+}
+.turn-result-source { color: var(--muted); font-size: 12.5px; }
 .turn-result-source summary { cursor: pointer; }
 .turn-result-source pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
 

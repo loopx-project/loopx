@@ -311,6 +311,74 @@ def test_finalize_preserves_managed_stop_answer_before_incomplete_fallback():
     assert "已调用执行器" in without_stop_answer["message"]
 
 
+def test_execution_prompt_rules_require_goal_language_human_prose_and_ascii_contract_tokens():
+    from loopx.control_plane.quota.execution_prompt_rules import (
+        HUMAN_READABLE_RESULT_LANGUAGE_RULE,
+        build_codex_material_result_instructions,
+        build_structured_result_schema_rules,
+    )
+
+    schema_rules = build_structured_result_schema_rules(allow_completion=True, has_execution_profile=True)
+    material_rules = " ".join(build_codex_material_result_instructions({"replan_admitted": True}))
+    for text in (schema_rules, material_rules):
+        assert HUMAN_READABLE_RESULT_LANGUAGE_RULE in text
+        assert "Goal objective's language" in text
+        assert "ASCII contract tokens" in text
+
+
+def test_managed_answer_formats_structured_localized_markdown_and_keeps_wait_unchanged():
+    from loopx.capabilities.native_chat.steward_turn_execution import _managed_answer
+
+    zh_progress = _managed_answer(
+        {
+            "result_kind": "validated_progress",
+            "summary": "已完成底部胶囊融合并提交 PR #12650。",
+            "work_evidence": ["手机高度减少 48px", "定向单测 51/51 全绿", "已完成底部胶囊融合并提交 PR #12650。"],
+            "next_action": "等待审阅并合入 PR #12650。",
+        },
+        context_text="推进目标：持续优化 Loop Workbench 移动体验",
+    )
+    assert zh_progress.startswith("**已推进**\n\n已完成底部胶囊融合并提交 PR #12650。")
+    assert "**关键产出**\n- 手机高度减少 48px\n- 定向单测 51/51 全绿" in zh_progress
+    assert "**下一步**\n等待审阅并合入 PR #12650。" in zh_progress
+
+    zh_stop = _managed_answer(
+        {
+            "result_kind": "user_action_required",
+            "summary": "当前 9 个 PR 均已就绪等待合入。",
+            "next_action": "请确认是否合入 #12650 和 #12652。",
+        },
+        context_text="推进目标：优化移动体验",
+    )
+    assert "**需要你拍板**" in zh_stop
+    assert "**需要你处理**\n请确认是否合入 #12650 和 #12652。" in zh_stop
+
+    en_stop = _managed_answer(
+        {
+            "result_kind": "user_action_required",
+            "summary": "All PRs are ready for owner merge.",
+            "next_action": "Review and merge PR #12650.",
+        },
+        context_text="Advance goal: polish workbench mobile viewport",
+    )
+    assert "**Action needed**" in en_stop
+    assert "**Action required**\nReview and merge PR #12650." in en_stop
+
+    ja_replan = _managed_answer(
+        {
+            "result_kind": "replan_required",
+            "summary": "再計画を完了しました。",
+            "next_action": "次のタスクを確認してください。",
+        },
+        context_text="目標：モバイル画面を改善する",
+    )
+    assert "**再計画済み**" in ja_replan
+    assert "**次のステップ**" in ja_replan
+
+    assert _managed_answer({"result_kind": "wait", "summary": "Waiting on CI.", "next_action": "Retry later."}) == "Waiting on CI."
+    assert _managed_answer({"result_kind": "user_action_required", "summary": "", "next_action": ""}) == ""
+
+
 def test_original_progress_summary_is_a_bounded_typed_host_field():
     from loopx.capabilities.native_chat.managed_progress import _original_summary
 
