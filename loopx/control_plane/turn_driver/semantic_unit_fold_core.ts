@@ -1,4 +1,6 @@
 import {createHash} from "node:crypto";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {requireBoolean} from "../runtime_decode.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {getHostCapabilities} from "../hosts/host_harness_capabilities.ts";
 export {
@@ -18,6 +20,7 @@ export const SEMANTIC_UNIT_ANCHOR_SCHEMA_VERSION = "loopx_semantic_unit_anchor_v
 export const SEMANTIC_UNIT_FOLD_SWAP_SCHEMA_VERSION = "loopx_semantic_unit_fold_swap_v0" as const;
 
 export const DEFAULT_TODO_FOLD_MIN_NET_SAVINGS_TOKENS = 64;
+export const LONG_HORIZON_MIN_NET_SAVINGS_TOKENS = 4096;
 export const DEFAULT_TODO_FOLD_AMORTIZATION_DIVISOR = 20;
 export const MAX_TODO_FOLD_FAILURE_FACTS = 32;
 export const MAX_TODO_FOLD_OPEN_OBLIGATIONS = 64;
@@ -372,6 +375,30 @@ export function formatSemanticUnitReceiptText(params: {
     lines.push("--- obs_next_cmd ---", params.obsOutput);
   }
   return lines.join("\n");
+}
+
+export function isLongHorizonWorkload(value: unknown): boolean {
+  return typeof value === "string" && value.trim() === "long_horizon";
+}
+
+// Resolve active policy before staging a command. Cost probes still need to
+// measure provisional replacements without applying a second policy floor.
+export function longHorizonSavingsFloor(
+  minimum: number | null,
+  coldPrefill: number | null,
+  debugOverride: unknown,
+): number {
+  const debug = debugOverride !== undefined && requireBoolean(debugOverride, "debug_allow_early_fold");
+  const floor = minimum ?? LONG_HORIZON_MIN_NET_SAVINGS_TOKENS;
+  if (!debug && floor < LONG_HORIZON_MIN_NET_SAVINGS_TOKENS) {
+    throw new EffectRuntimeRequestError(
+      `long_horizon requires min_net_savings_tokens >= ${LONG_HORIZON_MIN_NET_SAVINGS_TOKENS}`,
+    );
+  }
+  if (!debug && coldPrefill === 0) {
+    throw new EffectRuntimeRequestError("long_horizon requires positive or automatic cold_prefill_amortization_tokens");
+  }
+  return floor;
 }
 
 export function evaluateSemanticUnitTokenBudget(params: {

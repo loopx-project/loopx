@@ -148,3 +148,69 @@ test("projectResearchModeContextSlot bounds prompt markdown and caps dead_end_le
   assert.equal((slot.prompt_markdown as string).length <= 3200, true);
   assert.equal((slot.prompt_markdown as string).endsWith("...[bounded H2 brief]"), true);
 });
+
+test("long-horizon fold policy survives CLI overrides and preserves explicit off", () => {
+  const goal_policy = {turn_execution: {workload_class: "long_horizon", fold_mode: "high_watermark"}};
+  const resolve = (cli_semantic_unit_fold: Record<string, unknown>, policy: object = goal_policy) =>
+    resolveTurnExecutionConfig({goal_policy: policy, cli_semantic_unit_fold}).semantic_unit_fold as
+      Record<string, unknown> | null;
+  const early = {min_net_savings_tokens: 1, cold_prefill_amortization_tokens: 0};
+  assert.equal(resolve({...early, enabled: false}), null);
+  assert.equal(resolve({mode: "off", ...early}), null);
+  assert.throws(() => resolve({...early, workload_class: "routine_smoke"}), /min_net_savings_tokens/);
+  assert.throws(() => resolve({...early, debug_allow_early_fold: "true"}), /debug_allow_early_fold/);
+  assert.throws(() => resolve({cold_prefill_amortization_tokens: 0}), /cold_prefill_amortization_tokens/);
+  assert.equal(resolve({...early, debug_allow_early_fold: true})?.min_net_savings_tokens, 1);
+  assert.equal(resolve({min_net_savings_tokens: 4096})?.min_net_savings_tokens, 4096);
+  assert.equal(resolve({min_net_savings_tokens: 8192})?.min_net_savings_tokens, 8192);
+  const inherited = {semantic_unit_fold: {enabled: true, workload_class: "long_horizon"}};
+  assert.equal(resolve({workload_class: "routine_smoke"}, inherited)?.min_net_savings_tokens, 4096);
+  assert.equal(resolve({enabled: true, ...early}, {})?.cold_prefill_amortization_tokens, 0);
+});
+
+test("epoch resets inherit the long budget independently of activation and Todo debug settings", () => {
+  const goal_policy = {turn_execution: {workload_class: "long_horizon"}};
+  const epoch = {enabled: true, workload_class: "routine_smoke"};
+  const resolved = resolveTurnExecutionConfig({goal_policy, epoch_prefetch: epoch});
+  assert.deepEqual(resolved.epoch_prefetch, {...epoch, workload_class: "long_horizon"});
+  assert.equal(epoch.workload_class, "routine_smoke");
+  assert.equal(resolved.semantic_unit_fold, null);
+  assert.equal(resolved.active, false);
+  assert.deepEqual(resolved.projection, resolveTurnExecutionConfig({}).projection);
+  assert.equal(resolveTurnExecutionConfig({goal_policy}).epoch_prefetch, undefined);
+  const early = {...epoch, min_net_savings_tokens: 4095};
+  const disabled = {...early, enabled: false};
+  assert.deepEqual(resolveTurnExecutionConfig({goal_policy, epoch_prefetch: disabled}).epoch_prefetch, disabled);
+  assert.deepEqual(resolveTurnExecutionConfig({epoch_prefetch: early}).epoch_prefetch, early);
+
+  const cli_semantic_unit_fold = {enabled: true, workload_class: "long_horizon", debug_allow_early_fold: true};
+  const resolve = (epoch_prefetch: Record<string, unknown>) =>
+    resolveTurnExecutionConfig({cli_semantic_unit_fold, epoch_prefetch});
+  assert.throws(() => resolve(early), /min_net_savings_tokens/);
+  assert.throws(() => resolve({...epoch, cold_prefill_amortization_tokens: 0}), /cold_prefill_amortization_tokens/);
+  assert.throws(() => resolve({...early, debug_allow_early_fold: "true"}), /debug_allow_early_fold/);
+  const debug = {...early, debug_allow_early_fold: true};
+  assert.deepEqual(resolve(debug).epoch_prefetch, {...debug, workload_class: "long_horizon"});
+});
+
+test("managed Goal continuation protects active folds and epochs without opting either in", () => {
+  const managed = {managed_goal_continuation: true};
+  const ordinary = {enabled: true, workload_class: "routine_smoke"};
+  assert.deepEqual(resolveTurnExecutionConfig(managed), resolveTurnExecutionConfig({}));
+  const off = resolveTurnExecutionConfig({
+    ...managed, cli_fold_mode: "off", goal_policy: {semantic_unit_fold: {...ordinary, min_net_savings_tokens: 1}},
+  });
+  assert.equal(off.semantic_unit_fold, null);
+  const result = resolveTurnExecutionConfig({...managed, cli_semantic_unit_fold: ordinary});
+  const fold = result.semantic_unit_fold as Record<string, unknown>;
+  assert.equal(fold.min_net_savings_tokens, 4096);
+  assert.equal(result.epoch_prefetch, undefined);
+  const epoch = resolveTurnExecutionConfig({...managed, epoch_prefetch: ordinary});
+  assert.deepEqual(epoch.epoch_prefetch, {...ordinary, workload_class: "long_horizon"});
+  assert.equal(epoch.semantic_unit_fold, null);
+  const early = {...ordinary, cold_prefill_amortization_tokens: 0};
+  assert.throws(() => resolveTurnExecutionConfig({...managed, epoch_prefetch: early}), /cold_prefill_amortization_tokens/);
+  const debug = {...early, debug_allow_early_fold: true};
+  assert.deepEqual(resolveTurnExecutionConfig({...managed, epoch_prefetch: debug}).epoch_prefetch,
+    {...debug, workload_class: "long_horizon"});
+});

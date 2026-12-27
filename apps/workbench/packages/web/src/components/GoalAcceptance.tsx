@@ -3,11 +3,13 @@ import { t } from '../i18n';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
-import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
+import { DiscussItem, GoalItemActions } from './GoalItemActions';
+import { GoalDeliveryGraph } from './GoalDeliveryGraph';
 import { IconAlertTriangle, IconChevron, IconShield } from './icons';
 import {
   adoptPlan,
   bindMountedVerifyTreePacks,
+  bootstrapGoalAcceptanceTree,
   createAcceptanceTreeReadArbiter,
   criterionStates,
   gateCounts,
@@ -70,19 +72,10 @@ export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.
   hasAcceptanceTree?: boolean;
   onOpenAcceptance?: () => void;
 }) {
-  const actions = useContext(GoalItemActions);
   const tasks = data.executionTasks;
   const guards = data.verifySummary?.guards ?? [];
-  const todos = detail ? [...detail.userTodos.items, ...detail.agentTodos.items] : [];
   const rows = (data.deliveryChecks ?? []).filter(row => row.source !== 'core' || !tasks
     || row.group !== 'other' || !isRedundantGoalSummary(detail?.title ?? data.goal.title, row.title));
-  const core = rows.filter(row => row.source === 'core');
-  const total = core.length + (tasks?.total ?? 0);
-  const done = core.filter(row => row.group === 'completed').length + (tasks?.completed ?? 0);
-  const groups = [
-    ['failed', 'loopx.delivery.blocked'], ['awaitingReview', 'loopx.delivery.awaitingReview'],
-    ['running', 'loopx.delivery.inProgress'], ['other', 'loopx.delivery.remaining'], ['completed', 'loopx.tasks.state.done'],
-  ] as const;
   const hasTasks = (tasks?.total ?? 0) > 0 || (tasks?.items.length ?? 0) > 0;
   if (!rows.length && !hasTasks && !guards.length) {
     const packStatus = data.verifySummary?.packStatus;
@@ -97,10 +90,13 @@ export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.
     />;
   }
   return <section className="gs-card gs-delivery" data-testid="goal-delivery">
-    <div className="gs-between">
-      <h3 className="gs-title">{t(data.mountedVerifyTree ? 'loopx.delivery.results' : 'loopx.delivery.title')}</h3>
-      {!!total && <span className="gs-meta">{t('loopx.delivery.ratio', done, total)}</span>}
-    </div>
+    {rows.length > 0 || hasTasks ? (
+      <GoalDeliveryGraph key={data.goal.id} rows={rows} data={data} detail={detail} />
+    ) : (
+      <div className="gs-between">
+        <h3 className="gs-title">{t(data.mountedVerifyTree ? 'loopx.delivery.results' : 'loopx.delivery.title')}</h3>
+      </div>
+    )}
     {guards.map((guard, i) => <details className="gs-check-text" key={i}>
       <summary><span>{guard.reason || guard.evidenceRequired}</span><IconChevron open size={15} /></summary>
       <div className="gs-check-body">
@@ -108,42 +104,6 @@ export function DeliveryChecks({ data, detail, hasAcceptanceTree = Boolean(data.
         <DiscussItem inline next={guard.reason || guard.evidenceRequired} />
       </div>
     </details>)}
-    {tasks && tasks.total > tasks.items.length && <p className="gs-meta">{t('loopx.delivery.recent', tasks.items.length)}</p>}
-    {groups.map(([group, key]) => {
-      const items = rows.filter(row => row.group === group);
-      if (!items.length) return null;
-      const allOpen = group === 'other' && items.every(row =>
-        row.source === 'core' && todos.some(todo => todo.id === row.id && todo.status === 'open'));
-      const label = t(allOpen ? 'loopx.tasks.state.open' : key);
-      return <div key={group} data-group={group}>
-        <h4>{label} · {items.length}</h4>
-        <ul className="gs-checks">{items.map(row => {
-          const task = row.source === 'dispatch' && tasks?.items.find(item => item.id === row.id);
-          const todo = row.source === 'core' && todos.find(item => item.id === row.id);
-          const title = goalDisplayTitle(row.title);
-          const state = task && group === 'other' && (task.status === 'idle' ? t('status.idle')
-            : task.status === 'cancelled' || task.status === 'user_intervened' || task.status === 'queued_workspace' || task.status === 'awaiting_approval'
-              ? t(`mainConv.dock.status.${task.status}`) : null);
-          return <li className="gs-check" key={row.source + row.id}>
-            <details className="gs-check-text">
-              <summary><span>{state && state + ' · '}{title}</span><IconChevron open size={15} /></summary>
-              <div className="gs-check-body">
-                {task && <>
-                  <span className="gs-owner">{[task.agent, task.model].filter(Boolean).join(' · ')}</span>
-                  {task.errorMessage && <p>{task.errorMessage}</p>}
-                  {task.resultSummary && <p>{task.resultSummary}</p>}
-                </>}
-                {todo && <>
-                  {(todo.evidence || todo.note) && <p>{goalDisplayTitle(todo.evidence || todo.note || '')}</p>}
-                  {todo.reviewMaterials?.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
-                </>}
-                <DiscussItem inline delivery={title} status={state || label} />
-              </div>
-            </details>
-          </li>;
-        })}</ul>
-      </div>;
-    })}
     {!data.mountedVerifyTree && (data.verifySummary?.packStatus === 'absent'
       || data.verifySummary?.packStatus === 'unavailable') &&
       <PackStatusDetails status={data.verifySummary.packStatus} />}
@@ -750,12 +710,14 @@ export function AcceptanceTreeAdaptiveCard({
 
 function PackSuiteTreeBranch({
   pack,
+  isPublic = false,
   defaultOpen = false,
   writable = false,
   busy = false,
   onRunPack,
 }: {
   pack: MountedPackView;
+  isPublic?: boolean;
   defaultOpen?: boolean;
   writable?: boolean;
   busy?: boolean;
@@ -770,21 +732,24 @@ function PackSuiteTreeBranch({
   const domains = [...byDomain.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   const gateChipState: AcceptanceStatus | null =
     pack.boundGateVerdict === 'passed' ? 'accepted' : pack.boundGateVerdict === 'failed' ? 'failed' : pack.boundGateVerdict ? 'unverified' : null;
+  const heading = pack.description || (isPublic ? t('loopx.accept.tree.publicPackTitle') : pack.packId);
+  const showNotRunHint = !gateChipState || gateChipState === 'unverified';
 
   return (
     <details className="verify-tree-pack-node" open={defaultOpen} data-testid={`verify-tree-pack-${pack.packId}`}>
       <summary className="verify-tree-pack-summary">
         <div className="verify-tree-pack-head">
-          <strong>{pack.description || pack.packId}</strong>
-          {pack.description && <code className="verify-tree-pack-id">{pack.packId}</code>}
+          <strong>{heading}</strong>
           {pack.suiteCount > 0 && <span className="verify-tree-pack-count">{t('loopx.accept.tree.suiteCount', pack.suiteCount)}</span>}
           {gateChipState ? (
             <span className={`goal-accept-chip is-${gateChipState}`}>
               {t(`loopx.accept.status.${gateChipState}`)}
             </span>
-          ) : pack.repository ? (
-            <span className="goal-accept-chip">{t('loopx.accept.tree.notBound')}</span>
-          ) : null}
+          ) : (
+            <span className="verify-tree-status-pill" data-testid={`verify-tree-pack-status-${pack.packId}`}>
+              {pack.repository ? t('loopx.accept.tree.notBound') : t('loopx.accept.tree.notRun')}
+            </span>
+          )}
           {writable && pack.boundGateId && onRunPack && (
             <button
               type="button"
@@ -800,8 +765,14 @@ function PackSuiteTreeBranch({
               {t('loopx.accept.tree.runPack')}
             </button>
           )}
+          <span className="vt-chevron" aria-hidden="true" />
         </div>
       </summary>
+      {showNotRunHint && (
+        <p className="verify-tree-pack-hint" data-testid={`verify-tree-pack-hint-${pack.packId}`}>
+          {t('loopx.accept.tree.packNotRunHint')}
+        </p>
+      )}
       <details className="acceptance-tree-tech verify-tree-pack-tech">
         <summary>{t('loopx.accept.tree.technicalDetails')}</summary>
         <div className="acceptance-tree-tech-body">
@@ -811,6 +782,16 @@ function PackSuiteTreeBranch({
           {pack.suiteCount > 0 && <span>
             {t('loopx.accept.tree.shaVerified', pack.verifiedSuiteCount, pack.suiteCount)}
           </span>}
+          {pack.suites.some(s => s.sha256Short) && (
+            <ul className="verify-tree-tech-hashes">
+              {pack.suites.map(suite => (
+                <li key={`hash:${pack.packId}:${suite.path}`}>
+                  <code>{suite.sha256Short ?? 'sha256'}</code>
+                  <span>{suite.id}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </details>
       {domains.length > 0 && (
@@ -840,10 +821,10 @@ function PackSuiteTreeBranch({
                           : suite.path;
                     return (
                       <li key={`${pack.packId}:${suite.path}`}>
-                        <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
-                          {suite.sha256Short ?? 'sha256'}
-                        </span>
                         <code>{displayLabel}</code>
+                        {!suite.sha256Verified && (
+                          <span className="verify-tree-status-pill">{t('loopx.accept.tree.unverifiedHash')}</span>
+                        )}
                         {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
                       </li>
                     );
@@ -883,7 +864,11 @@ export function UnifiedVerifyTreeExplorer({
     <div className="acceptance-tree-card verify-tree-explorer" data-testid="unified-verify-tree-explorer">
       <div className="acceptance-tree-bar">
         <strong>{t('loopx.accept.tree.mountedTitle')}</strong>
-        <span className="verify-tree-total">{t('loopx.accept.tree.mountedSummary', packCount, suiteCount)}</span>
+        <span className="verify-tree-total">
+          {packCount === 1
+            ? t('loopx.accept.tree.suiteCount', suiteCount)
+            : t('loopx.accept.tree.mountedSummary', packCount, suiteCount)}
+        </span>
         <div className="acceptance-tree-escalations">
           {canBind && (
             <button
@@ -900,7 +885,7 @@ export function UnifiedVerifyTreeExplorer({
       </div>
 
       <div className="verify-tree-packs">
-        {mounted.publicPack && <PackSuiteTreeBranch pack={mounted.publicPack} />}
+        {mounted.publicPack && <PackSuiteTreeBranch pack={mounted.publicPack} isPublic />}
         {mounted.externalPacks.map(pack => (
           <PackSuiteTreeBranch
             key={pack.packId}
@@ -1118,6 +1103,22 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     }
   };
 
+  const handleBootstrapTree = async () => {
+    if (flight.current || !writable || !readback) return;
+    const providerRevision = readback.providerRevision;
+    const write = beginWrite();
+    try {
+      const updated = await bootstrapGoalAcceptanceTree(token, goal.goalId, providerRevision);
+      if (!write.current()) return;
+      applyReadback(updated);
+      setNotice(t('loopx.accept.tree.treeBootstrapped'));
+    } catch {
+      if (write.current()) setError(t('loopx.accept.unconfirmed'));
+    } finally {
+      endWrite(write);
+    }
+  };
+
   const gaps = observation?.gaps ?? [], guards = observation?.guards ?? [];
   const hasObservationContent = Boolean(gaps.length || guards.length || observation?.nextAction);
   const loading = !readback && !failed;
@@ -1137,6 +1138,17 @@ export function GoalAcceptance({ token, goal, readOnly = false, focus, onAskStew
     <div className="goal-acceptance-head">
       <h2>{t('loopx.accept.title')}</h2>
       {checks ? <span className={`goal-accept-chip is-${displayStatus(checks)}`}>{statusWord(displayStatus(checks))}</span> : null}
+      {writable && !contract?.acceptanceTree ? (
+        <button
+          type="button"
+          className="ghost"
+          data-testid="bootstrap-acceptance-tree-btn"
+          disabled={busy}
+          onClick={() => void handleBootstrapTree()}
+        >
+          {t('loopx.accept.tree.bootstrapTree')}
+        </button>
+      ) : null}
     </div>
     {failed && treeView ? <p className="goal-failure" role="alert">
       {t('loopx.accept.unavailable')} <button type="button" className="ghost" onClick={() => reload({ allowEmptyTree: true })}>{t('common.retry')}</button>

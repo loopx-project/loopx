@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools==83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopx-node-runtime"
+dynamic = ["version"]
+description = "Optional private Node.js runtime for LoopX"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0 AND LicenseRef-Node-js"
+license-files = ["LICENSE", "NOTICE", "LICENSE-MIT"]
+dependencies = []
+
+[tool.setuptools]
+packages = ["loopx_node_runtime"]
+
+[tool.setuptools.dynamic]
+version = {file = "VERSION"}

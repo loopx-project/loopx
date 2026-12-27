@@ -105,6 +105,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   const scroll = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const reorderRefreshSeqRef = useRef(0);
   const displayEvents = useMemo(() => mergeOptimisticEvents(events, optimistic.turns, threadId), [events, optimistic.turns, threadId]);
   const timeline = useMemo(() => buildTimeline(displayEvents), [displayEvents]);
   const waiting = useMemo(() => timeline.items.flatMap((item): SheetTarget[] =>
@@ -257,7 +258,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   };
   const state: ProactiveState = { runs, error: runsError, load: loadRuns, pending, failures, act };
 
-  const send = async (text: string, images: { data: string; mimeType: string }[], rawVideos: File[]) => {
+  const send = async (text: string, images: { data: string; mimeType: string }[], rawVideos: File[], mode?: 'send' | 'queue' | 'steer') => {
     let optTurn: ReturnType<typeof createOptimisticTurn> | null = null;
     let tempId: string | null = null;
     try {
@@ -294,7 +295,15 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
           late.turnId = result.turnId;
           optimistic.add(late);
         }
-      } else if (optTurn) optimistic.remove(optTurn.localId);
+      } else {
+        if (optTurn) optimistic.remove(optTurn.localId);
+        if ('queued' in result && mode === 'steer') {
+          await api.sendQueuedNow(threadId, result.id).catch(err => {
+            if (err instanceof ApiError && err.status === 404) return;
+            throw err;
+          });
+        }
+      }
       await api.thread(threadId).then(setThread).catch(() => undefined);
     } catch (e) {
       if (optTurn) optimistic.remove(optTurn.localId);
@@ -451,8 +460,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       onNotesChange={assistantImageQuotes.onNotesChange}
       noteImages={threadId ? { loadFile, loadImage } : undefined}
       draftKey={threadId ? `assistant-home:${threadId}` : 'assistant-home:new'} running={running} placeholder={handingTo ? t('desk.handingOver', agentLabel(handingTo)) : t('desk.chatPlaceholder')} disabled={Boolean(handingTo)}
-      onSend={async (text, images, _mentions, videos = []) => {
-        await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file));
+      onSend={async (text, images, _mentions, videos = [], _onCreated, _references, _identity, mode) => {
+        await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file), mode);
       }}
       onStop={() => threadId && void api.cancel(threadId).catch(report)} onError={setError}
       header={null} left={composerLeft} right={composerRight} commands={[]} actions={[]} hiddenCommands={[]} onAction={() => undefined}
@@ -462,7 +471,15 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
         const taken = await api.removeQueued(threadId!, id);
         return { ...taken, videos: await restoreVideos(api, threadId!, taken.videos) };
       }}
-      onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)} />
+      onSendQueuedNow={id => threadId && void api.sendQueuedNow(threadId, id).then(refresh).catch(report)}
+      onReorderQueued={threadId ? ids => {
+        const seq = ++reorderRefreshSeqRef.current;
+        return api.reorderQueued(threadId, ids)
+          .then(() => api.thread(threadId).then(t => {
+            if (reorderRefreshSeqRef.current === seq) setThread(cur => cur?.id === threadId ? t : cur);
+          }).catch(() => undefined))
+          .catch(e => { report(e); throw e; });
+      } : undefined} />
   </div>;
 
   return <div className={`chat-home${drawer ? ' drawer-open' : ''}${drawer && wide ? ' side-by-side' : ''}`} ref={root}>

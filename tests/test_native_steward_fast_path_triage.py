@@ -15,7 +15,7 @@ from loopx.capabilities.native_chat.steward_triage import (
     parse_steward_fast_path_intent,
     render_portfolio_triage_markdown,
 )
-from loopx.extensions.lark.presentation.triage_card import build_steward_triage_card
+from loopx.extensions.lark.ts_bridge import build_steward_triage_card
 
 
 def _todo(todo_id: str, *, role: str = "agent", status: str = "open", text: str = "work",

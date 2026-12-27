@@ -381,11 +381,23 @@ Minimal registry fields for this pattern are:
   "coordination": {
     "agent_model": "peer_v1",
     "registered_agents": ["codex-main-control", "codex-side-bypass"],
-    "write_scope": ["docs/**", "examples/**"],
-    "requires_parent_approval": ["write", "publish", "production-action"]
+    "write_scope": ["docs/**", "examples/**"]
   }
 }
 ```
+
+New root and child Goals omit `coordination.requires_parent_approval`.
+Current admission ignores every value of that retired field in existing
+registries, including custom entries. No registry migration is needed.
+Old records and signed receipts remain intact for replay. If a restriction
+existed only in that list, enforce it through the current scope, guards or
+host policy before upgrading.
+
+Agents carry out the admitted task by default. LoopX adds no parent approval
+step based on the kind of action. For example, an assigned reviewer can submit
+a review under the repository's rules. The current identity, lease, workspace,
+explicit restrictions, revocations and host permissions still apply.
+A write checkpoint covers only its recorded paths.
 
 When `spawn_policy.mode=multi_subagent`, status exposes
 `project_asset.orchestration` and quota exposes `goal_boundary.orchestration`.

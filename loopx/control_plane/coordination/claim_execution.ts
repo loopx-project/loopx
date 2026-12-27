@@ -8,6 +8,7 @@ import {indexCoordinationProjection} from "./coordination_projection.ts";
 import {canonicalTaskLease, canonicalTaskLeaseAcquireFacts} from "./task_lease_state.ts";
 import {coordinationTodoWriteScopes} from "./todo_write_scopes.ts";
 import {leaseEpoch, leaseVersion, leaseIsActive, normalizeTtl, type LeaseRecord} from "../work_items/task_lease_acquire.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
 import {matchesObservedLeaseWorkspace, sameLeaseWorkspace,
   type LeaseWorkspace} from "../work_items/task_lease_workspace.ts";
@@ -95,7 +96,9 @@ export function maintainClaimExecution(head: JsonObject, input: ExecutionInput, 
   // Historical grants without an original TTL cannot justify a new duration.
   if (typeof lease.acquire_ttl_seconds !== "number") return null;
   const ttl = normalizeTtl(lease.acquire_ttl_seconds);
-  if (!leaseIsActive(lease, input.now) || new Date(String(lease.expires_at)).valueOf() - input.now.valueOf() > ttl * 1000 / 3) return null;
+  const expiresAt = parseIsoTimestamp(String(lease.expires_at));
+  if (!leaseIsActive(lease, input.now) || expiresAt === null ||
+      expiresAt.valueOf() - input.now.valueOf() > ttl * 1000 / 3) return null;
   const facts = canonicalTaskLeaseAcquireFacts(indexCoordinationProjection(head, input.goal_id),
     input.goal_id, input.todo_id, input.registered_agents, input.now);
   const command = {operation: "renew" as const, owner: String(lease.owner),
@@ -105,6 +108,10 @@ export function maintainClaimExecution(head: JsonObject, input: ExecutionInput, 
     registered_agents: input.registered_agents, todo: facts.todo, lease: facts.lease, command});
   if (decision.outcome !== "apply") throw new AuthorityStoreProtocolError(`Task execution maintenance rejected: ${decision.code}`);
   return materializeTaskLeaseLifecycle(lease, command, decision, input.now);
+}
+
+export function claimExecutionKey(goal_id: string, todo_id: string, owner: string, operation_id: string): string {
+  return "claim-" + canonicalAuthoritySha256({goal_id, todo_id, owner, operation_id});
 }
 
 /** Prepare execution only after the Todo claim owner accepts the actor (and any
@@ -134,8 +141,7 @@ export async function prepareClaimExecution(head: JsonObject,
     typeof todo.task_repository === "string" && todo.task_repository.length > 0
     ? await observeWorkspace(declaredScopes) : null;
   const command = {owner: input.claimed_by,
-    idempotency_key: `claim-${canonicalAuthoritySha256({goal_id: input.goal_id, todo_id: input.todo_id,
-      owner: input.claimed_by, operation_id: input.operation_id})}`,
+    idempotency_key: claimExecutionKey(input.goal_id, input.todo_id, input.claimed_by, input.operation_id),
     expected_version: current ? leaseVersion(current) : 0, ttl_seconds: normalizeTtl(input.ttl_seconds),
     write_scopes: [] as string[], ...(workspace ? {write_workspace: workspace} : {})};
   const decision = evaluateTaskLeaseAcquireDecision({handoff_mode: String(head.handoff_mode),

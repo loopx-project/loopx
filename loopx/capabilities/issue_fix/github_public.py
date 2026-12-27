@@ -39,6 +39,7 @@ GITHUB_PUBLIC_READ_FAILURE_CODES = (
 
 ALLOWED_GITHUB_REF_TYPES = {"issue", "pull", "discussion"}
 _REPO_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+GITHUB_PULL_URL = re.compile(rf"https://github\.com/{_REPO_PATTERN.pattern}/pull/(?P<number>\d+)")
 MAINTAINER_ASSOCIATIONS = {"COLLABORATOR", "MEMBER", "OWNER"}
 GITHUB_COMMENT_BODY_KEYS = {
     "body",

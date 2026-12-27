@@ -104,6 +104,8 @@ def run_cli(
         "--format",
         output_format,
         "refresh-state",
+        "--delivery-workspace-path",
+        str(registry_path.parent.parent),
         "--goal-id",
         GOAL_ID,
         "--classification",

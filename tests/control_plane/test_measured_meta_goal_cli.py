@@ -291,6 +291,11 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
     question = detail()["question_ref"]
     verified("over-budget", question, [93, 114, 98], expected_reversal=False)
     packet, view, page = review("reconsider")
+    # Periodic review and selected work share this Turn. The review must still
+    # expose the captured result before the next candidate is chosen.
+    assert packet["effective_action"] == "normal_run" and packet["normal_delivery_allowed"]
+    assert packet["autonomous_replan_obligation"]["required"]
+    assert view["todo_meta_goals"] == packet["autonomous_replan_obligation"]["replan_context"]["todo_meta_goals"]
     [entry] = view["todo_meta_goals"]
     assert criterion in page and "proxy_order_reversed" not in page
     assert "work_yardstick_reversal" not in view["capabilities"]["explore"]

@@ -75,10 +75,10 @@ test('discovery: four read-only sources yield meetings, launches, repeated work,
     assert.equal(status.model, 'rules');
     const meeting = status.candidates.find(candidate => candidate.category === 'meeting')!;
     assert.equal(meeting.title, 'Weekly review · 周报迭代');
-    assert.equal(meeting.schedule?.cron, '0 18 * * 4', 'Friday 14:00 in Shanghai prepares Thursday 18:00');
+    assert.match(meeting.objective, /进展、证据与待确认事项/);
     const launch = status.candidates.find(candidate => candidate.category === 'launch')!;
-    assert.equal(launch.schedule?.cron, '0 10 * * *'); assert.equal(launch.schedule?.maxRuns, 7);
-    assert.match(launch.schedule!.prompt, /第七天/);
+    assert.match(launch.objective, /保留来源并对比基线/);
+    assert.ok(status.candidates.every(candidate => !('schedule' in candidate)));
     assert.ok(status.candidates.some(candidate => candidate.category === 'recurring'));
     assert.ok(status.candidates.some(candidate => candidate.category === 'ui'));
     assert.ok(status.candidates.some(candidate => candidate.category === 'feedback'));
@@ -285,7 +285,7 @@ test('discovery: optional model refines only summaries and falls back on malform
     try {
       discovery.start(f.cwd); const status = await ready(discovery, f.cwd);
       assert.equal(status.state, 'ready'); assert.equal(status.model, mode === 'ok' ? 'ok' : 'fallback');
-      assert.equal(status.candidates.length, 1); assert.equal(status.candidates[0].schedule?.maxRuns, 7);
+      assert.equal(status.candidates.length, 1); assert.ok(!('schedule' in status.candidates[0]));
       assert.equal(status.candidates[0].suggestedPermission, 'read_only'); assert.match(status.candidates[0].boundary, /不自动/);
       assert.ok(!status.candidates[0].evidence.includes('fabricated'));
       if (mode === 'ok') assert.equal(status.candidates[0].summary, 'Refined summary');
@@ -399,7 +399,7 @@ test('discovery: duplicate calendar rows are not recurrence and the nearest meet
         discovery.start(f.cwd); const status = await ready(discovery, f.cwd);
         assert.equal(status.candidates.length, 1, 'the same one-off event repeated in output is not a recurring meeting');
         assert.equal(status.candidates[0].title, 'Repeated review · 周报迭代');
-        assert.equal(status.candidates[0].schedule?.cron, '0 18 * * 4');
+        assert.ok(!('schedule' in status.candidates[0]));
         assert.match(status.candidates[0].evidence, /2 次同标题会议/);
       } finally { await discovery.dispose(); }
     }

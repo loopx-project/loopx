@@ -11,8 +11,8 @@ import pytest
 
 import loopx.bootstrap
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from tests.control_plane.canonical_authority_fixture import (
     isolate_sqlite_runtime,
     run_json_cli_inprocess,
@@ -204,3 +204,20 @@ def test_an_unsynced_route_is_reported_and_published_on_retry(served, monkeypatc
     replayed = service.apply(proposal_id)["proposal"]
     assert replayed["receipt"]["outcome"] == "goal_created"
     assert entry(served_registry)["source_registry"] == str(project_registry.resolve())
+
+
+def test_a_distinct_global_local_registry_cannot_publish_routes_to_the_default_file(served):
+    service, served_registry, project, runtime = served
+    create(service)
+    alternate = runtime / "alternate.json"
+    alternate.write_text(json.dumps(json.loads(served_registry.read_text()) | {"registry_role": "global-local"}))
+    before = alternate.read_bytes()
+    served_before = served_registry.read_bytes()
+
+    with pytest.raises(ValueError, match="canonical shared registry"):
+        loopx.bootstrap.publish_created_goal_route(
+            registry=json.loads(before), registry_path=alternate,
+            runtime_root=runtime, project=project, goal_id="route",
+        )
+    assert alternate.read_bytes() == before
+    assert served_registry.read_bytes() == served_before

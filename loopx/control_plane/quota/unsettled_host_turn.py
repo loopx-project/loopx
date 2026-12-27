@@ -1,8 +1,9 @@
 """Transport for the TypeScript-owned prior-host-Turn closeout recovery.
 
-Python reads the exact bound Todo the typed preflight names, hands it
-to the typed transaction, and projects the typed verdict back into the
-existing public payload.  It owns no closeout policy: which prior Turn needs a
+Python resolves registry/source paths for the candidate named by the typed
+preflight. TypeScript reads the exact bound Todo and reduces recovery in the
+same request; only its verdict crosses back into the public payload. It owns no
+closeout policy: which prior Turn needs a
 closeout, whether its settlement validates, which closeout is accepted, and
 what the recovery obligation is all come from the TypeScript owner.
 """
@@ -27,7 +28,7 @@ from ..runtime.time import now_local_iso
 from ..scheduler.arbitration import SchedulerArbitration
 from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..agents.agent_scope_frontier import AgentScopeFrontierAction
-from ..todos.todo_semantics import todo_item_task_class
+from ..work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from ..work_items.interaction_contract import (
     _build_interaction_contract_projection,
 )
@@ -64,9 +65,9 @@ PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA = (
 PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA = (
     "loopx_prior_host_turn_closeout_preflight_result_v0"
 )
-UNSETTLED_HOST_TURN_RECOVERY_METHOD = "quota.unsettled_host_turn_recovery.reduce"
-UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA = (
-    "loopx_prior_host_turn_recovery_request_v0"
+UNSETTLED_HOST_TURN_RECOVERY_METHOD = "quota.unsettled_host_turn_recovery.read"
+UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA = (
+    "loopx_prior_host_turn_recovery_read_request_v0"
 )
 UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA = (
     "loopx_prior_host_turn_recovery_result_v0"
@@ -97,24 +98,6 @@ def _bound_todo_item(
     if not isinstance(item, Mapping) or item.get("todo_id") != todo_id:
         return None
     return dict(item)
-
-
-def _todo_binding_facts(item: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    if item is None:
-        return None
-    return {
-        "task_class": todo_item_task_class(dict(item)),
-        # The verdict reads the persisted status verbatim; trimming here would
-        # accept a value the legacy projection never accepted.
-        "status": str(item.get("status") or ""),
-        "has_resume_when": bool(item.get("resume_when")),
-        "has_successor_todo_ids": (
-            isinstance(item.get("successor_todo_ids"), list)
-            and bool(item.get("successor_todo_ids"))
-        ),
-        "target_key": str(item.get("target_key") or "").strip() or None,
-        "cadence": str(item.get("cadence") or "").strip() or None,
-    }
 
 
 def restore_receipt_bound_todo_source(
@@ -185,6 +168,7 @@ def _prior_closeout_preflight(
     *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
     registry_path: Path | None = None, goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
+    progress_todo_id: str | None = None,
 ) -> _CloseoutPreflight | None:
     """Ask the typed owner which prior Turn must still be closed out.
 
@@ -200,7 +184,7 @@ def _prior_closeout_preflight(
             runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
             current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
             owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
-            source_admission=source_admission,
+            source_admission=source_admission, progress_todo_id=progress_todo_id,
         )
 
 
@@ -215,8 +199,8 @@ def owed_host_turn_recovery(
     """Return the recovery the agent's newest unsettled Turn still owes, or None.
 
     This asks the same read-only, two-stage owner that `quota should-run`
-    consults (closeout preflight, then the typed reducer over the bound Todo
-    facts) without excluding a current Turn. A Turn still in progress is
+    consults (closeout preflight, then the native bound Todo read and reduction)
+    without excluding a current Turn. A Turn still in progress is
     named, while a monitor-poll or lifecycle closeout the reducer accepts is not.
     """
     with effect_runtime_request_scope():
@@ -235,7 +219,7 @@ def _read_prior_closeout_preflight(
     *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
     goal_ref: Mapping[str, Any] | None, owner_action_id: str | None,
     source_admission: Mapping[str, Any] | None, borrow_source_admission: bool = False,
-    inspect_current_execution_loss: bool = False,
+    inspect_current_execution_loss: bool = False, progress_todo_id: str | None = None,
 ) -> _CloseoutPreflight | None:
     try:
         request_runtime_root = runtime_root.expanduser().resolve() if source_admission is not None else runtime_root.expanduser()
@@ -245,6 +229,7 @@ def _read_prior_closeout_preflight(
                 "schema_version": PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
                 "runtime_root": str(request_runtime_root), "goal_id": goal_id, "agent_id": agent_id,
                 "exclude_turn_instance_id": current_turn_instance_id,
+                **({"progress_todo_id": progress_todo_id} if progress_todo_id else {}),
                 "observed_at": now_local_iso(timespec="microseconds"),
                 **({"inspect_current_execution_loss": True} if inspect_current_execution_loss else {}),
                 "owner_action_id": owner_action_id,
@@ -327,6 +312,7 @@ def recovery_admission_append_precondition(
                     goal_id=goal_id,
                     agent_id=agent_id,
                     current_turn_instance_id=turn_instance_id,
+                    progress_todo_id=recovery.get("binding_id") if recovery.get("binding_kind") == "todo" else None,
                     goal_ref=goal_ref,
                     owner_action_id=goal_owner_resume_id(goal),
                     source_admission=source_admission,
@@ -345,6 +331,7 @@ def _unsettled_host_turn_recovery(
     *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str | None,
     current_turn_instance_id: str | None, goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
+    progress_todo_id: str | None = None,
 ) -> dict[str, Any] | None:
     if not agent_id:
         return None
@@ -352,22 +339,35 @@ def _unsettled_host_turn_recovery(
         runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
         current_turn_instance_id=current_turn_instance_id, registry_path=registry_path,
         goal_ref=goal_ref, owner_action_id=owner_action_id,
-        inspect_current_execution_loss=inspect_current_execution_loss,
+        inspect_current_execution_loss=inspect_current_execution_loss, progress_todo_id=progress_todo_id,
     )
     if preflight is None:
         return None
+    from ..todos.list_readback import resolve_todo_read_source, raise_todo_read_unavailable
+
     selected = preflight.candidate
-    todo_id = (str(selected.get("binding_id") or "") if selected.get("binding_kind") == "todo" else "") or None
-    todo_item = _bound_todo_item(registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, todo_id=todo_id)
-    binding_facts: dict[str, Any] = {"status": "read", "todo": _todo_binding_facts(todo_item), "committed_monitor_poll": preflight.monitor_poll}
-    verdict = effect_runtime_result(UNSETTLED_HOST_TURN_RECOVERY_METHOD, {
-        "schema_version": UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA, "goal_id": goal_id, "agent_id": agent_id,
-        "candidate": selected, "missing_receipts": preflight.missing_receipts,
-        "binding_facts": binding_facts, "recovery_admissions": preflight.admissions,
-    })
+    todo_source = None
+    if selected.get("binding_kind") == "todo":
+        _, project, state_file, source_root, _ = resolve_todo_read_source(
+            registry_path=registry_path, runtime_root_arg=str(runtime_root), goal_id=goal_id,
+        )
+        todo_source = {"runtime_root": str(source_root), "state_file": str(state_file),
+            "project": str(project) if project else None}
+    try:
+        verdict = effect_runtime_result(UNSETTLED_HOST_TURN_RECOVERY_METHOD, {
+            "schema_version": UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA, "goal_id": goal_id, "agent_id": agent_id,
+            "candidate": selected, "missing_receipts": preflight.missing_receipts,
+            "todo_source": todo_source, "committed_monitor_poll": preflight.monitor_poll,
+            "recovery_admissions": preflight.admissions,
+        }, timeout=15.0)
+    except EffectRuntimeRejected as exc:
+        from ..todos.quota_selection import raise_quota_runtime_rejection
+        raise_quota_runtime_rejection(exc, cause=exc)
     if not isinstance(verdict, Mapping) or verdict.get("schema_version") != UNSETTLED_HOST_TURN_RECOVERY_RESULT_SCHEMA:
         raise RuntimeError("TypeScript recovery result shape mismatch")
     status = verdict.get("status")
+    if status == "todo_unavailable":
+        raise_todo_read_unavailable(verdict["canonical"], goal_id=goal_id)
     if status == "none":
         return None
     if status not in ("recovery_required", "attention_required"):
@@ -397,12 +397,18 @@ def apply_unsettled_host_turn_recovery_if_required(
     from .execution_preparation import RefreshTaskLeaseUnavailable, commit_side_effect_free_turn_archival
 
     with effect_runtime_request_scope():
+        selected = payload.get("selected_todo")
+        progress_todo_id = (
+            selected.get("todo_id") if isinstance(selected, Mapping)
+            and not action_portfolio_requires_explicit_selection(payload) else None
+        )
         archived: list[dict[str, Any]] = []
         while True:
             verdict = _unsettled_host_turn_recovery(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
                 current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
                 owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
+                progress_todo_id=progress_todo_id,
             )
             # Bound writes, but always read the remaining debt after the last commit.
             if verdict is None or len(archived) >= 8:

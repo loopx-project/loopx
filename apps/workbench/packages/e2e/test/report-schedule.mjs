@@ -8,7 +8,7 @@ const inspect = async () => (await fetch(origin + '/fixture/inspect')).json();
 const control = async command => { assert.ok((await fetch(origin + '/fixture/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command }) })).ok); };
 let hub, browser, node, stub, machine, finalCron; const localConfigurationRequests=[];
 try {
-  hub = await startDaemon({ LOOPX_WORKBENCH_LOOPX_CORE_URL: origin, LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: ['fake-pi'] }] }) });
+  hub = await startDaemon({ LOOPX_WORKBENCH_LOOPX_CORE_URL: origin, ...(process.env.LOOPX_SCHEDULE_WEB_DIR ? { LOOPX_WORKBENCH_WEB_DIR: process.env.LOOPX_SCHEDULE_WEB_DIR } : {}), LOOPX_WORKBENCH_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'pi', adapter: 'pi', command: ['fake-pi'] }] }) });
   if (remote) {
     node = hub;
     stub = createServer((req,res)=>{if(req.url.includes('goal-configuration'))localConfigurationRequests.push(req.url);res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:false,error:'Synthetic hub has no Core'}));});
@@ -23,7 +23,7 @@ try {
   assert.equal(cronResponse.status, 201);
   const originalCron = await (await api(target, '/api/schedules')).json();
   browser = await launchBrowser();
-  for (const width of [1280, 390]) {
+  for (const width of process.env.LOOPX_SCHEDULE_WIDTH ? [Number(process.env.LOOPX_SCHEDULE_WIDTH)] : [1280, 390]) {
     const context = await browser.newContext({ viewport: { width, height: 844 }, colorScheme: width === 390 ? 'dark' : 'light' });
     try {
       const page = await context.newPage();
@@ -65,10 +65,36 @@ try {
       const afterOpen = await inspect();
       assert.deepEqual(afterOpen.configuration, before.configuration);
       assert.equal(afterOpen.calls.slice(before.calls.length).filter(c => c.method === 'POST').length, 0);
-      const nextTime = width === 1280 ? '08:25' : '09:35';
+      const nextTime = kind === 'weekday' ? '15:00' : width === 1280 ? '08:25' : '09:35';
+      const selectedDays = kind === 'weekday' ? 'MO,TU,WE,TH,FR' : 'WE';
+      const selectDays = async () => {
+        if (kind === 'weekday') {
+          const weekdays = panel.getByRole('button', {name:'仅工作日',exact:true});
+          if (!await weekdays.count()) {
+            const beforeShots = process.env.LOOPX_SCHEDULE_SHOTS ?? '.local/report-schedule-before';
+            await mkdir(beforeShots, {recursive:true});
+            await panel.scrollIntoViewIfNeeded();
+            await page.screenshot({path:`${beforeShots}/weekday-before-${width}.png`});
+          }
+          assert.equal(await weekdays.count(),1,'weekday editing is available from the existing report panel');
+          // Clearing all selected days is reversible and cannot preview an empty schedule.
+          for (const button of await panel.locator('.report-schedule-days button[aria-pressed="true"]').all()) await button.click();
+          assert.ok(await panel.getByRole('button',{name:'预览更改',exact:true}).isDisabled());
+          await weekdays.focus(); await page.keyboard.press('Enter');
+        } else {
+          for (const button of await panel.locator('.report-schedule-days button[aria-pressed]').all()) {
+            const wanted = await button.innerText() === '周三';
+            if ((await button.getAttribute('aria-pressed') === 'true') !== wanted) await button.click();
+          }
+        }
+      };
       await time.fill(nextTime);
       await panel.getByLabel('每周', { exact: true }).check();
-      await panel.getByRole('button', { name: '周三', exact: true }).click();
+      await selectDays();
+      if (kind === 'weekday' && process.env.LOOPX_SCHEDULE_SHOTS) {
+        await mkdir(process.env.LOOPX_SCHEDULE_SHOTS, {recursive:true});
+        await page.screenshot({path:`${process.env.LOOPX_SCHEDULE_SHOTS}/schedule-edit-${width}.png`});
+      }
       const preview = panel.getByRole('button', { name: '预览更改', exact: true });
       const confirm = panel.getByRole('button', { name: '确认保存排程', exact: true });
       const keyboardPreview = async () => {
@@ -109,7 +135,7 @@ try {
         await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=reports`);
         await page.getByText('战报排程',{exact:true}).click();await time.waitFor();
         assert.equal(await confirm.count(),0,'old preview is gone after selecting another machine');
-        await time.fill(nextTime);await panel.getByLabel('每周',{exact:true}).check();await panel.getByRole('button',{name:'周三',exact:true}).click();
+        await time.fill(nextTime);await panel.getByLabel('每周',{exact:true}).check();await selectDays();
         await keyboardPreview();
       }
       await confirm.hover();
@@ -118,7 +144,11 @@ try {
       await panel.getByText('配置已保存并核对；未来送达仍以回执为准。', { exact: true }).waitFor();
       await time.waitFor(); assert.equal(await time.inputValue(), nextTime);
       const saved = await inspect();
-      assert.equal(saved.configuration.schedule.rrule, `FREQ=WEEKLY;BYDAY=WE;BYHOUR=${Number(nextTime.slice(0,2))};BYMINUTE=${Number(nextTime.slice(3))}`);
+      if (kind === 'weekday') assert.equal(saved.next_due,'2026-12-21T07:00:00Z','Core skips the weekend after Friday 15:00 Asia/Shanghai');
+      assert.equal(saved.configuration.schedule.rrule, `FREQ=WEEKLY;BYDAY=${selectedDays};BYHOUR=${Number(nextTime.slice(0,2))};BYMINUTE=${Number(nextTime.slice(3))}`);
+      assert.deepEqual({...saved.configuration, schedule:undefined}, {...before.configuration, schedule:undefined});
+      assert.equal(saved.configuration.schedule.schedule_id,before.configuration.schedule.schedule_id);
+      assert.equal(saved.configuration.schedule.start_date,before.configuration.schedule.start_date);
       await page.reload();
       await page.locator('.sidebar-inner').waitFor({ state: 'attached' });
       await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=reports`);

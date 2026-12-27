@@ -1,3 +1,4 @@
+import type { LarkBotEventConflict } from '@loopx/lark';
 import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
@@ -6,30 +7,32 @@ import type { PreviewNote, PreviewPick, PreviewPolicy } from './preview-notes';
 import type { ContextReference } from './context-references';
 import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
-import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
-export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
+import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitWorktree, GitBranchFile, GitBranchDiff, GitDiffOptions } from '../../daemon/src/git';
+export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit, GitWorktree, GitBranchFile, GitBranchDiff, GitDiffOptions } from '../../daemon/src/git';
+
+export type GitTarget = { kind: 'thread'; threadId: string } | { kind: 'goal'; goalId: string };
+
+function gitBasePath(target: string | GitTarget): string {
+  if (typeof target === 'string') return `/api/threads/${target}/git`;
+  return target.kind === 'goal'
+    ? `/api/loopx/goals/${encodeURIComponent(target.goalId)}/git`
+    : `/api/threads/${target.threadId}/git`;
+}
 import type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
-
-export interface ThreadSubagentHistory {
-  threadId: string;
-  parentTitle: string;
-  agent: string;
-  cwd: string;
-  subagent: {
-    callId: string;
-    conversationId: string | null;
-    role: string | null;
-    typeName: string | null;
-    status: ObservedHostSubagentStatus;
-    startedAt: string | null;
-    updatedAt: string | null;
-  };
-  events: import('./timeline').StoredEvent[];
-}
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
+export interface SubagentHistoryResponse {
+  threadId: string;
+  parentTitle?: string;
+  conversationId: string;
+  subagent: ObservedHostSubagent;
+  events: StoredEvent[];
+  truncated: boolean;
+  unavailable?: string;
+}
+
 export interface GeneralSettings {
   /** Shared startup preference stored by the daemon. */
   startupPage: 'new-thread' | 'recent-thread';
@@ -307,6 +310,10 @@ export type StewardInlineCard =
       id: string;
       kind: 'plan_approval';
       planId: string;
+      detailsDeferred?: string;
+      detailVersion?: string;
+      taskCount?: number;
+      detailScope?: { goalId?: string | null; parentThreadId?: string | null };
       title: string;
       ownerSteps: StewardOwnerStep[];
       tasks: Array<{
@@ -600,6 +607,7 @@ export type StewardTaskPermissionMode = 'read_only' | 'ask' | 'auto_edit' | 'ful
 
 export type StewardTaskStatus =
   | 'awaiting_approval'
+  | 'dispatch_unconfirmed'
   | 'queued_workspace'
   | 'running'
   | 'idle'
@@ -1059,6 +1067,9 @@ export interface Schedule {
   description: string;
   nextRunAt: string | null;
   lastRun: ScheduleRun | null;
+  /** A later skip may be the latest receipt while a previous run is still active. */
+  activeRun?: ScheduleRun | null;
+  reachedLimit?: 'maxRuns' | 'endAt' | null;
   /** Why this cannot run as-is: a broken expression, a gone agent, a gone thread. */
   problem: string | null;
   createdAt: string;
@@ -1137,6 +1148,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  recovered?: boolean;
   prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
@@ -1227,12 +1239,27 @@ export interface PersonalPlan {
 export interface LastPersonalBrief { text: string; sentAt: string }
 export interface BriefSettings { enabled: boolean; morning: string; evening: string }
 export interface LarkChannelSettings {
-  enabled: boolean; people: Array<{ id: string; name: string; role?: string }>; chats: Array<{ id: string; name: string }>;
-  intervalMin: number; workHours?: { start: number; end: number; timeZone: string };
+  enabled: boolean;
+  profile?: string;
+  people: Array<{ id: string; name: string; role?: string }>;
+  chats: Array<{ id: string; name: string }>;
+  intervalMin: number;
+  workHours?: { start: number; end: number; timeZone: string };
   /** Missing on older hubs: the configured event list is unknown. */
   events?: string[];
 }
-export interface LarkChannelStatus { cli: boolean; realtime?: LarkRealtime; topicErrors?: Array<{ ref: string; error: string }>; loggedIn: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number }
+export interface LarkChannelStatus {
+  cli: boolean;
+  realtime?: LarkRealtime;
+  topicErrors?: Array<{ ref: string; error: string }>;
+  loggedIn: boolean;
+  profile?: string | null;
+  botConflict?: LarkBotEventConflict | null;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastError: string | null;
+  lastSignals: number;
+}
 export type LarkRealtime = 'off' | 'connecting' | 'live' | 'busy-elsewhere' | 'console-off' | 'unavailable' | 'error';
 export interface SignalSource {
   type: string;
@@ -1297,6 +1324,7 @@ export interface PushSettings {
   enabled: boolean;
   recipient: string;
   baseUrl: string;
+  profile?: string;
   waiting: boolean;
   failure: boolean;
   notice: boolean;
@@ -1304,7 +1332,7 @@ export interface PushSettings {
   quietHours?: PushQuietHours;
 }
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
-export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
+export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; profile?: string | null; records: PushRecord[]; dropped: number }
 /** A push that quiet hours kept back. `released` marks one a digest has already carried; it stays listed until cleared. */
 export interface PushHeld { key: string; at: string; kind: string; threadId: string | null; title: string; summary: string; released: boolean }
 export interface PushHeldList { held: PushHeld[]; count: number }
@@ -1319,6 +1347,8 @@ export interface FeishuStatus {
   configured: boolean;
   botReady: boolean;
   realtime: FeishuRealtime;
+  profile?: string | null;
+  botConflict?: LarkBotEventConflict | null;
   /** Why the channel is not ready, when it is not: `cli_missing` or `bot_not_ready`. */
   reason: string | null;
   /** The open_id of whoever messaged the bot while no owner was bound: offered as the owner to confirm. */
@@ -1565,6 +1595,8 @@ export interface AgentInfo {
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;
+    /** The adapter can accept guidance without stopping the current turn. */
+    steering?: boolean;
     deleteSession: boolean;
     /** Can list its past sessions and replay them, so they can be imported. */
     history: boolean;
@@ -1671,6 +1703,8 @@ export interface SessionLoopx {
   /** `core`: the core's external-session bindings; `content`: the session's own text; `workbench`: started here. */
   basis: 'core' | 'content' | 'workbench';
   source: string;
+  /** Registered Goal member from a Core scan, which can differ from the executor. */
+  agentId?: string;
   goals?: string[];
 }
 
@@ -1730,7 +1764,17 @@ export interface TerminalInfo {
 export type TerminalFrame = { type: 'backlog'; data: string } | { type: 'out'; data: string } | { type: 'exit'; code: number };
 
 /** Connection and operation errors from another machine. */
-export type HostFailure = 'not_joined' | 'relay_lost' | 'unreachable' | 'host_offline' | 'too_large';
+export type HostFailure =
+  | 'not_joined'
+  | 'relay_lost'
+  | 'no_ssh'
+  | 'host_key'
+  | 'auth'
+  | 'unreachable'
+  | 'forward_denied'
+  | 'ssh_failed'
+  | 'host_offline'
+  | 'too_large';
 
 /** A folder an agent reads skills from. `agents` are the instances that see it. */
 export interface SkillLocation {
@@ -1842,10 +1886,26 @@ export interface HostInfo {
   /** The name reported by the node. */
   target: string;
   status: 'connecting' | 'online' | 'offline';
+  transport?: 'relay' | 'ssh_relay';
+  sshAlias?: string;
+  tunnelStatus?: 'connecting' | 'connected' | 'error';
   code?: HostFailure;
   /** The connection failure reported by the hub. */
   error?: string;
   version?: string;
+}
+
+export interface SshHostProbeResult {
+  alias: string;
+  ok: boolean;
+  code?: string;
+  error?: string;
+  remediationCommand?: string;
+  details?: {
+    loopxPath?: string;
+    nodeVersion?: string;
+    workbenchState?: string;
+  };
 }
 
 /** Where a path of the API is when another machine answers it: the same path, behind the hub's proxy. */
@@ -2035,6 +2095,21 @@ export class Api {
     return this.send('POST', `${this.base}/api/hosts`, { label });
   }
 
+  /** Explicit Host aliases configured in the hub machine's OpenSSH config. */
+  sshHostAliases(): Promise<{ aliases: string[] }> {
+    return this.send('GET', `${this.base}/api/hosts/ssh/aliases`);
+  }
+
+  /** Read-only pre-flight check of a configured SSH host before joining it. */
+  probeSshHost(alias: string): Promise<SshHostProbeResult> {
+    return this.send('POST', `${this.base}/api/hosts/ssh/probe`, { alias });
+  }
+
+  /** Joins a configured SSH host as an interactive relay node over a supervised SSH reverse tunnel. */
+  addSshHost(alias: string, label?: string): Promise<HostInfo> {
+    return this.send('POST', `${this.base}/api/hosts/ssh`, { alias, ...(label ? { label } : {}) });
+  }
+
   removeHost(id: string): Promise<void> {
     return this.send('DELETE', `${this.base}/api/hosts/${encodeURIComponent(id)}`);
   }
@@ -2087,16 +2162,46 @@ export class Api {
     }
   }
 
-  async threadSubagentHistory(
-    threadId: string,
-    query: { callId?: string | null; conversationId?: string | null },
+  async subagentHistory(threadId: string, conversationId: string, signal?: AbortSignal): Promise<SubagentHistoryResponse> {
+    return this.request(
+      'GET',
+      `/api/threads/${encodeURIComponent(threadId)}/subagents/${encodeURIComponent(conversationId)}/history`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async managedSessionSubagents(
+    sessionIds?: readonly string[],
     signal?: AbortSignal,
-  ): Promise<ThreadSubagentHistory> {
-    const params = new URLSearchParams();
-    if (query.callId) params.set('callId', query.callId);
-    if (query.conversationId) params.set('conversationId', query.conversationId);
-    const qs = params.toString();
-    return this.request('GET', `/api/threads/${encodeURIComponent(threadId)}/subagents/history${qs ? `?${qs}` : ''}`, undefined, { signal });
+  ): Promise<{
+    bySession: Record<string, ObservedHostSubagent[]>;
+    observedSessionIds: string[];
+    sessionMeta: Record<string, { goalId: string | null; managedAgentId: string | null }>;
+    complete?: boolean;
+  }> {
+    const empty = { bySession: {}, observedSessionIds: [], sessionMeta: {} };
+    if (this.demo || (sessionIds && sessionIds.length === 0)) return empty;
+    const suffix = sessionIds ? `?sessionIds=${encodeURIComponent(sessionIds.slice(0, 64).join(','))}` : '';
+    try {
+      return await this.request('GET', `/api/loopx/managed-sessions/subagents${suffix}`, undefined, { signal });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return empty;
+      throw error;
+    }
+  }
+
+  async managedSessionSubagentHistory(
+    coreSessionId: string,
+    conversationId: string,
+    signal?: AbortSignal,
+  ): Promise<SubagentHistoryResponse> {
+    return this.request(
+      'GET',
+      `/api/loopx/managed-sessions/${encodeURIComponent(coreSessionId)}/subagents/${encodeURIComponent(conversationId)}/history`,
+      undefined,
+      { signal },
+    );
   }
 
   sections(): Promise<Section[]> {
@@ -2147,15 +2252,23 @@ export class Api {
     return this.request('GET', `/api/steward/sessions/read?${q}`, undefined, { signal });
   }
   stewardSurface(
-    optsOrSignal?: AbortSignal | { goalId?: string | null; parentThreadId?: string | null; signal?: AbortSignal },
+    optsOrSignal?: AbortSignal | { goalId?: string | null; parentThreadId?: string | null; planDetails?: 'summary'; signal?: AbortSignal },
   ): Promise<StewardSurfaceSnapshot> {
     const isSignal = optsOrSignal instanceof AbortSignal;
     const signal = isSignal ? optsOrSignal : optsOrSignal?.signal;
     const q = new URLSearchParams();
+    if (!isSignal && optsOrSignal?.planDetails) q.set('planDetails', optsOrSignal.planDetails);
     if (!isSignal && optsOrSignal?.goalId) q.set('goalId', optsOrSignal.goalId);
     if (!isSignal && optsOrSignal?.parentThreadId) q.set('parentThreadId', optsOrSignal.parentThreadId);
     const suffix = q.toString();
     return this.request('GET', `/api/steward/surface${suffix ? `?${suffix}` : ''}`, undefined, { signal });
+  }
+  stewardApprovalPlan(id: string, scope: { goalId?: string | null; parentThreadId?: string | null }, signal?: AbortSignal):
+    Promise<Extract<StewardInlineCard, { kind: 'plan_approval' }>> {
+    const q = new URLSearchParams();
+    if (scope.goalId) q.set('goalId', scope.goalId);
+    if (scope.parentThreadId) q.set('parentThreadId', scope.parentThreadId);
+    return this.request('GET', `/api/steward/plans/${encodeURIComponent(id)}${q.size ? `?${q}` : ''}`, undefined, { signal });
   }
   stewardTasks(
     opts: { status?: string; planId?: string; goalId?: string; parentThreadId?: string; limit?: number } = {},
@@ -2170,11 +2283,11 @@ export class Api {
     const suffix = q.toString();
     return this.request('GET', `/api/steward/tasks${suffix ? `?${suffix}` : ''}`, undefined, { signal });
   }
-  stewardApprovePlan(planId: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, {});
+  stewardApprovePlan(planId: string, detailVersion?: string): Promise<{ id: string; tasks: StewardTaskRecord[] }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/approve`, { detailVersion });
   }
-  stewardRejectPlan(planId: string, reason?: string): Promise<{ id: string; cancelledCount: number }> {
-    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, reason ? { reason } : {});
+  stewardRejectPlan(planId: string, reason?: string, detailVersion?: string): Promise<{ id: string; cancelledCount: number }> {
+    return this.request('POST', `/api/steward/plans/${encodeURIComponent(planId)}/reject`, { reason, detailVersion });
   }
   stewardDecideEscalation(
     proposalId: string,
@@ -2187,8 +2300,12 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
-    return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
+  stewardInterruptAgent(threadId: string, expectedAlertId?: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
+    return this.request(
+      'POST',
+      `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`,
+      expectedAlertId !== undefined ? { expectedAlertId } : {},
+    );
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
     return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/ack`, {});
@@ -2210,12 +2327,12 @@ export class Api {
   }
   stewardDismissAlert(
     threadId: string,
-    opts?: { resumeAuthFence?: boolean },
+    opts: { expectedAlertId: string; resumeAuthFence?: boolean },
   ): Promise<{ threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null }> {
     return this.request(
       'POST',
       `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`,
-      opts?.resumeAuthFence ? { resumeAuthFence: true } : {},
+      opts,
     );
   }
   stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {
@@ -2335,6 +2452,19 @@ export class Api {
     return this.request('GET', '/api/personal/router');
   }
   personalProfile(): Promise<{ text: string; updatedAt: string | null; path: string; isTemplate: boolean; rev: number }> { return this.request('GET', '/api/personal/profile'); }
+  personalPaths(paths: string[]): Promise<Array<{ path: string; kind: PathKind }>> {
+    const answer = this.request<{ paths: Array<{ path: string; kind: PathKind }> }>('POST', '/api/personal/paths', { paths });
+    return answer.then(res => res.paths);
+  }
+  personalText(path: string): Promise<TextFile> {
+    return this.request('GET', `/api/personal/text?path=${encodeURIComponent(path)}`);
+  }
+  async personalFile(path: string): Promise<Blob> {
+    const res = await fetch(this.url(`/api/personal/files?path=${encodeURIComponent(path)}`), { headers: this.headers() });
+    if (res.status === 401) throw await authError(res);
+    if (!res.ok) throw new ApiError(`HTTP ${res.status}`, {}, res.status);
+    return res.blob();
+  }
   savePersonalProfile(text: string, rev?: number): Promise<{ text: string; updatedAt: string; path: string; isTemplate: boolean; rev: number }> {
     return this.request('PUT', '/api/personal/profile', rev === undefined ? { text } : { text, rev });
   }
@@ -2774,6 +2904,11 @@ export class Api {
     return this.request('POST', `/api/threads/${threadId}/queue/${queuedId}/now`);
   }
 
+  /** Changes the order of messages waiting behind the running turn. */
+  reorderQueued(threadId: string, ids: readonly string[]): Promise<void> {
+    return this.request('POST', `/api/threads/${threadId}/queue/reorder`, { ids: [...ids] });
+  }
+
   /** An image file in the thread's directory that the agent made or mentioned. Rejects if there is none. */
   async threadFile(threadId: string, path: string): Promise<Blob> {
     const res = await fetch(this.url(`/api/threads/${threadId}/files?path=${encodeURIComponent(path)}`), { headers: this.headers() });
@@ -2782,26 +2917,64 @@ export class Api {
     return res.blob();
   }
 
-  gitStatus(threadId: string, signal?: AbortSignal): Promise<GitStatus> {
-    return this.request('GET', `/api/threads/${threadId}/git/status`, undefined, { signal });
+  gitWorktrees(target: string | GitTarget, signal?: AbortSignal): Promise<{ worktrees: GitWorktree[] }> {
+    return this.request('GET', `${gitBasePath(target)}/worktrees`, undefined, { signal });
   }
 
-  gitLog(threadId: string, head?: string | null, skip = 0, signal?: AbortSignal): Promise<GitLog> {
-    const query = new URLSearchParams({ skip: String(skip), ...(head ? { head } : {}) });
-    return this.request('GET', `/api/threads/${threadId}/git/log?${query}`, undefined, { signal });
+  gitStatus(target: string | GitTarget, signal?: AbortSignal, worktree?: string | null): Promise<GitStatus> {
+    const query = worktree ? `?${new URLSearchParams({ worktree })}` : '';
+    return this.request('GET', `${gitBasePath(target)}/status${query}`, undefined, { signal });
   }
 
-  gitCommit(threadId: string, commit: string, signal?: AbortSignal): Promise<GitCommitFiles> {
-    return this.request('GET', `/api/threads/${threadId}/git/commit?${new URLSearchParams({ commit })}`, undefined, { signal });
+  gitBranchDiff(target: string | GitTarget, options?: { worktree?: string | null; base?: string | null }, signal?: AbortSignal): Promise<GitBranchDiff> {
+    const query = new URLSearchParams({
+      ...(options?.worktree ? { worktree: options.worktree } : {}),
+      ...(options?.base ? { base: options.base } : {}),
+    });
+    const suffix = query.size ? `?${query}` : '';
+    return this.request('GET', `${gitBasePath(target)}/branch-diff${suffix}`, undefined, { signal });
   }
 
-  gitDiff(threadId: string, path: string, staged: boolean, commit?: string, signal?: AbortSignal): Promise<GitDiff> {
-    const query = new URLSearchParams({ path, staged: staged ? '1' : '0', ...(commit ? { commit } : {}) });
-    return this.request('GET', `/api/threads/${threadId}/git/diff?${query}`, undefined, { signal });
+  gitLog(target: string | GitTarget, head?: string | null, skip = 0, signal?: AbortSignal, worktree?: string | null): Promise<GitLog> {
+    const query = new URLSearchParams({
+      skip: String(skip),
+      ...(head ? { head } : {}),
+      ...(worktree ? { worktree } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/log?${query}`, undefined, { signal });
   }
 
-  gitOperate(threadId: string, operation: 'fetch' | 'pull'): Promise<GitOperation> {
-    return this.request('POST', `/api/threads/${threadId}/git/${operation}`, {});
+  gitCommit(target: string | GitTarget, commit: string, signal?: AbortSignal, worktree?: string | null): Promise<GitCommitFiles> {
+    const query = new URLSearchParams({
+      commit,
+      ...(worktree ? { worktree } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/commit?${query}`, undefined, { signal });
+  }
+
+  gitDiff(
+    target: string | GitTarget,
+    path: string,
+    staged: boolean,
+    commit?: string,
+    signal?: AbortSignal,
+    options?: { worktree?: string | null; base?: string | null; from?: string | null; to?: string | null },
+  ): Promise<GitDiff> {
+    const query = new URLSearchParams({
+      path,
+      staged: staged ? '1' : '0',
+      ...(commit ? { commit } : {}),
+      ...(options?.worktree ? { worktree: options.worktree } : {}),
+      ...(options?.base ? { base: options.base } : {}),
+      ...(options?.from ? { from: options.from } : {}),
+      ...(options?.to ? { to: options.to } : {}),
+    });
+    return this.request('GET', `${gitBasePath(target)}/diff?${query}`, undefined, { signal });
+  }
+
+  gitOperate(target: string | GitTarget, operation: 'fetch' | 'pull', worktree?: string | null): Promise<GitOperation> {
+    const query = worktree ? `?${new URLSearchParams({ worktree })}` : '';
+    return this.request('POST', `${gitBasePath(target)}/${operation}${query}`, {});
   }
 
   /** One folder of the thread's directory, for the file browser. No path: the directory itself. */

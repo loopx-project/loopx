@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from ...chat_agent import CodexChatAgentError, CodexChatAgentSession, materialize_codex_thread
+from ...chat.agent import CodexChatAgentError, CodexChatAgentSession, materialize_codex_thread
 from ...extensions.codex_native_child import native_child_observer
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,

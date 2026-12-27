@@ -226,7 +226,7 @@ def read_card_decisions(
     runtime_root: Path, *, goal_id: str, start: datetime, end: datetime,
 ) -> list[CardDecision]:
     """Scope one physical snapshot to one Goal, time window and human."""
-    from ..chat_action_store import read_action_proposals
+    from ..control_plane.collaboration.action_store import read_action_proposals
 
     if not goal_id.strip() or start.tzinfo is None or end.tzinfo is None or end < start:
         raise ValueError("Card decisions require a Goal and an ordered timezone-aware interval")

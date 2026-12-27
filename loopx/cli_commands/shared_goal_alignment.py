@@ -10,20 +10,45 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping
+import importlib
 from pathlib import Path
 from typing import Any
 
-from ..control_plane.coordination.local_authority import (
-    CanonicalAuthorityRequired,
-    LocalCoordinationAuthorityUnavailable,
-)
-from ..control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from ..control_plane.goals.goal_frontier import (
-    autonomous_replan_is_required,
-    select_autonomous_replan_obligation,
-)
-from ..control_plane.todos.contract import normalize_todo_claimed_by
-from ..control_plane.todos.path_resolution import resolve_todo_state_path
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "CanonicalAuthorityRequired": ("..control_plane.coordination.local_authority", "CanonicalAuthorityRequired"),
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "EffectRuntimeRejected": ("..control_plane.effect_runtime", "EffectRuntimeRejected"),
+    "effect_runtime_result": ("..control_plane.effect_runtime", "effect_runtime_result"),
+    "autonomous_replan_is_required": ("..control_plane.goals.goal_frontier", "autonomous_replan_is_required"),
+    "select_autonomous_replan_obligation": (
+        "..control_plane.goals.goal_frontier",
+        "select_autonomous_replan_obligation",
+    ),
+    "normalize_todo_claimed_by": ("..control_plane.todos.contract", "normalize_todo_claimed_by"),
+    "resolve_todo_state_path": ("..control_plane.todos.path_resolution", "resolve_todo_state_path"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def call_shared_goal_governance(
@@ -34,18 +59,18 @@ def call_shared_goal_governance(
     result_key: str,
 ) -> Any:
     try:
-        result = effect_runtime_result(method, params)
-    except EffectRuntimeRejected as exc:
+        result = _resolve("effect_runtime_result")(method, params)
+    except _resolve("EffectRuntimeRejected") as exc:
         raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping):
         raise RuntimeError(f"TypeScript {method} returned an invalid payload")
     if result.get("ok") is False:
         reason_code = str(result.get("reason_code") or "")
         if reason_code == "canonical_authority_required":
-            raise CanonicalAuthorityRequired(
+            raise _resolve("CanonicalAuthorityRequired")(
                 goal_id=goal_id, operation="todo_read", payload=dict(result),
             )
-        raise LocalCoordinationAuthorityUnavailable(
+        raise _resolve("LocalCoordinationAuthorityUnavailable")(
             str(
                 result.get("error")
                 or result.get("reason")
@@ -73,10 +98,10 @@ def project_shared_goal_alignment(
     normalized_goal_id = str(goal_id or "").strip()
     if not normalized_goal_id:
         raise ValueError("goal_id must be a non-empty registered goal id")
-    normalized_agent_id = normalize_todo_claimed_by(agent_id)
+    normalized_agent_id = _resolve("normalize_todo_claimed_by")(agent_id)
     if not normalized_agent_id:
         raise ValueError("agent_id must be a public-safe agent id")
-    replan_obligation = select_autonomous_replan_obligation(
+    replan_obligation = _resolve("select_autonomous_replan_obligation")(
         dict(status_item) if isinstance(status_item, Mapping) else {},
         dict(project_asset) if isinstance(project_asset, Mapping) else None,
         agent_id=normalized_agent_id,
@@ -85,7 +110,7 @@ def project_shared_goal_alignment(
         "goal_id": normalized_goal_id,
         "agent_id": normalized_agent_id,
         "project": str(project),
-        "open_lane_replan_obligation_required": autonomous_replan_is_required(
+        "open_lane_replan_obligation_required": _resolve("autonomous_replan_is_required")(
             replan_obligation
         ),
     }
@@ -246,7 +271,7 @@ def handle_shared_goal_alignment_command(
         if getattr(args, "project", None):
             project_path = Path(args.project).expanduser()
         else:
-            resolved_project, _ = resolve_todo_state_path(
+            resolved_project, _ = _resolve("resolve_todo_state_path")(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
                 require_existing=False,
@@ -269,7 +294,7 @@ def handle_shared_goal_alignment_command(
         )
         payload = {"ok": True, **projection}
         exit_code = 0
-    except CanonicalAuthorityRequired as exc:
+    except _resolve("CanonicalAuthorityRequired") as exc:
         payload = {**exc.payload, "ok": False, "error_code": exc.code,
             "agent_id": getattr(args, "agent_id", None), "error": str(exc)}
         exit_code = 1

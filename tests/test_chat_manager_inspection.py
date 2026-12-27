@@ -17,7 +17,7 @@ from loopx.capabilities.manager_context.inspection import (
     agent_work_summary,
     manager_index,
 )
-from loopx.chat_agent import CodexChatAgentSession, CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentSession, CodexChatAgentError
 from loopx.chat.manager_history import read_manager_delivery_history
 import loopx.chat.manager_details as details
 from tests.control_plane.canonical_authority_fixture import (
@@ -949,8 +949,8 @@ def test_dynamic_requests_are_not_mistaken_for_client_responses(tmp_path):
 def test_manager_runtime_installs_tool_and_records_real_subprocess_read(
     monkeypatch, tmp_path, read_view
 ):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     import loopx.chat.manager_context as context
 
     (tmp_path / "registry.json").write_text(json.dumps({"goals": [

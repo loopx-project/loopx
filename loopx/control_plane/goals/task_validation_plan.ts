@@ -54,6 +54,12 @@ export function canonicalTaskValidationPlan(params: JsonObject): JsonObject {
   const effects: JsonObject[] = requirements === null ? []
     : acceptanceValidationEffects(requirements as AcceptanceCompletionRequirements, todo)
       .map(row => ({...requireJsonObject(row.effect, "acceptance validation effect"), criterion_id: row.criterion_id}));
+  // The acceptance owner classifies work. Unknown future work fields remain
+  // inputs; progress/provider changes do not replace the task, while the current
+  // claim and lifecycle fence this particular validation attempt.
+  const taskBasis = () => canonicalAuthoritySha256({work: goalAcceptanceTodoDigest(todo),
+    claimed_by: todo.claimed_by ?? null, role: todo.role ?? null,
+    status: todo.status, done: todo.done, archive_state: todo.archive_state ?? null});
   if (todo.completion_validation_required === true) {
     if (params.declaration === null) return unavailable("completion_validation_declaration_unavailable");
     const declaration = requireJsonObject(params.declaration, "private validation declaration");
@@ -71,7 +77,18 @@ export function canonicalTaskValidationPlan(params: JsonObject): JsonObject {
   } else {
     requireThat(params.declaration === null && todo.completion_validation_sha256 == null,
       "Todo without canonical validation authority cannot supply a declaration");
-    if (requirements === null) return unavailable("no_declaration");
+    if (requirements === null) {
+      // No command or Goal criterion applies. Fence ordinary lifecycle settlement
+      // to the selected Agent's own open work. This is never a ready verifier
+      // for delegation, creation, watches or transports requiring a command.
+      const plan = unavailable("no_declaration");
+      return typeof params.agent_id === "string" && params.agent_id.length > 0
+        && todo.claimed_by === params.agent_id && todo.role === "agent"
+        && todo.task_class === "advancement_task" && todo.status === "open"
+        && todo.done === false && todo.archive_state === "active"
+        && (todo.completion_validation_required === false || todo.completion_validation_required == null)
+        ? {...plan, task_basis_sha256: taskBasis()} : plan;
+    }
   }
   const source = requirements === null ? "todo_validation" : "goal_acceptance";
   // Definition identity only; host checks must pass before this observation is
@@ -81,12 +98,6 @@ export function canonicalTaskValidationPlan(params: JsonObject): JsonObject {
     check_count: effects.length,
     pinned_file_count: effects.reduce((count, effect) => count
       + (Array.isArray(effect.validation_files) ? effect.validation_files.length : 0), 0)};
-  // The acceptance owner classifies work. Unknown future work fields remain
-  // inputs; progress/provider changes do not replace the task, while the current
-  // claim and lifecycle fence this particular validation attempt.
-  const task_basis_sha256 = canonicalAuthoritySha256({work: goalAcceptanceTodoDigest(todo),
-    claimed_by: todo.claimed_by ?? null, role: todo.role ?? null,
-    status: todo.status, done: todo.done, archive_state: todo.archive_state ?? null});
-  return {todo_id: todo.todo_id, state: "ready", source, observation, task_basis_sha256,
+  return {todo_id: todo.todo_id, state: "ready", source, observation, task_basis_sha256: taskBasis(),
     effects, canonical_done: todo.done === true && todo.status === "done"};
 }

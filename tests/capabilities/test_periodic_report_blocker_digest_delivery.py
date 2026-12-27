@@ -39,10 +39,16 @@ from loopx.extensions.lark.blocker_digest_delivery import (
 )
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 
 _SESSION_ID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "blocker-digest-deliv-rt-"):
+        yield
 
 
 def _setup_blocker_digest_goal(
@@ -52,7 +58,6 @@ def _setup_blocker_digest_goal(
     goal_id: str = "demo-blocker-goal",
     blocker_digest_options: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime_root = tmp_path / "runtime"
     state_file = tmp_path / "ACTIVE_GOAL_STATE.md"
     state_file.write_text("# Demo Goal\n\n## User Todo\n\n## Agent Todo\n", encoding="utf-8")
@@ -1341,7 +1346,7 @@ def test_pump_process_managed_session_with_real_chat_session_store_and_admission
 
     import loopx.capabilities.native_chat.managed_blocker_digest as mbd_mod
     from loopx.capabilities.native_chat.steward_monitor_pump import _process_managed_session
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     goal_id = "demo-blocker-goal"
     registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
@@ -1438,7 +1443,7 @@ def test_configuration_guard_blocks_stranding_edit_on_pending_blocker_digest_int
         PendingStewardReportError,
         session_report_configuration_guard,
     )
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     goal_id = "demo-blocker-goal"
     registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)

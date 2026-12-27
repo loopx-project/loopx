@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, overload
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 BindingPayload = dict[str, object]
 BindingPayloadView = Mapping[str, object]
@@ -251,6 +251,7 @@ class BindingSessionStoreProtocol(Protocol):
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
         expected_updated_at: str | None = None,
+        expected_agent_id: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -269,6 +270,7 @@ class BindingSessionStoreProtocol(Protocol):
         goal_id: str | None = None,
         agent_id: str | None = None,
         channel_id: str | None = None,
+        on_error: Callable[[Path, Exception], None] | None = None,
     ) -> Iterator[tuple[Path, BindingPayload]]: ...
 
     def public_session(self, payload: BindingPayload, /) -> BindingPayload: ...
@@ -404,6 +406,7 @@ def session_observation(session: BindingPayloadView) -> BindingPayload:
             "status",
             "project_context",
             "steward_context",
+            "managed_agent_id",
             "manager_executor_allocation",
             "upstream_context_history",
         )

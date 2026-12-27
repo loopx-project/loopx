@@ -25,7 +25,7 @@ from tests.control_plane.host_process_fixture import write_python_host_fixture
 from tests.managed_effect_runtime_fixture import capture_disposable_effect_runtimes, stop_disposable_effect_runtimes
 from loopx.control_plane import effect_runtime
 from loopx.capabilities.benchmark_toolkit.trajectory_assessment_store import register_pack
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.status.goal_source import GoalSource
 from loopx.presentation.runtime_workspace import RuntimeWorkspaceServer
 

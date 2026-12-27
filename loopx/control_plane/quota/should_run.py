@@ -34,10 +34,9 @@ from ..quota.decision_summary import (
 from ..quota.goal_boundary import (
     registry_goal_by_id as _registry_goal_by_id,
 )
-from ..quota.projection_repair import build_boundary_projection_repair_hint
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..runtime.time import now_utc_iso
-from ..quota.selected_todo_projection import selected_todo_projection
+from ..quota.selected_todo_projection import raw_todo_rows, selected_todo_projection
 from ..quota.states import (
     AutomaticTurnPauseCause,
     automatic_turn_pause_cause,
@@ -482,13 +481,27 @@ def _apply_selected_todo_guards(
             route = _resolve_quota_should_run_route(prepared)
     workspace_guard = None
     # A compact legacy projection may legitimately omit every boundary field.
-    # Observe the selected workspace without inventing a write grant.
     goal_boundary = prepared.goal_boundary or {}
     captured_workspace: dict[str, Any] = {}
-    local_workspace = observe_goal_local_workspace(
-        prepared.item, selected_todo, goal_boundary.get("write_scope", []),
-        captured_out=captured_workspace,
-    )
+    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
+    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
+    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
+    if prepared.inbox_priority_due:
+        observe_goal_local_workspace(
+            prepared.item, selected_todo, goal_boundary.get("write_scope", []), captured_out=captured_workspace,
+        )
+    else:
+        workspace_guard = build_agent_workspace_guard(
+            prepared.item,
+            prepared.agent_identity,
+            agent_todo_summary=prepared.agent_todo_summary,
+            selected_todo=selected_todo,
+            current_path=workspace_path,
+            captured_out=captured_workspace,
+            allowed_write_scopes=goal_boundary.get("write_scope", []),
+            project_asset=prepared.project_asset,
+            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
+        )
     if captured_workspace:
         prepared.captured_local_workspace = captured_workspace
     if direct_sources is not None:
@@ -497,33 +510,7 @@ def _apply_selected_todo_guards(
             last_read_at=now_utc_iso(),
             item_count=1 if selected_todo else 0,
         )
-    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
-    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
-    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
-    if not prepared.inbox_priority_due:
-        workspace_guard = build_agent_workspace_guard(
-            prepared.item,
-            prepared.agent_identity,
-            agent_todo_summary=prepared.agent_todo_summary,
-            selected_todo=selected_todo,
-            current_path=workspace_path,
-            local_workspace=local_workspace,
-            project_asset=prepared.project_asset,
-            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
-        )
-    boundary_projection_repair = build_boundary_projection_repair_hint(
-        {**goal_boundary, "write_scope": [
-            *goal_boundary.get("write_scope", []),
-            *local_workspace.get("allowed_write_scopes", []),
-        ]},
-        prepared.agent_todo_summary,
-        candidate_should_run=bool(route.should_run),
-        capability_gate=prepared.capability_gate,
-        selected_todo=selected_todo,
-        raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
-        goal_repo=prepared.item.get("repo") if isinstance(prepared.item, dict) else None,
-    )
-    if not workspace_guard and not boundary_projection_repair:
+    if not workspace_guard:
         return route
 
     prepared.workspace_guard = workspace_guard
@@ -538,15 +525,6 @@ def _apply_selected_todo_guards(
     )
     if isinstance(route.agent_lane_next_action, dict):
         prepared.guarded_agent_lane_next_action = route.agent_lane_next_action
-    if boundary_projection_repair:
-        prepared.boundary_projection_repair = boundary_projection_repair
-        prepared.stall_self_repair = boundary_projection_repair
-        prepared.self_repair_allowed = True
-        prepared.normal_delivery_allowed = False
-        prepared.recovery_allowed = False
-        prepared.reason = str(
-            boundary_projection_repair.get("reason") or prepared.reason
-        )
     return _resolve_quota_should_run_route(prepared)
 
 
@@ -747,6 +725,7 @@ def build_quota_should_run(
     available_capabilities: Any = None,
     include_scheduler_detail: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     codex_app_current_rrule: Any = None,
     codex_app_automation_id: Any = None,
     scheduler_execution_context: (
@@ -755,7 +734,7 @@ def build_quota_should_run(
     operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
     receipt_bound_todo_id: str | None = None,
     requested_action_todo_id: str | None = None,
-    requires_separate_replan: bool = False,
+    native_validation_scope: str | None = None,
     retained_action_selection_todo_id: str | None = None,
     receipt_bound_monitor_phase: ReceiptBoundMonitorPhase | None = None,
     receipt_bound_replay_phase: ReceiptBoundReplayPhase | None = None,
@@ -797,10 +776,9 @@ def build_quota_should_run(
     )
     if receipt_bound_replay_phase is None:
         receipt_bound_replay_phase = receipt_bound_terminal_phase
-    registry_goal = _registry_goal_by_id(status_payload).get(safe_goal_id) or {}
+    registry_goals = _registry_goal_by_id(status_payload)
     plan, goal_health_ok = _build_quota_plan_for_goal(
-        status_payload,
-        goal_id=safe_goal_id,
+        status_payload, goal_id=safe_goal_id, registry_goals=registry_goals,
     )
     item = next(
         (
@@ -877,7 +855,7 @@ def build_quota_should_run(
             codex_app_automation_id=codex_app_automation_id,
             resolved_scheduler_context=resolved_scheduler_context,
             operator_inbox_urgency_projector=tracked_operator_inbox_reader,
-            registry_goal=registry_goal,
+            registry_goal=registry_goals.get(safe_goal_id) or {},
             plan=plan,
             goal_health_ok=goal_health_ok,
             item=item,
@@ -913,9 +891,17 @@ def build_quota_should_run(
         if prepared.replan_obligation:
             candidate = prepared.receipt_bound_agent_next_action or prepared.requested_action_candidate or {}
             details = (receipt_event or {}).get("details") or {}
+            # The compact action omits validation metadata. Use the same Goal
+            # snapshot, never another host lookup or a sibling's declaration.
+            declared = next((
+                row.get("completion_validation_required")
+                for key, row in raw_todo_rows(prepared.item.get("agent_todos"))
+                if key == candidate.get("todo_id")
+            ), None) if candidate and native_validation_scope else None
             prepared.periodic_replan_work = {
                 "requested": prepared.requested_action_todo_id,
-                "requires_separate_replan": requires_separate_replan,
+                "native_validation_scope": native_validation_scope,
+                "completion_validation_required": declared,
                 "bound": receipt_bound_todo_id,
                 "phase": receipt_bound_replay_phase,
                 "receipt_action": (receipt_event or {}).get("status"),
@@ -945,6 +931,7 @@ def build_quota_should_run(
             quota_preview=quota_preview,
             turn_instance_id=turn_instance_id,
             include_agent_todo_detail=include_agent_todo_detail,
+            automatic_todo_ids=automatic_todo_ids,
             runtime_root=runtime_root,
             workspace_path=workspace_path,
             goal_ref=goal_ref,

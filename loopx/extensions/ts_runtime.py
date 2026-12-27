@@ -1,0 +1,440 @@
+"""Long-lived TypeScript extension runtime IPC and artifact identity helpers.
+
+Architectural isolation from ``loopx.control_plane`` (`effect_runtime`):
+1. Fault & latency isolation: optional extensions execute domain I/O, external
+   CLI subprocesses, and user-configured projections; keeping them out of Core's
+   authoritative ``effect_runtime`` worker prevents an extension hang, crash, or
+   IPC timeout from starving or crashing control-plane turns.
+2. Layering & hot-reload isolation: ``loopx.extensions`` imports zero
+   ``loopx.control_plane`` kernel runtime code, and recycles its pooled Node
+   worker whenever an extension module's transitive ``.ts``/``.mts`` import-tree
+   SHA-256 changes without disturbing in-flight control-plane authority calls.
+"""
+
+from __future__ import annotations
+
+import atexit
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from typing import Any
+
+TS_CALLABLE_PREFIX = "ts:"
+MINIMUM_TS_NODE_VERSION = (24, 21, 0)
+MAX_TS_IPC_BYTES = 1_000_000
+_LINUX_X86_MACHINES = frozenset({"x86_64", "amd64"})
+_LINUX_X86_TYPESCRIPT_V8_FLAGS = ("--liftoff-only", "--no-wasm-tier-up", "--no-wasm-dynamic-tiering")
+_JS_EXPORT_NAME_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_TS_MODULE_SPECIFIER_RE = re.compile(r"^[A-Za-z0-9@_.-][A-Za-z0-9@/_.-]{0,239}$")
+_RELATIVE_TS_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:[^"']*?\s+from\s+)?["'](\.\.?/[^"']+\.(?:ts|mts))["']"""
+    r"""|import\(\s*["'](\.\.?/[^"']+\.(?:ts|mts))["']\s*\)"""
+)
+
+
+class TsExtensionRuntimeUnavailableError(RuntimeError):
+    """Node.js >= 24.21.0 or the requested TypeScript module is unavailable."""
+
+
+class TsExtensionInvocationError(RuntimeError):
+    """A TypeScript extension callable raised an error during execution."""
+
+    def __init__(self, error_type: str, message: str) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.error_message = message
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedTsModuleArtifact:
+    module_path: Path
+    allowed_root: Path
+    tree_sha256: str
+
+
+def is_typescript_callable_reference(value: object) -> bool:
+    return isinstance(value, str) and value.strip().startswith(TS_CALLABLE_PREFIX)
+
+
+def validate_typescript_module_specifier(value: str, *, context: str) -> str:
+    specifier = value.strip()
+    if (
+        not specifier
+        or "\x00" in specifier
+        or "\\" in specifier
+        or specifier.startswith(("/", "~"))
+        or re.match(r"^[A-Za-z]:", specifier)
+        or _TS_MODULE_SPECIFIER_RE.fullmatch(specifier) is None
+    ):
+        raise ValueError(f"{context} must be a bounded relative POSIX `.ts`/`.mts` module path")
+    if any(part in {"", ".", ".."} for part in specifier.split("/")):
+        raise ValueError(f"{context} must not contain `.` or `..` path traversal")
+    if not specifier.endswith((".ts", ".mts")):
+        raise ValueError(f"{context} must reference a `.ts` or `.mts` source module")
+    return specifier
+
+
+def parse_typescript_callable_reference(
+    value: str, *, context: str = "TypeScript callable reference"
+) -> tuple[str, str]:
+    trimmed = value.strip()
+    if not trimmed.startswith(TS_CALLABLE_PREFIX):
+        raise ValueError(f"{context} must start with `{TS_CALLABLE_PREFIX}<module.ts>:<export>`")
+    module_specifier, separator, export_name = trimmed[len(TS_CALLABLE_PREFIX) :].rpartition(":")
+    if not separator or not module_specifier or not export_name:
+        raise ValueError(f"{context} must use `ts:<relative/module.ts>:<exportName>` syntax")
+    validated_module = validate_typescript_module_specifier(module_specifier, context=context)
+    if _JS_EXPORT_NAME_RE.fullmatch(export_name) is None:
+        raise ValueError(f"{context} export `{export_name}` is not a valid identifier")
+    return validated_module, export_name
+
+
+def host_script_path() -> Path:
+    return Path(__file__).resolve().with_name("ts_extension_host.ts")
+
+
+def _dedupe_paths(paths: Sequence[Path]) -> tuple[Path, ...]:
+    seen: list[Path] = []
+    for item in paths:
+        resolved = item.expanduser().resolve()
+        if resolved not in seen:
+            seen.append(resolved)
+    return tuple(seen)
+
+
+def repository_search_roots() -> tuple[Path, ...]:
+    extensions_dir = Path(__file__).resolve().parent
+    package_root = extensions_dir.parent
+    repo_candidate = package_root.parent
+    roots = [package_root, extensions_dir]
+    if (repo_candidate / "packages").is_dir() or (repo_candidate / "loopx").is_dir():
+        roots.insert(0, repo_candidate)
+    return _dedupe_paths(roots)
+
+
+def _compute_ts_module_tree_digest(entry_file: Path, allowed_root: Path) -> str:
+    visited: dict[str, str] = {}
+    pending = [entry_file]
+    while pending:
+        current = pending.pop()
+        try:
+            resolved = current.resolve(strict=True)
+            resolved.relative_to(allowed_root)
+            raw_bytes = resolved.read_bytes()
+        except (OSError, ValueError) as exc:
+            raise ValueError("TypeScript module import escapes allowed root") from exc
+        rel_key = Path(os.path.relpath(resolved, entry_file.parent)).as_posix()
+        if rel_key in visited:
+            continue
+        visited[rel_key] = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            source_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        for match in _RELATIVE_TS_IMPORT_RE.finditer(source_text):
+            rel_import = match.group(1) or match.group(2)
+            if not rel_import:
+                continue
+            neighbor = (resolved.parent / rel_import).resolve()
+            try:
+                neighbor.relative_to(allowed_root)
+            except ValueError as exc:
+                raise ValueError("TypeScript relative import escapes extension boundary") from exc
+            if neighbor.is_file():
+                pending.append(neighbor)
+    encoded = json.dumps(
+        {"schema_version": "loopx_ts_module_tree_identity_v0", "entry": entry_file.name, "files": dict(sorted(visited.items()))},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def resolve_typescript_module_artifact(
+    specifier: str, *, search_roots: Sequence[Path] = ()
+) -> ResolvedTsModuleArtifact | None:
+    raw = str(specifier or "").strip()
+    if not raw or "\x00" in raw:
+        return None
+    deduped_roots = _dedupe_paths([*(r for r in search_roots if r is not None), *repository_search_roots()])
+    candidate_path = Path(raw)
+    if candidate_path.is_absolute():
+        try:
+            resolved = candidate_path.resolve(strict=True)
+        except OSError:
+            return None
+        if not resolved.is_file() or not resolved.name.endswith((".ts", ".mts")):
+            return None
+        allowed = next((r for r in deduped_roots if resolved.is_relative_to(r)), resolved.parent)
+        try:
+            return ResolvedTsModuleArtifact(resolved, allowed, _compute_ts_module_tree_digest(resolved, allowed))
+        except ValueError:
+            return None
+
+    try:
+        normalized = validate_typescript_module_specifier(raw, context="TypeScript module")
+    except ValueError:
+        return None
+    for root in deduped_roots:
+        try:
+            resolved = (root / normalized).resolve(strict=True)
+            resolved.relative_to(root)
+            if resolved.is_file():
+                return ResolvedTsModuleArtifact(resolved, root, _compute_ts_module_tree_digest(resolved, root))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def derive_extension_root_from_ts_location(declared_ts_module: object, located_path: object) -> Path | None:
+    if not isinstance(declared_ts_module, str) or not isinstance(located_path, str):
+        return None
+    declared, located = declared_ts_module.strip(), located_path.strip()
+    if not declared or not located or Path(declared).is_absolute() or not Path(located).is_absolute():
+        return None
+    parts = [part for part in declared.split("/") if part and part != "."]
+    if not parts:
+        return None
+    root = Path(located)
+    for _ in parts:
+        if root.parent == root:
+            return None
+        root = root.parent
+    return root
+
+
+def _node_typescript_flags() -> tuple[str, ...]:
+    v8_flags = (
+        _LINUX_X86_TYPESCRIPT_V8_FLAGS
+        if sys.platform.lower().startswith("linux") and platform.machine().lower() in _LINUX_X86_MACHINES
+        else ()
+    )
+    return (*v8_flags, "--experimental-strip-types", "--no-warnings")
+
+
+@lru_cache(maxsize=16)
+def _probe_node_binary(node_path: str) -> tuple[str, tuple[str, ...]] | None:
+    try:
+        completed = subprocess.run(
+            [node_path, "-p", "process.versions.node"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    parts = completed.stdout.strip().split("-", 1)[0].split(".")
+    if len(parts) < 3 or not all(part.isdigit() for part in parts[:3]):
+        return None
+    if (int(parts[0]), int(parts[1]), int(parts[2])) < MINIMUM_TS_NODE_VERSION:
+        return None
+    return node_path, _node_typescript_flags()
+
+
+def resolve_node_typescript_runtime(path_env: str | None = None) -> tuple[Path, tuple[str, ...]] | None:
+    configured = os.environ.get("LOOPX_NODE_BIN", "").strip(" \t") if path_env is None else ""
+    found: str | None = None
+    if configured:
+        if any(ch in configured for ch in ("\x00", "\n", "\r")):
+            return None
+        if os.path.sep in configured or (os.path.altsep is not None and os.path.altsep in configured):
+            found = configured if os.path.isfile(configured) and os.access(configured, os.X_OK) else None
+        elif not configured.startswith("-"):
+            found = shutil.which(configured)
+    else:
+        effective_path = os.environ.get("PATH", os.defpath) if path_env is None else path_env
+        found = shutil.which("node", path=effective_path)
+        if found is None and path_env is None:
+            from sysconfig import get_path
+
+            candidate = os.path.join(get_path("scripts"), "node.exe" if sys.platform == "win32" else "node")
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                found = candidate
+    if found is None:
+        return None
+    try:
+        resolved = Path(found).resolve(strict=True)
+    except OSError:
+        return None
+    probed = _probe_node_binary(str(resolved))
+    return (resolved, probed[1]) if probed is not None else None
+
+
+class _PersistentTsHostWorker:
+    """Thread-safe persistent NDJSON stdio RPC worker isolated from Core ``effect_runtime``."""
+
+    def __init__(self, node_bin: Path, ts_flags: tuple[str, ...], host_script: Path) -> None:
+        self._node_bin = node_bin
+        self._ts_flags = ts_flags
+        self._host_script = host_script
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._reader_queue: queue.Queue[bytes | BaseException | None] | None = None
+        self._loaded_module_digests: dict[str, str] = {}
+        self._next_id = 1
+
+    def _start_locked(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            return
+        self._close_locked()
+        proc = subprocess.Popen(
+            [str(self._node_bin), *self._ts_flags, str(self._host_script), "--stdio-ipc"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+        )
+        line_queue: queue.Queue[bytes | BaseException | None] = queue.Queue()
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in iter(proc.stdout.readline, b""):
+                    line_queue.put(line)
+                line_queue.put(None)
+            except BaseException as exc:  # noqa: BLE001
+                line_queue.put(exc)
+
+        threading.Thread(target=_reader, name="loopx-ts-extension-ipc-reader", daemon=True).start()
+        self._process = proc
+        self._reader_queue = line_queue
+
+    def _close_locked(self) -> None:
+        proc, self._process, self._reader_queue = self._process, None, None
+        self._loaded_module_digests.clear()
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def request(self, method: str, params: Mapping[str, object], *, timeout_seconds: float = 30.0) -> dict[str, Any]:
+        with self._lock:
+            mod_path, cache_key = params.get("modulePath"), params.get("cacheKey")
+            has_key = isinstance(mod_path, str) and bool(mod_path) and isinstance(cache_key, str) and bool(cache_key)
+            if has_key and self._loaded_module_digests.get(str(mod_path)) not in (None, cache_key):
+                self._close_locked()
+            req_id = self._next_id
+            self._next_id += 1
+            # Node readline treats U+2028 and U+2029 as frame boundaries too.
+            encoded = json.dumps(
+                {"id": req_id, "method": method, "params": dict(params)}, ensure_ascii=False, separators=(",", ":")
+            ).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").encode("utf-8")
+            if len(encoded) > MAX_TS_IPC_BYTES:
+                raise ValueError("TypeScript extension request exceeds 1000000-byte limit")
+
+            for attempt in range(2):
+                self._start_locked()
+                assert self._process is not None and self._process.stdin is not None and self._reader_queue is not None
+                try:
+                    self._process.stdin.write(encoded + b"\n")
+                    self._process.stdin.flush()
+                except BrokenPipeError:
+                    self._close_locked()
+                    if attempt == 0:
+                        continue
+                    raise TsExtensionRuntimeUnavailableError("TypeScript extension host closed pipe unexpectedly") from None
+                except OSError as exc:
+                    self._close_locked()
+                    raise TsExtensionRuntimeUnavailableError("TypeScript extension host write failed") from exc
+
+                try:
+                    item = self._reader_queue.get(timeout=timeout_seconds)
+                except queue.Empty as exc:
+                    self._close_locked()
+                    raise TimeoutError(f"TypeScript extension host timed out after {timeout_seconds}s") from exc
+
+                if item is None or isinstance(item, BaseException):
+                    self._close_locked()
+                    if attempt == 0 and item is None:
+                        continue
+                    raise TsExtensionRuntimeUnavailableError("TypeScript extension host exited before replying")
+                if len(item) > MAX_TS_IPC_BYTES:
+                    self._close_locked()
+                    raise ValueError("TypeScript extension response exceeds 1000000-byte limit")
+                decoded = json.loads(item.decode("utf-8"))
+                if not isinstance(decoded, dict) or decoded.get("id") != req_id:
+                    self._close_locked()
+                    raise RuntimeError("TypeScript extension host returned mismatched frame")
+                if has_key:
+                    self._loaded_module_digests[str(mod_path)] = str(cache_key)
+                return decoded
+            raise TsExtensionRuntimeUnavailableError("TypeScript extension host failed to start")
+
+
+_WORKERS_LOCK = threading.Lock()
+_WORKERS: dict[tuple[str, str], _PersistentTsHostWorker] = {}
+atexit.register(lambda: [w.close() for w in list(_WORKERS.values())] and _WORKERS.clear())
+
+
+def call_ts_extension_host(
+    method: str, params: Mapping[str, object], *, timeout_seconds: float = 30.0, path_env: str | None = None
+) -> dict[str, Any]:
+    resolved_node = resolve_node_typescript_runtime(path_env=path_env)
+    if resolved_node is None:
+        raise TsExtensionRuntimeUnavailableError("Node.js >= 24.21.0 is required for TypeScript extension providers")
+    node_bin, ts_flags = resolved_node
+    host_script = host_script_path()
+    if not host_script.is_file():
+        raise TsExtensionRuntimeUnavailableError("TypeScript extension host script is missing")
+    key = (str(node_bin), str(host_script))
+    with _WORKERS_LOCK:
+        worker = _WORKERS.get(key)
+        if worker is None:
+            worker = _PersistentTsHostWorker(node_bin, ts_flags, host_script)
+            _WORKERS[key] = worker
+    return worker.request(method, params, timeout_seconds=timeout_seconds)
+
+
+def invoke_ts_module_export(
+    specifier: str, export_name: str, payload: object, *, search_roots: Sequence[Path] = (), timeout_seconds: float = 30.0
+) -> Any:
+    artifact = resolve_typescript_module_artifact(specifier, search_roots=search_roots)
+    if artifact is None:
+        raise TsExtensionRuntimeUnavailableError(f"TypeScript module `{specifier}` is unavailable")
+    response = call_ts_extension_host(
+        "invoke",
+        {"modulePath": str(artifact.module_path), "exportName": export_name, "cacheKey": artifact.tree_sha256, "payload": payload},
+        timeout_seconds=timeout_seconds,
+    )
+    if response.get("ok") is True:
+        return response.get("result")
+    raise TsExtensionInvocationError(
+        str(response.get("error_type") or "Error"),
+        str(response.get("error") or "TypeScript extension invocation failed"),
+    )

@@ -120,10 +120,12 @@ def build_goal_vision_wait_state(
         "selectable_advancement_count": selectable_advancement_count,
     }
     gap_rows = [gap for gap in gaps if isinstance(gap, dict)] if isinstance(gaps, (list, tuple)) else []
-    # The typed projector validates this header before reading any Todo facts.
-    if (
+    if not any(gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER for gap in gap_rows):
+        # Nothing to project. Keep malformed counts on the typed validation path.
+        if type(selectable_advancement_count) is int:
+            return None
+    elif (
         selectable_advancement_count == 0
-        and any(gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER for gap in gap_rows)
         and all(
             gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER
             or _is_coexisting_goal_acceptance_gap(gap)

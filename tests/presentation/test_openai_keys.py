@@ -107,7 +107,7 @@ def test_transport_failure_and_redirect_keep_the_key_without_guessing_quota(owne
 
 
 def test_http_owner_add_read_remove_and_bad_origin(owner):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.presentation.codex_accounts_api import CodexAccountService
     service = CodexAccountService(owner.root.parents[1])
     service.provider = owner

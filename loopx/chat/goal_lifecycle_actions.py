@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..control_plane.goals.activation import GoalActivationState, goal_activation_state
 from ..control_plane.goals.activation_service import set_goal_activation_state
 from ..control_plane.goals.deletion_service import (
@@ -79,32 +78,6 @@ class ChatGoalLifecycleActionMixin:
             },
         }
 
-    def _normalize_goal_lifecycle(
-        self, parameters: dict[str, Any]
-    ) -> dict[str, Any]:
-        from ..chat_actions import _opaque, _text
-
-        values = self._allowed_parameters(
-            parameters,
-            allowed={"goal_id", "operation", "reason", "expected_state_fingerprint"},
-        )
-        goal_id = _opaque(values.get("goal_id"), field="goal_id")
-        self._goal(goal_id)
-        operation = str(values.get("operation") or "").strip().lower()
-        if operation not in {"stop", "resume", "delete"}:
-            raise ValueError("goal.lifecycle operation must be stop, resume, or delete")
-        if operation == "delete" and goal_activation_state(self._goal(goal_id)) is not GoalActivationState.STOPPED:
-            raise ValueError("stop the Goal before deleting it")
-        result = {"goal_id": goal_id, "operation": operation}
-        if values.get("reason"):
-            result["reason"] = _text(values["reason"], field="reason", limit=600)
-        if "expected_state_fingerprint" in values:
-            fingerprint = values["expected_state_fingerprint"]
-            if operation != "stop" or not isinstance(fingerprint, str) or not BARE_SHA256_PATTERN.fullmatch(fingerprint):
-                raise ValueError("expected_state_fingerprint must be a SHA-256 digest for Goal Stop")
-            result["expected_state_fingerprint"] = fingerprint
-        return result
-
     def _apply_goal_delete(
         self,
         proposal_id: str,
@@ -112,7 +85,7 @@ class ChatGoalLifecycleActionMixin:
         goal_id: str,
         current_fingerprint: str,
     ) -> dict[str, Any]:
-        from ..chat_actions import _digest
+        from .actions import _digest
 
         expected_fingerprint = str(proposal.get("expected_state_fingerprint") or "")
         if current_fingerprint != expected_fingerprint:
@@ -188,7 +161,7 @@ class ChatGoalLifecycleActionMixin:
     def _apply_goal_lifecycle(
         self, proposal_id: str, proposal: dict[str, Any], parameters: dict[str, Any]
     ) -> dict[str, Any]:
-        from ..chat_actions import _digest
+        from .actions import _digest
 
         goal_id = str(parameters["goal_id"])
         operation = str(parameters["operation"])

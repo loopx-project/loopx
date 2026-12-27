@@ -190,6 +190,40 @@ def test_quota_status_fallback_runs_when_no_quota_projection_exists() -> None:
     )
 
 
+def test_quota_decision_reads_one_registry_revision_and_refreshes_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    goal_id = "policy-revision"
+    registry = tmp_path / "registry.json"
+    payload = _status_payload(goal=_goal(goal_id), attention={
+        "goal_id": goal_id, "waiting_on": "codex", "quota": {"state": "eligible"},
+    })
+    payload.update(registry=str(registry), runtime_root=str(tmp_path / "runtime"))
+
+    def publish(scope: str) -> None:
+        goal = {"id": goal_id, "repo": str(tmp_path), "coordination": {"write_scope": [scope]}}
+        registry.write_text(json.dumps({"goals": [goal]}), encoding="utf-8")
+
+    publish("docs")
+    original_read = Path.read_bytes
+    reads = 0
+
+    def rotate(path: Path) -> bytes:
+        nonlocal reads
+        data = original_read(path)
+        if path == registry:
+            reads += 1
+            publish("tests")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", rotate)
+    first = build_quota_should_run(payload, goal_id=goal_id)
+    second = build_quota_should_run(payload, goal_id=goal_id)
+    assert first["goal_boundary"]["write_scope"] == ["docs"]
+    assert second["goal_boundary"]["write_scope"] == ["tests"]
+    assert reads == 2
+
+
 def test_quota_plan_preserves_explicit_empty_workspace_guard_policy_precedence() -> None:
     goal_id = "explicit-empty-workspace-policy"
     payload = _status_payload(
@@ -348,6 +382,28 @@ def test_health_blocker_preserves_unreadable_ledger_diagnostics() -> None:
     assert state == "blocked_health"
     assert item["quota"]["unreadable_event_count"] == 2
     assert item["quota"]["unreadable_event_reasons"] == ["artifact_missing"]
+
+
+@pytest.mark.parametrize("contract_first", [True, False])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_contract_alert_is_separate_from_same_named_goal(contract_first: bool, blocked: bool) -> None:
+    goal_id = "loopx-contract"
+    alert = {"goal_id": goal_id, "source": "contract", "severity": "high", "status": "contract_check_failed"}
+    work = {"goal_id": goal_id, "source": "run_history", "waiting_on": "codex",
+            "severity": "action", "status": "connected_without_run",
+            "quota": {"compute": 1.0, "state": "eligible", "reason": "eligible"}}
+    payload = _status_payload(goal=_goal(goal_id), attention=work)
+    payload["ok"] = False
+    items = payload["attention_queue"]["items"]
+    items.insert(0 if contract_first else 1, alert)
+    if blocked:
+        items.append({"goal_id": goal_id, "source": "global_registry",
+                      "severity": "high", "status": "registry_conflict"})
+    plan = build_quota_plan(payload, mode="plan")
+    assert plan["ok"] is False
+    assert alert in plan["health_items"]
+    [item] = plan["groups"]["blocked_health" if blocked else "eligible"]
+    assert item["status"] == ("registry_conflict" if blocked else "connected_without_run")
 
 
 def test_high_severity_health_item_is_not_overwritten_by_later_history_item() -> None:
@@ -522,3 +578,37 @@ def test_cli_quota_status_and_plan_classify_unmigrated_goal_as_blocked_health(
         assert payload["next_automatic_turn"]["goal_id"] == "canonical-goal"
     finally:
         restart_effect_runtime()
+
+
+def test_quota_plan_rpc_count_is_independent_of_attention_page_size() -> None:
+    from unittest.mock import patch
+
+    from loopx.control_plane import effect_runtime
+
+    row = {"goal_id": "g", "source": "run_history", "quota": {"state": "eligible"}}
+    counts = []
+    for size in (1, 10, 50):
+        payload = _status_payload(goal=_goal("g"), attention=row)
+        payload["attention_queue"]["items"].extend(
+            {**row, "goal_id": f"other-{i}"} for i in range(1, size)
+        )
+        with patch.object(effect_runtime, "effect_runtime_request", wraps=effect_runtime.effect_runtime_request) as rpc:
+            plan = build_quota_plan(payload, mode="plan")
+        assert [item["goal_id"] for item in plan["groups"]["eligible"]] == ["g"]
+        counts.append(rpc.call_count)
+    assert counts == [1, 1, 1]
+
+
+@pytest.mark.parametrize("mask", [[], [False, True], [0]])
+def test_quota_plan_rejects_misaligned_or_untyped_attention_flags(monkeypatch, mask) -> None:
+    from loopx.control_plane.status import diagnose_projection
+
+    def classify(operation, payload):
+        assert operation == "synthetic_contract_mask"
+        assert payload == {"items": [{"goal_id": "g", "source": "run_history"}]}
+        return {"synthetic": mask}
+
+    monkeypatch.setattr(diagnose_projection, "_invoke_policy", classify)
+    row = {"goal_id": "g", "source": "run_history", "quota": {"state": "eligible"}}
+    with pytest.raises(RuntimeError, match="synthetic_contract_mask"):
+        build_quota_plan(_status_payload(goal=_goal("g"), attention=row), mode="plan")

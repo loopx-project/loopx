@@ -14,7 +14,7 @@ from ...file_lock import exclusive_file_lock
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     REACTION_EMOJI_PATTERN,
-    _event_from_file,
+    _captured_events_for_ids,
     _load_processed,
     load_lark_event_inbox_config,
 )
@@ -549,34 +549,7 @@ def _delete_reaction(
 def _captured_pending_message_ids(
     *, inbox: Path, candidate_ids: set[str], processed: set[str]
 ) -> set[str]:
-    """Verify pending captured message IDs in O(|candidates|) via canonical files."""
-
-    targets = candidate_ids.difference(processed)
-    if not targets or not inbox.is_dir():
-        return set()
-    found: set[str] = set()
-    checked_paths: set[str] = set()
-    for mid in targets:
-        direct_name = f"{mid}.json"
-        direct = inbox / direct_name
-        if direct.is_file():
-            checked_paths.add(direct_name)
-            event = _event_from_file(direct)
-            if event is not None and event.get("message_id") == mid:
-                found.add(mid)
-    remaining = targets.difference(found)
-    if remaining:
-        for path in inbox.glob("*.json"):
-            if path.name == PROCESSED_STATE_FILENAME or path.name in checked_paths:
-                continue
-            event = _event_from_file(path)
-            if event is not None and event.get("message_id") in remaining:
-                mid = str(event["message_id"])
-                found.add(mid)
-                remaining.discard(mid)
-                if not remaining:
-                    break
-    return found
+    return {event["message_id"] for event in _captured_events_for_ids(inbox, candidate_ids - processed)}
 
 
 def _captured_pending_message(*, inbox: Path, message_id: str) -> bool:

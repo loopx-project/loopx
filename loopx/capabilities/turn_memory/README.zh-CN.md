@@ -24,11 +24,11 @@
 `runtime_unavailable`，基础任务照常进行。装好组件仍需单独授权。
 
 将 `ROOT` 设为隔离的运行目录。在已激活的 CLI 环境中，从审核过的源码目录安装
-[独立扩展](../../../packages/loopx-openviking-turn-memory/README.md)，确保入口位于 `PATH` 中。
+[独立扩展](../../../packages/openviking-turn-memory/README.md)，确保入口位于 `PATH` 中。
 
 ```sh
-uv pip install ./packages/loopx-openviking-turn-memory
-loopx --runtime-root "$ROOT" extension install --manifest packages/loopx-openviking-turn-memory/extension.toml --execute
+uv pip install ./packages/openviking-turn-memory
+loopx --runtime-root "$ROOT" extension install --manifest packages/openviking-turn-memory/extension.toml --execute
 loopx --runtime-root "$ROOT" extension enable openviking-turn-memory --execute
 loopx --runtime-root "$ROOT" extension doctor openviking-turn-memory --execute --format json
 ```

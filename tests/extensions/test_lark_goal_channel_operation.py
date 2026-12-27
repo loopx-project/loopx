@@ -16,13 +16,13 @@ import pytest
 from argparse import Namespace
 import sys
 
-from loopx.chat_action_store import (
+from loopx.control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ActionConflictError,
     ChatActionStore,
 )
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 from loopx.cli_commands.goal_channel_operation import (
     GoalChannelOperationContext,
     _prepare_goal_channel_operation,

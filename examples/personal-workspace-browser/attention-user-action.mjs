@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { repoRoot, outputDir } from "./fixture.mjs";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonCommand } from "../../scripts/test-python.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
 
 const actionText = "在桌面 App 中手动创建剩余的 3 个角色会话";
@@ -19,13 +19,13 @@ const nativeLongRequest = "[P1] Handle complete. " + "Keep the full review condi
 // hard-lease owner. Other unrelated APIs retain the shared browser fixture.
 async function boundActorJourney(browser, url, registerDefault) {
   const root = await mkdtemp(join(tmpdir(), "loopx-user-action-"));
-  const child = spawn(resolveTestPython({ repoRoot }), ["-u", "-c", `
+  const plan = testPythonCommand(`
 import json, os, pathlib, sys
 sys.path.insert(0, 'tests/control_plane')
 from canonical_authority_fixture import initialize_canonical_authority
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_actions import ChatActionService
-from loopx.chat_action_store import ChatActionStore
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.todos import add_goal_todo
 r=pathlib.Path(sys.argv[1]); runtime=r/'runtime'; registry=r/'registry.json'; state=r/'state.md'
@@ -48,7 +48,8 @@ s.selected_goal_id,s.scan_roots,s.limit='product-release',[],10
 s.action_store=ChatActionStore(r/'actions')
 s.action_service=ChatActionService(store=s.action_store,registry_path=registry)
 print(json.dumps({'port':s.server_port,'ids':ids}),flush=True); s.serve_forever()
-`, root, String(registerDefault)], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot, LOOPX_USAGE_PING: "0" }, stdio: ["ignore", "pipe", "pipe"] });
+`, { repoRoot });
+  const child = spawn(plan.command, [...plan.args, root, String(registerDefault)], { cwd: repoRoot, env: { ...process.env, LOOPX_USAGE_PING: "0" }, stdio: ["ignore", "pipe", "pipe"] });
   const exited = once(child, "close");
   const lines = createInterface({ input: child.stdout });
   let diagnostics = "", context, timer;
@@ -61,11 +62,12 @@ print(json.dumps({'port':s.server_port,'ids':ids}),flush=True); s.serve_forever(
     ]);
     clearTimeout(timer);
     const backend = `http://127.0.0.1:${ready.port}`;
+    const cliPlan = testPythonCommand("from loopx.entrypoint import main; main()", { repoRoot });
     const read = async id => {
       const role = Object.values(ready.ids).some(([actionId]) => actionId === id) ? "user" : "agent";
-      const { stdout } = await promisify(execFile)(resolveTestPython({ repoRoot }), ["-c", "from loopx.entrypoint import main; main()",
+      const { stdout } = await promisify(execFile)(cliPlan.command, [...cliPlan.args,
         "--format", "json", "--registry", join(root, "registry.json"), "todo", "list", "--goal-id", "product-release", "--role", role, "--todo-id", id],
-        { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot, LOOPX_USAGE_PING: "0" }, timeout: 30000 });
+        { cwd: repoRoot, env: { ...process.env, LOOPX_USAGE_PING: "0" }, timeout: 30000 });
       const result = JSON.parse(stdout); assert.ok(result.ok && result.matched); return result.todo;
     };
     const previews = [];

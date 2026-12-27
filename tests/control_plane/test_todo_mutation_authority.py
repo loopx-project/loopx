@@ -5,7 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority
+from canonical_authority_fixture import (
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+)
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
@@ -21,7 +24,6 @@ from loopx.control_plane.work_items.task_lease import (
     acquire_task_lease, inspect_task_lease,
 )
 from loopx.todos import list_goal_todos, archive_completed_todos
-from canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.todos import (
     add_goal_todo,
     complete_goal_todo,
@@ -874,10 +876,15 @@ def test_canonical_update_revision_conflict_is_typed_without_actor_mutation(
     assert _canonical_snapshot(registry, state) == before
 
 
-@pytest.fixture(params=["file", "sqlite"])
-def canonical_workspace(request, tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "todo-mutation-authority-runtime"):
+        yield
 
+
+@pytest.fixture(params=["file", "sqlite"])
+def canonical_workspace(request):
     def create(root, **kwargs):
         return _write_fixture(root, provider=request.param, **kwargs)
 

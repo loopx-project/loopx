@@ -939,7 +939,7 @@ def test_antigravity_watchdog_delivery_windows_and_doctor(
 def test_heartbeat_tick_wakes_immediately_on_new_inbox_delegation_and_dedups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     _isolate_env(tmp_path, monkeypatch)
     brain = tmp_path / "brain"

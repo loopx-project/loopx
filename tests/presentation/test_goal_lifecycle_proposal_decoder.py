@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.goals.activation_service import set_goal_activation_state
 from loopx.global_registry import sync_project_registry_to_global
 from tests.legacy_dashboard_paths import legacy_dashboard_dir

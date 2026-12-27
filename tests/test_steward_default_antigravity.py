@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from loopx.chat.session_open import open_chat_session
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_ALLOCATION_REASON_CONFIGURED_PREFERENCE,
     MANAGER_ALLOCATION_REASON_PINNED,
     MANAGER_ALLOCATION_REASON_PRODUCT_DEFAULT,
@@ -184,7 +184,7 @@ def test_explicit_machine_config_or_user_pick_or_pinned_never_silently_overridde
 
 
 def test_open_chat_session_and_capabilities_projection_use_host_container(tmp_path: Path, monkeypatch: Any) -> None:
-    import loopx.chat_manager as chat_manager
+    import loopx.chat.manager as chat_manager
 
     caps = [
         {"agent_id": "codex", "available": False, "unavailable_reason": "executable_not_found"},
@@ -228,8 +228,8 @@ def test_open_chat_session_and_capabilities_projection_use_host_container(tmp_pa
 def test_persisted_codex_session_keeps_consistent_model_in_capabilities_under_agy_hint(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    import loopx.chat_manager as chat_manager
-    from loopx.chat_store import ChatSessionStore
+    import loopx.chat.manager as chat_manager
+    from loopx.chat.store import ChatSessionStore
 
     caps = [
         {"agent_id": "codex", "available": True},

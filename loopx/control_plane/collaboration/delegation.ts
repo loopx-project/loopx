@@ -11,6 +11,7 @@ import {readTurnSelectionRejection, turnSelectionRejectionState} from "../turn_d
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {PROJECTION_ENVELOPE_SEAL_REQUEST, sealProjectionEnvelope} from "../projection_envelope.ts";
 import {readRequestControl, requestOriginalDigest, requestRevisionDigest} from "./request_control.ts";
+import {currentOracleChecks} from "./checked_output.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {normalizeCollaborationBrief, planCollaborationRequestPublication} from "./semantic_request.ts";
 
@@ -65,20 +66,6 @@ export function delegationValidationPlan(params: JsonObject): JsonObject {
   if (plan.state !== "ready") return plan;
   return {...plan, observation: {...requireJsonObject(plan.observation, "current validation observation"),
     ...currentOracleChecks(requireJsonObject(params.basis, "canonical validation basis"), plan.effects as JsonObject[])}};
-}
-
-/** Consume only the acceptance owner's current exact-source observation. */
-function currentOracleChecks(basis: JsonObject, effects: JsonObject[]): JsonObject {
-  const contract = basis.goal_acceptance_contract as JsonObject | undefined;
-  if (!contract || !Array.isArray(contract.criteria) || !contract.criteria.some(raw => (raw as JsonObject).oracle)) return {};
-  const receipt = contract.verification as JsonObject | null;
-  const checks = (contract.criteria as JsonObject[]).flatMap(criterion => {
-    const oracle = criterion.oracle as JsonObject | undefined;
-    const result = (receipt?.results as JsonObject[] | undefined)?.find(row => row.criterion_id === criterion.id);
-    return oracle?.state === "current" && effects.some(effect => effect.criterion_id === criterion.id)
-      && result?.oracle_evidence ? [{criterion_id: criterion.id, ...result.oracle_evidence as JsonObject}] : [];
-  });
-  return {oracle_checks: checks};
 }
 
 export function delegationValidationFailure(params: JsonObject): JsonObject | null {

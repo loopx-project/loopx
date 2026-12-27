@@ -70,6 +70,25 @@ def test_agent_execution_still_respects_claim_and_exclusion():
     assert result["claim_scope"]["other_agent_claimed_open_count"] == 1
 
 
+@pytest.mark.parametrize("resume_when", [
+    "todo_done:todo_dependency",
+    "unknown_kind:foo",
+    "pr_merged:#0",
+    "pr_merged:owner/repo#0",
+    "waiting_kind:foo#bar",
+    "custom_kind:foo/bar",
+    "kind:" + ("a" * 97),
+])
+def test_wire_resume_tokens_stay_out_of_executable_quota_lanes(resume_when):
+    row = item("todo_wait", task_class="advancement_task",
+               resume_when=resume_when, resume_ready=False)
+    result = summarize_user_todos_for_quota(summary([row]),
+        agent_identity={"agent_id": "agent-b"})
+    assert result["first_executable_items"] == []
+    assert result["executable_backlog_items"] == []
+    assert [blocked["todo_id"] for blocked in result["resume_blocked_items"]] == ["todo_wait"]
+
+
 @pytest.mark.parametrize("identity_field", ["target_key", "action_kind", "title"])
 def test_quota_frontier_keeps_identity_without_a_typed_todo_id(identity_field):
     row = item(None, task_class="advancement_task", resume_when="resume_at:2099-01-01T00:00:00Z",

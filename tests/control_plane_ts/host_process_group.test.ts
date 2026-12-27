@@ -3,7 +3,11 @@ import {execFileSync, spawn} from "node:child_process";
 import {once} from "node:events";
 import {performance} from "node:perf_hooks";
 import test from "node:test";
-import {hasLiveGroupMembers, waitForProcessGroupStop} from "../../loopx/control_plane/turn_driver/host_process_group.ts";
+import {
+  hasLiveGroupMembers,
+  waitForProcessGroupGraceStop,
+  waitForProcessGroupStop,
+} from "../../loopx/control_plane/turn_driver/host_process_group.ts";
 
 test("cleanup observation excludes only zombies, not sleeping or stopped members", () => {
   assert.equal(hasLiveGroupMembers(" 42 Z\n42 Z+\n100 R\n", 42), false);
@@ -57,4 +61,21 @@ test("EPERM is not mistaken for a stopped group", {skip: process.platform === "w
   const pgid = Number(execFileSync("ps", ["-p", String(process.pid), "-o", "pgid="], {encoding: "utf8"}).trim());
   t.mock.method(process, "kill", () => { throw Object.assign(new Error("permission denied"), {code: "EPERM"}); });
   await assert.rejects(waitForProcessGroupStop(pgid), /did not stop before cleanup deadline/);
+});
+
+test("grace observation returns immediately on ESRCH and fails closed to SIGKILL escalation on live or unobserved groups", {skip: process.platform === "win32"}, async t => {
+  t.mock.method(process, "kill", () => { throw Object.assign(new Error("no such process"), {code: "ESRCH"}); });
+  const start = performance.now();
+  assert.equal(await waitForProcessGroupGraceStop(2147483647, 6000), true);
+  assert.ok(performance.now() - start < 250, "ESRCH fast path must not sleep the full 6000ms grace budget");
+  t.mock.restoreAll();
+
+  const pgid = Number(execFileSync("ps", ["-p", String(process.pid), "-o", "pgid="], {encoding: "utf8"}).trim());
+  assert.equal(await waitForProcessGroupGraceStop(pgid, 60), false);
+
+  t.mock.method(process, "kill", () => true);
+  const previousPath = process.env.PATH;
+  process.env.PATH = "/missing/loopx-test-process-observer";
+  t.after(() => { if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; });
+  assert.equal(await waitForProcessGroupGraceStop(123, 200), false);
 });

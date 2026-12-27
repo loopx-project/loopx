@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import test_lark_goal_topic_connections as fixtures
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark import manager_returns
 from loopx.extensions.lark.manager_returns import send_return, verify_return
 from loopx.extensions.lark.goal_topic_runtime import _inbox_config

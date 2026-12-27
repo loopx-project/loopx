@@ -991,6 +991,8 @@ def append_attention_queue_project_asset_markdown(
             "authority=advisory_projection",
         ])
         lines.append("    - agent_member: " + " ".join(member_fields))
+        if guidance := _scalar(_map(agent_member.get("lease_projection")), "guidance"):
+            lines.append(f"      - {guidance}")
     interaction = _pick_map(project_asset, item, "agent_interaction_summary")
     if interaction:
         user_open_count = interaction.get("user_open_count")

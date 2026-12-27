@@ -5,6 +5,8 @@
 
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {todoResumeDependency} from "../todos/resume_condition.ts";
+import {isProfileAction, nativeProfilePreference} from "../todos/profile_ranking.ts";
 
 export const PEER_AGENT_DIRECTORY_SCHEMA_VERSION = "peer_agent_directory_v0";
 export const PEER_AGENT_DIRECTORY_SCOPE = "goal_registered_agents";
@@ -90,6 +92,7 @@ export function buildWorkBlock(row: JsonObject): JsonObject | null {
     todo_id: nonEmptyStr(row.normalized_todo_id) ?? todoId,
     todo_status: nonEmptyStr(row.todo_status) ?? "unknown",
     lease_status: nonEmptyStr(row.lease_status),
+    lease_scope: nonEmptyStr(row.lease_status) ? "agent" : null,
     lease_expired: typeof row.lease_expired === "boolean" ? row.lease_expired : null,
     task_class: nonEmptyStr(row.task_class),
     action_kind: nonEmptyStr(row.action_kind),
@@ -143,6 +146,11 @@ export function buildDirectoryRollup(rows: readonly JsonObject[], maxRollupAgent
     },
   };
 }
+
+const TRANSFER_GUIDANCE =
+  "Start with handoff inspect. Confirm receiver acceptance, artifact, checks and return path before handoff prepare. " +
+  "For leased work stop the old executor and verify authorized task-lease transfer --transfer-claim. " +
+  "The receiver inspects and runs handoff adopt with current proof. Verify ownership before resuming.";
 
 export function buildPeerAgentDirectoryPacket(params: JsonObject): JsonObject {
   const resolvedGoal = nonEmptyStr(params.resolved_goal);
@@ -210,6 +218,15 @@ export function buildPeerAgentDirectoryPacket(params: JsonObject): JsonObject {
       continue;
     }
     const work = buildWorkBlock(row);
+    if (work && caller && resolvedGoal && row.todo_goal_id === resolvedGoal &&
+        registeredIds.has(agentId) && work.claimed_by === agentId && row.normalized_todo_id) {
+      const refs = asArray(row.record_refs).filter((ref): ref is string => typeof ref === "string");
+      if (refs.length) work.record_refs = refs;
+      if (work.todo_status === "blocked" || work.todo_status === "deferred") {
+        const dependency = todoResumeDependency(row.resume_when);
+        if (dependency) work.resume_dependency = dependency;
+      }
+    }
     const withheldCount =
       typeof row.withheld_route_candidates === "number" && Number.isInteger(row.withheld_route_candidates)
         ? row.withheld_route_candidates
@@ -302,6 +319,21 @@ export function buildPeerAgentDirectoryPacket(params: JsonObject): JsonObject {
     },
     limitations,
   };
+  if (caller && resolvedGoal && rows.some(row => row.registered && row.agent_id !== caller)) {
+    packet.collaboration = {
+      inspect: "Check claimed_by and todo list --goal-id <goal> --todo-id <id>, then task-lease inspect for that Todo. " +
+        "Only work.record_refs point to this Todo's records. Lease, last_activity_at and row references span tasks. Stale or missing evidence cannot authorize takeover.",
+      request: "Where authorized, check manager-inbox status --goal-id <goal> --agent-id <receiver> --related-todo-id <id>. " +
+        "For authorized same-host help or review use manager-inbox request --help or bound request_peer. " +
+        "Verify delivery, returned evidence and requester acceptance separately.",
+      transfer: TRANSFER_GUIDANCE,
+      ...(rows.some(row => asRecord(asRecord(row.work).resume_dependency).kind === "pr_merged") ? {
+        revision: "A PR dependency identifies a wait only. Check the live repository, branch and head. " +
+          "If an authorized local candidate differs, reconcile with the author before retrying. " +
+          "Only the published revision can enter independent PR review.",
+      } : {}),
+    };
+  }
   if (diagnosticCount > 0) {
     packet.diagnostic_agent_count = diagnosticCount;
   }
@@ -311,9 +343,52 @@ export function buildPeerAgentDirectoryPacket(params: JsonObject): JsonObject {
   return packet;
 }
 
+/** A registry-only explanation of hypothetical work. No live Todo, lease,
+ * actor authentication or configuration grant is inferred from a name. */
+function explainRouting(params: JsonObject): JsonObject {
+  const agent = nonEmptyStr(params.caller);
+  const goal = nonEmptyStr(params.resolved_goal);
+  const action = nonEmptyStr(params.action_kind);
+  if (!agent || !goal || params.registered !== true || !action || !isProfileAction(action)) {
+    throw new EffectRuntimeRequestError("routing requires a registered peer and one action kind");
+  }
+  const profile = params.profile === null ? null : asRecord(params.profile);
+  if (profile && profile.agent_id !== agent) {
+    throw new EffectRuntimeRequestError("routing profile does not match registered peer");
+  }
+  const classOnly = profile ? {default_task_classes: profile.default_task_classes ?? []} : null;
+  function rank(task_class: string) {
+    const item = {action_kind: action, task_class};
+    return {...nativeProfilePreference(item, profile),
+      rank_without_action_preferences: nativeProfilePreference(item, classOnly).rank};
+  }
+  return {
+    ok: true, schema_version: "agent_routing_guidance_v0", goal_id: goal, agent_id: agent,
+    action_kind: action, profile_considered: profile !== null, within_claim_bucket_only: true,
+    ranking: {advancement_task: rank("advancement_task"), continuous_monitor: rank("continuous_monitor")},
+    authority: {authenticates_caller: false, writes: false, scheduler: false, grants: []},
+    guidance: {
+      selection: "Within the same claim bucket, 0 prefers, 1 is neutral and 2 deprioritizes. " +
+        "The comparison keeps class defaults. Eligibility and obligations still apply.",
+      method: "Change your method in Vision/path_delta within existing commitments. Keep the bound Turn and its settlement.",
+      preferences: "Propose a preferred_action_kinds or avoid_action_kinds diff to the registry owner. " +
+        "Check configure-goal --help before previewing. --agent-profile-json replaces the whole profile. " +
+        "A registered ID or task lease grants no configuration write.",
+      transfer: params.has_peers === true
+        ? TRANSFER_GUIDANCE
+        : "No other registered peer in this Goal. Retain the work until a receiver accepts and ownership is verified.",
+      acceptance: "For a user correction to acceptance, preserve cumulative requirements with authorized goal-acceptance refine.",
+      objective: "Only direct user changes to shared purpose or lasting duties call for goal-acceptance prepare-objective. " +
+        "Only the owner may apply it. Each peer reviews its own work before adopt-objective.",
+    },
+  };
+}
+
 export function evaluateAgentDirectoryPolicy(params: JsonObject): JsonObject {
   const operation = typeof params.operation === "string" ? params.operation : "";
   switch (operation) {
+    case "routing":
+      return {result: explainRouting(params)};
     case "projected_execution_facts":
       return {result: projectedExecutionFacts(params.projection)};
     case "build_packet":

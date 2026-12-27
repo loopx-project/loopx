@@ -19,6 +19,8 @@ import {
   evaluateObsNextCommand,
   exceedsSemanticUnitFactBudget,
   formatSemanticUnitReceiptText,
+  isLongHorizonWorkload,
+  longHorizonSavingsFloor,
   mergeSemanticUnitFactLists,
   sha256Hex,
   validateReadOnlyObsCommand,
@@ -58,6 +60,7 @@ export interface PrefetchSafetyDecision {
 }
 
 export interface NormalizedStageThenSwapPolicy {
+  require_token_gate?: true;
   schema_version: typeof STAGE_THEN_SWAP_POLICY_SCHEMA_VERSION;
   enabled: boolean;
   initiator: string;
@@ -151,19 +154,22 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
     0,
     10_000_000,
   );
-  const min_net_savings_tokens =
-    optionalInt(
-      config.min_net_savings_tokens,
-      "epoch_prefetch.min_net_savings_tokens",
-      0,
-      10_000_000,
-    ) ?? DEFAULT_MIN_NET_SAVINGS_TOKENS;
+  const minimum = optionalInt(
+    config.min_net_savings_tokens,
+    "epoch_prefetch.min_net_savings_tokens",
+    0,
+    10_000_000,
+  );
   const cold_prefill_amortization_tokens = optionalInt(
     config.cold_prefill_amortization_tokens,
     "epoch_prefetch.cold_prefill_amortization_tokens",
     0,
     10_000_000,
   );
+  const longRun = enabled && isLongHorizonWorkload(config.workload_class);
+  const min_net_savings_tokens = longRun
+    ? longHorizonSavingsFloor(minimum, cold_prefill_amortization_tokens, config.debug_allow_early_fold)
+    : minimum ?? DEFAULT_MIN_NET_SAVINGS_TOKENS;
   const tokenizer_encoding =
     optionalNonEmptyString(config.tokenizer_encoding, "epoch_prefetch.tokenizer_encoding")
     ?? DEFAULT_TOKENIZER_ENCODING;
@@ -200,6 +206,7 @@ export function normalizeStageThenSwapConfig(value: unknown): NormalizedStageThe
     timeout_ms,
     max_output_bytes,
     min_net_savings_bytes,
+    ...(longRun ? {require_token_gate: true as const} : {}),
     min_net_savings_tokens,
     cold_prefill_amortization_tokens,
     tokenizer_encoding,
@@ -242,6 +249,7 @@ export function planStageThenSwapPrefetch(rawRequest: JsonObject): JsonObject {
     ...(missingFoldMetering ? {fallback_reason: "token_estimation_unavailable"} : {}),
     timeout_ms: config.timeout_ms,
     max_output_bytes: config.max_output_bytes,
+    ...(config.require_token_gate ? {require_token_gate: true} : {}),
     min_net_savings_bytes: config.min_net_savings_bytes,
     min_net_savings_tokens: config.min_net_savings_tokens,
     cold_prefill_amortization_tokens: config.cold_prefill_amortization_tokens,
@@ -561,7 +569,7 @@ export function evaluateEpochPrefetchSwap(rawRequest: JsonObject): JsonObject {
     delivered_tokens: hydrated_tokens,
     rebased_prompt_tokens: hydrated_tokens,
     tokenizer: rawRequest.tokenizer,
-    require_token_gate,
+    require_token_gate: config.require_token_gate || require_token_gate,
   });
 
   let fallback_reason: string | null = null;

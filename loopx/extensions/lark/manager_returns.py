@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 from ...capabilities.manager_context import authority
 from ...capabilities.manager_context.roundtrip import ReturnResolutionBlocked, ReturnTransportUnavailable
-from ...chat_store import _atomic_write_json
+from ...chat.store import _atomic_write_json
 from ...file_lock import exclusive_file_lock
 from .conversation_identity import identity_ref
 from .event_inbox import _load_processed, load_lark_event_inbox_config
@@ -36,7 +36,7 @@ SnapshotProvider = Callable[[], PayloadView]
 
 if TYPE_CHECKING:
     from ...capabilities.manager_context.roundtrip import ReturnService
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
     class _ControllerProtocol(Protocol):
         store: ChatSessionStore
@@ -396,6 +396,7 @@ def _run_inbox_return(
     if attachments and result.get("reply_verified") is True:
         # Recorder persists exact message locator before this read; recovery only reads it, never resends.
         result.update(verify_result_files(project=project, config_path=config_path, profile=sender_profile,
+            chat_id=_str_field(_mapping(_mapping(destination)["event"]), "chat_id"), source_message_id=message_id,
             attempt=attempt if attempt is not None else observed_attempt, text=text, attachments=attachments,
             keys=keys, runner=runner, private_transport=private_transport))
         if result.get("reply_verified") is True:

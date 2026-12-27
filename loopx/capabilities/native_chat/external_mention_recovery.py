@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...chat.ingress import resolve_external_admission_source
-from ...chat_store import TERMINAL_TURN_STATES, _atomic_write_json
+from ...chat.store import TERMINAL_TURN_STATES, _atomic_write_json
 from ...file_lock import exclusive_file_lock
 from .file_discovery import external_source_route_path
 

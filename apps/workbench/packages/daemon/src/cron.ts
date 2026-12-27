@@ -145,6 +145,13 @@ export function parseCron(expr: string): CronFields {
   };
 }
 
+/** A restricted weekday can match on its own. Check month lengths in a leap year so
+ * February 29 stays valid even beyond the two-year preview window. */
+export function hasCalendarDate(f: CronFields): boolean {
+  if (f.domAny || !f.dowAny) return true;
+  return f.months.some(month => f.daysOfMonth[0] <= new Date(Date.UTC(2000, month, 0)).getUTCDate());
+}
+
 function dayMatchesParts(f: CronFields, p: ZonedParts): boolean {
   if (!f.months.includes(p.month)) return false;
   const domOk = f.daysOfMonth.includes(p.date);

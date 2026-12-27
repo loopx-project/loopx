@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.hosts.oar_client import OarHostError, OarSessionClient
 
 

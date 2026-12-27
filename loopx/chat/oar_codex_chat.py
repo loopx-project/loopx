@@ -2,7 +2,7 @@
 
 Separates ordinary OAR-backed Codex Chat (:class:`OarCodexChatBackend`) from
 LoopX's dedicated high-isolation direct ``codex app-server`` security shell in
-:mod:`loopx.chat_agent` through :class:`CodexChatSecurityShellRequirements` and
+:mod:`loopx.chat.agent` through :class:`CodexChatSecurityShellRequirements` and
 :func:`select_codex_chat_backend`.
 
 High-isolation Codex Chat sessions — workspace-only ``permissions_profile`` with
@@ -60,6 +60,7 @@ from ..hosts.oar_client import (
     run_guarded_oar_turn,
 )
 from .oar_turn import oar_session_is_live
+from .context_usage import context_usage_from_oar_result
 
 OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
@@ -450,6 +451,9 @@ def send_oar_codex_chat_turn(
 
     parts: list[str] = []
     display_filter = VisibleResponseStreamFilter(protected_paths=[session.work_dir])
+    from ..presentation.codex_activity import OarActivitySteps
+
+    activity_steps = OarActivitySteps(protected_paths=[session.work_dir])
     visible_delta_count = 0
 
     def emit_visible(chunk: str) -> None:
@@ -458,17 +462,37 @@ def send_oar_codex_chat_turn(
             visible_delta_count += 1
             on_event("answer.delta", {"text": chunk})
 
+    def emit_activity(items: list[tuple[str, dict[str, Any]]]) -> None:
+        if not on_event:
+            return
+        for phase_kind, step in items:
+            if phase_kind == "reasoning":
+                on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning", "step": step})
+            else:
+                on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool", "step": step})
+
     def handle_stream_event(event: Mapping[str, Any]) -> None:
         kind = str(event.get("kind") or "")
         if kind == "text_delta" and is_oar_root_event(event, session.thread_id):
+            emit_activity(activity_steps.consume(dict(event)))
             delta = event.get("text")
             if isinstance(delta, str) and delta:
                 parts.append(delta)
                 emit_visible(display_filter.feed(delta))
-        elif kind == "reasoning" and on_event:
-            on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning"})
-        elif kind == "tool_call_started" and on_event:
-            on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool"})
+        elif kind in {
+            "reasoning",
+            "tool_call_started",
+            "tool_call_input",
+            "tool_call_progress",
+            "tool_call_ended",
+        }:
+            steps = activity_steps.consume(dict(event))
+            if steps:
+                emit_activity(steps)
+            elif kind == "reasoning" and on_event:
+                on_event("agent.phase", {"label": "Agent 正在思考", "method": "oar/reasoning"})
+            elif kind == "tool_call_started" and on_event:
+                on_event("agent.phase", {"label": "Agent 正在调用工具", "method": "oar/tool"})
         elif kind == "native_child_item" and on_native_item is not None:
             raw_item = event.get("item")
             if isinstance(raw_item, dict):
@@ -596,11 +620,20 @@ def send_oar_codex_chat_turn(
         )
 
     if run_kind != "ended" or outcome_kind != "completed":
+        emit_activity(activity_steps.finish_turn(completed=False))
         raise error_cls(
             "OAR Codex Chat did not confirm a completed turn.",
             error_code="protocol_error",
             gate=gate_fn("Codex Chat returned an unconfirmed turn result.", "Check the session before retrying."),
         )
+    emit_activity(activity_steps.finish_turn(completed=True))
+
+    # The completed OAR run carries live context fullness plus session-cumulative
+    # token totals. Project truthfully (scope="session", cache write preserved) so
+    # the ring persists and renders the same reading as the other OAR paths.
+    context_usage = context_usage_from_oar_result(prompt_result)
+    if context_usage is not None and on_event is not None:
+        on_event("context_usage.updated", {"context_usage": context_usage})
 
     native_id = str(prompt_result.get("native_session_id") or "")
     if native_id:

@@ -1174,11 +1174,27 @@ def _resolve_quota_should_run_route(
     )
 
 
+def _project_unbound_advancement_choice(payload: dict[str, Any]) -> None:
+    """Keep the provisional continuity anchor out of an Agent-owned choice."""
+    portfolio = payload.get("action_portfolio")
+    policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
+    if not isinstance(policy, Mapping) or policy.get("recommendation_role") != "none":
+        return
+    for key in ("selected_todo", "agent_lane_next_action", "goal_route_hint"):
+        payload.pop(key, None)
+    instruction = "Compare runnable work against Goal acceptance and bind one eligible Todo."
+    payload["recommended_action"] = instruction
+    lane = payload.get("work_lane_contract")
+    if isinstance(lane, Mapping):
+        payload["work_lane_contract"] = {**lane, "action": instruction}
+
+
 def _build_active_quota_payload(
     prepared: _QuotaDecisionPreparation,
     route: _QuotaDecisionRoute,
     *,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     turn_instance_id: str | None = None,
 ) -> dict[str, Any]:
     if route.normal_delivery_allowed and route.agent_lane_next_action and prepared.blocked_priority_fallback:
@@ -1323,6 +1339,7 @@ def _build_active_quota_payload(
             prepared,
             route,
             include_detail=include_agent_todo_detail,
+            automatic_todo_ids=automatic_todo_ids,
             turn_instance_id=turn_instance_id,
         )
     )
@@ -1370,7 +1387,6 @@ def _build_active_quota_payload(
     _attach_truthy_fields(
         payload,
         state_projection_gap=prepared.projection_gap,
-        boundary_projection_gap=prepared.boundary_projection_repair,
         operator_question=prepared.item.get("operator_question"),
         missing_gates=prepared.item.get("missing_gates"),
     )
@@ -1456,6 +1472,7 @@ def _build_active_quota_payload(
         payload,
         replay_phase=prepared.receipt_bound_replay_phase,
     )
+    _project_unbound_advancement_choice(payload)
     obligation = _dict_field(payload, "autonomous_replan_obligation")
     if obligation is not None and not unadmitted_action_selection(payload):
         obligation = prepared.prioritize_initial_replan_todo(obligation, _dict_field(payload, "selected_todo"))
@@ -1481,6 +1498,7 @@ def _build_quota_should_run_payload(
     execution_turn_instance_id: str | None = None,
     quota_preview: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
@@ -1493,6 +1511,7 @@ def _build_quota_should_run_payload(
     else:
         payload = _build_active_quota_payload(
             prepared, route, include_agent_todo_detail=include_agent_todo_detail,
+            automatic_todo_ids=automatic_todo_ids,
             turn_instance_id=turn_instance_id,
         )
     if goal_ref is not None:

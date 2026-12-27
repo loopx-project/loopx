@@ -174,6 +174,9 @@ def test_default_off_turn_and_hook_have_zero_behavior_drift(
     ("provider", "source_change", "inline", "fallback"),
     [
         ("sqlite", "removed-at-launch", True, "source_digest_mismatch"),
+        ("file", None, True, None),
+        ("file", None, True, "negative_net_savings"),
+        ("sqlite", None, True, "negative_net_savings"),
         ("file", None, True, "incomplete_receipt_facts"),
         ("sqlite", None, True, "incomplete_receipt_facts"),
     ],
@@ -278,6 +281,14 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         "replace_exploratory_context": inline,
     }
 
+    long_run = fallback == "negative_net_savings"
+    if long_run:
+        # A Goal can protect epoch resets without enabling Todo folds.
+        registered = json.loads(registry.read_text(encoding="utf-8"))
+        policy = {"workload_class": "long_horizon"}
+        registered["goals"][0]["policy"] = policy if provider == "file" else {"turn_execution": policy}
+        registry.write_text(json.dumps(registered), encoding="utf-8")
+        epoch_cfg["workload_class"] = "routine_smoke"
     overflow = fallback == "incomplete_receipt_facts"
     if overflow:
         # These facts exist only in the receipt inputs, never in exploratory_context.
@@ -308,6 +319,13 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
         "--no-global-sync",
         "--execute",
     ]
+    if long_run:
+        bad_args = turn_args.copy()
+        field, value = ("min_net_savings_tokens", 4095) if provider == "file" else ("cold_prefill_amortization_tokens", 0)
+        bad_args[bad_args.index("--epoch-prefetch-json") + 1] = json.dumps({**epoch_cfg, field: value})
+        code, rejected = _invoke_cli(route, bad_args)
+        assert code != 0 and field in json.dumps(rejected)
+        assert call_counter["count"] == 0 and not seen_log.exists()
     code1, first = _invoke_cli(route, turn_args)
     assert code1 == 0, first
     assert first["status"] == "committed"
@@ -363,7 +381,12 @@ def test_turn_epoch_reset_prefetch_file_sqlite_once_only_replay_and_savings(
     assert sqlite_db.exists()
     with closing(sqlite3.connect(sqlite_db)) as conn:
         rows = conn.execute("SELECT operator, receipt_sha256 FROM epoch_prefetch_records").fetchall()
-    stage_operator = "KeepRaw" if overflow else "EpochReset"
+    if long_run:
+        staged = json.loads(file_records[0].read_text(encoding="utf-8"))["record"]
+        assert staged["min_net_savings_tokens"] == 4096
+        assert 0 < staged["amortized_net_savings_tokens"] < 4096
+        assert "semantic_unit_fold" not in first
+    stage_operator = "KeepRaw" if overflow or long_run else "EpochReset"
     assert rows == [(stage_operator, ep["receipt_sha256"])]
 
     # Replay the exact Turn via --resume-turn-key (without --turn-instance-id): prefetch_command MUST NEVER execute again.
@@ -1251,6 +1274,98 @@ def test_quiet_turn_skip_single_store_crash_healing_and_fail_closed_conflicts(
     assert admit_calls["n"] == 1 and len(seen_hosts) == 1
 
 
+def test_long_epoch_charges_session_start_wrapper_without_rewriting_history(tmp_path: Path) -> None:
+    from loopx.control_plane.turn_driver.epoch_prefetch import count_verifiable_tokens
+
+    ctx = tmp_path / "context"
+    ctx.mkdir(mode=0o700)
+    capture = tmp_path / "capture.json"
+    digest = write_decision_capture(capture, {"summary": "next", "history": "detail " * 6200})
+    session = {"session_id": "hook", "cwd": str(tmp_path)}
+    codex_context._save(ctx, {
+        **session, "context_epoch": "long",
+        "candidate": {"capture_bytes_verified": True},
+        "recovery": {"path": str(capture), "sha256": digest, "command": f"read {capture}"},
+    })
+    codex_context.codex_context_hook(str(ctx), {**session, "hook_event_name": "PreCompact"})
+
+    def start(floor: int) -> dict:
+        policy = {
+            "enabled": True, "workload_class": "long_horizon",
+            "min_net_savings_tokens": floor, "cold_prefill_amortization_tokens": 128,
+            "prefetch_command": [
+                sys.executable, "-m", "loopx.cli", "--format", "json", "quota", "context-read",
+                "--capture-file", str(capture), "--capture-sha256", digest, "--select", "/summary",
+            ],
+        }
+        return codex_context.codex_context_hook(str(ctx), {
+            **session, "hook_event_name": "SessionStart", "source": "compact", "epoch_prefetch": policy,
+        })["hookSpecificOutput"]
+
+    first = start(4096)
+    assert first["epochPrefetch"]["operator"] == "EpochReset"
+    before = count_verifiable_tokens(capture.read_text(encoding="utf-8"))
+    after = count_verifiable_tokens(first["additionalContext"])
+    assert before and after
+    net = before[0] - after[0] - 128
+    assert net >= 4096
+    denied = start(net + 1)
+    assert denied["epochPrefetch"]["operator"] == "KeepRaw"
+    assert denied["epochPrefetch"]["fallback_reason"] == "negative_net_savings"
+    assert f"read {capture}" in denied["additionalContext"]
+    exact = start(net)
+    assert exact["epochPrefetch"]["replayed"] and not exact["epochPrefetch"]["executed"]
+    assert exact["additionalContext"] == first["additionalContext"]
+
+
+def test_long_horizon_epoch_budget_on_first_swap_and_replay(tmp_path: Path) -> None:
+    capture = tmp_path / "capture.json"
+    digest = write_decision_capture(capture, {"summary": "next", "history": "detail " * 2600})
+    policy = {
+        "enabled": True,
+        "prefetch_command": [
+            sys.executable, "-m", "loopx.cli", "--format", "json", "quota", "context-read",
+            "--capture-file", str(capture), "--capture-sha256", digest, "--select", "/summary",
+        ],
+    }
+    long_run = {**policy, "workload_class": "long_horizon"}
+
+    def resolve(config: dict, epoch: str, *, replay: bool = False):
+        def unexpected(*args, **kwargs):
+            pytest.fail("replay executed the observation again")
+
+        return resolve_or_execute_epoch_prefetch(
+            epoch_prefetch=config,
+            scope_key="session",
+            context_epoch=epoch,
+            file_store_dir=tmp_path / "records",
+            sqlite_path=tmp_path / "records.sqlite",
+            source_ref={"path": str(capture), "sha256": digest},
+            failure_facts=[] if replay else ["first attempt failed"],
+            open_obligations=["verify the next attempt"],
+            runner=unexpected if replay else None,
+        )
+
+    # A cached interactive success cannot authorize a later long-horizon reset.
+    initial = resolve(policy, "interactive")
+    assert initial["operator"] == "EpochReset"
+    assert 64 <= initial["amortized_net_savings_tokens"] < 4096
+    fresh = resolve(long_run, "fresh")
+    replayed = resolve(long_run, "interactive", replay=True)
+    assert fresh["executed"] and not fresh["replayed"]
+    assert replayed["replayed"] and not replayed["executed"]
+    for result in (fresh, replayed):
+        assert result["operator"] == "KeepRaw"
+        assert result["fallback_reason"] == "negative_net_savings"
+        assert result["min_net_savings_tokens"] == 4096
+        assert result["cold_prefill_amortization_tokens"] > 0
+        assert result["bytes_saved"] == result["round_trips_saved"] == 0
+        assert result["preserved_failure_facts"] == ["first attempt failed"]
+        assert result["preserved_open_obligations"] == ["verify the next attempt"]
+    original = resolve(policy, "interactive", replay=True)
+    assert original["receipt_sha256"] == initial["receipt_sha256"]
+
+
 def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_cold_prefill(
     tmp_path: Path,
 ) -> None:
@@ -1289,7 +1404,7 @@ def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_
     assert c == 0, plan
 
     # 1. Exact counterfactual: low-token-density exploratory_context + high-token-density prefetched observation.
-    # Rendered prompt UTF-8 bytes DROP (~25.5 KB -> ~22.6 KB) while o200k_base tokens GROW (~5,380 -> ~5,830)!
+    # Compare both actual renderings so unrelated envelope growth cannot mask this case.
     raw_req = build_loopx_turn_host_request(plan)
     raw_req["exploratory_context"] = {"notes": "exploration " * 360}
     raw_prompt = _prompt(raw_req)
@@ -1298,7 +1413,6 @@ def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_
     assert raw_tok_pair is not None
     raw_tokens, tok_meta = raw_tok_pair
     assert tok_meta["encoding"] == "o200k_base"
-    assert 25_000 <= raw_bytes <= 27_500 and 5_200 <= raw_tokens <= 6_000
 
     dense_obs = " ".join(f"{i % 10}{(i * 7) % 10}!" for i in range(230))
     dense_hydrated = (
@@ -1320,9 +1434,23 @@ def test_stage_then_swap_token_gate_blocks_byte_shrink_when_tokens_grow_or_fail_
         "round_trips_saved": 1,
         "replayed": False,
     }
+    candidates = []
+
+    def record_prompt(request):
+        prompt = _prompt(request)
+        if request.get("epoch_prefetch", {}).get("operator") == "EpochReset":
+            candidates.append(prompt)
+        return prompt
+
     blocked = apply_turn_epoch_prefetch_to_request(
-        raw_req, dense_receipt, replace_exploratory_context=True,
+        raw_req, dense_receipt, replace_exploratory_context=True, host_input_renderer=record_prompt,
     )
+    assert candidates
+    for candidate in candidates:
+        assert dense_hydrated in candidate
+        assert len(candidate.encode("utf-8")) < raw_bytes
+        counted = count_verifiable_tokens(candidate)
+        assert counted and counted[0] > raw_tokens
     blocked_ep = blocked["epoch_prefetch"]
     assert blocked_ep["operator"] == "KeepRaw"
     assert blocked_ep["fallback_reason"] == "negative_net_savings"

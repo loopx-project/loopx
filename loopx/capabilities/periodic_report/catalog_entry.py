@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .bindings import DELIVERY_INTENT_SCHEMA
-from .core import TRIGGER_DECISION_SCHEMA
+from .contract import DELIVERY_INTENT_SCHEMA, TRIGGER_DECISION_SCHEMA
 
 
 PERIODIC_REPORT_CATALOG_ENTRY: dict[str, Any] = {

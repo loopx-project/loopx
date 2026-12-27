@@ -2,7 +2,9 @@
 
 The host opts one already-bound profile into Doubao with
 LOOPX_LARK_STEWARD_VOICE_PROVIDER=doubao and LOOPX_LARK_STEWARD_VOICE_PROFILE.
-Inject its independently authorized ASR key as LOOPX_LARK_STEWARD_DOUBAO_ASR_KEY.
+Inject its independently authorized Volcengine Speech credential via
+LOOPX_LARK_STEWARD_DOUBAO_ASR_KEY (unified v3 X-Api-Key) or
+LOOPX_LARK_STEWARD_DOUBAO_APP_KEY + LOOPX_LARK_STEWARD_DOUBAO_ACCESS_KEY.
 No provider or profile is selected by default.
 """
 
@@ -35,11 +37,40 @@ class VoiceInputError(ValueError):
     """A fixed user-facing error, without raw provider diagnostics."""
 
 
+def _resolve_doubao_voice_credentials() -> tuple[str, str, str] | None:
+    api_key = os.environ.get("LOOPX_LARK_STEWARD_DOUBAO_ASR_KEY", "").strip()
+    app_key = os.environ.get("LOOPX_LARK_STEWARD_DOUBAO_APP_KEY", "").strip()
+    access_key = os.environ.get("LOOPX_LARK_STEWARD_DOUBAO_ACCESS_KEY", "").strip()
+    if api_key:
+        if bool(app_key) != bool(access_key):
+            return None
+        return api_key, "", ""
+    if app_key and access_key:
+        return "", app_key, access_key
+    return None
+
+
 def doubao_voice_enabled(profile: str) -> bool:
     return (
-        os.environ.get("LOOPX_LARK_STEWARD_VOICE_PROVIDER") == "doubao"
+        bool(profile)
+        and os.environ.get("LOOPX_LARK_STEWARD_VOICE_PROVIDER") == "doubao"
         and os.environ.get("LOOPX_LARK_STEWARD_VOICE_PROFILE") == profile
     )
+
+
+def steward_voice_health(profile: str) -> dict[str, object]:
+    """Project secret-free Steward voice readiness for diagnostics and CLI status."""
+    provider_supported = os.environ.get("LOOPX_LARK_STEWARD_VOICE_PROVIDER") == "doubao"
+    profile_matched = bool(profile) and os.environ.get("LOOPX_LARK_STEWARD_VOICE_PROFILE") == profile
+    enabled = provider_supported and profile_matched
+    credential_configured = _resolve_doubao_voice_credentials() is not None
+    return {
+        "enabled": enabled,
+        "provider": "doubao" if provider_supported else None,
+        "profile_matched": profile_matched,
+        "credential_configured": credential_configured,
+        "ready": enabled and credential_configured,
+    }
 
 
 def voice_file_key(message: Mapping[str, Any]) -> str:
@@ -123,21 +154,34 @@ def download_steward_voice(*, key: str, message_id: str, profile: str, cli_bin: 
 
 
 def recognize_doubao_voice(audio: bytes, *, request_ref: str) -> str:
-    api_key = os.environ.get("LOOPX_LARK_STEWARD_DOUBAO_ASR_KEY", "").strip()
-    if not api_key:
+    credentials = _resolve_doubao_voice_credentials()
+    if credentials is None:
         raise VoiceInputError("管家尚未配置豆包语音凭据，尚未提交执行。请改用文字。")
+    api_key, app_key, access_key = credentials
     request_id = str(uuid5(NAMESPACE_URL, f"loopx:lark-steward-voice:{request_ref}"))
     body = json.dumps({
         "user": {"uid": request_id},
-        "audio": {"data": base64.b64encode(audio).decode("ascii")},
+        "audio": {
+            "format": "ogg",
+            "codec": "opus",
+            "data": base64.b64encode(audio).decode("ascii"),
+        },
         "request": {"model_name": "bigmodel"},
     }).encode()
     try:
-        with open_doubao_voice_response(body, api_key=api_key, request_id=request_id) as response:
+        with open_doubao_voice_response(
+            body,
+            api_key=api_key,
+            app_key=app_key,
+            access_key=access_key,
+            request_id=request_id,
+        ) as response:
             code = response.getheader("X-Api-Status-Code")
-            if code in {"20000003", "45000002", "45000151"}:
+            if code in {"20000003", "45000002"}:
                 raise VoiceInputError("未识别到有效语音，尚未提交执行。请重新录制或改用文字。")
-            if response.status in {401, 403}:
+            if code == "45000151":
+                raise VoiceInputError("语音格式无效，尚未提交执行。请用飞书重新录制语音。")
+            if response.status in {401, 403} or code in {"45000010", "45000030"}:
                 raise VoiceInputError("豆包语音资源授权不可用，尚未提交执行。请改用文字。")
             if response.status == 429 or code == "55000031":
                 raise VoiceInputError("豆包语音当前限流或繁忙，尚未提交执行。请稍后重新发送。")

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -32,47 +33,6 @@ from loopx.capabilities.issue_fix.repository_memory_provider import (  # noqa: E
 )
 
 
-def _resolve_recovery_ref(repo_root: Path) -> str | None:
-    symbolic = subprocess.run(
-        ["git", "symbolic-ref", "--quiet", "HEAD"],
-        cwd=repo_root,
-        text=True,
-        stdout=subprocess.PIPE,
-        check=False,
-    ).stdout.strip()
-    if symbolic:
-        return symbolic
-    candidates = subprocess.run(
-        [
-            "git",
-            "for-each-ref",
-            "--points-at",
-            "HEAD",
-            "--format=%(refname)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ],
-        cwd=repo_root,
-        text=True,
-        stdout=subprocess.PIPE,
-        check=False,
-    ).stdout.splitlines()
-    valid = [
-        ref.strip()
-        for ref in candidates
-        if ref.strip() and 4 <= len(ref.strip()) <= 80
-    ]
-    for preferred in ("refs/remotes/origin/main", "refs/heads/main"):
-        if preferred in valid:
-            return preferred
-    for prefix in ("refs/heads/", "refs/remotes/", "refs/tags/"):
-        for ref in valid:
-            if ref.startswith(prefix):
-                return ref
-    return None
-
-
 REVISION = subprocess.run(
     ["git", "rev-parse", "HEAD"],
     cwd=ROOT,
@@ -80,7 +40,6 @@ REVISION = subprocess.run(
     stdout=subprocess.PIPE,
     check=True,
 ).stdout.strip()
-RECOVERY_REF = _resolve_recovery_ref(ROOT)
 OBSERVED_AT = "2026-07-11T08:40:00+08:00"
 
 
@@ -490,24 +449,6 @@ def main() -> int:
     assert (
         disabled["status"] == "disabled" and not disabled["external_writes_performed"]
     )
-    wrong_project_provider = WritebackContractProvider()
-    wrong_project = write_issue_fix_validated_outcome_memory(
-        config={
-            **provider_config(),
-            "repository_identity": "git:github.com/example/other",
-        },
-        outcome_packet=outcome,
-        repository_revision=REVISION,
-        repo_path=ROOT,
-        observed_at=OBSERVED_AT,
-        execute=True,
-        provider=wrong_project_provider,
-    )
-    assert wrong_project["status"] == "blocked", wrong_project
-    assert wrong_project["reason_code"] == "repository_identity_mismatch"
-    assert wrong_project["external_writes_performed"] is False
-    assert wrong_project_provider.contents == {}
-    assert_public_boundary(wrong_project)
     try:
         write_issue_fix_validated_outcome_memory(
             config=provider_config(),
@@ -715,34 +656,41 @@ def main() -> int:
             ),
             encoding="utf-8",
         )
-        repo_path = ROOT
-        recovery_ref = RECOVERY_REF
-        if recovery_ref is None:
-            # Detached HEAD with no matching ref: bind an isolated local ref without mutating ROOT.
-            repo_path = tmp / "detached-recovery-repo"
-            subprocess.run(
-                ["git", "clone", "--quiet", "--shared", "--no-checkout", str(ROOT), str(repo_path)],
-                check=True,
+        # Bind the same revision in a private clone. A developer's origin may
+        # be a local path or a fork and cannot establish either negative case.
+        repo_path = tmp / "recovery-repo"
+        subprocess.run(
+            ["git", "clone", "-q", "--shared", "--no-checkout", str(ROOT), str(repo_path)],
+            check=True,
+        )
+        for remote, reason in (
+            (None, "repository_identity_unavailable"),
+            ("https://github.com/example/other.git", "repository_identity_mismatch"),
+            ("https://github.com/loopx-project/loopx.git", None),
+        ):
+            args = ["remote.origin.url", remote] if remote else ["--unset-all", "remote.origin.url"]
+            subprocess.run(["git", "config", *args], cwd=repo_path, check=True)
+            scoped_provider = WritebackContractProvider()
+            scoped = write_issue_fix_validated_outcome_memory(
+                config={**provider_config(), "repository_identity": "git:github.com/loopx-project/loopx"},
+                outcome_packet=outcome,
+                repository_revision=REVISION,
+                repo_path=repo_path,
+                observed_at=OBSERVED_AT,
+                execute=True,
+                provider=scoped_provider,
             )
-            remotes = subprocess.run(
-                ["git", "remote"],
-                cwd=ROOT,
-                text=True,
-                stdout=subprocess.PIPE,
-                check=True,
-            ).stdout.splitlines()
-            for name in [item.strip() for item in remotes if item.strip()]:
-                url = subprocess.run(
-                    ["git", "remote", "get-url", name],
-                    cwd=ROOT,
-                    text=True,
-                    stdout=subprocess.PIPE,
-                    check=True,
-                ).stdout.strip()
-                action = "set-url" if name == "origin" else "add"
-                subprocess.run(["git", "remote", action, name, url], cwd=repo_path, check=True)
-            recovery_ref = "refs/heads/smoke-recovery"
-            subprocess.run(["git", "update-ref", recovery_ref, REVISION], cwd=repo_path, check=True)
+            if reason:
+                assert scoped["status"] == "blocked", scoped
+                assert scoped["reason_code"] == reason, scoped
+                assert scoped["external_writes_performed"] is False
+                assert not scoped_provider.contents
+            else:
+                assert scoped["status"] == "completed" and scoped["write_count"] == 1, scoped
+                assert len(scoped_provider.contents) == 1
+            assert_public_boundary(scoped)
+        recovery_ref = "refs/heads/smoke-recovery"
+        subprocess.run(["git", "update-ref", recovery_ref, REVISION], cwd=repo_path, check=True)
         command = [
             sys.executable,
             "-m",
@@ -776,6 +724,7 @@ def main() -> int:
         result = subprocess.run(
             command,
             cwd=ROOT,
+            env={**os.environ, "HOME": str(tmp), "CODEX_HOME": str(tmp / ".codex")},
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

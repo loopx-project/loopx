@@ -11,7 +11,7 @@ import pytest
 
 from loopx.chat import acp as chat_acp
 from loopx.chat import dsh as chat_dsh
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.control_plane.turn_driver import host_failure
 from loopx.doctor import render_doctor_markdown
 from loopx.hosts.dsh import turn_host_adapter
@@ -482,9 +482,11 @@ function makeAgent(session, route) {{
     session.seq = session.events.length;
     emit("session/event", session, ev);
   }};
-  let currentRoute = {{ ...route }};
+  let currentRoute = {{ ...(IGNORE_EXTRA ? {{ ...route, maxTokens: undefined }} : route) }};
+  if (IGNORE_EXTRA) delete currentRoute.maxTokens;
   const agent = {{
     status: "idle",
+    options: {{ ...currentRoute }},
     session,
     scope: {{ ctx }},
     inbox: {{ nextTurn: [], nextStep: [], remove: () => false }},
@@ -512,6 +514,7 @@ function makeAgent(session, route) {{
           provider: currentRoute.provider,
           model: currentRoute.model,
           ...(currentRoute.reasoningEffort ? {{ reasoningEffort: currentRoute.reasoningEffort }} : {{}}),
+          ...(currentRoute.maxTokens !== undefined ? {{ maxTokens: currentRoute.maxTokens }} : {{}}),
         }}));
         const effectiveMaxTokens = LONG_TURN_DRIFT ? proposed.maxTokens + 1 : proposed.maxTokens ?? 256000;
         const header = {{
@@ -643,8 +646,8 @@ process.stdin.on("end", () => {{
 def test_steward_dsh_deadline_persists_timed_out_without_committing_partial_answer(
     tmp_path: Path, turn_behavior: str, acknowledge_cancel: bool,
 ) -> None:
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     binary = _write_fake_oar_dsh_binary(
         tmp_path / "dsh", turn_behavior=turn_behavior, acknowledge_cancel=acknowledge_cancel,

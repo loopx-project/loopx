@@ -7,11 +7,18 @@ from pathlib import Path
 
 import pytest
 
+from loopx.canary.runner import build_canary_smoke_suite_run
 from loopx.canary.smoke_health import build_smoke_fleet_health
 from loopx.cli import main as cli_main
 
 
-def _passing_receipt(scripts: list[str]) -> dict[str, object]:
+@pytest.fixture(scope="module")
+def scripts() -> tuple[str, ...]:
+    preview = build_canary_smoke_suite_run(suite="full-public", execute=False)
+    return tuple(check["normalized"]["script"] for check in preview["selected_checks"])
+
+
+def _passing_receipt(scripts: tuple[str, ...]) -> dict[str, object]:
     return {
         "schema_version": "canary_smoke_suite_run_v0",
         "suite": "full-public",
@@ -48,9 +55,7 @@ def test_static_health_is_compact_and_classifies_cadence() -> None:
     assert len(json.dumps(payload, ensure_ascii=False)) < 30_000
 
 
-def test_receipts_prove_complete_health_without_copying_raw_output(tmp_path: Path) -> None:
-    inventory_payload = build_smoke_fleet_health(include_inventory=True)
-    scripts = [entry["script"] for entry in inventory_payload["inventory"]]
+def test_receipts_prove_complete_health_without_copying_raw_output(tmp_path: Path, scripts: tuple[str, ...]) -> None:
     receipt = _passing_receipt(scripts)
     receipt["selected_checks"][0]["stdout_tail"] = "private-looking raw output"
     receipt["selected_checks"][0]["stderr_tail"] = "/tmp/local-path"
@@ -70,9 +75,7 @@ def test_receipts_prove_complete_health_without_copying_raw_output(tmp_path: Pat
     assert str(tmp_path) not in rendered
 
 
-def test_failed_and_invalid_receipts_remain_distinct(tmp_path: Path) -> None:
-    inventory_payload = build_smoke_fleet_health(include_inventory=True)
-    scripts = [entry["script"] for entry in inventory_payload["inventory"]]
+def test_failed_and_invalid_receipts_remain_distinct(tmp_path: Path, scripts: tuple[str, ...]) -> None:
     receipt = _passing_receipt(scripts)
     receipt["failure_count"] = 1
     receipt["selected_checks"][0].update({"status": "failed", "ok": False})
@@ -105,12 +108,8 @@ def _run_smoke_health_cli(receipt_dir: Path) -> tuple[int, dict[str, object]]:
 
 @pytest.mark.parametrize("failing_shard", [False, True], ids=["all_pass", "one_failure"])
 def test_cli_merges_a_shard_directory_into_the_workflow_ready_gate(
-    tmp_path: Path, failing_shard: bool
+    tmp_path: Path, failing_shard: bool, scripts: tuple[str, ...]
 ) -> None:
-    scripts = [
-        entry["script"]
-        for entry in build_smoke_fleet_health(include_inventory=True)["inventory"]
-    ]
     half = len(scripts) // 2
     receipt_dir = tmp_path / "smoke-results"
     receipt_dir.mkdir()
@@ -136,9 +135,8 @@ def test_cli_merges_a_shard_directory_into_the_workflow_ready_gate(
 
 @pytest.mark.parametrize("timed_out", [False, True])
 def test_cleanup_failure_blocks_readiness_without_blaming_a_passing_script(
-    tmp_path: Path, timed_out: bool
+    tmp_path: Path, timed_out: bool, scripts: tuple[str, ...]
 ) -> None:
-    scripts = [entry["script"] for entry in build_smoke_fleet_health(include_inventory=True)["inventory"]]
     receipt = _passing_receipt(scripts)
     receipt.update(
         ok=False,
@@ -159,3 +157,48 @@ def test_cleanup_failure_blocks_readiness_without_blaming_a_passing_script(
     assert health["timeout_count"] == receipt["timeout_count"]
     assert [item["script"] for item in health["failure_examples"]] == ([scripts[0]] if timed_out else [])
     assert "private cleanup detail" not in json.dumps(report)
+
+
+def test_cli_counts_timeouts_per_shard_without_inventing_script_failures(
+    tmp_path: Path, scripts: tuple[str, ...]
+) -> None:
+    summary = _passing_receipt(scripts[:2])
+    summary["timeout_count"] = 1
+    rows = _passing_receipt(scripts[2:])
+    (tmp_path / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    row_path = tmp_path / "rows.json"
+    row_path.write_text(json.dumps(rows), encoding="utf-8")
+
+    code, report = _run_smoke_health_cli(tmp_path)
+    assert code == 0 and report["ready"] is False
+    health = report["receipt_health"]
+    assert health["timeout_count"] == health["failure_count"] == 1
+    assert health["failure_examples"] == []
+
+    # The second shard records a different timeout only in its check details.
+    rows["selected_checks"][0].update(status="timed_out", ok=False)
+    row_path.write_text(json.dumps(rows), encoding="utf-8")
+    code, report = _run_smoke_health_cli(tmp_path)
+    assert code == 0 and report["ready"] is False
+    health = report["receipt_health"]
+    assert health["timeout_count"] == health["failure_count"] == 2
+    assert [item["script"] for item in health["failure_examples"]] == [scripts[2]]
+
+
+def test_cli_rejects_invalid_counts_even_with_complete_passing_coverage(
+    tmp_path: Path, scripts: tuple[str, ...]
+) -> None:
+    (tmp_path / "valid.json").write_text(json.dumps(_passing_receipt(scripts)), encoding="utf-8")
+    for index, (field, value) in enumerate((
+        ("timeout_count", 0.5), ("timeout_count", -1), ("failure_count", False),
+        ("failure_count", "private detail"),
+    )):
+        receipt = _passing_receipt(scripts[:1])
+        receipt[field] = value
+        (tmp_path / f"invalid-{index}.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    code, report = _run_smoke_health_cli(tmp_path)
+    assert code == 1 and report["ok"] is False and report["ready"] is False
+    assert report["receipt_health"]["accepted_receipt_count"] == 1
+    assert sum(item["kind"] == "invalid_receipt" for item in report["warnings"]) == 4
+    assert "private detail" not in json.dumps(report)

@@ -14,8 +14,8 @@ from loopx.capabilities.manager_context.roundtrip import (
     project_chat_session_snapshot,
     report,
 )
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.collaboration.peers import read_inbox
 
 

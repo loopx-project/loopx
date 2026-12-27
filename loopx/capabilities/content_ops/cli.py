@@ -26,6 +26,7 @@ from .layout import (
 )
 from .reference import content_reference_operation, inspect_reference_materials, write_reference_artifact
 from .media_cli import handle_media_command, register_media_commands
+from .queue_inventory import handle_queue_inventory_command, register_queue_inventory_commands
 from .surface import (
     build_content_ops_chatview_report_packet,
     build_content_ops_exploration_plan_packet,
@@ -677,6 +678,7 @@ def register_content_ops_commands(
         required=True,
         help="Path to provider-produced content_ops_layout_measurement_v0.",
     )
+    register_queue_inventory_commands(content_ops_sub, add_subcommand_format)
 
 
 def _render_pretty_json(value: dict[str, Any]) -> str:
@@ -863,6 +865,8 @@ def handle_content_ops_command(
         elif args.content_ops_command == "template-list":
             payload = build_layout_template_catalog_packet()
             renderer = render_layout_packet_markdown
+        elif args.content_ops_command in {"queue-inventory", "item-normalize"}:
+            payload, renderer = handle_queue_inventory_command(args)
         elif args.content_ops_command == "template-show":
             payload = build_layout_template_packet(args.template_id)
             renderer = render_layout_packet_markdown

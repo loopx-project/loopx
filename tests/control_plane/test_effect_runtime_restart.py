@@ -435,3 +435,104 @@ def test_namespace_shutdown_reaps_exited_child_before_disposal(tmp_path, monkeyp
     finally:
         child.stdin.close()
         child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("transport", ["tcp", "stdio"])
+@pytest.mark.parametrize("selection", ["missing", "unsupported"])
+def test_failed_next_node_probe_keeps_serving_identity_without_restarting(
+    tmp_path: Path, monkeypatch, transport: str, selection: str,
+) -> None:
+    """An unavailable next launcher must not hide the still-serving Node/SQLite pair."""
+    if os.name != "posix":
+        pytest.skip("POSIX launcher and stdio fixture")
+    selected = effect_runtime._node_executable()
+    _isolate_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
+    monkeypatch.setenv("LOOPX_NODE_BIN", selected)
+    original = effect_runtime.effect_runtime_result("runtime.ping", {})
+    identity_source = (json.loads(_runtime_info_path().read_text())
+                       if transport == "tcp" else original)
+    identity = effect_runtime.runtime_identity_from_info(identity_source)
+    assert identity is not None
+    bad = tmp_path / "private-unavailable-node"
+    if selection == "unsupported":
+        bad.write_text("#!/bin/sh\necho v22.22.3\n", encoding="utf-8")
+        bad.chmod(0o755)
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(bad))
+    try:
+        with monkeypatch.context() as blocked:
+            # Readiness may inspect the existing owner but cannot start, stop,
+            # or dispatch semantic work when its local launcher probe failed.
+            blocked.setattr(effect_runtime, "effect_runtime_result", lambda *_a, **_kw: pytest.fail("no semantic dispatch"))
+            blocked.setattr(effect_runtime, "_start_runtime", lambda **_kw: pytest.fail("no replacement runtime"))
+            blocked.setattr(effect_runtime, "_start_stdio_runtime", lambda *_a: pytest.fail("no replacement pipe"))
+            for deep in (False, True):
+                result = effect_runtime.collect_effect_runtime_readiness(deep=deep)
+                assert result["ready"] is False
+                assert result["status"] == selection
+                assert result["semantic_probe"] == ("not_run" if deep else "not_requested")
+                assert result["runtime_lifecycle"]["diagnostic_code"] == "node_unavailable"
+                assert result["runtime_identity"] == identity
+                assert str(bad) not in json.dumps(result)
+                assert "LOOPX_NODE_BIN" in result["recommended_action"]
+                assert ("next invocation" if transport == "stdio" else "loopx doctor --restart-runtime") in result["recommended_action"]
+                rendered = render_doctor_markdown({"ok": False, "typescript_control_plane": result})
+                assert identity["node_version"] in rendered
+                assert identity["sqlite_version"] in rendered
+        # Preserve the existing lifecycle: ordinary reuse keeps the same PID;
+        # only an explicit restart ends it. No selected binary is auto-adopted.
+        assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == original["pid"]
+        assert effect_runtime.restart_effect_runtime(wait_for_exit=True)["status"] == "stopped"
+        absent = effect_runtime.collect_effect_runtime_readiness(deep=True)
+        assert absent["runtime_identity"] is None
+        assert absent["ready"] is False
+        assert "already running" not in absent["recommended_action"]
+        monkeypatch.setenv("LOOPX_NODE_BIN", selected)
+        replacement = effect_runtime.effect_runtime_result("runtime.ping", {})
+        assert replacement["pid"] != original["pid"]
+        assert effect_runtime.collect_effect_runtime_readiness(deep=True)["ready"] is True
+    finally:
+        effect_runtime.restart_effect_runtime(wait_for_exit=True)
+
+
+@pytest.mark.parametrize("transport", ["tcp", "stdio"])
+def test_valid_next_node_selection_keeps_serving_identity_until_restart(
+    tmp_path: Path, monkeypatch, transport: str,
+) -> None:
+    """Probing a valid replacement must not relabel or restart the serving runtime."""
+    if os.name != "posix":
+        pytest.skip("POSIX launcher and stdio fixture")
+    selected = effect_runtime._node_executable()
+    _isolate_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
+    monkeypatch.setenv("LOOPX_NODE_BIN", selected)
+    original = effect_runtime.effect_runtime_result("runtime.ping", {})
+    identity_source = (json.loads(_runtime_info_path().read_text())
+                       if transport == "tcp" else original)
+    identity = effect_runtime.runtime_identity_from_info(identity_source)
+    assert identity is not None
+    replacement = tmp_path / "private-valid-node"
+    replacement.write_text("#!/bin/sh\necho v24.99.0\n", encoding="utf-8")
+    replacement.chmod(0o755)
+    monkeypatch.setenv("LOOPX_NODE_BIN", str(replacement))
+    try:
+        for deep in (False, True):
+            result = effect_runtime.collect_effect_runtime_readiness(deep=deep)
+            assert result["ready"] is True
+            assert result["detected_node_version"] == "24.99.0"
+            assert result["runtime_identity"] == identity
+            assert result["runtime_lifecycle"]["state"] == "running"
+            rendered = render_doctor_markdown({"ok": True, "typescript_control_plane": result})
+            assert identity["node_version"] in rendered
+            assert identity["sqlite_version"] in rendered
+        assert effect_runtime.effect_runtime_result("runtime.ping", {})["pid"] == original["pid"]
+        assert effect_runtime.restart_effect_runtime(wait_for_exit=True)["status"] == "stopped"
+        stopped = effect_runtime.collect_effect_runtime_readiness()
+        assert stopped["runtime_identity"] is None
+        assert stopped["runtime_lifecycle"]["state"] == "stopped"
+        monkeypatch.setenv("LOOPX_NODE_BIN", selected)
+        restarted = effect_runtime.effect_runtime_result("runtime.ping", {})
+        assert restarted["pid"] != original["pid"]
+        assert effect_runtime.collect_effect_runtime_readiness(deep=True)["ready"] is True
+    finally:
+        effect_runtime.restart_effect_runtime(wait_for_exit=True)

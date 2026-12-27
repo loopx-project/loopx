@@ -628,7 +628,7 @@ their former `preferred` behavior. An operator who needs an adapter the
 namespace does not list still has `LOOPX_MANAGER_ENDPOINT`.
 
 Precedence is stated once, in the channel owner
-(`loopx/chat_manager.py`): machine configuration, then the service environment,
+(`loopx/chat/manager.py`): machine configuration, then the service environment,
 then the shipped default. The machine layer is the one a product surface owns,
 so `loopx machine-config describe` publishes the template and the Dashboard
 edits the same document through the existing revision-locked transaction; the
@@ -705,7 +705,7 @@ Two rules now hold on the manager channel:
 
 An explicit operator pick still wins for that context, and the client still
 sends no endpoint when the operator made no pick, so the create-session contract
-in `loopx/chat_server.py` -- "each channel resolves its own default through its
+in `loopx/chat/server.py` -- "each channel resolves its own default through its
 own owner" -- is unchanged. An explicit pick is also the only path that moves
 this channel off the declared executor, which keeps a discovered CLI from
 silently rewriting a machine decision.

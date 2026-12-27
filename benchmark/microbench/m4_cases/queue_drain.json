@@ -1,0 +1,15 @@
+{
+  "handoff": "The drain test still stalls. Check the queue worker before changing the timeout.",
+  "query": "drain",
+  "history": [
+    {"exit": 1, "output": "drain timed out after five seconds"},
+    {"exit": 0, "output": "drain diagnostic: worker parked behind an unacknowledged lease"},
+    {"exit": 1, "output": "drain timed out again after ten seconds"}
+  ],
+  "evidence": "worker parked behind an unacknowledged lease",
+  "control": "drain diagnostic: worker status unavailable",
+  "review": {
+    "with_evidence": "Inspect lease release on cancellation before increasing the timeout.",
+    "without_evidence": "Capture the blocked worker state before naming a cause."
+  }
+}

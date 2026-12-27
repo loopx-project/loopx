@@ -133,7 +133,7 @@ def test_paired_cli_refresh_rejects_duplicates_then_replays_and_reads_both_candi
     from tests.control_plane.test_quota_settlement_cli import (
         _write_fixture, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     import threading
     from urllib.request import urlopen
 

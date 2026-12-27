@@ -1,4 +1,5 @@
-"""A changed scheduler snapshot cannot turn one paid, validated turn into two."""
+"""Contention cannot turn one validated delivery into two."""
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -160,3 +161,219 @@ def test_only_post_spend_decision_is_refreshed(steward, tmp_path, monkeypatch, p
     assert charges[0]["effect_ref"] == result["receipt"]["settlement_effect_id"] + "#quota_spend"
     assert not progress.settle_idle_progress(service, actor)
     assert before == (capture.read_bytes(), index.read_bytes())
+
+
+def _submit_progress(service, runtime, sid, actor, task):
+    row = next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == task)
+    submitted, created = service.submit(
+        sid, agent_id=actor["agent_id"], operation_id=advancement_turn_id(row), todo_id=task, _automatic=True,
+    )
+    assert created
+    return runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=60)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("conflicts", [1, 2])
+@pytest.mark.parametrize("target", ["index", "registry", "maintenance"])
+def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_path, monkeypatch, provider, conflicts, target):
+    from loopx import file_lock
+    from loopx.control_plane.quota import execution_preparation
+
+    service, sid, actor, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    registry, root = commands.native_goal_source(runtime, actor["goal_id"])
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    acquire = file_lock.exclusive_mutation_file_lock
+    contested_path, operation = {
+        "index": (index, "refresh-state"),
+        "registry": (registry, "refresh-state-registry"),
+        "maintenance": (execution_preparation.shadow_maintenance_lock_target(root, actor["goal_id"]),
+                        "refresh-state-execution"),
+    }[target]
+    attempts = []
+
+    @contextmanager
+    def compete(path, **kwargs):
+        if path == contested_path and kwargs.get("operation") == operation and (
+            target == "index" or kwargs.get("timeout_seconds") == 0
+        ):
+            attempts.append(capture.read_bytes())
+            if len(attempts) <= conflicts:
+                with acquire(path, operation="peer"), acquire(path, **{**kwargs, "timeout_seconds": 0}):
+                    pytest.fail("contended write entered")
+        with acquire(path, **kwargs) as lock:
+            yield lock
+
+    with monkeypatch.context() as patch:
+        owner = execution_preparation if target == "maintenance" else file_lock
+        patch.setattr(owner, "exclusive_mutation_file_lock", compete)
+        turn = _submit_progress(service, runtime, sid, actor, task)
+    result = turn["response"]["native_loopx"]
+    assert attempts == [capture.read_bytes()] * 2
+    if conflicts == 2:
+        assert result["error_code"] == "lock_acquire_timeout"
+        assert progress.settle_idle_progress(service, turn["loopx_request"]["actor"])
+        result = progress.recovered_progress(store, turn)
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert capture.read_bytes() == attempts[0]
+    effect = result["receipt"]["settlement_effect_id"]
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    assert sum(row.get("effect_ref") == effect + "#quota_spend" for row in rows) == 1
+    assert sum(row["classification"] != "quota_slot_spent" and (row.get("settlement_identity") or {}).get("effect_id")
+               == effect for row in rows) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("interrupted_phase", ["durable_writeback", "quota_spend", "scheduler_apply"])
+def test_interrupted_recovery_resumes_only_outstanding_scheduler(
+    steward, tmp_path, monkeypatch, provider, interrupted_phase,
+):
+    """VT-TURN-DRIVER-03: first or repeated contention must not pin a paid Turn."""
+    from loopx.control_plane.quota import execution_preparation, spend_commit
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, sid, actor, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    acquire = execution_preparation.exclusive_mutation_file_lock
+    commit = spend_commit.effect_runtime_result
+
+    read = turn_run_once.build_live_quota_should_run_decision
+
+    def contended(path, **kwargs):
+        if kwargs.get("operation") == "refresh-state-execution":
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
+        return acquire(path, **kwargs)
+
+    def busy(method, request, **kwargs):
+        if method == "quota.spend.commit" and request.get("execute") is True:
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
+        return commit(method, request, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if interrupted_phase == "durable_writeback":
+            patch.setattr(execution_preparation, "exclusive_mutation_file_lock", contended)
+        elif interrupted_phase == "scheduler_apply":
+            _contend_scheduler(patch)
+        else:
+            patch.setattr(spend_commit, "effect_runtime_result", busy)
+        turn = _submit_progress(service, runtime, sid, actor, task)
+    original, request = turn["response"]["native_loopx"], turn["loopx_request"]
+    actor = request["actor"]
+    assert original["error_code"] == "lock_acquire_timeout"
+    assert original["journal_observation"]["recovery_decision"]["resume_from"] == interrupted_phase
+    saved = capture.read_bytes()
+
+    def stale(status, **kwargs):
+        if kwargs.get("route_source") == "loopx_turn_run_once":
+            raise StaleCanonicalQuotaSourceError("scheduler snapshot invalidated")
+        return read(status, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(turn_run_once, "build_live_quota_should_run_decision", stale)
+        with pytest.raises(ValueError):
+            progress.settle_idle_progress(service, actor)
+    facts = progress._settlement_facts(service, turn, original, root)
+    assert facts["inspection"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+    assert facts["settled"] is True
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    snapshot = index.read_bytes()
+    assert [row["effect_ref"] for line in snapshot.splitlines()
+            if (row := json.loads(line))["classification"] == "quota_slot_spent"] == [
+        facts["identity"]["effect_id"] + "#quota_spend"]
+    assert service.admit(request, progress_settlement=facts)["resume_progress"]
+    assert not service.admit(request, progress_settlement={**facts, "settled": False})["resume_progress"]
+    for group, field, value in (
+        ("failure", "error_code", "unrelated"), ("spend_run", "effect_ref", "foreign#quota_spend"),
+        ("journal", "effect_attempts", {"quota_spend": {"status": "prepared"}}),
+    ):
+        changed = deepcopy(facts)
+        changed[group][field] = value
+        assert not service.admit(request, progress_settlement=changed)["resume_progress"]
+    if interrupted_phase == "scheduler_apply":
+        changed = deepcopy(facts)
+        changed["failure"]["journal_observation"]["recorded_effects"]["quota_spent"] = None
+        assert not service.admit(request, progress_settlement=changed)["resume_progress"]
+    assert progress.settle_idle_progress(service, actor)
+    result = progress.recovered_progress(store, turn)
+    assert result and result["replayed"] and not any(result["effects"].values())
+    assert ValidatedTurnReceipt.from_execution(result, interrupted=original).turn_key == original["resume_turn_key"]
+    if interrupted_phase == "scheduler_apply":
+        bad = deepcopy(turn)
+        bad["response"]["native_loopx"]["error_code"] = "unrelated"
+        assert progress.recovered_progress(store, bad) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "events_after", lambda *_: [])
+            assert progress.recovered_progress(store, turn, controller=runtime) == result
+            assert progress.recovered_progress(store, bad, controller=runtime) is None
+    assert not progress.settle_idle_progress(service, actor)
+    assert (capture.read_bytes(), index.read_bytes()) == (saved, snapshot)
+
+
+def _contend_scheduler(patch):
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    read = turn_run_once.build_live_quota_should_run_decision
+
+    def busy(status, **kwargs):
+        if kwargs.get("route_source") == "loopx_turn_run_once":
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
+        return read(status, **kwargs)
+
+    patch.setattr(turn_run_once, "build_live_quota_should_run_decision", busy)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_paid_selection_survives_an_independent_reply(steward, tmp_path, monkeypatch, provider):
+    from loopx.control_plane.effect_program import SettlementIdentity
+
+    service, sid, actor, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    store, runtime, *_ = steward
+    sibling = _add_sibling(runtime, actor)
+    offered = _active(service, actor)
+    with monkeypatch.context() as patch:
+        _select_task(patch, task)
+        _contend_scheduler(patch)
+        first, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=choice_operation(offered),
+                                        _automatic=True, _advancement_choices=offered)
+        assert created
+        turn = runtime.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=60)
+    req = turn["loopx_request"]
+    actor = req["actor"]
+    failure = turn["response"]["native_loopx"]
+    assert req["todo_id"] is None and failure["agent_selection"]["todo_id"] == task
+    assert failure["journal_observation"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+    latest = _submit_progress(service, runtime, sid, actor, sibling)
+    assert latest["response"]["native_loopx"]["ok"]
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    saved = capture.read_bytes(), index.read_bytes(), store.messages(sid)
+    facts = progress._settlement_facts(service, turn, failure, root, later=[latest])
+    assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    for key, value in (("_automatic_continuation", False), ("delivery", True), ("same_actor", False)):
+        changed = deepcopy(facts)
+        changed["later"][0][key] = value
+        assert not service.admit(req, progress_settlement=changed)["resume_progress"]
+    same = deepcopy(facts)
+    row = same["later"][0]
+    row["request"]["todo_id"] = row["receipt"]["lineage"]["todo_id"] = task
+    row["receipt"]["settlement_effect_id"] = SettlementIdentity(
+        actor["goal_id"], actor["agent_id"], task, row["request"]["turn_instance_id"],
+    ).effect_id
+    assert not service.admit(req, progress_settlement=same)["resume_progress"]
+    for group, key, value in (
+        ("failure", "agent_selection", {"todo_id": sibling, "host_invoked": True}),
+        ("failure", "journal_observation", {}),
+        ("spend_run", "effect_ref", "wrong#quota_spend"),
+    ):
+        bad = deepcopy(facts)
+        bad[group][key] = value
+        assert not service.admit(req, progress_settlement=bad)["resume_progress"]
+    history = [latest, turn]
+    assert not progress.settle_displaced_progress(service, actor, {**offered, task: "changed"}, history)
+    assert progress.settle_displaced_progress(service, actor, offered, history)
+    settled = progress.recovered_progress(store, turn)
+    assert settled and settled["receipt"]["lineage"]["todo_id"] == task and not any(settled["effects"].values())
+    assert not progress.settle_displaced_progress(service, actor, offered, history)
+    assert store.previous_reply_turn(sid) == latest
+    assert (capture.read_bytes(), index.read_bytes(), store.messages(sid)) == saved

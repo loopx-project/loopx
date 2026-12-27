@@ -24,7 +24,7 @@ from loopx.capabilities.native_chat.steward_monitor_config import (
     authorized_goals_for_steward_presets,
 )
 from loopx.capabilities.native_chat.steward_monitor_signals import collect_signal_monitor
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.todos.mutation_api import update_goal_todo
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime

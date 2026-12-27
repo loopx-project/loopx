@@ -23,23 +23,19 @@ from loopx.control_plane.effect_runtime import (
 LARGE_ARTIFACT_RPC_SECONDS = 240
 
 
-def test_large_member_transport_with_explicit_rpc_budget_preserves_inventory(tmp_path, capsys):
+def _probe_members(tmp_path, count):
     source = tmp_path / "research"
     source.mkdir(mode=0o700)
-    content = b"retained negative evidence\n"
     expected = [{"path": "", "kind": "directory", "mode": 0o700}]
-    for index in range(8192):
+    for index in range(count):
         name = f"{index:05}-" + "e" * 150 + ".txt"
         path = source / name
+        content = f"retained negative evidence {index:05}\n".encode()
         path.write_bytes(content)
         path.chmod(0o600)
         expected.append({"path": name, "kind": "file", "mode": 0o600,
                          "size": len(content), "sha256": hashlib.sha256(content).hexdigest()})
     witness = {"research": expected}
-    # The expected inventory is independent of the production walker. A count
-    # alone would miss dropped, reordered or substituted scientific members.
-    # Preserve this original inventory: it now also fits the ordinary wire.
-    assert 2 * 1024 * 1024 < len(json.dumps(witness, separators=(",", ":")).encode()) <= MAX_RESPONSE_BYTES
     components = [{"id": "research", "source_path": str(source)}]
     request = {"action": "probe", "components": components}
     inline = effect_runtime_result("runtime.checkpoint_artifacts", request, timeout=LARGE_ARTIFACT_RPC_SECONDS)
@@ -47,10 +43,27 @@ def test_large_member_transport_with_explicit_rpc_budget_preserves_inventory(tmp
     observed = effect_runtime_result("runtime.checkpoint_artifacts", request,
                                      timeout=LARGE_ARTIFACT_RPC_SECONDS, large_local_snapshot=True)
     assert observed["source_witness"] == witness
+    assert observed["source_sha256"] == inline["source_sha256"]
+    return components, witness, observed["source_sha256"]
+
+
+def test_large_member_transport_with_explicit_rpc_budget_preserves_inventory(tmp_path):
+    _, witness, _ = _probe_members(tmp_path, 8192)
+    # The expected inventory is independent of the production walker. A count
+    # alone would miss dropped, reordered or substituted scientific members.
+    # Keep the full inventory within the ordinary wire budget.
+    assert 2 * 1024 * 1024 < len(json.dumps(witness, separators=(",", ":")).encode()) <= MAX_RESPONSE_BYTES
+
+
+def test_checkpoint_restore_preserves_members_and_rejects_occupied_or_damaged_copies(tmp_path, capsys):
+    # Cross the eight concurrent member copies so that at least one worker
+    # has to claim another file before the receiver can be published.
+    components, witness, source_digest = _probe_members(tmp_path, 9)
+    expected = witness["research"]
     unit = tmp_path / "point"
     captured = effect_runtime_result("runtime.checkpoint_artifacts", {
         "action": "capture", "components": components, "destination": str(unit),
-        "point_metadata": {}, "expected_source_sha256": observed["source_sha256"],
+        "point_metadata": {}, "expected_source_sha256": source_digest,
     }, timeout=LARGE_ARTIFACT_RPC_SECONDS, retry_safe=False, large_local_snapshot=True)
     manifest = json.loads((unit / "checkpoint.json").read_bytes())
     assert manifest["source_witness"] == witness and manifest["artifact_witness"] == witness
@@ -66,17 +79,18 @@ def test_large_member_transport_with_explicit_rpc_budget_preserves_inventory(tmp
     }, timeout=LARGE_ARTIFACT_RPC_SECONDS, retry_safe=False, large_local_snapshot=True)
     assert restored["materialized"] and not restored["activation_performed"]
     assert (destination / "checkpoint.json").read_bytes() == (unit / "checkpoint.json").read_bytes()
-    assert sorted(p.name for p in (destination / "components/research").iterdir()) == [
+    members = destination / "components/research"
+    assert sorted(p.name for p in members.iterdir()) == [
         row["path"] for row in expected[1:]]
-    member = destination / "components/research" / expected[-1]["path"]
     with pytest.raises(EffectRuntimeConflict, match="^checkpoint destination already exists$") as rejected:
         effect_runtime_result("runtime.checkpoint_artifacts", {
             "action": "materialize", "root": str(unit), "expected_sha256": captured["sha256"],
             "destination": str(destination),
         }, timeout=LARGE_ARTIFACT_RPC_SECONDS, retry_safe=False, large_local_snapshot=True)
     assert rejected.value.diagnostic_code == "state_conflict"
-    assert member.read_bytes() == content
-    member.unlink()
+    for row in expected[1:]:
+        assert hashlib.sha256((members / row["path"]).read_bytes()).hexdigest() == row["sha256"]
+    (members / expected[-1]["path"]).unlink()
     with pytest.raises(EffectRuntimeRemoteError):
         effect_runtime_result("runtime.checkpoint_artifacts", {"action": "verify", "root": str(destination),
             "expected_sha256": captured["sha256"]}, timeout=LARGE_ARTIFACT_RPC_SECONDS, large_local_snapshot=True)

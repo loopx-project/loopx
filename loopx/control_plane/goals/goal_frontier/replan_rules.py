@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, cast
+from typing import cast
 
 from ...effect_runtime import effect_runtime_result
 from ...todos.succession_warning import TODO_SUCCESSION_WARNING_REASON_CODE
@@ -101,13 +101,13 @@ class GoalFrontierReplanRuleDecision:
         }
 
 
-def _wire_mapping(value: PayloadView | None) -> dict[str, Any] | None:
+def _wire_mapping(value: PayloadView | None) -> Payload | None:
     if value is None:
         return None
     return dict(value) if not isinstance(value, dict) else value
 
 
-def _wire_sequence(values: Sequence[PayloadView]) -> list[dict[str, Any]]:
+def _wire_sequence(values: Sequence[PayloadView]) -> list[Payload]:
     return [dict(item) if not isinstance(item, dict) else item for item in values]
 
 
@@ -124,7 +124,7 @@ def _wire_obligation_inputs(
     capability_obligation: Payload | None,
     latest_replan_ack: PayloadView | None,
     prior_rearm_ack: PayloadView | None,
-) -> dict[str, Any]:
+) -> Payload:
     return {
         "agent_id": agent_id,
         "agent_counts": dict(agent_counts),
@@ -156,7 +156,7 @@ def _wire_obligation_inputs(
     }
 
 
-def _evaluate(operation: str, **payload: Any) -> dict[str, Any]:
+def _evaluate(operation: str, **payload: object) -> Payload:
     response = effect_runtime_result(
         _POLICY_METHOD,
         {"schema_version": _POLICY_REQUEST_SCHEMA, "operation": operation, **payload},
@@ -166,7 +166,7 @@ def _evaluate(operation: str, **payload: Any) -> dict[str, Any]:
     return response
 
 
-def _decode_decision(raw: Any) -> GoalFrontierReplanRuleDecision:
+def _decode_decision(raw: object) -> GoalFrontierReplanRuleDecision:
     if not isinstance(raw, Mapping):
         raise RuntimeError("TypeScript goal-frontier replan rules decision missing")
     return GoalFrontierReplanRuleDecision(

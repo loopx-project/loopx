@@ -68,7 +68,7 @@ from .manager_reply_parts_state import (
     strip_before_send_option,
     utc_now_iso,
 )
-from .presentation.markdown_parts import split_lark_markdown_posts
+from .outbound import split_lark_markdown_posts
 
 
 def plan_manager_reply_parts(reply_text: str) -> tuple[list[str], bool]:

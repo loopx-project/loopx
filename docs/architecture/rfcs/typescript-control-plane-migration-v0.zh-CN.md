@@ -4,7 +4,7 @@
 - 替代 / 关闭：无
 - Proposed by：LoopX maintainers
 - Date：2026-08-15
-- Last revised：2026-10-21
+- Last revised：2026-12-20
 - Scope：LoopX 控制面核心从 Python 到 TypeScript 的增量、replacement-first
   迁移；不长期维护两份语义实现
 - Tracking issue：[#3225](https://github.com/loopx-project/loopx/issues/3225)
@@ -13,6 +13,19 @@
   两者不一致视为缺陷。
 
 ---
+
+### Todo Markdown 确认省略重复记录（2026-12-20）
+
+Markdown 完成持久化回读后，既有 canonical snapshot 请求显式启用
+`omit_confirmed_todos`。TypeScript 快照 owner 仍校验完整 provider 来源，复用
+`confirmProjectionReadback`；仅版本匹配的 `delivered`／`current` 结果省略传输的
+Todo 行。来源身份、revision、cursor 和完整 read-model 数量保留。所有 `pending`
+结果仍携带完整重试来源，包括固定版本和达到重试上限的结束结果。Python 只验证
+显式证明，不增加确认策略。普通读取、Markdown 内容、事务归属和重试上限不变；
+不增加 RPC、缓存、依赖或持久化格式。内部请求扩展要求 Python／TS 版本匹配，
+旧 owner 拒绝时不会回退。真实 File／SQLite RPC、CLI 重放、并发版本推进和损坏
+来源用例覆盖该切片。provider 读取和完整来源校验仍执行两次；传输减少不能证明
+完整任务成本、延迟、安装平台或真实模型验收已经达标。
 
 
 ### Primary-action 指令选择收敛至 TypeScript（2026-10-27）
@@ -36,7 +49,10 @@ merge_gate_passed: `true`、manual_holds: `0`，失败数为 0；八条 benchmar
 
 既有 `todo.context.page` 统一负责独立摘要／规划来源选择、展示规范化及 handoff
 组合。Quota planning 在进程内组合展示；Python 保留 JSON／Python 值兼容、
-有界传输、可变行 attachment 及文本 revision codec。Completion 和展示共享已注册的
+有界传输、可变行 attachment 及文本 revision codec。通知 freshness 复用同一有界批量接口，
+投影预期／当前 Todo 对：continuation 展示部分从每条关联 Todo 两次请求，降为每个字节
+有界批次一次。保留 canonical 读取、受众校验和过期事实拒绝；这不代表已验证真实模型
+执行或整条通知的延迟。Completion 和展示共享已注册的
 scoped-decision 回执版本，不改变持久化格式或 authority 边界，两次规划决策保留。
 [原始源码 checkpoint](ledger/typescript-control-plane-migration-v0/2026-10-26-todo-summary-display-projection.zh-CN.md)
 保留当时的计数与未验证边界；[后续资格记录](ledger/typescript-control-plane-migration-v0/2026-10-27-todo-summary-qualification.zh-CN.md)
@@ -205,6 +221,17 @@ Host fence 和真实 provider IO。有界扫描只提供读取提示，写入锁
 资格已完成。
 
 ### Todo 读取事务源码检查点
+
+Todo 修改准备现复用既有 `coordination.local_authority.todo_read` owner，
+用于 completion／supersession 预检、validation revision 的 CAS 输入、创建重放时的声明恢复、
+更新发布恢复及 external-wait 诊断。
+Python 接收完整目标记录，不再接收全部 Todo 记录；TS 仍加载并校验完整 provider 快照。
+适配层检查来源、目标与 revision 信封，区分目标不存在和 authority 不可用，
+并为大记录沿用既有私有快照传输。不增加 RPC、业务规则 owner 或写事务。
+revision 回执、expected digest、租约准入及 replay 语义继续归既有 owner。
+完整 Markdown 交付和归档 revision 读取仍使用全量快照。
+File／SQLite 源码检查覆盖目标记录传输及超过普通 8 MiB 响应上限的记录；
+这只证明传输缩减，不代表 provider 索引读取、安装版资格或端到端延迟改善。
 
 `todo.read` 现由 `todos/read_projection.ts` 与 `todos/read_transaction.ts`
 组合 canonical provider 读取、完整源上的恢复与后继证据、standing decisions、
@@ -1677,12 +1704,15 @@ implementation fixture。只有旧 authority 仍可执行，或 versioned compat
 window 仍需 differential proof 时才保留 characterization corpus；引入时必须记录
 删除触发条件。
 
-Prior-host-Turn recovery 保留为完整事务的后续迁移：receipt 选择、精确 Todo
-lifecycle 读取、settlement 验证与 recovery/continuation 决策需要一起迁移，才能
-退出 Python coordinator。本次读取边界修复复用 `todo list --todo-id` 获取生命周期
-证据，避免展示截断让已关闭的 Turn 持续进入 recovery；关闭规则保持不变，不增加
-leaf RPC，也不将其计为已完成的 Stage 2B cutover。后续迁移需要保留大量无关 Todo、
-provider 失败、身份冲突及同 Turn 无扣额恢复的验证。
+Prior-host-Turn recovery 现在在 TypeScript 内组合 canonical 精确 Todo 读取与
+recovery reduction，替换独立 reducer RPC 和 Python binding fact 转换；receipt
+选择与 settlement 验证继续复用既有 TS owner。36 条 Todo 的 File/SQLite 对照中，
+债务查询从三次跨运行时请求降为两次，空查询仍为一次。Python registry/source
+resolver 保留在 preflight 与 native recovery 之间，维持 Goal 缺失、strict registry
+及无候选短路语义。整个 coordinator 尚未退休：来源解析、admission/append fencing、
+有界归档及公开投影仍有 Python caller。后续退出需要共享 typed source provider 并
+迁移剩余 caller，不能新增 recovery 专用 registry 实现。后续仍须保留 provider
+失败、身份冲突、精确生命周期和同 Turn 无扣额恢复验证；本次有界组合不关闭 Stage 2B。
 
 当前实现状态：Stage 1、bounded Stage 2A proof 与已交付的 Stage 2B cutover 已就位：
 
@@ -1887,6 +1917,9 @@ LOC 以最终 merge-base diff 为准，并把 production code 与 test、fixture
 file、docs 分开分类。搬移代码按删除加新增计算；bridge LOC 必须列出那些唯一职责是
 跨 runtime transport 或 compatibility 的函数。Round trip 要在一条具名 public
 happy path 及其 retry/recovery path 上实测，不能由 handler 数量推断。
+对于集合投影，在同一页内分别用一条和多条记录执行调用方，统计两次执行向迁移投影发出的请求数。
+如果每增加一条记录，同一项判断或格式化就多一次跨运行时往返，切换前将该循环移入 TypeScript owner。
+分页请求和外部 provider 调用分别计数。
 
 只搬动代码、只新增 handler，或扩大 bridge 却不删除 authority 的 PR 不能通过这一
 阶段。一笔 cohesive transaction 可以暂时净增代码，但 receipt 必须说明 bridge

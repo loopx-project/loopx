@@ -565,6 +565,37 @@ test("Quiet-Turn enforces canonical work_contract and legacy turn_envelope prece
   assert.equal(emptyContract.quiet_noop_allowed, false);
 });
 
+test("long-horizon epoch resets pay cold prefill before the savings floor", () => {
+  const policy = {enabled: true, workload_class: "long_horizon", prefetch_command: ["cat", "report"]};
+  const plan = (overrides: object) => planStageThenSwapPrefetch({epoch_prefetch: {...policy, ...overrides}});
+  const early = {min_net_savings_tokens: 1, cold_prefill_amortization_tokens: 0};
+  assert.equal(plan({...early, enabled: false}).enabled, false);
+  assert.throws(() => plan({min_net_savings_tokens: 4095}), /min_net_savings_tokens/);
+  assert.throws(() => plan({cold_prefill_amortization_tokens: 0}), /cold_prefill_amortization_tokens/);
+  assert.throws(() => plan({...early, debug_allow_early_fold: "true"}), /debug_allow_early_fold/);
+  assert.equal(plan({...early, debug_allow_early_fold: true}).min_net_savings_tokens, 1);
+
+  const unmetered = evaluateEpochPrefetchSwap({
+    epoch_prefetch: policy, context_epoch: "fresh", exit_code: 0, prefetched_output: "next",
+  });
+  assert.equal(unmetered.operator, "KeepRaw");
+  assert.equal(unmetered.fallback_reason, "token_estimation_unavailable");
+
+  const gate = (tokens: number) => evaluateEpochPrefetchPromptGate({
+    epoch_prefetch: {...policy, cold_prefill_amortization_tokens: 100},
+    has_inline_exploratory: true,
+    replace_exploratory_context: true,
+    rendered_prompt_baseline_bytes: 30000,
+    rendered_prompt_delivered_bytes: 4000,
+    rendered_prompt_baseline_tokens: tokens,
+    rendered_prompt_delivered_tokens: 1000,
+    tokenizer: {name: "tiktoken", version: "0.12.0", encoding: "o200k_base"},
+  });
+  assert.equal(gate(5195).operator, "KeepRaw");
+  assert.equal(gate(5196).operator, "EpochReset");
+  assert.equal(gate(5196).amortized_net_savings_tokens, 4096);
+});
+
 test("STAGE-THEN-SWAP-NET-SAVINGS token & cold-prefill gate rejects byte-shrink token-growth counterfactuals", () => {
   const tokenizer = {name: "tiktoken", version: "0.12.0", encoding: "o200k_base"};
 

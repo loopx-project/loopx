@@ -157,3 +157,39 @@ test('changing host during registration never opens the same member on the next 
   assert.equal(ui.root.findAllByProps({ 'data-register-agent-form': 'true' }).length, 0);
   assert.equal(ui.root.findAllByProps({ 'data-register-agent-view': 'true' }).length, 0);
 });
+
+test('OriginalConversations allows registering a member on workspace_auto and full_access Goals, but blocks read_only or mismatched Goals', async ctx => {
+  setup(ctx);
+  const cases = [
+    { permission: 'full_access' as const, goalId: 'site', expected: 1 },
+    { permission: 'workspace_auto' as const, goalId: 'site', expected: 1 },
+    { permission: 'read_only' as const, goalId: 'site', expected: 0 },
+    { permission: 'full_access' as const, goalId: 'other-goal', expected: 0 },
+  ];
+  for (const { permission, goalId, expected } of cases) {
+    let ui!: ReturnType<typeof create>;
+    try {
+      await act(async () => {
+        ui = create(React.createElement(OriginalConversations, {
+          goalId: 'site',
+          agents: [],
+          binding: {
+            goalId,
+            goalAgentId: 'agy-cli',
+            managedAgentId: 'agy-cli',
+            goalInstanceId: 'v1',
+            workspace: '/workspace/site',
+            permission,
+          },
+        }));
+      });
+      assert.equal(
+        ui.root.findAllByProps({ 'data-register-agent-open': 'true' }).length,
+        expected,
+        `${permission} on ${goalId}`,
+      );
+    } finally {
+      await act(async () => ui?.unmount());
+    }
+  }
+});

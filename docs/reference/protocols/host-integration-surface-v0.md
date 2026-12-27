@@ -313,12 +313,16 @@ import sys
 
 from loopx.cli import build_parser
 from loopx.cli_commands.support_control_chat import chat_server_options
-from loopx.chat_server import serve_chat
+from loopx.chat.server import serve_chat
 
 args = build_parser().parse_args(sys.argv[1:])
 options = chat_server_options(args, registry_path=Path(args.registry).expanduser())
 serve_chat(**options)
 ```
+
+The old `from loopx.chat_server import serve_chat` import is deprecated.
+It forwards to the same function and emits one `DeprecationWarning` per process.
+It remains available for at least one minor release after the move.
 
 Invoke the launcher with the ordinary `chat` arguments, including `--no-open`
 when it runs under a supervisor. A trusted launcher can pass its locally

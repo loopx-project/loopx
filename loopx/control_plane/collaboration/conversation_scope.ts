@@ -225,9 +225,11 @@ export function resolveConversationScope(input: Record<string, unknown>): Conver
   return {kind: "unavailable", goal_ids: [], private_conversation: false};
 }
 
-/** One executor match for bound input and native work; provider/source admission remains separate. */
-export function boundConversationExecutorMatches(row: Record<string, unknown>, session: Record<string, unknown>): boolean {
-  if (session.agent_id === row.executor_endpoint_id && session.executor_endpoint_id === row.executor_endpoint_id) return true;
+/** Strict flexible-pool qualification for native Steward work and cross-endpoint adoption. */
+export function qualifiedFlexibleStewardPoolSession(
+  row: Record<string, unknown>,
+  session: Record<string, unknown>,
+): boolean {
   const allocation = session.manager_executor_allocation as Record<string, unknown> | undefined;
   const configured = row.executor_endpoint_id;
   if (configured !== "antigravity" && configured !== "codex") return false;
@@ -252,4 +254,33 @@ export function boundConversationExecutorMatches(row: Record<string, unknown>, s
     && Array.isArray(allocation.eligible_endpoints) && allocation.eligible_endpoints.length === 2
     && allocation.eligible_endpoints.includes("antigravity") && allocation.eligible_endpoints.includes("codex")
     && (hasPriorConfiguredThread || directFlexiblePrimary);
+}
+
+/** One executor match for bound input and native work; provider/source admission remains separate. */
+export function boundConversationExecutorMatches(row: Record<string, unknown>, session: Record<string, unknown>): boolean {
+  if (session.agent_id === row.executor_endpoint_id && session.executor_endpoint_id === row.executor_endpoint_id) return true;
+  if (qualifiedFlexibleStewardPoolSession(row, session)) return true;
+  const configured = row.executor_endpoint_id;
+  if (row.context_kind !== "steward" || row.audience === "group"
+      || (configured !== "antigravity" && configured !== "codex")) return false;
+  const fallback = configured === "antigravity" ? "codex" : "antigravity";
+  if (session.agent_id !== fallback || session.executor_endpoint_id !== fallback) return false;
+  const allocation = session.manager_executor_allocation as Record<string, unknown> | undefined;
+  if (allocation == null) {
+    const saved = session.steward_context;
+    const topicRef = saved && typeof saved === "object" && !Array.isArray(saved)
+      ? (saved as Record<string, unknown>).topic_ref
+      : undefined;
+    return typeof topicRef === "string" && /^[a-f0-9]{24}$/.test(topicRef);
+  }
+  return allocation.schema_version === "manager_executor_allocation_v0"
+    && allocation.selection_policy === "flexible"
+    && allocation.executor_endpoint === fallback
+    && allocation.allocation_reason === "user_explicit"
+    && allocation.executor_endpoint_source === "explicit_user_intent"
+    && allocation.available === true
+    && (allocation.configured_endpoint === configured || allocation.configured_endpoint === fallback)
+    && typeof allocation.configuration_revision === "string" && allocation.configuration_revision.length > 0
+    && Array.isArray(allocation.eligible_endpoints) && allocation.eligible_endpoints.length === 2
+    && allocation.eligible_endpoints.includes("antigravity") && allocation.eligible_endpoints.includes("codex");
 }

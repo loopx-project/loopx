@@ -8,8 +8,12 @@ overrides:
   # GHSA-6prh-2h8m-c8cw: qualify the actual host transport with patched SDKs.
   '@modelcontextprotocol/client@<2.3.0': 2.3.0
   '@modelcontextprotocol/sdk@<1.32.0': 1.32.0
+  # GHSA-46jr-4wx8-v453 / GHSA-jm63-cq47-j5jp / GHSA-rvq5-wwqv-78pq: DSH 0.3 CUA MCP server.
+  '@modelcontextprotocol/server@<2.3.0': 2.3.0
   'fast-uri@>=3.0.0 <3.1.9': 3.1.9
   'undici@>=8.0.0 <8.12.2': 8.12.2
+  # GHSA-5qxq-cgm8-6j7r and related tar advisories: fixed in tar 8.
+  'tar@<8.0.0': 8.1.10
   'vite@>=8.2.0 <=8.2.3': 8.2.4
   'zod@>=4.0.0 <4.6.6': 4.6.6
 

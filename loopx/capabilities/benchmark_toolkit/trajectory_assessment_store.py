@@ -415,6 +415,7 @@ def _summary(record: dict, reason: str | None, prepared: dict | None = None) -> 
     analysis = prepared or record
     return {
         "pack_id": _pack_id(record["owner_goal_id"], record),
+        "owner_goal_id": record["owner_goal_id"],
         "title": record["title"],
         "scope": record["input"]["scope"],
         "selection": record["input"]["selection"],

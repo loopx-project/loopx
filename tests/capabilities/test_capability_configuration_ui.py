@@ -197,7 +197,7 @@ def test_pull_request_review_editor_supports_machine_and_goal_ci_policy() -> Non
     assert editor["fields"][0]["key"] == "wait_for_ci"
     assert editor["fields"][0]["input_kind"] == "boolean"
     assert [field["key"] for field in editor["fields"]] == [
-        "wait_for_ci", "owner_logins", "review_order",
+        "wait_for_ci", "owner_logins", "review_order", "anti_entropy_review",
     ]
     owner = editor["fields"][1]
     assert owner["input_kind"] == "string_list"
@@ -213,7 +213,18 @@ def test_pull_request_review_editor_supports_machine_and_goal_ci_policy() -> Non
             "input_kind": "select",
             "required": True,
             "options": ["forward", "reverse"],
-        }
+        },
+        {
+            "key": "anti_entropy_review",
+            "label": "Slow-lane anti-entropy review",
+            "description": (
+                "When enabled, attach the 4 advisory anti-entropy semantic review "
+                "checklist items to slow_lane PRs. Default off; fast_lane and merge "
+                "authority stay unchanged."
+            ),
+            "input_kind": "boolean",
+            "required": False,
+        },
     ]
 
 

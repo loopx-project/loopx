@@ -93,7 +93,7 @@ else
   run mkdir -p "$(dirname "$INSTALL_DIR")"
   run git clone --filter=blob:none --depth 1 --no-checkout "$REPO_URL" "$INSTALL_DIR"
 fi
-run git -C "$INSTALL_DIR" sparse-checkout set apps/workbench loopx/control_plane
+run git -C "$INSTALL_DIR" sparse-checkout set apps/workbench loopx/control_plane packages/loopx-lark
 run git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"
 if [ "$DRY" != 1 ]; then
   git -C "$INSTALL_DIR" cat-file -e FETCH_HEAD:apps/workbench/package.json 2>/dev/null \

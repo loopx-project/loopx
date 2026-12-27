@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import {planStewardReport} from "../../loopx/control_plane/collaboration/steward_reports.ts";
-import {admitManagedSessionIdentity, admitManagedSessionTurn, admitStewardManagedTurn, bindStewardManagedActor, observeManagedWork} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {admitStewardManagedTurn, bindStewardManagedActor} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {admitManagedSessionIdentity, admitManagedSessionTurn, observeManagedWork} from "../../loopx/control_plane/collaboration/managed_session_admission.ts";
 import {resolveConversationScope} from "../../loopx/control_plane/collaboration/conversation_scope.ts";
 
 test("an executor handoff keeps the same registered conversation and requires the receiving access", () => {
@@ -21,14 +22,41 @@ test("an executor handoff keeps the same registered conversation and requires th
       if_permission_mode: to === "codex" ? "workspace_write" : "unrestricted_explicit",
       if_session_updated_at: session.updated_at};
     const request = {...input, session, handoff};
-    if (from === to) {
-      assert.throws(() => admitManagedSessionIdentity(request));
-      continue;
-    }
     assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
-    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
+    // An idle receiver needs a registered directory, even before the first delivery.
+    const {managed_worktree, managed_worktree_registration, ...idle} = session;
+    assert.deepEqual(admitManagedSessionIdentity({...request, session: idle}), {...identity, executor: to});
+    for (const partial of [{managed_worktree}, {managed_worktree_registration}, {managed_worktree_source: "a".repeat(64)}]) {
+      assert.throws(() => admitManagedSessionIdentity({...request, session: {...idle, ...partial}}));
+    }
+    assert.deepEqual(
+      admitManagedSessionIdentity({...request, session: {...session, status: "resume_failed"}}),
+      {...identity, executor: to},
+    );
+    if (from === "codex" && to === "codex") {
+      assert.throws(() => admitManagedSessionIdentity({
+        ...request,
+        session: {...session, status: "resume_failed"},
+        handoff: {...handoff, permission_only: true},
+      }));
+    }
+    if (to === "codex") {
+      assert.deepEqual(
+        admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "read_only", confirm_unrestricted: false}}),
+        {...identity, executor: "codex"},
+      );
+      assert.deepEqual(
+        admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "unrestricted_explicit", confirm_unrestricted: true}}),
+        {...identity, executor: "codex"},
+      );
+    }
+    const wrongFrom = from === "codex" ? "pi" : "codex";
+    for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: wrongFrom},
       {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"},
-      {if_permission_mode: "read_only"}, {if_permission_mode: undefined},
+      {if_permission_mode: "unknown"}, {if_permission_mode: undefined},
+      ...(to === "codex"
+        ? [{if_permission_mode: "read_only", confirm_unrestricted: true}, {if_permission_mode: "unrestricted_explicit", confirm_unrestricted: false}]
+        : [{if_permission_mode: "read_only"}, {if_permission_mode: "workspace_write"}]),
       {confirm_unrestricted: !handoff.confirm_unrestricted}, ...(to === "codex" ? [] : [{subscription_slot: "a"}])]) {
       assert.throws(() => admitManagedSessionIdentity({...request, handoff: {...handoff, ...change}}));
     }
@@ -71,6 +99,26 @@ test("a managed work identity is registration-bound and never chosen from the ex
   assert.equal(linked.workspace_path, path);
   assert.equal(linked.goal_workspace_path, goal.workspace_path);
   assert.throws(() => admitManagedSessionTurn({...scoped, request: {...scoped.request, goal_workspace_path: path}}));
+  const inspection = {...scoped.request, todo_id: "todo_review"};
+  const workspaceProof = {todo_id: inspection.todo_id, requirement: "not_required"};
+  const answering = {...scoped.session, managed_worktree_registration: "3".repeat(64),
+    continue_goal: true, active_turn_id: "current"};
+  const live = {turn_id: "current", session_id: session.session_id, status: "running",
+    origin: "native_loopx", loopx_execution: true, loopx_request: inspection};
+  const returned = {...params, request: inspection, session: answering, turn: live, absent_checkout: path,
+    workspace_contract: workspaceProof, returned_workspace_contract: workspaceProof};
+  // The receipt check grants neither a working directory nor a fresh launch.
+  assert.deepEqual(admitManagedSessionTurn(returned), {result_only: true});
+  for (const mismatch of [{turn: null}, {turn: {...live, status: "starting"}},
+    {turn: {...live, turn_id: "other"}}, {turn: {...live, loopx_request: request}},
+    {session: {...answering, continue_goal: false}}, {goal_active: false},
+    {goal: {...goal, goal_instance_id: "later"}}, {observed_worktree: path},
+    {workspace_contract: {...workspaceProof, requirement: "required"}},
+    {returned_workspace_contract: {...workspaceProof, requirement: "unknown"}},
+    {returned_workspace_contract: {...workspaceProof, todo_id: "todo_other"}},
+    {returned_workspace_contract: undefined}]) {
+    assert.throws(() => admitManagedSessionTurn({...returned, ...mismatch}));
+  }
   const repair = {...params, registered_repository: "git:example.test/org/project",
     workspace_repair: {should_run: true, effective_action: "agent_workspace_repair", workspace_repair_allowed: true,
       workspace_guard: {agent_id: request.actor.agent_id, action: "move_to_independent_worktree",
@@ -107,6 +155,26 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const automatic = {...params, session: {...session, continue_goal: true}, request: selection};
   assert.deepEqual(admitManagedSessionTurn(automatic).actor, request.actor);
   assert.throws(() => admitManagedSessionTurn({...automatic, session}));
+  const page = {...request, material_review_page_ref: "sha256:" + "b".repeat(64)};
+  for (const agent of ["codex", "pi", "agy-cli", "opencode"]) {
+    const bound = agent === "codex" ? automatic.session : {...automatic.session, agent_id: agent,
+      executor_endpoint_id: agent, adapter_kind: "oar_runtime"};
+    const inbox = {...page, host: agent === "codex" ? request.host : "oar"};
+    assert.deepEqual(admitManagedSessionTurn({...params, session: bound, request: inbox}).actor, request.actor);
+  }
+  assert.throws(() => admitManagedSessionTurn({...params, request: page}));
+  const active = {...automatic, request: page, session: {...automatic.session, active_turn_id: "original"},
+    turn: {session_id: session.session_id, turn_id: "original", status: "running", origin: "native_loopx",
+      loopx_execution: true, loopx_request: page, _automatic_continuation: true}};
+  assert.deepEqual(admitManagedSessionTurn(active).actor, request.actor);
+  assert.equal(admitManagedSessionTurn(active).defer_manager_status, true);
+  assert.throws(() => admitManagedSessionTurn({...active, turn: {...active.turn, _automatic_continuation: false}}));
+  assert.throws(() => admitManagedSessionTurn({...active, request: {...page, material_review_page_ref: "sha256:" + "e".repeat(64)}}));
+  for (const change of [{todo_id: "todo_a"}, {advancement_choices: revisions}, {idle_delegation: {}},
+    {material_review_page_ref: null}, {material_review_page_ref: [page.material_review_page_ref]},
+    {material_review_page_ref: "bad"}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...page, ...change}}));
+  }
   const proof = {frontier_revision: "1".repeat(64) + ":3", held_advancement_digest: "a".repeat(64)};
   const review = {...request, idle_delegation: proof, turn_instance_id: "managed-session.replan." + digest};
   assert.deepEqual(admitManagedSessionTurn({...automatic, request: review}).actor, request.actor);
@@ -130,6 +198,7 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const watched = {...params, request: {...request, work_kind: "monitor", todo_id: watch.todo_id,
     monitor_deadline: watch.next_due_at, monitor_lease_version: 0}, monitor_todo: watch};
   assert.equal(admitManagedSessionTurn(watched).observation_only, true);
+  assert.equal(admitManagedSessionTurn(watched).defer_manager_status, false);
   for (const changed of [{target_key: "steward-portfolio-watch"}, {claimed_by: "reviewer"},
     {target_key: "managed-session-watch.other-session"}, {watch_only: false}, {status: "blocked"},
     {action_kind: "business_work"}, {next_due_at: "2030-01-02T00:00:00Z"}]) {
@@ -244,6 +313,7 @@ test("a local calendar report retains its exact original Session, subscription, 
   const input = {session, goal, request, goal_active: true, queued_turn_count: 0,
     report_window: window, report_subscription: subscription, report_todo: todo};
   assert.equal(admitManagedSessionTurn(input).observation_only, false);
+  assert.equal(admitManagedSessionTurn(input).defer_manager_status, false);
   for (const changed of [
     {...input, goal_active: false}, {...input, queued_turn_count: 1},
     {...input, session: {...session, managed_agent_id: "peer"}},
@@ -1012,6 +1082,12 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
     }).retry_allowed;
     assert.equal(retry(), true);
     assert.equal(retry(lock), true);
+    const plannedKey = "sha256:" + "9".repeat(64);
+    assert.equal(retry({...lock, resume_turn_key: plannedKey}), true);
+    assert.equal(retry({...lock, resume_turn_key: plannedKey}, {}, {journal: "zero_write"}), false);
+    assert.equal(retry({...lock, resume_turn_key: plannedKey}, {}, {journal: "unknown"}), false);
+    assert.equal(retry({...lock, resume_turn_key: "recorded"}), false);
+    assert.equal(retry({resume_turn_key: plannedKey}), false);
     for (const patch of [
       {error_code: "other"}, {effects_scope: "replayed"}, {receipt: {}}, {resume_turn_key: "recorded"},
       {quota_slot_spend_count: 1}, {replayed: 1}, {agent_selection: {host_invoked: true}}, {agent_selection: {todo_id: "todo_a"}},
@@ -1084,6 +1160,12 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
       selection_event: selection, ...change},
   }).retry_allowed;
   assert.equal(resume(), true);
+  const stoppedSelection = {...selection, error_code: "interrupted"};
+  assert.equal(resume({}, {}, {selection_event: stoppedSelection}), true);
+  assert.equal(resume({}, {status: "completed", response: {native_loopx: stoppedSelection}},
+    {selection_event: stoppedSelection}), false);
+  assert.equal(resume({upstream_context_history: []}, {}, {selection_event: stoppedSelection}), false);
+  assert.equal(resume({}, {}, {selection_event: {...selection, error_code: "unknown_failure"}}), false);
   assert.throws(() => resume({active_turn_id: "busy"}), /busy/u);
   for (const patch of [{upstream_context_history: []}, {upstream_thread_id: "native"},
       {upstream_context_history: [{...predecessor, handoff_at: started}]}]) assert.equal(resume(patch), false);
@@ -1118,7 +1200,7 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
   }
   for (const source of [undefined, {...cut, ...oar}, {...cut, origin: "operator"}, {...cut, session_id: "other"},
       {...cut, client_turn_id: second.client_turn_id}, {...cut, completed_at: nextStart},
-      {...cut, loopx_request: {...original, advancement_choices: {}}}]) {
+      {...cut, response: {}}, {...cut, loopx_request: {...original, advancement_choices: {}}}]) {
     assert.equal(retryReceiver({selection_source: source}), false);
   }
   for (const patch of [{cooled: false}, {journal: "unknown"}, {selection_event: {...selection, receipt: {}}}]) {
@@ -1128,6 +1210,42 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
       {delta_count: 1}, {started_at: started}, {client_turn_id: second.client_turn_id + ".admission-retry"}]) {
     assert.equal(retryReceiver({}, {}, patch), false);
   }
+  // Both unbound selectors completed on OAR before the move to Codex.
+  const handoff = {...fromPeer, handoff_at: "2026-01-01T02:00:00Z"};
+  const previousChoice = {...cut, ...oar};
+  const afterBoth = (change = {}, sessionChange = {}, priorChange = {}, event: object = selection) =>
+    admitManagedSessionTurn({
+      goal, goal_active: true, queued_turn_count: 0, request: {...firstReceiver, host: original.host},
+      session: {...session, status: "ready", upstream_thread_id: "codex-new", upstream_context_history: [handoff],
+        ...sessionChange},
+      continuation_retry: {prior: {...second, response: {native_loopx: event}, ...priorChange},
+        selection_source: previousChoice, selection_event: event, cooled: true, before_start: true, journal: "absent", ...change},
+    }).retry_allowed;
+  assert.equal(afterBoth(), true);
+  for (const history of [[], [{...handoff, handoff_at: undefined}], [{...handoff, handoff_at: ended}]]) {
+    assert.equal(afterBoth({}, {upstream_context_history: history}), false);
+  }
+  assert.throws(() => afterBoth({}, {continue_goal: false}), /opted-in conversation/u);
+  for (const change of [{selection_source: cut}, {selection_source: undefined}, {cooled: false}, {journal: "unknown"},
+      {selection_source: {...previousChoice, completed_at: nextStart}}]) assert.equal(afterBoth(change), false);
+  for (const change of [{completed_at: ended}, {automatic_advancement: false}, {upstream_turn_id: "started"}]) {
+    assert.equal(afterBoth({}, {}, change), false);
+  }
+  for (const change of [{receipt: {}}, {agent_selection: {host_invoked: true, todo_id: "todo_a"}},
+      {effects: {...selection.effects, quota_spent: true}}, {effects: {...selection.effects, scheduler_acknowledged: null}},
+      {error_code: "quota_exhausted"},
+      {turn_start_capability_hook_dispatch: {schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+        phase: "turn_start", invoked_count: 1, registered_count: 1, failures: [], uncertain_local_effects: true,
+        results: [{local_private_state_mutated: false, external_writes_performed: false}]}}]) {
+    assert.equal(afterBoth({}, {}, {}, {...selection, ...change}), false);
+  }
+  // Quota-exhausted unbound selection with unexplained state_written=true still fails closed,
+  // including legacy error_code=undefined payloads carrying selection_quota_recovery=true.
+  assert.equal(afterBoth({selection_quota_recovery: true}), false);
+  assert.equal(afterBoth({}, {}, {}, {
+    ...selection, error_code: "action_selection_required", selection_required: true,
+    turn_instance_id: firstReceiver.turn_instance_id,
+  }), true);
   const migrated = (priorChange = {}, change = {}, sessionChange = {}) => admitManagedSessionTurn({
     goal, session: {...moved, ...sessionChange}, goal_active: true, queued_turn_count: 0, observed_worktree: path,
     request: {...original, actor: {...actor, workspace_path: path}},
@@ -1230,4 +1348,54 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
       {inspection: {...inspection, recovery_decision: {...decision, reinvoke_host: false}}}]) {
     assert.equal(check({...retry, ...change}), false);
   }
+
+  const oarInspection = {...inspection,
+    recorded_effects: {host_invoked: null, state_written: false, quota_spent: false, scheduler_acknowledged: false},
+    effects: []};
+  const oarTodoRequest = {...advancing, host: "oar"};
+  const oarTodoReceipt = {...receipt, lineage: {goal_id: "chapter", agent_id: "writer", todo_id: "todo_a"}};
+  const oarTodoFailed = {...failed, error_code: "input_too_large", receipt: oarTodoReceipt};
+  const oarTodoPrior = {...prior, automatic_advancement: true, client_turn_id: "managed." + revision,
+    upstream_turn_id: "oar-prestart-turn", loopx_request: oarTodoRequest, response: {native_loopx: oarTodoFailed}};
+  const checkOarTodo = (basisChange = {}, priorChange = {}, failureChange = {}, requestChange = {}) =>
+    admitManagedSessionTurn({
+      goal, session: receiver, request: {...oarTodoRequest, ...requestChange}, goal_active: true, queued_turn_count: 0,
+      continuation_retry: {
+        cooled: true, before_start: true, journal: "zero_write", oar_prestart_refusal: true,
+        inspection: oarInspection, obligation: null, idle_thread: null,
+        prior: {...oarTodoPrior, ...priorChange, response: {native_loopx: {...oarTodoFailed, ...failureChange}}},
+        ...basisChange,
+      },
+    }).retry_allowed;
+  assert.equal(checkOarTodo(), true);
+  for (const badBasis of [
+    {oar_prestart_refusal: false}, {oar_prestart_refusal: undefined}, {journal: "absent"}, {journal: "unknown"},
+    {cooled: false}, {before_start: false}, {obligation: "due"},
+    {inspection: {...oarInspection, effects: ["effect-1"]}},
+    {inspection: {...oarInspection, recorded_effects: {...oarInspection.recorded_effects, state_written: true}}},
+    {inspection: {...oarInspection, recovery_decision: {...decision, can_continue: false}}},
+  ]) assert.equal(checkOarTodo(badBasis), false);
+  for (const badPrior of [
+    {automatic_advancement: false}, {delta_count: 1}, {upstream_turn_id: null}, {upstream_turn_id: ""},
+    {loopx_request: {...oarTodoRequest, host: "codex-app-server"}},
+    {loopx_request: {...oarTodoRequest, todo_id: "todo_b"}},
+  ]) assert.equal(checkOarTodo({}, badPrior), false);
+  for (const badFailure of [
+    {error_code: "protocol_error"}, {error_code: null}, {replayed: true}, {quota_slot_spend_count: 1},
+    {effects: {...oarTodoFailed.effects, state_written: true}},
+    {receipt: {...oarTodoReceipt, lineage: {goal_id: "chapter", agent_id: "writer", todo_id: "todo_b"}}},
+    {receipt: {...oarTodoReceipt, lineage: {goal_id: "chapter", agent_id: "writer", todo_id: "todo_a", replan_obligation_id: "due"}}},
+  ]) assert.equal(checkOarTodo({}, {}, badFailure), false);
+
+  const oarReplanRequest = {...request, host: "oar"};
+  const oarReplanFailed = {...failed, error_code: "input_too_large"};
+  const oarReplanPrior = {...prior, automatic_advancement: true, upstream_turn_id: "oar-replan-turn",
+    loopx_request: oarReplanRequest, response: {native_loopx: oarReplanFailed}};
+  assert.equal(admitManagedSessionTurn({
+    goal, session: receiver, request: oarReplanRequest, goal_active: true, queued_turn_count: 0,
+    continuation_retry: {
+      cooled: true, before_start: true, journal: "zero_write", oar_prestart_refusal: true,
+      inspection: oarInspection, obligation: "due", idle_thread: null, prior: oarReplanPrior,
+    },
+  }).retry_allowed, true);
 });

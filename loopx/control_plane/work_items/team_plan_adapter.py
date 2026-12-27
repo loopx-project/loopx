@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -15,27 +16,49 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from ...agent_registry import registered_agent_ids_for_goal
-from ...history import load_registry
-from ...file_lock import (
-    LockAcquireTimeoutError, cross_runtime_lock_witness, exclusive_cross_runtime_file_lock,
-)
-from ...registry import find_registry_goal
-from ...state_refresh import now_local
-from ..effect_runtime import effect_runtime_result
-from ..runtime.public_safety import validate_public_safe_value
-from ..coordination.local_authority import (
-    CanonicalAuthorityRequired,
-    raise_canonical_write_failure,
-    read_canonical_todos_if_promoted,
-    require_canonical_authority,
-)
-from ...paths import effective_runtime_root
-from ..coordination.legacy_writer_fence import legacy_coordination_todo_lock_path
-from ..coordination.shadow_management import shadow_maintenance_lock_target
-from ..todos.path_resolution import resolve_todo_state_path
-from ..todos.contract import TODO_ACTION_KIND_ADVANCEMENT_VALUES
-from ..todos.provider_projection import settle_canonical_todo_projection
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": ("...agent_registry", "registered_agent_ids_for_goal"),
+    "load_registry": ("...history", "load_registry"),
+    "LockAcquireTimeoutError": ("...file_lock", "LockAcquireTimeoutError"),
+    "cross_runtime_lock_witness": ("...file_lock", "cross_runtime_lock_witness"),
+    "exclusive_cross_runtime_file_lock": ("...file_lock", "exclusive_cross_runtime_file_lock"),
+    "find_registry_goal": ("...registry", "find_registry_goal"),
+    "now_local": ("...state_refresh", "now_local"),
+    "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
+    "validate_public_safe_value": ("..runtime.public_safety", "validate_public_safe_value"),
+    "CanonicalAuthorityRequired": ("..coordination.local_authority", "CanonicalAuthorityRequired"),
+    "raise_canonical_write_failure": ("..coordination.local_authority", "raise_canonical_write_failure"),
+    "read_canonical_todos_if_promoted": ("..coordination.local_authority", "read_canonical_todos_if_promoted"),
+    "require_canonical_authority": ("..coordination.local_authority", "require_canonical_authority"),
+    "effective_runtime_root": ("...paths", "effective_runtime_root"),
+    "legacy_coordination_todo_lock_path": (
+        "..coordination.legacy_writer_fence",
+        "legacy_coordination_todo_lock_path",
+    ),
+    "shadow_maintenance_lock_target": ("..coordination.shadow_management", "shadow_maintenance_lock_target"),
+    "resolve_todo_state_path": ("..todos.path_resolution", "resolve_todo_state_path"),
+    "TODO_ACTION_KIND_ADVANCEMENT_VALUES": ("..todos.contract", "TODO_ACTION_KIND_ADVANCEMENT_VALUES"),
+    "settle_canonical_todo_projection": ("..todos.provider_projection", "settle_canonical_todo_projection"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 class TeamPlanCommitError(ValueError):
@@ -74,7 +97,7 @@ def team_plan_state_fingerprint(
         registry_digest = hashlib.sha256(registry_path.read_bytes()).hexdigest()
     except OSError as exc:
         raise ValueError("the active LoopX registry is unavailable") from exc
-    goal = find_registry_goal(load_registry(registry_path), goal_id)
+    goal = _resolve("find_registry_goal")(_resolve("load_registry")(registry_path), goal_id)
     if goal is None:
         raise ValueError("steward team plan names an unknown Goal")
     project = Path(str(goal.get("repo") or "")).expanduser()
@@ -86,10 +109,10 @@ def team_plan_state_fingerprint(
     except OSError:
         state_digest = None
     try:
-        canonical = read_canonical_todos_if_promoted(
-            runtime_root=effective_runtime_root(registry_path, None), goal_id=goal_id)
-    except CanonicalAuthorityRequired:
-        require_canonical_authority(goal_id=goal_id, operation="team_plan")
+        canonical = _resolve("read_canonical_todos_if_promoted")(
+            runtime_root=_resolve("effective_runtime_root")(registry_path, None), goal_id=goal_id)
+    except _resolve("CanonicalAuthorityRequired"):
+        _resolve("require_canonical_authority")(goal_id=goal_id, operation="team_plan")
     payload = {
         "registry": registry_digest,
         "provider_revision": canonical.get("provider_revision"),
@@ -135,20 +158,20 @@ def apply_team_plan(
 ) -> dict[str, Any]:
     from .governed_transition_proposal import steward_team_plan_intent_basis
 
-    validate_public_safe_value(dict(proposal), path="team_plan")
+    _resolve("validate_public_safe_value")(dict(proposal), path="team_plan")
     registry_path = Path(registry_path).expanduser()
-    runtime = effective_runtime_root(registry_path, None)
-    if find_registry_goal(load_registry(registry_path), goal_id) is None:
+    runtime = _resolve("effective_runtime_root")(registry_path, None)
+    if _resolve("find_registry_goal")(_resolve("load_registry")(registry_path), goal_id) is None:
         raise ValueError("steward team plan proposal names an unknown Goal")
     # The registered route is still required, but a missing display must not
     # prevent the typed owner from recovering an exact canonical receipt.
-    project, state = resolve_todo_state_path(
+    project, state = _resolve("resolve_todo_state_path")(
         registry_path=registry_path, goal_id=goal_id, require_existing=False)
     request = {
         "goal_id": goal_id, "plan": dict(proposal),
         "actor_agent_id": agent_id,
-        "supported_action_kinds": sorted(TODO_ACTION_KIND_ADVANCEMENT_VALUES),
-        "observed_at": now_local(),
+        "supported_action_kinds": sorted(_resolve("TODO_ACTION_KIND_ADVANCEMENT_VALUES")),
+        "observed_at": _resolve("now_local")(),
         "expected_state_fingerprint": expected_state_fingerprint,
     }
 
@@ -156,21 +179,21 @@ def apply_team_plan(
         # Called under the registry and state locks, including on the legacy
         # path. A registry rebind while acquiring the guards must not redirect
         # the operation to an unguarded source or provider.
-        goal = find_registry_goal(load_registry(registry_path), goal_id)
+        goal = _resolve("find_registry_goal")(_resolve("load_registry")(registry_path), goal_id)
         if goal is None:
             raise ValueError("steward team plan proposal names an unknown Goal")
-        _, current_state = resolve_todo_state_path(
+        _, current_state = _resolve("resolve_todo_state_path")(
             registry_path=registry_path, goal_id=goal_id, require_existing=False)
-        if (effective_runtime_root(registry_path, None).resolve() != runtime.resolve()
+        if (_resolve("effective_runtime_root")(registry_path, None).resolve() != runtime.resolve()
                 or current_state.resolve() != state.resolve()):
             raise TeamPlanCommitError("team_plan_preview_stale", "team plan source binding changed after preview")
         request.update(
-            registered_agents=registered_agent_ids_for_goal(goal),
+            registered_agents=_resolve("registered_agent_ids_for_goal")(goal),
             intent_basis=steward_team_plan_intent_basis(
                 goal_id=goal_id, goal=goal, registry_path=registry_path, plan=proposal),
         )
 
-    identity = effect_runtime_result("work_items.team_plan.identity", request)
+    identity = _resolve("effect_runtime_result")("work_items.team_plan.identity", request)
     marker = f"<!-- loopx:team-plan:{identity['operation_id'].split(':')[1]} "
 
     def previous_receipt(original: str) -> dict[str, Any] | None:
@@ -182,27 +205,28 @@ def apply_team_plan(
         return json.loads(base64.b64decode(matches[0], validate=True)) if matches else None
 
     targets = (
-        shadow_maintenance_lock_target(runtime, goal_id),
-        legacy_coordination_todo_lock_path(runtime_root=runtime, goal_id=goal_id),
+        _resolve("shadow_maintenance_lock_target")(runtime, goal_id),
+        _resolve("legacy_coordination_todo_lock_path")(runtime_root=runtime, goal_id=goal_id),
         state, registry_path,
     )
+    file_lock = _resolve("exclusive_cross_runtime_file_lock")
     with ExitStack() as guards:
         for target in targets[:-1]:
-            guards.enter_context(exclusive_cross_runtime_file_lock(target, operation="team_plan_commit"))
+            guards.enter_context(file_lock(target, operation="team_plan_commit"))
         try:
             # Registry administration can hold R before T/S. Like promotion,
             # never wait for R while holding source locks in reverse order.
-            guards.enter_context(exclusive_cross_runtime_file_lock(
+            guards.enter_context(file_lock(
                 registry_path, operation="team_plan_commit", timeout_seconds=0))
-        except LockAcquireTimeoutError:
+        except _resolve("LockAcquireTimeoutError"):
             raise TeamPlanCommitError("team_plan_commit_failed",
                 "team plan registry is busy; retry the original confirmation") from None
         read_source_request()
         # Observe the selected provider under the transition/source locks:
         # provider loss never authorizes a fallback to historical source.
         try:
-            canonical = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal_id)
-        except CanonicalAuthorityRequired:
+            canonical = _resolve("read_canonical_todos_if_promoted")(runtime_root=runtime, goal_id=goal_id)
+        except _resolve("CanonicalAuthorityRequired"):
             # Only native unpromoted admission may defer to the retained
             # receipt reader. A selected-provider failure still propagates.
             canonical = None
@@ -221,11 +245,12 @@ def apply_team_plan(
         # An exact pre-cutoff receipt is read-only recovery, not fresh work.
         previous = previous_receipt(source_text) if source_text is not None else None
         if previous is not None:
-            return dict(effect_runtime_result("work_items.team_plan.plan", {
+            return dict(_resolve("effect_runtime_result")("work_items.team_plan.plan", {
                 **request, "previous_receipt": previous})["result"])
         if canonical is None:
-            require_canonical_authority(goal_id=goal_id, operation="team_plan")
-        response = effect_runtime_result("work_items.team_plan.commit", {
+            _resolve("require_canonical_authority")(goal_id=goal_id, operation="team_plan")
+        lock_witness = _resolve("cross_runtime_lock_witness")
+        response = _resolve("effect_runtime_result")("work_items.team_plan.commit", {
             **request, "runtime_root": str(runtime.resolve()),
             "expected_provider_revision": canonical["provider_revision"],
             "current_state_fingerprint": read_fingerprint() if read_fingerprint else None,
@@ -236,14 +261,14 @@ def apply_team_plan(
                 # The native owner checks receipts before source admission.
                 "state_sha256": hashlib.sha256(source_bytes).hexdigest() if source_text is not None else None,
             },
-            "locks": [cross_runtime_lock_witness(target) for target in targets],
+            "locks": [lock_witness(target) for target in targets],
         })
-    raise_canonical_write_failure(response, goal_id=goal_id, operation="team_plan")
+    _resolve("raise_canonical_write_failure")(response, goal_id=goal_id, operation="team_plan")
     if response.get("status") not in {"applied", "recovered", "replayed", "no_change"}:
         raise TeamPlanCommitError(str(response.get("reason_code") or "team_plan_commit_failed"),
             str(response.get("reason") or "team plan commit could not be verified"),
             read_fingerprint() if read_fingerprint else None)
-    projected = settle_canonical_todo_projection(dict(response), registry_path=registry_path,
+    projected = _resolve("settle_canonical_todo_projection")(dict(response), registry_path=registry_path,
         runtime_root=runtime, goal_id=goal_id, project=project, state_file=state)
     if projected.get("projection_delivery") == "pending":
         raise TeamPlanCommitError("team_plan_projection_pending", "Tasks committed; display readback is pending")

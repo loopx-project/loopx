@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MAX_QUEUED, type AgentInfo, type Api, type ModelOption, type SlashCommand, type Thread, type WorkMode } from '../api';
+import { ApiError, MAX_QUEUED, type AgentInfo, type Api, type ModelOption, type SlashCommand, type Thread, type WorkMode } from '../api';
 import { historyPage, peekCachedPage, prependHistory, refreshHistoryPage, mergeHistory, mergeHistoryPage, watchHistory } from '../history';
 import { createOptimisticTurn, maxEventSeq, mergeOptimisticEvents, useOptimisticTurns } from '../optimistic';
 import { useMinWidth } from '../hooks';
@@ -12,14 +12,15 @@ import { ConversationSkeleton } from './ConversationSkeleton';
 import { effortsForModel, imagesBlocked, imagesNote, ModelPicker, PermissionPicker, speedsForModel, UsageMeter } from './Pickers';
 import { ThreadView } from './ThreadView';
 import { useImageQuotes } from './NoteImageThumb';
-import { IconChevron, IconClose, IconExternal } from './icons';
+import { IconChevron, IconClose, IconExternal, IconSparkle } from './icons';
 import { t } from '../i18n';
 import { AgentPanelFrame } from './AgentPanelFrame';
 
 /** A conversation reader: overlay for the board, shared team panel beside the assistant. */
-export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClose, onOpen, onChange, side = false, noteSignal, onNoteConsumed, onNotesChange }: {
+export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClose, onOpen, onChange, onDiscuss, side = false, noteSignal, onNoteConsumed, onNotesChange }: {
   api: Api; initial: Thread | string; agents?: AgentInfo[]; side?: boolean; draftKey: string; returnFocus: HTMLElement | null;
   onClose: () => void; onOpen: () => void; onChange: (thread: Thread) => void;
+  onDiscuss?: (info: { threadId: string; title: string }) => void;
   noteSignal?: { draftKey: string; note: DraftNote & { nonce: number } } | null;
   onNoteConsumed?: (id: string) => void;
   onNotesChange?: (target: string, notes: DraftNote[]) => void;
@@ -231,7 +232,7 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
     } catch (e) { reportError(e); }
     finally { setModeBusy(false); }
   };
-  const sendTurn = async (text: string, images: { data: string; mimeType: string }[] = [], videos: PreparedVideo[] = [], references?: string[]) => {
+  const sendTurn = async (text: string, images: { data: string; mimeType: string }[] = [], videos: PreparedVideo[] = [], references?: string[], mode?: 'send' | 'queue' | 'steer') => {
     if (!thread) return;
     const optTurn = !running
       ? createOptimisticTurn({ threadId: thread.id, text, workMode: thread.workMode, images: images.map((img, i) => ({ id: `p-${i}`, ...img })), videos, afterSeq: maxEventSeq(events) })
@@ -251,7 +252,15 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
           late.turnId = result.turnId;
           optimistic.add(late);
         }
-      } else if (optTurn) optimistic.remove(optTurn.localId);
+      } else {
+        if (optTurn) optimistic.remove(optTurn.localId);
+        if ('queued' in result && mode === 'steer') {
+          await api.sendQueuedNow(thread.id, result.id).catch(err => {
+            if (err instanceof ApiError && err.status === 404) return;
+            throw err;
+          });
+        }
+      }
       await refresh();
     } catch (error) {
       if (optTurn) optimistic.remove(optTurn.localId);
@@ -298,6 +307,18 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
       {fullOverlay && <button ref={close} className="icon-btn" onClick={onClose} title={t('threadPeek.back')} aria-label={t('threadPeek.back')}><span className="coord-back"><IconChevron /></span></button>}
       <div className="agent-panel-heading"><strong title={title}>{title}</strong></div>
       {(running || thread?.status === 'error') && <span className="thread-peek-status" role="status">{t(thread?.status === 'error' ? 'status.error' : 'status.running')}</span>}
+      {onDiscuss && (
+        <button
+          type="button"
+          className="icon-btn"
+          data-testid="thread-peek-discuss"
+          onClick={() => onDiscuss({ threadId: id, title })}
+          title={t('sidebar.stewardNav.discuss')}
+          aria-label={t('sidebar.stewardNav.discuss')}
+        >
+          <IconSparkle size={16} />
+        </button>
+      )}
       <button disabled={!thread} className="icon-btn" onClick={onOpen} title={t('threadPeek.open')} aria-label={t('threadPeek.open')}><IconExternal /></button>
       {!fullOverlay && <button ref={close} className="icon-btn" onClick={onClose} title={t(side ? 'threadPeek.back' : 'common.close')} aria-label={t(side ? 'threadPeek.back' : 'common.close')}><IconClose /></button>}
     </header>
@@ -319,15 +340,16 @@ export function ThreadPeek({ api, initial, agents, draftKey, returnFocus, onClos
       placeholder={thread.workMode === 'plan' && !running ? t('composerMenu.planOn') : running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')}
       referenceSource={!api.demo ? { api, cwd: thread.cwd, threadId: thread.id, sourceId: thread.handover?.sourceId } : undefined}
       planMode={caps?.workModes?.includes('plan') ? { active: thread.workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
-      onSend={async (text, images, _mentions, videos = [], _onCreated, references = []) => {
-        await sendTurn(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos, references);
+      onSend={async (text, images, _mentions, videos = [], _onCreated, references = [], _identity, mode) => {
+        await sendTurn(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos, references, mode);
       }}
       onStop={() => void api.cancel(thread.id).then(result => { if (result.dropped.length) setRestore({ text: result.dropped.join('\n\n'), nonce: Date.now() }); void refresh(); }).catch(reportError)} onError={setError}
       header={null} left={composerLeft} right={composerRight} commands={commands} actions={[]} hiddenCommands={hiddenCommands} onAction={() => undefined}
       queued={thread.queued} modelQueue={thread.modelQueue ?? null}
       onRemoveQueued={id => void api.removeQueued(thread.id, id).then(refresh).catch(reportError)}
       onEditQueued={async id => { const taken = await api.removeQueued(thread.id, id); return { ...taken, videos: await restoreVideos(api, thread.id, taken.videos) }; }}
-      onSendQueuedNow={id => void api.sendQueuedNow(thread.id, id).then(refresh).catch(reportError)} />}
+      onSendQueuedNow={id => void api.sendQueuedNow(thread.id, id).then(refresh).catch(reportError)}
+      onReorderQueued={ids => api.reorderQueued(thread.id, ids).then(refresh).catch(e => { reportError(e); throw e; })} />}
     {thread && waiting[0] && <ActionSheet key={waiting[0].item.key} target={waiting[0]} index={1} total={waiting.length}
       roots={[thread.cwd, thread.cwdReal]}
       onAnswer={async (id, answer) => { await api.answerInput(id, answer); await refresh(); }}

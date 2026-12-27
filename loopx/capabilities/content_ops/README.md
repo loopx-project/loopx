@@ -323,3 +323,50 @@ user's provider, and another Agent's private corpus is not a shared seed store.
 No frontend/Lark configuration changes are introduced: these commands only
 read packaged public guidance and retain existing memory settings and gates.
 There are no new background imports, browser operations or external writes.
+
+### Queue Directory Inventory & Legacy Intake Normalization / 队列目录盘点与历史记录兼容归一化
+
+When a caller-owned queue directory mixes canonical `content_ops_item_v0` JSON
+files with ad-hoc intake JSON records (for example missing `schema_version` or
+carrying local draft paths/prompts), audit and normalize without mutating the
+original files in place:
+
+```bash
+# Read-only audit of canonical, legacy-compatible, and invalid JSON files:
+loopx content-ops queue-inventory --items-dir ./queue/items --format json
+
+# Preview merged queue projection in memory without modifying files on disk:
+loopx content-ops queue-inventory --items-dir ./queue/items --allow-legacy-compat --format json
+
+# Normalize one legacy intake file into mode-0600 canonical item + private sidecar:
+loopx content-ops item-normalize \
+  --input-json ./queue/items/legacy.json \
+  --output-item-json ./queue/normalized/legacy.json \
+  --sidecar-json ./queue/sidecars/legacy.private.json \
+  --format json
+```
+
+`item-normalize` preserves already-valid canonical tokens verbatim (such as
+distinct `source_refs` differing only in trailing `-._:` characters), encodes
+every entry of a legacy `channels` list into canonical `channel` without
+dropping trailing channels (rejecting duplicate/colliding channels or combined
+tokens over the 128-character canonical limit fail-closed), recovers complete
+unversioned lifecycle items (including terminal `skipped` / `superseded` and
+`approved` states) through the canonical lifecycle validator only after
+verifying that any accompanying `draft_markdown` or `draft_sha256` on the raw
+record agrees with `content_digest` (never rewriting an approved digest or
+inferring approval authority), restricts explicit legacy `status` values on
+fresh intake records to an explicit initial intake allowlist (rejecting
+unknown, non-ASCII, camelCase, or post-intake statuses and unverified delivery
+evidence fail-closed), rejects colliding normalized references and local
+filesystem paths fail-closed, separates document-path detection (including
+paths whose filenames contain spaces or non-ASCII characters) from safe ASCII
+`content_ref` stem extraction (falling back to `legacy-intake:<item_id>` when
+no safe ASCII stem exists while keeping inline prose strictly confined to the
+optional `0600` sidecar), binds `content_digest` strictly to explicit
+`content_digest` / `draft_sha256` or the exact UTF-8 bytes of inline
+`draft_markdown` without reading external file paths or synthesizing digests
+from metadata or `source_sha256`, retains unpromoted or transformed raw fields
+in the optional `0600` sidecar, unlinks any newly created partial output files
+on write interruption while refusing to overwrite pre-existing files, and never
+grants publication or external write authority.

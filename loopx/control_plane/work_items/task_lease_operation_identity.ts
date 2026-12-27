@@ -12,6 +12,7 @@ export interface TaskLeaseOperationIdentityInput {
   new_owner: string | null;
   new_idempotency_key: string | null;
   transfer_claim?: boolean;
+  expected_provider_revision?: string;
 }
 
 /** Preserve the legacy v0 digest encoding; changing it changes replay identity. */
@@ -44,5 +45,8 @@ export function taskLeaseOperationRequestDigest(request: TaskLeaseOperationIdent
     new_owner: request.new_owner, new_idempotency_key: request.new_idempotency_key,
     // Preserve all v0 identities; an explicit coupled transfer cannot replay
     // a lease-only operation (or be downgraded to one on retry).
-    ...(request.transfer_claim ? {transfer_claim: true} : {})});
+    ...(request.transfer_claim ? {transfer_claim: true} : {}),
+    // Bind reviewed transfers to the original review under the same operation ID.
+    ...(request.transfer_claim && request.expected_provider_revision !== undefined
+      ? {expected_provider_revision: request.expected_provider_revision} : {})});
 }

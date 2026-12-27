@@ -88,6 +88,39 @@ function prioritizeLinkedResults(results: JsonObject[], refs: Set<string>, fallb
   return [...counterexamples, ...linked.filter(row => !reserved.has(row)),
     ...fallbackResults.filter(row => !refs.has(String(row.node_id ?? "")))];
 }
+// A peer may push a reviewed finding off the shared first page during
+// writeback. Reconstruct only a prefix displaced by independent new work.
+// The receipt provides the cut. The decision supplies no sources or dates.
+function replayFirstPage(admitted: string, agent: string, findings: JsonObject[], results: JsonObject[],
+  nodes: Map<unknown, JsonObject>, edges: Map<unknown, JsonObject[]>, sources: Map<string, JsonObject>,
+  limit: number): JsonObject | undefined {
+  const cut = parseTodoTimestampMicros(admitted, true);
+  if (cut === null) return;
+  const added = new Set<unknown>();
+  for (const row of findings) {
+    const at = parseTodoTimestampMicros(String(row.last_updated_at), true);
+    if (at === null || at === cut) return;
+    if (at < cut) break;
+    const node = nodes.get(row.node_id);
+    const binding = row.work_binding as JsonObject | undefined;
+    if (!node || !binding || !row.agent_id || row.agent_id === agent || binding.agent_id !== row.agent_id ||
+        node.agent_id !== row.agent_id || node.first_recorded_at !== row.first_recorded_at ||
+        node.research_observation || node.status !== "open" || node.node_kind !== "question" ||
+        row.update_count !== 1 || node.update_count !== 1 || node.finding_count !== 1 ||
+        node.parent_id || edges.has(row.node_id) || row.supersedes || node.supersedes ||
+        row.status !== "confirmed" || row.measurements || row.measurement_error || row.work_yardstick ||
+        row.execution_observation) return;
+    added.add(row.node_id);
+  }
+  if (!added.size) return;
+  const refs = (items: JsonObject[], count: number, includeObservation: boolean) => items
+    .filter(row => !added.has(row.node_id)).slice(0, count)
+    .map(row => ({finding_id: row.finding_id, node_id: row.node_id, status: row.status,
+      ...(includeObservation && row.execution_observation ? {execution_observation: row.execution_observation} : {}),
+      ...findingDigest(row, sources)}));
+  return {writeback_results: refs(results, limit, true), recent_findings: refs(findings, 3, false), added_nodes: [...added]};
+}
+
 export function projectExploreTurnContext(params: JsonObject, yardstick?: YardstickProjection): JsonObject {
   const goal = requireNonEmptyString(params.goal_id, "goal_id");
   const agent = requireNonEmptyString(params.agent_id, "agent_id");
@@ -224,6 +257,19 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
     throw new EffectRuntimeRequestError("Continuation requires result_revision from the previous page");
   }
   const visibleResults = resultRows.slice(resultOffset, resultOffset + resultLimit);
+  // Both host openings keep the page and global recency but can defer the
+  // actual rows. Point only to an omitted counterexample already prioritized
+  // by the selected task. Planner fallback and other pages keep their scope.
+  const recentFindings = findings.slice(0, 3);
+  const replay = graph && !harnessConfigured && findingSources && typeof params.review_admitted_at === "string" &&
+    !params.review_pages && !todoId && !resultNode && !resultOffset
+    ? replayFirstPage(params.review_admitted_at, agent, findings, resultRows, nodeById, relationsByNode,
+      findingSources, resultLimit) : undefined;
+  const first = visibleResults[0];
+  const linkedRefutation = resultOffset === 0 && resultNode === null && first?.status === "refuted"
+    && typeof first.node_id === "string" && focusedRefs.has(first.node_id)
+    && typeof first.finding_id === "string" && !recentFindings.some(row => row.finding_id === first.finding_id)
+    ? {finding_id: first.finding_id, node_id: first.node_id} : undefined;
   // Write-time replay uses this same source snapshot and ordering. The caller
   // supplies only page coordinates, never the findings admitted by that page.
   const reviewPages = params.review_pages === undefined ? null : normalizeExploreResultPages(params.review_pages).flatMap(page => {
@@ -293,6 +339,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
     ok: true, goal_id: goal, agent_id: agent, graph_enabled: graph, harness_enabled: harness,
     ...(todoId === null ? {} : {todo_id: todoId}),
     ...(reviewPages ? {review_pages: reviewPages} : {}),
+    ...(replay ? {review_graph: replay} : {}),
     graph: graph ? {
       counts: projection.counts ?? {},
       ...(evaluation ? {
@@ -343,7 +390,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       } : {}),
       recent_nodes: nodes.slice(0, 3).map(row => compact(row, ["node_id", "title", "status", "blocked_reason"])),
       // The canonical evidence projection calls the finding's title `finding`.
-      recent_findings: findings.slice(0, 3).map(row => ({...compact({...row, title: row.finding}, ["finding_id", "node_id", "title", "status", "measurement_error"]),
+      recent_findings: recentFindings.map(row => ({...compact({...row, title: row.finding}, ["finding_id", "node_id", "title", "status", "measurement_error"]),
         ...findingDigest(row, findingSources)})),
       // Full scoped summaries; progressive reads can raise the page size.
       // These retain the observation AND applicability; clipping away conditions
@@ -357,6 +404,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
           ...findingDigest(row, findingSources)})),
       result_page: {
         total: resultRows.length, offset: resultOffset, limit: resultLimit,
+        ...(linkedRefutation ? {linked_refutation: linkedRefutation} : {}),
         ...(todoId === null ? {} : {todo_id: todoId}),
         remaining: remainingResults, revision: resultRevision,
         next_command: nextRead(remainingResults, visibleResults.length),
@@ -380,7 +428,8 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
         record_node_template: command("node", "--title", "<hypothesis or experiment>", "--status", "exploring"),
         record_finding_template: command("finding", "--node", "<node-id>", "--title", "<evidence-backed result>", "--status", "<tentative|confirmed|refuted>"),
       } : {}),
-      guidance: (todoId === null ? "" : "To cite this task-scoped page, retain todo_id with revision/offset/limit in explore_review.result_pages; keep the original Explore basis revision. Other tasks' evidence remains available. ") +
+      guidance: (linkedRefutation ? "Check the scope of the linked refutation in graph.writeback_results[0] before applying it to this task. " : "") +
+        (todoId === null ? "" : "To cite this task-scoped page, retain todo_id with revision/offset/limit in explore_review.result_pages; keep the original Explore basis revision. Other tasks' evidence remains available. ") +
         "Use result_page.next_command for omitted results or node_command_template for a question; --result-limit can expand each page up to 20. Use existing evidence before repeating a route." +
         (researchReady
           ? " Record meaningful hypotheses and supported or refuted results with stable node ids. Fill templates from actual evidence; do not create ceremonial nodes or infer findings from a score alone."

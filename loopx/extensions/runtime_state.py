@@ -15,11 +15,12 @@ from ..paths import select_default_runtime_root
 from .manifest import loopx_api_incompatibility
 from .readiness import (
     ResolvedRuntimeEntrypoint,
+    declared_ts_hook_factories,
     declared_view_validators,
     extension_runtime,
     resolve_runtime_entrypoint,
 )
-from .runtime_location import located_runtime
+from .runtime_location import located_runtime, runtime_search_roots
 
 EXTENSION_STATE_SCHEMA_VERSION = "loopx_extension_state_v0"
 EXTENSION_OPERATION_SCHEMA_VERSION = "loopx_extension_operation_v0"
@@ -310,10 +311,13 @@ def _verified_entrypoint(
         resolved_manifest = _coerce_runtime_mapping(raw_manifest)
     else:
         resolved_manifest = manifest
-    runtime = located_runtime(resolved_manifest, snapshot.get("entrypoint_path"))
+    entrypoint_location = snapshot.get("entrypoint_path")
+    runtime = located_runtime(resolved_manifest, entrypoint_location)
     identity = resolve_runtime_entrypoint(
         runtime,
         view_validators=declared_view_validators(resolved_manifest),
+        ts_hook_factories=declared_ts_hook_factories(resolved_manifest),
+        search_roots=runtime_search_roots(resolved_manifest, entrypoint_location),
     )
     if identity is None or identity.identity not in _verified_identities(
         entry, resolved_revision

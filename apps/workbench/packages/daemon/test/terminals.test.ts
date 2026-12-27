@@ -45,16 +45,18 @@ interface Frame {
 
 /** Reads an SSE stream until a frame matches, then cancels. Frames are the terminal's own events. */
 async function readStream(root: string, path: string, until: (f: Frame) => boolean, timeoutMs = 10_000): Promise<Frame[]> {
-  const res = await fetch(root + path, { headers: auth });
-  assert.equal(res.status, 200, `stream ${path} failed`);
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder();
-  const frames: Frame[] = [];
-  let buf = '';
+  const controller = new AbortController();
+  const res = await fetch(root + path, { headers: auth, signal: controller.signal });
   const deadline = Date.now() + timeoutMs;
+  const timeout = setTimeout(() => controller.abort(new Error('timed out in stream')), timeoutMs);
   try {
+    assert.equal(res.status, 200, `stream ${path} failed`);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    const frames: Frame[] = [];
+    let buf = '';
     while (Date.now() < deadline) {
-      const { value, done } = await Promise.race([reader.read(), new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timed out in stream')), deadline - Date.now()))]);
+      const { value, done } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
       let split: number;
@@ -71,7 +73,8 @@ async function readStream(root: string, path: string, until: (f: Frame) => boole
     }
     throw new Error('stream ended before the expected frame');
   } finally {
-    await reader.cancel().catch(() => undefined);
+    clearTimeout(timeout);
+    controller.abort();
   }
 }
 
@@ -123,7 +126,9 @@ test('terminals need the token; creation validates the directory', async () => {
   assert.equal((await create(join(workdir, 'missing'))).status, 400, 'does not exist');
   assert.equal((await api('/api/terminals', { method: 'POST', body: '{}' })).status, 400, 'no cwd');
 
-  assert.equal((await api(`/api/terminals/${made.body.id}/stream`)).status, 200);
+  const stream = await api(`/api/terminals/${made.body.id}/stream`);
+  await stream.body?.cancel();
+  assert.equal(stream.status, 200);
   assert.equal((await api('/api/terminals/nope/input', { method: 'POST', body: JSON.stringify({ data: 'x' }) })).status, 404);
   assert.equal((await api('/api/terminals/nope/stream')).status, 404);
   await api(`/api/terminals/${made.body.id}`, { method: 'DELETE' });

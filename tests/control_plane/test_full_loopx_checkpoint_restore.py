@@ -12,7 +12,7 @@ import time
 import pytest
 
 from benchmark.runtime import sforge_warm_start as warm
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.cli import main
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
@@ -27,9 +27,15 @@ def release_source_lease():
     return False
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "full-loopx-checkpoint-restore-runtime"):
+        yield
+
+
 @pytest.fixture
 def retained_point(tmp_path, monkeypatch, capsys, request, release_source_lease):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     workspace, runtime, registry = tmp_path / "workspace", tmp_path / "runtime", tmp_path / "control/registry.json"
     workspace.mkdir()
     registry.parent.mkdir()

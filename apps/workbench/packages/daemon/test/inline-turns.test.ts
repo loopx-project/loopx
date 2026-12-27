@@ -23,7 +23,7 @@ test('slots are not tokens and unknown, partial and zero usage stay distinct', (
 
 test('runs exclude foreign or ungoverned rows and merge matching receipts once, preserving chronology', () => {
   const past = { turn_id: 'one', generated_at: '2026-03-02T04:00:00Z', goal_id: 'g', todo_id: 'todo',
-    lifecycle_phase: 'verify', result_status: 'committed', run_id: 'run', evidence_summary: 'Accepted', tokens_used: 30 };
+    lifecycle_phase: 'verify', result_status: 'verified', run_id: 'run', evidence_summary: 'Accepted', tokens_used: 30 };
   const runs = [past, { ...past, run_id: 'earlier', turn_id: 'two', generated_at: '2026-03-02T10:00:00+08:00' },
     { ...past, turn_id: 'foreign', goal_id: 'other' }, { ...past, turn_id: undefined }];
   const auto = coreTurns({ id: 'g', latest_runs: runs }, {}, [
@@ -34,6 +34,74 @@ test('runs exclude foreign or ungoverned rows and merge matching receipts once, 
   assert.equal(turns[1].evidenceSummary, 'Accepted');
   assert.equal(turns[1].status, 'verified');
   assert.equal(turns[1].tokensUsed, 30);
+});
+
+function nativeResult(kind: string) {
+  const effect = 'effect';
+  const receipts = ['validation', 'durable_writeback', 'quota_spend'].map(step_kind =>
+    ({ step_kind, effect_id: effect, status: 'committed' }));
+  return {
+    schema_version: 'loopx_turn_execution_v0', ok: true, result_kind: kind, status: 'committed',
+    receipt: { schema_version: 'loopx_turn_receipt_validation_v0', ok: true, result_kind: kind,
+      status: 'committed', turn_key: 'key', settlement_effect_id: effect,
+      lineage: { goal_id: 'g', agent_id: 'writer', todo_id: kind === 'replan_required' ? '' : 'todo' } },
+    validation: { ok: true }, resume_turn_key: 'key', scheduler: { completed: true },
+    settlement_result: { ok: true, receipts }, effects: { state_written: true, quota_spent: true },
+    todo_completion: { todo_id: 'todo', continuation: 'active_goal' },
+  };
+}
+
+function projectResult(response: object, run?: object, status = 'completed') {
+  const session = { session_id: 'thread', managed_agent_id: 'writer', goal_id: 'g' };
+  const turn = { turn_id: 't', turn_instance_id: 'instance', origin: 'native_loopx',
+    created_at: '2026-03-02T04:00:00Z', status, response: { native_loopx: response } };
+  const latest_runs = run ? [{ turn_instance_id: 'instance', run_id: 'r', ...run }] : [];
+  const items = coreTurns({ id: 'g', latest_runs }, {}, [{ session, turns: [turn] }], []);
+  assert.equal(items.length, 1);
+  return items[0];
+}
+
+test('committed decisions retain their kind across overlapping run summaries', () => {
+  for (const kind of ['repair_required', 'replan_required']) {
+    const result = nativeResult(kind);
+    assert.equal(projectResult(result).status, kind);
+    for (const result_status of ['committed', 'passed', 'verified']) {
+      const item = projectResult(result, { result_status, tokens_used: 24 });
+      assert.equal(item.status, kind);
+      assert.equal(item.tokensUsed, 24);
+    }
+    assert.equal(projectResult(result, { result_status: 'failed' }).status, 'failed');
+    assert.equal(projectResult(result, undefined, 'cancelled').status, 'cancelled');
+  }
+  assert.equal(projectResult(nativeResult('wait'), { result_status: 'verified' }).status, 'idle');
+  assert.equal(projectResult(nativeResult('user_action_required')).status, 'needs_user');
+  assert.equal(projectResult(nativeResult('host_failure')).status, 'failed');
+});
+
+test('only matching validated work with durable settlement can be verified', () => {
+  const work = nativeResult('validated_progress');
+  const completion = nativeResult('validated_completion');
+  assert.equal(projectResult(work, { result_status: 'committed' }).status, 'verified');
+  assert.equal(projectResult(completion).status, 'verified');
+  assert.equal(projectResult(work, undefined, 'failed').status, 'failed');
+  const replay = { ...work, replayed: true, dry_run: false, quota_slot_spend_count: 1,
+    effects: { host_invoked: false, state_written: false, quota_spent: false } };
+  assert.equal(projectResult(replay).status, 'verified');
+  assert.equal(projectResult({}, { result_status: 'committed' }).status, 'idle');
+  for (const bad of [
+    { ...replay, quota_slot_spend_count: 0 }, { ...work, dry_run: true },
+    { status: 'committed' }, { ...work, ok: false }, { ...work, validation: { ok: false } },
+    { ...work, result_kind: 'unknown' }, { ...work, receipt: undefined },
+    { ...work, receipt: { ...work.receipt, ok: false } }, { ...work, resume_turn_key: 'different' },
+    { ...work, receipt: { ...work.receipt, result_kind: 'repair_required' } },
+    { ...work, receipt: { ...work.receipt, status: 'stopped' } },
+    { ...work, receipt: { ...work.receipt, lineage: { ...work.receipt.lineage, agent_id: 'other' } } },
+    { ...work, settlement_result: { ok: true, receipts: work.settlement_result.receipts.slice(0, 2) } },
+    { ...work, scheduler: { completed: false } }, { ...completion, todo_completion: undefined },
+  ]) {
+    assert.notEqual(projectResult(bad).status, 'verified');
+    assert.notEqual(projectResult(bad, { result_status: 'verified' }).status, 'verified');
+  }
 });
 
 test('local completed workbench tasks remain completed without a verification receipt', () => {
@@ -88,7 +156,7 @@ function interruptedProgress() {
   return { goal, session, request, answer, summary, terminal };
 }
 
-test('the current projection wins over a cached original terminal without granting verification', async () => {
+test('one history page pairs the current recovery with the original terminal without reconnecting', async () => {
   const { ManagedGoals } = await import('../src/adapters/loopx/managed-goals.js');
   const { goal, session, request, answer, summary, terminal } = interruptedProgress();
   const bindings = new LoopxBindings(join(tmpdir(), randomUUID(), 'threads.json'));
@@ -97,17 +165,15 @@ test('the current projection wins over a cached original terminal without granti
   reader.quota = async () => undefined;
   reader.sessions = async () => [session];
   const saved = globalThis.fetch;
-  let recovered = false, hasSummary = false, terminalReads = 0;
+  let recovered = false, hasSummary = false;
+  const original = { ...terminal, session_id: session.session_id };
+  let receipts: unknown = [original];
   globalThis.fetch = async input => {
     const path = new URL(String(input)).pathname;
     if (path === '/api/actions') return Response.json({});
-    if (path.endsWith('/events')) {
-      terminalReads++;
-      return new Response('data: ' + JSON.stringify({ kind: 'turn.completed', created_at: terminal.updated_at,
-        session_id: session.session_id, turn_id: 't', payload: { response: terminal.response } }));
-    }
+    assert.equal(new URL(String(input)).searchParams.get('turn_receipts'), '1');
     assert.equal(path, '/api/chat/sessions/thread');
-    return Response.json({ ok: true, session, messages: [request, { ...answer, progress_recovered: recovered },
+    return Response.json({ ok: true, session, terminal_turns: receipts, messages: [request, { ...answer, progress_recovered: recovered },
       ...(hasSummary ? [summary] : [])] });
   };
   const read = async () => (await reader.read('g', {} as never)).turns[0];
@@ -125,7 +191,18 @@ test('the current projection wins over a cached original terminal without granti
     assert.equal(current.progressRecovered, true);
     recovered = false;
     assert.equal((await read()).status, 'failed');
-    assert.equal(terminalReads, 1);
+    receipts = [];
+    const archived = await reader.read('g', {} as never);
+    assert.equal(archived.coverage.truncated, true);
+    assert.deepEqual(archived.turns, []);
+    receipts = undefined;
+    await assert.rejects(read, /Turn history unavailable/);
+    for (const other of [{ session_id: 'other' }, { status: 'running' }, { origin: 'web' }]) {
+      receipts = [{ ...original, ...other }];
+      await assert.rejects(read, /Unverified managed session/);
+    }
+    receipts = [original, original];
+    await assert.rejects(read, /Unverified managed session/);
   } finally {
     globalThis.fetch = saved;
   }

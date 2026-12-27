@@ -146,7 +146,7 @@ below remain binding.
     while [`attached-agent-conversations.tsx`](../../../deprecated/dashboard/src/features/personal-workspace/attached-agent-conversations.tsx)
     and [`goal-agent-work-page.tsx`](../../../deprecated/dashboard/src/features/personal-workspace/goal-agent-work-page.tsx)
     render bound attached and managed conversations inside one Goal view.
-  - [`chat_store.py`](../../../loopx/chat_store.py) owns the canonical
+  - [`chat/store.py`](../../../loopx/chat/store.py) owns the canonical
     `managed_runtime` and `attached_host` session modes.
 - **M0 L0 contract increment (introduced in this RFC slice):**
   - Adds [`session_quota_fabric_contract.ts`](../../../loopx/control_plane/collaboration/session_quota_fabric_contract.ts)
@@ -156,7 +156,7 @@ below remain binding.
     (`collaboration.session_fabric.project_ssh_host_catalog`,
     `collaboration.session_fabric.evaluate_governed_session_handover`) and
     converged in [`vocabulary_v0.json`](../../../loopx/semantics/vocabulary_v0.json)
-    (reusing canonical `CHAT_SESSION_MODES` owned by `loopx/chat_store.py`).
+    (reusing canonical `CHAT_SESSION_MODES` owned by `loopx/chat/store.py`).
   - Extends [`ssh_host_catalog.py`](../../../loopx/control_plane/status/ssh_host_catalog.py)
     (`project_ssh_host_catalog` / opt-in `observations`) and
     [`ssh-host-catalog.ts`](../../../deprecated/dashboard/src/data/ssh-host-catalog.ts)

@@ -307,8 +307,8 @@ export interface ProductLoopsDeps {
   probeRunner?: (loop: ProductLoopRecord, opts: ProbeOptions) => Promise<ProbeResult>;
   buildRunner?: (context: BuildRunnerContext) => Promise<BuildRunnerResult>;
   prCommandRunner?: SandboxCommandRunner;
-  /** Default timeout for an agent build turn. */
-  buildTimeoutMs?: number;
+  /** Optional timeout for an agent build turn; null/0/omitted disables timeout. */
+  buildTimeoutMs?: number | null;
 }
 
 export interface ProbeOperationResult extends ProductLoopRecord {
@@ -627,7 +627,7 @@ export class ProductLoopsService {
   private readonly probeRunner: (loop: ProductLoopRecord, opts: ProbeOptions) => Promise<ProbeResult>;
   private readonly buildRunner?: (context: BuildRunnerContext) => Promise<BuildRunnerResult>;
   private readonly prCommandRunner?: SandboxCommandRunner;
-  private readonly buildTimeoutMs: number;
+  private readonly buildTimeoutMs: number | null;
   private readonly acting = new Set<string>();
   private readonly ticking = new Set<string>();
   private timer?: NodeJS.Timeout;
@@ -644,7 +644,7 @@ export class ProductLoopsService {
     this.probeRunner = deps.probeRunner ?? ((loop, opts) => runProbeForTemplate(loop.template, loop.repoPath, opts));
     this.buildRunner = deps.buildRunner;
     this.prCommandRunner = deps.prCommandRunner;
-    this.buildTimeoutMs = deps.buildTimeoutMs ?? 20 * 60_000;
+    this.buildTimeoutMs = deps.buildTimeoutMs && deps.buildTimeoutMs > 0 ? deps.buildTimeoutMs : null;
     if (!this.store) mkdirSync(this.dataDir, { recursive: true });
   }
 
@@ -1419,13 +1419,16 @@ export class ProductLoopsService {
     let turnId: string | null = null;
     let unsubscribe: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        void manager.cancelTurn(thread.id).catch(() => undefined);
-        reject(new Error(`Agent build exceeded ${Math.round(this.buildTimeoutMs / 60_000)} minutes`));
-      }, this.buildTimeoutMs);
-      timer.unref?.();
-    });
+    const timeoutBudgetMs = this.buildTimeoutMs;
+    const timedOut = timeoutBudgetMs !== null
+      ? new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void manager.cancelTurn(thread.id).catch(() => undefined);
+            reject(new Error(`Agent build exceeded ${Math.round(timeoutBudgetMs / 60_000)} minutes`));
+          }, timeoutBudgetMs);
+          timer.unref?.();
+        })
+      : null;
     const ended = new Promise<StoredEvent>((resolve, reject) => {
       unsubscribe = manager.subscribe(event => {
         if (event.threadId !== thread.id || !event.turnId) return;
@@ -1439,7 +1442,7 @@ export class ProductLoopsService {
     try {
       const started = await manager.startTurn(thread.id, { text: context.prompt, scheduled: true, proactive: true });
       if ('turnId' in started && started.turnId) turnId = started.turnId;
-      const event = await Promise.race([ended, timedOut]);
+      const event = timedOut ? await Promise.race([ended, timedOut]) : await ended;
       const events = this.store?.listEvents(thread.id, 0, -1) ?? [];
       const answer = turnId ? turnAnswer(events, turnId).trim() : '';
       const testReport = answer.match(/(?:^|\n)## (?:Test Results|测试结果)\s*\n([\s\S]*?)(?=\n## |$)/i)?.[1]?.trim() || '';
@@ -1466,7 +1469,7 @@ export class ProductLoopsService {
     try {
       const { stdout, stderr } = await execFileAsync(cmd, args, {
         cwd: root,
-        timeout: 15 * 60_000,
+        timeout: 0,
         maxBuffer: 16 * 1024 * 1024,
         env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
       });

@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ...chat_action_store import (
+from ...control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ActionConflictError,
@@ -23,16 +23,15 @@ from ...extensions.runtime import (
     resolve_extension_binding,
 )
 from .card_callback import (
-    callback_card_content_matches,
     callback_timestamp,
     operator_membership_verified,
     patch_result_card,
-    read_callback_card_content,
     update_callback_card,
+    verify_callback_card,
 )
 from ...control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .goal_channel_contracts import operation_packet
-from .goal_channel_delivery_contract import (
+from .ts_bridge import (
     goal_channel_binding_digest,
     goal_channel_delivery_route,
 )
@@ -740,10 +739,6 @@ def _callback_timestamp(value: object) -> str:
     return callback_timestamp(value, subject="operation")
 
 
-_callback_card_content_matches = callback_card_content_matches
-_read_callback_card_content = read_callback_card_content
-
-
 def _callback_replays_confirmation(
     *,
     confirmation: object,
@@ -1106,19 +1101,18 @@ def handle_goal_channel_operation_callback(
         )
         if _digest(expected_card) != delivery.get("card_digest"):
             raise ActionConflictError("recorded operation card digest drifted")
-        card_content = event.get("card_content")
-        if card_content is None or card_content == "":
-            card_content = _read_callback_card_content(
-                runner=runner,
-                cli_bin=cli_bin,
-                profile=profile,
-                message_id=str(event["message_id"]),
-                chat_id=chat_id,
-                app_id=profile_app_id,
-            )
-        if card_content is None or card_content == "":
+        matches = verify_callback_card(
+            expected=expected_card, card_content=event.get("card_content"),
+            runner=runner,
+            cli_bin=cli_bin,
+            profile=profile,
+            message_id=str(event["message_id"]),
+            chat_id=chat_id,
+            app_id=profile_app_id,
+        )
+        if matches is None:
             raise ValueError("operation callback card content is unavailable")
-        if not _callback_card_content_matches(card_content, expected_card):
+        if matches is not True:
             raise ActionConflictError("operation callback card content drifted")
     if not _operator_membership_verified(
         runner=runner,

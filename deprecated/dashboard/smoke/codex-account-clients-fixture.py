@@ -14,7 +14,7 @@ repo = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(repo))
 sys.path.insert(0, str(repo / "packages/loopx-codex-provider-routing/src"))
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.presentation.codex_accounts_api import CodexAccountService
 
 

@@ -5,14 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx.chat_agent import CodexChatAgentError, CodexChatAgentSession
+from loopx.chat.agent import CodexChatAgentError, CodexChatAgentSession
 from loopx.chat.codex_goal import (
     CodexGoalDriver,
     parse_native_goal_command,
     validate_goal_chat,
 )
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.store import ChatSessionStore
 
 
 class Host:

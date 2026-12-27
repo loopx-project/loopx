@@ -11,7 +11,7 @@ from test_lark_private_feedback import active
 from test_native_steward_private import steward  # noqa: F401
 
 from loopx.chat.codex_goal import CodexGoalDriver
-from loopx.chat_store import _atomic_write_json, _read_json
+from loopx.chat.store import _atomic_write_json, _read_json
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations, PROGRESS_EDIT_BUDGET
 from loopx.extensions.lark.private_progress import ANSWER_WINDOW, project_progress
 from loopx.extensions.lark.conversation_identity import observe_lark_conversation_identity
@@ -623,6 +623,36 @@ def test_continuation_recovers_exact_draft_without_resend_or_rerun(ordinary, int
         assert len(provider.writes) == 2
         requests = [json.loads(line) for line in ordinary[4].read_text().splitlines()]
         assert sum(r["method"] == "turn/start" for r in requests) == 1
+
+
+@pytest.mark.parametrize("drift", [
+    {"deleted": True}, {"chat_id": "oc_other"}, {"parent_id": "om_other"}, {"sender": {"sender_type": "user"}},
+])
+def test_terminal_edit_requires_fresh_delivery_evidence(ordinary, drift):  # noqa: F811
+    store, runtime, provider, transport, row = start(ordinary)
+    with closing(runtime):
+        sid, tid = row["session_id"], row["turn_id"]
+        runtime.adapters[sid].steer_turn("finish", store.load_turn(sid, tid)["upstream_turn_id"])
+        runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
+        path = transport.root / f"{row['request_ref']}.json"
+        applied = {}
+
+        def changed_receipt(args, cwd=None, timeout=None):
+            result = provider(args, cwd, timeout)
+            if "+messages-edit" in args and "--dry-run" not in args:
+                ref = args[args.index("--message-id") + 1]
+                applied[ref] = dict(provider.messages[ref])
+                provider.messages[ref].update(drift)
+            return result
+
+        transport.runner = changed_receipt
+        assert transport.reconcile() == 0
+        assert not _read_json(path)["deliveries"]["terminal"].get("verified")
+        assert len(provider.writes) == len(provider.edits) == 1
+        provider.messages.update(applied)
+        assert transport.reconcile() == 1
+        assert _read_json(path)["deliveries"]["terminal"]["verified"]
+        assert len(provider.writes) == len(provider.edits) == 1
 
 
 @pytest.mark.parametrize("code,unavailable,applied", [(230072, False, False), (230020, False, False),

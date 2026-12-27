@@ -14,8 +14,8 @@ from loopx.capabilities.machine_configuration.store import configure_machine_con
 from loopx.capabilities.native_chat.machine_defaults import CODEX_CHAT_DEFAULTS_SCHEMA_VERSION
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat import apply_todo_review_preview, build_todo_review_preview
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 from tests.control_plane.canonical_authority_fixture import (

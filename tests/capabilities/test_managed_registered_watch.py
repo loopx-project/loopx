@@ -13,8 +13,8 @@ from loopx.agent_registry import load_goal_from_registry
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_watch
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 from tests.test_native_steward_managed_mode import original, storage
 from tests.test_native_steward_private import steward, finish  # noqa: F401
@@ -78,6 +78,7 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
             print_payload({
                 "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
                 "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation",
+                "resume_turn_key": "sha256:" + "9" * 64, "journal_ref": "turn:" + "9" * 16,
                 "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
                             "scheduler_acknowledged": False},
             })

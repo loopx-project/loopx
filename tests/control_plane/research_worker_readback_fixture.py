@@ -81,7 +81,7 @@ def serve(root: Path, mode: str) -> None:
             os.environ.pop(variable, None)
         import external_scheduler_worker as worker
         from managed_effect_runtime_fixture import stop_disposable_effect_runtimes
-        from loopx.chat_server import ChatHTTPServer, default_chat_assets_dir, serve_chat
+        from loopx.chat.server import ChatHTTPServer, default_chat_assets_dir, serve_chat
         from loopx.control_plane.quota.host_poll_receipts import receipt_path_for_goal
         from loopx.global_registry import sync_project_registry_to_global
 
@@ -134,7 +134,7 @@ def serve(root: Path, mode: str) -> None:
                     file=output, flush=True)
                 return super().serve_forever(poll_interval)
 
-        cleanup.enter_context(patch("loopx.chat_server.ChatHTTPServer", ObservableChatServer))
+        cleanup.enter_context(patch("loopx.chat.server.ChatHTTPServer", ObservableChatServer))
 
         def terminate(*_):
             raise SystemExit(0)

@@ -21,11 +21,20 @@ import { commandExists } from '../util.js';
 import { sanitizeSessionTitle } from '../session-title.js';
 import { titlePlan } from './plans.js';
 import { CODEX_ICON } from './icons.js';
-import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
+import { codexCandidateHomes, configDirectory, findSessionFile, quoteArg, type SessionFileLookup } from './session-location.js';
 import { codexSystemPromptMeta, scanJsonl } from './system-prompt.js';
 import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mcp-format.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
-import { CodexLiveSubagentStore, mergeObservedCodexSubagents, observeCodexSubagentsFromDisk, projectCodexCollabEnd, projectCodexCollabStart } from './codex-subagents.js';
+import {
+  CodexLiveSubagentStore,
+  findCodexSubagentFromDisk,
+  locateCodexRolloutFile,
+  mergeObservedCodexSubagents,
+  observeCodexSubagentsFromDisk,
+  projectCodexCollabEnd,
+  projectCodexCollabStart,
+  readCodexSubagentHistory,
+} from './codex-subagents.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -42,6 +51,7 @@ import type {
   SkillDir,
   SlashCommand,
   StartOptions,
+  SubagentHistory,
   SystemPrompt,
   TurnHooks,
   TurnInput,
@@ -387,128 +397,6 @@ export function turnsFromCodexHistory(turns: any[]): HistoryTurn[] {
     if (current.text || current.events.length) out.push(current);
   }
   return out;
-}
-
-export async function readCodexRolloutHistory(sessionPath: string, expectedSessionId: string): Promise<HistoryTurn[] | null> {
-  const turns: HistoryTurn[] = [];
-  let current: HistoryTurn | null = null;
-  let lastAssistantText = '';
-  let lastReasoningText = '';
-  let wrongSession = false;
-  const pendingTools = new Map<string, { title: string; kind: 'command' | 'read' | 'edit' | 'search' | 'other'; tool: string }>();
-  const ensureTurn = (userText?: string): HistoryTurn => {
-    if (userText !== undefined) {
-      const clean = userText.trim();
-      if (current && current.text.trim() === clean && current.events.length === 0) return current;
-      current = { text: userText, images: [], events: [] };
-      lastAssistantText = '';
-      lastReasoningText = '';
-      turns.push(current);
-      return current;
-    }
-    if (!current) {
-      current = { text: '', images: [], events: [] };
-      lastAssistantText = '';
-      lastReasoningText = '';
-      turns.push(current);
-    }
-    return current;
-  };
-  const ok = await scanJsonl(sessionPath, (line) => {
-    if (wrongSession) return;
-    let record: any;
-    try { record = JSON.parse(line); } catch { return; }
-    if (!record || typeof record !== 'object') return;
-    const payload = record.payload && typeof record.payload === 'object' ? record.payload : {};
-    if (record.type === 'session_meta') {
-      if (typeof payload.id === 'string' && payload.id && payload.id !== expectedSessionId) wrongSession = true;
-      return;
-    }
-    if (record.type === 'event_msg') {
-      if (payload.type === 'user_message' && typeof payload.message === 'string') {
-        ensureTurn(payload.message);
-      } else if (payload.type === 'agent_reasoning' && typeof payload.text === 'string' && payload.text.trim()) {
-        if (payload.text.trim() !== lastReasoningText) {
-          lastReasoningText = payload.text.trim();
-          ensureTurn().events.push({ type: 'reasoning.delta', data: { text: payload.text } });
-        }
-      } else if (payload.type === 'agent_message' && typeof payload.message === 'string' && payload.message) {
-        if (payload.message !== lastAssistantText) {
-          lastAssistantText = payload.message;
-          ensureTurn().events.push({ type: 'message.delta', data: { text: payload.message } });
-        }
-      }
-      return;
-    }
-    if (record.type === 'response_item') {
-      if (payload.type === 'message' && Array.isArray(payload.content)) {
-        const text = payload.content
-          .map((part: any) => (typeof part?.text === 'string' ? part.text : ''))
-          .join('');
-        if (!text) return;
-        if (payload.role === 'user') {
-          if (/^<environment_context>|^#\s*AGENTS\.md\b/i.test(text.trim())) return;
-          ensureTurn(text);
-        } else if (payload.role === 'assistant' && text !== lastAssistantText) {
-          lastAssistantText = text;
-          ensureTurn().events.push({ type: 'message.delta', data: { text } });
-        }
-        return;
-      }
-      if (payload.type === 'reasoning') {
-        const text = [...(Array.isArray(payload.summary) ? payload.summary : []), ...(Array.isArray(payload.content) ? payload.content : [])]
-          .map((part: any) => (typeof part?.text === 'string' ? part.text : ''))
-          .join('')
-          .trim();
-        if (text && text !== lastReasoningText) {
-          lastReasoningText = text;
-          ensureTurn().events.push({ type: 'reasoning.delta', data: { text } });
-        }
-        return;
-      }
-      if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
-        const id = String(payload.call_id ?? payload.callId ?? payload.id ?? `call-${pendingTools.size + 1}`);
-        const tool = typeof payload.name === 'string' && payload.name ? payload.name : 'tool';
-        let parsedArgs: Record<string, unknown> = {};
-        if (typeof payload.arguments === 'string') {
-          try {
-            const raw = JSON.parse(payload.arguments);
-            if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsedArgs = raw;
-          } catch { /* ignore */ }
-        } else if (payload.input && typeof payload.input === 'object' && !Array.isArray(payload.input)) {
-          parsedArgs = payload.input;
-        }
-        const cmd = typeof parsedArgs.cmd === 'string' ? parsedArgs.cmd : typeof parsedArgs.command === 'string' ? parsedArgs.command : '';
-        const kind = tool === 'exec_command' || tool === 'shell' || cmd ? 'command' : 'other';
-        const title = cmd ? cmd.split('\n')[0]!.slice(0, 120) : tool;
-        pendingTools.set(id, { title, kind, tool });
-        ensureTurn().events.push({
-          type: 'tool.start',
-          data: { id, title, kind, tool, status: 'in_progress', input: parsedArgs, content: [] },
-        });
-        return;
-      }
-      if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
-        const id = String(payload.call_id ?? payload.callId ?? '');
-        const prior = pendingTools.get(id);
-        if (prior) pendingTools.delete(id);
-        const output = typeof payload.output === 'string' ? payload.output : typeof payload.content === 'string' ? payload.content : '';
-        ensureTurn().events.push({
-          type: 'tool.end',
-          data: {
-            id: id || 'call',
-            title: prior?.title ?? 'tool',
-            kind: prior?.kind ?? 'other',
-            tool: prior?.tool ?? 'tool',
-            status: payload.status === 'failed' ? 'failed' : 'completed',
-            ...(output ? { output } : {}),
-          },
-        });
-      }
-    }
-  });
-  if (!ok || wrongSession) return null;
-  return turns.filter((turn) => Boolean(turn.text.trim() || turn.events.length));
 }
 
 /**
@@ -1380,22 +1268,77 @@ export class CodexAppServerAdapter implements AgentAdapter {
   }
 
   async sessionLocation(agentSessionId: string | null, cwd: string) {
-    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    const primary = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
     const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
-    const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 3, matches)
-      ?? await findSessionFile(join(configDir, 'archived_sessions'), agentSessionId, 3, matches);
-    return { configDir, sessionPath, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
+    if (agentSessionId) {
+      for (const configDir of await codexCandidateHomes(this.env, cwd)) {
+        const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 3, matches)
+          ?? await findSessionFile(join(configDir, 'archived_sessions'), agentSessionId, 3, matches);
+        if (sessionPath) {
+          return { configDir, sessionPath, resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` };
+        }
+      }
+    }
+    return { configDir: primary, sessionPath: null, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(primary)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
+  }
+
+  private async locateRolloutAcrossHomes(agentSessionId: string, cwd: string): Promise<{ configDir: string; located: SessionFileLookup }> {
+    const homes = await codexCandidateHomes(this.env, cwd);
+    let truncated = false;
+    let rejectedSymlink = false;
+    for (const configDir of homes) {
+      const located = await locateCodexRolloutFile(configDir, agentSessionId);
+      if (located.path) return { configDir, located };
+      truncated = truncated || located.truncated;
+      rejectedSymlink = rejectedSymlink || located.rejectedSymlink;
+    }
+    return {
+      configDir: homes[0] ?? configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd),
+      located: { path: null, truncated, rejectedSymlink },
+    };
   }
 
   async observeSubagents(agentSessionId: string, cwd: string): Promise<SubagentObservation> {
-    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    const { configDir, located } = await this.locateRolloutAcrossHomes(agentSessionId, cwd);
     const [diskRows, liveRows] = await Promise.all([
-      observeCodexSubagentsFromDisk(configDir, agentSessionId),
+      observeCodexSubagentsFromDisk(configDir, agentSessionId, located),
       this.liveSubagents.snapshot(agentSessionId),
     ]);
     // Live rows still identify those children during rotation. They cannot
     // settle any child last observed only in the unavailable disk snapshot.
     return { rows: mergeObservedCodexSubagents(diskRows ?? [], liveRows), complete: diskRows !== null };
+  }
+
+  async findSubagent(agentSessionId: string, cwd: string, conversationId: string) {
+    const { configDir, located } = await this.locateRolloutAcrossHomes(agentSessionId, cwd);
+    const [diskRow, liveRows] = await Promise.all([
+      findCodexSubagentFromDisk(configDir, agentSessionId, conversationId, located),
+      this.liveSubagents.snapshot(agentSessionId),
+    ]);
+    const liveRow = liveRows.find(row => row.conversationId === conversationId) ?? null;
+    if (diskRow && liveRow) return mergeObservedCodexSubagents([diskRow], [liveRow])[0] ?? diskRow;
+    return liveRow ?? diskRow;
+  }
+
+  async readSubagentHistory(
+    conversationId: string,
+    cwd: string,
+    opts?: { threadId?: string; maxEvents?: number; running?: boolean; parentSessionId?: string },
+  ) {
+    if (opts?.parentSessionId) {
+      const { configDir, located } = await this.locateRolloutAcrossHomes(opts.parentSessionId, cwd);
+      if (located.path) {
+        return readCodexSubagentHistory(configDir, conversationId, opts);
+      }
+    }
+    const homes = await codexCandidateHomes(this.env, cwd);
+    let last: SubagentHistory = { events: [], truncated: false, unavailable: 'transcript_not_found' };
+    for (const configDir of homes) {
+      const result = await readCodexSubagentHistory(configDir, conversationId, opts);
+      if (result.unavailable !== 'transcript_not_found') return result;
+      last = result;
+    }
+    return last;
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */
@@ -1519,21 +1462,6 @@ export class CodexAppServerAdapter implements AgentAdapter {
       }
       return turnsFromCodexHistory(turns);
     });
-  }
-
-  async loadSubagentHistory(agentSessionId: string, cwd: string): Promise<HistoryTurn[]> {
-    const { sessionPath } = await this.sessionLocation(agentSessionId, cwd);
-    if (sessionPath) {
-      const diskTurns = await readCodexRolloutHistory(sessionPath, agentSessionId);
-      if (diskTurns !== null) return diskTurns;
-    }
-    if (!(await this.available())) return [];
-    try {
-      return await this.loadHistory(agentSessionId);
-    } catch (err) {
-      if (err instanceof RpcError && (err.code === -32602 || err.code === -32002)) return [];
-      throw err;
-    }
   }
 
   async forkSession(agentSessionId: string, _cwd?: string, forkRef?: string, intoCwd?: string): Promise<string> {

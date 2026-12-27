@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from ...file_lock import exclusive_cross_runtime_file_lock
 from ..projects.registration_state import (
+    registration_goal_matches,
     registration_state_matches,
     render_registration_state,
 )
@@ -70,6 +71,17 @@ def _registration_digest(request: FreshSourceSessionRegistration) -> str:
             "runtime_root": str(request.runtime_root),
         }
     )
+
+
+def _replay_digest(request: FreshSourceSessionRegistration, digest: str, recorded: object) -> str:
+    """Match the old writer's full digest without restoring its retired field."""
+    if digest == recorded:
+        return digest
+    goal = request.goal_record
+    coordination = {**goal["coordination"], "requires_parent_approval": ["write", "publish", "production-action"]}
+    legacy = replace(request, goal_record={**goal, "coordination": coordination})
+    legacy_digest = _registration_digest(legacy)
+    return legacy_digest if legacy_digest == recorded else digest
 
 
 def _journal_path(
@@ -245,11 +257,9 @@ def _registration_result(
     }
 
 
-def _matching_creation_receipt(
+def _creation_receipt_for_operation(
     registry: dict[str, Any],
     request: FreshSourceSessionRegistration,
-    *,
-    request_digest: str,
 ) -> dict[str, Any] | None:
     receipts = registry.get("lifetime_receipts")
     if not isinstance(receipts, list):
@@ -268,7 +278,6 @@ def _matching_creation_receipt(
     goal_ref = receipt.get("goal_ref")
     if (
         receipt.get("schema_version") != _CREATION_RECEIPT_SCHEMA
-        or receipt.get("request_digest") != request_digest
         or not isinstance(receipt.get("created_at"), str)
         or not isinstance(goal_ref, dict)
         or goal_ref.get("goal_id") != request.goal_id
@@ -311,7 +320,7 @@ def register_fresh_source_session_project(
                                           operation="source_session_goal_lifetime"):
         registry = load_project_registry(request.registry_path)
         current_ref, goal = current_goal_ref(registry, goal_id=request.goal_id)
-        if current_ref != result["goal_ref"] or goal != result["goal"]:
+        if current_ref != result["goal_ref"] or not registration_goal_matches(goal, result["goal"]):
             raise ValueError("Source Goal changed before authority initialization; inspect its current lifetime")
         try:
             result["storage_initialization"] = initialize_goal_storage_target(
@@ -344,6 +353,9 @@ def _register_fresh_source_session_project(
     ):
         journal = _read_journal(journal_path)
         if journal is not None:
+            request_digest = _replay_digest(
+                request, request_digest, journal["request_digest"]
+            )
             _require_matching_journal(
                 journal,
                 request,
@@ -381,12 +393,13 @@ def _register_fresh_source_session_project(
             },
         ) as transaction:
             registry = transaction.payload_copy()
-            existing_receipt = _matching_creation_receipt(
-                registry,
-                request,
-                request_digest=request_digest,
-            )
+            existing_receipt = _creation_receipt_for_operation(registry, request)
             if existing_receipt is not None:
+                recorded = existing_receipt.get("request_digest")
+                if journal is None:
+                    request_digest = _replay_digest(request, request_digest, recorded)
+                if recorded != request_digest:
+                    raise ValueError("source-session operation_id conflicts with its receipt")
                 goal_ref = existing_receipt["goal_ref"]
                 if journal is None:
                     journal = {

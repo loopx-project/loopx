@@ -150,6 +150,14 @@ def read_turn_observation_text(path: Path) -> str:
         return source.read()
 
 
+MAX_HOST_RESULT_CORRECTIONS = 3
+RESULT_KIND_GUIDANCE = "Set the top-level JSON field 'result_kind' (not 'status') to a supported result_kind value."
+
+
+class InvalidCorrectionFormat(ValueError):
+    """A malformed correction with a static diagnosis, never the raw reply."""
+
+
 @dataclass(frozen=True)
 class LocalChatHostRunner:
     """An in-process managed chat whose native client can read local capture files."""

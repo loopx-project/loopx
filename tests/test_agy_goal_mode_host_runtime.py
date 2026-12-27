@@ -332,7 +332,7 @@ def test_heartbeat_tick_respects_quota_gate_missing_timestamp_and_toctou(
 def test_heartbeat_tick_send_failure_keeps_cooldown_lock_and_returns_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     last_turn = 1_764_100_000.0
     monkeypatch.setattr(time, "time", lambda: last_turn + 3000.0)

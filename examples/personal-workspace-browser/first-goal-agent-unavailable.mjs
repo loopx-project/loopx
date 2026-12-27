@@ -5,7 +5,7 @@ import { chmod, mkdtemp, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonScript, testPythonCommand } from "../../scripts/test-python.mjs";
 import { waitForHttp } from "../dashboard-browser-smoke-support.mjs";
 import { outputDir, packaged, repoRoot } from "./fixture.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
@@ -36,8 +36,8 @@ function emptyWorkspace(fixture) {
 
 async function realUnavailableAgent({ browser, collectCoverage, url }) {
   const root = await mkdtemp(join(tmpdir(), "loopx-first-goal-no-agent-"));
-  const python = resolveTestPython({ repoRoot });
-  const child = spawn(python, ["-u", resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"), root, "--no-agent"], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot }, stdio: ["ignore", "pipe", "pipe"] });
+  const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"), [root, "--no-agent"], { repoRoot });
+  const child = spawn(plan.command, plan.args, { cwd: repoRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
   const closed = once(child, "close");
   const lines = createInterface({ input: child.stdout });
   let diagnostics = "", session;
@@ -116,8 +116,8 @@ async function realUnavailableAgent({ browser, collectCoverage, url }) {
 
 async function realRemoteMapping({ browser, collectCoverage, url, locale }) {
   const root = await mkdtemp(join(tmpdir(), "loopx-first-goal-mapping-"));
-  const python = resolveTestPython({ repoRoot });
-  const child = spawn(python, ["-u", resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"), root, "--no-agent"], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot }, stdio: ["ignore", "pipe", "pipe"] });
+  const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"), [root, "--no-agent"], { repoRoot });
+  const child = spawn(plan.command, plan.args, { cwd: repoRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
   const closed = once(child, "close"), lines = createInterface({ input: child.stdout });
   let diagnostics = "", session;
   child.stderr.on("data", chunk => diagnostics = (diagnostics + chunk).slice(-4000));
@@ -128,7 +128,7 @@ async function realRemoteMapping({ browser, collectCoverage, url, locale }) {
     const binary = join(ready.bins, "remote-fixture");
     const marker = join(root, "remote-was-executed");
     await writeFile(binary, `#!/bin/sh\necho unexpected > "${marker}"\nexit 0\n`); await chmod(binary, 0o755);
-    const register = mapped => execFileSync(python, ["-c", `
+    const registration = testPythonCommand(`
 import json, sys
 from pathlib import Path
 from loopx.chat.endpoints import AgentEndpointRegistry
@@ -136,7 +136,8 @@ runtime, binary, project, mapped = sys.argv[1:]
 endpoint = {"agent_id":"remote-first", "display_name":"Remote fixture", "command":[binary], "location":"remote"}
 if mapped == "yes": endpoint["workspace_mapping"] = [{"local_root":project,"agent_root":"/synthetic/workspace"}]
 AgentEndpointRegistry(Path(runtime)/"chat").upsert(endpoint)
-`, ready.runtime, binary, ready.project, mapped ? "yes" : "no"], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot } });
+`, { repoRoot });
+    const register = mapped => execFileSync(registration.command, [...registration.args, ready.runtime, binary, ready.project, mapped ? "yes" : "no"], { cwd: repoRoot, env: process.env });
     register(false);
     const catalog = await (await fetch(`${backend}/api/chat/capabilities`)).json();
     const agent = catalog.adapters.find(row => row.agent_id === "remote-first");

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildSeenMarker, compareSeenMarker, readSeenMarker, seenMarkerIdLimit, seenMarkerStorage, seenMarkerStorageKey, writeSeenMarker } from '../src/loopx/since-you-looked.js';
+import { buildSeenMarker, compareSeenMarker, goalSeenInput, readSeenMarker, seenMarkerIdLimit, seenMarkerStorage, seenMarkerStorageKey, writeSeenMarker } from '../src/loopx/since-you-looked.js';
 
 const input = (overrides = {}) => ({ observedAt: "2026-10-15T08:00:00Z", counts: { open: 5, blocked: 1, done: 20, decisions: 1 }, decisionIds: ["d1"], doneTodoIds: ["a", "b"], blockedTodoIds: ["x"], resultIds: ["r1"], ...overrides });
 
@@ -111,4 +111,29 @@ test("with no done total a capped done history proves nothing; within the cap th
   const within = buildSeenMarker(input({ doneTodoIds: ["a", "b"], counts: { open: 5, blocked: 0, done: null, decisions: 1 } }));
   assert.equal(compareSeenMarker(within, input({ doneTodoIds: ["a", "b", "c"], counts: { open: 5, blocked: 0, done: null, decisions: 1 } })).newlyDone, 1, "a complete history still counts a real completion");
   assert.equal(compareSeenMarker(marker, input({ doneTodoIds: [...ids, "done-new"], counts: { open: 5, blocked: 0, done: 202, decisions: 1 } })).newlyDone, 0, "a total that appears later cannot be compared with a marker that had none");
+});
+
+
+test("the Goal adapter reports listed completions and only counts blocked rows when the whole set arrived", () => {
+  const partial = {
+    userTodos: { open: 0, done: 2, total: 2, items: [], complete: false },
+    agentTodos: { open: 1, done: 8, total: 12, items: [{ id: "a", text: "A", status: "blocked" }], complete: false },
+  } as Parameters<typeof goalSeenInput>[0];
+  const input = goalSeenInput(partial, "2026-12-18T00:00:00Z");
+  assert.equal(input.counts.done, 10);
+  assert.equal(input.counts.blocked, null, "a partially listed queue cannot prove the blocked total");
+  assert.equal(input.counts.decisions, null);
+  assert.deepEqual(input.doneTodoIds, []);
+
+  const complete = {
+    userTodos: { open: 0, done: 0, total: 0, items: [], complete: true },
+    agentTodos: { open: 1, done: 1, total: 3, items: [
+      { id: "a", text: "A", status: "blocked" },
+      { id: "b", text: "B", status: "done" },
+    ], complete: true },
+  } as Parameters<typeof goalSeenInput>[0];
+  const seen = goalSeenInput(complete, "2026-12-18T00:00:00Z");
+  assert.equal(seen.counts.blocked, 1);
+  assert.deepEqual(seen.blockedTodoIds, ["a"]);
+  assert.deepEqual(seen.doneTodoIds, ["b"]);
 });

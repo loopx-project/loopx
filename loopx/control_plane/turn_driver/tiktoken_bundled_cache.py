@@ -57,23 +57,23 @@ def tiktoken_cache_filename(encoding_name: str) -> str:
     return hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
 
 
-def is_valid_tiktoken_cache_dir(
-    cache_dir: Path,
-    *,
-    encoding_name: str = DEFAULT_TOKENIZER_ENCODING,
-) -> bool:
-    """Return True when `cache_dir` contains a hash-verified BPE file for `encoding_name`."""
+def read_verified_tiktoken_cache(cache_dir: Path, *, encoding_name: str = DEFAULT_TOKENIZER_ENCODING) -> bytes | None:
+    """Return only the exact BPE bytes checked against the encoding pin."""
     spec = _TIKTOKEN_ENCODING_CACHE_SPECS.get(encoding_name)
     if spec is None:
-        return False
-    target = cache_dir / hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+        return None
+    target = cache_dir / tiktoken_cache_filename(encoding_name)
     try:
-        if not cache_dir.is_dir() or not target.is_file():
-            return False
+        if not target.is_file():
+            return None
         data = target.read_bytes()
     except OSError:
-        return False
-    return bool(data) and hashlib.sha256(data).hexdigest() == spec[1]
+        return None
+    return data if hashlib.sha256(data).hexdigest() == spec[1] else None
+
+
+def is_valid_tiktoken_cache_dir(cache_dir: Path, *, encoding_name: str = DEFAULT_TOKENIZER_ENCODING) -> bool:
+    return read_verified_tiktoken_cache(cache_dir, encoding_name=encoding_name) is not None
 
 
 def _bundled_encoding_params(encoding_name: str) -> _BundledEncodingParams | None:
@@ -161,14 +161,14 @@ def _load_bundled_tiktoken_encoding(encoding_name: str, cache_dir: Path) -> tikt
     params = _bundled_encoding_params(encoding_name)
     if spec is None or params is None:
         return None
-    bpe_path = cache_dir / hashlib.sha1(spec[0].encode("utf-8")).hexdigest()
+    bpe_path = cache_dir / tiktoken_cache_filename(encoding_name)
     cache_key = (encoding_name, str(bpe_path), spec[1])
     with _BUNDLED_ENCODING_LOCK:
         cached = _BUNDLED_ENCODING_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    raw_bytes = bpe_path.read_bytes()
-    if not raw_bytes or hashlib.sha256(raw_bytes).hexdigest() != spec[1]:
+    raw_bytes = read_verified_tiktoken_cache(cache_dir, encoding_name=encoding_name)
+    if raw_bytes is None:
         return None
     mergeable_ranks: dict[bytes, int] = {}
     for line in raw_bytes.splitlines():

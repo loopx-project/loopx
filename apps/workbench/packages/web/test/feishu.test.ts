@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { feishuLine, feishuLoginPending, feishuReason, feishuResult, feishuSetupCopy } from '../src/feishu.js';
+import { feishuBotConflictText, feishuLine, feishuLoginPending, feishuReason, feishuResult, feishuSetupCopy } from '../src/feishu.js';
+import { setLocale } from '../src/i18n/index.js';
 import type { FeishuStatus } from '../src/api.js';
 
 const status = (patch: Partial<FeishuStatus> = {}): FeishuStatus => ({
@@ -20,7 +21,7 @@ test('the line beside the switch: quiet while messages can arrive, a warning whe
   assert.deepEqual(feishuLine(status({ realtime: 'connecting' })), { text: '连接中', warn: false });
   assert.deepEqual(feishuLine(status({ realtime: 'off' })), { text: '未连接', warn: false });
   assert.deepEqual(feishuLine(status({ realtime: 'console-off' })), { text: '需要在开放平台开启事件订阅', warn: true });
-  assert.deepEqual(feishuLine(status({ realtime: 'busy-elsewhere' })), { text: '收消息连接被其他机器占用，稍后自动重试', warn: true });
+  assert.deepEqual(feishuLine(status({ realtime: 'busy-elsewhere' })), { text: '收消息连接已占用，稍后自动重试', warn: true });
   assert.deepEqual(feishuLine(status({ realtime: 'unavailable' })), { text: '收消息连接不可用，稍后自动重试', warn: true });
   assert.deepEqual(feishuLine(status({ realtime: 'error' })), { text: '收消息连接出错，自动重连中', warn: true });
 });
@@ -71,4 +72,24 @@ test('a sign-in panel is up only while the login is out or failed', () => {
   assert.equal(feishuLoginPending(status({ setup: { state: 'failed', kind: 'login', url: null, reason: 'timeout' } })), true);
   assert.equal(feishuLoginPending(status({ setup: { state: 'done', kind: 'login', url: null, reason: null } })), false);
   assert.equal(feishuLoginPending(status({ setup: { state: 'waiting', kind: 'create', url: 'u', reason: null } })), false, 'a bot creation belongs to the unconfigured page');
+});
+
+test('feishuBotConflictText names the sibling owner holding the shared Feishu app event bus across zh/en/ja', () => {
+  assert.equal(feishuBotConflictText(null), null);
+  assert.equal(feishuBotConflictText(undefined), null);
+  const conflict = {
+    conflictingOwner: 'core-lark-bridge' as const,
+    eventKey: 'im.message.receive_v1',
+    matchedBy: 'app_id' as const,
+    reasonCode: 'shared_bot_app_event_bus' as const,
+  };
+  assert.match(feishuBotConflictText(conflict)!, /管家与工作区桥接（Core）/);
+  try {
+    setLocale('en');
+    assert.match(feishuBotConflictText(conflict)!, /Steward & workspace bridge/);
+    setLocale('ja');
+    assert.match(feishuBotConflictText(conflict)!, /Steward・ワークスペースブリッジ/);
+  } finally {
+    setLocale('zh');
+  }
 });

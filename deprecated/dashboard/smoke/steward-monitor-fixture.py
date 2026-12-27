@@ -27,7 +27,7 @@ def main() -> None:
     sys.path[:0] = [str(repo), str(repo / "tests")]
     from test_native_steward_private import steward
     from test_native_steward_managed_mode import original, storage
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.chat.loopx_mode import DelegationWakeService
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     from loopx.presentation.codex_accounts_api import CodexAccountService

@@ -53,9 +53,19 @@ An existing shared App listener may retain a different canonical profile alias;
 if the exact requested alias is not returned, the CLI reports unconfirmed
 readback. Inspect Settings and the canonical alias before retrying.
 `status` reads settings and diagnostics pinned to that settings revision.
-`unknown` listener status means unconfirmed, not healthy. A concurrent settings
-change may require a new status read. Configuration success alone does not
-prove event delivery or model execution.
+`unknown` listener status means unconfirmed, not healthy. For owner-private
+`steward` bindings, `diagnostics.connections[].steward_voice` also reports
+secret-free Doubao Flash ASR readiness (`enabled`, `provider`, `profile_matched`,
+`credential_configured`, `ready`) without making network calls: voice
+transcription stays off by default until the running Chat service is configured
+with `LOOPX_LARK_STEWARD_VOICE_PROVIDER=doubao`,
+`LOOPX_LARK_STEWARD_VOICE_PROFILE=<app_ref>`, and a Volcengine Speech
+`volc.bigasr.auc_turbo` credential (`LOOPX_LARK_STEWARD_DOUBAO_ASR_KEY` for
+`X-Api-Key`, or `LOOPX_LARK_STEWARD_DOUBAO_APP_KEY` +
+`LOOPX_LARK_STEWARD_DOUBAO_ACCESS_KEY` for `X-Api-App-Key` /
+`X-Api-Access-Key`; general Volcengine Ark LLM keys are separate and not
+interchangeable). A concurrent settings change may require a new status read.
+Configuration success alone does not prove event delivery or model execution.
 
 ## Follow a message through the existing owners
 

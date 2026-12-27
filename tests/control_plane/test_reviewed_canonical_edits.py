@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     read_canonical_todos_if_promoted,
@@ -217,7 +217,7 @@ def test_monitor_retry_keeps_intent_when_clock_moves(tmp_path, monkeypatch):
                       lambda **kwargs: (_ for _ in ()).throw(OSError("display unavailable")))
         assert service.apply(proposal["proposal_id"])["proposal"]["status"] == "failed"
     before = records(registry)
-    monkeypatch.setattr("loopx.chat_actions.now_utc", lambda: datetime(2040, 1, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr("loopx.chat.actions.now_utc", lambda: datetime(2040, 1, 1, tzinfo=timezone.utc))
     recovered = service.apply(proposal["proposal_id"])["proposal"]
     assert recovered["status"] == "applied"
     assert recovered["receipt"]["canonical_status"] == "replayed"

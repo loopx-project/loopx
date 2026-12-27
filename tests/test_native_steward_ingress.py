@@ -102,7 +102,7 @@ def test_native_inventory_http_keeps_long_history_and_fresh_provider_checks(stew
     import threading
     from urllib.parse import urlencode
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.collaboration.links import link
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo

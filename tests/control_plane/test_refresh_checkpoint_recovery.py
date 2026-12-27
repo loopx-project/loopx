@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from loopx.state_refresh import render_state_refresh_markdown
 
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID,
     REPO_ROOT,
@@ -23,6 +24,12 @@ from tests.control_plane.test_quota_settlement_cli import (
     _write_fixture,
     _spend_run_count,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "refresh-checkpoint-recovery"):
+        yield
 
 
 def _assert_checkpoint_instructions(rendered: str) -> None:

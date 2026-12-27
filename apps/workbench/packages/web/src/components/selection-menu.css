@@ -1,0 +1,335 @@
+/* Attached images inside SelectionMenu, bound-image chips on Composer/SentNotes, and Loop message actions. */
+
+.selection-menu .selection-img-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.selection-menu .selection-img-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.selection-menu .selection-img-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.selection-menu .selection-add:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.selection-menu.commenting.is-drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow-card);
+}
+
+.selection-thumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 2px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.selection-thumbs::-webkit-scrollbar {
+  display: none;
+}
+
+.selection-thumb {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  overflow: visible;
+}
+
+.selection-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-sm);
+  object-fit: cover;
+}
+
+.selection-thumb.pending {
+  opacity: 0.5;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.selection-menu .selection-thumb-remove {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--surface);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: var(--shadow-card);
+  cursor: pointer;
+}
+
+.selection-menu .selection-thumb-remove:hover {
+  opacity: 0.9;
+}
+
+.selection-img-error {
+  margin: 0;
+  padding: 0 8px 2px 0;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.selection-menu.commenting.docked.has-media {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 6px 6px 12px;
+  border-radius: var(--radius-lg);
+}
+
+.selection-menu.commenting.docked.has-media .selection-thumbs {
+  padding: 2px 2px 0 0;
+}
+
+.selection-menu.commenting.docked.has-media .selection-img-error {
+  padding: 0 2px;
+}
+
+/* Compact bound-image badge inside Composer .notes and SentNotes */
+.note-attached-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.note-attached-chip:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.note-attached-chip:disabled {
+  cursor: default;
+}
+
+.note-attached-chip.with-thumbs {
+  padding-left: 2px;
+}
+
+.note-attached-thumbs {
+  display: inline-flex;
+  align-items: center;
+  isolation: isolate;
+}
+
+.note-attached-thumbs img {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--surface);
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+  background: var(--surface-2);
+}
+
+.note-attached-thumbs img + img {
+  margin-left: -6px;
+}
+
+.sent-notes .note-strip {
+  align-items: center;
+}
+
+/* Draft note inline editing (shared by Composer & OriginalConversationComposer) */
+.notes .note-strip {
+  align-items: center;
+}
+
+.notes .note-body {
+  cursor: pointer;
+  border-radius: var(--radius-xs);
+}
+
+.notes .note-body:hover:not(.editing) .note-quote {
+  color: var(--text);
+}
+
+.notes .note-body.editing {
+  cursor: text;
+}
+
+.notes .note-actions {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+
+.note-edit-btn,
+.notes .quote-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.note-edit-btn:hover,
+.notes .quote-remove:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.notes .quote-remove:disabled,
+.note-edit-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.note-edit-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 26px;
+  margin-top: 2px;
+  padding: 0 7px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+/* Loop conversation action bar aligned under assistant answers */
+.original-messages .row.message-actions.original-message-actions {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 2px 0 0 -7px;
+}
+
+.original-messages .row.message-actions.original-message-actions .message-time {
+  margin: 0 0 0 6px;
+}
+
+.original-messages .row.user .user-message-actions {
+  margin-top: 2px;
+}
+
+.original-messages .row.user .user-message-actions .message-time {
+  margin: 0 4px 0 0;
+}
+
+.original-messages .row.user .user-message-actions .quiet-btn {
+  background: transparent;
+  opacity: 0.6;
+  transition: opacity 0.14s ease;
+}
+
+.original-messages .row.user:hover .user-message-actions .quiet-btn,
+.original-messages .row.user:focus-within .user-message-actions .quiet-btn {
+  opacity: 1;
+}
+
+.original-messages .row.user .notes-chip {
+  align-self: flex-end;
+}
+
+.original-messages .row.user .sent-notes {
+  align-self: flex-end;
+  max-width: 100%;
+}
+
+.original-messages .row.user .note-strip {
+  max-width: 100%;
+}
+
+@media (max-width: 720px) {
+  .selection-menu .selection-img-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .selection-menu .selection-thumb-remove {
+    width: 22px;
+    height: 22px;
+  }
+
+  .note-attached-chip {
+    min-height: 24px;
+    padding: 0 7px;
+  }
+
+  .note-edit-btn,
+  .notes .quote-remove {
+    width: 32px;
+    height: 32px;
+  }
+
+  .note-edit-input {
+    height: 32px;
+    font-size: 16px;
+  }
+
+  .original-messages .row.message-actions.original-message-actions {
+    gap: 0;
+    margin-left: -6px;
+  }
+
+  .original-messages .row.user .sent-notes {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .selection-thumb.pending {
+    animation: none;
+  }
+}

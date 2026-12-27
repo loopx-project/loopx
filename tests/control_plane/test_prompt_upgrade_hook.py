@@ -99,7 +99,7 @@ def test_stale_ambiguous_or_unreadable_receipts_cannot_inject_a_repair(tmp_path,
         _set_fixture_prompt(path, database, legacy + "\nOwner customization")
     elif change in {"thread", "deleted"}:
         field, value = ("target_thread_id", "thread-b") if change == "thread" else ("status", "DELETED")
-        old = "thread-a" if change == "thread" else "PAUSED"
+        old = "thread-a" if change == "thread" else "ACTIVE"
         path.write_text(path.read_text().replace(f'{field} = "{old}"', f'{field} = "{value}"'))
         with sqlite3.connect(database) as connection:
             connection.execute(f"UPDATE automations SET {field}=?", (value,))
@@ -137,6 +137,32 @@ def test_scope_is_exact_and_schedule_changes_do_not_hide_pending_prompt(tmp_path
     assert command[0] == "loopx-canary"
     assert command[command.index("--cli-bin") + 1] == "loopx-canary"
     assert "FREQ=" not in hint["command"]
+
+
+def test_pausing_silences_existing_hint_and_resuming_requires_fresh_review(tmp_path, monkeypatch):
+    home, path, database, registry, root, _, _, before = _deferred(tmp_path, monkeypatch)
+    kwargs = dict(registry=registry, home=home, runtime_root=str(root))
+    receipt = hooks.receipt_path(root, registry, home)
+    assert _reads(registry, root)["required_reads"]
+
+    path.write_text(path.read_text().replace('status = "ACTIVE"', 'status = "PAUSED"'))
+    assert lifecycle.snapshot(**kwargs)["entries"][0]["status"] == "blocked"
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE automations SET status='PAUSED'")
+    assert _reads(registry, root) is None and receipt.exists()
+    paused = lifecycle.snapshot(**kwargs)
+    assert not paused["entries"][0]["automatic_eligible"]
+    result = lifecycle.reconcile(before=before, **kwargs)
+    assert result["ok"] and result["results"] == [{"automation_id": "watch", "status": "paused"}]
+    assert not receipt.exists()
+
+    path.write_text(path.read_text().replace('status = "PAUSED"', 'status = "ACTIVE"'))
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE automations SET status='ACTIVE'")
+    resumed = lifecycle.reconcile(before=paused, **kwargs)
+    assert not resumed["ok"] and resumed["results"][0]["status"] == "changed_since_snapshot"
+    fresh = lifecycle.reconcile(before=lifecycle.snapshot(**kwargs), **kwargs)
+    assert not fresh["ok"] and fresh["results"][0]["status"] == "deferred"
 
 
 def test_partial_reconciliation_preserves_other_pending_entries(tmp_path, monkeypatch):

@@ -2,12 +2,25 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 from ..goals.active_state_metadata import (
     markdown_blockquote,
     markdown_frontmatter_string,
     split_state_frontmatter,
 )
+
+
+def registration_goal_matches(stored: dict[str, Any], requested: dict[str, Any]) -> bool:
+    """Compare registration inputs without migrating dormant registry metadata."""
+    coordination = stored.get("coordination")
+    if stored == requested:
+        return True
+    if isinstance(coordination, dict) and "requires_parent_approval" in coordination:
+        current = dict(coordination)
+        del current["requires_parent_approval"]
+        return {**stored, "coordination": current} == requested
+    return False
 
 
 def render_registration_state(

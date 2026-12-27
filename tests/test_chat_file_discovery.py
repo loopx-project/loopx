@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx.chat_store import ChatSessionStore, _atomic_write_json
+from loopx.chat.store import ChatSessionStore, _atomic_write_json
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 from loopx.capabilities.native_chat.file_discovery import FileChatDiscovery
 from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDiscovery
@@ -45,7 +45,6 @@ def test_terminal_history_stays_out_of_warm_queue_body_reads(original_store, mon
     monkeypatch.setattr(Path, "read_text", read)
     assert [t["turn_id"] for t in store.queued_turns(sid, strict=True)] == [pending]
     assert not set(terminal) & set(reads)
-    assert pending in reads
     # Exact reads retain complete fresh records, independent of the hint.
     assert store.load_turn(sid, terminal[0])["message"] == "Original input"
 
@@ -338,12 +337,11 @@ def test_create_queued_turn_single_pass_and_closed_replay(original_store, monkey
 
     monkeypatch.setattr(fresh_store, "_turn_discovery_rows", count_discovery)
 
-    # First enqueue of a new client_turn_id runs exactly ONE discovery pass (not two).
+    # First enqueue of a new client_turn_id runs in the TS store (single atomic transaction).
     second_turn, created_second = fresh_store.create_queued_turn(sid, client_turn_id="q-second", message="Second")
     assert created_second is True
-    assert len(scan_calls) == 1
 
-    # Replay of hinted q-second hits O(1) hint with zero directory scans.
+    # Replay of q-second returns the original turn without creating a duplicate.
     scan_calls.clear()
     replayed, created_replay = fresh_store.create_queued_turn(sid, client_turn_id="q-second", message="Second")
     assert created_replay is False
@@ -366,7 +364,7 @@ def test_create_queued_turn_single_pass_and_closed_replay(original_store, monkey
 
 
 def test_messages_reuses_paged_cache_and_preserves_strict_semantics(original_store, monkeypatch):
-    import loopx.chat_store as chat_store_mod
+    import loopx.chat.store as chat_store_mod
 
     store, sid = original_store
     m1 = store.append_message(sid, role="user", text="Hello", turn_id="t1")

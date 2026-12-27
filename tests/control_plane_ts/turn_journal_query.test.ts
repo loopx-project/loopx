@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -168,6 +168,55 @@ test("instance and settlement lookups compare decoded addresses only", async t =
   transaction.turn_instance_id = "turn-7";
   await writeFile(neighbor, JSON.stringify(foreign));
   await assert.rejects(instance(), EffectRuntimeConflictError);
+});
+
+test("different missing instances do not repeatedly decode the same unrelated history", async t => {
+  const { root, path } = await fixture(t);
+  const source = JSON.stringify({ ...journal(), unrelated: "distinct payload" });
+  await writeFile(path, source);
+  const parse = t.mock.method(JSON, "parse");
+  for (const id of ["missing", "missing.replan"]) {
+    const result = await findTurnJournalByInstance({ runtime_root: root, ...selector, turn_instance_id: id });
+    assert.deepEqual(result, { turn_key: null });
+  }
+  assert.equal(parse.mock.calls.filter(call => call.arguments[0] === source).length, 1);
+});
+
+test("warm scans recheck current bytes, filenames and the requested instance", async t => {
+  const { root, path, directory } = await fixture(t);
+  const find = (id: string) => findTurnJournalByInstance({ runtime_root: root, ...selector, turn_instance_id: id });
+  const original = JSON.stringify(journal());
+  const other = original.replaceAll("turn-7", "turn-8");
+  await writeFile(path, original);
+  assert.deepEqual(await find("turn-8"), { turn_key: null });
+  assert.deepEqual(await find("turn-7"), { turn_key: key });
+
+  // Same path and size, and the original address is now gone.
+  await writeFile(path, other);
+  assert.deepEqual(await find("turn-7"), { turn_key: null });
+  assert.deepEqual(await find("turn-8"), { turn_key: key });
+  const neighbor = join(directory, "b".repeat(64) + ".json");
+  await writeFile(neighbor, other);
+  await assert.rejects(find("turn-8"), EffectRuntimeConflictError);
+  await rm(neighbor);
+  await writeFile(neighbor, Buffer.from([0xff]));
+  await assert.rejects(find("turn-8"), EffectRuntimeConflictError);
+  await rm(neighbor);
+  await writeFile(neighbor, original);
+  await rename(neighbor, path);
+  assert.deepEqual(await find("turn-7"), { turn_key: key });
+});
+
+test("concurrent scans isolate buffers and validate a large journal through its last byte", async t => {
+  const { root, path } = await fixture(t);
+  const large = " ".repeat(4 * 1024 * 1024) + JSON.stringify(journal());
+  await writeFile(path, large);
+  const sibling = await fixture(t);
+  await writeFile(sibling.path, JSON.stringify(journal()).replaceAll("turn-7", "turn-8"));
+  const results = await Promise.all([lookup(root), capabilities(root), lookup(sibling.root)]);
+  assert.deepEqual(results, [{ turn_key: key }, { observed_capabilities: ["network"] }, { turn_key: null }]);
+  await writeFile(path, large + "!");
+  await assert.rejects(lookup(root), EffectRuntimeConflictError);
 });
 
 test("an unreadable neighbor also prevents falsely unique selection", async t => {

@@ -1,9 +1,10 @@
 /** Own a managed Host process through exit, pipe drain and descendant cleanup.
  * This is process supervision, not a task lease or a sandbox. */
 import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
+import {performance} from "node:perf_hooks";
 import {setTimeout as delay} from "node:timers/promises";
 import {StringDecoder} from "node:string_decoder";
-import {waitForProcessGroupStop} from "./host_process_group.ts";
+import {waitForProcessGroupGraceStop, waitForProcessGroupStop} from "./host_process_group.ts";
 
 export interface HostProcessRequest {
   argv: string[];
@@ -96,14 +97,21 @@ export async function runHostProcess(request: HostProcessRequest,
       base.interrupt_returned = child.exitCode !== null;
     }
     // Always signal the owned group, including after the leader's exit.
+    const graceDeadline = performance.now() + terminationGraceMs;
     const sent = signalGroup(child, "SIGTERM");
     base.group_signal_sent ||= sent;
     if (sent) {
-      await delay(terminationGraceMs);
-      signalGroup(child, "SIGKILL");
-      // KILL delivery is asynchronous. Closed pipes and a reaped leader do not
-      // establish that descendants have stopped executing or writing.
-      await waitForProcessGroupStop(child.pid!);
+      await Promise.race([exited, delay(Math.max(0, graceDeadline - performance.now()))]);
+      const stoppedDuringGrace = await waitForProcessGroupGraceStop(
+        child.pid!,
+        Math.max(0, graceDeadline - performance.now()),
+      );
+      if (!stoppedDuringGrace) {
+        signalGroup(child, "SIGKILL");
+        // KILL delivery is asynchronous. Closed pipes and a reaped leader do not
+        // establish that descendants have stopped executing or writing.
+        await waitForProcessGroupStop(child.pid!);
+      }
     }
   })();
   const stop = (reason: HostProcessResult["outcome"]) => {

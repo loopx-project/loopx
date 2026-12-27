@@ -1000,3 +1000,50 @@ def test_long_goal_ids_sharing_a_display_prefix_keep_their_identity(
     )
     ids = [goal_id for phase in unfiltered["phases"] for goal_id in phase["goal_ids"]]
     assert sorted(ids) == sorted([registered, other])
+
+
+def test_lifecycle_board_uses_o1_rpc_and_accepts_containers_and_enums_without_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+    from enum import Enum
+    from loopx.control_plane.goals import lifecycle_board
+
+    class PhaseEnum(str, Enum):
+        CLOSED = "closed"
+
+    calls: list[tuple[str, int]] = []
+    real_rpc = lifecycle_board.effect_runtime_projection_result
+
+    def spy_rpc(method: str, params: dict[str, Any]) -> object:
+        calls.append((method, len(params.get("goals", []))))
+        return real_rpc(method, params)
+
+    monkeypatch.setattr(lifecycle_board, "effect_runtime_projection_result", spy_rpc)
+
+    status = status_payload(
+        {"id": "goal-a", "artifact_lifecycle": projection("goal-a", phase="closed")},
+        {"id": "goal-b", "artifact_lifecycle": projection("goal-b", phase="qualifying")},
+        {"id": "goal-retired", "artifact_lifecycle": projection("goal-retired", phase="closed")},
+    )
+    before = copy.deepcopy(status)
+    boards = []
+    for phase_container, member_container in (
+        (["closed"], ["goal-a", "goal-b"]),
+        (("closed",), ("goal-a", "goal-b")),
+        ({"closed"}, {"goal-a", "goal-b"}),
+        (frozenset({PhaseEnum.CLOSED}), frozenset({"goal-a", "goal-b"})),
+    ):
+        calls.clear()
+        board = build_global_goal_lifecycle_board(
+            status,
+            phases=phase_container,
+            member_goal_ids=member_container,
+        )
+        assert calls == [("goal.lifecycle_board.project", 3)]
+        assert status == before
+        assert [row["goal_id"] for row in board["goals"]] == ["goal-a"]
+        assert board["summary"]["goals_inspected"] == 2
+        boards.append(board)
+    for other in boards[1:]:
+        assert other == boards[0]

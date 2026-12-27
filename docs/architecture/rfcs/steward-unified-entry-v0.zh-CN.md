@@ -5,7 +5,7 @@
 - **交付成熟度：** Proposal
 - **作者 / 责任人：** LoopX 维护者、管家工程负责人
 - **创建：** 2026-11-22
-- **最近规范修订：** 2026-11-23
+- **最近规范修订：** 2026-12-19
 - **实现基线：** `49881d5a3`
 - **相关契约：** [强能力管家与语义交接](capable-manager-semantic-handoff-v0.zh-CN.md)、[Router–Controller–Worker 统一契约](controller-executor-unified-contract-v0.zh-CN.md#superagent-acceptance)、[管家运行时 profile](manager-runtime-profile-v0.zh-CN.md)、[App 对话与异步收件箱](app-conversation-and-async-inbox-v0.zh-CN.md)、[长程测量模型](long-horizon-harness-benchmark-research-program-v0.zh-CN.md#6-测量模型)、[管家 golden queries](../../product/use-cases/steward/golden-queries.md)、[整体路线图](loopx-overall-roadmap-v0.zh-CN.md)
 - **语言镜像：** [English](steward-unified-entry-v0.md)
@@ -19,11 +19,14 @@
 
 本文是[强能力管家与语义交接](capable-manager-semantic-handoff-v0.zh-CN.md) M1–M3 与 [App 对话与可复用异步工作投递](app-conversation-and-async-inbox-v0.zh-CN.md) 下聚焦落地的交付切片。在主干基线 `49881d5a3` 上，LoopX **已经具备面向 LoopX Goal 的双入口管家能力**——覆盖 App/Workbench 与飞书，包含全局分拣、按修订号校验的上下文热缓存（`turn_context_cache.py`）、`context_handoff` 跨 Goal 委派、带证据的原路回传，以及运行在独立后台会话上的 `continuous_monitor` 定时巡检（`steward_monitor.py` 中的 `steward.background.<binding_id>`）。本文不重造第二套助手，而是复用上述主干已有 owner，补齐通往**本机全部非 Goal 会话**的发现、受控委派、防呆督办与向长期 Goal 渐进升级的桥梁，不新增第二套任务库、调度器或权限权威。中英文互为语义镜像。
 
+> [!IMPORTANT]
+> **范围收敛与 S3/S4 唤醒及重规划桥退役说明（2026-12-19）：** 随 [#10963](https://github.com/loopx-project/loopx/pull/10963)（[机制收敛与学习闭环](mechanism-convergence-and-learning-loop-v0.zh-CN.md) §5.7 / §5.7.1）与 [#10982](https://github.com/loopx-project/loopx/pull/10982)（[Workbench 的目标、管家与 loop](../../../apps/workbench/docs/main-conversations-design.md)）落地，Goal 级跟进与重规划统一收敛至 LoopX Core（`context_handoff`、`continuous_monitor` 与 Core `Vision/Replan`）。本文中原 S3/S4 规划的 **Workbench 驱动 `steward.background` 200 轮首轮锚点重置 LLM 后台会话督办、巡检/叮嘱推送卡、S4 Workbench 到 Core 的 `Vision/Replan` 升级桥，以及主会话自动唤醒中继 `MainConversationWakeRelay`（`steward-main-wake.ts` 向主会话主动注入子任务唤醒轮次）均已退役**。Workbench 侧现行有效范围严格收敛为：**S1** 只读在办账本与 2/3-gram `.search/` 会话检索、**S2** 带栅栏 `session_handoff` + 同目录 FIFO 写互斥锁 + 单权威 `会话 -> Goal` 升级移交，以及 **S3（收敛后）** 默认关闭（`supervision.enabled=false`）的纯本机非 Goal 会话恢复（`StewardSupervisionService` 带空闲 O(1) 静默 tick 短路，子任务进展静默落库至 SQLite / `StewardInbox` / `loopx-context main-tasks`；仅保留前端对历史存量 `child-task-report` 记录的只读时间线渲染兼容）。
+
 ---
 
 ## 1. 决策摘要
 
-1. **在既有管家之上扩边界，不另起炉灶。** 完整保留并复用主干已交付的 App/Workbench 与飞书管家（`chat_manager.py`、`conversation_binding.ts`、`StewardPage.tsx`）、Core 上下文热缓存（`turn_context_cache.py`）、独立后台监控会话（`steward.background.<binding_id>`）、`context_handoff`、`completion_validation` 与 `return_delivery`；补齐面向非 Goal 本机会话的统一桥接。
+1. **在既有管家之上扩边界，不另起炉灶。** 完整保留并复用主干已交付的 App/Workbench 与飞书管家（`chat/manager.py`、`conversation_binding.ts`、`StewardPage.tsx`）、Core 上下文热缓存（`turn_context_cache.py`）、独立后台监控会话（`steward.background.<binding_id>`）、`context_handoff`、`completion_validation` 与 `return_delivery`；补齐面向非 Goal 本机会话的统一桥接。
 2. **一份只读“在办账本”与中英文子串快速找会话。** 管家每轮可读一份统一投影：合成 Core Goal/Todo（直接复用 `turn_context_cache.py`）、Workbench 会话线程（`threads.ts`）以及本机扫描到的自开 CLI/IDE/App 会话（`local-sessions.ts`），并用 SQLite FTS 配合可随时删掉重建的中英文 2/3-gram 文件排除索引（`.search/`）实现毫秒级找会话。
 3. **统一委派（`context_handoff` + `session_handoff`）、多层静音汇报纪律与不阻塞管家车道。** Goal 工作继续走 `context_handoff`（L2 Goal 协调者仅在 `Reached`、`Needs decision` 或 `Stuck > 24h` 时上浮汇报；已获授权仓库内的 L3 编码 `Task Leader` 可在本任务授权内派生并验收 `≤ 8` 个有界子 worker）。非 Goal 工作通过 `session_handoff` 委派（复用 `threads.ts` + `coordination.ts` 信箱、非 worktree 同目录 FIFO 写互斥锁、调用方凭证 socket 鉴权，以及督办提示词动态注入）。前台接待通过飞书显式话题子车道（`lane_key = root_id`）、效果入口封锁式软抢占，以及带首轮锚点重置和裁剪工具集的 `steward.background.<binding_id>` 保持快速响应（目标 `≤ 30 秒`）。
 4. **确定性会话巡检、仅答普通问题的硬红线、原文子串校验分拣与 `concern` 闭环。** Workbench 的零模型 30 秒 + 事件驱动循环优先用确定性规则处理断连、切号与结构化结项；仅对停在自由文本末尾提问的会话运行一次轻量分拣并**代码级强制校验提取出的问题为 Agent 原文精确子串**（失败则 fail-open 附原文末尾片段）；代码级硬禁止 `steward.background` 自动批准任何 `permission`、`plan`、`screen`、`secret_run` 或外发确认框（自动放行率 `0/N`）；对话式叮嘱通过持久化 `concern -> concern_report` 回执闭环；声称完成前逐项核验完成证据，并将人工拍板在固定 15 秒窗口内合并推送。
@@ -89,7 +92,7 @@ LoopX 在主干 `49881d5a3` 上已经支持飞书与 App/Workbench 双入口管�
 
 | 已有能力 | 权威 owner / 代码位置 | `49881d5a3` 主干已交付行为 |
 | --- | --- | --- |
-| App 与飞书双入口管家对话 | `loopx/chat_manager.py`、`native_chat/external_conversations.py`、`collaboration/conversation_binding.ts`、Workbench `StewardPage.tsx` + `StewardOverview.tsx` | 已验证 owner 私聊管家同时支持 App/Workbench 与飞书；支持 `trusted_owner` / `restricted` profile（`manager-runtime-profile-v0.zh-CN.md`）及 Codex/Antigravity 弹性故障切换 |
+| App 与飞书双入口管家对话 | `loopx/chat/manager.py`、`native_chat/external_conversations.py`、`collaboration/conversation_binding.ts`、Workbench `StewardPage.tsx` + `StewardOverview.tsx` | 已验证 owner 私聊管家同时支持 App/Workbench 与飞书；支持 `trusted_owner` / `restricted` profile（`manager-runtime-profile-v0.zh-CN.md`）及 Codex/Antigravity 弹性故障切换 |
 | 全局读取、快车道分拣与修订号校验热缓存 | `manager_context/inspection.py`、`manager_context/turn_context_cache.py`（`LOOPX_MANAGER_CONTEXT_CACHE`、`is_manager_turn_context_cache_enabled`）、`native_chat/steward_triage.py` | `loopx_manager_read`、零模型 `/triage`、`/inbox`、`/gates`、`/todos`，以及 `#9320` 已交付的 30 秒上限、按底层权威存储/Goal 投影/状态摘要/SSH 证据守卫严格校验的 `manager_turn_context` 热快照缓存 |
 | 跨 Goal 委派与原路回传 | `manager_context/execution.py`、`roundtrip.py`、`tracking.py`、`templates/FOLLOWTHROUGH.md` | `context_handoff`（单轮最多 32 个 `goal_id/agent_id/brief` 目标，携带 `collaboration_brief_v0`）、团队计划预览确认卡与 `original_conversation` 自动回传 |
 | 独立后台 Goal 定时巡检与周期汇报 | `native_chat/steward_monitor.py`（`STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background."`、`ensure_steward_background_session`、`pump_steward_monitors`）、`steward_turn.py`、`steward_reports.py` | `continuous_monitor` Todo 由宿主廉价唤醒泵检查（空闲轮询零模型调用），并经 `#9320` 路由到独立的 `steward.background.<binding_id>` 后台会话执行，Goal 监控轮不再与前台交互轮争抢同一会话锁 |
@@ -351,8 +354,8 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 | --- | --- | --- | --- | --- |
 | **S1 · 只读统一账本、2/3-gram + FTS 找会话与只读定位 `@会话`** | Workbench 暴露带调用方凭证鉴权的只读 `steward_ledger_read` / `steward_sessions_find`（SQLite FTS + 可重建 2/3-gram `.search/` 排除索引）/ `steward_session_read`；管家宿主接入并将 `#9320` 已交付的 `turn_context_cache.py` 与 Workbench 修订号合成；前端状态胶囊、仅定位/打开原会话（及既有已绑定 Goal 入口）的 `@会话` 导航与基础度量埋点 | RFC 合入且完成投影词汇登记 | A1、A2、A8 | 设 `ledger.capture=false`，退回纯 Core 读取，同时完整保留主干 `LOOPX_MANAGER_CONTEXT_CACHE` |
 | **S2 · 带栅栏 `session_handoff`、显式飞书话题车道与锚点重置后台路由** | `session_handoff`（`spawn` 与带 `expected_last_turn_id` 栅栏的 `continue`），含 `workdir` 白名单、非 worktree 同目录 FIFO 写互斥锁、督办提示词动态注入，以及 S2 `@会话 <消息>` 受控直发与原车道回传；飞书显式 `root_id` 话题车道（顶层消息确定性留 `lobby`，`steward.auto_thread_on_busy=false`）；同车道合并与原子效果封锁式软抢占；`steward.background.<binding_id>`（`#9320`）首轮锚点重置与督办工具裁剪；L2 静音汇报与 L3 `Task Leader`（`≤ 8` 子 worker）约束 | S1 已合入 | A3、A8 | 关闭 `steward.topic_lanes` 与 `session_handoff`，子车道排空回 `lobby`，同时主干 `steward.background.<binding_id>` Goal 监控隔离继续生效 |
-| **S3 · 规则优先巡检、`question`-only 护栏、原文子串校验分拣与 `concern` 闭环** | 30 秒/事件驱动 Workbench 巡检接入 `steward.background.<binding_id>`、保守首版 `SupervisionGrant`（默认 `["continue", "retry", "answer_choice"]`）、派活三档与 `机器 × 仓库 × 模式` 策略、权限/计划框 `0/N` 自动批准硬拦截、核验结构化问题或原文选项的分拣（§5.4）、完成证据门禁、`concern -> concern_report` 叮嘱闭环及 15 秒合并拍板推送 | S2 已合入 | A4、A5、A6、A8，随后跑 A9 | 设 `supervision.enabled=false`，停止会话自动督办，保留 Core Goal 后台监控及全部未决拍板卡/叮嘱 |
-| **S4 · 渐进升级 Goal 与长程 `Vision/Replan` 桥接** | 零仪式感 `会话 -> Goal` 升级/挂接（`open_session=false` + `adapters/loopx/binding.ts`，含旧督办排空/封锁与重启原回执单权威对账）、`replan_needed`（打回 `≥ 2` 次/标尺反转/依赖长阻塞）升级 Core `Vision/Replan`、跨天心跳与 `quota/stride` 回读及 Goal 轨迹汇报 | S3 已合入 | A7、A8、A10 | 关闭 `replan_needed` 自动升级开关，已升级 Goal 继续按标准 Core Goal 规则运行 |
+| **S3 · 规则优先的本机非 Goal 会话恢复（已收敛；后台 LLM 锚点、巡检卡与 `MainConversationWakeRelay` 已退役）** | 默认关闭（`supervision.enabled=false`）的 30 秒本机非 Goal `StewardSupervisionService`（含空闲 O(1) 静默 tick 短路）、逐任务 `SupervisionGrant`、有界瞬时错误重试、待核证据记录和显式验收或返工（管家最多打回两轮，用户可明确要求再试）、原文精确子串校验自由文本提问卡，以及 SQLite / `StewardInbox` / `loopx-context main-tasks` 静默状态落盘（零 `MainConversationWakeRelay` 父会话自动唤醒轮次；保留历史 `child-task-report` 只读时间线渲染兼容；Goal 级巡检由 `#10963`/`#10982` 统一承接） | S2 已合入 | A4、A5、A8 | 设 `supervision.enabled=false`，停止本机会话恢复，保留 Core Goal 后台监控及既有待处理卡片 |
+| **S4 · 单权威 `会话 -> Goal` 升级移交（S4 Workbench->Core `Vision/Replan` 升级桥已退役）** | 零仪式感 `会话 -> Goal` 升级/挂接（`open_session=false` + `adapters/loopx/binding.ts`，含旧督办封锁与重启原回执单权威对账）；并入 Goal 后直接由 Core 原生负责 `Vision/Replan`、心跳与 `quota`，不再设 Workbench 侧 `replan_needed` 中继桥（`#10963`/`#10982`） | S3 已合入 | A7 中的单权威升级移交、A8 | 已升级 Goal 继续按标准 Core Goal 规则运行 |
 
 ## 12. 待决事项
 
@@ -384,12 +387,13 @@ LoopX Goal 外部巡检继续由 Core `continuous_monitor` 负责。对 `supervi
 | --- | --- | --- | --- | --- |
 | 2026-11-22 | 初版统一入口切片提案：提出在办账本、确定性督办循环、有界恢复与合并通知 | 提案作者（待维护者合入评审） | §6 中的 B、D | §§1–12 |
 | 2026-11-23 | 对齐 `49881d5a3`（含 `#9320` 已交付的 `steward.background` 与 `turn_context_cache.py`）；补齐带栅栏 `session_handoff`、确定性飞书车道、原子效果封锁软抢占、保守首版授权与 `question`-only 防呆红线、首轮锚点重置、原文子串核验分拣、同目录 FIFO 写锁、socket 角色鉴权、`concern` 闭环、2/3-gram 排除索引及 S4 Goal `Vision/Replan` 升级 | 提案作者（待维护者合入评审） | §6 中的 B、C、D | §§1–12 |
+| 2026-12-19 | 对齐 `#10963`（`mechanism-convergence-and-learning-loop-v0` §5.7/§5.7.1）与 `#10982`（`apps/workbench/docs/main-conversations-design.md`）收敛 S3/S4 边界：彻底退役 `MainConversationWakeRelay`（`steward-main-wake.ts`）、`steward.background` 200 轮首轮锚点重置会话督办、巡检/叮嘱推送卡与 S4 Workbench->Core `Vision/Replan` 升级桥；仅保留默认关闭的本机非 Goal `StewardSupervisionService`（含空闲 O(1) 静默 tick 短路）、单权威 `会话 -> Goal` 升级移交与历史存量 `child-task-report` 只读时间线渲染兼容 | LoopX 维护者 | 保留平行 Workbench 唤醒与重规划中继层 | 文档地图、§11（S3/S4）、附录 B |
 
 ## 附录 C：证据登记表
 
 | 证据编号 | 主张 | 基线 / 环境 | 产物或命令 | 结果 | 隐私 / 有效性边界 |
 | --- | --- | --- | --- | --- | --- |
-| E1 | 主干管家、`#9320` `steward.background` 与 `turn_context_cache.py`、快车道分拣、Workbench 本机会话扫描与统一看板归属核对 | `49881d5a3` 源码审计 | `loopx/chat_manager.py`、`loopx/capabilities/native_chat/steward_monitor.py`、`loopx/capabilities/manager_context/turn_context_cache.py`、`apps/workbench/packages/daemon/src/local-sessions.ts` | pass | 仅限源码事实核对，不证明新运行时行为 |
+| E1 | 主干管家、`#9320` `steward.background` 与 `turn_context_cache.py`、快车道分拣、Workbench 本机会话扫描与统一看板归属核对 | `49881d5a3` 源码审计 | `loopx/chat/manager.py`、`loopx/capabilities/native_chat/steward_monitor.py`、`loopx/capabilities/manager_context/turn_context_cache.py`、`apps/workbench/packages/daemon/src/local-sessions.ts` | pass | 仅限源码事实核对，不证明新运行时行为 |
 | E2 | RFC 头部、状态索引、中英文成对镜像与公开边界合入前门禁检查 | 基于 `49881d5a3` 变基后的 `codex/steward-unified-entry-rfc` | `uv run --extra test python scripts/generate_rfc_status_index.py --check` 与 `uv run --extra test loopx canary premerge --from-git-diff --git-diff-base origin/main` | pass | 仅限文档与静态治理门禁验证 |
 
 ## 附录 D：被拒或已替代方案

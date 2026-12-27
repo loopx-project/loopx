@@ -8,13 +8,11 @@ export interface LoopDiscoveryStep {
   /** A code from `STEP_REASONS`, or one from a newer daemon. */
   reason?: string;
 }
-/** The daemon's `label` is Chinese; the web words the cadence itself from `cron` (`cadenceLabel`). */
-export interface LoopSuggestedSchedule { label?: string; cron: string; prompt: string; maxRuns?: number | null; endAt?: string | null; }
 export type LoopCandidateCategory = 'meeting' | 'launch' | 'feedback' | 'ui' | 'recurring';
 export interface LoopDiscoveryCandidate {
   id: string; category: LoopCandidateCategory; title: string; summary: string; evidence: string;
   source: LoopDiscoverySourceId; objective: string; completion: string; boundary: string;
-  cwd?: string | null; suggestedPermission?: 'read_only' | 'workspace_auto'; schedule?: LoopSuggestedSchedule | null;
+  cwd?: string | null; suggestedPermission?: 'read_only' | 'workspace_auto';
 }
 export interface LoopDiscoveryStatus {
   id: string | null; state: 'idle' | 'collecting' | 'judging' | 'ready' | 'failed'; cwd: string | null;

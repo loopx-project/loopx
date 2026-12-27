@@ -1762,7 +1762,9 @@ def check_contract(
     def add_global_error(code: str, message: str) -> None:
         error_diagnostics.append(contract_error_diagnostic(code=code, message=message))
 
-    registry_payload = inspect_registry(registry_path)
+    if registry is None:
+        registry = load_registry(registry_path)
+    registry_payload = inspect_registry(registry_path, registry=registry)
     if registry_payload.get("ok"):
         checks.append(f"registry goals checked: {registry_payload.get('goal_count')}")
     else:
@@ -1779,7 +1781,7 @@ def check_contract(
             for problem in registry_payload.get("problems") or []:
                 add_global_error("registry_problem", str(problem))
 
-    boundary_payload = inspect_registry_boundary(registry_path)
+    boundary_payload = inspect_registry_boundary(registry_path, registry=registry)
     if boundary_payload.get("ok"):
         raw_git = boundary_payload.get("git")
         git = raw_git if isinstance(raw_git, dict) else {}
@@ -1798,8 +1800,6 @@ def check_contract(
         for risk in boundary_payload.get("risks") or []:
             add_global_error("registry_boundary_risk", f"registry boundary risk: {risk}")
 
-    if registry is None:
-        registry = load_registry(registry_path)
     runtime_root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
     todo_contract_diagnostics, checked_user_gates = _todo_contract_diagnostics(
         registry,

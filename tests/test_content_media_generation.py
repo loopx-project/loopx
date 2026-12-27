@@ -15,7 +15,7 @@ from PIL import Image
 import pytest
 
 from loopx.capabilities.content_ops import generation, media
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 
 @pytest.fixture

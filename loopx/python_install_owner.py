@@ -160,6 +160,13 @@ def inspect_cli_compatibility_distribution(
         except (PackageNotFoundError, KeyError, OSError, ValueError):
             pass
         unavailable.append(f"{name}=={version}")
+    if not unavailable:
+        # Even unrelated fallback commands import the Chat server. Check its
+        # ownership here so discovery and direct dispatch see the same state.
+        from .cli_runtime import inspect_workspace_distribution
+
+        if not inspect_workspace_distribution(builtin_cli_present=False)["ready"]:
+            unavailable.append(f"{WORKSPACE_DISTRIBUTION}=={version}")
     if unavailable:
         state.update(
             ready=False, reason="release_dependency_unavailable", reasons=["release_dependency_unavailable"],
@@ -485,13 +492,14 @@ WORKSPACE_NATIVE_CHAT_MODULES = (
     "loopx.capabilities.native_chat.managed_goal_continuation",
     "loopx.capabilities.native_chat.managed_history",
     "loopx.capabilities.native_chat.managed_inbox_read",
+    "loopx.capabilities.native_chat.managed_material_review_recovery",
     "loopx.capabilities.native_chat.managed_progress",
     "loopx.capabilities.native_chat.managed_retry",
     "loopx.capabilities.native_chat.managed_route",
-    "loopx.capabilities.native_chat.managed_session_poll",
     "loopx.capabilities.native_chat.managed_watch",
     "loopx.capabilities.native_chat.managed_worktree",
     "loopx.capabilities.native_chat.model_settings_api",
+    "loopx.capabilities.native_chat.pump_witness",
     "loopx.capabilities.native_chat.queue_api",
     "loopx.capabilities.native_chat.report_failure_ledger",
     "loopx.capabilities.native_chat.report_failure_probe",
@@ -585,8 +593,15 @@ def _recorded_sources_match(installed: Distribution, root: Path, sources: tuple[
     expected = {root / source for source in sources}
     seen: set[Path] = set()
     try:
+        # RECORD may use the virtualenv's launch path while the package root is
+        # canonical. Accept only an alias of that root, keeping the file checks below.
+        prefix = Path(installed.locate_file(""))
+        aliases = {}
+        if prefix != root and prefix.resolve() == root:
+            aliases = {prefix / source: root / source for source in sources}
         for item in installed.files or ():
             path = distribution_record_path(item)
+            path = aliases.get(path, path)
             if path not in expected:
                 continue
             if path in seen or path.is_symlink() or not path.is_file() or path.stat().st_size != item.size:
@@ -596,7 +611,7 @@ def _recorded_sources_match(installed: Distribution, root: Path, sources: tuple[
             if _record_digest(path.read_bytes(), item.hash.mode) != item.hash.value:
                 return False
             seen.add(path)
-    except (OSError, TypeError, ValueError, csv.Error):
+    except (OSError, RuntimeError, TypeError, ValueError, csv.Error):
         return False
     return seen == expected
 

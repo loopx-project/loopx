@@ -10,13 +10,13 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from ...presentation.answer_instruction import conversation_answer_instruction
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 
 PROJECT_CONVERSATION_OBJECTIVE = (
@@ -184,7 +184,7 @@ class ChatProjectContexts:
         if isinstance(steward, dict):
             if self.conversation_bindings is None:
                 raise ValueError("bound steward authority is unavailable")
-            selected = self.conversation_bindings.session_context(steward, session=session)
+            selected = self.conversation_bindings.steward_runtime_context(steward, session=session)
             return self.runtime_context(session, selected)
         saved = session.get("project_context")
         if not isinstance(saved, dict) or session.get("goal_id") is not None:
@@ -203,7 +203,7 @@ class ChatProjectContexts:
         if session.get("steward_context") is not None:
             if session.get("goal_id") != "loopx-manager" or session.get("channel_id") != selected["channel_id"]:
                 raise ValueError("steward audience mismatch")
-            from ...chat_manager import MANAGER_AGENT_OBJECTIVE
+            from ...chat.manager import MANAGER_AGENT_OBJECTIVE
             return {"project": Path(selected["context"]["workspace_path"]), "objective": MANAGER_AGENT_OBJECTIVE,
                     "title": "Steward"}
         if session.get("goal_id") is not None or session.get("channel_id") != selected["channel_id"]:
@@ -288,6 +288,30 @@ def goal_runtime_root_override(registry: Mapping[str, object], fallback: Path | 
     if registry.get("common_runtime_root") or registry.get("registry_role") == "global-local":
         return None
     return str(fallback) if fallback is not None else None
+
+
+class GoalSourceController(Protocol):
+    @property
+    def registry_path(self) -> Path | None: ...
+
+    @property
+    def coordination_runtime_root(self) -> Path: ...
+
+
+def native_goal_source(controller: GoalSourceController, goal_id: str) -> tuple[Path, Path]:
+    """Resolve the registered Goal source for native Chat and managed work."""
+    from ...control_plane.projects.registry_codec import load_project_registry
+    from ...control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+
+    registry_path = controller.registry_path
+    if registry_path is None:
+        raise ValueError("the native Goal registry is unavailable")
+    registry = load_project_registry(registry_path)
+    route = resolve_goal_source_runtime_route(
+        registry_path=registry_path, goal_id=goal_id, registry=registry,
+        runtime_root_override=goal_runtime_root_override(registry, controller.coordination_runtime_root),
+    )
+    return Path(route["source_registry"]), Path(route["source_runtime_root"])
 
 
 def validate_project_native_executor(agent_id: str, project_context: Mapping[str, object]) -> None:

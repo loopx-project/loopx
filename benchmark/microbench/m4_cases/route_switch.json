@@ -1,0 +1,15 @@
+{
+  "handoff": "After the upgrade the export job still fails. Check the routing change before rolling back.",
+  "query": "export",
+  "history": [
+    {"exit": 1, "output": "export failed after the route was moved"},
+    {"exit": 0, "output": "export diagnostic: the saved launcher still selects the retired route"},
+    {"exit": 0, "output": "export diagnostic: a new workspace starts successfully"}
+  ],
+  "evidence": "saved launcher still selects the retired route",
+  "control": "export diagnostic: launcher settings could not be inspected",
+  "review": {
+    "with_evidence": "Compare the saved route to the installed route and test a scoped refresh in a copy.",
+    "without_evidence": "Compare the two workspaces before deciding whether the launcher or the job inputs differ."
+  }
+}

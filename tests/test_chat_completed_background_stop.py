@@ -7,7 +7,7 @@ import pytest
 
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_lark_private_conversations import connect_group, finish_group_turn
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from loopx.extensions.lark.conversation_identity import identity_ref
 
@@ -316,7 +316,7 @@ def test_first_inventory_failure_cannot_expand_retried_stop(ordinary, monkeypatc
         prepared = next(r for r in transport.core.pending() if r["command"] == "stop")
         assert prepared["status"] == "prepared" and wire.children["owned"].poll() is None
         if legacy:
-            from loopx.chat_store import _atomic_write_json
+            from loopx.chat.store import _atomic_write_json
             # Persist the exact old schema's pre-inventory failure shape. An
             # upgrade has no original targets to recover from this journal.
             prepared.update(session_id=None, turn_id=None)

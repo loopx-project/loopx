@@ -14,7 +14,7 @@ from loopx.capabilities.manager_context import (
 )
 from loopx.capabilities.manager_context import execution
 from loopx.chat import _turn_prompt, normalize_agent_response
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context.inspection import manager_index
 from loopx.control_plane.goals.activation import build_goal_activation
 from loopx.history import load_registry
@@ -449,7 +449,7 @@ def test_legal_brief_budget_survives_real_chat_dispatch(delegation_service, monk
     # but keep this admission oracle separate from the actual worker test.
     started = []
     monkeypatch.setattr(execution.Delegations, "_spawn", lambda _, operation: started.append(operation))
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     import loopx.chat.manager_context as manager_context
     controller = ChatRuntimeController(store=store, codex_bin="codex", registry_path=service.registry,
                                        manager_scope_resolver=lambda _: [service.goal_id])

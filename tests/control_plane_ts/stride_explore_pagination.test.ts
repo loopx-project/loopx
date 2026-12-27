@@ -72,6 +72,8 @@ test("supplemental citations keep available evidence distinct from unreadable or
     goal_facts: {}, obligation: null, explore_context: projectExploreTurnContext({...input, graph_enabled: false, harness_gate: {enabled: false}, plan: {}})});
   assert.equal(disabledExplore.explore_basis, undefined);
   assert.equal(disabledExplore.explore_result_pages, undefined);
+  const plannerOnly = context(projectExploreTurnContext({...input, graph_enabled: false, harness_gate: {enabled: true}}));
+  assert.doesNotMatch((plannerOnly.explore_basis as JsonObject).rule as string, /--todo-id|result_pages/);
   const [, before] = normalizeStrideDecision(withoutPages);
   const [, after] = normalizeStrideDecision(proposal);
   assert.equal(Object.values(after).reduce((a,b) => a+b, 0) - Object.values(before).reduce((a,b) => a+b, 0),
@@ -120,7 +122,13 @@ test("task-scoped pages replay canonical links without replacing the original gl
   const replay = projectExploreTurnContext({...input, review_pages: [scopedPage], review_todos: [task]});
   const ctx = context(replay), proposal = decision([scopedPage]);
   assert.deepEqual(ctx.explore_basis, original.explore_basis, "admitted replan evidence retains its original identity");
+  const rule = (original.explore_basis as JsonObject).rule as string;
+  assert.match(rule, /--todo-id/);
+  assert.match(rule, /\btodo_id\b/);
+  assert.match(rule, /explore_review\.revision/);
   assert.equal(qualify(ctx, proposal).accepted, true);
+  const {revision, offset, limit} = scopedPage;
+  assert.equal(qualify(ctx, decision([{revision, offset, limit}])).accepted, false);
   assert.equal(qualify(context(projectExploreTurnContext({...input, review_pages: [scopedPage]})), proposal).accepted, false);
   for (const changed of [{...task, claimed_by: "peer"}, {...task, status: "done"},
     {...task, explore_result_node_refs: ["different-question"]}]) {

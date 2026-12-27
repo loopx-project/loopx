@@ -7,6 +7,7 @@ It starts no listener, model Turn, delegated task or heartbeat.
 from __future__ import annotations
 
 import hashlib
+from importlib import import_module
 import json
 import re
 import time
@@ -14,14 +15,39 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...chat_store import _read_json
-from ...control_plane.coordination.local_authority import CanonicalAuthorityRequired
-from ...control_plane.effect_runtime import effect_runtime_result
-from ...control_plane.todos.list_readback import list_goal_todos
-from ...file_lock import exclusive_file_lock, try_exclusive_file_lock, write_json_atomic
-from .goal_channel_transport import call, json_payload, lark_args
-from .inbox_reply import _message
-from .outbound import lark_readback_matches_outbound, present_lark_conversation_text
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "_read_json": ("loopx.chat.store", "_read_json"),
+    "CanonicalAuthorityRequired": ("loopx.control_plane.coordination.local_authority", "CanonicalAuthorityRequired"),
+    "effect_runtime_result": ("loopx.control_plane.effect_runtime", "effect_runtime_result"),
+    "list_goal_todos": ("loopx.control_plane.todos.list_readback", "list_goal_todos"),
+    "exclusive_file_lock": ("loopx.file_lock", "exclusive_file_lock"),
+    "try_exclusive_file_lock": ("loopx.file_lock", "try_exclusive_file_lock"),
+    "write_json_atomic": ("loopx.file_lock", "write_json_atomic"),
+    "call": ("loopx.extensions.lark.goal_channel_transport", "call"),
+    "json_payload": ("loopx.extensions.lark.goal_channel_transport", "json_payload"),
+    "lark_args": ("loopx.extensions.lark.goal_channel_transport", "lark_args"),
+    "_message": ("loopx.extensions.lark.inbox_reply", "_message"),
+    "lark_readback_matches_outbound": ("loopx.extensions.lark.outbound", "lark_readback_matches_outbound"),
+    "present_lark_conversation_text": ("loopx.extensions.lark.outbound", "present_lark_conversation_text"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 class LarkOwnerAttention:
@@ -41,7 +67,7 @@ class LarkOwnerAttention:
                 "error_code": None}
 
     def _read(self, path: Path) -> dict[str, Any]:
-        state = _read_json(path) if path.exists() else self._empty()
+        state = _resolve("_read_json")(path) if path.exists() else self._empty()
         if state.get("schema_version") != "lark_owner_attention_v0":
             raise ValueError("owner notification state is unavailable")
         return state
@@ -51,23 +77,25 @@ class LarkOwnerAttention:
         # Cold receipts retain full intent/proof without feeding a growing
         # history back through every planning RPC. Subject generations remain
         # in the hot journal, so compaction cannot re-notify an unchanged task.
+        read_json = _resolve("_read_json")
+        write_atomic = _resolve("write_json_atomic")
         for row in state["outbox"]:
             if row["status"] not in {"delivered", "superseded"}:
                 continue
             receipt = path.parent / "receipts" / path.stem / f"{row['id']}.json"
             if receipt.exists():
-                saved = _read_json(receipt)
+                saved = read_json(receipt)
                 if any(saved.get(key) != row.get(key) for key in ("id", "key", "digest", "intent", "message_id", "status")):
                     raise ValueError("notification receipt identity changed")
             else:
-                write_json_atomic(receipt, row, mode=0o600, directory_mode=0o700, fsync_directory=True)
+                write_atomic(receipt, row, mode=0o600, directory_mode=0o700, fsync_directory=True)
         state["outbox"] = [row for row in state["outbox"] if row["status"] not in {"delivered", "superseded"}]
-        write_json_atomic(path, state, mode=0o600, directory_mode=0o700, fsync_directory=True)
+        write_atomic(path, state, mode=0o600, directory_mode=0o700, fsync_directory=True)
 
     def health(self, binding_id: str) -> dict[str, Any]:
         try:
             state = self._read(self._path(binding_id))
-            return dict(effect_runtime_result("presentation.owner_attention.health", {"state": state}))
+            return dict(_resolve("effect_runtime_result")("presentation.owner_attention.health", {"state": state}))
         except (ValueError, OSError, KeyError, TypeError, RuntimeError):
             return {"available": False, "error_code": "notification_state_unavailable"}
 
@@ -95,8 +123,9 @@ class LarkOwnerAttention:
 
     def _route(self, binding: dict[str, Any], saved: dict[str, Any] | None = None, *,
                session_id: str | None = None, source_ref: str | None = None) -> dict[str, Any]:
+        read_json = _resolve("_read_json")
         candidates = [saved] if saved is not None else (
-            _read_json(path) for path in sorted(self.transport.root.glob("*.json"), reverse=True)
+            read_json(path) for path in sorted(self.transport.root.glob("*.json"), reverse=True)
             if re.fullmatch(r"[a-f0-9]{24}", path.stem))
         for record in candidates:
             if not isinstance(record, dict):
@@ -148,37 +177,39 @@ class LarkOwnerAttention:
                 # Only native error codes reach health; exception messages may
                 # contain private paths, credentials or untrusted source text.
                 failures.append({"goal_id": goal_id, "error_code": "canonical_authority_required"
-                                 if isinstance(exc, CanonicalAuthorityRequired) else "source_unavailable"})
+                                 if isinstance(exc, _resolve("CanonicalAuthorityRequired")) else "source_unavailable"})
         return {"goals": goals, "scope_goal_ids": scope, "unavailable_goal_ids": unavailable,
                 "source_complete": not unavailable, "source_failures": failures}
 
     def _goal_todos(self, goal_id: str) -> list[dict[str, Any]]:
+        list_todos = _resolve("list_goal_todos")
         controller = self.transport.core.controller
         args = dict(registry_path=controller.registry_path, goal_id=goal_id,
                     runtime_root_arg=str(controller.coordination_runtime_root), role="user")
-        listing = list_goal_todos(**args)
+        listing = list_todos(**args)
         if listing.get("ok") is not True or listing.get("todo_count") != len(listing.get("todos", [])):
             raise ValueError("the native Todo source is incomplete")
         todos = []
-        refs = effect_runtime_result("presentation.owner_attention.references", {"goal_id": goal_id, "todos": listing["todos"]})
+        refs = _resolve("effect_runtime_result")("presentation.owner_attention.references", {"goal_id": goal_id, "todos": listing["todos"]})
         for todo_id in refs["todo_ids"]:
-            detail = list_goal_todos(**args, todo_id=todo_id)
+            detail = list_todos(**args, todo_id=todo_id)
             if detail.get("ok") is not True or not detail.get("matched") or not isinstance(detail.get("todo"), dict):
                 raise ValueError("a native Todo changed while reading")
             todos.append(detail["todo"])
         return todos
 
     def _goal_failures(self, goal_id: str) -> list[dict[str, Any]]:
+        list_todos = _resolve("list_goal_todos")
         controller = self.transport.core.controller
         args = dict(registry_path=controller.registry_path, goal_id=goal_id,
                     runtime_root_arg=str(controller.coordination_runtime_root), status="blocked")
-        listing = list_goal_todos(**args)
+        listing = list_todos(**args)
         if listing.get("ok") is not True or listing.get("todo_count") != len(listing.get("todos", [])):
             raise ValueError("the native terminal Todo source is incomplete")
         failures = []
         for reference in listing["todos"]:
             # List rows may be compact. Exact reads own complete outcome terms.
-            detail = list_goal_todos(**args, todo_id=reference["todo_id"])
+            detail = list_todos(**args, todo_id=reference["todo_id"])
             if detail.get("ok") is not True or not detail.get("matched") or not isinstance(detail.get("todo"), dict):
                 raise ValueError("a native terminal Todo changed while reading")
             todo = detail["todo"]
@@ -209,19 +240,19 @@ class LarkOwnerAttention:
 
     @staticmethod
     def _plan(state: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
-        return dict(effect_runtime_result("presentation.owner_attention.plan",
+        return dict(_resolve("effect_runtime_result")("presentation.owner_attention.plan",
                     {"state": state, **snapshot}))
 
     @staticmethod
     def _observe(state: dict[str, Any], row: dict[str, Any], event: str, **facts: Any) -> dict[str, Any]:
-        return dict(effect_runtime_result("presentation.owner_attention.observe",
+        return dict(_resolve("effect_runtime_result")("presentation.owner_attention.observe",
                     {"state": state, "id": row["id"], "event": event, "now": time.time(), **facts}))
 
     def configure(self, *, binding_id: str, binding_revision: int, revision: int, enabled: bool) -> None:
         if (type(enabled) is not bool or type(revision) is not int or type(binding_revision) is not int):
             raise ValueError("select the current notification settings")
         path = self._path(binding_id)
-        with exclusive_file_lock(path, operation="configure_owner_notifications"):
+        with _resolve("exclusive_file_lock")(path, operation="configure_owner_notifications"):
             binding = self._binding(binding_id, binding_revision)
             state = self._read(path)
             if state["revision"] != revision:
@@ -238,25 +269,26 @@ class LarkOwnerAttention:
         observed = self.transport.bindings.observe(route["profile"])
         if observed["provider_ref"] != binding["provider_ref"] or observed["operator_ref"] != binding["operator_ref"]:
             return None
-        result = call(self.transport.runner, lark_args(cli_bin=self.transport.cli_bin, profile=route["profile"],
+        result = _resolve("call")(self.transport.runner, _resolve("lark_args")(cli_bin=self.transport.cli_bin, profile=route["profile"],
             tail=["im", "+messages-mget", "--message-ids", row["message_id"], "--as", "bot", "--no-reactions", "--format", "json"]))
-        message = _message(json_payload(result), row["message_id"])
+        message = _resolve("_message")(_resolve("json_payload")(result), row["message_id"])
         sender = message.get("sender", {}) if message else {}
         matches = bool(result.get("returncode") == 0 and message and not message.get("deleted")
                     and message.get("chat_id") == route["event"]["chat_id"] and sender.get("sender_type") == "app"
                     and sender.get("id") == observed["bot_app_id"]
-                    and lark_readback_matches_outbound(outbound_text=row["intent"]["text"], message=message))
+                    and _resolve("lark_readback_matches_outbound")(outbound_text=row["intent"]["text"], message=message))
         return {"message_id": row["message_id"], "chat_id": message["chat_id"], "app_id": sender["id"],
                 "message_sha256": hashlib.sha256(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()} if matches else None
 
     def reconcile(self) -> int:
+        try_lock = _resolve("try_exclusive_file_lock")
         verified = 0
         # Each binding has one fenced outbox across processes. The caller uses
         # the existing bounded outbound pool, never a new message consumer.
         for path in sorted(self.root.glob("*.json")):
             if not re.fullmatch(r"[a-f0-9]{24}", path.stem):
                 continue
-            with try_exclusive_file_lock(path, operation="deliver_owner_notifications") as acquired:
+            with try_lock(path, operation="deliver_owner_notifications") as acquired:
                 if not acquired:
                     continue
                 try:
@@ -289,14 +321,14 @@ class LarkOwnerAttention:
                         # authorized route, even if that Todo was withdrawn.
                         route = self._route(binding, state["route"])
                         if row["status"] == "pending":
-                            text = present_lark_conversation_text(row["body"])
+                            text = _resolve("present_lark_conversation_text")(row["body"])
                             intent = {"route": route, "text": text, "idempotency_key": "owner-attn-" + row["id"][:32]}
                             state = self._observe(state, row, "write_started", intent=intent)
                             self._write(path, state)  # frozen before provider effect
-                            result = call(self.transport.runner, lark_args(cli_bin=self.transport.cli_bin, profile=route["profile"],
+                            result = _resolve("call")(self.transport.runner, _resolve("lark_args")(cli_bin=self.transport.cli_bin, profile=route["profile"],
                                 tail=["im", "+messages-send", "--as", "bot", "--chat-id", route["event"]["chat_id"],
                                       "--text", text, "--idempotency-key", intent["idempotency_key"], "--json"]))
-                            payload = json_payload(result)
+                            payload = _resolve("json_payload")(result)
                             message_id = (payload.get("data") or {}).get("message_id")
                             state = self._observe(state, row, "spawn_failed" if result.get("spawn_failed") else "write_observed",
                                                   message_id=message_id)

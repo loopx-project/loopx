@@ -15,9 +15,6 @@ if str(ROOT) not in sys.path:
 from loopx.control_plane.quota.should_run import (  # noqa: E402
     build_quota_should_run,
 )
-from loopx.control_plane.todos.backlog_hygiene_adapter import (  # noqa: E402
-    triage_todo_backlog_hygiene,
-)
 from loopx.control_plane.work_items.progress_observation import (  # noqa: E402
     build_replan_action_packet,
     build_replan_context,
@@ -98,11 +95,26 @@ def main() -> int:
         },
     ]
 
-    report = triage_todo_backlog_hygiene(
-        sample_backlog,
-        observed_at="2026-12-07T10:00:00Z",
-        agent_id="builder-a",
+    sample_obligation = {
+        "schema_version": "autonomous_replan_obligation_v0",
+        "required": True,
+        "obligation_id": "replan-sample-backlog01",
+        "agent_id": "builder-a",
+        "triggers": [{"kind": "workspace_guard_stall"}],
+        "stop_condition": "stop if owner action is required",
+    }
+    sample_replan_ctx = cast(
+        dict[str, Any],
+        build_replan_context(
+            sample_obligation,
+            goal_id="smoke-hygiene-goal",
+            agent_id="builder-a",
+            newest_first_runs=(),
+            todo_items=sample_backlog,
+            observed_at="2026-12-07T10:00:00Z",
+        ),
     )
+    report = sample_replan_ctx["todo_backlog_hygiene"]
     assert report["schema_version"] == "todo_backlog_hygiene_v0", report
     assert report["totals"]["requires_replan_triage"] is True, report
     assert report["totals"]["healthy_waiting_count"] == 1, report

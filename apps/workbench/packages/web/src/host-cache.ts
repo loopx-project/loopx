@@ -9,6 +9,9 @@ import type { PetBust } from './pet';
  */
 
 const KEY = 'calli.host.v1';
+// A fresh capability list or a generic chat draft must never overwrite a manual Loop choice.
+const LOOP_AGENT_KEY = 'calli.loop-agent.v1';
+const unsavedLoopAgents = new Map<string, string>();
 const PET_KEY = 'calli.pet.v1';
 const MAX_HOSTS = 8;
 
@@ -43,12 +46,14 @@ function readStore(key: string): Record<string, unknown> {
   }
 }
 
-function writeStore(key: string, entries: Record<string, unknown>): void {
+function writeStore(key: string, entries: Record<string, unknown>): boolean {
   try {
     const recent = Object.entries(entries).filter((e): e is [string, { at: number }] => typeof (e[1] as { at?: unknown } | null)?.at === 'number').sort((a, b) => b[1].at - a[1].at).slice(0, MAX_HOSTS);
     loginCacheStorage().setItem(key, JSON.stringify(Object.fromEntries(recent)));
+    return true;
   } catch {
     // Storage full or disabled: this page still keeps its copy in memory.
+    return false;
   }
 }
 
@@ -129,6 +134,20 @@ export function rememberDraft(hostId: string | null, draft: DraftChoice): void {
   putHostState(hostId, { draft }, changed);
 }
 
+export function cachedLoopAgent(hostId: string | null): string | undefined {
+  const key = hostKey(hostId);
+  const choice = readStore(LOOP_AGENT_KEY)[key] as { agent?: unknown } | undefined;
+  return unsavedLoopAgents.get(key) ?? (typeof choice?.agent === 'string' && choice.agent.trim() ? choice.agent : undefined);
+}
+
+export function rememberLoopAgent(hostId: string | null, agent: string): void {
+  if (!agent.trim()) return;
+  const key = hostKey(hostId);
+  const saved = writeStore(LOOP_AGENT_KEY, { ...readStore(LOOP_AGENT_KEY), [key]: { at: Date.now(), agent } });
+  if (saved) unsavedLoopAgents.delete(key);
+  else unsavedLoopAgents.set(key, agent);
+}
+
 /** Each agent's model list as it last stood, without the load readings that were live then. */
 export function cachedModels(hostId: string | null): Record<string, ModelOption[]> | null {
   return readModels(hostState(hostId)?.models);
@@ -207,5 +226,6 @@ export function rememberPetBust(hostId: string | null, bust: PetBust): void {
 export function clearHostCache(): void {
   memory.clear();
   petMemory.clear();
-  try { loginCacheStorage().removeItem(KEY); loginCacheStorage().removeItem(PET_KEY); } catch { /* Storage may be disabled. */ }
+  unsavedLoopAgents.clear();
+  try { loginCacheStorage().removeItem(KEY); loginCacheStorage().removeItem(PET_KEY); loginCacheStorage().removeItem(LOOP_AGENT_KEY); } catch { /* Storage may be disabled. */ }
 }

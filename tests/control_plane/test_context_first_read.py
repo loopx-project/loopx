@@ -1392,7 +1392,7 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     assert opening["/heartbeat_receipt/turn_instance_id"] == "wide-ready"
     assert opening["/selected_todo/todo_id"] == TODO_ID
     assert opening["/interaction_contract/cli_channel/execution_preparation/state"] == "ready"
-    assert opening["/goal_boundary/requires_parent_approval"] == ["publish"]
+    assert "/goal_boundary/requires_parent_approval" not in opening
     assert opening["/goal_boundary/stop_condition"] == source["goal_boundary"]["stop_condition"]
     required_reads = "/interaction_contract/agent_channel/required_reads"
     assert opening[required_reads] == source["interaction_contract"]["agent_channel"]["required_reads"]
@@ -2206,6 +2206,50 @@ def test_ready_quota_cli_opening_bounds_suggested_outcomes_and_discloses_parents
     assert len(recovered[first]["requirements"]) == 25
     evidence = read_all(opening["/context_details/command_template"].replace("<pointer>", f"{first}/sources"))
     assert len(evidence[f"{first}/sources"]) == 3
+
+
+@pytest.mark.parametrize("navigation", ["linked", "unbound", "stale", "missing", "conflict"])
+def test_opening_keeps_current_goal_and_owner_hold_independent_of_navigation(
+    tmp_path, navigated_decision, navigation,
+):
+    content = navigated_decision["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
+    contract = content["goal_acceptance_contract"]
+    contract["goal_objective"] = {
+        "revision": 3, "digest": "b" * 64,
+        "objective": "Review the draft. Stop before publishing.",
+        "original_objective": "Publish the draft.",
+        "peer_adoption": [{"agent_id": "peer", "current": True, "revision": 3},
+                          {"agent_id": "author", "current": False, "revision": 2}],
+        "acceptance_gaps": [{"acceptance_summary": "Unrelated peer history. " * 5000}],
+    }
+    contract["acceptance_tree"] = {"pending_owner_gate": {"reason": "Owner approval required."}}
+    nav = content["outcome_context"]
+    if navigation == "unbound":
+        nav.update(coverage_complete=False, limitations=["selected_work_unbound"],
+                   suggested_outcome_ids=["current", "dependency", "independent"])
+    elif navigation == "stale":
+        nav["provider_revision"] = "older"
+    elif navigation == "missing":
+        del content["outcome_context"]
+    elif navigation == "conflict":
+        navigated_decision["agent_id"] = "peer"
+
+    view = native_context_capture_view(navigated_decision, tmp_path)
+    page, values = read_selection(view["first_read_command"])
+    base = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract"
+    for key in ("objective", "revision", "digest"):
+        assert values[f"{base}/goal_objective/{key}"] == contract["goal_objective"][key]
+    assert f"{base}/goal_objective/peer_adoption/0" not in values
+    if navigation == "conflict":
+        assert f"{base}/goal_objective/peer_adoption/1" not in values
+    else:
+        assert values[f"{base}/goal_objective/peer_adoption/1"]["current"] is False
+    assert values[f"{base}/acceptance_tree/pending_owner_gate"] == contract["acceptance_tree"]["pending_owner_gate"]
+    assert "Unrelated peer history." not in page["content"]
+    assert "Publish the draft." not in page["content"]
+    assert (f"{base}/outcome_requirements/outcomes/0" in values) == (navigation == "linked")
+    assert f"{base}/outcome_requirements/outcomes/2/requirements" not in values
+    assert json.loads(Path(view["recovery"]["path"]).read_bytes()) == navigated_decision
 
 
 def test_initial_read_does_not_expand_unbound_navigation(tmp_path, navigated_decision):

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 def test_events_after_does_not_scan_the_cached_prefix(tmp_path: Path) -> None:

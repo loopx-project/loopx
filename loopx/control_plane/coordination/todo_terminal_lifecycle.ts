@@ -71,6 +71,7 @@ import {
 import {prepareCoordinationTodoTerminalSuccessors} from "./todo_successor_derivation.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
   evaluateSameTurnTerminalUpgradeFence,
   isLifecycleCloseout,
@@ -636,8 +637,14 @@ function activeLease(lease: JsonObject | undefined, now: Date): boolean {
   if (lease === undefined || lease.status !== "active" || typeof lease.expires_at !== "string") {
     return false;
   }
-  const expiresAt = new Date(lease.expires_at);
-  return !Number.isNaN(expiresAt.valueOf()) && expiresAt.valueOf() > now.valueOf();
+  // Date.parse rolls T24:00 to the next midnight and treats a timezone-less
+  // clock as local time. Lease deadlines use the same calendar-checked codec
+  // as leaseIsActive: reject hour 24, and read a missing zone as UTC.
+  const expiresAt = parseIsoTimestamp(lease.expires_at);
+  if (expiresAt === null) {
+    throw new AuthorityStoreProtocolError("active lease expires_at must be a valid timestamp");
+  }
+  return expiresAt.valueOf() > now.valueOf();
 }
 
 function leaseFact(lease: JsonObject | undefined, now: Date): JsonObject | null {
@@ -1356,8 +1363,10 @@ export async function executeCoordinationTodoTerminalLifecycle(
     );
   }
 
-  const terminalDecisionReceipt = authority.authority_mode === "delegated_orchestration_override"
-    ? {...authority, authority_reason: input.authority_reason} : authority;
+  const terminalDecisionReceipt = (
+    authority.authority_mode === "delegated_orchestration_override" ||
+    authority.authority_mode === "owner_confirmed_unclaimed_override"
+  ) ? {...authority, authority_reason: input.authority_reason} : authority;
 
   if (authority.outcome === "no_change" && (edit === null || !edit.changed) && terminalUpgradeReceipt === null) {
     const existingSuccessorIds = Array.isArray(todo.successor_todo_ids)

@@ -6,6 +6,7 @@ const runtimeRecovery = document.querySelector("#runtime-recovery");
 const pageStarted = performance.now();
 let lastTiming = null;
 let timingObservedAt = pageStarted;
+let retryObservedAt = pageStarted;
 let bootState = null;
 let observedEnvironment = null;
 const runtimeRecoveryTitles = {
@@ -21,12 +22,22 @@ const runtimeRecoveryTitles = {
 function serviceRecoveryPending(state) {
   return state?.phase === "service_error" && Object.hasOwn(runtimeRecoveryTitles, state.details?.code);
 }
+function servicePortOccupied(state) {
+  return state?.phase === "service_error" && state.details?.code === "service_port_occupied";
+}
+function occupiedPortLabel(state) {
+  const port = state?.details?.port;
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? `端口 ${port}` : "端口 8767";
+}
 function renderStartup(result) {
   const state = result?.state;
   bootState = state;
   if (Number.isFinite(result?.startup?.elapsed_ms) && result.startup.elapsed_ms >= 0) {
     lastTiming = result.startup.elapsed_ms;
     timingObservedAt = performance.now();
+  }
+  if (Number.isFinite(state?.details?.retry_after_ms) && state.details.retry_after_ms >= 0) {
+    retryObservedAt = performance.now();
   }
   const showRecovery = state?.phase === "service_error" && state.details?.show_runtime_recovery === true;
   runtimeRecovery.hidden = !showRecovery;
@@ -43,18 +54,22 @@ function renderStartup(result) {
   };
   const serviceTitles = {
     ...runtimeRecoveryTitles,
+    service_port_occupied: "本地端口被其他程序占用",
     chat_work_pending: "管家正在处理请求，完成后自动连接",
     chat_state_unverified: "正在核验管家任务状态，稍后自动重试",
     chat_service_unverified: "正在确认管家服务切换，稍后自动重试",
   };
   if (Object.hasOwn(titles, state?.phase)) {
-    status.textContent = state.phase === "service_error"
-      ? serviceTitles[state.details?.code] || titles.service_error
-      : titles[state.phase];
+    const portOccupied = servicePortOccupied(state);
+    status.textContent = portOccupied
+      ? `本地${occupiedPortLabel(state)} 被其他程序占用`
+      : state.phase === "service_error"
+        ? serviceTitles[state.details?.code] || titles.service_error
+        : titles[state.phase];
     if (showRecovery) status.textContent = "无法确认本机服务的运行时版本";
     const waiting = serviceRecoveryPending(state);
-    panel.dataset.state = waiting ? "waiting" : "loading";
-    panel.setAttribute("aria-busy", String(!waiting));
+    panel.dataset.state = portOccupied ? "error" : waiting ? "waiting" : "loading";
+    panel.setAttribute("aria-busy", String(!(waiting || portOccupied)));
   }
   updateStartupElapsed();
 }
@@ -68,8 +83,14 @@ function updateStartupElapsed() {
         : "可清除上次的版本选择，用本机默认运行时重新连接。";
     return;
   }
+  if (servicePortOccupied(bootState)) {
+    const remaining = Math.max(0, (bootState.details.retry_after_ms ?? 0) - (performance.now() - retryObservedAt));
+    bootElapsed.textContent = remaining > 0 ? `${Math.ceil(remaining / 1000)} 秒后自动重试` : "正在重新检测端口";
+    bootDetail.textContent = `LoopX 不会强制结束外部进程。请停止或修改占用${occupiedPortLabel(bootState)} 的程序，释放后会自动连接；也可展开「恢复与更新」立即重试。`;
+    return;
+  }
   if (serviceRecoveryPending(bootState)) {
-    const remaining = Math.max(0, (bootState.details.retry_after_ms ?? 0) - (performance.now() - timingObservedAt));
+    const remaining = Math.max(0, (bootState.details.retry_after_ms ?? 0) - (performance.now() - retryObservedAt));
     bootElapsed.textContent = remaining > 0 ? `${Math.ceil(remaining / 1000)} 秒后自动重试` : "正在重新连接";
     bootDetail.textContent = ["native_observer_provider_binding_required", "native_observer_provider_upgrade_required", "native_observer_requires_target_runtime"].includes(bootState.details.code)
       ? "现有服务保持运行。请展开「恢复与更新」查看所需组件；重复重启不会补齐组件。"
@@ -96,13 +117,13 @@ function updateStartupElapsed() {
 }
 setInterval(updateStartupElapsed, 1000);
 window.loopxBootFailed = (message) => {
-  if (bootState?.phase === "connecting" || serviceRecoveryPending(bootState)) return;
+  if (bootState?.phase === "connecting" || serviceRecoveryPending(bootState) || servicePortOccupied(bootState)) return;
   panel.dataset.state = "error";
   panel.setAttribute("aria-busy", "false");
   status.textContent = message;
 };
 window.loopxBootRetrying = () => {
-  if (["error", "runtime_required"].includes(bootState?.phase) || serviceRecoveryPending(bootState)) return;
+  if (["error", "runtime_required"].includes(bootState?.phase) || serviceRecoveryPending(bootState) || servicePortOccupied(bootState)) return;
   panel.dataset.state = "loading";
   panel.setAttribute("aria-busy", "true");
   status.textContent = "正在重新连接本地控制面";
@@ -153,6 +174,7 @@ const errors = {
   service_runtime_route_unverified: "系统服务来源暂时无法验证。App 会自动复查，来源确认后继续连接；自定义配置保持不变。",
   service_runtime_alignment_failed: "服务版本切换未完成，已尝试恢复原配置。App 会自动重试。",
   service_runtime_rollback_failed: "原服务尚未恢复。App 会自动重试恢复，并保留诊断信息。",
+  service_port_occupied: "本地服务端口被其他程序占用，LoopX 不会强制结束外部进程。请停止或修改占用端口的程序，释放后会自动连接，也可点击「立即重试」。",
   chat_work_pending: "管家正在处理已有请求，完成后会自动切换服务并连接工作区。无需强退或重复发送。",
   chat_state_unverified: "暂时无法核验管家服务的任务状态。连接会自动重试；请保留诊断信息。",
   chat_service_unverified: "管家服务切换尚未确认。连接会自动重试；可保留诊断信息，或通过原安装方式更新 LoopX。",
@@ -358,7 +380,7 @@ function escalateFromSnapshot(state) {
     document.querySelector(".recovery").open = true;
   } else {
     escalated = false;
-    if (serviceRecoveryPending(state)) return;
+    if (serviceRecoveryPending(state) || servicePortOccupied(state)) return;
     panel.dataset.state = "loading";
     panel.setAttribute("aria-busy", "true");
     status.textContent = "正在重新连接本地控制面";

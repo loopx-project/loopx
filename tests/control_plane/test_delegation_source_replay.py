@@ -42,7 +42,7 @@ def sqlite_saved_handoff(sqlite_delegation_service, monkeypatch, request):
 
 def test_background_source_recovery_cannot_create_or_retarget_execution(sqlite_saved_handoff, monkeypatch):
     root, worker, binding, (store, session, turn, _, receipt, policy), operation = sqlite_saved_handoff
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     calls = []
     monkeypatch.setattr(execution.Delegations, "_spawn", lambda *_args, **kwargs: calls.append(kwargs))

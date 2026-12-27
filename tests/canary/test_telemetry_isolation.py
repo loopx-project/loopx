@@ -14,6 +14,29 @@ import pytest
 from loopx.canary import runner
 
 
+def _fixture_exited(pid: int) -> bool:
+    """Require absence or a confirmed zombie, even when ps is unavailable."""
+    assert pid > 0
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        status = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True,
+        )
+    except (FileNotFoundError, PermissionError):
+        return False
+    if status.returncode == 0 and status.stdout.strip().startswith("Z"):
+        return True
+    # The process may have exited between the two probes.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX owned process-group regression")
 @pytest.mark.parametrize("outcome", ["timeout", "exited_leader", "cancelled"])
 def test_smoke_failure_reaps_children_before_cleaning_fixture(tmp_path, monkeypatch, outcome):
@@ -76,8 +99,7 @@ def test_smoke_failure_reaps_children_before_cleaning_fixture(tmp_path, monkeypa
                 assert result['status'] == 'timed_out' and not result['ok']
             assert unrelated.poll() is None
             child_pid = int(ready.read_text())
-            status = subprocess.run(["ps", "-p", str(child_pid), "-o", "stat="], capture_output=True, text=True).stdout.strip()
-            assert not status or status.startswith("Z"), "owned child survived cleanup"
+            assert _fixture_exited(child_pid), "owned child survived cleanup"
             assert not effect.exists(), "child performed a late effect before cleanup returned"
         finally:
             if ready.exists():
@@ -180,6 +202,8 @@ def test_runtime_started_by_smoke_is_stopped_before_fixture_cleanup(tmp_path, mo
     import os
     import sys
     import tempfile
+    # This test observes a daemon across subprocess exits. Stdio workers exit with the caller.
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", "tcp")
     examples = tmp_path / "examples"
     examples.mkdir()
     (examples / "runtime.py").write_text(
@@ -260,6 +284,7 @@ def test_smoke_retires_every_owned_runtime_revision(
     marker = tmp_path / "owned-runtimes.json"
     retirement_started = tmp_path / "first-retirement-started"
     allow_retirement = tmp_path / "allow-first-retirement"
+    retirement_released = tmp_path / "first-retirement-released"
     delay_setup = ""
     delay_reset = ""
     if delay_first_retirement:
@@ -269,6 +294,7 @@ def test_smoke_retires_every_owned_runtime_revision(
             "const exit = process.exit.bind(process);\n"
             f"process.exit = code => {{ writeFileSync({json.dumps(str(retirement_started))}, 'ready');\n"
             f"const poll = setInterval(() => {{ if (existsSync({json.dumps(str(allow_retirement))})) {{\n"
+            f"writeFileSync({json.dumps(str(retirement_released))}, 'released');"
             "clearInterval(poll); exit(code); } }, 10); };\n",
             encoding="utf-8",
         )
@@ -341,11 +367,7 @@ def test_smoke_retires_every_owned_runtime_revision(
             assert retirement_started.exists(), "first runtime never entered shutdown"
             assert "managed runtime still exiting" in result["reason"]
         for index, info in enumerate(recorded["infos"]):
-            status = subprocess.run(
-                ["ps", "-p", str(info["pid"]), "-o", "stat="],
-                capture_output=True, text=True, check=False,
-            ).stdout.strip()
-            exited = not status or status.startswith("Z")
+            exited = _fixture_exited(info["pid"])
             if delay_first_retirement and index == 0:
                 assert not exited, "the first runtime exited before its barrier was released"
             else:
@@ -367,17 +389,15 @@ def test_smoke_retires_every_owned_runtime_revision(
                     pass
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
-                states = [subprocess.run(
-                    ["ps", "-p", str(info["pid"]), "-o", "stat="],
-                    capture_output=True, text=True, check=False,
-                ).stdout.strip() for info in recorded["infos"]]
-                if all(not state or state.startswith("Z") for state in states):
+                if all(_fixture_exited(info["pid"]) for info in recorded["infos"]):
                     break
                 time.sleep(.05)
             else:
                 pytest.fail("owned regression runtime did not exit")
             if Path(recorded["root"]).exists():
                 shutil.rmtree(recorded["root"])
+    if delay_first_retirement:
+        assert retirement_released.exists(), "runtime never observed the release barrier"
 
 
 def test_smoke_reports_cleanup_failure_and_retains_the_owned_fixture(tmp_path, monkeypatch):

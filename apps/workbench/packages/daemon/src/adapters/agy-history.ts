@@ -321,7 +321,7 @@ export function unquoteJsonScalar(value: unknown): string {
   return value;
 }
 
-function agyToolKind(name: string): string {
+export function agyToolKind(name: string): string {
   switch (name) {
     case 'run_command':
     case 'manage_task':
@@ -342,7 +342,7 @@ function agyToolKind(name: string): string {
   }
 }
 
-function agyToolTitle(name: string, args: Record<string, unknown>): string {
+export function agyToolTitle(name: string, args: Record<string, unknown>): string {
   for (const key of ['CommandLine', 'Path', 'Query', 'Pattern', 'query', 'Role', 'toolSummary']) {
     const val = unquoteJsonScalar(args[key]);
     if (val.trim()) return val.trim();
@@ -392,42 +392,14 @@ interface PendingToolCall {
   kind?: string;
 }
 
-export function extractAgySubagentSystemPrompt(raw: string): string {
-  if (!raw || !raw.trim()) return '';
-  const blocks = [...raw.matchAll(/<SYSTEM_MESSAGE>\r?\n?([\s\S]*?)\r?\n?<\/SYSTEM_MESSAGE>/g)].map((m) => m[1]!.trim());
-  const candidates = blocks.length ? blocks : [raw.trim()];
-  const out: string[] = [];
-  for (const block of candidates) {
-    if (!block || /^\[board\]\s+the latest message is\b/i.test(block)) continue;
-    const messages = [...block.matchAll(/\[Message\]\s+timestamp=[^\s]+\s+sender=([^\s]+)\s+priority=[^\s]+\s+content=([\s\S]*?)(?=\s*\[Message\]\s+timestamp=|$)/g)];
-    if (messages.length) {
-      for (const match of messages) {
-        const sender = match[1]!.trim();
-        const body = match[2]!.trim();
-        if (!body) continue;
-        if (sender === 'system' && /^\[(?:swarm|board)\]/i.test(body)) continue;
-        out.push(body);
-      }
-    } else {
-      out.push(block);
-    }
-  }
-  return out.join('\n\n').trim();
-}
-
 /**
  * Streams an Antigravity `transcript_full.jsonl` (or `transcript.jsonl`) into Workbench `HistoryTurn[]`
  * without starting a subprocess or mutating native state.
  */
-export async function readAgyHistory(
-  transcriptPath: string,
-  brainDir: string,
-  options?: { includeSystemTurns?: boolean },
-): Promise<HistoryTurn[]> {
+export async function readAgyHistory(transcriptPath: string, brainDir: string): Promise<HistoryTurn[]> {
   const turns: HistoryTurn[] = [];
   let current: HistoryTurn | null = null;
   let pendingTools: PendingToolCall[] = [];
-  let pendingSystemPrompts: string[] = [];
   const stream = createReadStream(transcriptPath, { encoding: 'utf8' });
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   try {
@@ -445,30 +417,11 @@ export async function readAgyHistory(
 
       if (type === 'USER_INPUT' || source === 'USER_EXPLICIT' || source === 'USER') {
         pendingTools = [];
-        pendingSystemPrompts = [];
         const text = extractAgyUserText(typeof record.content === 'string' ? record.content : '');
         const images = await loadAgyMediaImages(record.media, brainDir);
         current = { text, images, events: [] };
         turns.push(current);
         continue;
-      }
-
-      if (options?.includeSystemTurns && type === 'SYSTEM_MESSAGE') {
-        const sysText = extractAgySubagentSystemPrompt(typeof record.content === 'string' ? record.content : '');
-        if (sysText) pendingSystemPrompts.push(sysText);
-        continue;
-      }
-
-      if (options?.includeSystemTurns && type === 'PLANNER_RESPONSE') {
-        if (!current || (pendingSystemPrompts.length > 0 && current.events.length > 0)) {
-          pendingTools = [];
-          current = { text: pendingSystemPrompts.join('\n\n'), images: [], events: [] };
-          pendingSystemPrompts = [];
-          turns.push(current);
-        } else if (pendingSystemPrompts.length > 0 && !current.text) {
-          current.text = pendingSystemPrompts.join('\n\n');
-          pendingSystemPrompts = [];
-        }
       }
 
       if (!current) continue;

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { waitForHttp } from "../dashboard-browser-smoke-support.mjs";
-import { resolveTestPython } from "../../scripts/test-python.mjs";
+import { testPythonScript } from "../../scripts/test-python.mjs";
 import { outputDir, repoRoot } from "./fixture.mjs";
 import { fetchWorkspaceBackend, openWorkspacePage } from "./scenario-context.mjs";
 
@@ -22,8 +22,8 @@ export const runtimeReadinessLiveScenario = {
   requiresBackendReadback: true,
   async run({ browser, collectCoverage, url }) {
     const root = await mkdtemp(join(tmpdir(), "loopx-readiness-live-"));
-    const python = resolveTestPython({ repoRoot });
-    const child = spawn(python, ["-u", resolve(repoRoot, "examples/personal-workspace-browser/runtime-readiness-backend.py"), root, "--with-goal"], { cwd: repoRoot, env: { ...process.env, PYTHONPATH: repoRoot }, stdio: ["ignore", "pipe", "pipe"] });
+    const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/runtime-readiness-backend.py"), [root, "--with-goal"], { repoRoot });
+    const child = spawn(plan.command, plan.args, { cwd: repoRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
     const closed = once(child, "close");
     const lines = createInterface({ input: child.stdout });
     let diagnostics = "";

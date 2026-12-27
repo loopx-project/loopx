@@ -76,11 +76,10 @@ def test_publishing_a_goal_lets_a_host_thread_bind(served):
     project_registry = project / ".loopx" / "registry.json"
 
     code, refused = run_json_cli_inprocess(
-        "bind-agent-thread", "--goal-id", "legacy", "--thread-id", "thread-1",
-        "--host-surface", "workbench", "--agent-id", "claude-code",
+        "register-agent", "--goal-id", "legacy", "--agent-id", "reviewer",
         registry_path=served_registry, runtime_root=runtime,
     )
-    assert "publish-goal-route" in refused["error"]
+    assert code == 1 and "publish-goal-route" in refused["error"]
 
     code, preview = publish("--goal-id", "legacy", served_registry=served_registry, runtime=runtime)
     assert code == 0 and preview["ok"] is True and preview["dry_run"] is True
@@ -120,15 +119,15 @@ def test_publishing_a_goal_lets_a_host_thread_bind(served):
     assert repeated["written"] is False
 
 
-def test_the_bind_refusal_names_a_repair_command_the_cli_accepts(served):
+def test_the_register_agent_refusal_names_a_repair_command_the_cli_accepts(served):
     """A person copies the hint into a shell: the global ``--registry`` comes before the subcommand."""
     served_registry, project, runtime = served
     legacy(served_registry, project, runtime, "hinted")
     code, refused = run_json_cli_inprocess(
-        "bind-agent-thread", "--goal-id", "hinted", "--thread-id", "thread-1",
-        "--host-surface", "workbench", "--agent-id", "claude-code",
+        "register-agent", "--goal-id", "hinted", "--agent-id", "reviewer",
         registry_path=served_registry, runtime_root=runtime,
     )
+    assert code == 1, refused
     program, *tokens = shlex.split(re.search(r"`(loopx [^`]+)`", refused["error"]).group(1))
     assert program == "loopx"
     assert tokens[:5] == [
@@ -311,6 +310,95 @@ def test_a_declared_source_missing_the_goal_is_not_reported_as_already_routed(se
 
     assert project_registry.read_bytes() == project_before
     assert served_registry.read_bytes() == served_before
+
+
+def test_already_routed_requires_each_goal_to_remain_in_the_project_registry(served):
+    served_registry, project, runtime = served
+    for goal_id in ("one", "two"):
+        legacy(served_registry, project, runtime, goal_id)
+    code, published = publish(
+        "--goal-id", "one", "--goal-id", "two", "--execute",
+        served_registry=served_registry, runtime=runtime,
+    )
+    assert code == 0 and published["ok"] is True
+
+    # Paired case 1: both entries stay in the project registry.
+    for extra in ([], ["--execute"]):
+        code, checked = publish(
+            "--goal-id", "one", "--goal-id", "two", *extra,
+            served_registry=served_registry, runtime=runtime,
+        )
+        assert code == 0 and checked["ok"] is True and checked["written"] is False
+        assert checked["routed_goal_ids"] == ["one", "two"]
+        assert [row["action"] for row in checked["results"]] == ["already-routed", "already-routed"]
+
+    # Paired case 2: partial backup restore drops `one` while keeping `two`.
+    project_registry = project / ".loopx" / "registry.json"
+    restored = json.loads(project_registry.read_text())
+    restored["goals"] = [row for row in restored["goals"] if row["id"] == "two"]
+    project_registry.write_text(json.dumps(restored))
+    project_before = project_registry.read_bytes()
+    served_before = served_registry.read_bytes()
+
+    for extra in ([], ["--execute"]):
+        code, checked = publish(
+            "--goal-id", "one", "--goal-id", "two", *extra,
+            served_registry=served_registry, runtime=runtime,
+        )
+        assert code == 1 and checked["ok"] is False and checked["written"] is False
+        assert checked["routed_goal_ids"] == ["two"]
+        assert checked["unrouted_goal_ids"] == ["one"]
+        by_id = {row["goal_id"]: row for row in checked["results"]}
+        assert "declared source registry has no entry" in by_id["one"]["error"]
+        assert by_id["two"]["action"] == "already-routed"
+
+    assert project_registry.read_bytes() == project_before
+    assert served_registry.read_bytes() == served_before
+
+
+def test_a_distinct_global_local_registry_is_refused_before_any_write(served):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    alternate = runtime / "alternate.json"
+    payload = json.loads(served_registry.read_text()) | {"registry_role": "global-local"}
+    alternate.write_text(json.dumps(payload))
+    served_registry.unlink()
+    alternate_before = alternate.read_bytes()
+    project_registry = project / ".loopx" / "registry.json"
+
+    for extra in ([], ["--execute"]):
+        code, refused = publish(
+            "--goal-id", "legacy", *extra, served_registry=alternate, runtime=runtime,
+        )
+        assert code == 1 and refused["ok"] is False
+        assert "canonical shared registry" in refused["error"]
+
+    assert alternate.read_bytes() == alternate_before
+    assert not project_registry.exists()
+    assert not served_registry.exists()
+
+
+def test_a_symlink_alias_to_the_canonical_shared_registry_publishes_and_clears_preview(served):
+    served_registry, project, runtime = served
+    legacy(served_registry, project, runtime, "legacy")
+    alias = runtime / "global-alias.json"
+    alias.symlink_to(served_registry)
+    project_registry = project / ".loopx" / "registry.json"
+
+    code, preview = publish("--goal-id", "legacy", served_registry=alias, runtime=runtime)
+    assert code == 0 and preview["ok"] is True and preview["dry_run"] is True
+    assert not project_registry.exists()
+
+    code, published = publish(
+        "--goal-id", "legacy", "--execute", served_registry=alias, runtime=runtime,
+    )
+    assert code == 0 and published["ok"] is True and published["written"] is True
+    expected = str(project_registry.resolve())
+    assert entry(alias, "legacy")["source_registry"] == expected
+    assert entry(served_registry, "legacy")["source_registry"] == expected
+
+    code, after = publish(served_registry=alias, runtime=runtime)
+    assert code == 0 and after["ok"] is True and after["selected_goal_ids"] == []
 
 
 def test_a_declared_source_under_another_runtime_is_refused_before_its_existing_entry_is_kept(served, tmp_path):

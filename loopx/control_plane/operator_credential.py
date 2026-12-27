@@ -6,7 +6,7 @@ value, and it resolves nothing by itself.
 Selection is a separate decision owned by the surface that runs the work: the
 governed Turn host comes from ``turn_driver.host_binding.selected_turn_host``
 and the steward channel endpoint comes from
-``chat_manager.manager_channel_binding``. Both report the credential facts
+``loopx.chat.manager.manager_channel_binding``. Both report the credential facts
 quoted from here so their readback cannot drift apart, and both treat the
 credential as authentication for the configuration that runs. A configured
 credential is never a reason to re-point an explicitly selected surface: it

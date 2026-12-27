@@ -23,7 +23,7 @@ from .goal_channel_contracts import (
     default_goal_channel_binding_path,
     read_goal_channel_binding,
 )
-from .goal_channel_delivery_contract import goal_channel_delivery_route
+from .ts_bridge import goal_channel_delivery_route
 from .goal_channel_message_delivery import GoalChannelMessageDeliverySession
 from .goal_channel_targets import (
     default_goal_channel_target_path,

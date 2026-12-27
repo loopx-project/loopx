@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from test_chat_ordinary_project import ordinary  # noqa: F401
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.extensions.lark.conversation_identity import identity_ref
 from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
 

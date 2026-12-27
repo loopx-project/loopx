@@ -14,14 +14,14 @@ from loopx.attached_session import (
     complete_attached_agent_turn,
     select_current_attached_session,
 )
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.cli import main
-from loopx.chat_runtime import (
+from loopx.chat.runtime import (
     CODEX_GOAL_CHAT_MODE,
     ChatRuntimeController,
     CodexAppServerAdapter,
 )
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.goals.source_session_recreation import (
     RecreateGoalRequest,
     recreate_goal_instance,

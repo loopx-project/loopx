@@ -44,7 +44,7 @@ class ChatMonitorActionMixin:
         self, parameters: dict[str, Any], *, dry_run: bool,
         basis: dict[str, Any] | None = None, operation_id: str | None = None,
     ) -> dict[str, Any]:
-        from ..chat_actions import _monitor_metadata, _monitor_text
+        from .actions import _monitor_metadata, _monitor_text
 
         goal_id = str(parameters["goal_id"])
         operation = str(parameters["operation"])
@@ -84,6 +84,8 @@ class ChatMonitorActionMixin:
             elif operation == "resume":
                 kwargs.update(status="open")
             else:
+                if "claim_operation_id" in parameters:
+                    kwargs["claim_operation_id"] = parameters["claim_operation_id"]
                 stop_condition_raw = parameters.get("stop_condition")
                 if parameters.get("task_repository"):
                     kwargs["task_repository"] = parameters["task_repository"]
@@ -612,7 +614,7 @@ class ChatMonitorActionMixin:
     def _apply_monitor_update(
         self, proposal_id: str, proposal: dict[str, Any], parameters: dict[str, Any]
     ) -> dict[str, Any]:
-        from ..chat_actions import (
+        from .actions import (
             ProtectedActionGate,
             _digest,
             _opaque,

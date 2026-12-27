@@ -19,10 +19,10 @@ def main(provider, assets_dir, interrupted_step):
     # Run against this checkout when the smoke is launched as a standalone script.
     sys.path[:0] = [str(REPO), str(REPO / "tests/control_plane")]
     from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
-    from loopx import chat_server
+    from loopx.chat import server as chat_server
     from loopx.capabilities.native_chat import steward_monitor_scope
     from loopx.chat import monitor_actions, todo_creation
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.control_plane.effect_runtime import restart_effect_runtime
     from loopx.control_plane.todos import provider_projection

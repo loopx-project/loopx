@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
         "resolve-peer-route",
@@ -69,7 +70,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
     "authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
     "manager-inbox", "lark-inbox",
     "agent-context", "agent-directory", "agent-capabilities",
-    "handoff", "handoff-mode",
+    "handoff", "handoff-mode", "automation-cadence",
     "performance-diagnosis",
     "heartbeat-prompt",
     "heartbeat-prequota",
@@ -112,6 +113,13 @@ _INLINE_CHOICE_LIMIT = 12
 # A usage line longer than this (24 of 470 parsers; `todo` and `quota` exceed
 # 4 KB) is replaced in error output by a pointer to the command's --help.
 _ERROR_USAGE_LIMIT = 1000
+_ARGUMENT_VALIDATOR_FORMATTER = argparse.HelpFormatter(prog="", width=80)
+_STDLIB_VALIDATOR_FORMATTER_CLASSES = (
+    argparse.HelpFormatter,
+    argparse.RawDescriptionHelpFormatter,
+    argparse.RawTextHelpFormatter,
+    argparse.ArgumentDefaultsHelpFormatter,
+)
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -120,6 +128,21 @@ class LoopXArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs) -> None:
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
+
+    def add_argument(self, *args: Any, **kwargs: Any) -> argparse.Action:
+        if self.formatter_class not in _STDLIB_VALIDATOR_FORMATTER_CLASSES:
+            return super().add_argument(*args, **kwargs)
+        previous = self.__dict__.get("_validating_argument_metavar", False)
+        self._validating_argument_metavar = True
+        try:
+            return super().add_argument(*args, **kwargs)
+        finally:
+            self._validating_argument_metavar = previous
+
+    def _get_formatter(self) -> argparse.HelpFormatter:
+        if self.__dict__.get("_validating_argument_metavar"):
+            return _ARGUMENT_VALIDATOR_FORMATTER
+        return super()._get_formatter()
 
     def _hint_prog(self) -> str:
         """Keep short PATH launches, but never redirect a hint to another install."""
@@ -153,7 +176,9 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 
         names = [str(choice) for choice in choices]
         close = difflib.get_close_matches(str(value), names, n=3)
-        if len(names) > _INLINE_CHOICE_LIMIT:
+        if not names:
+            detail = f"see: {self._hint_prog()} --help"
+        elif len(names) > _INLINE_CHOICE_LIMIT:
             if getattr(action, "_loopx_root_commands", False):
                 detail = f"{len(names)} choices; see: {self._hint_prog()} commands --registered"
             else:
@@ -423,22 +448,22 @@ def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
     return 2
 
 
-def _command_argv(argv: list[str]) -> list[str]:
+def _global_prefix_length(argv: list[str]) -> int:
     index = 0
     while index < len(argv):
         value = argv[index]
         if value in GLOBAL_OPTIONS_WITH_VALUE:
-            if index + 1 >= len(argv):
-                return []
             index += 2
-            continue
-        if value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
+        elif value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
             index += 1
-            continue
-        if value.startswith("-"):
-            return []
-        return argv[index:]
-    return []
+        else:
+            break
+    return min(index, len(argv))
+
+
+def _command_argv(argv: list[str]) -> list[str]:
+    index = _global_prefix_length(argv)
+    return [] if index == len(argv) or argv[index].startswith("-") else argv[index:]
 
 
 def _top_level_command(argv: list[str]) -> str | None:
@@ -624,6 +649,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .cli_commands.quota_registration import register_quota_command
 
         register_quota_command(subparsers)
+    elif command == "automation-cadence":
+        from .cli_commands.automation_cadence import register_automation_cadence_command
+
+        register_automation_cadence_command(subparsers, add_subcommand_format)
     elif command == "task-lease":
         from .cli_commands.task_lease import register_task_lease_command
 
@@ -831,7 +860,10 @@ def _dispatch_common_command(
         from .cli_commands.registry_admin import handle_registry_admin_command
 
         return handle_registry_admin_command(
-            args, registry_path=registry_path, print_payload=print_payload,
+            args,
+            registry_path=registry_path,
+            print_payload=print_payload,
+            registry_was_supplied=bool(registry_was_configured),
         )
     if args.command == "host-mode-plan":
         from .cli_commands.host_mode_plan import handle_host_mode_plan_command
@@ -1269,6 +1301,7 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
         # Keep the explicit full CLI's handler and protected operations unchanged.
         result = handle_capability_command(
             args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+            registry_was_configured=registry_was_configured,
             output_format=output_format, print_payload=print_payload,
         )
     elif args.command in _CORE_UPDATE_COMMANDS:
@@ -1279,6 +1312,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             registry_was_supplied=user_supplied_registry(raw_argv),
             output_format=output_format, print_payload=print_payload,
             standalone_core=True,
+        )
+    elif args.command == "automation-cadence":
+        from .cli_commands.automation_cadence import handle_automation_cadence_command
+
+        result = handle_automation_cadence_command(
+            args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+            output_format=output_format, print_payload=print_payload,
         )
     elif args.command == "heartbeat-prequota":
         from .cli_commands.support_control_heartbeat import handle_heartbeat_prequota_command
@@ -1336,12 +1376,14 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             output_format=output_format, print_payload=print_payload,
         )
     elif args.command == "pr-review":
-        from .cli_commands.pr_review import handle_pr_review_command
-        from .paths import effective_runtime_root
+        from .cli_commands.pr_review import (
+            handle_pr_review_command,
+            resolve_pr_review_runtime_root,
+        )
 
         result = handle_pr_review_command(
             args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
-            runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
+            runtime_root=resolve_pr_review_runtime_root(args, registry_path),
         )
     elif args.command == "preset":
         from .cli_commands.preset import handle_preset_command
@@ -1464,11 +1506,9 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         WORKSPACE_DISTRIBUTION,
         (
             "loopx.chat",
-            "loopx.chat_manager",
-            "loopx.chat_runtime",
             "loopx.chat_server",
-            "loopx.chat_store",
             "loopx.dashboard_launcher",
+            "loopx.cli_commands.support_control",
             "loopx.cli_commands.support_control_chat",
             "loopx.cli_commands.support_control_chat_endpoint",
             "loopx.attached_session",
@@ -1487,9 +1527,16 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         ),
         builtin_cli_present=builtin_cli_present,
         resources=(
+            "loopx/chat/actions.py",
+            "loopx/chat/agent.py",
             "loopx/chat/endpoints.py",
             "loopx/chat/lark_api.py",
             "loopx/chat/loopx_mode.py",
+            "loopx/chat/manager.py",
+            "loopx/chat/runtime.py",
+            "loopx/chat/server.py",
+            "loopx/chat/session_open.py",
+            "loopx/chat/store.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
         ),
     )
@@ -1577,8 +1624,13 @@ def main(argv: list[str] | None = None) -> int:
         # Keep version local. Only a complete installation can render the full command list.
         parser, commands = build_cli_parser(parser_class=_SelectedArgumentParser)
         commands.metavar = "COMMAND"
+        # Stop at the first unbound option. Otherwise the empty registrar
+        # rejects the following command before argparse reports the option.
+        prefix = _global_prefix_length(raw_argv)
+        if prefix < len(raw_argv):
+            commands.required = False
         try:
-            parser.parse_args(raw_argv)
+            parser.parse_args(raw_argv[:prefix + 1])
         except _SelectedParseRejected as exc:
             return _run_full_cli(raw_argv, rejection=exc)
         return 0

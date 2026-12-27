@@ -19,17 +19,25 @@ from loopx.capabilities.native_chat.steward_managed_mode import (
 )
 from loopx.chat.endpoint_catalog import oar_chat_endpoints
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from loopx.hosts.oar_client import OarHostError
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, configure_native_goal_check
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "managed-turn-oar-agy-runtime"):
+        yield
 
 
 class _FakeOarClient:
@@ -43,14 +51,19 @@ class _FakeOarClient:
         steer_error: OarHostError | None = None,
         block_prompt_until: threading.Event | None = None,
         prompt_started: threading.Event | None = None,
+        capabilities: dict[str, object] | None = None,
+        stream_events: list[dict[str, object]] | None = None,
     ) -> None:
         self.responses = list(responses or ["Ready."])
         self.steer_landed = steer_landed
         self.steer_error = steer_error
         self.block_prompt_until = block_prompt_until
         self.prompt_started = prompt_started
+        self.capabilities = capabilities
+        self.stream_events = list(stream_events or [])
         self.opens: list[dict[str, object]] = []
         self.prompts: list[dict[str, object]] = []
+        self.stream_limits: list[tuple[float | None, float | None]] = []
         self.steers: list[dict[str, object]] = []
         self.closed: list[str] = []
         self.live_sessions: set[str] = set()
@@ -67,14 +80,24 @@ class _FakeOarClient:
             "model": params.get("model") or "gemini-4-argon",
             "effort": params.get("effort") or "high",
         }
-        return {"session_key": key, "native_session_id": native_id, **self.selections[key]}
+        return {
+            "session_key": key,
+            "native_session_id": native_id,
+            **(
+                {"capabilities": dict(self.capabilities)}
+                if self.capabilities is not None
+                else {}
+            ),
+            **self.selections[key],
+        }
 
     def prompt_stream(
         self,
         params: Any,
         *,
         on_event: Any,
-        timeout: float | None = None,
+        timeout: float | None,
+        idle_timeout: float | None = None,
         launch_guard: Any = None,
     ) -> dict[str, object]:
         if launch_guard is not None:
@@ -82,12 +105,15 @@ class _FakeOarClient:
                 resolved = params() if callable(params) else dict(params)
         else:
             resolved = params() if callable(params) else dict(params)
+        self.stream_limits.append((timeout, idle_timeout))
         self.prompts.append(dict(resolved))
         session_key = str(resolved.get("sessionKey") or resolved.get("session_key") or "")
         native_id = self._native_ids.get(session_key, "native-agy-1")
         on_event({"kind": "turn_started", "sessionId": native_id, "agentPath": []})
         if self.prompt_started is not None:
             self.prompt_started.set()
+        for extra in self.stream_events:
+            on_event({**extra, "sessionId": extra.get("sessionId", native_id), "agentPath": extra.get("agentPath", [])})
         if self.block_prompt_until is not None:
             assert self.block_prompt_until.wait(timeout=10.0)
         text = self.responses.pop(0) if self.responses else "Done."
@@ -107,6 +133,7 @@ class _FakeOarClient:
         input_id: str | None = None,
         expected_turn_id: str | None = None,
         require_steer: bool = False,
+        images: list[dict[str, str]] | None = None,
     ) -> dict[str, object]:
         self.steers.append({
             "session_key": session_key,
@@ -114,6 +141,7 @@ class _FakeOarClient:
             "input_id": input_id,
             "expected_turn_id": expected_turn_id,
             "require_steer": require_steer,
+            **({"images": [dict(img) for img in images]} if images is not None else {}),
         })
         if self.steer_error is not None:
             raise self.steer_error
@@ -196,11 +224,24 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     assert not resumed
     sid = session["session_id"]
     original_thread = session["upstream_thread_id"]
+    assert runtime.adapters[sid].idle_timeout_sec is runtime.adapters[sid].hard_timeout_sec is None
+    runtime.idle_timeout_sec, runtime.hard_timeout_sec = 17.0, 31.0
     history = store.messages(sid)
     runtime.adapters.pop(sid).close_session()
 
     def restore():
         return runtime._ensure_adapter(store.load_session(sid), work_dir=workspace, objective="Resume")
+
+    def unavailable(params):
+        raise OarHostError("oar_model_confirmation_failed", "No selection", failure_kind="contract_rejected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "open_session", unavailable)
+        with pytest.raises(CodexChatAgentError, match="model or reasoning effort") as failure:
+            restore()
+        assert failure.value.error_code == "resume_failed"
+        assert store.load_session(sid)["upstream_thread_id"] == original_thread
+        assert not client.prompts and not client.live_sessions
 
     for mismatch in mismatches:
         observed = {**selection, **mismatch}
@@ -218,6 +259,7 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     observed = dict(selection)
     for mismatch in mismatches:
         current = restore()
+        assert (current.idle_timeout_sec, current.hard_timeout_sec) == (17.0, 31.0)
         assert restore() is current
         key, = client.live_sessions
         client.selections[key].update(mismatch)
@@ -265,9 +307,7 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     from loopx.chat.oar_observation import managed_oar_permission
     from tests.capabilities.test_managed_delivery_worktree import prepare_peer_repository
     from tests.capabilities.test_managed_launch_readback import native_post
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy" if executor == "agy-cli" else executor, monkeypatch)
     original_id, managed = original(steward)
     store, runtime, _, _, binding, *_ = steward
@@ -367,7 +407,7 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     assert opened["cwd"] == str(checkout) and not opened.get("resume")
     assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
     # A transient discovery error cannot prove that the member has no receiver.
-    from loopx import chat_store
+    from loopx.chat import store as chat_store
     from loopx.chat.session_open import ManagedSessionConflict
 
     read = chat_store._read_json
@@ -476,7 +516,7 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     from types import SimpleNamespace
     from urllib.parse import urlencode
 
-    from loopx.chat_server import ChatRequestHandler
+    from loopx.chat.server import ChatRequestHandler
 
     def permission():
         replies = []
@@ -505,8 +545,8 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     assert adapter.permission_mode == "unrestricted_explicit"
     assert fake_client.opens[1]["permissionMode"] == "unrestricted_explicit"
     assert fake_client.opens[1]["resume"] == session["upstream_thread_id"]
-    # A provider default used as a resume hint must not become a user pin.
-    assert fake_client.opens[1]["model"] == session["agent_model_id"]
+    # An observed default is not a user selection to reapply on resume.
+    assert session["agent_model_id"] and "model" not in fake_client.opens[1]
     key, = fake_client.live_sessions
     with monkeypatch.context() as patch:
         patch.setitem(fake_client.selections[key], "model", "new-provider-default")
@@ -632,9 +672,17 @@ def test_pi_and_opencode_stay_fail_closed_for_ordinary_chat_but_admit_managed_un
     assert fake_client.prompts[-1]["input"] == "Run task."
 
 
+@pytest.mark.parametrize(("override", "configured", "expected"), [
+    (None, None, None), ("invalid", None, None), ("nan", None, None), ("inf", None, None),
+    ("0", None, None), ("180", None, 180.0), ("180", 90.0, 90.0),
+])
 def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricted_disclosure(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override, configured, expected,
 ) -> None:
+    if override is None:
+        monkeypatch.delenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("LOOPX_MANAGED_OAR_IDLE_TIMEOUT_SECONDS", override)
     client = _FakeOarClient(responses=['{"result_kind": "wait", "summary": "Observed."}'])
     adapter = OarChatAdapter.start(
         runtime_id="antigravity",
@@ -643,7 +691,7 @@ def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricte
         model="gemini-4-carbon",
         reasoning_effort="high",
         permission_mode="unrestricted_explicit",
-        oar_client=client,
+        oar_client=client, idle_timeout_sec=configured,
     )
     valid_policy = {
         "type": "unrestricted_explicit",
@@ -702,6 +750,7 @@ def test_oar_chat_adapter_native_task_turn_enforces_guard_and_honest_unrestricte
             lambda kind, payload: events.append((kind, payload)),
             valid_policy,
         )
+        assert client.stream_limits == [(None, expected)]
         assert guard_events == ["enter", "exit"]
         assert len(client.prompts) == 1
         assert client.prompts[0]["input"] == "RAW_NATIVE_PROMPT"
@@ -952,18 +1001,18 @@ def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_pa
     adapter.close_session()
 
 
+@pytest.mark.parametrize("declared,echo", [(True, False), (False, False), pytest.param(True, True, id="echo")])
 @pytest.mark.parametrize("provider,endpoint,runtime_id", [
     ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
     ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
 ])
 def test_managed_session_turn_executes_and_commits_on_oar(
     steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
+    declared: bool, echo: bool,
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy" if endpoint == "agy-cli" else endpoint, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
@@ -987,6 +1036,8 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         "work_evidence": ["managed-source.txt contains ready"],
         "validation_evidence": ["Independent validator checked managed-source.txt"],
     }
+    if not declared:
+        candidate.pop("validation_evidence")
     observation_result = {
         "result_kind": "wait", "classification": "observation",
         "summary": "Observed the source.", "next_action": "Validate it.",
@@ -1028,7 +1079,7 @@ def test_managed_session_turn_executes_and_commits_on_oar(
 
     # Exercise the same history and submission routes as the Workbench composer.
     from http.client import HTTPConnection
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
         server.chat_store, server.runtime_controller = store, runtime
@@ -1089,10 +1140,11 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
         "--text", "Validate readiness source on OAR agy-cli.", "--claimed-by", actor["agent_id"],
         "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery",
-        "--validation-command-json", json.dumps(declaration), "--execute",
+        *(["--validation-command-json", json.dumps(declaration)] if declared else []), "--execute",
     )
     todo_id = added["todo_id"]
-    configure_native_goal_check(runtime, actor, todo_id, observation)
+    if declared:
+        configure_native_goal_check(runtime, actor, todo_id, observation)
 
     service = ManagedSessionTurn(runtime)
     req = service._request(session["session_id"], actor["agent_id"], "oar-op-1", todo_id)
@@ -1108,6 +1160,11 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     assert created
     assert finish(runtime, observed)["response"]["native_loopx"]["effects"]["host_invoked"]
 
+    if echo:
+        # A background tool finishes after the first answer. The host
+        # repeats the entire answer within the same root text stream.
+        answer = json.dumps(candidate)
+        fake_client.stream_events = [{"kind": "text_delta", "text": part} for part in (answer[:12], answer[12:])]
     accepted, created = service.submit(
         session["session_id"],
         agent_id=actor["agent_id"],
@@ -1116,15 +1173,22 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     )
     assert created
     completed = finish(runtime, accepted)
+    fake_client.stream_events = []
     result = completed["response"]["native_loopx"]
+    assert result["quota_slot_spend_count"] == 1
     assert result["status"] == "committed", json.dumps(result)
     assert result["effects"]["host_invoked"] is True
     assert result["effects"]["quota_spent"] is True
     assert result["validation"]["status"] == "passed"
+    if not declared:
+        assert result["validation"]["validator_kind"] == "todo_lifecycle"
     assert len(fake_client.prompts) == prompt_count_before + 2
 
     cold, warm = [str(row["input"]) for row in fake_client.prompts[-2:]]
     assert "Turn request:" in cold and '"context_read":' in cold
+    assert "omit path_delta_mode and agent_vision_json" in cold
+    assert "omit progress_observation_json" in cold
+    assert "one JSON object with result_kind" in warm and "--select /instructions" in warm
     assert '"continuity_basis":"captured_file"' in warm
     assert len(warm.encode()) < len(cold.encode())
 
@@ -1450,3 +1514,462 @@ def test_oar_steering_retry_refuses_missing_or_mismatched_receipt_without_resend
     finally:
         release_prompt.set()
         finish(runtime, active_turn)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
+    steward,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    """Automatic OAR continuation retries a pre-start input_too_large refusal once without spending duplicate quota."""
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
+
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    sid_orig, managed = original(steward)
+    storage(steward[1], provider)
+    binding = steward[4]
+    plan = managed.prepare(binding["binding_id"], session_id=sid_orig)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"], session_id=sid_orig, expected_plan_id=plan["plan_id"], execute=True,
+    )["actor"]
+    _, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    workspace = Path(goal["repo"])
+    observation = workspace / "managed-source.txt"
+    observation.write_text("ready")
+    declaration = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'",
+    ]
+    todo_id = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        actor["goal_id"],
+        "--role",
+        "agent",
+        "--text",
+        "Recover OAR agy-cli prestart oversized prompt once.",
+        "--claimed-by",
+        actor["agent_id"],
+        "--action-kind",
+        "validate",
+        "--continuation-policy",
+        "same_agent_non_delivery",
+        "--validation-command-json",
+        json.dumps(declaration),
+        "--execute",
+    )["todo_id"]
+    configure_native_goal_check(runtime, actor, todo_id, observation)
+
+    reject_next = {"mode": "prestart_oversize"}
+    completion_reply = json.dumps(
+        {
+            "result_kind": "validated_completion",
+            "classification": "implementation",
+            "summary": "Completed OAR readiness validation after oversized refusal recovery.",
+            "next_action": "Continue verification on next Todo.",
+            "delivery_batch_scale": "implementation",
+            "delivery_outcome": "outcome_progress",
+            "vision_unchanged_reason": "The original task remains current.",
+            "work_evidence": ["managed-source.txt contains ready"],
+            "validation_evidence": ["Independent validator checked managed-source.txt"],
+        }
+    )
+
+    class _OversizeThenOkOarClient(_FakeOarClient):
+        def prompt_stream(
+            self,
+            params: Any,
+            *,
+            on_event: Any,
+            timeout: float | None = None,
+            launch_guard: Any = None,
+        ) -> dict[str, object]:
+            mode = reject_next["mode"]
+            if mode in ("prestart_oversize", "post_tool_oversize"):
+                if launch_guard is not None:
+                    with launch_guard():
+                        resolved = params() if callable(params) else dict(params)
+                else:
+                    resolved = params() if callable(params) else dict(params)
+                self.prompts.append(dict(resolved))
+                session_key = str(resolved.get("sessionKey") or resolved.get("session_key") or "")
+                native_id = self._native_ids.get(session_key, "native-agy-1")
+                if mode == "post_tool_oversize":
+                    on_event({"kind": "tool_call_started", "sessionId": native_id, "agentPath": []})
+                return {
+                    "ok": True,
+                    "session_key": session_key,
+                    "native_session_id": native_id,
+                    "kind": "rejected",
+                    "code": "unsupported",
+                    "reason": "input_too_large",
+                    "failure": "input_too_large",
+                    "loopx_failure": None,
+                }
+            return super().prompt_stream(
+                params,
+                on_event=on_event,
+                timeout=timeout,
+                launch_guard=launch_guard,
+            )
+
+    fake_client = _OversizeThenOkOarClient(responses=[completion_reply])
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
+
+    session, _ = runtime.open_session(
+        goal_id=actor["goal_id"],
+        agent_id="agy-cli",
+        work_dir=workspace,
+        objective="Execute Goal work via OAR Antigravity",
+        channel_id=f"agent.{actor['agent_id']}",
+        mode="new",
+        managed_agent_id=actor["agent_id"],
+    )
+    service = ManagedSessionTurn(runtime)
+    service.configure_continuation(session["session_id"], agent_id=actor["agent_id"], continue_goal=True)
+    managed_actor = service._request(session["session_id"], actor["agent_id"], "preview")["actor"]
+
+    first_pending = continuation.advance_idle_session(service, managed_actor)
+    assert first_pending is not None
+    first_done = finish(runtime, first_pending)
+    first_result = first_done["response"]["native_loopx"]
+    assert first_result["ok"] is False
+    assert first_result["result_kind"] == "host_failure"
+    assert first_result["error_code"] == "input_too_large"
+    assert first_result["effects"]["state_written"] is False
+    assert first_result["effects"]["quota_spent"] is False
+
+    # A local launch ID exists even when the runtime refused the input.
+    assert first_done["upstream_turn_id"]
+    runtime.store.compact_completed_events(older_than_hours=0)
+
+    # Cooldown still applies before the bounded pre-commit retry.
+    assert continuation.advance_idle_session(service, managed_actor) is None
+    monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+
+    reject_next["mode"] = "ok"
+    retry_pending = continuation.advance_idle_session(service, managed_actor)
+    assert retry_pending is not None
+    assert retry_pending["client_turn_id"] == first_pending["client_turn_id"] + ".precommit-retry"
+    retry_done = finish(runtime, retry_pending)
+    retry_result = retry_done["response"]["native_loopx"]
+    assert retry_result["status"] == "committed", json.dumps(retry_result)
+    assert retry_result["result_kind"] == "validated_completion"
+    assert retry_result["quota_slot_spend_count"] == 1
+
+    # Next Todo (todo_2): if a tool call already started before failure, retry is refused fail-closed.
+    todo_2 = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        actor["goal_id"],
+        "--role",
+        "agent",
+        "--text",
+        "Refuse post-tool OAR failure retry fail-closed.",
+        "--claimed-by",
+        actor["agent_id"],
+        "--action-kind",
+        "validate",
+        "--execute",
+    )["todo_id"]
+    reject_next["mode"] = "post_tool_oversize"
+    second_pending = continuation.advance_idle_session(service, managed_actor)
+    assert second_pending is not None
+    assert second_pending["loopx_request"]["todo_id"] == todo_2
+    second_done = finish(runtime, second_pending)
+    assert second_done["response"]["native_loopx"]["error_code"] == "input_too_large"
+    runtime.store.compact_completed_events(older_than_hours=0)
+    assert continuation.advance_idle_session(service, managed_actor) is None
+    assert len(fake_client.prompts) == 3
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("redact_validation", [False, True], ids=["public", "mixed"])
+def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_masking_private_paths(
+    steward,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    redact_validation: bool,
+) -> None:
+    """Reject unsafe work evidence and retain sanitized optional checks beyond the inline budget."""
+    import hashlib
+
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    sid_orig, managed = original(steward)
+    storage(steward[1], provider)
+    binding = steward[4]
+    plan = managed.prepare(binding["binding_id"], session_id=sid_orig)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"], session_id=sid_orig, expected_plan_id=plan["plan_id"], execute=True,
+    )["actor"]
+    _, runtime, *_ = steward
+    goal = load_goal_from_registry(runtime.registry_path, actor["goal_id"])
+    workspace = Path(goal["repo"])
+    observation = workspace / "managed-source.txt"
+    observation.write_text("ready")
+    declaration = [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'",
+    ]
+    todo_id = cli(
+        runtime,
+        "todo",
+        "add",
+        "--goal-id",
+        actor["goal_id"],
+        "--role",
+        "agent",
+        "--text",
+        "Verify bounded managed evidence normalization on OAR agy-cli.",
+        "--claimed-by",
+        actor["agent_id"],
+        "--action-kind",
+        "validate",
+        "--continuation-policy",
+        "same_agent_non_delivery",
+        "--validation-command-json",
+        json.dumps(declaration),
+        "--execute",
+    )["todo_id"]
+    configure_native_goal_check(runtime, actor, todo_id, observation)
+
+    overlong_validation = [
+        "Verified ABBA checkpoint ablation harness double clean restore parity across six isolated fixture cases; "
+        "confirmed deterministic digest equivalence and zero cross-trial state carryover across repeated runs in both file and sqlite backends today.",
+        "Executed standalone packaging smoke and verified that bench_ckpt archives exclude untracked scratch outputs; "
+        "confirmed restored worktrees match original commit trees byte-for-byte with zero dangling references or stale environment overrides.",
+        "Confirmed independent task postcondition command exited zero on clean checkout and preserved expected output invariants.",
+        "Checked negative rollback path under simulated interrupted restore; verified zero partial state mutation, clean lock release, "
+        "and deterministic error classification across repeated recovery probes.",
+        "Verified TypeScript control-plane contract parity across all thirty-two schema test cases; confirmed zero regressions in quota "
+        "and turn settlement readback projections.",
+        "Validated cold-start and warm-delta context delivery budgets across repeated session resets; confirmed mandatory pinned outcomes "
+        "recover byte-for-byte via SHA-256 capture readback without exceeding single-turn prompt limits.",
+        "Audited final diff for public boundary safety, DCO trailer presence, and zero residual untracked files across workspace.",
+    ]
+    assert any(len(item) > 240 for item in overlong_validation)
+    assert sum(len(item) for item in overlong_validation) > 1_200
+
+    work_items = [
+        "Packaged bench_ckpt archive and double clean restore runner; verified deterministic digest parity across isolated runs "
+        "and confirmed clean rollback behavior when fixture preconditions fail during preflight validation checks on fresh trees."
+    ]
+    private_tail = "sk" + "-" + ("a" * 24)
+
+    def _reply_json(work: list[str] | str, validation: list[str] | str) -> str:
+        return json.dumps(
+            {
+                "result_kind": "validated_completion",
+                "classification": "oar_agy_overlong_evidence",
+                "summary": "Completed OAR validation with detailed verification bullets.",
+                "next_action": "Proceed to next Goal item.",
+                "delivery_batch_scale": "implementation",
+                "delivery_outcome": "primary_goal_outcome",
+                "work_evidence": work,
+                "validation_evidence": validation,
+                "vision_unchanged_reason": "Validation scope matched the active Goal baseline.",
+            }
+        )
+
+    checks = overlong_validation.copy()
+    expected = [" ".join(s.split()) for s in checks]
+    if redact_validation:
+        # Detectors may match only a prefix. Neither output may retain a suffix.
+        sample = "/".join(("", "Users", "fixture-owner", "private-marker", "result.txt"))
+        checks[:0] = [
+            "Public check passed. " * 15 + f"file:{sample}",
+            "file:" + sample.replace("Users", "home"),
+            f'Logged "{sample.replace("fixture-owner", "Example Name")}"',
+        ]
+        expected[:0] = ["<local-path-redacted>"] * 3
+        checks.extend([f"Diagnostic {private_tail}", "Final check passed"])
+        expected.extend(["private diagnostic omitted", "Final check passed"])
+
+    # A host may return one paragraph instead of a list. Check the whole
+    # paragraph before splitting and keep the original overflow recoverable.
+    unsafe = [*overlong_validation, f"Diagnostic {private_tail}"]
+    paragraph = " ".join(overlong_validation)
+    fake_client = _FakeOarClient(
+        responses=[
+            _reply_json(unsafe if redact_validation else " ".join(unsafe), []),
+            _reply_json(work_items if redact_validation else paragraph, checks if redact_validation else paragraph),
+        ]
+    )
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
+
+    session, _ = runtime.open_session(
+        goal_id=actor["goal_id"],
+        agent_id="agy-cli",
+        work_dir=workspace,
+        objective="Execute Goal work via OAR Antigravity",
+        channel_id=f"agent.{actor['agent_id']}",
+        mode="new",
+        managed_agent_id=actor["agent_id"],
+    )
+    service = ManagedSessionTurn(runtime)
+
+    # Required work evidence remains strict even beyond the inline limit.
+    leaked_turn, created = service.submit(
+        session["session_id"], agent_id=actor["agent_id"], operation_id="oar-leak-check", todo_id=todo_id,
+    )
+    assert created
+    leaked_done = finish(runtime, leaked_turn)
+    leaked_result = leaked_done["response"]["native_loopx"]
+    assert leaked_result["ok"] is False
+    assert leaked_result["result_kind"] == "validation_failed"
+    assert leaked_result["validation_stage"] == "host_result_contract"
+    assert leaked_result["effects"]["quota_spent"] is False
+
+    # Optional validation evidence can be redacted without blocking completion.
+    accepted, created = service.submit(
+        session["session_id"], agent_id=actor["agent_id"], operation_id="oar-bounded-ok", todo_id=todo_id,
+    )
+    assert created
+    completed = finish(runtime, accepted)
+    result = completed["response"]["native_loopx"]
+    assert result["status"] == "committed", json.dumps(result)
+    assert result["result_kind"] == "validated_completion"
+    assert result["validation"]["status"] == "passed"
+    host_ev = result["host_evidence"]
+    for field in ("work_evidence", "validation_evidence"):
+        items = host_ev[field]
+        assert 1 <= len(items) <= 8
+        assert all(1 <= len(item) <= 240 for item in items)
+        assert sum(len(item) for item in items) <= 1_200
+    tail_item = host_ev["validation_evidence"][-1]
+    assert "... (sha256:" in tail_item and tail_item.endswith(")")
+    digest = tail_item.rsplit("(sha256:", 1)[1][:-1]
+    captures = [
+        p
+        for p in (runtime.coordination_runtime_root / "context-delivery").glob("recovery-*/required-context.json")
+        if hashlib.sha256(p.read_bytes()).hexdigest() == digest
+    ]
+    assert len(captures) == 1
+    recovered = json.loads(captures[0].read_text())
+    assert recovered["turn_key"] == result["receipt"]["turn_key"]
+    if redact_validation:
+        assert recovered["evidence"]["validation_evidence"] == expected
+    else:
+        assert recovered["evidence"] == {"work_evidence": [paragraph], "validation_evidence": [paragraph]}
+        assert host_ev["work_evidence"][-1].endswith(f"(sha256:{digest})")
+    assert result["quota_slot_spend_count"] == 1
+    assert private_tail not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(recovered)
+
+
+def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steering(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from loopx.chat.attachments import local_image_capabilities, supports_steering_images
+
+    prompt_started = threading.Event()
+    release_prompt = threading.Event()
+    client = _FakeOarClient(
+        capabilities={"images": True, "steer": True},
+        prompt_started=prompt_started,
+        block_prompt_until=release_prompt,
+        stream_events=[
+            {"kind": "reasoning", "content": {"kind": "text", "text": "internal thought"}},
+            {"kind": "tool_call_started", "callId": "tc-1", "tool": "run_command"},
+            {"kind": "tool_call_input", "callId": "tc-1", "input": {"CommandLine": "git status --short"}},
+            {"kind": "tool_call_ended", "callId": "tc-1", "result": "ok", "exitCode": 0},
+        ],
+    )
+    adapter = OarChatAdapter.start(
+        runtime_id="antigravity",
+        display_name="Antigravity CLI",
+        work_dir=tmp_path,
+        permission_mode="unrestricted_explicit",
+        oar_client=client,
+    )
+    session = {
+        "session_id": "sess-img-1",
+        "session_mode": "managed_runtime",
+        "managed_agent_id": "builder",
+        "agent_id": "agy-cli",
+        "adapter_kind": "oar_runtime",
+        "executor_endpoint_id": "agy-cli",
+    }
+    controller = SimpleNamespace(lock=threading.RLock(), adapters={"sess-img-1": adapter})
+    assert supports_steering_images(session, controller) is True
+    assert local_image_capabilities(session, controller) == {"steering_images": True, "input_images": True}
+
+    observed_events: list[tuple[str, dict[str, Any]]] = []
+    turn_ids: list[str] = []
+
+    def _run() -> None:
+        adapter.start_turn(
+            "Check worktree.",
+            lambda kind, payload: (
+                observed_events.append((kind, dict(payload))),
+                turn_ids.append(str(payload["upstream_turn_id"])) if kind == "turn.started" else None,
+            ),
+        )
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    try:
+        assert prompt_started.wait(timeout=5.0)
+        assert turn_ids
+        delivery = adapter.steer_turn(
+            "",
+            turn_ids[0],
+            "img-msg-1",
+            attachments=[{"name": "shot.png", "data_url": "data:image/png;base64,AQID"}],
+        )
+        assert delivery == {
+            "turn_id": turn_ids[0],
+            "landed": "steered",
+            "delivery_mode": "mid_turn_steer",
+        }
+        assert len(client.steers) == 1
+        assert client.steers[0]["require_steer"] is True
+        assert client.steers[0]["images"][0]["mediaType"] == "image/png"
+    finally:
+        release_prompt.set()
+        worker.join(timeout=5.0)
+        adapter.close_session()
+
+    steps = [
+        payload["step"]
+        for kind, payload in observed_events
+        if kind == "agent.phase" and isinstance(payload.get("step"), dict)
+    ]
+    cmd_steps = [step for step in steps if step.get("id") == "tc-1"]
+    assert [step["state"] for step in cmd_steps] == ["running", "running", "completed"]
+    assert cmd_steps[-1]["kind"] == "command"
+    assert cmd_steps[-1]["title"] == "git status --short"
+    assert cmd_steps[-1]["exit_code"] == 0
+
+
+def test_slow_startup_records_only_timing_on_success_and_failure(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import startup_timing
+
+    wall = iter([0, 4_999_999_999, 0, 5_000_000_000, 0, 9_000_000_000])
+    cpu = iter([0, 0, 9_000_000, 0, 4_000_000])
+    monkeypatch.setattr(startup_timing, "time", SimpleNamespace(
+        monotonic_ns=wall.__next__, thread_time_ns=cpu.__next__, time_ns=lambda: 10_000_000_000,
+    ))
+    with startup_timing.slow_startup("quota_guard"):
+        pass
+    assert not caplog.messages
+    with startup_timing.slow_startup("replan_history"):
+        pass
+    with pytest.raises(ValueError, match="private"):
+        with startup_timing.slow_startup("adapter_prepare"):
+            raise ValueError("private")
+    assert caplog.messages == [
+        "Slow Chat startup stage=replan_history end_ms=10000 elapsed_ms=5000 thread_cpu_ms=9 returned=True",
+        "Slow Chat startup stage=adapter_prepare end_ms=10000 elapsed_ms=9000 thread_cpu_ms=4 returned=False",
+    ]

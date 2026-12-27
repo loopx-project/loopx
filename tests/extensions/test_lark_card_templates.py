@@ -13,7 +13,7 @@ from loopx.extensions.lark.presentation import (
     list_preset_card_templates,
     render_preset_card_template,
 )
-from loopx.extensions.lark.presentation.card_templates import sanitize_lark_md_text
+from loopx.extensions.lark.ts_bridge import sanitize_lark_md_text
 
 
 def test_catalog_exposes_four_default_presets_and_examples_render_cleanly():

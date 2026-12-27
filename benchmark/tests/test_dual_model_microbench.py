@@ -2765,3 +2765,70 @@ if {emit_terminal_event!r} or not is_head:
     assert row_nt["head"]["telemetry_coverage"]["diagnostics"]["observed_prefix_requests"] == 1
     assert "round_trips" in row_nt["comparison"]["excluded_partial_metrics"]
     assert row_nt["comparison"]["deltas"]["round_trips"] is None
+
+
+def test_cli_pin_exact_base_ref_forwards_base_ref_as_main_ref_and_requires_base_ref(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured_calls: list[dict[str, Any]] = []
+
+    def _stub_tier0(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(dict(kwargs))
+        return {
+            "schema_version": "loopx_microbench_diff_v0",
+            "tier": "tier0_deterministic",
+            "passed": True,
+            "wall_seconds": 0.01,
+            "head_commit": "2" * 40,
+            "base_ref": str(kwargs.get("base_ref") or "local_arm_contrast"),
+            "context_delivery_mode": str(kwargs.get("context_delivery") or "auto"),
+            "external_base_checkout_used": True,
+            "claim_scope": {},
+            "scenarios": [],
+            "boundary": {"synthetic_fixtures_only": True},
+        }
+
+    monkeypatch.setattr("benchmark.microbench.run.run_tier0_differential", _stub_tier0)
+
+    # 1. --pin-exact-base-ref without --base-ref fails closed via argparse error.
+    with pytest.raises(SystemExit) as exc_info:
+        microbench_cli_main(["--tier", "0", "--pin-exact-base-ref"])
+    assert exc_info.value.code == 2
+    assert "--pin-exact-base-ref requires --base-ref" in capsys.readouterr().err
+
+    # 2. --pin-exact-base-ref with --base-ref pins main_ref == base_ref so release tags are not promoted to origin/main.
+    rc = microbench_cli_main(
+        ["--tier", "0", "--base-ref", "v2.4.5", "--pin-exact-base-ref", "--context-delivery", "on"]
+    )
+    assert rc == 0
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["base_ref"] == "v2.4.5"
+    assert captured_calls[0]["main_ref"] == "v2.4.5"
+
+    # 3. tier0 include_cli_output_differential forwards sys.executable and --main-ref alongside --base-ref.
+    smoke_cmds: list[list[str]] = []
+    real_subproc_run = microbench_tier0.subprocess.run
+
+    def _spy_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and any("cli-output-base-head-differential-smoke.py" in str(t) for t in cmd):
+            smoke_cmds.append([str(t) for t in cmd])
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="cli-output-base-head-differential-smoke ok base_ref=v2.4.5\n", stderr=""
+            )
+        return real_subproc_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(microbench_tier0.subprocess, "run", _spy_run)
+    monkeypatch.setattr(microbench_tier0, "_resolve_pinned_base_ref", lambda base_ref, main_ref="origin/main": microbench_tier0._head_commit())
+    res_t0 = run_tier0_differential(
+        scenarios=("m2_epoch_prefetch_semantic_fold",),
+        base_ref="v2.4.5",
+        main_ref="v2.4.5",
+        include_cli_output_differential=True,
+    )
+    assert res_t0["passed"] is True
+    assert len(smoke_cmds) == 1
+    assert smoke_cmds[0][0] == sys.executable
+    assert "--base-ref" in smoke_cmds[0] and "v2.4.5" in smoke_cmds[0]
+    assert "--main-ref" in smoke_cmds[0]
+    assert smoke_cmds[0][smoke_cmds[0].index("--main-ref") + 1] == "v2.4.5"

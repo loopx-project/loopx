@@ -134,6 +134,7 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
       "planning_horizon_request.planning_inventory must include selected_todo_id",
     );
   }
+  const choices = Array.isArray(request.choice_ids) ? new Set(request.choice_ids) : null;
   const sourceRelations = inventory.relations;
   const distances = connectedDistances(selected.todo_id, sourceRelations);
   const selectedPriority = priorityRank(selected.priority);
@@ -146,7 +147,7 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
     const leftDistance = distances.get(left.todo_id);
     const rightDistance = distances.get(right.todo_id);
     const bucket = (item: PlanningInventoryItem, distance: number | undefined) => {
-      if (item.todo_id === selected.todo_id) return 0;
+      if (choices ? choices.has(item.todo_id) : item.todo_id === selected.todo_id) return 0;
       if (distance !== undefined) return 1;
       if (strategicContextStates.has(item.planning_state)) {
         return 2;
@@ -164,7 +165,7 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
     );
   });
   const projectedItems = ordered.slice(0, MAX_PROJECTED_ITEMS).map((item) => {
-    const state = item.planning_state;
+    const state = choices && item.planning_state === "selected" ? "runnable" : item.planning_state;
     const text = compactText(item.text, ITEM_TEXT_LIMIT);
     const projected: JsonObject = {
       todo_id: item.todo_id,
@@ -174,8 +175,8 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
       context_reasons: contextReasons(
         item,
         state,
-        selectedPriority,
-        distances.get(item.todo_id),
+        choices ? 0 : selectedPriority,
+        choices ? undefined : distances.get(item.todo_id),
       ),
     };
     if (item.claim_required_before_work) {
@@ -252,10 +253,10 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
     mode: "read_only",
     goal_id: goalId,
     agent_id: agentId,
-    selected_todo_id: selected.todo_id,
+    ...(!choices ? {selected_todo_id: selected.todo_id} : {}),
     ...(core === null ? {} : {core_goal: core}),
     selection_contract: {
-      selected_todo_authority: "$.selected_todo",
+      ...(!choices ? {selected_todo_authority: "$.selected_todo"} : {}),
       action_choice_authority: "$.action_portfolio",
       horizon_changes_selection: false,
       explicit_selection_required_for_other_work: true,
@@ -265,7 +266,7 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
     acceptance_gaps: projectedGaps,
     attention_todo_ids: projectedItems
       .filter((item) =>
-        item.todo_id !== selected.todo_id &&
+        (choices ? !choices.has(item.todo_id) : item.todo_id !== selected.todo_id) &&
         Array.isArray(item.context_reasons) &&
         item.context_reasons.length > 0
       )
@@ -285,13 +286,13 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
         omittedRelations === 0 && omittedGaps === 0 && compactFieldTruncationCount === 0,
     },
     detail_refs: {
-      selected_todo: {
+      ...(!choices ? {selected_todo: {
         schema_version: "todo_detail_ref_v0",
         goal_id: goalId,
         role: "agent",
         todo_id: selected.todo_id,
         projection: "todo_detail_cold_path_v0",
-      },
+      }} : {}),
       agent_todos: `quota should-run --goal-id ${goalId} --agent-id ${agentId} --include-detail agent-todos`,
       full_todo_list: `todo list --goal-id ${goalId} --role agent --status open --agent-id ${agentId}`,
       task_graph: "status --include-task-graph",

@@ -1,7 +1,46 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {compactAgentLaneStatusPayload} from "../../loopx/control_plane/status/agent_lane_projection_policy.ts";
+import {compactAgentLaneStatusPayload, projectAgentLaneMembers} from "../../loopx/control_plane/status/agent_lane_projection_policy.ts";
+import type {JsonObject} from "../../loopx/control_plane/runtime_decode.ts";
+
+test("member claims and advisory roles do not confer a lease or change another Goal's mode", () => {
+  const lane = {todo_id: "todo_selected", agent_id: "agent-a", selected_by: "current_agent_claimed_todo"};
+  const claimed = Array.from({length: 11}, (_, i) => ({todo_id: "todo_" + i, claimed_by: "Agent A"}));
+  const rows = [
+    {handoff_mode: "hard_lease", lane, profile: {profile_role: "inspect", scope_summary: "docs",
+      preferred_action_kinds: ["build"], vision_requirement: "required"},
+      todos: {items: [...claimed, {todo_id: "todo_done", claimed_by: "agent-a", done: true}]},
+      asset_todos: {items: [], first_open_items: [claimed[0], {todo_id: "todo_other", claimed_by: "agent-b"}]}},
+    {handoff_mode: "soft_claim", lane: {...lane, claimed_by: "agent-b"},
+      identity_profile: {profile_role: "check", scopes: [" one ", " two "]}},
+    {lane: {...lane, claim_required_before_work: true}, profile: {profile_role: "<unsafe>"}},
+    {handoff_mode: "legacy", lane: {...lane, agent_id: "agent-b"},
+      identity_profile: {agent_id: "agent-b", profile_role: "another peer"}},
+  ];
+  const snapshot = structuredClone(rows);
+  const batch = projectAgentLaneMembers({agent_id: "agent-a", rows}).members as JsonObject[];
+  assert.deepEqual(rows, snapshot);
+  assert.equal(batch.length, 4);
+  const [hard, soft, missing, legacy] = batch;
+  assert.equal(hard.current_claim_count, 12);
+  assert.deepEqual(hard.current_claims, ["todo_selected", ...claimed.slice(0, 9).map(row => row.todo_id)]);
+  assert.equal(hard.profile_role_is_advisory, true);
+  assert.equal(hard.vision_requirement, "required");
+  assert.equal(hard.preferred_action_kinds, undefined);
+  assert.equal((hard.lease_projection as JsonObject).hard_lease_enforced_by_quota, true);
+  assert.equal((soft.lease_projection as JsonObject).hard_lease_enforced_by_quota, false);
+  assert.equal(soft.profile_source, "quota.agent_identity");
+  assert.equal(soft.scope_summary, "one; two");
+  assert.equal(missing.profile_role, undefined);
+  assert.equal(legacy.profile_role, undefined);
+  for (const row of [missing, legacy]) {
+    const lease = row.lease_projection as JsonObject;
+    assert.equal(lease.hard_lease_enforced_by_quota, null);
+    assert.equal(lease.soft_claim_default, null);
+  }
+  for (const row of [soft, missing, legacy]) assert.deepEqual(row.current_claims, []);
+});
 
 test("compacts attention items, run history, and agent management projection for one lane", () => {
   const frontier = {

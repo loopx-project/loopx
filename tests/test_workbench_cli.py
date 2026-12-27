@@ -541,7 +541,11 @@ def test_legacy_launcher_rebuilds_old_daemon_once(workbench_tmp_path):
     (app / "scripts").mkdir(parents=True)
     shutil.copy(APP / "scripts/workbench.sh", app / "scripts")
     shutil.copy(APP / "package.json", app)
-    shutil.copytree(APP / "packages/daemon/src", daemon / "src")
+    # The daemon's TypeScript build resolves this workspace via its tsconfig.
+    lark = Path("packages/loopx-lark/src")
+    shutil.copytree(ROOT / lark, root / "checkout" / lark)
+    for directory in ("src", "scripts"):
+        shutil.copytree(APP / "packages/daemon" / directory, daemon / directory)
     for name in ("package.json", "tsconfig.json"):
         shutil.copy(APP / "packages/daemon" / name, daemon)
     (app / "node_modules").symlink_to(APP / "node_modules", target_is_directory=True)
@@ -620,7 +624,7 @@ def test_workbench_with_core_manages_owned_core_and_preserves_external_core(work
         assert child_argv[module + 1:module + 3] == ["loopx.entrypoint", "chat"]
         assert api(started["url"], "/api/loopx/healthz", token)[0] == 200
         # Managed Core receives LOOPX_WORKBENCH_WORKDIRS as --scan-path, and the Workbench proxy rejects out-of-bounds paths.
-        from loopx.chat_actions import goal_workspace_ref
+        from loopx.chat.actions import goal_workspace_ref
         proj_status, proj_raw = api(started["url"], "/api/loopx/api/chat/projects", token)
         proj_payload = json.loads(proj_raw.decode("utf-8"))
         assert proj_status == 200

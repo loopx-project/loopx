@@ -8,7 +8,7 @@ import { GoalLifecycle } from '../src/components/GoalLifecycle.js';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
-import type { Thread } from '../src/api.js';
+import { Api, type Thread } from '../src/api.js';
 import type { GoalSection } from '../src/loopx/goal-navigation.js';
 import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
 import { t } from '../src/i18n/index.js';
@@ -115,11 +115,14 @@ test('Open conversation reuses an existing binding before asking for a directory
 
 test('a first conversation joins with the selected directory; cancel and duplicate clicks do not join', async () => {
   const saved = globalThis.fetch;
-  const bodies: unknown[] = [], opened: string[] = [];
+  const bodies: { clientRequestId: string }[] = [], opened: string[] = [];
   let picks = 0;
   let release!: (cwd: string | null) => void;
   globalThis.fetch = async (_input, init) => { bodies.push(JSON.parse(String(init?.body))); return Response.json({ threadId: 'joined-thread', goalId: 'new' }); };
-  const p = { ...props(), goals: [goal('new')], onOpenThread(id: string) { opened.push(id); }, pickDirectory() { picks++; return new Promise<string | null>(resolve => { release = resolve; }); } };
+  const api = Object.assign(new Api('owner'), {
+    thread: async (id: string) => ({ id, loopxInfo: { goalId: 'new' } } as Thread),
+  });
+  const p = { ...props(), api, goals: [goal('new')], onOpenThread(id: string) { opened.push(id); }, pickDirectory() { picks++; return new Promise<string | null>(resolve => { release = resolve; }); } };
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => { renderer = create(createElement(StewardOverview, p)); });
@@ -128,11 +131,13 @@ test('a first conversation joins with the selected directory; cancel and duplica
     assert.equal(picks, 1);
     assert.equal(button().props.disabled, true);
     await act(async () => { release(null); await tick(); });
-    assert.deepEqual(bodies, []);
+    assert.equal(bodies.length, 0);
     assert.deepEqual(opened, []);
     await act(async () => { button().props.onClick(); await tick(); });
     await act(async () => { release('/workspace/project'); await tick(); });
-    assert.deepEqual(bodies, [{ goalId: 'new', agent: 'codex', cwd: '/workspace/project' }]);
+    const clientRequestId = bodies[0]!.clientRequestId;
+    assert.match(clientRequestId, /^[a-f0-9]{32}$/);
+    assert.deepEqual(bodies, [{ goalId: 'new', agent: 'codex', cwd: '/workspace/project', clientRequestId }]);
     assert.deepEqual(opened, ['joined-thread']);
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
@@ -141,18 +146,85 @@ test('a failed join stays visible and a retry without a directory picker can ope
   const saved = globalThis.fetch;
   let calls = 0;
   const opened: string[] = [];
-  globalThis.fetch = async () => ++calls === 1 ? Response.json({ error: 'workspace_required' }, { status: 400 }) : Response.json({ threadId: 'retry-thread' });
+  const keys: string[] = [];
+  globalThis.fetch = async (_, init) => {
+    if (init?.method !== 'POST') return Response.json({ id: 'retry-thread', loopxInfo: { goalId: 'retry' } });
+    keys.push(JSON.parse(String(init.body)).clientRequestId);
+    return ++calls === 1 ? Response.json({ error: 'workspace_required' }, { status: 400 }) : Response.json({ threadId: 'retry-thread' });
+  };
   let renderer: ReactTestRenderer | undefined;
   try {
-    await act(async () => { renderer = create(createElement(StewardOverview, { ...props(), goals: [goal('retry')], onOpenThread(id: string) { opened.push(id); } })); });
+    await act(async () => { renderer = create(createElement(StewardOverview, { ...props(), api: new Api('owner'), goals: [goal('retry')], onOpenThread(id: string) { opened.push(id); } })); });
     const button = () => openButton(renderer!.root.findByProps({ 'data-goal-id': 'retry' }));
     await act(async () => { button().props.onClick(); await tick(); });
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
     assert.match(JSON.stringify(renderer!.toJSON()), /workspace_required/);
     await act(async () => { button().props.onClick(); await tick(); });
     assert.deepEqual(opened, ['retry-thread']);
+    assert.ok(keys[0]);
+    assert.deepEqual(keys, [keys[0], keys[0]]);
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+});
+
+test('lost reply retries the same workspace once, then retries a mismatched thread by read alone', async context => {
+  const posts: { clientRequestId: string; cwd: string }[] = [], opened: string[] = [];
+  let reads = 0, picks = 0;
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      assert.equal(url, '/api/hosts/desk/proxy/loopx/launch/join');
+      posts.push(JSON.parse(String(init.body)));
+      if (posts.length < 3) throw new Error('reply lost');
+      return Response.json({ threadId: 'joined', goalId: 'g' });
+    }
+    assert.equal(url, '/api/hosts/desk/proxy/threads/joined');
+    return Response.json({ id: 'joined', loopxInfo: { goalId: ++reads === 1 ? 'other' : 'g' } });
+  });
+  const p = { ...props(), goals: [goal('g')], api: new Api('owner', '', 'desk'), onOpenThread(id: string) { opened.push(id); },
+    pickDirectory: async () => ++picks === 1 ? '/first' : '/second' };
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(StewardOverview, p)); });
+  context.after(() => act(() => ui.unmount()));
+  const open = () => act(async () => { openButton(ui.root.findByProps({ 'data-goal-id': 'g' })).props.onClick(); await tick(); });
+  await open();
+  await open();
+  await open();
+  assert.deepEqual(posts.map(p => p.cwd), ['/first', '/second', '/second']);
+  assert.ok(posts.every(p => p.clientRequestId));
+  assert.notEqual(posts[0]!.clientRequestId, posts[1]!.clientRequestId);
+  assert.equal(posts[1]!.clientRequestId, posts[2]!.clientRequestId);
+  assert.equal(reads, 1);
+  assert.deepEqual(opened, []);
+  await open();
+  assert.deepEqual([picks, posts.length, reads], [3, 3, 2]);
+  assert.deepEqual(opened, ['joined']);
+  await act(async () => ui.update(createElement(StewardOverview, {
+    ...p, threads: [{ id: 'latest', loopxInfo: { goalId: 'g' } } as Thread],
+  })));
+  await open();
+  assert.deepEqual(opened, ['joined', 'latest']);
+});
+
+test('changing hosts while choosing a folder invalidates the old action even after switching back', async context => {
+  const posts: string[] = [], opened: string[] = [];
+  let finish!: (cwd: string) => void;
+  context.mock.method(globalThis, 'fetch', async (url: string) => {
+    posts.push(url);
+    return Response.json({ threadId: 'late' });
+  });
+  const render = (host: string) => createElement(StewardOverview, {
+    ...props(), api: new Api('owner', '', host), goals: [goal('g')], onOpenThread(id: string) { opened.push(id); },
+    pickDirectory: () => new Promise<string>(resolve => { finish = resolve; }),
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(render('first')); });
+  context.after(() => act(() => ui.unmount()));
+  await act(async () => openButton(ui.root.findByProps({ 'data-goal-id': 'g' })).props.onClick());
+  await act(async () => ui.update(render('other')));
+  await act(async () => ui.update(render('first')));
+  await act(async () => { finish('/first'); await tick(); });
+  assert.deepEqual(posts, []);
+  assert.deepEqual(opened, []);
 });
 
 test('unknown activation stays visible without offering lifecycle mutations, and unavailable agents do not look runnable', async () => {
@@ -493,5 +565,168 @@ test('switching from thread A files link to thread B and manually opening B side
   } finally {
     await act(async () => renderer?.unmount());
     globalThis.fetch = saved;
+  }
+});
+
+test('refuting a confirmed finding without a new measurement revokes its confirmation so Best verified drops to 60', async () => {
+  const { parseExploreHistoryPage } = await import('../src/loopx/explore.js');
+  const { projectGoalEvidence } = await import('../src/loopx/goal-evidence.js');
+  const { GoalEvidenceCard } = await import('../src/components/GoalEvidenceCard.js');
+
+  const baseProfile = {
+    metric: 'score',
+    unit: 'points',
+    higher_is_better: true,
+    comparison_scope: 'validation:fixed',
+    input_revision: 'dataset-v1',
+    evaluation_ref: 'eval:v1',
+  };
+  const recentPayload = {
+    ok: true,
+    goal_id: 'metric-goal',
+    available: true,
+    partial: false,
+    total: 3,
+    next_cursor: null,
+    items: [
+      {
+        schema_version: 'loopx_explore_result_event_v0',
+        event_id: 'evt-90-confirmed',
+        goal_id: 'metric-goal',
+        event_kind: 'finding',
+        result_id: 'finding_alpha',
+        node_id: 'question_1',
+        title: 'Candidate Alpha',
+        status: 'confirmed',
+        recorded_at: '2026-12-18T01:00:00Z',
+        evidence_refs: ['artifact:alpha-run'],
+        measurements: [{ ...baseProfile, candidate_ref: 'cand:alpha', evidence_ref: 'artifact:alpha-run', value: 90 }],
+      },
+      {
+        schema_version: 'loopx_explore_result_event_v0',
+        event_id: 'evt-60-confirmed',
+        goal_id: 'metric-goal',
+        event_kind: 'finding',
+        result_id: 'finding_beta',
+        node_id: 'question_1',
+        title: 'Candidate Beta',
+        status: 'confirmed',
+        recorded_at: '2026-12-18T01:05:00Z',
+        evidence_refs: ['artifact:beta-run'],
+        measurements: [{ ...baseProfile, candidate_ref: 'cand:beta', evidence_ref: 'artifact:beta-run', value: 60 }],
+      },
+      {
+        schema_version: 'loopx_explore_result_event_v0',
+        event_id: 'evt-90-refuted',
+        goal_id: 'metric-goal',
+        event_kind: 'finding',
+        result_id: 'finding_alpha',
+        node_id: 'question_1',
+        title: 'Candidate Alpha (leakage counterexample)',
+        status: 'refuted',
+        recorded_at: '2026-12-18T01:10:00Z',
+        evidence_refs: ['artifact:alpha-counterexample'],
+      },
+    ],
+  };
+
+  const parsed = parseExploreHistoryPage(recentPayload, 'metric-goal');
+  const projected = projectGoalEvidence(parsed.items);
+  assert.deepEqual(projected.milestones.map(item => item.result_id), ['finding_beta']);
+  assert.equal(projected.series.length, 1);
+  assert.deepEqual(
+    projected.series[0]!.points.map(point => ({
+      value: point.value,
+      best: point.best,
+      rejected: point.rejected,
+    })),
+    [
+      { value: 90, best: null, rejected: true },
+      { value: 60, best: 60, rejected: false },
+    ],
+  );
+
+  // Also verify measurement-less tentative demotion and re-measured replacement on the same result_id.
+  const replaced = parseExploreHistoryPage({
+    ...recentPayload,
+    total: 4,
+    items: [
+      ...recentPayload.items.slice(0, 2),
+      {
+        ...recentPayload.items[0],
+        event_id: 'evt-alpha-tentative',
+        status: 'tentative',
+        measurements: undefined,
+      },
+      {
+        ...recentPayload.items[1],
+        event_id: 'evt-beta-remeasured',
+        measurements: [{ ...baseProfile, candidate_ref: 'cand:beta-v2', evidence_ref: 'artifact:beta-run-2', value: 65 }],
+      },
+    ],
+  }, 'metric-goal');
+  const replacedProjected = projectGoalEvidence(replaced.items);
+  assert.deepEqual(
+    replacedProjected.series[0]!.points.map(point => ({
+      value: point.value,
+      best: point.best,
+      rejected: point.rejected,
+    })),
+    [
+      { value: 90, best: null, rejected: false },
+      { value: 60, best: null, rejected: false },
+      { value: 65, best: 65, rejected: false },
+    ],
+  );
+
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json(recentPayload);
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(GoalEvidenceCard, { goalId: 'metric-goal', refreshKey: 0 }));
+      await tick();
+    });
+    const pointButtons = renderer!.root.findAllByProps({ className: 'goal-evidence-point' });
+    assert.equal(pointButtons.length, 2);
+    assert.equal(pointButtons[0]!.props['data-refuted'], true);
+    assert.equal(pointButtons[1]!.props['data-refuted'], false);
+    const bestPath = renderer!.root.findByProps({ className: 'goal-evidence-best' });
+    assert.match(String(bestPath.props.d), /H100$/);
+    assert.match(JSON.stringify(renderer!.toJSON()), /60 points/);
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.goalEvidence.refuted')));
+    await act(async () => { pointButtons[0]!.props.onClick(); });
+    assert.match(JSON.stringify(renderer!.toJSON()), /90 points/);
+    assert.match(JSON.stringify(renderer!.toJSON()), new RegExp(t('loopx.goalEvidence.refuted')));
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('the overview never reads metric evidence from a share, an unavailable machine or without a credential', async () => {
+  const { GoalDetails } = await import('../src/components/GoalDetails.js');
+  const savedFetch = globalThis.fetch;
+  let reads = 0;
+  globalThis.fetch = async input => {
+    if (String(input).includes('view=recent-evidence')) reads++;
+    return new Response(null, { status: 404 });
+  };
+  const options = {
+    token: 'fixture-token', goalId: 'current', goal: goal('current'), threads: [],
+    section: 'overview' as const, directReader: true, onBrowseFiles() {},
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    for (const scope of [{ readOnlySession: true }, { machineAvailable: false }, { token: undefined }]) {
+      await act(async () => { renderer = create(createElement(GoalDetails, { ...options, ...scope })); });
+      assert.equal(reads, 0);
+      await act(async () => renderer?.unmount());
+    }
+    await act(async () => { renderer = create(createElement(GoalDetails, options)); });
+    assert.equal(reads, 1);
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = savedFetch;
   }
 });

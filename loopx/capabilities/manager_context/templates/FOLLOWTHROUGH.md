@@ -96,11 +96,13 @@ the manager workspace without granting new execution, audience or state permissi
   Todo, current status and the live external fact that governs the decision.
   Report an already satisfied outcome with its source without repeating the
   effect; keep non-blocking user actions distinct from execution gates.
-- Use authenticated typed preview/apply routes for owner decisions. An anonymous
-  CLI rejection such as `actor_required` diagnoses an incomplete caller identity
-  path—never borrow a bound worker identity, bypass canonical checks or mutate
-  raw state files. Carry product-route gaps to the responsible engineering owner
-  while preserving the unresolved record.
+- Use authenticated typed preview/apply routes for owner decisions, including
+  retiring (`complete` or `supersede`) an unclaimed, unleased duplicate or
+  already-satisfied Todo under `owner_confirmed_unclaimed_override`. Never
+  borrow a bound worker identity, clobber a claimed or actively leased task,
+  bypass canonical checks or mutate raw state files. When a genuinely claimed
+  or unsupported route still rejects, preserve the unresolved record and carry
+  any remaining product-route gap to the responsible engineering owner.
 
 ## Readable answers, clickable citations and collaboration returns
 

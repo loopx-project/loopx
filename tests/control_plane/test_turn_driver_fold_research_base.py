@@ -18,6 +18,7 @@ from loopx.capabilities.explore.turn_research_hooks import (
 from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
 from loopx.capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
 from loopx.cli import build_parser
+from loopx.cli_commands.turn_host_request import resolve_turn_plan_configs
 from loopx.control_plane.capability_hooks import project_turn_context
 from loopx.control_plane.quota.turn_envelope import decode_semantic_unit_fold_option
 
@@ -140,6 +141,59 @@ def test_cli_parser_exposes_fold_mode_and_research_mode_on_plan_and_run_once() -
     )
     assert run_args.fold_mode == "off"
     assert run_args.research_mode is False
+
+
+def test_turn_plan_keeps_strategy_and_fold_on_one_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = tmp_path / ".loopx" / "registry.json"
+    args = build_parser().parse_args(["turn", "plan", "--goal-id", "demo-goal", "--agent-id", "worker"])
+    _write_registry(registry, tmp_path, policy={
+        "context_strategy": {"mode": "auto"}, "turn_execution": {"fold_mode": "high_watermark"},
+    })
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(path: Path) -> bytes:
+        data = read_bytes(path)
+        if path == registry:
+            _write_registry(registry, tmp_path, policy={
+                "context_strategy": {"mode": "off"}, "turn_execution": {"fold_mode": "off"},
+            })
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    first = resolve_turn_plan_configs(args, registry, None)
+    second = resolve_turn_plan_configs(args, registry, None)
+    assert (first[0]["mode"], first[1]["fold_mode"]) == ("auto", "high_watermark")
+    assert (second[0]["mode"], second[1]["fold_mode"]) == ("off", "off")
+
+
+def test_turn_hooks_refresh_research_policy_between_calls_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = tmp_path / ".loopx" / "registry.json"
+    _write_registry(registry, tmp_path, policy={"context_strategy": {"mode": "off"}})
+    read_bytes = Path.read_bytes
+
+    def enable_after_read(path: Path) -> bytes:
+        data = read_bytes(path)
+        if path == registry:
+            _write_registry(registry, tmp_path, policy={"turn_execution": {"research_mode": {
+                "enabled": True, "node_id": "node:shared_base", "authoritative": _VALID_PROFILE,
+                "eval_cmd": ["python3", "eval.py"],
+            }}})
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", enable_after_read)
+
+    def context(turn_id: str, **overrides):
+        payload = {}
+        attach_turn_context(
+            payload, registry_path=registry, goal_id="demo-goal", agent_id="worker", decision={},
+            turn_instance_id=turn_id, runtime_root=tmp_path / "runtime", **overrides,
+        )
+        assert "turn_context_hook_failures" not in payload
+        return payload
+
+    assert "research_mode_state" not in context("first")
+    assert context("second")["research_mode_state"]["enabled"] is True
+    assert "research_mode_state" not in context("override", research_mode_config={"enabled": False})
 
 
 def test_unified_config_resolves_goal_policy_and_activates_canonical_semantic_unit_fold(

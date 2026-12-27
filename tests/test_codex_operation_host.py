@@ -558,7 +558,7 @@ def test_resume_retains_checkpoint_source_and_fresh_native_identity_does_not(
 def test_start_receipt_failure_aborts_before_operation_tool_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     store, claimed, request, options = _claimed_native_fixture(tmp_path)
     before = store.path.read_bytes()
     calls = []
@@ -643,7 +643,7 @@ def test_registered_source_tokens_survive_owned_native_prepare_and_store_readbac
         request,
         service,
     )
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
     from loopx.control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
     from loopx.control_plane.turn_driver.managed_operation_host import OPERATION_TOOL, operation_tool_handler
     from loopx.paths import OPERATION_DELIVERY_JOURNAL_DIR_ENV
@@ -992,7 +992,7 @@ def test_operation_host_refuses_unpinned_or_widened_profile_before_launch(
 def test_operation_host_rejects_absent_goal_authority_before_native_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered,
 ) -> None:
-    from loopx import chat_agent
+    from loopx.chat import agent as chat_agent
 
     registry = tmp_path / "registry.json"
     if registered is False:
@@ -1007,7 +1007,7 @@ def test_operation_host_rejects_absent_goal_authority_before_native_start(
             pytest.fail("missing Goal authority cannot create a native process")
         return start(command, *args, **kwargs)
 
-    monkeypatch.setattr("loopx.chat_agent.subprocess.Popen", forbidden_start)
+    monkeypatch.setattr("loopx.chat.agent.subprocess.Popen", forbidden_start)
     with pytest.raises(FirstPartyHostRuntimeRejected):
         run_codex_operation_host(
             _request(), registry_path=registry, runtime_root=tmp_path / "runtime",

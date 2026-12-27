@@ -101,8 +101,10 @@ try {
   await run(process.execPath, [join(packageRoot, 'scripts', 'verify-distribution.mjs'), '--tarball', tarball, '--registry', registry])
   requested.clear()
   // Install the unversioned name, exactly as repository discovery does.
+  // DSH 0.3 preflight reads the single-token `--registry=<url>` form when it
+  // checks registry specs before invoking pnpm.
   await runDsh(['plugin', '--profile', 'web', 'add', manifest.name,
-    '--registry', registry, '--cache-dir', join(temp, 'cache'), '--ignore-scripts', '--prefer-offline'])
+    `--registry=${registry}`, '--cache-dir', join(temp, 'cache'), '--ignore-scripts', '--prefer-offline'])
   const installed = JSON.parse(await readFile(installedManifest, 'utf8'))
   assert.equal(installed.name, manifest.name)
   assert.equal(installed.version, manifest.version)

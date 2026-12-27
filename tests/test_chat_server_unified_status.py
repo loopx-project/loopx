@@ -14,7 +14,7 @@ from loopx.capabilities.periodic_report.workspace import (
     build_periodic_report_workspace_projection,
     write_periodic_report_workspace_projection,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
 
 def _start_chat_server(tmp_path: Path, *, reward_write: bool = False, control_plane_write: bool = False):

@@ -1,50 +1,10 @@
 /**
- * Which Goals the sidebar shows: at most five, the pinned ones always in front, the rest filled by
- * 「需要你 → 最近有动静」. Only top-level, unstopped Goals take sidebar room — children live under
- * their parent, stopped ones on the All Goals page. Pinning is this device's own choice, kept in
- * localStorage; the core knows nothing about it.
+ * Sidebar goal selection helper: pinned ones first, then 「需要你 → 最近有动静」.
+ * Only top-level, active Goals take sidebar room — children live under their parent,
+ * and stopped ones belong on the All Goals page.
  */
 
-import { useEffect, useState } from 'react';
 import type { LoopxAttention, LoopxGoal } from './status';
-
-const PINS_KEY = 'calli.loopx.goalPins';
-
-export function loadGoalPins(): string[] {
-  try {
-    const raw = JSON.parse(localStorage.getItem(PINS_KEY) ?? '[]');
-    return Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-export function saveGoalPins(ids: string[]): void {
-  try {
-    localStorage.setItem(PINS_KEY, JSON.stringify(ids.filter(id => typeof id === 'string')));
-  } catch {
-    // Storage unavailable: pinning lasts until the page reloads.
-  }
-  for (const notify of listeners) notify();
-}
-
-/** The sidebar and the All Goals page both show pins; this keeps them the same list at once. */
-const listeners = new Set<() => void>();
-
-export function useGoalPins(): [string[], (goalId: string, pinned: boolean) => void] {
-  const [pins, setPins] = useState(loadGoalPins);
-  useEffect(() => {
-    const notify = () => setPins(loadGoalPins());
-    listeners.add(notify);
-    window.addEventListener('storage', notify);
-    return () => { listeners.delete(notify); window.removeEventListener('storage', notify); };
-  }, []);
-  const set = (goalId: string, pinned: boolean) => {
-    saveGoalPins(pinned ? [...new Set([...loadGoalPins(), goalId])] : loadGoalPins().filter(id => id !== goalId));
-    setPins(loadGoalPins());
-  };
-  return [pins, set];
-}
 
 /** The pinned goals that still exist and may show in the sidebar, in the order they were pinned. */
 export function orderedPins(goals: LoopxGoal[], pins: string[]): LoopxGoal[] {

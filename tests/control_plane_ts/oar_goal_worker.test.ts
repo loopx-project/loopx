@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { once } from "node:events";
 import { scriptedRuntime } from "@botiverse/oar/testing";
+import { projectSchedulerHint } from "../../loopx/control_plane/scheduler/hint.ts";
+import { SCHEDULER_QUOTA_IDENTITY_KEYS } from "../../loopx/control_plane/quota/turn_envelope.ts";
 
 import {
   buildGoalQuotaArgs,
@@ -13,6 +16,8 @@ import {
   createGoalWorkerStateStore,
   createGoalQuotaProbe,
   createLoopbackQuotaProbe,
+  DEFAULT_MAX_DURATION_MS,
+  DEFAULT_TURN_TIMEOUT_MS,
   GoalWorkerLeaseLostError,
   isGoalTerminalNoFollowup,
   parseOarGoalWorkerArgs,
@@ -58,7 +63,7 @@ function waitDecision(token = "tok-1", limit = 3): GoalQuotaDecision {
   };
 }
 
-function terminalDecision(): GoalQuotaDecision {
+function terminalDecision(acceptance?: string | null): GoalQuotaDecision {
   return {
     ok: true,
     should_run: false,
@@ -74,6 +79,7 @@ function terminalDecision(): GoalQuotaDecision {
         schema_version: SOURCE_COMPLETENESS_SCHEMA_VERSION,
         user_todos: "valid",
         agent_todos: "valid",
+        ...(acceptance === undefined ? {} : { goal_acceptance: acceptance }),
       },
     },
   };
@@ -83,6 +89,7 @@ test("goal_worker quota helpers preserve exact LoopX admission, backoff, and ter
   assert.equal(shouldGoalRunNow(runNowDecision()), true);
   assert.equal(shouldGoalRunNow(waitDecision()), false);
   assert.equal(isGoalTerminalNoFollowup(terminalDecision()), true);
+  assert.equal(isGoalTerminalNoFollowup({ ...terminalDecision(), ok: false }), false);
   assert.equal(isGoalTerminalNoFollowup(waitDecision()), false);
 
   const args = buildGoalQuotaArgs({
@@ -125,6 +132,94 @@ test("goal_worker quota helpers preserve exact LoopX admission, backoff, and ter
   assert.equal(parsed.sessionsDbPath, "/tmp/oar-sessions.sqlite");
 });
 
+function quietPoll(seconds?: number): GoalQuotaDecision {
+  const now = "2026-01-01T00:00:00Z";
+  const { hint } = projectSchedulerHint({
+    operation: "hint", current_time: now, generated_at: now, include_detail: true,
+    payload: { goal_id: "quiet-goal", execution_obligation: { spend_policy: "no_spend" } },
+    context: { valid: true, scheduler_owner: "local_scheduler", host_surface: "generic_cli" },
+    arbitration: { disposition: "quiet_wait", mode: "quiet_wait", reason_code: "blocked_wait", errors: [],
+      ...(seconds === undefined ? {} : { scheduled_recheck_after_seconds: seconds }) },
+    identity_json: Object.fromEntries([...SCHEDULER_QUOTA_IDENTITY_KEYS, "recommended_action"].map(key => [key, "null"])),
+    scheduler_state: null, timestamps: {}, frontier_deadlines: [],
+  });
+  return { ok: true, should_run: false, scheduler_hint: hint as GoalQuotaDecision["scheduler_hint"] };
+}
+
+test("quiet poll deadlines only shorten backoff and never override stop or reset", () => {
+  const decision = quietPoll(150);
+  const hint = decision.scheduler_hint!;
+  const state = { schedulerToken: hint.reset_policy!.reset_token!, unchangedPolls: 1 };
+  for (const [seconds, minutes] of [[90, 1.5], [40, 1], [0, 2.5], [-1, 2.5], [1.1, 2.5], [Infinity, 2.5]]) {
+    const cold = { ...hint.cold_path_detail, frontier_recheck: { frontier_recheck_after_seconds: seconds } };
+    const bounded = { ...decision, scheduler_hint: { ...hint, cold_path_detail: cold } };
+    assert.equal(computeGoalWaitPlan(bounded, state).minutes, minutes);
+  }
+  assert.equal(computeGoalWaitPlan(quietPoll(7200), state).minutes, 60);
+  assert.equal(computeGoalWaitPlan(quietPoll(), { ...state, schedulerToken: "old" }).minutes, 30);
+  const stopped = { ...hint, unchanged_poll: { ...hint.unchanged_poll, local_scheduler: "stop" } };
+  assert.deepEqual(computeGoalWaitPlan({ ...decision, scheduler_hint: stopped }, { ...state, unchangedPolls: 2 }), { stop: true });
+});
+
+test("quiet polls retain backoff across restart and honor earlier quota deadlines without dispatch", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "loopx-quiet-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const stateDir = path.join(directory, ".local", "state");
+  const delays: number[] = [];
+  const options = {
+    goalId: "quiet-goal", directory, stateDir, maxCycles: 1,
+    sleepImpl: async (ms: number) => { delays.push(ms); },
+  };
+  for (const decision of [quietPoll(), quietPoll(90)]) {
+    const result = await runOarGoalWorker({ ...options, quotaProbe: async () => decision });
+    assert.equal(result.kind, "cycle_limit");
+    assert.equal(result.turns, 0);
+    assert.equal(result.sessionId, null);
+  }
+  assert.deepEqual(delays, [30 * 60_000, 90_000]);
+  const saved = await createGoalWorkerStateStore({ root: stateDir }).read(options.goalId);
+  assert.equal(saved?.unchangedPolls, 2);
+  assert.deepEqual((await readdir(stateDir, { withFileTypes: true })).filter(entry => entry.isDirectory()), []);
+});
+
+test("quiet poll limit asks quota once more before pausing and follows the fresh decision", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "loopx-final-probe-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const changed of [true, false]) {
+    let probes = 0;
+    const delays: number[] = [];
+    const result = await runOarGoalWorker({
+      goalId: "quiet-goal", directory, stateDir: path.join(directory, String(changed)), maxCycles: 5,
+      quotaProbe: async () => ++probes === 4 && changed ? terminalDecision() : quietPoll(),
+      sleepImpl: async ms => { delays.push(ms); },
+    });
+    assert.equal(probes, 4);
+    assert.deepEqual(delays, [30 * 60_000, 60 * 60_000]);
+    assert.equal(result.kind, changed ? "completed" : "paused");
+    assert.equal(result.turns, 0);
+    assert.equal(result.sessionId, null);
+  }
+});
+
+test("failed final quota probe backs off without dispatch or false closure", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "loopx-check-error-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let probes = 0;
+  const delays: number[] = [];
+  const result = await runOarGoalWorker({
+    goalId: "quiet-goal", directory, stateDir: path.join(directory, "state"), maxCycles: 3,
+    quotaProbe: async () => {
+      if (++probes === 4) throw new Error("quota unavailable");
+      return quietPoll();
+    },
+    sleepImpl: async ms => { delays.push(ms); },
+  });
+  assert.equal(result.kind, "cycle_limit");
+  assert.equal(result.turns, 0);
+  assert.equal(result.sessionId, null);
+  assert.deepEqual(delays, [30 * 60_000, 60 * 60_000, 3 * 60_000]);
+});
+
 test("goal worker lease admits one concurrent owner and preserves takeover ownership", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-lease-race-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -161,6 +256,10 @@ test("runOarGoalWorker executes multi-turn quota-gated loop on persistent OarSes
   const decisions: GoalQuotaDecision[] = [
     runNowDecision(),
     waitDecision("wait-tok", 4),
+    quietPoll(),
+    quietPoll(),
+    quietPoll(),
+    // Fresh admission on the requested final probe may deliver exactly one Turn.
     runNowDecision(),
     terminalDecision(),
   ];
@@ -190,7 +289,7 @@ test("runOarGoalWorker executes multi-turn quota-gated loop on persistent OarSes
     assert.equal(result.kind, "completed");
     assert.equal(result.turns, 2);
     assert.equal(result.lastText, "Turn 2 complete.");
-    assert.deepEqual(sleeps, [3 * 60_000]);
+    assert.deepEqual(sleeps, [3 * 60_000, 30 * 60_000, 60 * 60_000]);
     assert.deepEqual(notices, ["completed"]);
     assert.equal(hub.activeSessionCount, 0);
 
@@ -277,97 +376,97 @@ test("runOarGoalWorker retains unstarted taskBody across pause and enforces turn
   }
 });
 
-test("runOarGoalWorker preserves initial taskBody when sendPrompt is rejected and delivers it after recovery", async () => {
+test("dispatch backoff survives restart independently of quota probes and preserves the initial task", async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-goal-worker-reject-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const stateDir = path.join(dir, "state");
+  const store = createGoalWorkerStateStore({ root: stateDir });
+  const goalId = "goal-reject-preserve";
+  const body = "Initial private task body";
   const sleeps: number[] = [];
   const notices: string[] = [];
   const sentInputs: string[] = [];
-  let rejectPrompts = true;
-
-  const mockHub = {
+  const hub = {
     async openSession() {
       return { session_key: "sk-reject", native_session_id: "native-reject-1" };
     },
-    async sendPrompt(params: { input: string }) {
-      sentInputs.push(params.input);
-      if (rejectPrompts) {
-        return { kind: "rejected", code: "busy", reason: "runtime busy" };
-      }
+    async sendPrompt({ input }: { input: string }) {
+      sentInputs.push(input);
+      if (sentInputs.length === 2) return { kind: "ended", outcome: { kind: "failed", failure: "busy" } };
+      if (sentInputs.length <= 3) return { kind: "rejected", code: "busy", reason: "runtime busy" };
       return { kind: "ended", outcome: { kind: "completed" }, text: "Delivered cleanly" };
     },
-    readRecords() {
-      return { records: [] };
-    },
-    async abortTurn() {
-      return { outcome: { kind: "accepted" } };
-    },
-    async closeSession() {
-      return { closed: true };
-    },
-    async disposeAll() {
-      return 0;
-    },
+    async closeSession() { return { closed: true }; },
   } as unknown as OarSessionHub;
+  let polls = 0;
+  const options = {
+    hub, runtimeId: "scripted", goalId, directory: dir, stateDir,
+    quotaProbe: async () => {
+      if (++polls === 2) throw new Error("quota temporarily unavailable");
+      return runNowDecision();
+    },
+    sleepImpl: async (ms: number) => {
+      sleeps.push(ms / 60_000);
+      if (sleeps.length === 1) throw new Error("restart during backoff");
+    },
+    onNotice: ({ kind }: { kind: string }) => notices.push(kind),
+  } as const;
+  await assert.rejects(runOarGoalWorker({ ...options, taskBody: body }), /restart during backoff/);
+  const failed = await runOarGoalWorker(options);
+  assert.equal(failed.kind, "error");
+  assert.equal(failed.reason, "prompt_rejected:busy");
+  assert.equal(failed.turns, 0);
+  assert.deepEqual(sentInputs, [body, body, body]);
+  assert.deepEqual(notices, ["dispatch_rejected", "turn_failed", "dispatch_rejected"]);
+  assert.deepEqual(sleeps, [3, 3, 6], "dispatch, independent probe, second dispatch");
+  const mid = await store.read(goalId);
+  assert.ok(mid);
+  assert.equal(mid.turns, 0);
+  assert.equal(mid.initialTaskDelivered, false);
+  assert.equal(mid.pendingTaskBody, body);
+  assert.equal(mid.inFlightDispatch, null);
+  assert.equal(mid.paused, true);
+  assert.equal(mid.pausedReason, "prompt_rejected:busy");
+  assert.equal(mid.dispatchRejectionCount, 3);
+  assert.equal(mid.probeRetryCount, 0);
 
-  try {
-    const failed = await runOarGoalWorker({
-      hub: mockHub,
-      runtimeId: "scripted",
-      goalId: "goal-reject-preserve",
-      directory: dir,
-      taskBody: "Initial private task body",
-      stateDir,
-      maxDispatchRejections: 2,
-      quotaProbe: async () => runNowDecision(),
-      sleepImpl: async (ms) => {
-        sleeps.push(ms);
-      },
-      onNotice: (notice) => notices.push(notice.kind),
-    });
+  const recovered = await runOarGoalWorker({ ...options, forceResume: true, maxTurns: 1 });
+  assert.equal(recovered.kind, "budget_exhausted");
+  assert.equal(recovered.turns, 1);
+  assert.equal(recovered.lastText, "Delivered cleanly");
+  assert.deepEqual(sentInputs, [body, body, body, body]);
+  const after = await store.read(goalId);
+  assert.equal(after?.initialTaskDelivered, true);
+  assert.equal(after?.pendingTaskBody, null);
+  assert.equal(after?.turns, 1);
+  assert.equal(after?.dispatchRejectionCount, 0);
+});
 
-    assert.equal(failed.kind, "error");
-    assert.equal(failed.reason, "prompt_rejected:busy");
-    assert.equal(failed.turns, 0);
-    assert.deepEqual(sentInputs, ["Initial private task body", "Initial private task body"]);
-    assert.deepEqual(notices, ["dispatch_rejected", "dispatch_rejected"]);
-    assert.equal(sleeps.length, 1);
-
-    const store = createGoalWorkerStateStore({ root: stateDir });
-    const mid = await store.read("goal-reject-preserve");
-    assert.ok(mid);
-    assert.equal(mid.turns, 0);
-    assert.equal(mid.initialTaskDelivered, false);
-    assert.equal(mid.pendingTaskBody, "Initial private task body");
-    assert.equal(mid.inFlightDispatch, null);
-    assert.equal(mid.paused, true);
-    assert.equal(mid.pausedReason, "prompt_rejected:busy");
-
-    rejectPrompts = false;
-    sentInputs.length = 0;
-    const recovered = await runOarGoalWorker({
-      hub: mockHub,
-      runtimeId: "scripted",
-      goalId: "goal-reject-preserve",
-      directory: dir,
-      stateDir,
-      forceResume: true,
-      maxTurns: 1,
-      quotaProbe: async () => runNowDecision(),
-      sleepImpl: async () => {},
-    });
-    assert.equal(recovered.kind, "budget_exhausted");
-    assert.equal(recovered.turns, 1);
-    assert.equal(recovered.lastText, "Delivered cleanly");
-    assert.deepEqual(sentInputs, ["Initial private task body"]);
-
-    const after = await store.read("goal-reject-preserve");
-    assert.equal(after?.initialTaskDelivered, true);
-    assert.equal(after?.pendingTaskBody, null);
-    assert.equal(after?.turns, 1);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test("native failures cap dispatch backoff and a completed turn resets it", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-native-retries-"));
+  const inputs: string[] = [];
+  const sleeps: number[] = [];
+  const runtime = scriptedRuntime({
+    turn({ input, say }) {
+      inputs.push(input);
+      if (inputs.length !== 7) throw new Error("temporary failure");
+      say("completed once");
+    },
+  });
+  const hub = new OarSessionHub({ runtimeResolver: async () => runtime });
+  t.after(async () => { await hub.disposeAll(); await rm(dir, { recursive: true, force: true }); });
+  const result = await runOarGoalWorker({
+    hub, runtimeId: "scripted", goalId: "native-retries", directory: dir, stateDir: dir,
+    taskBody: "Retry this task", maxDispatchRejections: 7,
+    quotaProbe: async () => inputs.length < 8 ? runNowDecision() : terminalDecision(),
+    sleepImpl: async ms => { sleeps.push(ms / 60_000); },
+  });
+  assert.equal(result.kind, "completed");
+  assert.equal(result.turns, 1);
+  assert.equal(inputs.length, 8);
+  assert.deepEqual(inputs.slice(0, 7), Array(7).fill("Retry this task"));
+  assert.notEqual(inputs[7], "Retry this task");
+  assert.deepEqual(sleeps, [3, 6, 12, 24, 30, 30, 3]);
 });
 
 test("goal worker reopens a lost session and pauses after native input handling", async () => {
@@ -655,6 +754,88 @@ test("a quota result arriving at the Goal deadline cannot mark it completed or s
   }
 });
 
+test("a contradictory terminal decision keeps the worker waiting for validated acceptance", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "loopx-acceptance-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createGoalWorkerStateStore({ root: directory });
+  const goalId = "pending-acceptance";
+  const options = { goalId, directory, stateStore: store, maxCycles: 2 };
+  const paused = await runOarGoalWorker({
+    ...options,
+    quotaProbe: async () => terminalDecision(null),
+  });
+  assert.equal(paused.kind, "paused");
+  assert.equal((await store.read(goalId))?.pausedReason, "quota_stop");
+
+  const delays: number[] = [];
+  const result = await runOarGoalWorker({
+    ...options, goalId: "wait-acceptance",
+    quotaProbe: async () => delays.length
+      ? terminalDecision("accepted")
+      : { ...terminalDecision("unverified"), scheduler_hint: waitDecision().scheduler_hint },
+    sleepImpl: async ms => { delays.push(ms); },
+  });
+  assert.deepEqual(delays, [180_000]);
+  assert.equal(result.kind, "completed");
+  assert.equal(result.turns, 0);
+  assert.equal((await store.read("wait-acceptance"))?.nativeSessionId, null);
+});
+
+test("native quota ignores incomplete deliveries and backs off until a fresh decision", {
+  skip: process.platform === "win32", timeout: 15_000,
+}, async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "loopx-quota-exit-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const bin = path.join(directory, "quota.cjs");
+  const store = createGoalWorkerStateStore({ root: directory });
+  const goalId = "interrupted-poll";
+  const delays: number[] = [];
+  const options = {
+    goalId, directory, stateStore: store, maxCycles: 1,
+    quotaProbe: createGoalQuotaProbe({ bin }),
+    sleepImpl: async (ms: number) => { delays.push(ms); },
+  };
+  const script = async (payload: GoalQuotaDecision | null, finish: string) => {
+    await writeFile(bin, [
+      "#!/usr/bin/env node",
+      'const fs = require("node:fs");',
+      'fs.appendFileSync("polls", process.argv.includes("--record-host-poll") ? "1" : "0");',
+      payload && `fs.writeSync(1, JSON.stringify(${JSON.stringify(payload)}));`,
+      finish,
+    ].join("\n"), { mode: 0o700 });
+  };
+
+  // Output may already look complete when the process dies or exceeds the transport limit.
+  await script(terminalDecision(), 'process.kill(process.pid, "SIGKILL");');
+  const first = await runOarGoalWorker(options);
+  assert.equal(first.kind, "cycle_limit");
+  const state = (await store.read(goalId))!;
+  assert.equal(state.paused, false);
+  assert.equal(state.probeRetryCount, 1);
+  assert.equal(state.nativeSessionId, null);
+  assert.equal(state.turns, 0);
+
+  await script(null, "");
+  assert.equal((await runOarGoalWorker(options)).kind, "cycle_limit");
+  assert.equal((await store.read(goalId))?.probeRetryCount, 2);
+  assert.deepEqual(delays, [180_000, 360_000]);
+
+  await script(runNowDecision(), 'process.stderr.write("x".repeat(5 * 1024 * 1024));');
+  await assert.rejects(options.quotaProbe(state, { directory }), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+  await script(runNowDecision(), "process.exitCode = 1;");
+  await assert.rejects(options.quotaProbe(state, { directory }), { code: 1 });
+
+  const denial = { ok: false, should_run: false, reason: "blocked" };
+  await script(denial, "process.exitCode = 1;");
+  assert.deepEqual(await options.quotaProbe(state, { directory }), denial);
+  await script(terminalDecision(), "");
+  const fresh = await runOarGoalWorker(options);
+  assert.equal(fresh.kind, "completed");
+  assert.equal(fresh.turns, 0);
+  assert.equal((await store.read(goalId))?.probeRetryCount, 0);
+  assert.equal(await readFile(path.join(directory, "polls"), "utf8"), "111111", "one recorded poll per invocation");
+});
+
 test("cancelling the native quota probe reaps a child that ignores SIGTERM", {
   skip: process.platform === "win32", timeout: 10_000,
 }, async (t) => {
@@ -664,26 +845,37 @@ test("cancelling the native quota probe reaps a child that ignores SIGTERM", {
   const pidFile = path.join(dir, "started");
   const finished = path.join(dir, "finished");
   await writeFile(bin, [
-    "#!/usr/bin/env node", 'const fs = require("node:fs");',
+    "#!/usr/bin/env node", 'const fs = process.getBuiltinModule("node:fs");',
     'process.on("SIGTERM", () => {});', `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
     `setTimeout(() => fs.writeFileSync(${JSON.stringify(finished)}, "late"), 2500);`,
   ].join("\n"), { mode: 0o700 });
   const probe = createGoalQuotaProbe({ bin });
+  let pid = 0;
+  let outcome: unknown;
   const result = await runOarGoalWorker({
     goalId: "native-probe", directory: dir, stateDir: dir,
     quotaProbe: async (state, options) => {
       const controller = new AbortController();
-      const execution = probe(state, { ...options, signal: controller.signal });
-      await t.waitFor(() => stat(pidFile));
-      const pid = Number(await readFile(pidFile, "utf8"));
-      controller.abort();
-      await assert.rejects(execution, { name: "AbortError" });
-      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-      await assert.rejects(stat(finished), { code: "ENOENT" });
+      const execution = probe(state, { ...options, signal: controller.signal }).catch((error: unknown) => error);
+      try {
+        pid = await t.waitFor(async () => {
+          const value = Number(await readFile(pidFile, "utf8"));
+          assert.ok(Number.isInteger(value) && value > 0);
+          return value;
+        }, { timeout: 5_000 });
+      } finally {
+        controller.abort();
+        outcome = await execution;
+      }
       return terminalDecision();
     },
     maxCycles: 1, sleepImpl: async () => {},
   });
+  // Worker retries catch probe exceptions, so assert the child outcome outside the callback.
+  assert.ok(pid > 0, "native probe never announced its pid");
+  assert.ok(outcome instanceof Error && outcome.name === "AbortError");
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  await assert.rejects(stat(finished), { code: "ENOENT" });
   assert.equal(result.reason, "validated_terminal_no_followup");
 });
 
@@ -1086,42 +1278,29 @@ test("durable OAR archive reconciles completed, rejected, and unknown dispatches
     const afterCrash = await workerStore.read("goal-durable-completed");
     assert.ok(afterCrash?.inFlightDispatch?.inputId);
     assert.ok(afterCrash?.inFlightDispatch?.sessionKey);
-    const originalInputId = afterCrash.inFlightDispatch.inputId;
     const originalSessionKey = afterCrash.inFlightDispatch.sessionKey;
 
     // A fresh Hub without access to the durable archive pauses on normal restart AND on --force-resume.
     const hubNoArchive = new OarSessionHub({ runtimeResolver: async () => runtime });
     try {
-      const pausedNormal = await runOarGoalWorker({
-        hub: hubNoArchive,
-        runtimeId: "scripted",
-        goalId: "goal-durable-completed",
-        directory: dir,
-        stateDir,
-        quotaProbe: async () => runNowDecision(),
-        sleepImpl: async () => {},
-      });
-      assert.equal(pausedNormal.kind, "paused");
-      assert.equal(pausedNormal.reason, "inflight_dispatch_reconciliation_required");
-      assert.equal(nativeExecutions.length, 1);
-
-      const pausedForceResume = await runOarGoalWorker({
-        hub: hubNoArchive,
-        runtimeId: "scripted",
-        goalId: "goal-durable-completed",
-        directory: dir,
-        stateDir,
-        forceResume: true,
-        quotaProbe: async () => runNowDecision(),
-        sleepImpl: async () => {},
-      });
-      assert.equal(pausedForceResume.kind, "paused");
-      assert.equal(pausedForceResume.reason, "inflight_dispatch_reconciliation_required");
-      assert.equal(nativeExecutions.length, 1, "--force-resume must never replay an unverified dispatch");
-
-      const stillPreserved = await workerStore.read("goal-durable-completed");
-      assert.equal(stillPreserved?.inFlightDispatch?.inputId, originalInputId);
-      assert.equal(stillPreserved?.inFlightDispatch?.sessionKey, originalSessionKey);
+      for (const [forceResume, probe] of [
+        [false, runNowDecision], [true, runNowDecision], [true, terminalDecision], [true, () => waitDecision("stop", 1)],
+      ] as const) {
+        const events: string[] = [];
+        const result = await runOarGoalWorker({
+          hub: hubNoArchive, runtimeId: "scripted", goalId: afterCrash.goalId, directory: dir, stateDir,
+          forceResume, quotaProbe: async () => probe(), onNotice: notice => events.push(notice.kind),
+          sleepImpl: async () => assert.fail("unresolved stop must not sleep"),
+        });
+        assert.equal(result.kind, "paused");
+        assert.equal(result.reason, "inflight_dispatch_reconciliation_required");
+        assert.equal(events.includes("completed"), false);
+        assert.equal(nativeExecutions.length, 1);
+        const saved = await workerStore.read(afterCrash.goalId);
+        assert.deepEqual(saved?.inFlightDispatch, afterCrash.inFlightDispatch);
+        assert.equal(saved?.pendingTaskBody, afterCrash.pendingTaskBody);
+        assert.equal(saved?.turns, 0);
+      }
     } finally {
       await hubNoArchive.disposeAll();
     }
@@ -1173,6 +1352,35 @@ test("durable OAR archive reconciles completed, rejected, and unknown dispatches
       const closed = await workerStore.read(afterCrash.goalId);
       assert.equal(closed?.initialTaskDelivered, true);
       assert.equal(closed?.inFlightDispatch, null);
+      assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
+
+      // A completed turn in the same session cannot certify another input.
+      const other = { ...afterCrash.inFlightDispatch, inputId: "other-input" };
+      await workerStore.write(afterCrash.goalId, { ...afterCrash, inFlightDispatch: other });
+      const foreign = await runOarGoalWorker({
+        hub: hub2, goalId: afterCrash.goalId, directory: dir, stateDir, discardUncertainDispatch: true,
+        quotaProbe: async () => terminalDecision(),
+      });
+      assert.equal(foreign.kind, "paused");
+      assert.equal(foreign.reason, "inflight_dispatch_reconciliation_required");
+      assert.deepEqual((await workerStore.read(afterCrash.goalId))?.inFlightDispatch, other);
+
+      // A receipt unavailable at restart may become readable during the final quota check.
+      await workerStore.write(afterCrash.goalId, afterCrash);
+      t.mock.method(hub2, "readRecords", () => { throw new Error("archive temporarily offline"); }, { times: 1 });
+      let polls = 0;
+      const late = await runOarGoalWorker({
+        hub: hub2, goalId: afterCrash.goalId, directory: dir, stateDir, maxCycles: 4,
+        quotaProbe: async () => ++polls === 4 ? terminalDecision() : quietPoll(),
+        sleepImpl: async () => {},
+      });
+      assert.equal(polls, 4);
+      assert.equal(late.kind, "completed");
+      assert.equal(late.turns, 1);
+      const recovered = await workerStore.read(afterCrash.goalId);
+      assert.equal(recovered?.inFlightDispatch, null);
+      assert.equal(recovered?.turns, 1);
+      assert.equal(recovered?.pendingTaskBody, null);
       assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
     } finally {
       await hub2.disposeAll();
@@ -1235,19 +1443,16 @@ test("durable OAR archive reconciles completed, rejected, and unknown dispatches
     }
     const hub4 = new OarSessionHub({ runtimeResolver: async () => runtime, sessionStore: store4 });
     try {
-      const degradedPaused = await runOarGoalWorker({
-        hub: hub4,
-        runtimeId: "scripted",
-        goalId: "goal-durable-completed",
-        directory: dir,
-        stateDir,
-        forceResume: true,
-        quotaProbe: async () => runNowDecision(),
-        sleepImpl: async () => {},
-      });
-      assert.equal(degradedPaused.kind, "paused");
-      assert.equal(degradedPaused.reason, "inflight_dispatch_reconciliation_required");
-      assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
+      for (const probe of [runNowDecision, terminalDecision]) {
+        const result = await runOarGoalWorker({
+          hub: hub4, runtimeId: "scripted", goalId: afterCrash.goalId, directory: dir, stateDir,
+          forceResume: true, quotaProbe: async () => probe(), sleepImpl: async () => {},
+        });
+        assert.equal(result.kind, "paused");
+        assert.equal(result.reason, "inflight_dispatch_reconciliation_required");
+        assert.deepEqual((await workerStore.read(afterCrash.goalId))?.inFlightDispatch, afterCrash.inFlightDispatch);
+        assert.deepEqual(nativeExecutions, ["Execute exactly once"]);
+      }
     } finally {
       await hub4.disposeAll();
       store4.close();
@@ -1459,12 +1664,25 @@ test("consumeGoalQuotaBridgeFromEnv scrubs bridge credentials and rejects non-lo
   assert.equal(denied.LOOPX_OAR_QUOTA_BRIDGE_PORT, null);
 });
 
-test("runOarGoalWorker reuses one persistent loopback quota bridge connection across cycles without spawning loopx CLI", async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-quota-bridge-"));
-  const stateDir = path.join(dir, "state");
-  const prevAllow = process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
-  process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = "1";
+async function listenQuotaBridge(t: TestContext, accept: (socket: Socket) => void): Promise<number> {
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    accept(socket);
+  });
+  // Reject setup on a bind error so the test runner can report each failure and continue.
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return address.port;
+}
 
+test("runOarGoalWorker reuses one persistent loopback quota bridge connection across cycles without spawning loopx CLI", async (t) => {
   const expectedToken = "bridge-secret-123";
   let connectionCount = 0;
   const receivedRequests: Array<Record<string, unknown>> = [];
@@ -1473,10 +1691,8 @@ test("runOarGoalWorker reuses one persistent loopback quota bridge connection ac
     runNowDecision(),
     terminalDecision(),
   ];
-  const openSockets = new Set<Socket>();
-  const server = createServer((socket) => {
+  const port = await listenQuotaBridge(t, (socket) => {
     connectionCount += 1;
-    openSockets.add(socket);
     socket.setNoDelay(true);
     socket.setEncoding("utf8");
     let raw = "";
@@ -1495,18 +1711,18 @@ test("runOarGoalWorker reuses one persistent loopback quota bridge connection ac
         socket.write(`${JSON.stringify({ ok: true, request_id: req.request_id, decision })}\n`);
       }
     });
-    socket.on("close", () => openSockets.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-quota-bridge-"));
+  const stateDir = path.join(dir, "state");
+  const prevAllow = process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
+  process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = "1";
 
   const hub = new OarSessionHub();
   t.after(async () => {
     if (prevAllow === undefined) delete process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME;
     else process.env.LOOPX_OAR_ALLOW_SCRIPTED_RUNTIME = prevAllow;
     await hub.disposeAll();
-    for (const sock of openSockets) sock.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -1535,9 +1751,7 @@ test("runOarGoalWorker reuses one persistent loopback quota bridge connection ac
 
 test("quota probes reconnect after idle EOF, propagate cancellation, and never replay a submitted poll", async (t) => {
   let reqNum = 0;
-  const openSockets = new Set<Socket>();
-  const server = createServer((socket) => {
-    openSockets.add(socket);
+  const port = await listenQuotaBridge(t, (socket) => {
     socket.setEncoding("utf8");
     let raw = "";
     socket.on("data", (chunk: string) => {
@@ -1563,16 +1777,9 @@ test("quota probes reconnect after idle EOF, propagate cancellation, and never r
       }
       // The final call intentionally hangs so AbortSignal cancels it.
     });
-    socket.on("close", () => openSockets.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
   const probe = createLoopbackQuotaProbe({ host: "127.0.0.1", port, token: "tok" });
-  t.after(async () => {
-    probe.close?.();
-    for (const sock of openSockets) sock.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  });
+  t.after(() => probe.close?.());
 
   const baseState = {
     schemaVersion: "loopx_oar_goal_worker_v0",
@@ -1619,6 +1826,7 @@ test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge a
   timeout: 15_000,
 }, async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "loopx-oar-quota-matrix-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const pathBinDir = path.join(dir, "path-bin");
   const customBin = path.join(dir, "custom-loopx");
   const pathLoopx = path.join(pathBinDir, "loopx");
@@ -1632,7 +1840,7 @@ test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge a
       filePath,
       [
         `#!${process.execPath}`,
-        'const fs = require("node:fs");',
+        'const fs = process.getBuiltinModule("node:fs");',
         `fs.appendFileSync(${JSON.stringify(invocationLog)}, ${JSON.stringify(`${label}\n`)});`,
         `process.stdout.write(JSON.stringify({ ok: true, should_run: true, reason: ${JSON.stringify(`cli:${label}`)} }) + "\\n");`,
       ].join("\n"),
@@ -1643,9 +1851,7 @@ test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge a
   await writeFakeCli(customBin, "custom-bin");
 
   let bridgeHits = 0;
-  const openSockets = new Set<Socket>();
-  const server = createServer((socket) => {
-    openSockets.add(socket);
+  const port = await listenQuotaBridge(t, (socket) => {
     socket.setEncoding("utf8");
     let raw = "";
     socket.on("data", (chunk: string) => {
@@ -1666,10 +1872,7 @@ test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge a
         })}\n`);
       }
     });
-    socket.on("close", () => openSockets.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
 
   const savedEnv = {
     LOOPX_BIN: process.env.LOOPX_BIN,
@@ -1678,14 +1881,11 @@ test("createGoalQuotaProbe matrix aligns LOOPX_BIN trimming with Python bridge a
     LOOPX_OAR_QUOTA_BRIDGE_PORT: process.env.LOOPX_OAR_QUOTA_BRIDGE_PORT,
     LOOPX_OAR_QUOTA_BRIDGE_TOKEN: process.env.LOOPX_OAR_QUOTA_BRIDGE_TOKEN,
   };
-  t.after(async () => {
+  t.after(() => {
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    for (const sock of openSockets) sock.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(dir, { recursive: true, force: true });
   });
 
   process.env.PATH = `${pathBinDir}${path.delimiter}${savedEnv.PATH ?? ""}`;
@@ -1911,4 +2111,181 @@ test("runOarGoalWorker handles external termination signal by closing session an
   const takeover = await realRefreshStore.acquireLease("goal-sigterm-during-lease-refresh", "takeover-owner");
   assert.equal(takeover.acquired, true, "lease must be released immediately after stop during lease refresh");
   await realRefreshStore.releaseLease("goal-sigterm-during-lease-refresh", "takeover-owner");
+});
+
+test("runOarGoalWorker imposes no implicit per-turn or wall-clock duration timeout by default", async (t) => {
+  assert.equal(DEFAULT_TURN_TIMEOUT_MS, null);
+  assert.equal(DEFAULT_MAX_DURATION_MS, null);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "oar-goal-no-default-timeout-"));
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), "oar-goal-no-default-timeout-state-"));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  const baseHub = new OarSessionHub({
+    runtimeResolver: async () =>
+      scriptedRuntime({
+        turn: async (turn) => {
+          turn.say("Completed long turn without timeout");
+        },
+      }),
+  });
+  t.after(async () => {
+    await baseHub.disposeAll();
+  });
+
+  const seenTimeouts: Array<number | undefined> = [];
+  const origSendPrompt = baseHub.sendPrompt.bind(baseHub);
+  baseHub.sendPrompt = async (params) => {
+    seenTimeouts.push(params.timeoutMs);
+    return origSendPrompt(params);
+  };
+
+  let cycle = 0;
+  const result = await runOarGoalWorker({
+    hub: baseHub,
+    runtimeId: "scripted",
+    goalId: "goal-unbounded-default",
+    directory: dir,
+    taskBody: "Long multi-hour coding slice",
+    stateDir,
+    quotaProbe: async () => {
+      cycle += 1;
+      return cycle === 1 ? runNowDecision() : terminalDecision();
+    },
+  });
+
+  assert.equal(result.kind, "completed");
+  assert.deepEqual(seenTimeouts, [undefined]);
+});
+
+test("goal worker reconciliation paginates multi-epoch streams via next_after_seq without looping", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "goal-worker-multi-epoch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  const workerStore = createGoalWorkerStateStore({ root: stateDir });
+  const inputId = "in-epoch-resume-1";
+  const sessionKey = "sess-multi-epoch";
+  const nativeSessionId = "native-multi-epoch";
+  await workerStore.write("goal-multi-epoch", {
+    schemaVersion: "loopx_oar_goal_worker_state_v1",
+    goalId: "goal-multi-epoch",
+    runtimeId: "scripted",
+    directory: dir,
+    turns: 0,
+    failures: 0,
+    dispatchFailures: 0,
+    nextCheckAtMs: null,
+    status: "paused",
+    lastStopReason: "transport_lost",
+    pendingTaskBody: "Finish multi-epoch task",
+    updatedAtMs: Date.now(),
+    inFlightDispatch: {
+      sessionKey,
+      sessionId: nativeSessionId,
+      inputId,
+      dispatchedAtMs: Date.now(),
+    },
+  } as never);
+
+  // Page 0 (epoch 0): native seq 0..1 with virtual next_after_seq = 1.
+  // Page 1 (epoch 1): native seq restarts at 0..1 with virtual next_after_seq = null.
+  // Old code reading page.records.at(-1).seq would loop or stop prematurely at epoch 1.
+  const seenAfterSeqs: number[] = [];
+  const hub = {
+    readRecords(params: { sessionKey: string; afterSeq?: number }) {
+      const after = params.afterSeq ?? -1;
+      seenAfterSeqs.push(after);
+      if (after === -1) {
+        return {
+          native_session_id: nativeSessionId,
+          last_seq: 3,
+          next_after_seq: 1,
+          persistence: { degraded: false },
+          records: [
+            {
+              seq: 0,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "request",
+              direction: "toRuntime",
+              id: "req-e0",
+              body: { kind: "prompt", input: "earlier turn", inputId: "in-earlier" },
+            },
+            {
+              seq: 1,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "frame",
+              body: { type: "frame", native: {}, events: [] },
+            },
+          ],
+        };
+      }
+      if (after === 1) {
+        return {
+          native_session_id: nativeSessionId,
+          last_seq: 3,
+          next_after_seq: 2,
+          persistence: { degraded: false },
+          records: [
+            {
+              seq: 0,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "request",
+              direction: "toRuntime",
+              id: "req-e1",
+              body: { kind: "prompt", input: "Finish multi-epoch task", inputId },
+            },
+          ],
+        };
+      }
+      if (after === 2) {
+        return {
+          native_session_id: nativeSessionId,
+          last_seq: 3,
+          next_after_seq: null,
+          persistence: { degraded: false },
+          records: [
+            {
+              seq: 1,
+              sessionId: nativeSessionId,
+              agentPath: [],
+              kind: "frame",
+              body: {
+                type: "frame",
+                native: {},
+                events: [{ kind: "turn_ended", inputId, outcome: { kind: "completed" } }],
+              },
+            },
+          ],
+        };
+      }
+      throw new Error(`Unexpected pagination cursor afterSeq=${after}`);
+    },
+    async closeSession() {
+      return { closed: true };
+    },
+    async disposeAll() {
+      return 0;
+    },
+  };
+
+  let probeCount = 0;
+  const result = await runOarGoalWorker({
+    hub: hub as never,
+    runtimeId: "scripted",
+    goalId: "goal-multi-epoch",
+    directory: dir,
+    stateDir,
+    forceResume: true,
+    quotaProbe: async () => (probeCount++ === 0 ? runNowDecision() : terminalDecision()),
+    sleepImpl: async () => {},
+  });
+
+  assert.deepEqual(seenAfterSeqs, [-1, 1, 2]);
+  assert.equal(result.kind, "completed");
+  assert.equal(result.turns, 1);
 });

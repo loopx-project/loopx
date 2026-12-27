@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import uuid
@@ -8,29 +9,50 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...history import load_registry
-from ...paths import resolve_runtime_root
-from ..effect_runtime import EffectRuntimeRejected
-from ..projection_envelope_facts import serve_projection_envelope
-from ..todos.contract import normalize_required_capabilities
-from .time import now_utc as runtime_now_utc
-from .time import now_utc_iso as runtime_now_utc_iso
-from .time import parse_timestamp
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "load_registry": ("...history", "load_registry"),
+    "resolve_runtime_root": ("...paths", "resolve_runtime_root"),
+    "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
+    "serve_projection_envelope": ("..projection_envelope_facts", "serve_projection_envelope"),
+    "normalize_required_capabilities": ("..todos.contract", "normalize_required_capabilities"),
+    "runtime_now_utc": (".time", "now_utc"),
+    "runtime_now_utc_iso": (".time", "now_utc_iso"),
+    "parse_timestamp": (".time", "parse_timestamp"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 STATUS_PROJECTION_CACHE_SCHEMA_VERSION = "status_projection_cache_v0"
 
 
 def _normalized_available_capabilities(value: Any) -> list[str]:
-    return sorted(normalize_required_capabilities(value))
+    return sorted(_resolve("normalize_required_capabilities")(value))
 
 
 def now_utc() -> datetime:
-    return runtime_now_utc()
+    return _resolve("runtime_now_utc")()
 
 
 def now_utc_iso() -> str:
-    return runtime_now_utc_iso()
+    return _resolve("runtime_now_utc_iso")()
 
 
 def resolve_status_projection_cache_runtime_root(
@@ -38,8 +60,8 @@ def resolve_status_projection_cache_runtime_root(
     registry_path: Path,
     runtime_root_override: str | None,
 ) -> Path:
-    registry = load_registry(registry_path)
-    return resolve_runtime_root(
+    registry = _resolve("load_registry")(registry_path)
+    return _resolve("resolve_runtime_root")(
         registry,
         runtime_root_override,
         registry_path=registry_path,
@@ -212,7 +234,7 @@ def load_status_projection_cache(
     if cache_record.get("schema_version") != STATUS_PROJECTION_CACHE_SCHEMA_VERSION:
         metadata["miss_reason"] = "schema_mismatch"
         return None, metadata
-    generated_at = parse_timestamp(cache_record.get("generated_at"))
+    generated_at = _resolve("parse_timestamp")(cache_record.get("generated_at"))
     if generated_at is None:
         metadata["miss_reason"] = "missing_generated_at"
         return None, metadata
@@ -231,8 +253,8 @@ def load_status_projection_cache(
         metadata["miss_reason"] = "missing_projection_envelope"
         return None, metadata
     try:
-        served_envelope = serve_projection_envelope(envelope)
-    except EffectRuntimeRejected as exc:
+        served_envelope = _resolve("serve_projection_envelope")(envelope)
+    except _resolve("EffectRuntimeRejected") as exc:
         metadata["miss_reason"] = "invalid_projection_envelope"
         metadata["error"] = str(exc)
         return None, metadata

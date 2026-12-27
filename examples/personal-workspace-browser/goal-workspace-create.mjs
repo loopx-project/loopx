@@ -7,15 +7,16 @@ import {join,resolve} from "node:path";
 import {createInterface} from "node:readline";
 import {promisify} from "node:util";
 import {repoRoot,outputDir} from "./fixture.mjs";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonScript, testPythonCommand} from "../../scripts/test-python.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
 
 export const goalWorkspaceCreateScenario = {
   id:"goal-workspace-create",
   async run({browser,url}) {
     const root=await mkdtemp(join(tmpdir(),'loopx-workspace-create-'));
-    const python=resolveTestPython({repoRoot});
-    const child=spawn(python,['-u',resolve(repoRoot,'examples/personal-workspace-browser/goal-workspace-todo-backend.py'),root],{cwd:repoRoot,env:{...process.env,PYTHONPATH:repoRoot},stdio:['ignore','pipe','pipe']});
+    const plan=testPythonScript(resolve(repoRoot,'examples/personal-workspace-browser/goal-workspace-todo-backend.py'),[root],{repoRoot});
+    const cliPlan=testPythonCommand('from loopx.entrypoint import main; main()',{repoRoot});
+    const child=spawn(plan.command,plan.args,{cwd:repoRoot,env:process.env,stdio:['ignore','pipe','pipe']});
     const closed=once(child,'close'),lines=createInterface({input:child.stdout});
     let diagnostics='',context,timer;
     child.stderr.on('data',chunk=>{diagnostics=(diagnostics+chunk).slice(-4000);});
@@ -63,7 +64,7 @@ export const goalWorkspaceCreateScenario = {
       await drawer.getByRole('button',{name:'确认并应用',exact:true}).click();
       await now.locator('.goal-work-row').filter({hasText:text}).waitFor();
       assert.equal(await task.inputValue(),'');
-      const {stdout}=await promisify(execFile)(python,['-c','from loopx.entrypoint import main; main()','--format','json','--registry',ready.registry,'todo','list','--goal-id','progress-projection','--role','agent'],{cwd:repoRoot,env:{...process.env,PYTHONPATH:repoRoot,LOOPX_USAGE_PING:'0'},timeout:30000});
+      const {stdout}=await promisify(execFile)(cliPlan.command,[...cliPlan.args,'--format','json','--registry',ready.registry,'todo','list','--goal-id','progress-projection','--role','agent'],{cwd:repoRoot,env:{...process.env,LOOPX_USAGE_PING:'0'},timeout:30000});
       const result=JSON.parse(stdout),created=result.todos.filter(todo=>todo.title===text);
       assert.equal(requests.length,1,'Recovery reopened the original preview');
       assert.deepEqual(applyPaths,[applyPaths[0],applyPaths[0]],'Recovery applied the same confirmation exactly once more');

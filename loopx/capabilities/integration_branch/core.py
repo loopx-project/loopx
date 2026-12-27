@@ -175,8 +175,11 @@ def _assert_ignored_plan(repo: Path, path: Path) -> None:
         )
 
 
-def _resolve_commit(repo: Path, ref: str) -> str:
-    result = _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _resolve_commit(repo: Path, ref: str, *, field: str) -> str:
+    try:
+        result = _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    except IntegrationBranchError as exc:
+        raise IntegrationBranchError(f"Cannot resolve {field}: {exc}") from exc
     return result.stdout.strip()
 
 
@@ -406,7 +409,7 @@ def _resolved_state(repo: Path, plan: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "base": {
             "ref": plan["base_ref"],
-            "sha": _resolve_commit(repo, str(plan["base_ref"])),
+            "sha": _resolve_commit(repo, str(plan["base_ref"]), field="base_ref"),
         },
         "integration": {
             "branch": integration_branch,
@@ -414,8 +417,8 @@ def _resolved_state(repo: Path, plan: Mapping[str, Any]) -> dict[str, Any]:
             "remote": resolved_integration_remote,
         },
         "sources": [
-            {"ref": ref, "sha": _resolve_commit(repo, str(ref))}
-            for ref in plan["source_refs"]
+            {"ref": ref, "sha": _resolve_commit(repo, ref, field=f"source_refs[{index}]")}
+            for index, ref in enumerate(plan["source_refs"])
         ],
     }
 
@@ -887,7 +890,7 @@ def _build_candidate(
                     "source_sha": source["sha"],
                     "error": detail,
                 }
-        return _resolve_commit(worktree, "HEAD"), None
+        return _resolve_commit(worktree, "HEAD", field="HEAD"), None
     except BaseException as error:
         attempt_error = error
         raise
@@ -997,12 +1000,12 @@ def _assert_inputs_unchanged(
             "integration branch plan changed while the candidate was being built; "
             "rerun sync"
         )
-    if _resolve_commit(repo, str(resolved["base"]["ref"])) != resolved["base"]["sha"]:
+    if _resolve_commit(repo, resolved["base"]["ref"], field="base_ref") != resolved["base"]["sha"]:
         raise IntegrationBranchError(
             "base ref changed while the candidate was being built; rerun sync"
         )
-    for source in resolved["sources"]:
-        if _resolve_commit(repo, str(source["ref"])) != source["sha"]:
+    for index, source in enumerate(resolved["sources"]):
+        if _resolve_commit(repo, source["ref"], field=f"source_refs[{index}]") != source["sha"]:
             raise IntegrationBranchError(
                 f"source ref `{source['ref']}` changed while the candidate was "
                 "being built; rerun sync"
@@ -1023,7 +1026,7 @@ def _resolve_supplied_candidate(
     candidate_ref: str,
     resolved: Mapping[str, Any],
 ) -> str:
-    candidate_sha = _resolve_commit(repo, candidate_ref)
+    candidate_sha = _resolve_commit(repo, candidate_ref, field="candidate_ref")
     required_inputs = [
         ("base", resolved["base"]["ref"], resolved["base"]["sha"]),
         *[("source", source["ref"], source["sha"]) for source in resolved["sources"]],

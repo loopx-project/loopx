@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from examples import operation_action_fixtures as fixtures
-from loopx.chat_action_store import ChatActionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.cli import build_parser
 from loopx.control_plane.collaboration.operation_wake import dispatch_confirmed_operation_wake
 from loopx.control_plane.turn_driver.codex_cli import load_codex_cli_session

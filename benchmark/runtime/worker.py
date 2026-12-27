@@ -714,6 +714,26 @@ def _phase_timeout(timeout: float | None, deadline: float | None) -> tuple[float
     return timeout, False
 
 
+def _session_log_matches(owner: Path, digest: str) -> bool:
+    try:
+        return not owner.is_symlink() and owner.is_file() and owner.read_bytes() == digest.encode("ascii")
+    except OSError:
+        return False
+
+
+def _bind_session_log(owner: Path, home: Path) -> None:
+    """Reserve one export destination before the host can produce a rollout."""
+    digest = hashlib.sha256(os.fsencode(home.resolve())).hexdigest()
+    if not owner.exists() and not (owner.parent / "sessions").exists():
+        try:
+            with owner.open("x", encoding="ascii") as stream:
+                stream.write(digest)
+        except FileExistsError:
+            pass  # Another wake claimed it. Only the matching owner can proceed.
+    if not _session_log_matches(owner, digest):
+        raise ValueError("Codex session log belongs to another or unknown home; use a new trial")
+
+
 def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None = None) -> dict:
     if env.get("LOOPX_CONTEXT_DELIVERY", "off") not in {"off", "on"}:
         raise ValueError("LOOPX_CONTEXT_DELIVERY supports only off or on")
@@ -833,9 +853,32 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
     hook_prepare_seconds = 0.0
     work_wall_seconds = 0.0
     wake_context = ExitStack()
+    log_owner = log_root.parent / ".codex-home.sha256"
+    home_verified = False
     pending_path = (
         Path(env.get("LOOPX_RUNTIME_ROOT", str(home))) / "benchmark-pending-turn.json"
     )
+
+    def configure_home(*, verify_only: bool = False) -> None:
+        prepare_codex_home(
+            home,
+            execution=execution,
+            workspace=Path(env["LOOPX_PROJECT"]),
+            model=env["MODEL_NAME"],
+            effort=env["REASONING_EFFORT"],
+            base_url=env.get("OPENAI_BASE_URL", ""),
+            api_key=env.get("OPENAI_API_KEY", ""),
+            wire_api=env.get("CODEX_WIRE_API", "responses"),
+            skills=Path(env["LOOPX_SHARED_SKILLS"]) if execution.uses_loopx and not verify_only else None,
+            web_search=env.get("LOOPX_WEB_SEARCH", "disabled"),
+            model_catalog=(
+                Path(env["LOOPX_MODEL_CATALOG"]) if env.get("LOOPX_MODEL_CATALOG") else None
+            ),
+            claim_ttl_seconds=claim_ttl_seconds_from_env(env),
+            env=env,
+            verify_only=verify_only,
+        )
+
     try:
         from .interruption_recovery import recovery_handoff
         handoff, _ = recovery_handoff(env)
@@ -852,6 +895,16 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 and math.isfinite(phase_deadline)
                 and _turn_phase_work_budget_exhausted(remaining, reserve)
             ):
+                # A budget-only wake may read an existing export, never claim or refresh it.
+                if (log_owner.parent / "sessions").exists():
+                    digest = hashlib.sha256(os.fsencode(home.resolve())).hexdigest()
+                    if not _session_log_matches(log_owner, digest):
+                        receipt["session_log_unverified"] = True
+                    else:
+                        try:
+                            configure_home(verify_only=True)
+                        except (KeyError, OSError, ValueError):
+                            receipt["session_log_unverified"] = True
                 receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
                 return receipt
             if execution.mode == "heartbeat" or execution.official_stop_hook or codex_controller_worker_preview is not None:
@@ -866,24 +919,20 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 execution, timeout_seconds=(remaining - reserve if initial_turn_timeout is None
                                              else min(initial_turn_timeout, remaining - reserve))
             )
-        claim_ttl_seconds = claim_ttl_seconds_from_env(env)
-        prepare_codex_home(
-            home,
-            execution=execution,
-            workspace=Path(env["LOOPX_PROJECT"]),
-            model=env["MODEL_NAME"],
-            effort=env["REASONING_EFFORT"],
-            base_url=env.get("OPENAI_BASE_URL", ""),
-            api_key=env.get("OPENAI_API_KEY", ""),
-            wire_api=env.get("CODEX_WIRE_API", "responses"),
-            skills=Path(env["LOOPX_SHARED_SKILLS"]) if execution.uses_loopx else None,
-            web_search=env.get("LOOPX_WEB_SEARCH", "disabled"),
-            model_catalog=(
-                Path(env["LOOPX_MODEL_CATALOG"]) if env.get("LOOPX_MODEL_CATALOG") else None
-            ),
-            claim_ttl_seconds=claim_ttl_seconds,
-            env=env,
-        )
+        # Validate a pending recovery under its lock before the more general
+        # home check. Never create a new Turn until the home is verified.
+        recovery = None
+        if execution.mode == "turn" and stage == "execute":
+            from loopx.file_lock import try_exclusive_file_lock
+
+            lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
+            if lock is None:
+                raise RuntimeError("Another benchmark wake owns the pending Turn")
+            if pending_path.exists():
+                recovery = pending_turn(pending_path, turn_id, execution, env=env)
+        configure_home()
+        _bind_session_log(log_owner, home)
+        home_verified = True
         native_hook_args = ()
         if execution.official_stop_hook:
             from benchmark.runtime.native_hooks import prepare_official_stop_hook
@@ -998,20 +1047,17 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 pending = {}
                 created_new_pending = False
                 if execution.mode == "turn" and stage == "execute":
-                    from loopx.file_lock import try_exclusive_file_lock
-
-                    lock = wake_context.enter_context(try_exclusive_file_lock(pending_path))
-                    if lock is None:
-                        raise RuntimeError("Another benchmark wake owns the pending Turn")
-                    if turn_phase_deadline is not None and _turn_phase_work_budget_exhausted(
-                        turn_phase_deadline - time.time(), turn_phase_reserve
-                    ):
-                        receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
-                        return receipt
-                    had_existing_pending = pending_path.exists()
-                    pending = pending_turn(pending_path, turn_id, execution, env=env)
+                    if recovery is not None:
+                        pending = recovery
+                    else:
+                        if turn_phase_deadline is not None and _turn_phase_work_budget_exhausted(
+                            turn_phase_deadline - time.time(), turn_phase_reserve
+                        ):
+                            receipt.update(ok=True, budget_exhausted=True, host_invoked=False)
+                            return receipt
+                        pending = pending_turn(pending_path, turn_id, execution, env=env)
+                        created_new_pending = True
                     receipt["turn_instance_id"] = pending["turn_instance_id"]
-                    created_new_pending = not had_existing_pending
 
                 def _abort_turn_launch_on_budget() -> dict:
                     if created_new_pending:
@@ -1312,6 +1358,9 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 pass
     except BaseException as exc:
         receipt["ok"] = False
+        if not home_verified and (log_owner.exists() or (log_root.parent / "sessions").exists()):
+            # The previous export cannot establish usage for a rejected wake.
+            receipt["session_log_unverified"] = True
         receipt.update(_error_tail(exc))
         raise
     finally:
@@ -1327,7 +1376,7 @@ def run_once(env: dict[str, str], *, codex_controller_worker_preview: str | None
                 from benchmark.runtime.checkpoint import capture_after_wake
 
                 capture_after_wake(env, receipt)
-            if (home / "sessions").is_dir():
+            if home_verified and (home / "sessions").is_dir():
                 # One authoritative copy; resumed prefixes are never double counted.
                 shutil.copytree(
                     home / "sessions", log_root.parent / "sessions", dirs_exist_ok=True

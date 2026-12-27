@@ -20,6 +20,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -65,6 +66,48 @@ def _http_get_text(url: str, *, timeout: float = 15.0, attempts: int = 2) -> tup
     return None, "", last_err
 
 
+def _json_object(text: str, *mapping_keys: str) -> dict[str, Any]:
+    data = json.loads(text)
+    if not isinstance(data, dict) or any(not isinstance(data.get(key), dict) for key in mapping_keys):
+        raise ValueError("unexpected metadata structure")
+    return data
+
+
+def _web_url(value: object) -> bool:
+    if not isinstance(value, str) or re.search(r"[\s\x00-\x1f\\]", value):
+        return False
+    try:
+        url = urllib.parse.urlsplit(value)
+        return bool(
+            url.scheme in ("http", "https") and url.hostname and url.username is None
+            and url.port != 0 and not url.netloc.endswith(":")
+        )
+    except ValueError:
+        return False
+
+
+def _catalog_tarball(text: str) -> str | None:
+    # Only the online catalog needs the test extra. Inspect the mapping before
+    # constructing a dict, which would silently discard duplicate keys.
+    import yaml  # type: ignore[import-untyped]
+
+    try:
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except (yaml.YAMLError, RecursionError):
+        return None
+    if not isinstance(root, yaml.MappingNode) or root.tag != "tag:yaml.org,2002:map":
+        return None
+    fields = {}
+    for key, value in root.value:
+        if key.tag != "tag:yaml.org,2002:str" or not isinstance(key, yaml.ScalarNode) or key.value in fields:
+            return None
+        fields[key.value] = value
+    node = fields.get("tarball")
+    if not isinstance(node, yaml.ScalarNode) or node.tag != "tag:yaml.org,2002:str":
+        return None
+    return node.value if _web_url(node.value) else None
+
+
 def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
     if not shutil.which("gh"):
         return {"available": False, "error": "gh CLI not found"}
@@ -90,8 +133,10 @@ def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
             "error": (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}",
         }
     try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        payload = _json_object(proc.stdout)
+        if payload.get("tagName") != tag or not isinstance(payload.get("assets"), list):
+            raise ValueError("expected the requested release tag and an asset list")
+    except ValueError as exc:
         return {"available": True, "exists": False, "error": f"invalid gh json: {exc}"}
     assets = [
         {
@@ -111,6 +156,15 @@ def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
         "body": str(payload.get("body") or ""),
         "asset_names": sorted(a["name"] for a in assets if isinstance(a.get("name"), str)),
         "assets": assets,
+    }
+
+
+def _unavailable(surface: str, source: str) -> dict[str, str]:
+    return {
+        "surface": surface,
+        "code": "release_readback_unavailable",
+        "action": f"Check access to {source} and retry the read before changing the release. "
+        "Use --keep-proxy if your network requires the configured proxy.",
     }
 
 
@@ -204,11 +258,16 @@ def _check_core(
 
         code, body, err = http_get(f"https://pypi.org/pypi/{urllib.parse.quote(core_meta['name'])}/json")
         pypi_has_version = False
-        if code == 200 and body:
+        if code == 200:
             try:
-                pypi_data = json.loads(body)
-                pypi_has_version = version in (pypi_data.get("releases") or {})
-            except json.JSONDecodeError:
+                files = _json_object(body, "releases")["releases"].get(version, [])
+                if not isinstance(files, list) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("filename"), str) or not item["filename"].strip()
+                    for item in files
+                ):
+                    raise ValueError("invalid PyPI release files")
+                pypi_has_version = bool(files)
+            except ValueError:
                 err = "invalid PyPI json"
         surface["online"] = {
             "github_release": {
@@ -224,7 +283,9 @@ def _check_core(
             },
         }
         surface["published_ok"] = github_release_ok and pypi_has_version
-        if not github_release_ok:
+        if gh_info.get("error"):
+            remediations.append(_unavailable("core", f"GitHub release {expected_tag}"))
+        elif not github_release_ok:
             remediations.append(
                 {
                     "surface": "core",
@@ -232,7 +293,9 @@ def _check_core(
                     "action": f"Publish non-draft tag {expected_tag} via release-artifacts.yml with wheel, sdist, and SHA256SUMS.",
                 }
             )
-        if not pypi_has_version:
+        if code not in (200, 404) or (code == 200 and err):
+            remediations.append(_unavailable("core", "PyPI"))
+        elif not pypi_has_version:
             remediations.append(
                 {
                     "surface": "core",
@@ -332,16 +395,21 @@ def _check_desktop(
         feed_code, feed_body, feed_err = http_get(feed_url)
         feed_version: str | None = None
         feed_platforms_non_empty = False
-        if feed_code == 200 and feed_body:
+        if feed_code == 200:
             try:
-                feed_payload = json.loads(feed_body)
-                if isinstance(feed_payload, dict):
-                    raw_ver = feed_payload.get("version")
-                    feed_version = str(raw_ver) if isinstance(raw_ver, str) else None
-                    platforms = feed_payload.get("platforms")
-                    feed_platforms_non_empty = isinstance(platforms, dict) and bool(platforms)
-            except json.JSONDecodeError as exc:
-                feed_err = f"invalid updater json: {exc}"
+                feed_payload = _json_object(feed_body)
+                raw_ver = feed_payload.get("version")
+                feed_version = raw_ver if isinstance(raw_ver, str) else None
+                platforms = feed_payload.get("platforms")
+                if not feed_version or not feed_version.strip() or not isinstance(platforms, dict) or any(
+                    not platform.strip() or not isinstance(entry, dict) or not _web_url(entry.get("url"))
+                    or not isinstance(entry.get("signature"), str) or not entry["signature"].strip()
+                    for platform, entry in platforms.items()
+                ):
+                    raise ValueError("invalid updater metadata")
+                feed_platforms_non_empty = bool(platforms)
+            except ValueError:
+                feed_err = "invalid updater json"
         updater_feed_ok = bool(
             updater_assets_present and feed_code == 200 and feed_platforms_non_empty and feed_version == core_version
         )
@@ -361,7 +429,9 @@ def _check_desktop(
             and checksum_present
             and updater_feed_ok
         )
-        if missing_assets or not checksum_present:
+        if gh_info.get("error"):
+            remediations.append(_unavailable("desktop", f"GitHub release {expected_tag}"))
+        elif missing_assets or not checksum_present:
             remediations.append(
                 {
                     "surface": "desktop",
@@ -369,7 +439,9 @@ def _check_desktop(
                     "action": f"Dispatch desktop-release-artifacts.yml for tag {expected_tag} (missing: {missing_assets}).",
                 }
             )
-        if not updater_assets_present or feed_code != 200 or not feed_platforms_non_empty:
+        if updater_info.get("error") or feed_code not in (200, 404) or (feed_code == 200 and feed_err):
+            remediations.append(_unavailable("desktop", "the desktop-stable release and updater feed"))
+        elif not gh_info.get("error") and (not updater_assets_present or feed_code != 200 or not feed_platforms_non_empty):
             remediations.append(
                 {
                     "surface": "desktop",
@@ -377,7 +449,7 @@ def _check_desktop(
                     "action": "Verify desktop-updater.yml published desktop-updater.json under desktop-stable and LoopX.app.tar.gz(.sig) + desktop-updater.json under the versioned release tag.",
                 }
             )
-        elif feed_version != core_version:
+        elif feed_code == 200 and feed_platforms_non_empty and feed_version != core_version:
             remediations.append(
                 {
                     "surface": "desktop",
@@ -461,15 +533,25 @@ def _check_dsh(
         npm_maintainers: list[str] = []
         if npm_code == 404:
             npm_state = "bootstrap_required"
-        elif npm_code == 200 and npm_body:
+        elif npm_code == 200:
             try:
-                npm_data = json.loads(npm_body)
-                versions = list((npm_data.get("versions") or {}).keys())
-                latest_tag = (npm_data.get("dist-tags") or {}).get("latest")
-                npm_has_version = version in versions
+                npm_data = _json_object(npm_body, "versions", "dist-tags")
+                maintainers = npm_data.get("maintainers") or []
+                if not isinstance(maintainers, list):
+                    raise ValueError("expected a maintainer list")
+                versions = list(npm_data["versions"])
+                tags = npm_data["dist-tags"]
+                if "latest" in tags and (not isinstance(tags["latest"], str) or not tags["latest"].strip()):
+                    raise ValueError("invalid npm latest tag")
+                latest_tag = tags.get("latest")
+                if version in versions:
+                    target = npm_data["versions"][version]
+                    if not isinstance(target, dict) or target.get("version") != version:
+                        raise ValueError("invalid npm target version")
+                    npm_has_version = True
                 npm_maintainers = [
                     str(m.get("name") or m.get("username"))
-                    for m in (npm_data.get("maintainers") or [])
+                    for m in maintainers
                     if isinstance(m, dict) and (m.get("name") or m.get("username"))
                 ]
                 if versions == ["0.0.0-stage"]:
@@ -478,7 +560,7 @@ def _check_dsh(
                     npm_state = "published"
                 else:
                     npm_state = "tag_or_version_mismatch"
-            except json.JSONDecodeError:
+            except ValueError:
                 npm_err = "invalid npm json"
 
         cat_url = (
@@ -486,8 +568,14 @@ def _check_dsh(
             f"loopx-project__loopx--packages-dsh-loopx-plugin.yml"
         )
         cat_code, cat_body, cat_err = http_get(cat_url)
-        cat_match = re.search(r"^tarball:\s*(.+)$", cat_body, flags=re.MULTILINE) if cat_code == 200 else None
-        catalog_tarball = cat_match.group(1).strip() if cat_match else None
+        catalog_tarball = None
+        if cat_code == 200:
+            try:
+                catalog_tarball = _catalog_tarball(cat_body)
+                if catalog_tarball is None:
+                    cat_err = "expected a single catalog tarball URL"
+            except ImportError:
+                cat_err = "PyYAML required for the online catalog. Run with uv run --extra test."
         catalog_ok = catalog_tarball == expected_tarball_url
 
         surface["online"] = {
@@ -513,7 +601,9 @@ def _check_dsh(
         }
         surface["published_ok"] = gh_tarball_ok and npm_state == "published" and catalog_ok
 
-        if not gh_tarball_ok:
+        if gh_info.get("error"):
+            remediations.append(_unavailable("dsh", f"GitHub release {expected_tag}"))
+        elif not gh_tarball_ok:
             remediations.append(
                 {
                     "surface": "dsh",
@@ -521,7 +611,9 @@ def _check_dsh(
                     "action": f"Publish GitHub Release {expected_tag} with {expected_tarball_name}.",
                 }
             )
-        if npm_state == "bootstrap_required":
+        if npm_state == "error":
+            remediations.append(_unavailable("dsh", "npm"))
+        elif npm_state == "bootstrap_required":
             remediations.append(
                 {
                     "surface": "dsh",
@@ -545,7 +637,9 @@ def _check_dsh(
                     ),
                 }
             )
-        if not catalog_ok:
+        if cat_code not in (200, 404) or (cat_code == 200 and cat_err):
+            remediations.append(_unavailable("dsh", "the plugin catalog"))
+        elif not catalog_ok:
             remediations.append(
                 {
                     "surface": "dsh",
@@ -656,7 +750,9 @@ def _check_notes(
                     "action": "Publish the companion Personal Feishu Release Guide and link its URL in bilingual sections.",
                 }
             )
-        if not (release_exists and release_bilingual and not release_boundary_hits and (not feishu_present or release_links_feishu)):
+        if gh_info.get("error"):
+            remediations.append(_unavailable("notes", f"GitHub release {expected_tag}"))
+        elif not (release_exists and release_bilingual and not release_boundary_hits and (not feishu_present or release_links_feishu)):
             remediations.append(
                 {
                     "surface": "notes",
@@ -679,6 +775,9 @@ def run_preflight(
     http_get: Callable[[str], tuple[int | None, str, str | None]] = _http_get_text,
     gh_release: Callable[[str, str], dict[str, Any]] = _gh_release_view,
 ) -> dict[str, Any]:
+    # The installers, Python packages and notes must coexist on the same release.
+    # Cache failures too. A separate invocation always starts with a fresh read.
+    gh_release = cache(gh_release)
     core_meta = _load_core_metadata(repo_root)
     surfaces: dict[str, Any] = {}
     remediations: list[dict[str, str]] = []

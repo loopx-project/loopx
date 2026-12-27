@@ -14,7 +14,7 @@ import { retireRuntime } from "./effect_runtime_compile_cache.ts";
 import { sqliteRuntimeIdentity } from "./coordination/sqlite_runtime.ts";
 import {
   closeAllSqliteAuthorityHandles,
-  configureSqliteAuthorityPool,
+  configureRuntimeSqliteAuthorityPool,
 } from "./coordination/sqlite_authority_pool.ts";
 import { requireNonEmptyString as requiredString } from "./runtime_decode.ts";
 
@@ -297,19 +297,7 @@ server.on("close", () => {
   })().finally(() => process.exit(0));
 });
 
-const sqlitePoolOverride = process.env.LOOPX_SQLITE_POOL;
-const sqlitePoolEnabled = sqlitePoolOverride === "1"
-  ? true
-  : sqlitePoolOverride === "0"
-    ? false
-    : process.platform !== "win32";
-if (sqlitePoolEnabled) {
-  configureSqliteAuthorityPool({
-    enabled: true,
-    maxEntries: 32,
-    idleTtlMs: Math.min(30_000, idleMs),
-  });
-}
+configureRuntimeSqliteAuthorityPool(idleMs);
 
 function failListenerStartup(error: Error): never {
   const { code } = effectRuntimeErrorPayload(error);

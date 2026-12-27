@@ -5,16 +5,16 @@ import hashlib
 import json
 import shlex
 from collections.abc import Iterable, Mapping
-from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from ..runtime.time import now_utc_iso, parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
-from ..goals.acceptance_readback import configured_checks
+from ..goals.acceptance_readback import has_acceptance_readback
 
 if TYPE_CHECKING:
     from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
@@ -39,6 +39,7 @@ def _blocked_review_ack_rows(
 _REPLAN_RUN_FIELDS = (
     *_BLOCKED_REVIEW_ACK_FIELDS, "progress_observation", "classification", "delivery_outcome",
     "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path",
+    "turn_journal_key", "work_lane_obligation_id",
 )
 
 
@@ -60,7 +61,7 @@ class ScopedReplanIndex:
         if snapshot.undecodable_count:
             return None  # A tolerant status cannot supply a strict evidence read.
         entries = tuple(
-            (pos, deepcopy({key: run[key] for key in _REPLAN_RUN_FIELDS if key in run}))
+            (pos, clone_json_value({key: run[key] for key in _REPLAN_RUN_FIELDS if key in run}))
             for pos, run in enumerate(snapshot.records)
             if run.get("agent_id") == agent_id and run.get("goal_id", goal_id) == goal_id
         )
@@ -76,20 +77,42 @@ class ReplanRunHistory(dict[str, Any]):
         super().__init__(payload)
         self.scoped_index = scoped_index
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> ReplanRunHistory:
+        existing = memo.get(id(self))
+        if existing is not None:
+            return cast(ReplanRunHistory, existing)
+        scoped = self.scoped_index
+        cloned_scoped = memo.get(id(scoped))
+        if cloned_scoped is None:
+            cloned_scoped = replace(scoped, entries=clone_json_value(scoped.entries, memo=memo))
+            memo[id(scoped)] = cloned_scoped
+        cloned = ReplanRunHistory({}, cloned_scoped)
+        memo[id(self)] = cloned
+        cloned.update(clone_json_mapping(self, memo=memo))
+        return cloned
+
 
 def _current_index(status: Mapping[str, Any], goal_id: str, agent_id: str | None) -> ScopedReplanIndex | None:
-    from ..runtime.run_index_source import run_index_source_revision
+    from ..runtime.run_index_source import run_index_source_revision, turn_history_source
 
     history = status.get("run_history")
-    if not isinstance(history, ReplanRunHistory) or not status.get("registry") or not status.get("runtime_root"):
+    if not agent_id or not isinstance(history, Mapping) or not status.get("registry") or not status.get("runtime_root"):
         return None
-    snapshot = history.scoped_index
     path = _goal_index_path(status, goal_id)
-    if (snapshot.goal_id, snapshot.agent_id, snapshot.index_path) != (goal_id, agent_id, path):
-        return None
     # A local observation cannot override an invalid caller history.
     goal_history_runs(history, goal_id)
-    return snapshot if snapshot.revision == run_index_source_revision(path) else None
+    source = turn_history_source.get()
+    if source is not None:
+        # Reopen and verify the original bytes only when a reader needs evidence.
+        snapshot = source.verified(path)
+        if snapshot is None or snapshot.source_revision is None:
+            return None
+        return ScopedReplanIndex.from_index(goal_id, agent_id, path, snapshot.source_revision, snapshot)
+    if isinstance(history, ReplanRunHistory):
+        scoped = history.scoped_index
+        if (scoped.goal_id, scoped.agent_id, scoped.index_path) == (goal_id, agent_id, path):
+            return scoped if scoped.revision == run_index_source_revision(path) else None
+    return None
 
 
 def _goal_index_path(status: Mapping[str, Any], goal_id: str) -> Path:
@@ -165,7 +188,7 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
             "observed_at": timestamp.timestamp(),
             "progress_observation": progress,
         }
-        for key in ("classification", "delivery_outcome", "health_check", "recommended_action", "todo_id"):
+        for key in ("classification", "delivery_outcome", "health_check", "recommended_action", "todo_id", "work_lane_obligation_id"):
             text = _source_text(run.get(key))
             if text:
                 row[key] = text
@@ -179,6 +202,7 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
                 "agent_id": run_agent,
                 "todo_id": run.get("todo_id"),
                 "turn_instance_id": run.get("turn_instance_id"),
+                "work_lane_obligation_id": run.get("work_lane_obligation_id"),
             }
             # Facts only: the typed replan owner qualifies the prior decision
             # and orders subsequent observations. Do not classify research
@@ -188,8 +212,9 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
 
                 if ordered_history:
                     source["history_position"] = history_position
+                if "turn_journal_key" in run:
+                    source["turn_journal_key"] = run["turn_journal_key"]
                 source["json_path"] = run.get("json_path")
-                source["goal_ref"] = run.get("goal_ref")
                 source["agent_vision"] = run.get("agent_vision")
                 vision = run.get("agent_vision")
                 source["planned_todo_ids"] = list(dict.fromkeys(
@@ -201,7 +226,7 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
                 source["replan_obligation_id"] = run.get("replan_obligation_id")
             for key, fields in (("settlement_identity", (
                 "schema_version", "goal_id", "agent_id", "todo_id", "turn_instance_id", "effect_id",
-                "binding_kind", "binding_id", "replan_obligation_id", "request_subject")),
+                "binding_kind", "binding_id", "replan_obligation_id", "request_subject", "work_lane_obligation_id")),
                 ("quota_spend_commit", ("schema_version", "effect_id"))):
                 value = run.get(key)
                 if isinstance(value, Mapping):
@@ -217,9 +242,26 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
             row["_source_facts"] = source
         elif ordered_history and progress is not None:
             # An older typed observation can still have a known index position.
-            row["_source_facts"] = {"history_position": history_position, "goal_ref": run.get("goal_ref")}
+            row["_source_facts"] = {"history_position": history_position}
+        # Unsettled notes also carry lifetime identity, never an inferred settlement or order.
+        if run.get("goal_ref") is not None:
+            row.setdefault("_source_facts", {})["goal_ref"] = run["goal_ref"]
         rows.append(row)
     return rows
+
+
+def _registered_goal(status: Mapping[str, Any] | None, goal_id: str) -> dict[str, Any] | None:
+    if not status or not status.get("registry"):
+        return None
+    from ...agent_registry import load_goal_from_registry
+
+    return load_goal_from_registry(Path(str(status["registry"])), goal_id)
+
+
+def _identity_facts(goal: Mapping[str, Any] | None, goal_id: str) -> dict[str, Any]:
+    if goal and goal.get("goal_instance_id"):
+        return {"goal_ref": {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}}
+    return {}
 
 
 def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptance: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -231,14 +273,12 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
 
     facts: dict[str, Any] = {}
     if status and status.get("registry"):
-        from ...agent_registry import load_goal_from_registry
         from ...materials import goal_state_path
         from ..goals.active_state_metadata import active_state_section_text, split_state_frontmatter
 
-        goal = load_goal_from_registry(Path(str(status["registry"])), goal_id)
+        goal = _registered_goal(status, goal_id)
         if goal:
-            if goal.get("goal_instance_id"):
-                facts["goal_ref"] = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
+            facts.update(_identity_facts(goal, goal_id))
             facts["registry_objective"] = goal_text(goal.get("objective"))
             path = goal_state_path(goal)
             if path:
@@ -248,7 +288,7 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
                 metadata, _ = split_state_frontmatter(state)
                 objective = active_state_section_text(state, "Objective") or metadata.get("objective")
                 facts["active_state_objective"] = goal_text(objective)
-    if acceptance and (configured_checks(acceptance) is not None or acceptance.get("outcome_requirements") or acceptance.get("goal_objective")):
+    if acceptance and has_acceptance_readback(acceptance):
         # This is the acceptance owner's public projection, including its scope.
         # It must never be mistaken for the whole Goal's original objective.
         # Default outcome review exists without executable checks. Carry its
@@ -283,12 +323,8 @@ def project_blocked_backlog_trigger(
     if observed_at is None or not isinstance(source_status.get("run_history"), Mapping):
         return None
     goal_ref = source_status.get("goal_ref")
-    if goal_ref is None and source_status.get("registry"):
-        from ...agent_registry import load_goal_from_registry
-
-        goal = load_goal_from_registry(Path(str(source_status["registry"])), goal_id)
-        if goal and goal.get("goal_instance_id"):
-            goal_ref = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
+    if goal_ref is None:
+        goal_ref = _identity_facts(_registered_goal(source_status, goal_id), goal_id).get("goal_ref")
     snapshot = _current_index(source_status, goal_id, agent_id)
     runs = ((row for _, row in snapshot.entries) if snapshot is not None
             else replan_history_from_status(source_status, goal_id))
@@ -349,7 +385,7 @@ def project_replan_context(
                 include_decisions=bool(agent_id),
                 history_newest_first=history_newest_first),
             **({"settlement_runtime_root": str(Path(str(source_status["runtime_root"])).resolve())}
-               if evidence_ref is None and source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
+               if source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
             # Canonical caller-owned facts only (retaining `done` anchors for
             # in-process TS backlog hygiene triage). TypeScript joins the
             # declared work with the accepted decision and causally later
@@ -363,7 +399,8 @@ def project_replan_context(
             **({"explore_context": explore_context} if explore_context is not None else {}),
             "evidence_ref": evidence_ref,
             "read_prefix": shlex.join(prefix),
-            "goal_facts": goal_context_facts(source_status, goal_id, goal_acceptance_contract) if evidence_ref is None else {},
+            "goal_facts": (goal_context_facts(source_status, goal_id, goal_acceptance_contract) if evidence_ref is None
+                           else _identity_facts(_registered_goal(source_status, goal_id), goal_id)),
             "from_full_index": bool(source_status and source_status.get("registry") and source_status.get("runtime_root")),
         }, method="work_item.replan_context"))
     except EffectRuntimeRejected as exc:
@@ -504,6 +541,7 @@ def qualify_todo_stride_meta_goal_writeback(
 
 def replay_stride_review_evidence(
     *, context: Mapping[str, Any], review: Mapping[str, Any], runs: Iterable[Mapping[str, Any]],
+    continuation_todo_id: str | None = None,
 ) -> dict[str, Any]:
     """Transport complete existing history; return only the cited source facts."""
     from .replan_history_codec import project_replan_request
@@ -514,6 +552,7 @@ def replay_stride_review_evidence(
             "operation": "review_evidence", "obligation": None, "goal_id": context["goal_id"],
             "agent_id": context["agent_id"], "previous_decision_ref": previous["evidence_ref"],
             "evidence_refs": review.get("evidence_refs", []),
+            **({"continuation_todo_id": continuation_todo_id} if continuation_todo_id else {}),
             "goal_facts": {"goal_ref": previous.get("goal_ref")},
             "rows": replan_evidence_rows(runs, goal_id=context["goal_id"], agent_id=context["agent_id"],
                 include_decisions=True, history_newest_first=True),

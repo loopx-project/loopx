@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[3]
 BACKEND = Path(os.environ.get("LOOPX_CHAT_FIXTURE_BACKEND_ROOT", REPO)).resolve()
 sys.path[:0] = [str(BACKEND), str(REPO), str(REPO / "tests/control_plane")]
 from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture  # noqa: E402
-from loopx.chat_server import serve_chat  # noqa: E402
+from loopx.chat.server import serve_chat  # noqa: E402
 
 
 class SyntheticPrivateSource:
@@ -105,7 +105,7 @@ class SyntheticPrivateSource:
         if "--reply-context" in sys.argv:
             from loopx.control_plane.collaboration import conversation_reply_context
             from loopx.extensions.lark.conversation_identity import identity_ref
-            from loopx.chat_store import _atomic_write_json
+            from loopx.chat.store import _atomic_write_json
             event = self.reply_event()
             parent = "\n\n".join([
                 "原要求：保留已有结果和失败记录。Original requirement: retain results and failed attempts.",

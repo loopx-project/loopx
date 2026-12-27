@@ -85,7 +85,19 @@ Owner check-scope reconciliation (configure without --agent-id):
   Use inspect's provider_revision and one stable --operation-id for preview/apply
   and unchanged retries. Configure changes checks, not additive outcome requirements.
   Full example, owner authority and lease-fenced supersession:
-  docs/reference/goal-acceptance-observations.md#owner-check-scope-reconciliation''',
+  docs/reference/goal-acceptance-observations.md#owner-check-scope-reconciliation
+
+Unified Goal AcceptanceTree (deterministic, zero-regex):
+  1. bootstrap-tree --goal-id GOAL [--agent-id AGENT] [--document tree.json] --expected-provider-revision REV --operation-id ID --execute
+     Omit --document for a bare correctness skeleton (gate.correctness_invariants, metrics=[]).
+     Structured tree.json: {"gates":[{"id":"gate.correctness","title":"Tests pass","check_argv":["pytest","-q"]},{"id":"gate.p99_latency","title":"P99 <= 15ms","threshold":{"operator":"<=","value":15,"unit":"ms"}},{"id":"gate.rss_memory","title":"RSS <= 256MB","threshold":{"operator":"<=","value":256,"unit":"MB"}}], "metrics":[{"id":"metric.recall","title":"Evidence recall","metric":"recall","unit":"ratio","higher_is_better":true,"primary":true,"measure_argv":["python3","measure.py"]}]}
+  2. evolve-tree --goal-id GOAL [--agent-id AGENT] --document patch.json --expected-provider-revision REV --operation-id ID --execute
+     patch.json: {"append_gates":[{"id":"gate.counterexample","title":"Regression guard","check_argv":["pytest","-k","repro"]}], "update_gates":[{"id":"gate.p99_latency","threshold":{"operator":"<=","value":12,"unit":"ms"}}], "upsert_metrics":[{"id":"metric.recall","metric":"recall","unit":"ratio","higher_is_better":true,"theoretical_bound":1.0}]}
+     Allowed evolve-tree fields: append_gates, update_gates, remove_gate_ids, upsert_metrics, remove_metric_ids, sealed_holdout_ref, reason, requested_at.
+     Rightward tightening & unpinned Turn-0 draft metric finalization apply automatically; gate relaxation or post-measurement/Owner-pinned metric switches escalate to Owner Gate.
+  3. run-tree --goal-id GOAL [--agent-id AGENT] --expected-provider-revision REV --operation-id ID [--candidate-ref SHA] [--baseline-cwd DIR] [--run-mounted-packs] --execute
+  4. resolve-tree-gate --goal-id GOAL --document decision.json --expected-provider-revision REV --operation-id ID --execute
+     decision.json (local Goal owner only): {"decision":"approve"} or {"decision":"reject"}''',
     )
     add_format(parser)
     parser.add_argument(

@@ -14,13 +14,44 @@ type ProjectionPath = (string | number)[];
 type ProjectionChange = {path: ProjectionPath; value: unknown} |
   {path: ProjectionPath; from: ProjectionPath} | {path: ProjectionPath; remove: true};
 
+interface NumberTokenTrieNode {
+  children?: Map<string | number, NumberTokenTrieNode>;
+  token?: string;
+  parsed?: number;
+}
+
+function lookupNumberTokenTrie(
+  root: NumberTokenTrieNode,
+  path: readonly (string | number)[],
+): NumberTokenTrieNode | undefined {
+  let node: NumberTokenTrieNode | undefined = root;
+  for (let index = 0; index < path.length; index += 1) {
+    node = node.children?.get(path[index]!);
+    if (node === undefined) return undefined;
+  }
+  return node;
+}
+
 function contextObjectPaths(source: JsonObject): WeakMap<object, ProjectionPath> {
   const paths = new WeakMap<object, ProjectionPath>();
-  const index = (value: unknown, path: ProjectionPath): void => {
-    if (value === null || typeof value !== "object" || paths.has(value)) return;
+  const index = (value: object, path: ProjectionPath): void => {
     paths.set(value, path);
-    if (Array.isArray(value)) value.forEach((item, i) => index(item, [...path, i]));
-    else Object.entries(value).forEach(([key, item]) => index(item, [...path, key]));
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        if (item !== null && typeof item === "object" && !paths.has(item)) {
+          index(item, [...path, i]);
+        }
+      }
+      return;
+    }
+    const record = value as JsonObject;
+    for (const key of Object.keys(record)) {
+      const item = record[key];
+      if (item !== null && typeof item === "object" && !paths.has(item)) {
+        index(item, [...path, key]);
+      }
+    }
   };
   index(source, []);
   return paths;
@@ -36,26 +67,85 @@ export function contextSourceIdentity(source: JsonObject, supplied?: unknown):
   const tokens = sourceNumberTokens(source, supplied);
   if (!tokens.length) return value => JSON.stringify([canonicalAuthorityJson(value), []]);
   const paths = contextObjectPaths(source);
-  const byPath = new Map(tokens.map(item => [JSON.stringify(item.path), item.token]));
+  const trieRoot: NumberTokenTrieNode = {};
+  for (let index = 0; index < tokens.length; index += 1) {
+    const item = tokens[index]!;
+    let node = trieRoot;
+    for (let step = 0; step < item.path.length; step += 1) {
+      const segment = item.path[step]!;
+      let children = node.children;
+      if (children === undefined) {
+        children = new Map();
+        node.children = children;
+      }
+      let next = children.get(segment);
+      if (next === undefined) {
+        next = {};
+        children.set(segment, next);
+      }
+      node = next;
+    }
+    node.token = item.token;
+    node.parsed = JSON.parse(item.token);
+  }
   return (value, path) => {
-    const relative: [ProjectionPath, string][] = [];
+    const relative: {path: ProjectionPath; sortKey: string; token: string}[] = [];
+    const targetStack: ProjectionPath = [];
     // Follow retained objects, including containers moved by source edits.
     // Removed carriers must not leave ghost numeric facts in the new digest.
-    const visit = (item: unknown, origin: ProjectionPath, target: ProjectionPath): void => {
+    const visit = (item: unknown, originNode: NumberTokenTrieNode | undefined): void => {
       if (item !== null && typeof item === "object") {
-        const original = paths.get(item) ?? origin;
-        if (Array.isArray(item)) item.forEach((child, i) => visit(child, [...original, i], [...target, i]));
-        else Object.entries(item).forEach(([key, child]) => visit(child, [...original, key], [...target, key]));
-      } else if (typeof item === "number") {
-        const token = byPath.get(JSON.stringify(origin));
-        if (token !== undefined && Object.is(JSON.parse(token), item)) relative.push([target, token]);
+        const mapped = paths.get(item);
+        const activeNode = mapped !== undefined ? lookupNumberTokenTrie(trieRoot, mapped) : originNode;
+        const children = activeNode?.children;
+        if (Array.isArray(item)) {
+          for (let i = 0; i < item.length; i += 1) {
+            if (!(i in item)) continue;
+            const child = item[i];
+            if (child !== null && typeof child === "object") {
+              targetStack.push(i);
+              visit(child, children?.get(i));
+              targetStack.pop();
+            } else if (typeof child === "number" && children !== undefined) {
+              const leaf = children.get(i);
+              if (leaf?.token !== undefined && Object.is(leaf.parsed, child)) {
+                const target = [...targetStack, i];
+                relative.push({path: target, sortKey: JSON.stringify(target), token: leaf.token});
+              }
+            }
+          }
+          return;
+        }
+        const record = item as JsonObject;
+        const keys = Object.keys(record);
+        for (let index = 0; index < keys.length; index += 1) {
+          const key = keys[index]!;
+          const child = record[key];
+          if (child !== null && typeof child === "object") {
+            targetStack.push(key);
+            visit(child, children?.get(key));
+            targetStack.pop();
+          } else if (typeof child === "number" && children !== undefined) {
+            const leaf = children.get(key);
+            if (leaf?.token !== undefined && Object.is(leaf.parsed, child)) {
+              const target = [...targetStack, key];
+              relative.push({path: target, sortKey: JSON.stringify(target), token: leaf.token});
+            }
+          }
+        }
+      } else if (typeof item === "number" && originNode?.token !== undefined && Object.is(originNode.parsed, item)) {
+        const target = targetStack.slice();
+        relative.push({path: target, sortKey: JSON.stringify(target), token: originNode.token});
       }
     };
-    visit(value, path, []);
+    visit(value, lookupNumberTokenTrie(trieRoot, path));
     // Sort encoded relative paths, so original object insertion order is not
     // mistaken for a content difference. Keep token strings separate from data.
-    relative.sort((left, right) => authorityUnicodeCompare(JSON.stringify(left[0]), JSON.stringify(right[0])));
-    return JSON.stringify([canonicalAuthorityJson(value), relative]);
+    if (relative.length > 1) {
+      relative.sort((left, right) => authorityUnicodeCompare(left.sortKey, right.sortKey));
+    }
+    const pairs = relative.map((entry) => [entry.path, entry.token]);
+    return JSON.stringify([canonicalAuthorityJson(value), pairs]);
   };
 }
 
@@ -88,43 +178,53 @@ export function contextProjectionRetainFields(source: JsonObject, values: Projec
 export function contextProjectionChanges(source: JsonObject, projected: JsonObject,
     sourceValues?: ProjectionSourceValues, base: JsonObject = source, omitSamePathSources = false): {changes: ProjectionChange[]} {
   const paths = contextObjectPaths(source), changes: ProjectionChange[] = [];
-  const visit = (before: unknown, after: unknown, path: ProjectionPath, parent?: object): void => {
+  const path: ProjectionPath = [];
+  const visit = (before: unknown, after: unknown, parent?: object): void => {
     const original = parent && sourceValues?.get(parent)?.get(String(path.at(-1)));
     if (original) {
       if (!omitSamePathSources || original.length !== path.length || original.some((key, i) => key !== path[i]))
-        changes.push({path, from: original});
+        changes.push({path: path.slice(), from: original});
       return;
     }
     if (Object.is(before, after)) return;
     const from = after !== null && typeof after === "object" ? paths.get(after) : undefined;
-    if (from) { changes.push({path, from}); return; }
+    if (from) { changes.push({path: path.slice(), from}); return; }
     if (Array.isArray(after)) {
       const old = Array.isArray(before) ? before : [];
-      if (!Array.isArray(before)) changes.push({path, value: []});
-      after.forEach((value, i) => visit(old[i], value, [...path, i], after));
+      if (!Array.isArray(before)) changes.push({path: path.slice(), value: []});
+      for (let i = 0; i < after.length; i += 1) {
+        if (!(i in after)) continue;
+        path.push(i);
+        visit(old[i], after[i], after);
+        path.pop();
+      }
       // Remove from the end so earlier indices retain their original meaning.
       for (let i = old.length - 1; i >= after.length; i--) changes.push({path: [...path, i], remove: true});
     } else if (jsonObject(after)) {
       const start = changes.length;
       const old = jsonObject(before) ?? {};
-      if (!jsonObject(before)) changes.push({path, value: {}});
+      if (!jsonObject(before)) changes.push({path: path.slice(), value: {}});
       for (const key of Object.keys(old))
         if (!Object.hasOwn(after as JsonObject, key)) changes.push({path: [...path, key], remove: true});
-      for (const [key, value] of Object.entries(after as JsonObject))
-        visit(Object.hasOwn(old, key) ? old[key] : undefined, value, [...path, key], after as object);
+      const afterRecord = after as JsonObject;
+      for (const key of Object.keys(afterRecord)) {
+        path.push(key);
+        visit(Object.hasOwn(old, key) ? old[key] : undefined, afterRecord[key], after as object);
+        path.pop();
+      }
       // Small scalar records can cost less than separate removal paths.
       // Keep source-lineage and numeric edits on their existing exact codec.
       // The transport addresses properties; its consumer rejects root replacements.
       if (path.length > 0 && changes.length - start > 1 && Object.values(after as JsonObject).every(
           value => value === null || typeof value === "string" || typeof value === "boolean")) {
-        const edits = changes.slice(start), replacement = {path, value: after};
+        const edits = changes.slice(start), replacement = {path: path.slice(), value: after};
         if (!edits.some(edit => "from" in edit) &&
             Buffer.byteLength(JSON.stringify([replacement])) < Buffer.byteLength(JSON.stringify(edits)))
           changes.splice(start, edits.length, replacement);
       }
-    } else changes.push({path, value: after});
+    } else changes.push({path: path.slice(), value: after});
   };
-  visit(base, projected, []);
+  visit(base, projected);
   return {changes};
 }
 

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -32,6 +34,8 @@ ENGLISH_USAGE_HEADING = "## Optional Capability Activation & Use"
 CHINESE_USAGE_HEADING = "### 可选能力启用与使用"
 ENGLISH_DECISION_HEADING = "## Release Decision"
 CHINESE_DECISION_HEADING = "### 升级决策"
+ENGLISH_STABILITY_HEADING = "## Stability & Quality Improvements"
+CHINESE_STABILITY_HEADING = "### 稳定性与质量改进"
 ENGLISH_DECISION_FIELDS = (
     "**Who should upgrade:**",
     "**What this release solves:**",
@@ -193,11 +197,150 @@ def validate_release_decision(body: str) -> None:
         )
 
 
+def _pr_reference_pattern(pr_number: int) -> re.Pattern[str]:
+    return re.compile(rf"(?<!\d)#{pr_number}\b|/pull/{pr_number}(?!\d)")
+
+
+def _matching_outcome_lines(section_text: str, pr_number: int) -> list[str]:
+    pattern = _pr_reference_pattern(pr_number)
+    matches: list[str] = []
+    for raw_line in section_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("| ---"):
+            continue
+        if pattern.search(line):
+            matches.append(line)
+    return matches
+
+
+def _meaningful_outcome_chars(line: str) -> int:
+    stripped = re.sub(r"\[#\d+\]\([^)]+\)", "", line)
+    stripped = re.sub(r"https?://\S+", "", stripped)
+    stripped = re.sub(r"#\d+\b", "", stripped)
+    stripped = re.sub(r"[\|\-\*`_\s:：,，.。;；()（）\[\]]+", "", stripped)
+    return len(stripped)
+
+
+def validate_material_fix_coverage(
+    body: str,
+    *,
+    material_fixes: Sequence[Mapping[str, object]],
+    channel_bodies: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Verify final-range material user-visible fixes are surfaced in both languages.
+
+    Prevents post-prep candidate churn from silently dropping fixes or burying
+    them in Contributors / bare PR links / opaque technical bullets.
+    """
+    surfaced_prs: list[int] = []
+    excluded_prs: list[int] = []
+    for index, raw_fix in enumerate(material_fixes):
+        if not isinstance(raw_fix, Mapping):
+            raise AssertionError(f"material_fixes[{index}] must be an object")
+        pr_number = raw_fix.get("pr_number")
+        if type(pr_number) is not int or pr_number <= 0:
+            raise AssertionError(f"material_fixes[{index}].pr_number must be a positive int")
+        disposition = str(raw_fix.get("disposition") or "").strip()
+        if disposition == "excluded":
+            reason = str(raw_fix.get("exclusion_reason") or "").strip()
+            if len(reason) < 12:
+                raise AssertionError(
+                    f"material fix #{pr_number} excluded without concrete exclusion_reason"
+                )
+            excluded_prs.append(pr_number)
+        elif disposition == "surfaced":
+            surfaced_prs.append(pr_number)
+        else:
+            raise AssertionError(
+                f"material fix #{pr_number} has unsupported disposition {disposition!r}"
+            )
+
+    if not surfaced_prs:
+        return {
+            "surfaced_prs": [],
+            "excluded_prs": excluded_prs,
+            "channels_checked": sorted(channel_bodies or {}),
+        }
+
+    # Verify placement right after Release Decision / 升级决策
+    english_decision_pos = body.find(ENGLISH_DECISION_HEADING)
+    english_stability_pos = body.find(ENGLISH_STABILITY_HEADING)
+    if english_stability_pos == -1:
+        missing_all = [
+            f"missing_from_release_notes:#{pr}"
+            if not _pr_reference_pattern(pr).search(body)
+            else f"buried_in_contributors_or_technical_section:#{pr}"
+            for pr in surfaced_prs
+        ]
+        raise AssertionError(
+            f"release notes missing {ENGLISH_STABILITY_HEADING!r} for surfaced material fixes: "
+            + ", ".join(missing_all)
+        )
+    if english_decision_pos != -1 and english_stability_pos < english_decision_pos:
+        raise AssertionError(
+            f"{ENGLISH_STABILITY_HEADING!r} must appear after {ENGLISH_DECISION_HEADING!r}"
+        )
+
+    chinese_summary = section(body, "## 中文摘要")
+    chinese_decision_pos = chinese_summary.find(CHINESE_DECISION_HEADING)
+    chinese_stability_pos = chinese_summary.find(CHINESE_STABILITY_HEADING)
+    if chinese_stability_pos == -1:
+        raise AssertionError(
+            f"Chinese summary missing {CHINESE_STABILITY_HEADING!r} for surfaced material fixes"
+        )
+    if chinese_decision_pos != -1 and chinese_stability_pos < chinese_decision_pos:
+        raise AssertionError(
+            f"{CHINESE_STABILITY_HEADING!r} must appear after {CHINESE_DECISION_HEADING!r}"
+        )
+
+    english_stability = section(body, ENGLISH_STABILITY_HEADING)
+    chinese_stability = section(chinese_summary, CHINESE_STABILITY_HEADING)
+    errors: list[str] = []
+    for pr in surfaced_prs:
+        en_lines = _matching_outcome_lines(english_stability, pr)
+        zh_lines = _matching_outcome_lines(chinese_stability, pr)
+        in_body = bool(_pr_reference_pattern(pr).search(body))
+        if not en_lines and not zh_lines:
+            if not in_body:
+                errors.append(f"missing_from_release_notes:#{pr}")
+            else:
+                errors.append(f"buried_in_contributors_or_technical_section:#{pr}")
+            continue
+        if not en_lines:
+            errors.append(f"missing_from_english_stability_section:#{pr}")
+        elif max(_meaningful_outcome_chars(line) for line in en_lines) < 16:
+            errors.append(f"insufficient_user_outcome_text:en:#{pr}")
+        if not zh_lines:
+            errors.append(f"missing_from_chinese_stability_section:#{pr}")
+        elif max(_meaningful_outcome_chars(line) for line in zh_lines) < 12:
+            errors.append(f"insufficient_user_outcome_text:zh:#{pr}")
+
+    for channel_name, channel_text in sorted((channel_bodies or {}).items()):
+        for pr in surfaced_prs:
+            ch_lines = _matching_outcome_lines(channel_text, pr)
+            if not ch_lines:
+                errors.append(f"channel_omission:{channel_name}:#{pr}")
+            elif max(_meaningful_outcome_chars(line) for line in ch_lines) < 12:
+                errors.append(f"channel_bare_link_only:{channel_name}:#{pr}")
+
+    if errors:
+        raise AssertionError(
+            "material fix coverage check failed: " + ", ".join(errors)
+        )
+    return {
+        "surfaced_prs": surfaced_prs,
+        "excluded_prs": excluded_prs,
+        "channels_checked": sorted(channel_bodies or {}),
+    }
+
+
 def validate_release_notes(
     path: Path,
     *,
     surfaces: list[str],
     expect_no_optional_capability_changes: bool,
+    material_fixes: Sequence[Mapping[str, object]] | None = None,
+    channel_bodies: Mapping[str, str] | None = None,
 ) -> None:
     validate_boundary(path)
     body = read(path)
@@ -205,6 +348,12 @@ def validate_release_notes(
         raise AssertionError("release notes contain an unbalanced fenced code block")
 
     validate_release_decision(body)
+    if material_fixes is not None:
+        validate_material_fix_coverage(
+            body,
+            material_fixes=material_fixes,
+            channel_bodies=channel_bodies,
+        )
     english = section(body, ENGLISH_USAGE_HEADING)
     chinese_summary = section(body, "## 中文摘要")
     chinese = section(chinese_summary, CHINESE_USAGE_HEADING)
@@ -390,6 +539,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Require explicit bilingual declarations that this release adds no optional surface.",
     )
+    parser.add_argument(
+        "--material-fix-manifest",
+        type=Path,
+        help="Optional JSON manifest declaring final-range material user-visible fixes to reconcile.",
+    )
+    parser.add_argument(
+        "--channel-body",
+        action="append",
+        default=[],
+        metavar="CHANNEL=PATH",
+        help="Optional synced channel body (e.g. github_release=..., feishu_guide=...) to check against surfaced material fixes.",
+    )
     return parser.parse_args()
 
 
@@ -454,6 +615,10 @@ def main() -> None:
         "`**是否有破坏性变更：**`",
         "`**如何验证：**`",
         "`**贡献者：**`",
+        "`## Stability & Quality Improvements`",
+        "`### 稳定性与质量改进`",
+        "Final-Range Material-Fix Reconciliation & Channel Parity",
+        "patch_inheritance_rationale",
         "prominent `## Community Contributors` section",
         "after the English product groups",
         "tag-to-tag Git range and merged pull-request metadata",
@@ -538,16 +703,34 @@ def main() -> None:
 
     validate_release_notes_gate_self_test()
     if args.release_notes is not None:
+        material_fixes = None
+        if args.material_fix_manifest is not None:
+            raw_manifest = json.loads(read(args.material_fix_manifest))
+            if not isinstance(raw_manifest, Mapping) or not isinstance(
+                raw_manifest.get("material_fixes"), list
+            ):
+                raise AssertionError(
+                    "--material-fix-manifest must be a JSON object with a material_fixes list"
+                )
+            material_fixes = raw_manifest["material_fixes"]
+        channel_bodies: dict[str, str] = {}
+        for spec in args.channel_body:
+            if "=" not in spec:
+                raise AssertionError(f"--channel-body must use CHANNEL=PATH, got {spec!r}")
+            channel_name, raw_channel_path = spec.split("=", 1)
+            channel_bodies[channel_name.strip()] = read(Path(raw_channel_path.strip()))
         validate_release_notes(
             args.release_notes,
             surfaces=args.surface,
             expect_no_optional_capability_changes=(
                 args.expect_no_optional_capability_changes
             ),
+            material_fixes=material_fixes,
+            channel_bodies=channel_bodies or None,
         )
-    elif args.surface or args.expect_no_optional_capability_changes:
+    elif args.surface or args.expect_no_optional_capability_changes or args.material_fix_manifest or args.channel_body:
         raise AssertionError(
-            "--surface and --expect-no-optional-capability-changes require --release-notes"
+            "--surface, --expect-no-optional-capability-changes, --material-fix-manifest, and --channel-body require --release-notes"
         )
 
     print("release-readiness-doc-smoke ok")

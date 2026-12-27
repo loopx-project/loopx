@@ -21,7 +21,7 @@ import {isDeepStrictEqual} from "node:util";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {GOAL_OUTCOMES_SCHEMA, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
+import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {canonicalHash, isNonEmptyFilePath, shellQuote} from "./turn_envelope_codec.ts";
@@ -153,9 +153,10 @@ function exploreColdReadCommand(options: {
   return parts.join(" ");
 }
 
-function isNonReplanTurn(payload: JsonObject): boolean {
+function isNonReplanTurn(payload: JsonObject, opening = false): boolean {
   if (payload.replan_action_packet != null || payload.autonomous_replan_obligation != null) return false;
-  if (object(payload.vision_continuation_audit).required === true) return false;
+  // A mandatory closeout audit does not itself turn ordinary work into a review.
+  if (!opening && object(payload.vision_continuation_audit).required === true) return false;
   if (object(payload.goal_frontier_projection).replan_required === true) return false;
   if (payload.selected_todo_is_goal_completion === true) return false;
   if (object(payload.vision_checkpoint).required === true) return false;
@@ -164,9 +165,9 @@ function isNonReplanTurn(payload: JsonObject): boolean {
   return true;
 }
 
-function isRoutineNormalRun(payload: JsonObject): boolean {
+export function isRoutineNormalRun(payload: JsonObject, opening = false): boolean {
   if (payload.effective_action !== EffectiveAction.NORMAL_RUN || payload.normal_delivery_allowed !== true) return false;
-  return isNonReplanTurn(payload);
+  return isNonReplanTurn(payload, opening);
 }
 
 function isScopableGoalAcceptanceTurn(payload: JsonObject): boolean {
@@ -273,12 +274,24 @@ function collectAcceptanceGaps(
   return {globalAmbiguity, gapOutcomeIds};
 }
 
+/** Shared summary. Each surface supplies its own recovery address. */
+export function compactOutcomeSummary(outcome: JsonObject): JsonObject {
+  const todoIds = Array.isArray(outcome.todo_ids) ? outcome.todo_ids : [];
+  return {
+    id: outcome.id,
+    owner_agent_id: outcome.owner_agent_id ?? null,
+    basis_digest: outcome.basis_digest ?? null,
+    revision: outcome.revision ?? null,
+    todo_count: todoIds.length,
+    summary_only: true,
+  };
+}
+
 export function compactOutcomeIndexEntry(
   outcome: JsonObject,
   goalId: string,
   options: ScopeGoalAcceptanceOptions & {outcomeIndex?: number} = {},
 ): JsonObject {
-  const todoIds = Array.isArray(outcome.todo_ids) ? outcome.todo_ids : [];
   const cliArgv = options.cliArgv ?? ["loopx"];
   const captureReferenceFile = nonEmptyString(options.captureReferenceFile);
   const captureReadCommand = captureReferenceFile && options.outcomeIndex !== undefined && options.outcomeIndex >= 0
@@ -289,12 +302,7 @@ export function compactOutcomeIndexEntry(
     })
     : null;
   return {
-    id: outcome.id,
-    owner_agent_id: outcome.owner_agent_id ?? null,
-    basis_digest: outcome.basis_digest ?? null,
-    revision: outcome.revision ?? null,
-    todo_count: todoIds.length,
-    summary_only: true,
+    ...compactOutcomeSummary(outcome),
     ...(captureReadCommand ? {
       capture_read_command: captureReadCommand,
       read_modes: "capture_read_command=immutable admission baseline; cold_read_command=live workspace inspect",
@@ -377,14 +385,21 @@ function replaceInlineOutcomeRequirements(
   };
 }
 
+/** A projection cannot choose between conflicting Agent identities. */
+export function capturedAgentId(payload: JsonObject): string | null {
+  const nested = object(payload.agent_identity).agent_id;
+  if (payload.agent_id != null && nested !== undefined && payload.agent_id !== nested) return null;
+  return nonEmptyString(payload.agent_id ?? nested);
+}
+
 /** Bind navigation to the captured provider, revision and work scope.
  * Only a caller with a separately verified Agent review may use null Todo scope. */
-export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObject,
-    requirements: JsonObject | undefined, agentScopedReview = false): Set<string> | null {
+export function capturedOutcomeSelection(payload: JsonObject, source: JsonObject,
+    agentScopedReview = false): {ids: string[]; expanded?: Set<string>} | null {
   const content = object(source.content);
   const navigation = object(content.outcome_context);
-  const identityAgent = object(payload.agent_identity).agent_id;
-  const agentId = payload.agent_id ?? identityAgent;
+  const requirements = jsonObject(object(content.goal_acceptance_contract).outcome_requirements);
+  const agentId = capturedAgentId(payload);
   const todoId = object(payload.selected_todo).todo_id;
   const outcomes = requirements?.outcomes;
   const suggested = navigation.suggested_outcome_ids;
@@ -392,19 +407,27 @@ export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObj
     && content.status === "loaded" && content.decision_read_from_provider === true
     && content.legacy_fallback_used === false && content.read_complete !== false
     && requirements?.schema_version === GOAL_OUTCOMES_SCHEMA && requirements.current_lifetime === true
-    && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA && navigation.coverage_complete === true
+    && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA
     && typeof payload.goal_id === "string" && navigation.goal_id === payload.goal_id
-    && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
-    && (payload.agent_id == null || identityAgent === undefined || payload.agent_id === identityAgent)
+    && agentId !== null && navigation.agent_id === agentId
     && (agentScopedReview
       ? payload.selected_todo == null && navigation.todo_id === null
-      : typeof todoId === "string" && navigation.todo_id === todoId)
-    && navigation.outcome_revision === requirements.revision
-    && typeof content.provider_revision === "string" && navigation.provider_revision === content.provider_revision
-    && Array.isArray(outcomes) && Array.isArray(suggested)
-    && suggested.every(id => typeof id === "string"
-      && outcomes.filter(value => object(value).id === id).length === 1);
-  return applicable ? new Set(suggested as string[]) : null;
+      : nonEmptyString(todoId) !== null && navigation.todo_id === todoId)
+    && Number.isSafeInteger(requirements.revision) && navigation.outcome_revision === requirements.revision
+    && nonEmptyString(content.provider_revision) !== null && navigation.provider_revision === content.provider_revision
+    && Array.isArray(outcomes) && Array.isArray(suggested);
+  if (!applicable) return null;
+  const ids = outcomes.map(row => object(row).id);
+  const unique = new Set(ids);
+  if (!ids.every(isGoalOutcomeIdentifier) || unique.size !== ids.length || !suggested.every(id => unique.has(id)))
+    return null;
+  const expanded = new Set(suggested as string[]);
+  if (navigation.coverage_complete === true) return {ids, expanded};
+  // Unbound work names every row for discovery. It proves no relationship
+  // and can never supply a nonempty scope for a staged review.
+  return navigation.coverage_complete === false && expanded.size === ids.length
+    && isDeepStrictEqual(navigation.limitations, ["selected_work_unbound"])
+    ? {ids} : null;
 }
 
 export function scopeTurnGoalAcceptance(

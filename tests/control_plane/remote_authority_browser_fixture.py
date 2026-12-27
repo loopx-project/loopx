@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from examples.control_plane.quota_plan_fixtures import SCOPED_AGENT_ID, write_cli_fixture
-from loopx.chat_server import default_chat_assets_dir
+from loopx.chat.server import default_chat_assets_dir
 from loopx.presentation.chat_bundle import validate_bundle
 from tests.control_plane.remote_authority_inspection_fixture import (
     CREDENTIAL, bind_remote_authority, remote_authority_service,

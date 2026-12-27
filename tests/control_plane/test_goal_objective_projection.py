@@ -9,7 +9,7 @@ import pytest
 
 from loopx.bootstrap import render_state_markdown
 from loopx.bootstrap_command_pack import build_start_goal_guided_packet
-from loopx.chat_server import _goal_public_context
+from loopx.chat.server import _goal_public_context
 from loopx.cli import main
 from loopx.control_plane.goals.active_state_metadata import active_state_section_text, parse_state_frontmatter
 from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source

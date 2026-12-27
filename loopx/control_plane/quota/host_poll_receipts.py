@@ -12,7 +12,6 @@ the rest of the project-local control-plane state.
 """
 
 from __future__ import annotations
-from .effective_action import EffectiveAction
 
 import json
 from collections.abc import Callable
@@ -21,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from ...file_lock import exclusive_file_lock, write_json_atomic
+from ..goals.goal_frontier import goal_frontier_is_terminal_no_followup
 from ..todos.contract import normalize_todo_claimed_by
+from .effective_action import EffectiveAction
 
 HOST_POLL_RECEIPT_SCHEMA_VERSION = "loopx_host_poll_receipt_v0"
 HOST_POLL_RECEIPT_DIRNAME = ".loopx-host-poll-receipts"
@@ -97,13 +98,11 @@ def _record_host_poll_receipt(
         if poll_count is not None
         else int(previous_count or 0) + 1
     )
-    frontier = decision.get("goal_frontier_projection")
-    terminal_state = frontier.get("terminal_state") if isinstance(frontier, dict) else None
-    terminal = bool(
-        decision.get("should_run") is False
+    terminal = (
+        decision.get("ok") is not False
+        and decision.get("should_run") is False
         and decision.get("effective_action") == EffectiveAction.TERMINAL_NO_FOLLOWUP.value
-        and isinstance(terminal_state, dict)
-        and terminal_state.get("kind") == "no_followup"
+        and goal_frontier_is_terminal_no_followup(projection=decision.get("goal_frontier_projection"))
     )
     receipt = {
         "schema_version": HOST_POLL_RECEIPT_SCHEMA_VERSION,

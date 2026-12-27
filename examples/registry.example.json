@@ -69,11 +69,6 @@
         "write_scope": [
           "docs/**",
           "examples/**"
-        ],
-        "requires_parent_approval": [
-          "write",
-          "publish",
-          "production-action"
         ]
       },
       "execution_profile": {
