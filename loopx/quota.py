@@ -1249,7 +1249,7 @@ def spend_quota_slot(
     goal_id: str,
     slots: int = 1,
     execute: bool = False,
-    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    source: str | None = None,
     agent_id: str | None = None,
     workspace_path: Path | None = None,
     available_capabilities: object = None,
@@ -1271,10 +1271,8 @@ def spend_quota_slot(
     raw_runtime_root = status_payload.get("runtime_root")
     runtime_root = Path(str(raw_runtime_root)).expanduser() if raw_runtime_root else None
     if effect_ref is not None and not normalized_effect_ref:
-        return _spend_slot_reply(
-            ok=False, execute=execute, goal_id=safe_goal_id,
-            reason="effect_ref must be a non-empty string when provided",
-        )
+        return _spend_slot_reply(ok=False, execute=execute, goal_id=safe_goal_id,
+                                 reason="effect_ref must be a non-empty string when provided")
     if normalized_effect_ref and not turn_instance_id:
         if runtime_root is None:
             return _spend_slot_reply(
@@ -1284,18 +1282,17 @@ def spend_quota_slot(
         replay = replay_quota_spend_by_effect_ref(
             runtime_root, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
             agent_id=agent_id, read_only=not execute, registry_path=registry_path, goal_ref=goal_ref,
+            spend_request={"slots": slots, "source": source, "todo_id": todo_id,
+                           "replan_obligation_id": replan_obligation_id},
         )
         if replay.get("replay_found"):
-            if not replay.get("ok"):
-                return _spend_slot_reply(
-                    ok=False, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
-                    reason="effect_ref replay requires the same valid agent identity",
-                )
+            accepted = replay.get("ok") is True
             return _spend_slot_reply(
-                ok=True, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
-                idempotent_replay=True, agent_id=replay.get("agent_id"),
-                effect_ref=normalized_effect_ref, reason="quota spend replayed for the same provider effect",
+                ok=accepted, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
+                reason=str(replay["reason"]), goal_ref=goal_ref if accepted else None,
+                **({"idempotent_replay": True, "agent_id": replay.get("agent_id")} if accepted else {}),
             )
+    source = DEFAULT_SLOT_SPEND_SOURCE if source is None else source
     if turn_instance_id and source not in TURN_SCOPED_SLOT_SPEND_SOURCES:
         return _spend_slot_reply(
             ok=False, execute=execute, goal_id=safe_goal_id,

@@ -107,6 +107,7 @@ interface QuotaSpendCommitRequest {
 interface QuotaSpendReplayRequest {
   schema_version: typeof QUOTA_SPEND_COMMIT_REQUEST_SCHEMA;
   operation: "replay";
+  spend_request: JsonObject | null;
   runtime_root: string;
   goal_id: string;
   effect_id: string;
@@ -239,6 +240,7 @@ function replayRequestObject(value: unknown): QuotaSpendReplayRequest {
   return {
     schema_version: QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
     operation: "replay",
+    spend_request: request.spend_request == null ? null : requiredObject(request.spend_request, "spend_request"),
     runtime_root: runtimeRoot,
     goal_id: goalId,
     effect_id: requiredString(request.effect_id, "effect_id").trim(),
@@ -717,17 +719,38 @@ async function evaluateQuotaSpendReplay(
     "index.jsonl",
   );
   const goalRef = quotaGoalRef(request.owner);
-  const lookup = await withQuotaAccountingOwner(
-    request.owner,
-    async (indexLockHeld) => await lookupQuotaAccountingReplay(
-      "spend",
-      indexPath,
-      request.effect_id,
-      request.read_only,
-      goalRef,
-      indexLockHeld,
-    ),
-  );
+  const lookup = await withQuotaAccountingOwner(request.owner, async (indexLockHeld) => {
+    const found = await lookupQuotaAccountingReplay(
+      "spend", indexPath, request.effect_id, request.read_only, goalRef, indexLockHeld,
+    );
+    const terms = request.spend_request;
+    if (!terms || found.resolution.kind !== "matched") return found;
+    const row = found.resolution.record;
+    if (!request.resolved_agent_id || typeof row.agent_id !== "string" ||
+        row.agent_id.trim() !== request.resolved_agent_id) return found;
+    // An effect lookup identifies a debit. A spend retry additionally asserts its terms.
+    // Preserve historical index-only lookups without fabricating a transaction receipt.
+    const commit = jsonObject(row.quota_spend_commit);
+    let event = row.quota_spend_commit === undefined ? jsonObject(row.quota_event) : null;
+    if (typeof commit?.request_digest === "string") {
+      const verified = await verifyCommittedQuotaAccountingArtifactTransaction({
+        kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
+        effectId: request.effect_id, requestDigest: commit.request_digest,
+        goalRef: goalRef ?? undefined, indexLockHeld,
+      });
+      event = verified.status === "committed" ? jsonObject(verified.receipt.record.quota_event) : null;
+    }
+    if ((!event && (row.quota_spend_commit !== undefined || terms.slots !== 1 || terms.source != null)) ||
+        (event && (terms.slots !== event.slots || (terms.source != null && terms.source !== event.source))) ||
+        (terms.todo_id != null && terms.todo_id !== row.todo_id) ||
+        (terms.replan_obligation_id != null && terms.replan_obligation_id !== row.replan_obligation_id)) {
+      return {indexDigest: found.indexDigest, resolution: {
+        kind: "conflict" as const, reasonCode: "effect_id_conflict",
+        reason: "quota spend replay does not match a verified original debit",
+      }};
+    }
+    return found;
+  });
   const requestFingerprint = sha256(canonicalJson(value));
   if (lookup.resolution.kind === "conflict") {
     return {
@@ -802,7 +825,7 @@ async function evaluateQuotaSpendReplay(
       index_digest: lookup.indexDigest,
       reason: "quota spend replay requires the same valid agent identity",
       record: null,
-      payload: { ...basePayload, reason: "agent identity mismatch" },
+      payload: { ...basePayload, reason: "effect_ref replay requires the same valid agent identity" },
     };
   }
   return {
