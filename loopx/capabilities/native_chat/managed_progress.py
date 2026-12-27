@@ -676,7 +676,7 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
 
 
 def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any]) -> bool:
-    previous = next(service.store.previous_reply_turns(actor["session_id"], errors_only=True), None)
+    previous = next(service.store.previous_reply_turns(actor["session_id"], errors_only=True, limit=1), None)
     if not previous or (previous.get("loopx_request") or {}).get("actor") != actor:
         return False
     return _settle(service, actor, previous, [], review=packet)
@@ -705,7 +705,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
                 return False
             turn = window[-1]
         elif review is not None:
-            turn = next(store.previous_reply_turns(sid, errors_only=True), None)
+            turn = next(store.previous_reply_turns(sid, errors_only=True, limit=1), None)
             if turn != previous:
                 return False
         else:

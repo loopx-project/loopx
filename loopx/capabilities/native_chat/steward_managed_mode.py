@@ -543,11 +543,12 @@ class ManagedSessionTurn:
         self.validation_unavailable = False
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
-                 todo_id: str | None = None) -> dict[str, Any]:
+                 todo_id: str | None = None, *, session: dict[str, Any] | None = None) -> dict[str, Any]:
         if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("operation_id must be a bounded public token")
-        session = self.store.load_session(session_id)
-        if not session:
+        if session is None:
+            session = self.store.load_session(session_id)
+        if not session or session.get("session_id") != session_id:
             raise KeyError("chat session was not found")
         goal = StewardManagedMode(self.controller, None)._goal(session.get("goal_id"))
         if not goal:
@@ -668,12 +669,12 @@ class ManagedSessionTurn:
                  if_permission_mode: str, goal_instance_id: str | None, message: str,
                  attachments: list[dict[str, Any]], work_dir: Path, objective: str) -> tuple[dict[str, Any], bool]:
         """Send local owner input to this exact Loop without selecting or creating work."""
-        request = self._request(session_id, agent_id, operation_id)
+        original = self.store.load_session(session_id) or {}
+        request = self._request(session_id, agent_id, operation_id, session=original)
         request.update(work_kind="owner_instruction", executor_id=if_executor_id, permission_mode=if_permission_mode)
         if request["actor"]["goal_instance_id"] != goal_instance_id:
             raise ValueError("the Goal lifetime changed before sending the instruction")
         client_id = "managed.input." + operation_id
-        original = self.store.load_session(session_id) or {}
 
         def validate(current: Mapping[str, object]) -> None:
             if (current.get("managed_agent_id") != agent_id or current.get("agent_id") != if_executor_id
