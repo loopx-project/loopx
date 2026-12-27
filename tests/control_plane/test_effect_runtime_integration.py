@@ -2045,19 +2045,22 @@ def test_rpc_json_preserves_legacy_values_with_valid_utf8() -> None:
 
 
 @pytest.mark.parametrize(
-    ("transport", "repeats", "snapshot"),
+    ("transport", "repeats", "snapshot", "automatic"),
     [
-        pytest.param("tcp", 380_000, False, id="tcp-inline"),
+        pytest.param("tcp", 380_000, False, False, id="tcp-inline"),
+        pytest.param("tcp", 900_000, True, True, id="tcp-projection-snapshot"),
+        pytest.param("stdio" if os.name == "posix" else "tcp", 380_000, False, True, id="projection-inline"),
         pytest.param(
             "stdio" if os.name == "posix" else "tcp",
             900_000,
             True,
+            False,
             id="stdio-snapshot",
         ),
     ],
 )
 def test_complete_unicode_context_uses_actual_wire_bytes_and_snapshot_fallback(
-    tmp_path: Path, monkeypatch, repeats: int, snapshot: bool, transport: str,
+    tmp_path: Path, monkeypatch, repeats: int, snapshot: bool, transport: str, automatic: bool,
 ) -> None:
     monkeypatch.setattr(effect_runtime, "_runtime_dir", lambda: tmp_path / "runtime")
     monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
@@ -2108,13 +2111,27 @@ def test_complete_unicode_context_uses_actual_wire_bytes_and_snapshot_fallback(
         delivered_snapshots.append(kwargs["request_id"])
         return result
 
+    original_encode = effect_runtime._encode_rpc_json
+    payload_encodes = 0
+    text_bytes = len(text.encode())
+
+    def count_payload(value):
+        nonlocal payload_encodes
+        data = original_encode(value)
+        if len(data) >= text_bytes:
+            payload_encodes += 1
+        return data
+
+    monkeypatch.setattr(effect_runtime, "_encode_rpc_json", count_payload)
     monkeypatch.setattr(socket.socket, "sendall", observe_send)
     monkeypatch.setattr(effect_runtime.EffectRuntimeStdio, "exchange", observe_exchange)
     monkeypatch.setattr(effect_runtime, "_read_local_snapshot_response", observe_read_snapshot)
     try:
-        result = effect_runtime.effect_runtime_result(
-            "work_item.context.project", params, large_local_snapshot=snapshot,
-        )
+        if automatic:
+            result = effect_runtime.effect_runtime_projection_result("work_item.context.project", params)
+        else:
+            result = effect_runtime.effect_runtime_result("work_item.context.project", params, large_local_snapshot=snapshot)
+        assert payload_encodes == 1
         assert result["required_reads"] == []
         assert result["work_context"]["sources"][0]["content"]["text"] == text
         assert len(captured) == 1

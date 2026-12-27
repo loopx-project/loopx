@@ -228,33 +228,29 @@ def test_projection_fallback_and_todo_context_validation_equivalence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def run_cases(mod: types.ModuleType, ctx: pytest.MonkeyPatch) -> list[object]:
-        calls: list[tuple[str, bool]] = []
-
-        def fake_request(
-            method: str,
-            params: dict[str, object],
-            *,
-            timeout: float = 10.0,
-            retry_safe: bool = True,
-            large_local_snapshot: bool = False,
-        ) -> dict[str, object]:
-            calls.append((method, large_local_snapshot))
-            if method == "todo.context.page":
-                return {"result": params.get("_mock_result", {"summary": [], "planning": [], "terminal": []})}
-            if not large_local_snapshot:
-                raise mod.EffectRuntimeRejected(
-                    "too big",
-                    diagnostic_code="request_too_large" if params.get("size_err") else "bad_input",
-                )
-            return {"result": {"projected": True}}
-
-        ctx.setattr(mod, "effect_runtime_request", fake_request)
-        ctx.setattr(mod, "_runtime_fingerprint", lambda: "rev-fixed")
+        calls: list[str] = []
         out: list[object] = []
+        ctx.setattr(mod, "_runtime_fingerprint", lambda: "rev-fixed")
+        ctx.setattr(mod, "_runtime_info_for_request", lambda *a, **kw: {"token": "fixture"})
+        ctx.setattr(mod, "_uses_stdio_runtime", lambda: False)
+        ctx.setattr(mod, "MAX_REQUEST_BYTES", 1024)
 
-        out.append(mod.effect_runtime_projection_result("m", {"size_err": True}))
+        def exchange(info, encoded, *, method, timeout):
+            request = json.loads(encoded)
+            calls.append(method)
+            if "params_ref" in request:
+                assert json.loads(Path(request["params_ref"]["path"]).read_bytes()) == source
+                result = {"projected": True}
+            else:
+                result = {"summary": []}
+            return json.dumps(dict(schema_version=mod.EFFECT_RUNTIME_RESPONSE_SCHEMA_VERSION,
+                                   request_id=request["request_id"], ok=True, result=result)).encode()
+
+        ctx.setattr(mod, "_tcp_response_frame", exchange)
+        source = {"text": "試" * 1024}
+        out.append(mod.effect_runtime_projection_result("turn.controller", source))
         with pytest.raises(mod.EffectRuntimeRejected) as rej:
-            mod.effect_runtime_projection_result("m", {"size_err": False})
+            mod.effect_runtime_projection_result("runtime.ping", source)
         out.append(rej.value.diagnostic_code)
 
         # Scope caching + summary_display_views negative validations

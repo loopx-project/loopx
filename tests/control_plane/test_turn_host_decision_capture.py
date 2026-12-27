@@ -689,12 +689,11 @@ def test_staged_capture_preserves_bridge_transport_failure(
     if failure == "snapshot_oversized":
         assert refused.value.diagnostic_code == "request_too_large"
         assert str(refused.value) == "TypeScript Effect runtime local snapshot is oversized"
-        assert [item[2] for item in operations] == ([False, True] * (2 if optional_context else 1))
     else:
         assert refused.value.diagnostic_code == "runtime_host_permission_denied"
         assert str(refused.value) == ("Host permission denied access to the local TypeScript Effect runtime "
             "before request dispatch; no capability operation was executed")
-        assert [item[2] for item in operations] == ([False] * (2 if optional_context else 1))
+    assert [item[2] for item in operations] == (["if_needed"] * (2 if optional_context else 1))
     if optional_context:
         assert operations[0][:2] == ("quota.turn_envelope.evaluate", "host_context_binding")
     assert operations[-1][0] == "quota.turn_envelope.evaluate"

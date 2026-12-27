@@ -397,12 +397,12 @@ def test_controller_snapshot_limit_rejects_before_sending(monkeypatch, qualified
     assert error.value.diagnostic_code == "request_too_large"
 
 
-@pytest.mark.parametrize("rejection", ["invalid_request", "ambiguous"])
-def test_controller_does_not_retry_other_transport_failures(monkeypatch, rejection) -> None:
+@pytest.mark.parametrize("rejection", ["invalid_request", "request_too_large", "ambiguous"])
+def test_controller_does_not_replay_after_dispatch(monkeypatch, rejection) -> None:
     from loopx.control_plane import effect_runtime
 
     failure = (effect_runtime.EffectRuntimeResponseAmbiguous("turn.controller", timeout=1)
-               if rejection == "ambiguous" else effect_runtime.EffectRuntimeRejected("rejected"))
+               if rejection == "ambiguous" else effect_runtime.EffectRuntimeRejected("rejected", diagnostic_code=rejection))
     calls = []
 
     def reject(method, params, **kwargs):
@@ -413,7 +413,7 @@ def test_controller_does_not_retry_other_transport_failures(monkeypatch, rejecti
     with pytest.raises(type(failure)) as error:
         _decide_loop_disposition(turn_receipt=None, quota_decision=_envelope(should_run=True))
     assert error.value is failure
-    assert calls == [("turn.controller", {})]
+    assert calls == [("turn.controller", {"large_local_snapshot": "if_needed"})]
 
 
 def test_no_receipt_with_quiet_decision_waits_no_spend() -> None:
