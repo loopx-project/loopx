@@ -2364,7 +2364,7 @@ test('queue: Pi priority text reaches the running turn and queued work follows i
   assert.deepEqual(ends, ['end_turn', 'end_turn']);
   const log = await events(thread.id);
   const owner = log.find(e => e.type === 'turn.started')!;
-  assert.deepEqual(log.filter(e => e.type === 'turn.steered').map(e => [e.turnId, e.data]), [[owner.turnId, { text: 'finish sample' }]]);
+  assert.deepEqual(log.filter(e => e.type === 'turn.steered').map(e => [e.turnId, e.data]), [[owner.turnId, { text: 'finish sample', queuedId: urgent.id }]]);
 });
 
 test('queue: Pi priority images are retrievable only in the originating thread', async () => {

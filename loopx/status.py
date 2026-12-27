@@ -132,6 +132,7 @@ from .control_plane.runtime.run_compaction import (
     compact_operator_gate,
     compact_operator_gate_resume_contract as compact_operator_gate_resume_contract,
     compact_run_base as _compact_run_base_read_model,
+    project_run_fields as _project_run_fields,
 )
 from .control_plane.runtime.status_classifications import (
     BLOCKING_CLASSIFICATIONS,
@@ -223,6 +224,11 @@ from .control_plane.todos.todo_semantics import (
 
 
 _PUBLIC_COMPAT_REEXPORTS = {
+    # Batched projections no longer call these individually. Existing callers
+    # still import the original functions from loopx.status.
+    "compact_controller_readiness": "loopx.control_plane.runtime.run_compaction",
+    "compact_human_reward": "loopx.control_plane.runtime.run_compaction",
+    "compact_operator_gate_resume_contract": "loopx.control_plane.runtime.run_compaction",
     "parse_active_state_todos": "loopx.control_plane.todos.active_state_todo_parser",
     "DREAMING_ADVISORY_CLASSIFICATIONS": "loopx.control_plane.runtime.status_classifications",
     "TODO_PROJECTION_DETAIL_POINTER_SCHEMA_VERSION": "loopx.control_plane.work_items.project_asset",
@@ -1156,12 +1162,21 @@ def build_attention_queue(
 
 
 def compact_run(run: dict[str, object]) -> dict[str, object]:
+    return _compact_runs([run])[0]
+
+
+def _compact_runs(runs: list[dict[str, object]]) -> list[dict[str, object]]:
     from .control_plane.status import lifecycle_projection
 
+    projections = _project_run_fields(runs, lifecycle_projection.LIFECYCLE_PRIORITY)
+    return [_compact_projected_run(run, fields) for run, fields in zip(runs, projections, strict=True)]
+
+
+def _compact_projected_run(run: dict[str, object], fields: dict[str, object] | None) -> dict[str, object]:
     compact = _compact_run_base_read_model(
         run,
         run_compact_fields=RUN_COMPACT_FIELDS,
-        lifecycle_priority=lifecycle_projection.LIFECYCLE_PRIORITY,
+        fields=fields,
         run_lifecycle_flags=run_lifecycle_flags,
         primary_lifecycle_phase=primary_lifecycle_phase,
         compact_autonomous_replan_ack=compact_autonomous_replan_ack,
@@ -1198,6 +1213,7 @@ def build_status_runtime_summary_context() -> StatusRuntimeSummaryContext:
         goal_lifecycle_fields=goal_lifecycle_fields,
         subagent_activity_for_goal=subagent_activity_for_goal,
         compact_run=compact_run,
+        compact_runs=_compact_runs,
         quota_status=quota_status,
         parse_timestamp=parse_timestamp,
         run_has_external_evidence_watch_signal=run_has_external_evidence_watch_signal,

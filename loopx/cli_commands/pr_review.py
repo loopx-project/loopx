@@ -854,6 +854,22 @@ def handle_pr_review_command(
                 raise ValueError(
                     "observation state repository does not match the requested repository"
                 )
+            prev_autonomous = previous_observation.get("autonomous_review")
+            checkpoint_risk_lane = (
+                str(prev_autonomous.get("risk_lane") or "").strip().lower() or None
+                if isinstance(prev_autonomous, dict)
+                else None
+            )
+            requested_risk_lane_raw = str(getattr(args, "risk_lane", None) or "").strip().lower()
+            requested_risk_lane = (
+                requested_risk_lane_raw
+                if requested_risk_lane_raw in {"fast_lane", "slow_lane"}
+                else None
+            )
+            if checkpoint_risk_lane != requested_risk_lane:
+                raise ValueError(
+                    "observation state risk_lane does not match the requested --risk-lane scope"
+                )
         explicit_anti_entropy = getattr(args, "anti_entropy_review", None)
         effective_anti_entropy_review = (
             explicit_anti_entropy
@@ -912,6 +928,7 @@ def handle_pr_review_command(
                 authenticated_developer_login=reviewer_login,
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
+                risk_lane=getattr(args, "risk_lane", None),
                 owner_logins=payload["scheduling_policy"].get("owner_logins", []),
                 repositories=active_repositories,
             )

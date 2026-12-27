@@ -2754,7 +2754,7 @@ def test_host_recovery_retains_the_queued_source_probe_backoff(flow, monkeypatch
 
 
 @pytest.mark.parametrize("project", [False, True], ids=["steward", "project"])
-def test_registration_revocation_blocks_return_without_retargeting(flow, project):
+def test_registration_revocation_blocks_return_without_retargeting(flow, project, monkeypatch):
     root, registry, store, create = flow
     session, _, receipt = create(project=project)
     rid = receipt["request_id"]
@@ -2764,13 +2764,17 @@ def test_registration_revocation_blocks_return_without_retargeting(flow, project
     payload["goals"][0]["coordination"]["registered_agents"] = []
     registry.write_text(json.dumps(payload))
 
-    def forbidden(*_):
-        pytest.fail("a revoked registration must not cause an external send")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("an unregistered recipient must not require history or an external send")
 
-    drain(root, registry, store, forbidden)
+    with monkeypatch.context() as patch:
+        patch.setattr("loopx.capabilities.manager_context.roundtrip.original_return_turn", forbidden)
+        drain(root, registry, store, forbidden)
     assert not [m for m in store.messages(session["session_id"])
                 if m.get("origin") == "manager_followup"]
-    assert reply_status(root, receipt)[0]["status"] == "retry_pending"
+    result = reply_status(root, receipt)[0]
+    assert result["status"] == "retry_pending"
+    assert result["error"] == "return_authorization_unavailable"
 
 
 def test_provider_write_without_a_locator_is_terminal_and_not_repeated(flow):

@@ -92,6 +92,7 @@ def test_queue_admission_reuses_terminal_observation_but_reads_replay(
 def test_managed_admission_uses_terminal_observations_and_full_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+
     store, sid = _dedup_store(tmp_path)
     request = {"client_turn_id": "original-managed", "message": "Original App request"}
     original, _ = store.create_turn(sid, **request)
@@ -202,19 +203,13 @@ def test_claim_next_queued_turn_with_admission_validator_guards_and_quarantine(t
     store.update_session(sid, status="ready")
     bad, _ = store.create_queued_turn(sid, client_turn_id="bad-head", message="bad")
     good, _ = store.create_queued_turn(sid, client_turn_id="good-next", message="good")
-    # Corrupt head attachments and drop its queued event/message so recovery validates and quarantines it.
+    # Drop the queued event and corrupt the head before its deferred message is written.
     bad_path = store._turn_path(sid, bad["turn_id"])
     bad_doc = json.loads(bad_path.read_text(encoding="utf-8"))
     bad_doc["attachments"] = "not-a-list"
     bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
     store._event_path(sid, bad["turn_id"]).unlink(missing_ok=True)
-    m_path = store._session_dir(sid) / "messages.jsonl"
-    if m_path.exists():
-        kept = [
-            line for line in m_path.read_text(encoding="utf-8").splitlines()
-            if line.strip() and json.loads(line).get("turn_id") != bad["turn_id"]
-        ]
-        m_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    assert store.messages(sid) == []
 
     # (b) Quarantined head must not stop claiming the valid second queued turn.
     validated: list[str] = []
