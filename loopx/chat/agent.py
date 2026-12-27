@@ -1627,9 +1627,13 @@ class CodexChatAgentSession:
                             "Send a new message to continue in the same session.",
                         ),
                     )
+                # A usable answer alone cannot attest to a completed invocation after restart.
+                completed = (
+                    turn_status == "completed" and bool(event_thread_id) and event_thread_id == self.thread_id
+                    and bool(event_turn_id) and event_turn_id == turn_id
+                )
                 if usage is not None:
-                    usage.finish(prompt=text, turn_id=turn_id,
-                        completed=turn_status == "completed" and event_thread_id == self.thread_id and event_turn_id == turn_id)
+                    usage.finish(prompt=text, turn_id=turn_id, completed=completed)
                 break
             elif method == "error":
                 if isinstance(params, dict) and params.get("willRetry") is True:
@@ -1663,7 +1667,7 @@ class CodexChatAgentSession:
             on_event("answer.final", {"response": response})
         if not saw_context_compaction and output_schema is None and not _native_task and not self.read_only_review:
             self._primed_turn_prompt_mode = prompt_mode
-        if _native_task and on_task_completed is not None and not saw_context_compaction:
+        if _native_task and on_task_completed is not None and completed and not saw_context_compaction:
             on_task_completed(turn_id, task_usage)
         return response
 

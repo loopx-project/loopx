@@ -1042,6 +1042,13 @@ def advance_idle_session(
             return None
         operation = _pending_replan(service, actor, guard, obligation)
         if not operation:
+            from .managed_progress import settle_interrupted_review
+
+            packet = guard.get("replan_action_packet")
+            if (session_row.get("last_error_code") == "server_restarted" and isinstance(packet, dict)
+                    and not cancelled() and settle_interrupted_review(service, actor, packet)):
+                record_check(service.controller, session, "checking")
+                return None
             return material_review(guard)
         return _submit_replan(service, actor, operation, session_row.get("last_activity_at"))
     if action not in ("normal_run", "monitor_due"):
