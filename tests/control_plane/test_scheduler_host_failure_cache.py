@@ -4,6 +4,8 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from loopx.control_plane.quota.scheduler_ack import (
     record_quota_scheduler_ack_for_decision,
     record_quota_scheduler_failure_for_decision,
@@ -17,9 +19,12 @@ from loopx.control_plane.scheduler.state import (
     CODEX_APP_SURFACE,
     SCHEDULER_HOST_UPDATE_FAILURE_SCHEMA_VERSION,
     SCHEDULER_STATE_SCHEMA_VERSION,
+    build_scheduler_state,
+    load_scheduler_state,
     normalize_scheduler_host_update_failures,
     normalize_scheduler_state,
     retained_scheduler_host_update_failures,
+    write_scheduler_state,
 )
 
 GOAL_ID = "scheduler-failure-pair-cache-replay"
@@ -113,6 +118,46 @@ def _failure(target: str, host: str, *, failed_at: datetime, count: int = 1) -> 
         "failure_count": count,
         "failed_at": failed_at.isoformat(),
     }
+
+
+@pytest.mark.parametrize(("host", "expected_action"), [
+    (HOST_30, "none_recorded_host_failure"),
+    (ACTIVE_3, "none"),
+])
+def test_persisted_rrule_prefix_cannot_trigger_a_repeat_host_write(
+    tmp_path: Path, host: str, expected_action: str,
+) -> None:
+    first = _with_scheduler_hint(_active_decision(), scheduler_state=None, host_rrule=HOST_30)
+    app = first["scheduler_hint"]["app_automation"]
+    backoff = app["stateful_backoff"]
+    now = datetime.now(timezone.utc)
+    scope = {"goal_id": GOAL_ID, "agent_id": AGENT_ID}
+    state = build_scheduler_state(
+        **scope,
+        reset_token=backoff["reset_token"],
+        identity_signature=backoff["identity_signature"],
+        progression_index=0,
+        progression_minutes=app["example_progression_minutes"],
+        last_applied_rrule=f"RRULE:{host}",
+        updated_at=now.isoformat(),
+        host_update_failure=_failure(ACTIVE_3, host, failed_at=now) if host == HOST_30 else None,
+    )
+    path = write_scheduler_state(tmp_path, state, **scope)
+    before = path.read_bytes()
+    loaded = load_scheduler_state(tmp_path, **scope)
+    assert loaded is not None and loaded["last_applied_rrule"] == f"RRULE:{host}"
+    replay = _with_scheduler_hint(_active_decision(), scheduler_state=loaded, host_rrule="")
+    projected = replay["scheduler_hint"]["app_automation"]
+    assert projected["host_action"] == expected_action
+    assert projected["stateful_backoff"]["apply_needed"] is False
+    assert projected["stateful_backoff"]["ack_needed"] is False
+    assert "host_observation" not in projected["stateful_backoff"]
+    assert "recommended_rrule" not in projected
+    assert "failure_hint" not in projected
+
+    changed = _with_scheduler_hint(_active_decision(), scheduler_state=loaded, host_rrule=HOST_20)
+    assert changed["scheduler_hint"]["app_automation"]["recommended_rrule"] == ACTIVE_3
+    assert path.read_bytes() == before
 
 
 def test_alternating_cadence_failures_remain_suppressed_until_host_changes(

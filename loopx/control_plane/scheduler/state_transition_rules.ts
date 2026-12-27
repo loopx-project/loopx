@@ -451,8 +451,11 @@ function evaluateBackoff(request: JsonObject): SchedulerBackoffTransitionResult 
   const lastAppliedRrule = typeof schedulerState.last_applied_rrule === "string"
     ? schedulerState.last_applied_rrule.trim()
     : "";
+  // Keep the stored spelling for readback. Host comparisons and failure pairs
+  // use the same RRULE form whether the host was observed or read from state.
+  const normalizedLastApplied = normalizeSchedulerRrule(lastAppliedRrule);
   const currentCadenceAcknowledged = Boolean(appliedTargetRrule) &&
-    normalizeSchedulerRrule(lastAppliedRrule) === appliedTargetRrule;
+    normalizedLastApplied === appliedTargetRrule;
   const statePresent = Object.keys(schedulerState).length > 0;
   const identityMatches = statePresent &&
     schedulerState.reset_token === resetToken &&
@@ -487,7 +490,7 @@ function evaluateBackoff(request: JsonObject): SchedulerBackoffTransitionResult 
   const observedHostRrule = normalizeSchedulerRrule(
     request.observed_host_rrule,
   );
-  const effectiveHostRrule = observedHostRrule || lastAppliedRrule;
+  const effectiveHostRrule = observedHostRrule || normalizedLastApplied;
   const hostUpdateFailures = retainedSchedulerHostUpdateFailures(
     allHostUpdateFailures,
     currentTime,
@@ -511,7 +514,7 @@ function evaluateBackoff(request: JsonObject): SchedulerBackoffTransitionResult 
   }
   const schedulerStateAcknowledgesCurrentRrule =
     cadence.state_status === "same_identity" &&
-    normalizeSchedulerRrule(lastAppliedRrule) === currentRrule;
+    normalizedLastApplied === currentRrule;
   const currentTargetHasFailure = allHostUpdateFailures.some((failure) =>
     normalizeSchedulerRrule(failure.target_rrule) === currentRrule
   );
