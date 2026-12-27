@@ -219,6 +219,24 @@ def admit_idle_request(service: Any, session_id: str, agent_id: str) -> dict[str
     return request
 
 
+def _retained_branch(project: Path, ref: str, *, pinned: bool) -> tuple[str, str]:
+    """Return the current checkout and the original source, never a replacement pin."""
+    history = (_git_command_output(project, "reflog", "show", "--format=%H", ref) or "").splitlines()
+    tip = _git_command_output(project, "rev-parse", "--verify", ref + "^{commit}")
+    default = _default_revision(project)
+    if history and tip and history[0] == tip:
+        if len(history) == 1:
+            if _git_command_output(project, "merge-base", tip, default) == tip:
+                return tip, tip
+        elif pinned and len(set(history)) == len(history):
+            # Reflog entries must be a strictly ordered subsequence of the
+            # default first-parent chain. A merged topic or rewind is not a sync.
+            chain = iter((_git_command_output(project, "rev-list", "--first-parent", default) or "").splitlines())
+            if all(commit in chain for commit in history):
+                return tip, history[-1]
+    raise ValueError("the original managed worktree branch is unavailable or has local changes")
+
+
 def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
     """Recreate an absent checkout from its untouched, merged branch. Never adopt a replacement."""
     if not session.get("managed_worktree") or session.get("continue_goal") is not True:
@@ -238,15 +256,11 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
         if service.admit(request, repair=evidence).get("restore_worktree") is not True:
             raise ValueError("the managed Session cannot restore its worktree")
         ref = "refs/heads/" + branch
-        tip = _git_command_output(project, "rev-parse", "--verify", ref + "^{commit}")
-        if (not tip or not re.fullmatch(r"[a-f0-9]{40,64}", tip)
-                or _git_command_output(project, "reflog", "show", "-2", "--format=%H", ref) != tip
-                or _git_command_output(project, "merge-base", tip, _default_revision(project)) != tip):
-            raise ValueError("the original managed worktree branch is unavailable or has local changes")
-        source = _branch_source(project, branch, tip)
+        tip, origin = _retained_branch(project, ref, pinned="managed_worktree_source" in row)
+        source = _branch_source(project, branch, origin)
         if "managed_worktree_source" in row:
             matches = (row["managed_worktree_source"] == source
-                       or row["managed_worktree_source"] == _branch_source(project, branch, tip, legacy=True))
+                       or (origin == tip and row["managed_worktree_source"] == _branch_source(project, branch, tip, legacy=True)))
         else:
             matches = _legacy_branch_matches(service, request, project, ref, tip)
         if not matches:
@@ -267,7 +281,7 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
             raise ValueError("the managed Session changed during worktree recovery")
         if (_registration(project, target, branch) != registration
                 or _git_command_output(target, "rev-parse", "HEAD") != tip
-                or _branch_source(project, branch, tip) != source):
+                or _branch_source(project, branch, origin) != source):
             raise ValueError("the restored managed worktree changed")
         service.store.bind_managed_worktree(row, target, registration, source=source, restored=True)
 
