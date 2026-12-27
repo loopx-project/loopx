@@ -107,6 +107,14 @@ function independentReplies(
   return true;
 }
 
+function missingWrite(facts: JsonObject, effectId: string, staleWrite = false): boolean {
+  const attempt = jsonObject(facts.writeback_attempt);
+  return (staleWrite || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
+    && isDeepStrictEqual(facts.observed_effects, {
+      writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
+    });
+}
+
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
 ): {lease_key?: string; retry_spend?: true} | null {
@@ -139,6 +147,8 @@ export function recoverableProgress(
   if (replan && (prior._automatic_continuation !== true || request.todo_id !== null
       || request.advancement_choices !== undefined || facts.later !== undefined
       || facts.obligation !== bound.replan_obligation_id || journal.host_result_kind !== "replan_required")) return null;
+  const currentReview = replan && facts.current_obligation === facts.obligation
+    && typeof facts.context === "string" && !!facts.context && facts.context === facts.current_context;
   if (invocation) {
     // Chat binds the invocation. Only Core can authorize continuing at validation without another host call.
     const attempt = prior.client_turn_id.slice("managed.".length);
@@ -152,8 +162,7 @@ export function recoverableProgress(
         || invocation.session_id !== prior.session_id
         || invocation.turn_id !== prior.turn_id || invocation.upstream_turn_id !== prior.upstream_turn_id
         || invocation.upstream_thread_id !== session.upstream_thread_id
-        || facts.current_obligation !== facts.obligation
-        || typeof facts.context !== "string" || !facts.context || facts.context !== facts.current_context
+        || !currentReview
         || journal.status !== "in_progress"
         || journal.result_kind !== journal.host_result_kind || inspection.last_recovery !== null
         || recovery.action !== "continue" || recovery.can_continue !== true || recovery.resume_from !== "validation"
@@ -163,6 +172,19 @@ export function recoverableProgress(
   if (prior.status !== "completed" || failure?.ok !== false || failure.schema_version !== "loopx_turn_execution_v0"
       || failure.mode !== "run_once" || journal.validation_stage !== "task_postcondition"
       || validation?.ok !== true || validation.status !== "passed") return null;
+  const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
+  const original = jsonObject(failure.journal_observation);
+  const observed = original?.scope === "original_turn" && original.status === "observed";
+  const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
+  const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
+  const interruptedWrite = interrupted && preparedWriteback(original);
+  const contended = lockTimeout && interruptedWrite;
+  if (replan && contended) {
+    return currentReview && validation.validator_kind === "callback"
+      && journal.result_kind === journal.host_result_kind && preparedWriteback(inspection)
+      && facts.pending_writeback === true && missingWrite(facts, bound.effect_id)
+      ? {retry_spend: true} : null;
+  }
   if (replan) {
     const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
     const source = jsonObject(receipt?.lineage);
@@ -178,13 +200,6 @@ export function recoverableProgress(
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
-  const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
-  const original = jsonObject(failure.journal_observation);
-  const observed = original?.scope === "original_turn" && original.status === "observed";
-  const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
-  const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
-  const interruptedWrite = interrupted && preparedWriteback(original);
-  const contended = lockTimeout && interruptedWrite;
   const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
   // The host succeeded. Match the failed phase in both observations before
@@ -258,16 +273,7 @@ export function recoverableProgress(
     // provider reply. Only the journal may resolve the prepared effect again.
     return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
-  if (contended || repair || staleWrite || displaced) {
-    // An interrupted write needs both
-    // the original prepared effect and an explicit absence from Quota.
-    const attempt = jsonObject(facts.writeback_attempt);
-    if ((!staleWrite && (attempt?.status !== "prepared"
-        || attempt.effect_ref !== bound.effect_id + "#durable_writeback"))
-        || !isDeepStrictEqual(facts.observed_effects, {
-          writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
-        })) return null;
-  }
+  if ((contended || repair || staleWrite || displaced) && !missingWrite(facts, bound.effect_id, staleWrite)) return null;
   if (!(staleWrite || (leaseFailure || contended) && preparedWriteback(inspection))
       || !todo || todo.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"

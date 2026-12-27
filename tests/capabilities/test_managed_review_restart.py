@@ -1,4 +1,4 @@
-"""Recover one automatic review after the reply is durable but validation has not begun."""
+"""Recover one automatic review from the last durable phase."""
 import json
 
 import pytest
@@ -15,8 +15,7 @@ from test_managed_replan_refresh import _decision, _due_review, cli, steward as 
 steward = steward_fixture
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_restart_finishes_original_review_only_with_matching_invocation(steward, tmp_path, monkeypatch, provider):
+def _automatic_review(steward, tmp_path, monkeypatch, provider):
     store, runtime, *_ = steward
     service, sid, owner, _ = _due_review(steward, tmp_path, monkeypatch, provider)
     agent, goal = owner["agent_id"], owner["goal_id"]
@@ -33,6 +32,62 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
         data = prompt.split("Steward governance replan context (data):\n", 1)[1]
         return {"message": json.dumps(_decision(json.JSONDecoder().raw_decode(data)[0]))}
 
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
+    return service, sid, actor, calls
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_contended_review_finishes_original_write_once(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_progress as progress
+    from loopx.cli_commands import turn_run_once
+    from loopx.file_lock import exclusive_file_lock
+    from test_native_steward_private import finish
+
+    store, runtime, *_ = steward
+    service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
+    root, goal = runtime.coordination_runtime_root, actor["goal_id"]
+    index = root / "goals" / goal / "runs" / "index.jsonl"
+    refresh = turn_run_once.refresh_turn_candidate
+
+    def contend(result, **kwargs):
+        if kwargs["dry_run"]:
+            return refresh(result, **kwargs)
+        with exclusive_file_lock(index, operation="peer"), exclusive_file_lock(index, operation="write", timeout_seconds=0):
+            pytest.fail("concurrent writer admitted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    failure = turn["response"]["native_loopx"]
+    assert failure["error_code"] == "lock_acquire_timeout"
+    path = turn_journal_path(root, goal_id=goal, turn_key=failure["resume_turn_key"])
+    original = load_turn_journal(path)
+    assert original["task_validation"]["ok"] and original["status"] == "in_progress"
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    packet = guard["replan_action_packet"]
+    facts = progress._settlement_facts(service, turn, failure, root, review=packet)
+    for change in ({"current_context": "stale"}, {"current_obligation": "different"}, {"pending_writeback": False},
+                   {"writeback_attempt": {**facts["writeback_attempt"], "effect_ref": "other"}},
+                   {"observed_effects": {**facts["observed_effects"], "recorded": True}},
+                   {"observed_effects": {}}, {"later": []}):
+        assert not service.admit(turn["loopx_request"], progress_settlement={**facts, **change})["resume_progress"]
+    assert continuation.advance_idle_session(service, actor) is None
+    saved = load_turn_journal(path)
+    assert saved["status"] == "committed" and saved["scheduler"]["completed"]
+    assert saved["host_result"] == original["host_result"] and saved["host_attempt_count"] == 1
+    assert not settle_interrupted_review(service, actor, packet, restarted=False)
+    assert calls == ["readOnly"]
+    identity = original["plan"]["transaction"]["settlement_plan"]["identity"]
+    rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == identity]
+    assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_restart_finishes_original_review_only_with_matching_invocation(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
+    agent, goal = actor["agent_id"], actor["goal_id"]
+
     def interrupt(*args, **kwargs):
         raise RuntimeError("Worker exited before validation")
 
@@ -45,7 +100,6 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
             raise RuntimeError("Worker stopped")
         return append(session, tid, kind=kind, **kwargs)
 
-    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
     with monkeypatch.context() as patch:
         patch.setattr(executor, "_task_validation_stage", interrupt)
         patch.setattr(store, "append_event", simulate_restart)
