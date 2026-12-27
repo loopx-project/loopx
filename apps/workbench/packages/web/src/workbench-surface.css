@@ -5096,6 +5096,8 @@
 .bound-goal-body .join-agents span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bound-goal-body .join-agents button:hover, .bound-goal-body .join-agents [aria-pressed=true] { background: var(--hover); border-color: var(--muted); }
 .bound-goal-body .join-agents small { color: var(--muted); }
+.bound-goal-body .join-agents button:disabled { opacity: 0.55; cursor: not-allowed; }
+.bound-goal-body .join-agents button:disabled small { color: var(--muted); }
 .bound-goal-body [role=alert] { overflow-wrap: anywhere; }
 .bound-goal-body::after { content: ''; margin-bottom: auto; }
 @media (max-width: 700px) {

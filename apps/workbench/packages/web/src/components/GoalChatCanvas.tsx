@@ -28,10 +28,17 @@ export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities,
   const titleId = useId();
   const { goalId, registeredAgents } = goal;
   const eligible = new Map(capabilities.filter(cap => cap.available).map(cap => [cap.agent, cap.goalAgentId]));
+  // An explicit non-empty roster gates choices; an empty/missing roster from an
+  // older Core stays permissive so the server remains the authority and the
+  // post-join notice still explains a rejection.
+  const rosterKnown = Array.isArray(registeredAgents) && registeredAgents.length > 0;
+  const isRegistered = (item: AgentInfo) => !rosterKnown
+    || registeredAgents.includes(eligible.get(item.id) ?? '');
   const offered = offeredAgents(agents, agent => eligible.has(agent.id));
+  const selectable = offered.filter(isRegistered);
   // Only an initial suggestion may fall back. Never reroute a retry to a different agent.
-  const [choice, setChoice] = useState(() => (offered.find(item => item.id === recent?.agent) ?? offered[0])?.id);
-  const agent = offered.find(item => item.id === choice);
+  const [choice, setChoice] = useState(() => (selectable.find(item => item.id === recent?.agent) ?? selectable[0])?.id);
+  const agent = selectable.find(item => item.id === choice);
   const [selection, setSelection] = useState<MemberDefault>({ model: null, effort: null });
   const [access, setAccess] = useState<GoalPermission>();
   const { busy, receipt, open } = useGoalJoin(api, token, goalId, !!directoryError);
@@ -94,7 +101,10 @@ export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities,
       <legend>{t('loopx.newChat.agentLabel')}</legend>
       {offered.map(item => {
         const id = eligible.get(item.id);
-        return <button key={item.id} type="button" aria-pressed={item.id === agent?.id} onClick={() => {
+        const registered = !rosterKnown || registeredAgents.includes(id ?? '');
+        return <button key={item.id} type="button" aria-pressed={item.id === agent?.id}
+          disabled={!registered} title={registered ? undefined : t('loopx.newChat.notRegistered')}
+          onClick={() => {
           if (item.id === choice) return;
           setChoice(item.id);
           setSelection({ model: null, effort: null });
@@ -102,11 +112,13 @@ export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities,
           setError('');
         }}>
           {item.icon && <AgentMark path={item.icon} size={15} />}<span>{item.label}</span>
-          {id && registeredAgents?.includes(id) && <small>{t('loopx.newChat.registered')}</small>}
+          {rosterKnown && <small>{registered ? t('loopx.newChat.registered') : t('loopx.newChat.notRegisteredShort')}</small>}
           {item.id === agent?.id && <IconCheck size={14} />}
         </button>;
       })}
-      {!agent && <p role="alert">{t(offered.length ? 'loopx.newChat.agentChanged' : 'loopx.newChat.noAgent')}</p>}
+      {!agent && <p role="alert">{selectable.length
+        ? t('loopx.newChat.agentChanged')
+        : t(rosterKnown ? 'loopx.newChat.noRegisteredAgent' : 'loopx.newChat.noAgent')}</p>}
     </fieldset>}
     {!receipt && agent && !directoryError && <>
       {options.pending && <span role="status">{t('common.loading')}</span>}

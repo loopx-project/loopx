@@ -69,6 +69,9 @@ export function coreBindingNoticeMessage(binding: JoinCoreBindingResult | null |
 
 export function canRetryCoreBinding(binding: JoinCoreBindingResult | null | undefined): boolean {
   if (!binding || binding.status === 'recorded') return false;
+  // Replaying the same bind cannot succeed until the Goal roster changes; the
+  // user must register the agent first, so do not offer a dead retry.
+  if (binding.status === 'agent_not_registered' || binding.reason === 'agent_not_registered') return false;
   return binding.reason !== 'thread_agent_binding_conflict';
 }
 
