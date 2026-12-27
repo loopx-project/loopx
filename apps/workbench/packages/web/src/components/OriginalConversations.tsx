@@ -667,6 +667,7 @@ function AgentConversations({
   selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [sendLocked, setSendLocked] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
   useEffect(() => {
     if (!receipt) return;
@@ -726,7 +727,7 @@ function AgentConversations({
   );
   const actionControllerRef = useRef<AbortController | null>(null);
   const actionGenRef = useRef(0);
-  const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
+  const controlBusy = handoffPending || Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
   // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
   const suspendObservation = handoffPending || (controlBusy && !!(initial || control?.canPrepare || control?.continuation));
   // Core admits a new enrollment only when idle. Pausing does not interrupt a live turn.
@@ -1722,7 +1723,7 @@ function AgentConversations({
   const executorHandoff = useManagedExecutorHandoff({
     source: !activeTurn && active && token && currentRoute ? currentRoute : null,
     token: token ?? '',
-    blocked: controlBusy || refreshError,
+    blocked: sendLocked || controlBusy || refreshError,
     onPending: setHandoffPending,
     continuation: <>
       <span>{t(control?.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
@@ -1896,9 +1897,16 @@ function AgentConversations({
     superviseAbortRef.current = null;
   }, [selected?.sessionId]);
 
+  // A mixed task plan may await earlier edits before calling its captured sender.
+  const superviseTarget = currentRoute ?? selected;
+  const superviseEnabled = canReply && !handoffPending && canSendManagedInstruction(superviseTarget);
+  const liveSupervise = useRef<OriginalConversation | null>(null);
+  liveSupervise.current = superviseEnabled ? superviseTarget : null;
   async function handleAutoSuperviseInstruction(text: string): Promise<void> {
-    const target = currentRoute ?? selected;
-    if (!target || !canReply || !canSendManagedInstruction(target)) {
+    const target = liveSupervise.current;
+    if (!target || target.sessionId !== superviseTarget?.sessionId || target.instance !== superviseTarget.instance
+        || target.executorId !== superviseTarget.executorId || target.requiredMode !== superviseTarget.requiredMode
+        || selectedRef.current?.sessionId !== target.sessionId) {
       throw new Error(t('loopx.original.sendError'));
     }
     const sessionId = target.sessionId;
@@ -1953,7 +1961,7 @@ function AgentConversations({
         token={token}
         hostId={getLoopxHostId()}
         attentionOpenCount={goalTodoCount}
-        canReply={Boolean(canReply && canSendManagedInstruction(currentRoute ?? selected))}
+        canReply={superviseEnabled}
         writable={Boolean(canManage && !goalStopped)}
         activeTurn={Boolean(activeTurn)}
         queuedCount={queue.count}
@@ -1980,7 +1988,7 @@ function AgentConversations({
         steering={view.steering}
         modelHandoff={canManage && active && token && currentRoute?.executorId ? {
           running: Boolean(activeTurn),
-          blocked: controlBusy || refreshError,
+          blocked: sendLocked || controlBusy || refreshError,
           onPending: setHandoffPending,
           onConflict: () => manualRefreshRef.current?.(),
           onRead: row => {
@@ -1992,10 +2000,12 @@ function AgentConversations({
             select(row);
           },
         } : undefined}
+        handoffPending={handoffPending}
+        onSendLocked={setSendLocked}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}
-            blocked={controlBusy || refreshError || handoffPending}
+            blocked={sendLocked || controlBusy || refreshError}
             onRead={row => {
               // Mark this route retained so the polling effect keeps the mounted composer
               // (unsent draft, images and selection notes) instead of reloading to a blank canvas.

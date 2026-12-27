@@ -4125,6 +4125,7 @@ export const zh = {
   'loopx.original.dialLoadFailed': '无法读取模型列表。',
   'loopx.original.dialSaveFailed': '模型设置未保存，请重试。',
   'loopx.original.dialConflict': '会话状态或执行器已变更，请刷新后重试。',
+  'loopx.original.receiptTimeout': '还没收到发送回执。重试会核对同一条消息，不会重复发送。',
   'loopx.original.sendError': '消息未能完成，请核对会话后重试。',
   'loopx.original.task': '受管待办',
   'loopx.original.chooseTask': '选择待办',

@@ -322,3 +322,98 @@ test('retrying resends the exact frozen attempt.message under the same operation
     'the exact frozen attempt.message is resent, not a recomputed/empty draft');
   assert.equal(onTurnStarted.mock.calls.length, 1);
 });
+
+test('pending permission keeps the draft editable but prevents sending under the old mode', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const composer = (handoffPending: boolean) => React.createElement(OriginalConversationComposer, {
+    target, handoffPending, onHistory() {},
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(composer(true)); });
+  ctx.after(() => act(() => ui.unmount()));
+  const input = () => ui.root.findByType('textarea');
+  const send = () => ui.root.findByProps({ 'data-original-composer-submit': 'true' });
+  assert.equal(input().props.disabled, false);
+  await act(async () => { input().props.onChange({ target: { value: 'Keep this draft' } }); });
+  assert.equal(send().props.disabled, true);
+  await act(async () => { ui.update(composer(false)); });
+  assert.equal(input().props.value, 'Keep this draft');
+  assert.equal(send().props.disabled, false);
+});
+
+test('lost acceptance receipt releases the composer and retries one frozen operation', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout;
+  let timed = false;
+  ctx.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    if (timed || ms !== 30_000) return timeout(ms);
+    timed = true;
+    return deadline.signal;
+  });
+  const posts: Record<string, string>[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({ ok: true, adapters: [] });
+    const body = JSON.parse(String(init.body));
+    posts.push(body);
+    if (posts.length === 1) return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+    return Response.json({ ok: true, session_id: retryTarget.sessionId, created: false,
+      client_turn_id: 'managed.input.' + body.operation_id, turn_id: 'original', status: 'running' });
+  });
+  const onTurnStarted = ctx.mock.fn();
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: retryTarget, onHistory() {}, onTurnStarted,
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  const send = () => act(async () => {
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await flushTicks(5);
+  });
+  await act(async () => { ui.root.findByType('textarea').props.onChange({ target: { value: 'Hello' } }); });
+  await send();
+  assert.equal(posts.length, 1);
+  await act(async () => { deadline.abort(); await flushTicks(5); });
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.receiptTimeout')));
+  assert.equal(ui.root.findByProps({ 'data-original-composer-submit': 'true' }).props.disabled, false);
+  assert.equal(onTurnStarted.mock.calls.length, 0);
+  await send();
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.ok(posts[0]!.operation_id);
+  assert.equal(onTurnStarted.mock.calls.length, 1);
+  assert.equal(sessionStorage.getItem(retryStorageKey), null);
+});
+
+test('a binding change releases the old pending request without reissuing its draft', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const locks: boolean[] = [];
+  const onSendLocked = (locked: boolean) => locks.push(locked);
+  let signal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({ ok: true, adapters: [] });
+    signal = init.signal!;
+    return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+  });
+  const render = (requiredMode: 'workspace_write' | 'unrestricted_explicit') =>
+    React.createElement(OriginalConversationComposer, {
+      target: { ...retryTarget, requiredMode }, onHistory() {}, onSendLocked,
+    });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render('workspace_write')); });
+  ctx.after(() => act(() => ui.unmount()));
+  await act(async () => { ui.root.findByType('textarea').props.onChange({ target: { value: 'Pending' } }); });
+  await act(async () => { ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await flushTicks(); });
+  assert.equal(locks.at(-1), true);
+  await act(async () => { ui.update(render('unrestricted_explicit')); await flushTicks(); });
+  assert.equal(signal?.aborted, true);
+  assert.equal(locks.at(-1), false);
+  assert.equal(ui.root.findByType('textarea').props.value, '');
+  assert.equal(ui.root.findByType('textarea').props.disabled, false);
+  assert.equal(JSON.parse(sessionStorage.getItem(retryStorageKey)!).message, 'Pending');
+});
