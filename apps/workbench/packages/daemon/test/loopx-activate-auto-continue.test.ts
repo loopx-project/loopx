@@ -399,6 +399,34 @@ test('activateManagedLaunch upgrades a codex workbench Goal conversation and def
   assert.deepEqual(inlineChanges, ['goal-1']);
 });
 
+test('an empty unconfirmed managedLaunch marker recovers by starting the receiver again', async () => {
+  coreState = defaultCoreState();
+  const { service } = makeHarness({
+    threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }],
+  });
+  service.bindings.set('t1', workbenchBinding({ managedLaunch: {} }));
+
+  const res = await service.activateManagedLaunch('t1', {}, true);
+  assert.equal(res.delivery, undefined);
+  assert.equal(res.sessionId, SESSION_ID);
+  assert.deepEqual(service.bindings.get('t1')?.managedLaunch, { sessionId: SESSION_ID, confirmed: true });
+});
+
+test('an unconfirmed marker claims an existing Core receiver without opening a second one', async () => {
+  coreState = defaultCoreState();
+  coreState.existingSessions = true;
+  const { service } = makeHarness({
+    threads: [{ id: 't1', agent: 'codex', cwd: workspace, status: 'idle' }],
+  });
+  service.bindings.set('t1', workbenchBinding({ managedLaunch: {} }));
+
+  const res = await service.activateManagedLaunch('t1', {}, true);
+  assert.equal(coreState.opens, 0, 'must not create a competing receiver');
+  assert.equal(res.sessionId, SESSION_ID);
+  assert.equal(res.delivery, 'uncertain', 'the unactivated receiver is reported as uncertain');
+  assert.equal(service.bindings.get('t1')?.managedLaunch?.sessionId, SESSION_ID);
+});
+
 test('activateManagedLaunch falls back when stale thread model is omitted, but rejects invalid explicit model', async () => {
   coreState = defaultCoreState();
   const { service } = makeHarness({

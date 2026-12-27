@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { changedFiles, mentionedFiles, pathsIn, checkMissingFiles, type DiffEvent, type ThreadOutputs } from '../src/outputs.js';
+import { AttachmentStore } from '../src/attachments.js';
 import { diffStats } from '../src/history-diff.js';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.js';
@@ -63,13 +64,166 @@ test('diff references retain the latest 20 and count omitted calls, not repeated
 test('answers yield pictures by any mention and files only when handed over', () => {
   assert.deepEqual(pathsIn('see [a](<my file.md>), `/w/b.ts:12` and https://x.io/c.png').map(p => p.path), ['my file.md', '/w/b.ts']);
   assert.deepEqual(pathsIn('`/tmp/中文 图 (1).png` and /tmp/README; <file:///tmp/my%20report.md#L2> [remote](file://host/a.png)').map(p => p.path), ['/tmp/中文 图 (1).png', '/tmp/my report.md', '/tmp/README']);
+  const attachments = new AttachmentStore('/d');
   const { images, files } = mentionedFiles([
     { turnId: 't1', seq: 7, ts: '1', text: '![shot](shot.png) and [report](/w/out/report.html) and src/talk.ts in passing' },
     { turnId: 't2', seq: 8, ts: '2', text: 'saved /tmp/chart.svg, wrote `/w/data.csv`; your picture /d/attachments/0b6c1c1e-6a8e-4b8b-9c1d-111111111111/0b6c1c1e-6a8e-4b8b-9c1d-222222222222.png' },
     { turnId: 't3', seq: 9, ts: '3', text: 'again: [report](file:///w/out/report.html#L3)' },
-  ], '/w');
+  ], '/w', [], { inputs: attachments.outputInputs('0b6c1c1e-6a8e-4b8b-9c1d-111111111111') });
   assert.deepEqual(images.map(i => i.path), ['/tmp/chart.svg', '/w/shot.png']);
   assert.deepEqual(files.map(f => [f.path, f.turnId]), [['/w/out/report.html', 't3'], ['/w/data.csv', 't2']]);
+});
+
+test('only the stored original is an input, not a workspace copy or a neighboring artifact', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-output-inputs-'));
+  const thread = '0b6c1c1e-6a8e-4b8b-9c1d-111111111111';
+  const fork = '0b6c1c1e-6a8e-4b8b-9c1d-222222222222';
+  const oldHome = process.env.HOME;
+  process.env.HOME = dir;
+  const storage = join(dir, 'My Workbench');
+  const alias = join(dir, 'data-alias');
+  mkdirSync(storage);
+  symlinkSync(storage, alias, 'dir');
+  const attachments = new AttachmentStore(alias);
+  try {
+    const file = await attachments.saveFile(thread, (async function* () { yield Buffer.from('uploaded'); })(), 'brief notes.txt');
+    const original = attachments.find(thread, file.id)!.path;
+    const stored = join(alias, 'attachments', thread);
+    const workspace = join(dir, 'project');
+    const receipt = await attachments.saveFile(thread, (async function* () { yield Buffer.from('brief'); })(), 'brief.txt');
+    const neighbor = join(stored, receipt.id, 'brief.txt,final.txt');
+    const keep = [
+      neighbor,
+      join(workspace, 'brief notes.txt'),
+      join(workspace, 'attachments', thread, file.id + '.png'),
+      join(dir, 'attachments-copy', thread, file.id, file.name),
+      join(stored, file.id, 'brief'),
+      join(stored, file.id, 'summary.md'),
+      join(stored, file.id, 'extra', file.name),
+    ];
+    for (const path of keep) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, 'output'); }
+    const text = [
+      attachments.videoNote(thread, [file]),
+      `I read ${original}，then ${realpathSync(original)} before producing the result.`,
+      `Read ${original.replace(dir, '~')}, then ${original}:12:8 and ${original}#L2-L5. Result: ${neighbor}`,
+      [original, ...keep.filter(path => path !== neighbor)].map(path => `[file](<${path}>)`).join(' '),
+    ].join('\n');
+    const sources = changedFiles([{
+      turnId: '1', seq: 1, ts: '1', data: { id: 'tool', files: [summary(original, null, 'uploaded')] },
+    }], workspace);
+    attachments.copyThread(thread, fork);
+    attachments.removeThread(thread);
+    const { images, files } = mentionedFiles([{ turnId: '1', seq: 2, ts: '2', text }], workspace, sources.files, {
+      inputs: attachments.outputInputs(fork),
+    });
+    assert.deepEqual([...images, ...files].map(item => item.path).sort(), [...keep].sort());
+    assert.equal(sources.total, 1, 'the tool change ledger is not an output-file filter');
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prose delimiters finish original uploads without splitting actual neighboring names', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-output-punctuation-'));
+  const thread = '0b6c1c1e-6a8e-4b8b-9c1d-111111111111';
+  const attachments = new AttachmentStore(dir);
+  try {
+    const put = async (name: string) => {
+      const file = await attachments.saveFile(thread, (async function* () { yield Buffer.from('input'); })(), name);
+      return attachments.find(thread, file.id)!.path;
+    };
+    const short = await put('brief.txt');
+    const spaced = await put('客户 notes.txt');
+    const percent = await put('客户 50% notes.txt');
+    const report = join(dir, 'summary.md');
+    const neighbors = [short + ',final.txt', short + ':foo', short + '.bak', short + '：输出.txt', short + '、最终.txt', short + '）版本.txt', short + '（副本）.txt'];
+    for (const path of [report, ...neighbors]) writeFileSync(path, 'output');
+    const paths = (text: string) => mentionedFiles([{ turnId: '1', seq: 1, ts: '1', text }], dir, [], {
+      inputs: attachments.outputInputs(thread),
+    }).files.map(f => f.path);
+    for (const path of [short, spaced]) {
+      for (const text of [
+        `Read ${path}: details.`, `Read ${path}：说明`, `（${path}）`, `原件、${path}、已读`,
+        `Read ${path}… 已读`, `Read ${path}…继续`, `Read ${path}…，已读`, `Read ${path}...`, `Read ${path}... done`,
+        `Read ${path}:12:8。`, `Read ${path}#L2-L5。`, `Read ${path}（原件）`,
+        `Read ${path}(source)`, `Read ${path}#L2-L5（行号）`, `[ref: ${path}]`,
+      ]) assert.deepEqual(paths(text), [], text);
+      assert.deepEqual(paths(`已读（${path}）输出、${report}。`), [report]);
+      assert.deepEqual(paths(`原件、${path}、${report}。`), [report]);
+      assert.deepEqual(paths(`已交付 ${report}、${path}（原件）。`), [report]);
+      assert.deepEqual(paths(`Read file://${encodeURI(path)}：说明`), []);
+      assert.deepEqual(paths(`原件、file://${encodeURI(path)}、${report}。`), [report]);
+    }
+    const chart = join(dir, 'chart.png');
+    writeFileSync(chart, 'output');
+    const imageAnswer = { turnId: '1', seq: 1, ts: '1', text: `已读（${short}）输出、chart.png。` };
+    assert.deepEqual(mentionedFiles([imageAnswer], dir, [], { inputs: attachments.outputInputs(thread) }).images.map(i => i.path), [chart]);
+    const encodedNeighbor = short + '：final copy.txt';
+    writeFileSync(encodedNeighbor, 'output');
+    assert.deepEqual(paths(`Return file://${short}：final%20copy.txt`), [encodedNeighbor]);
+    for (const description of ['：压缩率50%', '（占比%ZZ）', ':12:8（无效%FF）']) {
+      assert.deepEqual(paths(`Read file://${encodeURI(percent)}${description} [out](<${report}>)`), [report]);
+    }
+    for (const path of neighbors) assert.deepEqual(paths(`Return ${path}`), [path]);
+    assert.deepEqual(paths(`Return [neighbor](<${short}、最终.txt>)`), [short + '、最终.txt']);
+    assert.deepEqual(paths(`Return file://${encodeURI(short + '、最终.txt')}`), [short + '、最终.txt']);
+    await t.test('a file symlink with a punctuation suffix is still an output', t => {
+      const link = short + '：copy';
+      try { symlinkSync(report, link, 'file'); } catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+        return t.skip('creating file symlinks requires Windows Developer Mode or the symlink privilege');
+      }
+      assert.deepEqual(paths(`Return ${link}`), [link]);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('ordinary Chinese prose has no new file or image boundaries, with or without an input reader', () => {
+  const inputs = new AttachmentStore('/data').outputInputs('0b6c1c1e-6a8e-4b8b-9c1d-111111111111');
+  const prose = '桌面（1280px）/手机（390px），（是）/否，（含税）/月，（成功）/失败。待定…/确认中，选项、/取消。';
+  for (const reader of [undefined, inputs]) {
+    for (const text of [prose, '普通）图.png，待定…图.png，选项、图.png。']) {
+      const answer = { turnId: 't', seq: 1, ts: 'now', text: text + ' [report](/w/prose-summary.md)' };
+      const outputs = mentionedFiles([answer], '/w', [], { inputs: reader });
+      assert.deepEqual(outputs.images, []);
+      assert.deepEqual(outputs.files.map(f => f.path), [resolve('/w/prose-summary.md')]);
+    }
+    // Malformed, unrelated file URLs keep their old literal spelling.
+    assert.deepEqual(pathsIn('file:///w/x%20y%', reader), [{ path: '/w/x%20y%', linked: false }]);
+  }
+});
+
+test('canonical upload roots retain home-relative and symlink-home spellings', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-output-home-'));
+  const thread = '0b6c1c1e-6a8e-4b8b-9c1d-111111111111';
+  const oldHome = process.env.HOME;
+  const physical = join(dir, 'physical-home');
+  const alias = join(dir, 'alias-home');
+  mkdirSync(physical);
+  symlinkSync(physical, alias, 'dir');
+  process.env.HOME = alias;
+  try {
+    const attachments = new AttachmentStore(join(physical, 'workbench'));
+    const file = await attachments.saveFile(thread, (async function* () { yield Buffer.from('input'); })(), 'brief notes.txt');
+    const original = attachments.find(thread, file.id)!.path;
+    const homeSpelling = join(alias, original.slice(physical.length + 1));
+    const abbreviated = homeSpelling.replace(alias, '~');
+    const report = join(dir, 'summary.md');
+    const neighbor = original + '.bak';
+    const unrelated = join(dir, 'alias-home-other', original.slice(physical.length + 1));
+    for (const path of [report, neighbor, unrelated]) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, 'output'); }
+    const answers = [{
+      turnId: '1', seq: 1, ts: '1',
+      text: `Read ${abbreviated}，${homeSpelling} and ${original}. Recheck [input](<${homeSpelling}>) and [input](<${abbreviated}>). Return [summary](<${report}>) [neighbor](<${neighbor}>) [other](<${unrelated}>).`,
+    }];
+    const { images, files } = mentionedFiles(answers, dir, [], { inputs: attachments.outputInputs(thread) });
+    assert.deepEqual(images, []);
+    assert.deepEqual(files.map(f => f.path).sort(), [report, neighbor, unrelated].sort());
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('closing markup tags are not file references; explicit paths remain supported', () => {
@@ -228,7 +382,7 @@ test('relative paths and cwd symlink spellings name the same file', () => {
   assert.equal(changes.total, 1);
   assert.equal(changes.files[0].path, '/real/work/out/a.md');
   assert.equal(changes.files[0].turns, 2);
-  const outputs = mentionedFiles([{ turnId: 't3', seq: 4, ts: '4', text: '[a](/alias/out/a.md) [a](out/a.md) [sibling](../b.md) [other](/alias-other/c.md)' }], '/alias', changes.files, '/real/work');
+  const outputs = mentionedFiles([{ turnId: 't3', seq: 4, ts: '4', text: '[a](/alias/out/a.md) [a](out/a.md) [sibling](../b.md) [other](/alias-other/c.md)' }], '/alias', changes.files, { cwdReal: '/real/work' });
   assert.deepEqual(outputs.files.map(f => f.path), ['/alias-other/c.md', '/real/b.md', '/real/work/out/a.md']);
 });
 

@@ -2,6 +2,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {newDelegationReview, onlyPeriodic} from "../work_items/replan_semantics.ts";
+import {hostFailureRetryCheck, normalizeHostFailure} from "../turn_driver/host_failure.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {boundVisionBaselineAdmission} from "./vision_baseline_admission.ts";
 
@@ -182,11 +183,43 @@ export function quotaCooldownSeconds(result: JsonObject | null | undefined, quot
   );
 }
 
+/** Duration only. A failed work wake cannot grant admission or retry authority. */
+export function quotaCooldownRequest(params: JsonObject): number | null {
+  if (!Object.hasOwn(params, "turn"))
+    return quotaCooldownSeconds(params, typeof params.quota_attempt === "number" ? params.quota_attempt : 1);
+  const turn = jsonObject(params.turn);
+  if (turn?.status !== "failed" || turn.result_kind !== "host_failure") return null;
+  const failure = normalizeHostFailure(turn.host_failure);
+  if (isQuotaExhaustedHostFailure(turn)) return quotaCooldownSeconds(turn, Number(failure.attempt));
+  return hostFailureRetryCheck(failure, true)?.outcome === "passed"
+    ? Number((failure.retry as JsonObject).backoff_seconds) : null;
+}
+
+function waitRecheckSeconds(attempt: number): number {
+  return 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
+}
+
+/** A stopped task can yield to planning or request a fresh check. Neither
+ * grants execution. Only malformed replies exhaust automatic retries. */
+export function taskStopWindow(kind: unknown, proof: JsonObject, incomplete: number, waits: number): JsonObject | undefined {
+  if (kind === "user_action_required") return {review_if_idle: true};
+  if (proof.delivered_live_steer === true || (!incomplete && waits < 2)) return;
+  if (incomplete === 1) return {recheck: true};
+  const now = proof.observed_at_ms;
+  if (incomplete > 4 || typeof now !== "number" || !Number.isSafeInteger(now)
+      || typeof proof.stop !== "string" || !proof.stop.includes("T")) return {};
+  const seconds = incomplete ? 300 * 2 ** (incomplete - 2) : waitRecheckSeconds(waits);
+  const due = Date.parse(proof.stop) + seconds * 1000;
+  if (!Number.isSafeInteger(due)) return {};
+  if (now >= due) return {recheck: true};
+  return {next_eligible_at_ms: due, ...(!incomplete && {review_if_idle: true})};
+}
+
 /** Narrow an already admitted Quota decision using a qualified prior attempt.
  * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
   obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
-  priorDelegation?: unknown; pendingDelegation?: unknown;
+  priorDelegation?: unknown; pendingDelegation?: unknown; retryAfterSeconds?: number;
 } | null, minDelaySeconds = 0): JsonObject {
   if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
       || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
@@ -204,14 +237,16 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
     // The periodic review can itself hold every nominally runnable Todo.
     // Its Goal digest excludes receiver-local requests. Compare the same
     // scoped inbox projection from both grants, without minting a new obligation.
-    if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) return {};
-    // Honor the fresh grant once. Further failures on the obligation still
-    // back off, even if its context keeps changing on each attempt.
-    if (attempt === 1) return {recheck_after_seconds: 0};
+    if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) {
+      if (rejected.retryAfterSeconds === undefined) return {};
+      minDelaySeconds = rejected.retryAfterSeconds;
+    } else if (attempt === 1) {
+      // Honor fresh evidence once. Subsequent reviews still back off.
+      return {recheck_after_seconds: 0};
+    }
   }
-  const baseDelay = 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
   const boundedMin = Number.isInteger(minDelaySeconds) && minDelaySeconds > 0 ? minDelaySeconds : 0;
-  return {recheck_after_seconds: Math.max(boundedMin, baseDelay)};
+  return {recheck_after_seconds: Math.max(boundedMin, waitRecheckSeconds(attempt))};
 }
 
 // A periodic replan can share a Turn with a chosen Todo. The replan still needs

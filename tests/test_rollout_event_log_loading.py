@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -99,7 +101,7 @@ def test_recent_rollout_read_does_not_scan_unneeded_history(
                 "index": index, "summary": "retained history " * 32}
                for index in range(3000)]
     log.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
-    original_open = Path.open
+    original_open = rollout_event_log._open_rollout_log
     observed = {"bytes": 0}
 
     class CountedRead:
@@ -129,16 +131,15 @@ def test_recent_rollout_read_does_not_scan_unneeded_history(
         handle = original_open(path, mode, *args, **kwargs)
         return CountedRead(handle) if path == log and mode == "rb" else handle
 
-    monkeypatch.setattr(Path, "open", counted_open)
+    monkeypatch.setattr(rollout_event_log, "_open_rollout_log", counted_open)
 
     assert load_rollout_events(log, limit=3) == records[-3:]
-    assert observed["bytes"] < log.stat().st_size // 4
+    assert 0 < observed["bytes"] < log.stat().st_size // 4
 
 
-@pytest.mark.parametrize("limit", [1, 2, 7, 100])
 @pytest.mark.parametrize("final_newline", [False, True])
 def test_recent_rollout_read_counts_valid_records_and_preserves_complete_rows(
-    tmp_path: Path, limit: int, final_newline: bool,
+    tmp_path: Path, final_newline: bool,
 ) -> None:
     log = tmp_path / "events.jsonl"
     records = [{"schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
@@ -151,8 +152,9 @@ def test_recent_rollout_read_counts_valid_records_and_preserves_complete_rows(
     contents += b"\n" if final_newline else b""
     log.write_bytes(contents)
 
-    assert load_rollout_events(log, limit=limit) == records[-limit:]
-    assert log.read_bytes() == contents
+    for limit in (*range(1, len(records) + 2), 100):
+        assert load_rollout_events(log, limit=limit) == records[-limit:], limit
+        assert log.read_bytes() == contents
 
 
 @pytest.mark.parametrize("limit", [None, 0, -1])
@@ -184,7 +186,7 @@ def test_recent_rollout_read_preserves_nonseekable_input(
     records = [{"schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
                 "index": index} for index in range(4)]
     contents = "\n".join(json.dumps(row) for row in records).encode()
-    original_open = Path.open
+    original_open = rollout_event_log._open_rollout_log
 
     class NonseekableRead(io.BytesIO):
         def seekable(self):
@@ -196,7 +198,7 @@ def test_recent_rollout_read_preserves_nonseekable_input(
     def opened(path, mode="r", *args, **kwargs):
         return NonseekableRead(contents) if path == log else original_open(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(rollout_event_log, "_open_rollout_log", opened)
     assert load_rollout_events(log, limit=2) == records[-2:]
 
 
@@ -210,13 +212,14 @@ def test_rollout_read_keeps_missing_file_behavior(tmp_path: Path, limit: int | N
     ("[]", "must contain an object"),
     ('{"schema_version":"other"}', "must use loopx_rollout_event_v0"),
 ])
+@pytest.mark.parametrize("run_id", [None, "other-turn"])
 def test_strict_rollout_read_still_reports_the_original_line(
-    tmp_path: Path, row: str, message: str,
+    tmp_path: Path, row: str, message: str, run_id: str | None,
 ) -> None:
     log = tmp_path / "events.jsonl"
     log.write_text("\n" + row + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="rollout event log line 2 " + message):
-        list(iter_rollout_events(log, strict=True))
+        list(iter_rollout_events(log, strict=True, run_id=run_id))
 
 
 def _quota_run_event(*, run_id, recorded_at):
@@ -488,7 +491,7 @@ def test_iter_reverse_rollout_events_by_kind_chunk_skipping_preserves_boundaries
         )
         assert got == expected
 
-    original_open = Path.open
+    original_open = rollout_event_log._open_rollout_log
 
     class NonseekableRead(io.BytesIO):
         def seekable(self):
@@ -497,7 +500,7 @@ def test_iter_reverse_rollout_events_by_kind_chunk_skipping_preserves_boundaries
     def opened(path, mode="r", *args, **kwargs):
         return NonseekableRead(payload) if path == log_path else original_open(path, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(rollout_event_log, "_open_rollout_log", opened)
     assert (
         list(
             rollout_event_log.iter_reverse_rollout_events_by_kind(
@@ -606,3 +609,73 @@ def test_iter_reverse_rollout_events_by_kind_handles_unicode_escape_and_literal_
             )
         )
         assert [event["id"] for event in events] == ["direct-4", "u-escaped-3"]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink", "directory", "fifo"])
+def test_rollout_log_refuses_unsafe_entry(tmp_path: Path, kind: str) -> None:
+    target, log = tmp_path / "target", tmp_path / "log"
+    torn = b'{"event_kind":"pr_review_ack"}\n{"unfinished":'
+    if kind != "dangling":
+        target.write_bytes(torn)
+    if kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("no FIFO support")
+        os.mkfifo(log)
+    elif kind == "directory":
+        log.mkdir()
+    elif kind == "hardlink":
+        os.link(target, log)
+    else:
+        try:
+            log.symlink_to(target)
+        except PermissionError:
+            pytest.skip("cannot create symlinks")
+    event = build_rollout_event(goal_id="goal-a", event_kind="quota_should_run",
+                                run_id="test", summary="reject unsafe log")
+    for operation in (
+        lambda: append_rollout_event(log, event),
+        lambda: append_rollout_event_once(log, event, identity_fields=("run_id",)),
+        lambda: list(iter_rollout_events(log)),
+        lambda: load_rollout_events(log, limit=5),
+        lambda: list(rollout_event_log.iter_reverse_rollout_events_by_kind(log, event_kind="pr_review_ack")),
+    ):
+        with pytest.raises(OSError) as caught:
+            operation()
+        assert caught.value.errno == (errno.ELOOP if log.is_symlink() else errno.EINVAL)
+    if kind == "dangling":
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == torn
+
+
+def test_append_rollout_event_creates_exclusive_durable_file_and_fsyncs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_path = tmp_path / "durable.jsonl"
+    fsynced_inodes: list[tuple[int, int]] = []
+    real_fsync = os.fsync
+
+    def tracked_fsync(fd: int) -> None:
+        fd_stat = os.fstat(fd)
+        fsynced_inodes.append((fd_stat.st_dev, fd_stat.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(rollout_event_log.os, "fsync", tracked_fsync)
+
+    event = build_rollout_event(
+        goal_id="goal-a",
+        event_kind="quota_should_run",
+        run_id="turn-durable-1",
+        summary="durable append check",
+        recorded_at="2026-12-26T00:00:01Z",
+    )
+    append_rollout_event(log_path, event)
+
+    info = os.lstat(log_path)
+    assert (info.st_dev, info.st_ino) in fsynced_inodes
+    assert stat.S_ISREG(info.st_mode)
+    assert info.st_nlink == 1
+    if os.name == "posix":
+        assert stat.S_IMODE(info.st_mode) == 0o600
+    assert load_rollout_events(log_path) == [event]

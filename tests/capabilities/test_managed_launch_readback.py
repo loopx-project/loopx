@@ -383,3 +383,34 @@ def test_only_a_fresh_completed_owner_answer_wakes_continuation():
     assert not should_wake_managed_continuation(answer, recovered=progress)
     assert not should_wake_managed_continuation({
         **answer, "loopx_request": {"work_kind": "report"}, "response": {"native_loopx": progress}})
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_recheck_advances_only_the_enabled_session_and_replays_original_wake(steward, tmp_path, monkeypatch, provider):
+    _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    store, controller, *_ = steward
+    sid = session["session_id"]
+    post = native_post(controller, sid, actor["agent_id"])
+    wake = {"operation_id": "recheck-1", "owner_wake": True}
+    before = capture.read_bytes()
+    assert post(continue_goal=False)[0] == 200
+    assert post(**wake)[0] == 409
+    assert store.load_session(sid)["continue_goal"] is False
+    assert post(continue_goal=True, reply_routes=["route1", "route2"])[0] == 200
+    for invalid in ({"owner_wake": False}, {"owner_wake": 1}, {"todo_id": None}, {"continue_goal": True}):
+        assert post(**(wake | invalid))[0] == 409
+    assert capture.read_bytes() == before
+    controller._steward_monitor_idle_streak = {sid: 3, "other": 1}
+    controller._steward_monitor_next_check = {"session." + sid: 1e12, "session.other": 1e12}
+    status, accepted = post(**wake)
+    assert status == 202 and accepted["created"] is True, accepted
+    assert controller._steward_monitor_idle_streak == {"other": 1}
+    assert controller._steward_monitor_next_check == {"session.other": 1e12}
+    assert store.load_session(sid)["continuation_reply_routes"] == ["route1", "route2"]
+    assert finish(controller, accepted["turn"])["status"] == "completed"
+    assert post(continue_goal=False)[0] == 200
+    status, replay = post(**wake)
+    assert status == 202 and replay["created"] is False
+    assert replay["turn"]["turn_id"] == accepted["turn"]["turn_id"]
+    assert store.load_session(sid)["continue_goal"] is False
+    assert capture.read_bytes()[len(before):].count(b'"turn/start"') == 1

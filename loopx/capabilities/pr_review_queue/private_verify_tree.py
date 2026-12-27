@@ -416,7 +416,7 @@ def run_private_verify_tree_for_review(
     pack_id: str | None = None,
     suite: str | None = None,
     preflight_only: bool = False,
-    timeout_seconds: float = 1200.0,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Execute one mounted private VerifyTree pack in isolation and bind a public-safe receipt."""
     parts = target_exact_head.strip().split("@", 1)
