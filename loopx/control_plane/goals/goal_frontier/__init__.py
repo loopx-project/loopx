@@ -73,20 +73,10 @@ from .fallback_source import (
 )
 from .long_todo_chain import LongTodoChainAckDecision, LongTodoChainObservation, evaluate_long_todo_chain
 from .projection import (
-    AUTONOMOUS_REPLAN_DECISION_SCHEMA_VERSION as AUTONOMOUS_REPLAN_DECISION_SCHEMA_VERSION,
     AUTONOMOUS_REPLAN_REQUIRED_MODE as AUTONOMOUS_REPLAN_REQUIRED_MODE,
-    GOAL_FRONTIER_PROJECTION_SCHEMA_VERSION as GOAL_FRONTIER_PROJECTION_SCHEMA_VERSION,
-    VISION_CONTINUATION_AUDIT_SCHEMA_VERSION as VISION_CONTINUATION_AUDIT_SCHEMA_VERSION,
-    VISION_GAP_JUDGE_SCHEMA_VERSION as VISION_GAP_JUDGE_SCHEMA_VERSION,
     GoalFrontierProjectionContext as GoalFrontierProjectionContext,
     _deferred_successors as _deferred_successors,
     autonomous_replan_is_required as autonomous_replan_is_required,
-    build_autonomous_replan_decision as build_autonomous_replan_decision,
-    build_autonomous_replan_recommendation as build_autonomous_replan_recommendation,
-    build_goal_frontier_projection as build_goal_frontier_projection,
-    build_vision_continuation_audit as build_vision_continuation_audit,
-    build_vision_gap_judge as build_vision_gap_judge,
-    compact_replan_obligation as compact_replan_obligation,
     frontier_user_open_count,
     safe_non_negative_int as safe_non_negative_int,
 )
@@ -95,6 +85,7 @@ from .replan_rules import (
     AUTONOMOUS_REPLAN_OBLIGATION_SCHEMA_VERSION as AUTONOMOUS_REPLAN_OBLIGATION_SCHEMA_VERSION,
     FRONTIER_EXHAUSTED_MONITOR_TRIGGER as FRONTIER_EXHAUSTED_MONITOR_TRIGGER,
     TODO_SUCCESSION_GAP_TRIGGER as TODO_SUCCESSION_GAP_TRIGGER,
+    _evaluate as _evaluate_frontier,
     GoalFrontierReplanFacts,
     build_rule_replan_obligation as build_rule_replan_obligation,
     evaluate_goal_frontier_replan_obligation,
@@ -580,22 +571,17 @@ def build_goal_frontier_projection_from_summaries(
         _frontier_counts if _frontier_counts is not None
         else _frontier_advancement_counts(agent_todo_summary=agent_todo_summary, agent_id=agent_id)
     )
-    selectable = frontier_counts["current_agent_claimed_advancement_count"] + frontier_counts["unclaimed_advancement_count"]
-    monitor_only_lane = bool(
-        _is_monitor_only_lane(work_lane_contract)
-        and agent_counts.get("monitor", 0) > 0 and agent_counts.get("advancement", 0) == 0
-        and (selectable == 0 if agent_id else sum(frontier_counts.values()) == 0)
-    )
-    projection = build_goal_frontier_projection(
-        goal_id=goal_id, agent_id=agent_id, user_counts=user_counts, agent_counts=agent_counts,
-        current_agent_claimed_advancement_count=frontier_counts["current_agent_claimed_advancement_count"],
-        unclaimed_advancement_count=frontier_counts["unclaimed_advancement_count"],
-        other_agent_claimed_advancement_count=frontier_counts["other_agent_claimed_advancement_count"],
-        monitor_only_lane=monitor_only_lane, replan_obligation=replan_obligation,
+    result = _evaluate_frontier(
+        "project_frontier", goal_id=goal_id, agent_id=agent_id,
+        user_counts=user_counts, agent_counts=agent_counts, **frontier_counts,
+        monitor_lane=_is_monitor_only_lane(work_lane_contract), replan_obligation=replan_obligation,
         acceptance_gaps=acceptance_gaps, vision_wait_state=vision_wait_state, fallback_gaps=fallback_gaps,
         deferred_successors=_deferred_successors(agent_todo_summary, agent_id=agent_id),
         todo_backlog_hygiene=todo_backlog_hygiene,
     )
+    projection = result.get("projection")
+    if not isinstance(projection, dict) or not isinstance(projection.get("normalized_progress"), dict):
+        raise RuntimeError("Invalid TypeScript frontier projection")
     source_completeness, terminal_state = derive_goal_terminal_state(
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary, projection=projection,
     )
