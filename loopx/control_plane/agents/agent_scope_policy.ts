@@ -1521,6 +1521,18 @@ function otherAgentOrExhaustedFrontier(context: NoCandidateContext): FrontierDec
       `Keep ${context.agentId} active but quiet until LoopX projects a concrete ` +
       "current-agent or unclaimed advancement todo, or another peer transfers work.";
   }
+  // An acknowledged outcome gap can leave the receiver quiet. The claim
+  // still blocks delivery, but its former holder cannot be the resume signal.
+  const declaration = asDict(asDict(context.summary.goal_acceptance_contract).outcome_requirements);
+  if (otherItems.length && declaration.current_lifetime === true) {
+    const claims = new Map(otherItems.map(item => [item.todo_id, readAgent(item.claimed_by)]));
+    const stranded = dictItems(declaration.outcomes).some(outcome => outcome.owner_agent_id === context.agentId
+      && dictItems(outcome.handoff_claims).some(claim => claim.owner_registration_missing === true
+        && typeof claim.claimed_by === "string" && claims.get(claim.todo_id) === claim.claimed_by));
+    if (stranded) recommendedAction =
+      "A linked Todo is still claimed by an unregistered Agent. Stay quiet until authorized reassignment, " +
+      "restored registration or other in-scope work. An outcome handoff does not transfer a Todo claim.";
+  }
   const claimScope = asDict(context.summary.claim_scope);
   return {
     agent_id: context.agentId,

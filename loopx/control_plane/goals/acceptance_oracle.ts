@@ -115,7 +115,10 @@ export function projectAcceptanceOracle(criterion: JsonObject, result: JsonObjec
  * changes canonical acceptance/completion. Unavailable facts are not success. */
 export function observeAcceptanceOracles(params: JsonObject): JsonObject {
   const contract = canonicalAuthorityObject(params.contract, "acceptance projection");
-  if (!configuredGoalChecks(contract)) return contract;
+  const roster = params.registered_agents;
+  if (!configuredGoalChecks(contract)) return Array.isArray(roster) && contract.outcome_requirements
+    ? {...contract, outcome_requirements: observeOutcomeRequirements(contract.outcome_requirements as JsonObject, contract, [], roster)}
+    : contract;
   requireThat(Array.isArray(contract.criteria) && Array.isArray(params.observations), "oracle observations required");
   const receipt = contract.verification as JsonObject | null;
   const results = receipt?.results as JsonObject[] | undefined;
@@ -137,7 +140,7 @@ export function observeAcceptanceOracles(params: JsonObject): JsonObject {
       (params.observations as JsonObject[]).map(facts => ({criterion_id: facts.criterion_id,
         available: facts.available === true, source_current: facts.source_current === true,
         ...(facts.available === true ? {input_versions: normalizeOracleVersions(facts.input_versions),
-          output_versions: normalizeOracleVersions(facts.output_versions)} : {})})))} : observed;
+          output_versions: normalizeOracleVersions(facts.output_versions)} : {})})), roster)} : observed;
 }
 
 export function planAcceptanceOracle(params: JsonObject): JsonObject {

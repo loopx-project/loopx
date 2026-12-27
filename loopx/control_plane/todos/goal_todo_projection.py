@@ -66,7 +66,7 @@ def summary_items(fields: dict[str, Any], role: str) -> list[dict[str, Any]]:
 
 def observe_todo_acceptance(
     fields: dict[str, Any], canonical: dict[str, Any], *,
-    registry_path: Path | None, goal_id: str,
+    registry_path: Path | None, goal_id: str, source_goal: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from ..goals.acceptance import observe_canonical_goal_acceptance
 
@@ -78,7 +78,7 @@ def observe_todo_acceptance(
         # to this snapshot. Add oracle freshness to that same planning view.
         acceptance = observe_canonical_goal_acceptance(
             {**canonical, "goal_acceptance_contract": summary["goal_acceptance_contract"]},
-            registry_path=registry_path, goal_id=goal_id)
+            registry_path=registry_path, goal_id=goal_id, source_goal=source_goal)
         return {**fields, "agent_todos": preserve_canonical_todo_source(summary,
             {**summary, "goal_acceptance_contract": acceptance})}
     return fields
