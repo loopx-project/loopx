@@ -1191,7 +1191,7 @@ export async function sendManagedInstruction(
   });
   const result: unknown = await response.json();
   if (!response.ok && object(result) && result.error_code === 'runtime_response_ambiguous') {
-    throw new Error(t('loopx.original.receiptTimeout'));
+    throw new OriginalReceiptUnknown(t('loopx.original.sendError'));
   }
   if (!response.ok || !object(result) || result.ok !== true || result.session_id !== target.sessionId
       || result.client_turn_id !== 'managed.input.' + operationId || typeof result.turn_id !== 'string'
@@ -1566,6 +1566,7 @@ export async function reorderOriginalQueuedTurns(
   return payload.turn_ids as string[];
 }
 
+export class OriginalReceiptUnknown extends Error {}
 export class OriginalSteerRefused extends Error {}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */

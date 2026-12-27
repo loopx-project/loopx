@@ -27,6 +27,7 @@ import {
   originalHistory,
   readOriginalHistory,
   OriginalSteerRefused,
+  OriginalReceiptUnknown,
   steerOriginalTurn,
   sendManagedInstruction,
   type OriginalConversation,
@@ -456,7 +457,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       setBusy(false);
       setError(null);
       // Never turn a saved attempt into a new operation on another binding.
-      if (savedAttempt.current) setDraft('');
+      if (savedAttempt.current) clearComposer();
     };
   }, [storageKey]);
 
@@ -559,6 +560,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   function forgetAttempt() {
     sessionStorage.removeItem(storageKey);
     setRetry(null);
+    clearComposer();
+  }
+
+  function clearComposer() {
     updateImages([]);
     setNotePreviewIndex(null);
     setPasteBlocked(false);
@@ -637,7 +642,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         const signal = AbortSignal.any([action.signal, deadline]);
         const ack = await sendManagedInstruction(target, token, text, attempt.id, signal, plainImages)
           .catch(cause => {
-            if (deadline.aborted) throw new Error(t('loopx.original.receiptTimeout'));
+            if (deadline.aborted || cause instanceof OriginalReceiptUnknown) throw new Error(t('loopx.original.receiptTimeout'));
             throw cause;
           });
         if (action.signal.aborted) return;
