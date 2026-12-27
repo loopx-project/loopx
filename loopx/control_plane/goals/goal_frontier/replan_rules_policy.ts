@@ -22,6 +22,8 @@ import {
   normalizeReplanObligationId,
 } from "../../work_items/autonomous_replan_policy_rules.ts";
 
+import { buildGoalFrontierProjection } from "./frontier_read_model.ts";
+
 export const GOAL_FRONTIER_REPLAN_RULE_POLICY_REQUEST_SCHEMA =
   "goal_frontier_replan_rule_policy_request_v0";
 export const GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA =
@@ -794,6 +796,12 @@ export function evaluateGoalFrontierReplanRules(value: unknown): JsonObject {
     return {
       schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA,
       decision: selectGoalFrontierReplanRule(request.facts),
+    };
+  }
+  if (operation === "project_frontier") {
+    return {
+      schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA,
+      projection: buildGoalFrontierProjection(request),
     };
   }
   if (operation === "build_obligation") {
