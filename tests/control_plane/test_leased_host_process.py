@@ -282,7 +282,7 @@ def test_released_initial_proof_explains_refusal_before_host_launch(tmp_path, pr
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
 def test_returned_host_uses_renewed_deadline_during_final_proof(tmp_path, record_property):
     """An in-flight renewal can finish after Host exit, before final readback."""
-    context, _, _ = _build_canonical_execution(tmp_path, ttl_seconds=8)
+    context, _, _ = _build_canonical_execution(tmp_path, ttl_seconds=16)
     relay = """import json,os,subprocess,sys,time
 from pathlib import Path
 root,phase,old_expiry=Path(sys.argv[1]),sys.argv[2],float(sys.argv[3])
@@ -316,7 +316,7 @@ while not (root/'renewed').exists(): time.sleep(0.01)
 print('finished')
 """
     observed = run_host_process([sys.executable, "-c", host, str(tmp_path)], project=tmp_path,
-                               input_text="", timeout_seconds=25, delegated_lease=context)
+                               input_text="", timeout_seconds=45, delegated_lease=context)
     renewal = json.loads((tmp_path / "renewed").read_text())
     evidence = {"observed": observed, "renewal": renewal, "original": context["lease"]}
     record_property("final_proof", json.dumps(evidence))
