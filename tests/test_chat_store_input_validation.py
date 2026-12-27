@@ -655,3 +655,52 @@ def test_append_completed_response_events_rejects_bigint_ulp_conflict(tmp_path: 
         store.append_completed_response_events(
             sid, tid, response={"message": "ok", "count": 1, "big_id": big_b}, idempotent=True,
         )
+
+
+def test_history_reads_use_inline_transport_and_recover_large_records(tmp_path: Path, monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+
+    store, sid = _dedup_store(tmp_path)
+    calls = []
+    exchange = effect_runtime.effect_runtime_result
+
+    def observe(method, params, **options):
+        if method == "chat.store.transact":
+            calls.append((params["op"], options["large_local_snapshot"]))
+        return exchange(method, params, **options)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", observe)
+    session = store.load_session(sid)
+    assert session and store.public_session(session)["session_id"] == sid
+    assert store.session_snapshot(sid)["messages"] == []
+    assert store.load_turn(sid, "absent") is None
+    assert calls == [(op, False) for op in ("session.load", "session.public", "session.snapshot", "turn.load")]
+
+    # Exercise an actual oversized reply and then a large input on the same channel.
+    session["extra"] = "x" * (8 * 1024 * 1024)
+    store._session_path(sid).write_text(json.dumps(session), encoding="utf-8")
+    assert store.load_session(sid) == session
+    assert store.public_session(session)["session_id"] == sid
+    assert calls[-4:] == [("session.load", False), ("session.load", True),
+                         ("session.public", False), ("session.public", True)]
+
+
+def test_chat_store_never_replays_writes_or_semantic_rejections(tmp_path: Path, monkeypatch) -> None:
+    from loopx.chat.ingress_common import chat_store_transact
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected, EffectRuntimeResponseAmbiguous
+
+    calls = []
+
+    def fail(method, params, **options):
+        calls.append((params["op"], options["large_local_snapshot"]))
+        if params["op"] == "session.load":
+            raise EffectRuntimeRejected("invalid session", diagnostic_code="invalid_request")
+        raise EffectRuntimeResponseAmbiguous(method, timeout=1)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fail)
+    with pytest.raises(EffectRuntimeResponseAmbiguous):
+        chat_store_transact(tmp_path, "session.update")
+    with pytest.raises(EffectRuntimeRejected):
+        chat_store_transact(tmp_path, "session.load")
+    assert calls == [("session.update", True), ("session.load", False)]

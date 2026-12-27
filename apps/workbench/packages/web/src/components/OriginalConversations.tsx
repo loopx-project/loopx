@@ -133,8 +133,8 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
 }
 
 type View =
-  | { kind: 'loading' }
-  | { kind: 'error'; status?: number }
+  | { kind: 'loading'; slow?: boolean }
+  | { kind: 'error'; status?: number; timedOut?: boolean }
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
   | ({ kind: 'history'; imagesEnabled: boolean; steering?: { images: boolean } } & ManagerHistoryReconcileResult);
 
@@ -897,7 +897,14 @@ function AgentConversations({
       if (!initial) return readOriginalHistory(target, token, controller.signal, revision, setObserved);
       const deadline = new AbortController();
       const signal = AbortSignal.any([controller.signal, deadline.signal]);
-      const timeout = setTimeout(() => deadline.abort(), 15_000);
+      // The first projection can outlast a poll, even for a short tail. Keep
+      // the verified request alive without overlapping it with another read.
+      const opening = !loadedHistory && !cursor;
+      const slow = opening ? setTimeout(() => {
+        if (!signal.aborted) setView(prev => prev.kind === 'loading' ? { ...prev, slow: true } : prev);
+      }, 8_000) : undefined;
+      const timeout = setTimeout(() => deadline.abort(new DOMException('History read timed out', 'TimeoutError')),
+        opening ? 45_000 : 15_000);
       let aborted!: () => void;
       const cancelled = new Promise<never>((_, reject) => {
         aborted = () => reject(signal.reason);
@@ -908,6 +915,7 @@ function AgentConversations({
         return await Promise.race([cancelled, readOriginalHistory(target, token, signal, revision,
           cursor ? undefined : setObserved, page)]);
       } finally {
+        clearTimeout(slow);
         clearTimeout(timeout);
         signal.removeEventListener('abort', aborted);
       }
@@ -996,7 +1004,10 @@ function AgentConversations({
           } else {
             consecutiveFailures += 1;
           }
-          setView({ kind: 'error', status: err instanceof OriginalConversationReadError ? err.status : undefined });
+          setView({
+            kind: 'error', status: err instanceof OriginalConversationReadError ? err.status : undefined,
+            timedOut: err instanceof DOMException && err.name === 'TimeoutError',
+          });
         }
       } finally {
         inFlight = false;
@@ -2057,10 +2068,11 @@ function AgentConversations({
     {view.kind === 'history' && selected && canManage && activeControlError && activeControlError !== activeStartContinueError && (
       <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
-    {view.kind === 'loading' && (initial ? <ConversationSkeleton /> : <p role="status" className="goal-empty">{t('common.loading')}</p>)}
+    {view.kind === 'loading' && (initial && !view.slow ? <ConversationSkeleton />
+      : <p role="status" className="goal-empty">{t(view.slow ? 'loopx.original.loadingHistory' : 'common.loading')}</p>)}
     {view.kind === 'error' && (stoppedDirectory && view.status === 409
       ? <p role="status" className="goal-empty">{t('loopx.original.stoppedDirectory')}</p>
-      : <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
+      : <p role="alert" className="goal-failure">{t(view.timedOut || view.status === 504 ? 'loopx.original.historyTimeout' : 'loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
     {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
     {shouldObserveSubagents && (managedSubagentsState.status === 'error' || managedSubagentsState.status === 'incomplete') && (
       <ManagedSubagentsNotice
