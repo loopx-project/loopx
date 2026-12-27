@@ -25,7 +25,8 @@ from ...hosts.oar_client import (
     OarHostError,
     OarSessionClient,
     default_oar_client,
-    is_oar_root_event,
+    oar_event_indicates_compaction,
+    oar_result_indicates_compaction,
     run_guarded_oar_turn,
 )
 from ..content_digest import BARE_SHA256_PATTERN
@@ -140,33 +141,6 @@ def _require_oar_turn_completed(
             f"OAR runtime '{runtime_id}' turn did not complete",
             failure_kind="contract_rejected", native_session_id=resume_id,
         )
-
-
-_OAR_COMPACTION_EVENT_KINDS = frozenset(
-    {
-        "context_compaction",
-        "contextCompaction",
-        "compacted",
-        "session.context_compaction",
-        "thread/compacted",
-    }
-)
-
-
-def _oar_event_indicates_compaction(event: object, session_id: str) -> bool:
-    """The OAR host forwards the projected event for both root and child sessions."""
-    if not isinstance(event, Mapping):
-        return False
-    kind = event.get("kind")
-    if kind == "compaction_ended":
-        return is_oar_root_event(event, session_id) and event.get("outcome") == "completed"
-    if ("agentPath" in event or "sessionId" in event) and not is_oar_root_event(event, session_id):
-        return False
-    # Older adapters report a direct notification. Never interpret the contents of a tool event.
-    tag = kind or event.get("type") or event.get("event") or event.get("method")
-    if tag is None:
-        return event.get("compacted") is True or event.get("compaction_observed") is True
-    return isinstance(tag, str) and tag in _OAR_COMPACTION_EVENT_KINDS
 
 
 def _build_oar_model_delivery(
@@ -345,7 +319,7 @@ def run_oar_turn_host(
 
         def _observe_oar_event(event: object) -> None:
             nonlocal compaction_observed
-            if _oar_event_indicates_compaction(event, native_session_id):
+            if oar_event_indicates_compaction(event, native_session_id):
                 compaction_observed = True
 
         deliver_model_input = _build_oar_model_delivery(
@@ -391,10 +365,7 @@ def run_oar_turn_host(
             "OAR native session identity changed during Turn",
             failure_kind="contract_rejected", native_session_id=resume_id,
         )
-    compacted = (
-        compaction_observed or prompt_result.get("compacted") is True
-        or prompt_result.get("compaction_observed") is True
-    )
+    compacted = compaction_observed or oar_result_indicates_compaction(prompt_result)
     store_session(final_id or native_session_id, reserved_epoch if compacted else delivered_epoch)
 
     raw_text = str(prompt_result.get("text") or "")

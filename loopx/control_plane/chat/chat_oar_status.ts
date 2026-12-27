@@ -124,3 +124,17 @@ export function isOarRootEvent(
     event.agentPath.length === 0
   );
 }
+
+const LEGACY_COMPACTION_EVENTS = new Set([
+  "context_compaction", "contextCompaction", "compacted", "session.context_compaction", "thread/compacted",
+]);
+
+export function oarEventIndicatesCompaction(event: Record<string, unknown>, nativeSessionId: string): boolean {
+  if (event.kind === "compaction_ended") {
+    return event.outcome === "completed" && isOarRootEvent(event, nativeSessionId);
+  }
+  if (("sessionId" in event || "agentPath" in event) && !isOarRootEvent(event, nativeSessionId)) return false;
+  const tag = event.kind || event.type || event.event || event.method;
+  if (tag == null) return event.compacted === true || event.compaction_observed === true;
+  return typeof tag === "string" && LEGACY_COMPACTION_EVENTS.has(tag);
+}

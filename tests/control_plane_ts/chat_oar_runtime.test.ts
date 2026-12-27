@@ -451,6 +451,49 @@ test("chat_activity: publicActivityEvent, secret masking, protected path redacti
   assert.equal(unclosed.gate, null);
 });
 
+test("OAR Chat sends the full prompt again only after successful root compaction", async () => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const hub = new OarSessionHub();
+    const runtime = new TsChatOarRuntime({ runtimeRoot: root, hub });
+    try {
+      const id = String((await createManagedSession(root, workDir)).session_id);
+      const bound = await runtime.openOrResumeSession(id, {
+        runtimeId: "scripted", cwd: workDir, scriptedTurns: Array.from({length: 4}, () => ({text: "Done."})),
+      });
+      const prompts: string[] = [];
+      const send = hub.sendPrompt.bind(hub);
+      const completed = {kind: "compaction_ended", outcome: "completed", sessionId: bound.nativeSessionId, agentPath: []};
+      hub.sendPrompt = async (params, onEvent) => {
+        prompts.push(String(params.input));
+        if (prompts.length === 1) {
+          for (const event of [
+            {...completed, outcome: "failed"}, {...completed, outcome: "aborted"},
+            {...completed, agentPath: ["child"]}, {...completed, sessionId: "foreign"},
+            {...completed, kind: "context_compaction", agentPath: ["child"]},
+            {kind: "compaction_ended", outcome: "completed"},
+          ]) onEvent?.(event);
+        }
+        if (prompts.length === 2) onEvent?.(completed);
+        return send(params, onEvent);
+      };
+      const epochs = [bound.contextGeneration];
+      for (let i = 0; i < 4; i++) {
+        const turn = await runtime.submitTurn(id, {clientTurnId: "compact-" + i, message: "Check"});
+        assert.equal((await turn.completion)?.status, "completed");
+        epochs.push(bound.contextGeneration);
+      }
+      assert.equal(epochs[1], epochs[0]);
+      assert.notEqual(epochs[2], epochs[1]);
+      assert.equal(epochs[4], epochs[2]);
+      assert.match(prompts[0], /planning agent inside LoopX Chat/);
+      assert.match(prompts[1], /^Continue under the active LoopX Chat contract/);
+      assert.deepEqual(prompts.slice(2), prompts.slice(0, 2));
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
 test("TsChatOarRuntime: full streaming turn, activity steps, usage restore on Turn 1 rebind, eventsAfter replay", async () => {
   await withTempRuntime(async ({ root, workDir }) => {
     const hub = new OarSessionHub();

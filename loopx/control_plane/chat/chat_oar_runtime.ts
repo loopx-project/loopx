@@ -86,6 +86,7 @@ export { type TurnEventBufferOptions, TurnEventBuffer } from "./chat_turn_buffer
 import {
   boundLiveStatus,
   isOarRootEvent,
+  oarEventIndicatesCompaction,
   isOarSessionEndedTelemetry,
   publicOarStatusOrNone,
 } from "./chat_oar_status.ts";
@@ -705,6 +706,13 @@ export class TsChatOarRuntime {
         idleTimer.unref?.();
       };
 
+      let sawCompaction = false;
+      const recordCompaction = (): void => {
+        if (sawCompaction) return;
+        bound!.contextGeneration = randomUUID().replaceAll("-", "");
+        bound!.turnPromptPrimed = false;
+        sawCompaction = true;
+      };
       const onStreamEvent = (event: Record<string, unknown>): void => {
         armIdleTimer();
         const kind = String(event.kind ?? "");
@@ -738,12 +746,8 @@ export class TsChatOarRuntime {
               label: `${bound!.displayName} 正在思考`,
             });
           }
-        } else if (
-          kind === "context_compaction" ||
-          kind === "contextCompaction" ||
-          kind === "compacted"
-        ) {
-          bound!.contextGeneration = randomUUID().replaceAll("-", "");
+        } else if (oarEventIndicatesCompaction(event, bound!.nativeSessionId)) {
+          recordCompaction();
         } else if (
           kind === "text_delta" &&
           isOarRootEvent(event, bound!.nativeSessionId)
@@ -847,6 +851,7 @@ export class TsChatOarRuntime {
 
       await emitChain;
 
+      if (promptResult.compacted === true || promptResult.compaction_observed === true) recordCompaction();
       const nativeId = String(promptResult.native_session_id ?? "");
       if (nativeId) {
         if (nativeId !== bound.nativeSessionId) {
@@ -995,7 +1000,7 @@ export class TsChatOarRuntime {
           "provider_empty_response",
         );
       }
-      if (!options.rawPrompt) {
+      if (!options.rawPrompt && !sawCompaction) {
         bound.turnPromptPrimed = true;
       }
       if (parts.length === 0 && resultText) {

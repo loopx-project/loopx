@@ -995,14 +995,54 @@ def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_pa
     adapter.close_session()
 
 
-@pytest.mark.parametrize("declared,echo", [(True, False), (False, False), pytest.param(True, True, id="echo")])
+@pytest.mark.parametrize("signal", ["projected", "legacy", "compacted", "compaction_observed"])
+def test_oar_chat_rebuilds_the_prompt_once_after_root_compaction(tmp_path, signal):
+    class CompactingClient(_FakeOarClient):
+        def prompt_stream(self, *args, **kwargs):
+            result = super().prompt_stream(*args, **kwargs)
+            if len(self.prompts) == 2 and signal in {"compacted", "compaction_observed"}:
+                result[signal] = True
+            return result
+
+    client = CompactingClient()
+    adapter = OarChatAdapter.start(runtime_id="scripted", display_name="Fixture", work_dir=tmp_path, oar_client=client)
+    original = adapter.context_generation
+    completed = {"kind": "compaction_ended", "outcome": "completed"}
+    try:
+        client.stream_events = [
+            {**completed, "agentPath": ["worker"]}, {**completed, "sessionId": "other"},
+            {**completed, "outcome": "aborted"}, {**completed, "outcome": "failed"},
+            {"kind": "compaction_started"}, {"kind": "tool_result", "payload": completed},
+            {"kind": "context_compaction", "agentPath": ["worker"]},
+        ]
+        adapter.start_turn("Check")
+        assert adapter.context_generation == original
+        client.stream_events = {"projected": [completed], "legacy": [{"kind": "context_compaction"}]}.get(signal, [])
+        adapter.start_turn("Check")
+        refreshed = adapter.context_generation
+        assert refreshed != original
+        client.stream_events = []
+        adapter.start_turn("Check")
+        adapter.start_turn("Check")
+        assert adapter.context_generation == refreshed
+        full, warm, rebuilt, resumed = [str(p["input"]) for p in client.prompts]
+        assert len(warm) < len(full)
+        assert rebuilt == full and resumed == warm
+    finally:
+        adapter.close_session()
+
+
+@pytest.mark.parametrize("declared,echo,compact", [
+    (True, False, False), (False, False, False), pytest.param(True, True, False, id="echo"),
+    pytest.param(True, False, True, id="compaction"),
+])
 @pytest.mark.parametrize("provider,endpoint,runtime_id", [
     ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
     ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
 ])
 def test_managed_session_turn_executes_and_commits_on_oar(
     steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
-    declared: bool, echo: bool,
+    declared: bool, echo: bool, compact: bool,
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
@@ -1148,12 +1188,15 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     runtime.adapters.pop(session["session_id"]).close_session()
     prompt_count_before = len(fake_client.prompts)
 
+    if compact:
+        fake_client.stream_events = [{"kind": "compaction_ended", "outcome": "completed"}]
     observed, created = service.submit(
         session["session_id"], agent_id=actor["agent_id"], operation_id="oar-observe", todo_id=todo_id,
     )
     assert created
     assert finish(runtime, observed)["response"]["native_loopx"]["effects"]["host_invoked"]
 
+    fake_client.stream_events = []
     if echo:
         # A background tool finishes after the first answer. The host
         # repeats the entire answer within the same root text stream.
@@ -1178,13 +1221,17 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         assert result["validation"]["validator_kind"] == "todo_lifecycle"
     assert len(fake_client.prompts) == prompt_count_before + 2
 
-    cold, warm = [str(row["input"]) for row in fake_client.prompts[-2:]]
+    cold, following = [str(row["input"]) for row in fake_client.prompts[-2:]]
     assert "Turn request:" in cold and '"context_read":' in cold
     assert "omit path_delta_mode and agent_vision_json" in cold
     assert "omit progress_observation_json" in cold
-    assert "one JSON object with result_kind" in warm and "--select /instructions" in warm
-    assert '"continuity_basis":"captured_file"' in warm
-    assert len(warm.encode()) < len(cold.encode())
+    if compact:
+        assert "Turn request:" in following and '"context_read":' in following
+        assert '"continuity_basis":"captured_file"' not in following
+    else:
+        assert "one JSON object with result_kind" in following and "--select /instructions" in following
+        assert '"continuity_basis":"captured_file"' in following
+        assert len(following.encode()) < len(cold.encode())
 
     # Verify honest sandbox_policy disclosure on turn.started event.
     events = store.events_after(session["session_id"], accepted["turn_id"], None)

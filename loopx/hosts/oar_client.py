@@ -164,6 +164,37 @@ def is_oar_root_event(event: Mapping[str, object], native_session_id: str | None
     )
 
 
+def oar_result_indicates_compaction(result: Mapping[str, object]) -> bool:
+    return result.get("compacted") is True or result.get("compaction_observed") is True
+
+
+_OAR_COMPACTION_EVENT_KINDS = frozenset(
+    {
+        "context_compaction",
+        "contextCompaction",
+        "compacted",
+        "session.context_compaction",
+        "thread/compacted",
+    }
+)
+
+
+def oar_event_indicates_compaction(event: object, session_id: str) -> bool:
+    """The OAR host forwards the projected event for both root and child sessions."""
+    if not isinstance(event, Mapping):
+        return False
+    kind = event.get("kind")
+    if kind == "compaction_ended":
+        return is_oar_root_event(event, session_id) and event.get("outcome") == "completed"
+    if ("agentPath" in event or "sessionId" in event) and not is_oar_root_event(event, session_id):
+        return False
+    # Older adapters report a direct notification. Never interpret the contents of a tool event.
+    tag = kind or event.get("type") or event.get("event") or event.get("method")
+    if tag is None:
+        return oar_result_indicates_compaction(event)
+    return isinstance(tag, str) and tag in _OAR_COMPACTION_EVENT_KINDS
+
+
 def _bound_live_status(telemetry: dict[str, object], key: str) -> dict[str, object] | None:
     status = telemetry.get("status")
     if (telemetry.get("session_key") == key and isinstance(status, dict)

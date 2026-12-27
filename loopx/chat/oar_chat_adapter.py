@@ -36,6 +36,8 @@ from ..hosts.oar_client import (
     _bound_live_status,
     default_oar_client,
     is_oar_root_event,
+    oar_event_indicates_compaction,
+    oar_result_indicates_compaction,
 )
 
 from .oar_turn import OarChatTurn, OarChatTurns, oar_session_is_live
@@ -736,6 +738,16 @@ class OarChatAdapter:
                 )
                 emit("agent.phase", {"label": label, "step": step})
 
+        saw_compaction = False
+
+        def record_compaction() -> None:
+            nonlocal saw_compaction
+            if not saw_compaction:
+                # Invalidate immediately, even if the stream later fails.
+                self.context_generation = uuid.uuid4().hex
+                self._turn_prompt_primed = False
+                saw_compaction = True
+
         def on_stream_event(event: dict[str, object]) -> None:
             nonlocal visible_delta_count
             kind = str(event.get("kind") or "")
@@ -759,8 +771,8 @@ class OarChatAdapter:
                     emit("agent.phase", {"label": f"{self.display_name} 正在调用工具"})
                 elif kind == "reasoning":
                     emit("agent.phase", {"label": f"{self.display_name} 正在思考"})
-            elif kind in {"context_compaction", "contextCompaction", "compacted"}:
-                self.context_generation = uuid.uuid4().hex
+            elif oar_event_indicates_compaction(event, self.session_id):
+                record_compaction()
             elif kind == "text_delta" and is_oar_root_event(event, self.session_id):
                 emit_activity(activity_steps.consume(event))
                 chunk = str(event.get("text") or "")
@@ -838,6 +850,8 @@ class OarChatAdapter:
                 error_code=exc.failure_kind or exc.code,
             ) from exc
 
+        if oar_result_indicates_compaction(prompt_result):
+            record_compaction()
         native_id = str(prompt_result.get("native_session_id") or "")
         if native_id:
             if native_id != self.session_id:
@@ -920,7 +934,7 @@ class OarChatAdapter:
                 f"{self.display_name} completed without returning an answer.",
                 error_code="provider_empty_response",
             )
-        if not raw_prompt:
+        if not raw_prompt and not saw_compaction:
             self._turn_prompt_primed = True
         if not parts and result_text:
             visible = display_filter.feed(result_text)
