@@ -2126,7 +2126,7 @@ test("OarSessionHub revokes MCP grant before timeout abort, eliminates double-ab
       });
     },
   };
-  const signalHub = new OarSessionHub({ runtimeResolver: async () => wrappedSignalRuntime as never });
+  const signalHub = new OarSessionHub({ runtimeResolver: async () => wrappedSignalRuntime as never, abortGraceMs: 30 });
   t.after(() => signalHub.disposeAll());
   await signalHub.openSession({
     sessionKey: "single-abort-sess",
@@ -2150,6 +2150,8 @@ test("OarSessionHub revokes MCP grant before timeout abort, eliminates double-ab
   assert.equal(signalPromptRes.kind, "interrupted");
   assert.equal(signalPromptRes.interrupted_by, "signal");
 
+  // A cooperative stop must leave the same session usable beyond the grace period.
+  await sleep(80);
   // Idle abortTurn (no sendPrompt in flight) still invokes session.abort() directly.
   const idleAbortRes = await signalHub.abortTurn("single-abort-sess");
   assert.equal(activeAbortCalls, 2);
@@ -2610,7 +2612,7 @@ test("session_host_server enforces timing-safe token auth, scrubs host token env
   assert.equal(child.exitCode, 0, "session_host_server must exit cleanly after oar.shutdown");
 });
 
-test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes abortGraceTimer through closeSession, serializes close/open, and preserves ring-buffered records", async (t) => {
+test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes abort grace through closeSession, serializes close/open, and preserves ring-buffered records", async (t) => {
   const dir = await tempDir(t, "oar-hub-hardening-");
 
   // 1. Codex resume symlink escape (/ws/escape -> outsideDir) and networkAccess:true must BOTH fail closed.
@@ -2666,11 +2668,12 @@ test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes ab
     }
   }
 
-  // 2. abortGraceTimer routes through closeSession (clears activeSessionCount AND marks SQLite row closed).
+  // 2. Timeout and accepted cancellation share the same session disposal and SQLite close.
   const dbPath = path.join(dir, "grace.sqlite");
   const { OarSessionSqliteStore } = await import("../../loopx/control_plane/oar/session_sqlite_store.ts");
   const store = new OarSessionSqliteStore(dbPath);
   t.after(() => store.close());
+  let acceptAbort = true;
   const hungBase = scriptedRuntime({
     id: "scripted",
     turn: async () => {
@@ -2687,7 +2690,9 @@ test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes ab
       return new Proxy(real, {
         get(target, prop) {
           if (prop === "abort") {
-            return async () => ({ kind: "accepted" as const, requestId: "req-grace", seq: 0, request: { id: "req-grace" } });
+            return async () => acceptAbort
+              ? { kind: "accepted", requestId: "req-grace", seq: 0, request: { id: "req-grace" } }
+              : { kind: "rejected", code: "unsupported", reason: "Cannot interrupt" };
           }
           const v = Reflect.get(target, prop, target);
           return typeof v === "function" ? v.bind(target) : v;
@@ -2701,15 +2706,42 @@ test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes ab
     sessionStore: store,
   });
   t.after(() => graceHub.disposeAll());
-  await graceHub.openSession({ sessionKey: "grace-close-sess", runtimeId: "scripted", cwd: dir, permissionMode: "read_only" });
-  const hungPrompt = graceHub.sendPrompt({ sessionKey: "grace-close-sess", input: "hang", timeoutMs: 25 });
-  await Promise.allSettled([hungPrompt]);
-  for (let i = 0; i < 40 && graceHub.activeSessionCount > 0; i += 1) await sleep(20);
-  assert.equal(graceHub.activeSessionCount, 0, "abortGraceTimer must remove session from hub via closeSession");
-  // A subsequent closeSession awaits any in-flight disposal tracked in closingSessions.
-  const secondClose = await graceHub.closeSession("grace-close-sess");
-  assert.equal(secondClose.closed, false);
-  assert.equal(store.getSession("grace-close-sess")?.status, "closed", "abortGraceTimer must mark SQLite session closed");
+  const openGraceSession = (sessionKey: string) => graceHub.openSession({
+    sessionKey, runtimeId: "scripted", cwd: dir, permissionMode: "read_only",
+  });
+  for (const useTimeout of [true, false]) {
+    const key = useTimeout ? "timeout" : "cancel";
+    await openGraceSession(key);
+    const prompt = graceHub.sendPrompt({
+      sessionKey: key, turnId: "current", input: "hang", ...(useTimeout ? { timeoutMs: 25 } : {}),
+    });
+    if (!useTimeout) {
+      await assert.rejects(graceHub.abortTurn(key, "previous"), { code: "oar_turn_mismatch" });
+      await sleep(80);
+      assert.ok(graceHub.hasActiveTurn(key), "silence and stale cancellation leave the prompt alone");
+      const reply = await graceHub.abortTurn(key, "current");
+      assert.equal((reply.outcome as { kind: string }).kind, "accepted");
+    }
+    for (let i = 0; i < 40 && graceHub.activeSessionCount > 0; i += 1) await sleep(20);
+    assert.equal(graceHub.activeSessionCount, 0, "a stuck abort must release its session");
+    // Await disposal and read back the durable row, not just the in-memory map.
+    assert.equal((await graceHub.closeSession(key)).closed, false);
+    assert.equal(store.getSession(key)?.status, "closed");
+    const result = await prompt;
+    assert.equal(result.kind, "interrupted");
+    assert.equal(result.interrupted_by, useTimeout ? "timeout" : "signal");
+  }
+
+  acceptAbort = false;
+  const key = "refused";
+  await openGraceSession(key);
+  const refused = graceHub.sendPrompt({ sessionKey: key, turnId: "next", input: "keep running" });
+  const reply = await graceHub.abortTurn(key, "next");
+  assert.equal((reply.outcome as { kind: string }).kind, "rejected");
+  await sleep(80);
+  assert.ok(graceHub.hasActiveTurn(key), "a rejected abort does not authorize forced disposal");
+  await graceHub.closeSession(key);
+  await refused;
 
   // 3. Ring-buffered records keep exact buffered_records and cursor pagination past >2x maxBufferedRecords.
   const ringRuntime = scriptedRuntime({

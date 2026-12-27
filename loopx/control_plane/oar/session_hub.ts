@@ -1496,6 +1496,7 @@ export class OarSessionHub {
           return async (): Promise<ControlOutcome> => {
             try {
               const outcome = await target.abort();
+              if (outcome.kind === "accepted" && turnAbort.signal.aborted && !timedOut) drainAbortedPrompt();
               resolveAbortOutcome(outcome);
               return outcome;
             } catch (error) {
@@ -1511,23 +1512,20 @@ export class OarSessionHub {
     entry.turnBudgetError = null;
     let grant: ReturnType<LoopxControlPlaneMcpBridge["issueTurnGrant"]> | null = null;
     let timedOut = false;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    let abortGraceTimer: ReturnType<typeof setTimeout> | undefined;
-    const clearTurnTimers = (): void => {
-      if (timeoutTimer !== undefined) {
-        clearTimeout(timeoutTimer);
-        timeoutTimer = undefined;
-      }
-      if (abortGraceTimer !== undefined) {
-        clearTimeout(abortGraceTimer);
-        abortGraceTimer = undefined;
-      }
+    // A deadline and a cancellation drain never overlap. A provider can
+    // accept Stop even when its worker cannot finish the original prompt.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ownsPrompt = () => this.sessions.get(entry.sessionKey) === entry && entry.activeTurnAbort === turnAbort;
+    const drainAbortedPrompt = (): void => {
+      if (!ownsPrompt()) return;
+      timer = setTimeout(() => {
+        if (ownsPrompt()) void this.closeSession(entry.sessionKey).catch(() => {});
+      }, this.abortGraceMs);
+      timer.unref?.();
     };
     const onTurnAbort = (): void => {
-      if (timeoutTimer !== undefined) {
-        clearTimeout(timeoutTimer);
-        timeoutTimer = undefined;
-      }
+      clearTimeout(timer);
+      if (timedOut) drainAbortedPrompt();
     };
     turnAbort.signal.addEventListener("abort", onTurnAbort, { once: true });
     try {
@@ -1535,8 +1533,7 @@ export class OarSessionHub {
         ? entry.mcpBridge.issueTurnGrant(params.grant)
         : null;
       if (params.timeoutMs !== undefined) {
-        timeoutTimer = setTimeout(() => {
-          timeoutTimer = undefined;
+        timer = setTimeout(() => {
           if (turnAbort.signal.aborted) return;
           timedOut = true;
           // Revoke turn write capability BEFORE signalling abort so no late
@@ -1547,11 +1544,6 @@ export class OarSessionHub {
             entry.mcpBridge?.revokeActiveGrant("turn_timeout");
           }
           turnAbort.abort(new Error("turn_timeout"));
-          abortGraceTimer = setTimeout(() => {
-            abortGraceTimer = undefined;
-            void this.closeSession(entry.sessionKey).catch(() => {});
-          }, this.abortGraceMs);
-          abortGraceTimer.unref?.();
         }, params.timeoutMs);
       }
       const run = await promptAndWait(promptSession, params.input, {
@@ -1588,7 +1580,7 @@ export class OarSessionHub {
       throw normalizeOarError(error);
     } finally {
       streamClosed = true;
-      clearTurnTimers();
+      clearTimeout(timer);
       turnAbort.signal.removeEventListener("abort", onTurnAbort);
       unsubscribeRaw();
       unsubscribeEvents?.();
