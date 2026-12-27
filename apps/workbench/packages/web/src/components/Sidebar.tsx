@@ -7,7 +7,7 @@ import { deriveGoalDispatchedAgents, filterSidebarDispatchedEntries, represented
 import type { ManagerDelegation } from '../loopx/manager';
 import { dispatchLabel } from './GoalDispatchedAgentsStrip';
 import { ManagedSubagentsNotice } from './StewardWorkSteps';
-import type { SidebarOriginal } from '../loopx/use-managed-sidebar';
+import { sidebarReceiver, type SidebarOriginal } from '../loopx/use-managed-sidebar';
 import { formatManagedOriginalLabel } from '../loopx/original-conversations';
 import type { LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import type { LoopxAttention, LoopxGoal } from '../loopx/status';
@@ -20,7 +20,6 @@ import {
   type StewardSidebarNeedEntry,
 } from '../loopx/steward-sidebar';
 import { StewardSidebar, StewardSidebarFooter } from './StewardSidebar';
-import { hasLinkedReceiver } from '../loopx/launch';
 import { countSidebarNeedsYou, isGoalPaused } from '../loopx/goals-page';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel, deliveredPreview } from '../timeline';
@@ -69,7 +68,8 @@ function describeSidebarSession(
     ? t('sidebar.sessionState.offline')
     : t(`sidebar.sessionState.${classification.stateTone}` as const);
   const bindingDetail = bindingStatusDetail(classification.bindingStatus);
-  const summary = [modeLabel, stateLabel, bindingDetail].filter(Boolean).join(' · ');
+  const pending = classification.bindingStatus === 'managed_receiver_unverified' && classification.stateTone === 'idle';
+  const summary = [modeLabel, pending && !opts.offline ? null : stateLabel, bindingDetail].filter(Boolean).join(' · ');
   const tooltip = [summary, opts.openOnLabel, opts.hint].filter(Boolean).join(' · ');
   return { summary, tooltip };
 }
@@ -651,14 +651,12 @@ export function Sidebar({
   // A local thread can outlive its receiver. Check the same binding as the
   // reader, then match the member and lifetime from the verified directory.
   const receiverFor = (thread: Thread) => {
-    const binding = thread.loopx;
-    if (!binding || binding.goalMissing || thread.loopxInfo?.missing || hostId || merged || down || coreDirectory?.readOnly) return;
-    const { handoff, managedLaunch } = binding;
-    if ((!handoff && !managedLaunch?.confirmed) || !hasLinkedReceiver(binding)) return;
-    const id = handoff ? handoff.sessionId : managedLaunch?.sessionId;
-    const session = id ? coreDirectory?.managedSessions?.get(id) : undefined;
-    if (session && session.goalId === binding.goalId && session.instance === binding.goalInstanceId
-      && session.agentId === (handoff ? handoff.source.agentId : binding.managedAgentId)) return session;
+    if (hostId || merged || down || coreDirectory?.readOnly) return;
+    const hint = sidebarReceiver(thread);
+    if (!hint) return;
+    const session = coreDirectory?.managedSessions?.get(hint.sessionId);
+    if (session && session.goalId === hint.goalId && session.instance === hint.instance
+      && session.agentId === hint.agentId) return session;
   };
 
   /** Single-line quiet row: unified left SVG mode icon, single-line title, right status or time. */

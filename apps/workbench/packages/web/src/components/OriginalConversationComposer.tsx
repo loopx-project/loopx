@@ -636,13 +636,9 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         // Retry resends the exact frozen attempt.message (same operation_id); only a brand-new
         // attempt uses the freshly composed draft/notes `message`.
         const text = attempt.message || t('images.image');
-        // Bound only the acceptance receipt, never the lifetime of the Turn.
-        // A lost response leaves the frozen operation id available for replay.
-        const deadline = AbortSignal.timeout(30_000);
-        const signal = AbortSignal.any([action.signal, deadline]);
-        const ack = await sendManagedInstruction(target, token, text, attempt.id, signal, plainImages)
+        const ack = await sendManagedInstruction(target, token, text, attempt.id, action.signal, plainImages)
           .catch(cause => {
-            if (deadline.aborted || cause instanceof OriginalReceiptUnknown) throw new Error(t('loopx.original.receiptTimeout'));
+            if (cause instanceof OriginalReceiptUnknown || cause instanceof TypeError) throw new Error(t('loopx.original.receiptTimeout'));
             throw cause;
           });
         if (action.signal.aborted) return;

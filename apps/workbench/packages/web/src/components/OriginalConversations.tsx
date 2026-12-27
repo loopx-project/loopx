@@ -892,33 +892,18 @@ function AgentConversations({
       timer = setTimeout(checkVisible, delayMs);
     }
 
-    // A single deadline covers registration and the body. Reissuing a slow opening
-    // after five seconds used to start another full projection on the same Core.
+    // Slow reads stay live until the owner retries or leaves the conversation.
     async function readHistory(target: OriginalConversation, revision: string | null, cursor?: string) {
-      if (!initial) return readOriginalHistory(target, token, controller.signal, revision, setObserved);
-      const deadline = new AbortController();
-      const signal = AbortSignal.any([controller.signal, deadline.signal]);
-      // The first projection can outlast a poll, even for a short tail. Keep
-      // the verified request alive without overlapping it with another read.
-      const opening = !loadedHistory && !cursor;
-      const slow = opening ? setTimeout(() => {
+      const { signal } = controller;
+      if (!initial) return readOriginalHistory(target, token, signal, revision, setObserved);
+      const slow = !loadedHistory && !cursor ? setTimeout(() => {
         if (!signal.aborted) setView(prev => prev.kind === 'loading' ? { ...prev, slow: true } : prev);
       }, 8_000) : undefined;
-      const timeout = setTimeout(() => deadline.abort(new DOMException('History read timed out', 'TimeoutError')),
-        opening ? 45_000 : 15_000);
-      let aborted!: () => void;
-      const cancelled = new Promise<never>((_, reject) => {
-        aborted = () => reject(signal.reason);
-        signal.addEventListener('abort', aborted, { once: true });
-      });
       try {
         const page = !loadedHistory || paged ? { limit: 20, cursor } : undefined;
-        return await Promise.race([cancelled, readOriginalHistory(target, token, signal, revision,
-          cursor ? undefined : setObserved, page)]);
+        return await readOriginalHistory(target, token, signal, revision, cursor ? undefined : setObserved, page);
       } finally {
         clearTimeout(slow);
-        clearTimeout(timeout);
-        signal.removeEventListener('abort', aborted);
       }
     }
 
@@ -2079,7 +2064,8 @@ function AgentConversations({
       <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
     {view.kind === 'loading' && (initial && !view.slow ? <ConversationSkeleton />
-      : <p role="status" className="goal-empty">{t(view.slow ? 'loopx.original.loadingHistory' : 'common.loading')}</p>)}
+      : <p role="status" className="goal-empty">{t(view.slow ? 'loopx.original.loadingHistory' : 'common.loading')}
+        {view.slow && <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button>}</p>)}
     {view.kind === 'error' && (stoppedDirectory && view.status === 409
       ? <p role="status" className="goal-empty">{t('loopx.original.stoppedDirectory')}</p>
       : <p role="alert" className="goal-failure">{t(view.timedOut || view.status === 504 ? 'loopx.original.historyTimeout' : 'loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}

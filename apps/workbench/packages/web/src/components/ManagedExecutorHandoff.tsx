@@ -37,7 +37,7 @@ export function HandoffTasks({ token, source }: { token: string; source: Handoff
     setResult(undefined);
     if (!local) return;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    const signal = controller.signal;
     void handoffTasks(token, source, signal).then(value => {
       if (!controller.signal.aborted) setResult(value);
     }).catch(() => { if (!controller.signal.aborted) setResult(null); });
@@ -81,7 +81,7 @@ export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { sourc
     setReview(undefined);
     if (!eligible || !source || source.requiredMode === null) return;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    const signal = controller.signal;
     void managedHandoffDestinations(source.executorId!, token, signal, source.requiredMode).then(option => {
       if (!signal.aborted) setDestinations(option);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
@@ -149,6 +149,8 @@ export function ManagedPermissionButton(props: AccessProps) {
 export function PermissionReview({ source, token, initial, blocked, running, onPending, onRead, close }: AccessProps & {
   initial: HandoffDestination['permissionMode']; close: () => void;
 }) {
+  const request = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => request.current?.abort(), []);
   const [opened] = useState(source);
   const [mode, setMode] = useState(initial);
   const [busy, setBusy] = useState(false);
@@ -171,19 +173,22 @@ export function PermissionReview({ source, token, initial, blocked, running, onP
   const locked = busy || failed || changed;
   const disabled = locked || !ready || !revision || mode === initial;
   const save = async () => {
-    if (disabled) return;
+    if (disabled || request.current) return;
+    const controller = request.current = new AbortController();
     setBusy(true);
     onPending(true);
     try {
-      onRead(await changeManagedPermission(source, mode, token, AbortSignal.timeout(30_000)));
+      const row = await changeManagedPermission(source, mode, token, controller.signal);
+      if (controller.signal.aborted) return;
+      onRead(row);
       close();
-    } catch { setFailed(true); }
-    finally { setBusy(false); onPending(false); }
+    } catch { if (!controller.signal.aborted) setFailed(true); }
+    finally { if (!controller.signal.aborted) { setBusy(false); onPending(false); } }
   };
   const full = mode === 'unrestricted_explicit';
   return <Dialog className="agent-handoff" title={label}
-    confirmDisabled={disabled} cancelDisabled={busy} danger={full}
-    confirmLabel={t(full ? 'loopx.switch.allowFull' : 'loopx.switch.saveAccess')} onCancel={close} onConfirm={save}>
+    confirmDisabled={disabled} danger={full}
+    confirmLabel={t(full ? 'loopx.switch.allowFull' : 'loopx.switch.saveAccess')} onCancel={() => { if (!busy) return close(); request.current?.abort(); setFailed(true); setBusy(false); onPending(false); }} onConfirm={save}>
     <div className="agent-handoff-content">
       {active && !locked && <p role="status">{t('loopx.switch.waitAccess')}</p>}
       <LoopPermission value={mode} locked={locked} onChange={setMode} />
@@ -196,7 +201,7 @@ export function PermissionReview({ source, token, initial, blocked, running, onP
  * Calli-style independent permission shield in the composer bottom bar.
  * The popover is a single Liquid Glass layer: Codex sessions switch inline, while executors whose
  * native CLI fixes the tier only explain the current mode. All PermissionReview safety invariants
- * (running-turn guard, pinned idle revision, external-change alert, 30s request) are preserved.
+ * (running-turn guard, pinned idle revision, external-change alert, scoped cancellation) are preserved.
  */
 export function ManagedPermissionShield(props: AccessProps) {
   const owner = useContext(ManagedHandoffOwner);
@@ -231,7 +236,7 @@ function ManagedPermissionPopover({ source, token, blocked, running, onPending, 
     setBusy(true);
     onPending(true);
     try {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+      const signal = controller.signal;
       const row = await changeManagedPermission(source, next, token, signal);
       if (!controller.signal.aborted) onRead(row);
     } catch {
@@ -334,7 +339,7 @@ export function ManagedHandoffReview({ source, destinations, preferredDestinatio
   const confirm = async () => {
     if (blocked || !destination?.available || !choice || failure !== undefined || request.current) return;
     const controller = request.current = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(90_000)]);
+    const signal = controller.signal;
     setBusy(true);
     try {
       const result = await handoffManagedSession(source, destination, choice, token, signal, slot);
@@ -351,11 +356,16 @@ export function ManagedHandoffReview({ source, destinations, preferredDestinatio
   const conflict = useContext(ManagedHandoffOwner) && !blocked && failure === 409;
   return <Dialog className="agent-handoff" title={title(destinations)}
     confirmDisabled={!conflict && (!destination?.available || !choice || busy || !!problem)}
-    hideCancel={conflict} cancelDisabled={busy} danger={!conflict && destination?.unrestricted}
+    hideCancel={conflict} danger={!conflict && destination?.unrestricted}
     confirmLabel={conflict ? t('common.close') : busy ? t('loopx.switch.sending')
       : t(destination?.unrestricted ? 'loopx.switch.confirm'
         : destination?.lowersPermission ? 'loopx.switch.reduce' : 'loopx.handoff.confirm')}
-    onCancel={close} onConfirm={conflict ? close : confirm}>
+    onCancel={() => {
+      if (!busy) return close();
+      request.current?.abort();
+      setBusy(false);
+      setFailure(0);
+    }} onConfirm={conflict ? close : confirm}>
     <div className="agent-handoff-content">
       <div className="handoff-origin">
         <strong>{source.agentId}</strong>
