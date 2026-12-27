@@ -38,6 +38,46 @@ export const LooMark = ({ size = 18 }: { size?: number }) => (
   </svg>
 );
 
+/** Unified 16x16 sidebar session mode icon: Managed (infinity loop). */
+export const IconSessionManaged = ({ size = 14 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M4.75 5.25a2.75 2.75 0 1 0 0 5.5c1.75 0 2.45-1.45 3.25-2.75.8-1.3 1.5-2.75 3.25-2.75a2.75 2.75 0 1 1 0 5.5c-1.75 0-2.45-1.45-3.25-2.75-.8-1.3-1.5-2.75-3.25-2.75Z"
+      stroke="currentColor"
+      strokeWidth={1.65}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** Unified 16x16 sidebar session mode icon: Attached (interlocking chain link). */
+export const IconSessionAttached = ({ size = 14 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M6.75 9.25a3.05 3.05 0 0 0 4.32.12l1.78-1.78a3.05 3.05 0 1 0-4.31-4.31l-1.02 1.02"
+      stroke="currentColor"
+      strokeWidth={1.65}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M9.25 6.75a3.05 3.05 0 0 0-4.32-.12L3.15 8.41a3.05 3.05 0 1 0 4.31 4.31l1.02-1.02"
+      stroke="currentColor"
+      strokeWidth={1.65}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** Unified 16x16 sidebar session mode icon: Ordinary session (centered dot). */
+export const IconSessionOrdinary = ({ size = 14 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx={8} cy={8} r={2.85} fill="currentColor" />
+  </svg>
+);
+
 export const IconMenu = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M4 7h16M4 12h16M4 17h10" />

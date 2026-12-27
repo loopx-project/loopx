@@ -12,7 +12,6 @@ import time
 import pytest
 
 from benchmark.runtime import sforge_warm_start as warm
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.cli import main
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
@@ -26,12 +25,7 @@ from loopx.hosts.research_checkpoint import _loopx_state_components, research_co
 def release_source_lease():
     return False
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "full-loopx-checkpoint-restore-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture

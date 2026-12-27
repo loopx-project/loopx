@@ -28,16 +28,10 @@ from loopx.hosts.oar_client import OarHostError
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, configure_native_goal_check
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "managed-turn-oar-agy-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 class _FakeOarClient:
@@ -407,37 +401,20 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     assert opened["cwd"] == str(checkout) and not opened.get("resume")
     assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
     # A transient discovery error cannot prove that the member has no receiver.
-    from loopx.chat import store as chat_store
     from loopx.chat.session_open import ManagedSessionConflict
 
-    read = chat_store._read_json
-    failures = []
-
-    def fail_once(path):
-        if path == store.sessions_root / sid / "session.json" and not failures:
-            failures.append(path)
-            raise OSError("unavailable receiver")
-        return read(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(chat_store, "_read_json", fail_once)
-        with pytest.raises(ManagedSessionConflict):
-            create()
-    assert failures == [store.sessions_root / sid / "session.json"]
-    scan = os.scandir
-    failures.clear()
-
-    def fail_scan_once(path):
-        if str(path) == str(store.sessions_root) and not failures:
-            failures.append(path)
-            raise OSError("unavailable session directory")
-        return scan(path)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(os, "scandir", fail_scan_once)
-        with pytest.raises(ManagedSessionConflict):
-            create()
-    assert len(failures) == 1
+    # Fault the files observed by the TypeScript store. Patching Python
+    # readers cannot exercise session.iter_metadata across the process boundary.
+    for path in (store.sessions_root / sid / "session.json", store.sessions_root):
+        saved = path.rename(path.with_name(path.name + ".saved"))
+        try:
+            path.write_bytes(b"{")
+            with pytest.raises(ManagedSessionConflict) as conflict:
+                create()
+            assert isinstance(conflict.value.__cause__, (OSError, ValueError))
+        finally:
+            path.unlink(missing_ok=True)
+            saved.rename(path)
     with pytest.raises(ManagedSessionConflict):
         create()
     assert len(client.opens) == 1 and not client.prompts

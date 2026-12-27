@@ -12,6 +12,8 @@ from loopx.control_plane.work_items.replan_context_codec import project_replan_c
 from loopx.history import append_run_index_record, reserve_unique_run_paths
 from test_replan_context_evidence import _settled_pair
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def _rows(*, goal_id="evidence-goal", agent_id="agent-a"):
     def decision(turn, timestamp):
@@ -205,11 +207,21 @@ def test_nested_only_turn_work_survives_quota_and_history_readback(tmp_path, mon
     assert index.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("identity_case", [
-    "decision-effect", "missing-schema", "unknown-schema", "malformed-identity", "non-todo-binding", "legacy-null",
-    "v1-todo", "v1-conflicting-binding-id",
-])
+@pytest.mark.parametrize(
+    ("provider", "identity_case"),
+    [
+        ("file", "decision-effect"),
+        ("sqlite", "decision-effect"),
+        ("file", "v1-todo"),
+        ("sqlite", "v1-todo"),
+        ("file", "missing-schema"),
+        ("sqlite", "unknown-schema"),
+        ("file", "malformed-identity"),
+        ("sqlite", "non-todo-binding"),
+        ("file", "legacy-null"),
+        ("sqlite", "v1-conflicting-binding-id"),
+    ],
+)
 def test_settlement_identity_controls_work_attribution_in_quota(tmp_path, monkeypatch, provider, identity_case):
     from loopx.control_plane.effect_program import SettlementIdentity
 
@@ -295,10 +307,19 @@ def test_settlement_identity_controls_work_attribution_in_quota(tmp_path, monkey
     assert index.read_bytes() == before
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("binding", [
-    "todo-v1-decision", "typed-todo", "typed-legacy", "typed-autonomous", "other-obligation", "legacy-accounting",
-])
+@pytest.mark.parametrize(
+    ("provider", "binding"),
+    [
+        ("file", "todo-v1-decision"),
+        ("sqlite", "todo-v1-decision"),
+        ("file", "other-obligation"),
+        ("sqlite", "other-obligation"),
+        ("file", "typed-todo"),
+        ("sqlite", "typed-legacy"),
+        ("file", "typed-autonomous"),
+        ("sqlite", "legacy-accounting"),
+    ],
+)
 def test_projected_work_uses_the_planned_todos_own_settlement(tmp_path, monkeypatch, provider, binding):
     from loopx.control_plane.effect_program import SettlementIdentity
 

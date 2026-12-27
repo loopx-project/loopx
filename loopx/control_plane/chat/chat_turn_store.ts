@@ -32,6 +32,7 @@ import {
   throwChatValueError,
   turnPath,
   utcNowIso,
+  STREAM_WRITE_LOCK_MS,
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
@@ -169,6 +170,53 @@ export async function historyTurns(params: JsonObject): Promise<JsonObject> {
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const ids = params.turn_ids;
   if (!Array.isArray(ids) || ids.length > 200) throwChatValueError("expected a bounded history page");
+  const feedback = params.feedback === true;
+  if (feedback && (params.collaboration === true || ids.length > 16)) {
+    throwChatValueError("expected a bounded feedback page");
+  }
+  if (params.collaboration === true || feedback) {
+    // Both private readers require positional misses and exact receipt number tokens.
+    const turns: (JsonObject | null)[] = [];
+    const numbers: SourceNumbers = new WeakMap();
+    for (let i = 0; i < ids.length; i += 4) {
+      turns.push(...await Promise.all(ids.slice(i, i + 4).map(async id => {
+        const tid = requireNonEmptyString(id, "turn_id");
+        const path = turnPath(paths, sessionId, tid);
+        const parsed = await loadTurnFromPath(path, paths);
+        if (!parsed) return null;
+        const turn = parsed.value;
+        if (turn.session_id !== sessionId) {
+          if (feedback) return null;
+          throwChatValueError("collaboration Turn identity changed");
+        }
+        // A replaced Turn within this Session cannot supply a receipt for this slot.
+        if (turn.turn_id !== tid) return null;
+        if (feedback) {
+          if (turn.origin !== "native_loopx" || turn.loopx_execution !== true || !isRecord(turn.response)) return null;
+          const row = {
+            session_id: sessionId, turn_id: tid, status: turn.status, origin: turn.origin,
+            loopx_execution: true, _automatic_continuation: turn._automatic_continuation,
+            loopx_request: turn.loopx_request,
+            response: { message: turn.response.message, native_loopx: turn.response.native_loopx },
+          };
+          copySourceNumbersForTree(row, parsed.numbers, numbers);
+          return row;
+        }
+        let response: JsonObject | null = null;
+        if (isRecord(turn.response)) {
+          response = {};
+          for (const key of ["context_handoff_receipt", "context_handoff_receipts"]) {
+            if (Object.hasOwn(turn.response, key)) response[key] = turn.response[key];
+          }
+        }
+        const row = { turn_id: tid, status: turn.status, origin: turn.origin,
+          client_turn_id: turn.client_turn_id, response };
+        copySourceNumbersForTree(row, parsed.numbers, numbers);
+        return row;
+      })));
+    }
+    return { turns, source_number_tokens: collectOutputNumberTokens({ turns }, numbers) };
+  }
   const turns: JsonObject[] = [];
   for (const id of new Set(ids)) {
     const turnId = requireNonEmptyString(id, "turn_id");
@@ -318,7 +366,7 @@ export async function retainNativeResult(params: JsonObject): Promise<JsonObject
   return { ok: true };
 }
 
-export async function updateTurn(params: JsonObject): Promise<JsonObject> {
+export async function updateTurn(params: JsonObject, timeoutMs = STREAM_WRITE_LOCK_MS): Promise<JsonObject> {
   const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const turnId = requireNonEmptyString(params.turn_id, "turn_id");
@@ -454,7 +502,7 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
         source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
       };
     },
-    { heldLocks },
+    { heldLocks, timeoutMs },
   );
 }
 

@@ -390,6 +390,11 @@ Paired diffs do not certify translation accuracy.
 
 ## Planning, Research, And Adaptive Intelligence
 
+- [Actionable Suggestions and Trajectory-Driven Self-Improvement Loop v0](actionable-suggestions-and-rsi-loop-v0.md)
+  ([中文版](actionable-suggestions-and-rsi-loop-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only; no Core suggestion persistence, trajectory miner, or default change has shipped.
+  - **Current boundary:** Defines a sidecar Core `SuggestionProposal` queue and suppression memory (without adding a new Goal lifecycle stage), unifies external signals with local redacted trajectory friction mining, requires root-cause + visual/engineering draft per card, transfers execution authority only on explicit owner `adopt` into Canonical Todo, and evaluates outcomes via 7-day Reflect recurrence and compensatory-turn share.
+
 - [Mechanism Convergence and the Experience Reuse Loop v0](mechanism-convergence-and-learning-loop-v0.md)
   ([中文版](mechanism-convergence-and-learning-loop-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only; budgeted method feedback and structural convergence, with no runtime change.

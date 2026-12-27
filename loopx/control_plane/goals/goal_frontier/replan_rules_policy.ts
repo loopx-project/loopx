@@ -7,6 +7,7 @@
  * in-process so deriving a frontier obligation executes in a single crossing).
  */
 
+import { projectOutcomeContinuity } from "./outcome_continuity.ts";
 import { canonicalAuthorityJson } from "../../coordination/authority_store_codec.ts";
 import type { JsonObject, JsonValue } from "../../effect_program.ts";
 import { EffectRuntimeRequestError } from "../../effect_runtime_errors.ts";
@@ -20,6 +21,8 @@ import {
   ensureReplanNoveltyPolicy,
   normalizeReplanObligationId,
 } from "../../work_items/autonomous_replan_policy_rules.ts";
+
+import { buildGoalFrontierProjection } from "./frontier_read_model.ts";
 
 export const GOAL_FRONTIER_REPLAN_RULE_POLICY_REQUEST_SCHEMA =
   "goal_frontier_replan_rule_policy_request_v0";
@@ -780,10 +783,25 @@ export function evaluateGoalFrontierReplanRules(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("goal-frontier replan rules schema mismatch");
   }
   const operation = requireNonEmptyString(request.operation, "operation");
+  if (operation === "outcome_continuity") {
+    const lanes = decodeObjectList(request.lanes, "lanes");
+    return {
+      schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA,
+      projections: lanes.map(lane => projectOutcomeContinuity({
+        ...lane, goal_id: request.goal_id, status_payload: request.status_payload, run: request.run,
+      })),
+    };
+  }
   if (operation === "select") {
     return {
       schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA,
       decision: selectGoalFrontierReplanRule(request.facts),
+    };
+  }
+  if (operation === "project_frontier") {
+    return {
+      schema_version: GOAL_FRONTIER_REPLAN_RULE_POLICY_RESULT_SCHEMA,
+      projection: buildGoalFrontierProjection(request),
     };
   }
   if (operation === "build_obligation") {

@@ -396,6 +396,9 @@ test('recency follows host activity until cutover and only the exact receiver af
 });
 
 test('live sidebars share pinned activity reads and the last disconnect stops them', async t => {
+  // Construct and dispose the manager under the same clock. A mocked
+  // clearInterval cannot cancel an already-running native quota watcher.
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const { call, selection, manager, service, target, activityReads, store, thread } = await setup(t);
   assert.equal((await call(await selection())).handoff.phase, 'completed');
   const observed = () => manager.listThreads().find(row => row.id === thread.id)!.updatedAt;
@@ -404,7 +407,6 @@ test('live sidebars share pinned activity reads and the last disconnect stops th
     assert.equal(observed(), target.last_activity_at);
   };
   activityReads.length = 0;
-  t.mock.timers.enable({ apis: ['setInterval'] });
   const now = Date.now();
   target.last_activity_at = new Date(now - 2000).toISOString();
   const first = service.watchManagedActivity();
