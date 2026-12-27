@@ -408,3 +408,39 @@ def test_workspace_close_releases_inflight_reads_and_bounds_backlog():
         reader.close()
     assert all(pipe.closed for pipe in pipes)
     assert all(not worker.is_alive() for worker in workers)
+
+
+def test_workspace_index_reuse_requires_unchanged_bytes_and_detaches_results(status_server, monkeypatch):
+    from loopx import history
+
+    server, _ = status_server
+    index = server.runtime_root / "goals/goal-alpha/runs/index.jsonl"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    row = {"goal_id": "goal-alpha", "agent_id": "alpha", "generated_at": "2025-01-01T00:00:00Z",
+           "extra": {"text": "first"}}
+    index.write_text(json.dumps(row) + "\n")
+    reads = []
+    original = history.load_index_snapshot
+
+    def counted(path, **kw):
+        reads.append(path)
+        return original(path, **kw)
+
+    def fetch():
+        return history.collect_history(
+            registry_path=server.registry_path, runtime_root=server.runtime_root, goal_id=None,
+            limit=1, index_observer=lambda *args: None,
+        )["goals"][0]["latest_runs"]
+
+    monkeypatch.setattr(history, "load_index_snapshot", counted)
+    token = history.workspace_history_sources.set({})
+    try:
+        fetch()[0]["extra"]["text"] = "edited"
+        assert fetch()[0]["extra"]["text"] == "first"
+        assert reads == [index]
+        index.write_text(index.read_text().replace("first", "other"))
+        assert fetch()[0]["extra"]["text"] == "other"
+        index.unlink()
+        assert fetch() == []
+    finally:
+        history.workspace_history_sources.reset(token)

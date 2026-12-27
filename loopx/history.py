@@ -6,6 +6,7 @@ import json
 import os
 import stat
 from contextlib import nullcontext
+from contextvars import ContextVar
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from heapq import merge
@@ -590,6 +591,31 @@ def latest_status_run(runs: Sequence[dict[str, object]]) -> dict[str, object] | 
     return None
 
 
+# Set only inside the isolated workspace reader. The existing Turn source
+# reopens and hashes the complete index before lending a decode. No projected
+# status, host observation, permission, artifact or retry decision is cached.
+workspace_history_sources: ContextVar[dict[Path, TurnHistorySource] | None] = ContextVar(
+    "workspace_history_sources", default=None,
+)
+
+
+def _retain_workspace_source(sources: dict[Path, TurnHistorySource], path: Path, source: TurnHistorySource) -> None:
+    entry = source.entry
+    if entry is None or entry.snapshot.source_revision is None:
+        return
+    amount = entry.snapshot.source_revision[2]
+    # Bound by encoded bytes and number of indexes. Oversize sources still read normally.
+    if amount > 256 * 1024**2:
+        return
+    sources.pop(path, None)
+    while sources and (len(sources) >= 32 or amount + sum(
+        row.entry.snapshot.source_revision[2] for row in sources.values()
+        if row.entry and row.entry.snapshot.source_revision
+    ) > 256 * 1024**2):
+        del sources[next(iter(sources))]
+    sources[path] = source
+
+
 def collect_history(
     *,
     registry_path: Path,
@@ -654,6 +680,11 @@ def collect_history(
             return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
         source = _turn_source if not tolerate_undecodable and normalized_goal_id == current_goal_id else None
+        workspace = workspace_history_sources.get() if (
+            normalized_goal_id is None and index_observer and not tolerate_undecodable and registry_member
+        ) else None
+        if workspace is not None:
+            source = workspace.get(index_path) or TurnHistorySource()
         index_snapshot = source.verified(index_path) if source else None
         if index_snapshot is None:
             if source:
@@ -664,6 +695,8 @@ def collect_history(
             )
             if source and index_snapshot.source_revision is not None:
                 source.entry = TurnHistoryEntry(index_path, index_snapshot)
+                if workspace is not None:
+                    _retain_workspace_source(workspace, index_path, source)
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
