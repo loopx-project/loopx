@@ -330,7 +330,6 @@ export function createEffectRuntimeHandlers(
     ["agent.preferences", lazyHandler(() => import("./capabilities/agent_preferences.ts"), ({agentPreferences}) => agentPreferences)],
     ["decision_context.hook", lazyHandler(() => import("./capabilities/decision_context_hook.ts"), ({decisionContextHook}) => decisionContextHook)],
     ["todo.archive.capture_dependencies", lazyHandler(() => Promise.all([import("./todos/archive_capture.ts"), import("./coordination/source_transfer.ts")]), ([{captureArchivedTodoDependencies}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("todo.archive.capture_dependencies", captureArchivedTodoDependencies))],
-    ["agent.supervisor.plan_append", lazyHandler(() => import("./agents/supervisor_event_append.ts"), ({planSupervisorEventAppend}) => planSupervisorEventAppend)],
     ["agent.management_projection.build", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({projectAgentManagement}) => projectAgentManagement)],
     ["agent.management_projection.goals", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({projectAgentGoals}) => projectAgentGoals)],
     ["agent.management_projection.registered_ids", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({projectRegisteredAgentIds}) => projectRegisteredAgentIds)],

@@ -2,10 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  createEffectRuntimeHandlers,
-  dispatchEffectRuntimeMethod,
-} from "../../loopx/control_plane/effect_runtime_handlers.ts";
-import {
   buildActiveStateEntry,
   buildRewardCoordination,
   compactReward,
@@ -16,14 +12,8 @@ import {
   insertProgressLedgerEntry,
   renderRewardMarkdown,
   REWARD_RENDERING_POLICY_REQUEST_SCHEMA,
-  REWARD_RENDERING_POLICY_RESULT_SCHEMA,
   updateFrontmatterTimestamp,
 } from "../../loopx/control_plane/runtime/reward_rendering_policy.ts";
-
-const handlers = createEffectRuntimeHandlers({
-  fingerprint: "test-fingerprint",
-  requestShutdown: () => undefined,
-});
 
 test("compactReward validates reward/lesson values, deduplicates lists, and caps lengths", () => {
   const compacted = compactReward({
@@ -143,35 +133,29 @@ test("frontmatter update, Progress Ledger insertion, coordination, and Markdown 
   assert.match(markdown, /- dry_run: `False`/);
 });
 
-test("runtime.reward_rendering.project handler dispatches and fails closed", async () => {
-  const response = (await dispatchEffectRuntimeMethod(
-    handlers,
-    "runtime.reward_rendering.project",
-    {
-      schema_version: REWARD_RENDERING_POLICY_REQUEST_SCHEMA,
-      operation: "describe_run_overlay_effect",
-      appended: false,
-      dry_run: true,
-      index_path: "runs/index.jsonl",
-    },
-  )) as Record<string, unknown>;
-  assert.equal(response.schema_version, REWARD_RENDERING_POLICY_RESULT_SCHEMA);
-  assert.equal(response.description, "预览：不会写 `runs/index.jsonl`");
+test("one reward plan owns coordination, the ledger entry and duplicate detection", () => {
+  const request = {
+    schema_version: REWARD_RENDERING_POLICY_REQUEST_SCHEMA,
+    operation: "plan_reward", goal_id: "sample", fallback_recorded_at: "2026-10-01",
+    state_text: "---\nupdated_at: old\n---\n## Progress Ledger\n",
+  };
+  const plan = evaluateRewardRenderingPolicy(request);
+  assert.equal(plan.inserted, true);
+  assert.match(String(plan.text), /updated_at: 2026-10-01/);
+  assert.ok(String(plan.text).includes(String(plan.entry)));
+  const text = String(plan.text).replace("updated_at: 2026-10-01", "updated_at: later");
+  const replay = evaluateRewardRenderingPolicy({...request, state_text: text});
+  assert.equal(replay.inserted, false);
+  assert.equal(replay.text, text);
+  assert.throws(() => evaluateRewardRenderingPolicy({...request, state_text: 7}), /state_text/);
+});
 
+test("scope compaction and validation remain bounded", () => {
   assert.deepEqual(
     compactScopeValue(["a", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]),
     ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"],
   );
-  const scopeResp = (await dispatchEffectRuntimeMethod(
-    handlers,
-    "runtime.reward_rendering.project",
-    {
-      schema_version: REWARD_RENDERING_POLICY_REQUEST_SCHEMA,
-      operation: "compact_reward_lesson_scope_value",
-      value: { lane: " reward ", empty: "" },
-    },
-  )) as Record<string, unknown>;
-  assert.deepEqual(scopeResp.value, { lane: "reward" });
+  assert.deepEqual(compactScopeValue({lane: " reward ", empty: ""}), {lane: "reward"});
 
   assert.throws(
     () =>

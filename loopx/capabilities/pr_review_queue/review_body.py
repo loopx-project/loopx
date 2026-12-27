@@ -92,6 +92,7 @@ class PublishedModelDeclaration:
     source: str | None
     reasoning_effort: str | None
     has_model_actor: bool
+    review_role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -297,6 +298,27 @@ def _reviewer_field(text: str) -> str:
     return text
 
 
+_REVIEWER_ROLE_TOKEN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$", re.IGNORECASE)
+
+
+def _extract_reviewer_role_fields(fields: list[str]) -> tuple[list[str], str | None, bool]:
+    remaining: list[str] = []
+    roles: list[str] = []
+    for field in fields:
+        name, sep, text = field.partition("=")
+        key = _reviewer_field(name).casefold()
+        if sep and key in ("role", "review_role"):
+            value = _reviewer_field(text)
+            if not _REVIEWER_ROLE_TOKEN.fullmatch(value):
+                return remaining, None, False
+            roles.append(value)
+        else:
+            remaining.append(field)
+    if len(roles) > 1:
+        return remaining, None, False
+    return remaining, (roles[0] if roles else None), True
+
+
 def _keyed_reviewer_fields(fields: list[str]) -> dict[str, str] | None:
     values: dict[str, str] = {}
     for field in fields:
@@ -304,9 +326,14 @@ def _keyed_reviewer_fields(fields: list[str]) -> dict[str, str] | None:
         key = _reviewer_field(name).casefold()
         if key == "declaration_source":
             key = "source"
-        if not sep or key not in ("model", "provider", "source", "reasoning_effort") or key in values:
+        if key == "review_role":
+            key = "role"
+        if not sep or key not in ("model", "provider", "source", "reasoning_effort", "role") or key in values:
             return None
-        values[key] = _reviewer_field(text)
+        value = _reviewer_field(text)
+        if key == "role" and not _REVIEWER_ROLE_TOKEN.fullmatch(value):
+            return None
+        values[key] = value
     return values if all(values.get(key) for key in ("model", "provider", "source")) else None
 
 
@@ -331,9 +358,11 @@ def parse_model_reviewer_line(line: str) -> PublishedModelDeclaration | None:
 
     source: str | None = None
     effort: str | None = None
+    review_role: str | None = None
     explicit_effort = False
     if compact:
-        if len(fields) != 2 or len(basis) > 2:
+        fields, review_role, ok = _extract_reviewer_role_fields(fields)
+        if not ok or len(fields) != 2 or len(basis) > 2:
             return None
         model, provider = fields
         source = basis[0]
@@ -346,9 +375,11 @@ def parse_model_reviewer_line(line: str) -> PublishedModelDeclaration | None:
             return None
         model, provider, source = keyed["model"], keyed["provider"], keyed["source"]
         effort = keyed.get("reasoning_effort")
+        review_role = keyed.get("role")
         explicit_effort = effort is not None
     else:
-        if not 2 <= len(fields) <= 4:
+        fields, review_role, ok = _extract_reviewer_role_fields(fields)
+        if not ok or not 2 <= len(fields) <= 4:
             return None
         if len(fields) == 3 and fields[0].casefold() in REVIEWER_DECLARATION_SOURCES:
             fields = fields[1:] + fields[:1]
@@ -373,7 +404,7 @@ def parse_model_reviewer_line(line: str) -> PublishedModelDeclaration | None:
                 return None
         elif effort not in (*REASONING_EFFORTS, "effort_unavailable"):
             return None
-    return PublishedModelDeclaration(model, provider, source, effort, has_model_actor)
+    return PublishedModelDeclaration(model, provider, source, effort, has_model_actor, review_role)
 
 
 def normalized_review_prose(prose: str) -> str:

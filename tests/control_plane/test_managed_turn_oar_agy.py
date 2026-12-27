@@ -403,21 +403,18 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     # A transient discovery error cannot prove that the member has no receiver.
     from loopx.chat.session_open import ManagedSessionConflict
 
-    session_file = store.sessions_root / sid / "session.json"
-    original_session_bytes = session_file.read_bytes()
-    session_file.write_bytes(b"{")
-    try:
-        with pytest.raises(ManagedSessionConflict):
-            create()
-    finally:
-        session_file.write_bytes(original_session_bytes)
-    sessions_mode = store.sessions_root.stat().st_mode
-    store.sessions_root.chmod(0o000)
-    try:
-        with pytest.raises(ManagedSessionConflict):
-            create()
-    finally:
-        store.sessions_root.chmod(sessions_mode)
+    # Fault the files observed by the TypeScript store. Patching Python
+    # readers cannot exercise session.iter_metadata across the process boundary.
+    for path in (store.sessions_root / sid / "session.json", store.sessions_root):
+        saved = path.rename(path.with_name(path.name + ".saved"))
+        try:
+            path.write_bytes(b"{")
+            with pytest.raises(ManagedSessionConflict) as conflict:
+                create()
+            assert isinstance(conflict.value.__cause__, (OSError, ValueError))
+        finally:
+            path.unlink(missing_ok=True)
+            saved.rename(path)
     with pytest.raises(ManagedSessionConflict):
         create()
     assert len(client.opens) == 1 and not client.prompts

@@ -1825,14 +1825,16 @@
 /* ==========================================================================
    6. Pure-White 1px Inline Decision Card (1 / 2 / 3 (esc)) + Quiet Composer
    ========================================================================== */
-/* solid chrome: keep scroller strictly between topbar and composer so nothing clips behind either bar */
+/* Keep solid topbar clear, while letting .scroller extend to the viewport bottom behind the
+   transparent floating .composer-slot so conversation text flows cleanly beside status pills
+   and below the composer capsule; matching padding-bottom keeps the final line unobstructed. */
 .main:has(> .composer-slot) > .scroller {
   margin-top: 0;
-  margin-bottom: 0;
+  margin-bottom: calc(-1 * var(--chat-bottom-overlap, 0px));
   padding-top: 12px;
-  padding-bottom: 24px;
+  padding-bottom: calc(var(--chat-bottom-overlap, 0px) + var(--composer-clear, 24px));
   scroll-padding-top: 12px;
-  scroll-padding-bottom: 24px;
+  scroll-padding-bottom: calc(var(--chat-bottom-overlap, 0px) + var(--composer-clear, 24px));
 }
 
 /* Unify Steward page chrome with regular chat: solid in-flow topbar, flat topbar buttons, zero outer scroller padding. */
@@ -1884,28 +1886,103 @@
   border-color: var(--wb-border-card);
 }
 
+/* Keep the floating bottom chrome transparent so scrolling conversation text passes cleanly
+   beside status pills and below the composer capsule instead of painting an opaque slab.
+   Empty wrapper space lets scroll/tap pass straight through to .scroller; interactive controls
+   opt back into pointer events. */
 .composer-slot {
   position: relative;
   z-index: 12;
-  background: var(--bg) !important;
-  padding-top: 8px;
+  background: transparent !important;
+  padding-top: 0;
+  pointer-events: none;
 }
 
-.composer-slot::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: -20px;
-  height: 20px;
+.composer-slot::before,
+.composer-slot::after {
+  display: none !important;
+}
+
+.composer-slot > .main-dock,
+.composer-slot > .main-dock > .wb-sup-pills,
+.composer-slot > .composer,
+.composer-slot > .composer > .composer-anchor {
   pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--bg));
+}
+
+.composer-slot .composer-box,
+.composer-slot .wb-sup-pill,
+.composer-slot .wb-sup-card,
+.composer-slot .steward-chat-retained-receipts,
+.composer-slot .goal-todo-dock,
+.composer-slot .goal-card,
+.composer-slot .writing-bar,
+.composer-slot .action-sheet,
+.composer-slot .voice-orb,
+.composer-slot .voice-reconnect-row,
+.composer-slot .team-task-notice,
+.composer-slot .agent-handoff-source,
+.composer-slot .turn-feedback,
+.composer-slot .work-summary,
+.composer-slot .original-queue-tray,
+.composer-slot .original-reply-access,
+.composer-slot .pop-panel,
+.composer-slot .queue,
+.composer-slot button,
+.composer-slot a,
+.composer-slot input,
+.composer-slot textarea,
+.composer-slot select,
+.composer-slot [role="dialog"] {
+  pointer-events: auto;
+}
+
+/* Keep the floating back-to-bottom button cleanly above .composer-slot without blocking empty space. */
+.jump-anchor {
+  z-index: 14;
+  pointer-events: none;
+}
+
+.jump-anchor > .jump-btn {
+  pointer-events: auto;
+  background: var(--surface) !important;
+  border: 1px solid var(--wb-border-card) !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08) !important;
 }
 
 .composer-box {
   background: var(--surface) !important;
   border: 1px solid var(--wb-border-card) !important;
-  transition: border-color 0.14s ease;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06) !important;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .composer-box {
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34) !important;
+  }
+  :root:not([data-theme='light']) .jump-anchor > .jump-btn {
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.36) !important;
+  }
+}
+
+:root[data-theme='dark'] .composer-box,
+[data-theme='dark'] .composer-box {
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34) !important;
+}
+
+:root[data-theme='dark'] .jump-anchor > .jump-btn,
+[data-theme='dark'] .jump-anchor > .jump-btn {
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.36) !important;
+}
+
+@media (max-width: 640px) {
+  .main:has(> .composer-slot) {
+    --composer-clear: 24px;
+  }
+  .composer-slot > .composer {
+    padding-bottom: calc(8px + var(--safe-bottom));
+  }
 }
 
 /* Open (focused or with content): a quiet rounded box; the phone's unfocused pill keeps its own
@@ -2368,7 +2445,8 @@
   gap: 6px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .wb-sup-pill.is-needs {
@@ -2402,7 +2480,7 @@
   font-weight: 600;
 }
 .wb-sup-pill.is-progress.is-live:not(.is-active) {
-  background: var(--loopx-blue-soft, rgba(47, 91, 211, 0.12));
+  background: color-mix(in srgb, var(--loopx-blue, #2f5bd3) 14%, var(--surface));
   color: var(--loopx-blue, #2f5bd3);
 }
 .wb-sup-pill.is-active .sidebar-ws-dot.is-running {
@@ -2422,8 +2500,11 @@
     background: rgba(72, 152, 255, 0.16);
     color: #6cb2ff;
   }
+  :root:not([data-theme='light']) .wb-sup-pill {
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
+  }
   :root:not([data-theme='light']) .wb-sup-pill.is-needs {
-    background: rgba(43, 127, 255, 0.18);
+    background: color-mix(in srgb, #2b7fff 22%, var(--surface));
     color: #6cb2ff;
   }
   :root:not([data-theme='light']) .wb-sup-pill.is-needs.is-active,
@@ -2450,9 +2531,14 @@
   color: #6cb2ff;
 }
 
+:root[data-theme='dark'] .wb-sup-pill,
+[data-theme='dark'] .wb-sup-pill {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
 :root[data-theme='dark'] .wb-sup-pill.is-needs,
 [data-theme='dark'] .wb-sup-pill.is-needs {
-  background: rgba(43, 127, 255, 0.18);
+  background: color-mix(in srgb, #2b7fff 22%, var(--surface));
   color: #6cb2ff;
 }
 
@@ -2671,9 +2757,11 @@
 /* ==========================================================================
    7. #10153 New Loop Empty State: Minimal 2x2 Single-Line Pills + Feather Discovery
    ========================================================================== */
+.main:has(> .composer-slot) > .scroller:has(> .empty.empty-loop-start),
 .scroller:has(> .empty.empty-loop-start) {
   display: flex;
   flex-direction: column;
+  margin-bottom: 0;
   padding-top: 12px;
   padding-bottom: 24px;
 }
