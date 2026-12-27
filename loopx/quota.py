@@ -477,7 +477,6 @@ def quota_status(
     spent_slots = _int_number(payload.get("spent_slots"), default=0)
     allowed_slots = _int_number(payload.get("allowed_slots"), default=0)
     unreadable_count = _int_number(payload.get("unreadable_event_count"), default=0)
-
     if goal_is_stopped(goal):
         state = "paused"
         reason = "goal is stopped by owner; automatic agent turns are paused"
