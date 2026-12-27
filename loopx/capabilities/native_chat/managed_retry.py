@@ -565,11 +565,15 @@ def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
             and events[-1]["payload"].get("error_code") == prior.get("error_code"))
 
 
+def bind_held_review(request: dict[str, Any], proof: dict[str, str]) -> None:
+    """Initial submission and recovery must reconstruct the same persisted request."""
+    request["idle_delegation" if "frontier_revision" in proof else "held_frontier_bypass"] = proof
+
+
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
-    obligation: str | None = None, evidence: dict[str, str] | None = None,
-    bypass: dict[str, str] | None = None,
+    obligation: str | None = None, review: dict[str, str] | None = None,
 ) -> Recover:
     """The adapter observes the existing records. Managed admission decides whether to proceed."""
     def probe(operation: str, prior: Mapping[str, Any]) -> bool:
@@ -593,10 +597,8 @@ def recovery_probe(
             request["registered_watch"] = watch
         if choices is not None:
             request["advancement_choices"] = choices
-        if evidence is not None:
-            request["idle_delegation"] = evidence
-        if bypass is not None:
-            request["held_frontier_bypass"] = bypass
+        if review is not None:
+            bind_held_review(request, review)
         if actor != request["actor"]:
             return False
         submitted = prior.get("loopx_request")
@@ -1459,11 +1461,11 @@ def _review_retry(
 
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
-    evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
+    review: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
     """Recheck each wait, rejection or interrupted review under one current Quota snapshot."""
     base = replan_operation(obligation)
-    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence, bypass=bypass)
+    recover = recovery_probe(service, actor, obligation=obligation, review=review)
     attempt = 0
     review_history: dict[str, int] = {}
     while True:
@@ -1499,7 +1501,7 @@ def next_replan_attempt(
             candidate, previous = retry_candidate(
                 service.store, actor, operation, prior, recover, observe_client=observe,
             )
-            if (previous.get("status") == "failed" and not candidate and evidence is None and bypass is None
+            if (previous.get("status") == "failed" and not candidate and review is None
                     and (guard.get("replan_action_packet") or {}).get("obligation_id") == obligation):
                 source = prior if previous is not prior else None
                 if source is not None and (previous.get("error_code") != "resume_failed" or not recover(operation, source)):

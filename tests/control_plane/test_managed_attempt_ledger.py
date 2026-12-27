@@ -837,13 +837,13 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
     digest = advancement_snapshot_digest([todo], "worker-a")
     assert digest
 
-    # verify_held_frontier_bypass freshness fence
+    # The same launch fence checks both review sources.
     monkeypatch.setattr(continuation, "native_agent_todos", lambda *_a, **_kw: [todo])
-    continuation.verify_held_frontier_bypass(SimpleNamespace(), actor, {"held_advancement_digest": digest})
+    continuation.verify_idle_review(SimpleNamespace(), actor, {"held_advancement_digest": digest}, tmp_path, tmp_path)
     with pytest.raises(ValueError, match="held frontier changed"):
-        continuation.verify_held_frontier_bypass(SimpleNamespace(), actor, {"held_advancement_digest": "0" * 64})
+        continuation.verify_idle_review(SimpleNamespace(), actor, {"held_advancement_digest": "0" * 64}, tmp_path, tmp_path)
 
-    # Advance_idle_session: user_action_required hold -> invokes _submit_idle_replan(bypass_digest=digest)
+    # Advance_idle_session: user_action_required hold -> offers a held review
     # whereas ordinary wait hold -> returns None (zero spin).
     def _run_idle(stop_kind: str) -> tuple[Any, list[str]]:
         bypass_calls: list[str] = []
@@ -879,11 +879,12 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
 
         monkeypatch.setattr(continuation, "_resolve_managed_advancement_operation_id", fake_resolve)
 
-        def submit(_svc, _act, *, bypass_digest=None, observed=None, cancelled=None):
-            if not bypass_digest:
+        def submit(_svc, _act, *, review=None, intake=None, observed=None, cancelled=None):
+            if not review:
                 return None
             assert callable(cancelled) and not cancelled()
-            bypass_calls.append(bypass_digest)
+            assert intake is None and "frontier_revision" not in review
+            bypass_calls.append(review["held_advancement_digest"])
             return {"turn_id": "t_bypass"}
 
         monkeypatch.setattr(continuation, "_submit_idle_replan", submit)
@@ -1244,3 +1245,28 @@ def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.Monke
     # Explicit disable via LOOPX_AGY_MAX_TRANSCRIPT_BYTES=0 -> never rotate.
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "0")
     assert _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid) is False
+
+
+def test_phase5_held_review_scope_is_bound_and_restored(tmp_path: Path) -> None:
+    from loopx.control_plane.quota.live_decision_turn_reads import held_review_scope, review_requests
+
+    actor = {"goal_id": "g", "agent_id": "a"}
+    proof = {"held_advancement_digest": "d" * 64}
+    request = {"agent_id": "a", "request_id": "r", "request_revision": 2, "unsupplied": True}
+    content = {"ok": True, "unfinished_delegations": {"planning_request": request}}
+    dispatch = {"required_reads": [{"command": "inbox", "hook_id": "manager.context_inbox"}],
+                "contexts": [{"command": "inbox", "content": content}]}
+
+    def read(goal="g", agent="a", root=tmp_path, unbound=True):
+        return review_requests(None, agent, root=root, goal_id=goal, unbound=unbound)
+
+    with held_review_scope(tmp_path, actor, proof):
+        proof["frontier_revision"] = "r:1"
+        assert read() == {"held_frontier_bypass_request": {"agent_id": "a", "frontier_revision": "d" * 64}}
+        assert not any([read(goal="other"), read(agent="other"), read(root=tmp_path / "other"), read(unbound=False)])
+        with held_review_scope(tmp_path, actor, proof):
+            assert not read()
+            projected = review_requests(dispatch, "a", root=tmp_path, goal_id="g", unbound=True)
+            assert projected == {"delegation_planning_request": {"agent_id": "a", "request_id": "r", "request_revision": 2}}
+        assert read()
+    assert not read()
