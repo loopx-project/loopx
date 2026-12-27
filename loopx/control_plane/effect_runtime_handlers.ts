@@ -411,6 +411,7 @@ export function createEffectRuntimeHandlers(
     ["goal.source_session.bind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionBind}) => decideProjectSessionBind)],
     ["goal.source_session.unbind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionUnbind}) => decideProjectSessionUnbind)],
     ["goal.thread_binding.route.decide", lazyHandler(() => import("./goals/thread_binding_route.ts"), ({decideThreadBindingRoute}) => decideThreadBindingRoute)],
+    ["goal.agent_registration.route.decide", lazyHandler(() => import("./goals/thread_binding_route.ts"), ({decideAgentRegistrationRoute}) => decideAgentRegistrationRoute)],
     ["goal.source_session.recreate.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideGoalRecreation}) => decideGoalRecreation)],
     ["goal.source_session.turn_effect.admit", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideSourceTurnEffectAdmission}) => decideSourceTurnEffectAdmission)],
     ["goal.source_session.turn_effect.resolve_absent", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideSourceTurnEffectAbsentResolution}) => decideSourceTurnEffectAbsentResolution)],

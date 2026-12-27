@@ -186,7 +186,7 @@ export function quotaCooldownSeconds(result: JsonObject | null | undefined, quot
  * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
   obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
-  priorDelegation?: unknown; pendingDelegation?: unknown;
+  priorDelegation?: unknown; pendingDelegation?: unknown; retryAfterSeconds?: number;
 } | null, minDelaySeconds = 0): JsonObject {
   if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
       || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
@@ -204,10 +204,13 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
     // The periodic review can itself hold every nominally runnable Todo.
     // Its Goal digest excludes receiver-local requests. Compare the same
     // scoped inbox projection from both grants, without minting a new obligation.
-    if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) return {};
-    // Honor the fresh grant once. Further failures on the obligation still
-    // back off, even if its context keeps changing on each attempt.
-    if (attempt === 1) return {recheck_after_seconds: 0};
+    if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) {
+      if (rejected.retryAfterSeconds === undefined) return {};
+      minDelaySeconds = rejected.retryAfterSeconds;
+    } else if (attempt === 1) {
+      // Honor fresh evidence once. Subsequent reviews still back off.
+      return {recheck_after_seconds: 0};
+    }
   }
   const baseDelay = 60 * Math.min(60, 2 ** Math.min(attempt - 1, 6));
   const boundedMin = Number.isInteger(minDelaySeconds) && minDelaySeconds > 0 ? minDelaySeconds : 0;
