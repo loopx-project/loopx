@@ -253,7 +253,10 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
       || (unselected && event?.error_code === undefined)
       || rejectedChoice);
   if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
-      || typeof prior.started_at !== "string" || typeof prior.first_event_at !== "string"
+      || typeof prior.started_at !== "string"
+      // A verified handoff can interrupt selection before the first output.
+      || (typeof prior.first_event_at !== "string"
+          && !(interrupted && prior.first_event_at === null && event.error_code === "interrupted"))
       || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
       || event.effects_scope !== "current_invocation"
       || (!rejectedChoice && choice?.todo_id !== null)
