@@ -1678,47 +1678,49 @@ def test_close_wins_during_adapter_start_without_reopening_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     store, session_id = _create_chat_session(tmp_path)
     runtime = ChatRuntimeController(store=store, codex_bin="missing-codex")
     adapter = _HealthyChatAdapter()
+    adapter.upstream_thread_id = "late-replacement"
     start_entered = threading.Event()
     release_start = threading.Event()
+    closed = threading.Event()
+    close = store.close_managed_session
+
+    def record_close(sid: str) -> bool:
+        result = close(sid)
+        if result:
+            closed.set()
+        return result
 
     def start_adapter(*_args: object, **_kwargs: object) -> _HealthyChatAdapter:
         start_entered.set()
-        release_start.wait(timeout=2)
+        assert release_start.wait(timeout=2)
         return adapter
 
+    monkeypatch.setattr(store, "close_managed_session", record_close)
     monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
-    resume_error: list[BaseException] = []
-
-    def resume() -> None:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resume = pool.submit(_resume_sample_session, runtime, session_id, tmp_path, objective="resume this session")
         try:
-            _resume_sample_session(runtime, session_id, tmp_path, objective="resume this session")
-        except BaseException as exc:  # pragma: no cover - assertion captures it.
-            resume_error.append(exc)
+            assert start_entered.wait(timeout=2)
+            closing = pool.submit(runtime.close_session, session_id)
+            # Close commits before adapter teardown. Once durable, even an
+            # in-flight restore must reject the closed Session.
+            assert closed.wait(timeout=2)
+            assert not closing.done()
+        finally:
+            release_start.set()
+        with pytest.raises(KeyError, match="chat session was not found"):
+            resume.result(timeout=2)
+        assert closing.result(timeout=2) is True
 
-    worker = threading.Thread(target=resume)
-    worker.start()
-    assert start_entered.wait(timeout=2)
-
-    close_result: list[bool] = []
-    close_worker = threading.Thread(
-        target=lambda: close_result.append(runtime.close_session(session_id))
-    )
-    close_worker.start()
-    time.sleep(0.1)
-    assert close_result == []
-    release_start.set()
-    worker.join(timeout=2)
-    close_worker.join(timeout=2)
-
-    assert not close_worker.is_alive()
-    assert resume_error == []
-    assert close_result == [True]
-    persisted = store.load_session(session_id)
+    persisted = ChatSessionStore(tmp_path).load_session(session_id)
     assert persisted is not None
-    assert persisted["status"] == "closed"
+    assert persisted["status"] == "closed" and persisted["active_turn_id"] is None
+    assert persisted["upstream_thread_id"] == "thread-one"
     assert session_id not in runtime.adapters
     assert adapter.closed is True
 
