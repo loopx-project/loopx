@@ -54,6 +54,8 @@ import type { ProductLoopsService } from './product-loops.js';
 import type { SurfaceListener } from './a2ui-goal-surface.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
 import { createStitchLoopRouter, type GoalDetailLoader } from './stitch-loop-routes.js';
+import { WORKER_SESSION_PROVIDER_ID } from './worker-session-retrieval.js';
+import { evaluateRsiSevenDayReflect, runManualScopedRsiMiner } from './rsi-friction-miner.js';
 
 export interface HttpDeps {
   loopx?: LoopxService;
@@ -663,6 +665,41 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work
     // when LoopX Core is stopped. Unknown actions fail closed here and never become Core writes.
+    if (path === '/api/loopx/rsi-mine' || path === '/api/loopx/rsi-reflect') {
+      if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+      if (!trusted && !authCtx.isPermanentToken) throw new HttpError(403, 'Owner access required');
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid request body');
+      if (path === '/api/loopx/rsi-reflect') {
+        if (!body.goal_id || !body.baseline || !body.current) throw new HttpError(400, 'goal_id, baseline, and current are required');
+        return sendJson(res, 200, evaluateRsiSevenDayReflect({
+          goal_id: String(body.goal_id),
+          baseline: body.baseline,
+          current: body.current,
+          ...(body.prior_week ? { prior_week: body.prior_week } : {}),
+        }));
+      }
+      if (!deps.stewardLedger) throw new HttpError(503, 'steward session retrieval unavailable');
+      const hubOptIn = manager.rsiFrictionMinerEnabled();
+      const result = runManualScopedRsiMiner({
+        optIn: hubOptIn && body.opt_in === true,
+        binding: {
+          caller_agent_id: typeof body.caller_agent_id === 'string' ? body.caller_agent_id : 'steward-supervisor',
+          goal_id: typeof body.goal_id === 'string' ? body.goal_id : '',
+          unit_scope_id: typeof body.unit_scope_id === 'string' ? body.unit_scope_id : '',
+          work_unit_id: typeof body.work_unit_id === 'string' ? body.work_unit_id : '',
+          work_unit_kind: body.work_unit_kind === 'request' ? 'request' : 'todo',
+          allowlisted_providers: Array.isArray(body.allowlisted_providers)
+            ? body.allowlisted_providers.map(String)
+            : [WORKER_SESSION_PROVIDER_ID],
+        },
+        observedWindow: typeof body.observed_window === 'string' ? body.observed_window : 'manual_7d_window',
+        retrieve: (params) => deps.stewardLedger!.retrieveSession({ role: 'supervisor' }, params),
+        ...(body.budget && typeof body.budget === 'object' ? { budget: body.budget } : {}),
+      });
+      return sendJson(res, result.ok ? 200 : result.status === 'budget_exceeded' ? 429 : 403, result);
+    }
+
     if (await stitchLoopRouter(req, res, url, method)) return;
 
     // App-port report preview grant: Bearer-authenticated, zero Core mutation, issues a path-scoped

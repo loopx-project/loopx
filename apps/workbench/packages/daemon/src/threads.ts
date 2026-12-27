@@ -1901,6 +1901,10 @@ export class ThreadManager {
     return value;
   }
 
+  rsiFrictionMinerEnabled(): boolean {
+    return this.store.hubSetting<{ enabled?: boolean }>('rsiFrictionMiner', {}).enabled === true;
+  }
+
   async draftModelPreferences(): Promise<DraftModelPreferences> {
     return readModelPreferences(this.store.hubSetting<unknown>(DRAFT_MODEL_PREFERENCES_KEY, {}));
   }
