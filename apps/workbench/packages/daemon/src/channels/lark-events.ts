@@ -1,8 +1,6 @@
 import {
   LarkEventConsumeSupervisor,
-  defaultBotEventBusLeaseDir,
-  detectBotEventBusConflict,
-  leaseBlockingOwnerToBotConflict,
+  workbenchBotConsumer,
   type LarkBotEventPeer,
 } from '@loopx/lark';
 import {
@@ -115,7 +113,6 @@ export class LarkEvents {
 
   private createConsumer(key: string, profile?: string): ConsumerEntry {
     const identity: 'bot' | 'user' = key.startsWith('im.') ? 'bot' : 'user';
-    const leaseDir = this.options.leaseDir ?? defaultBotEventBusLeaseDir(this.options.env);
     const entry: ConsumerEntry = {
       key,
       status: 'connecting',
@@ -123,56 +120,20 @@ export class LarkEvents {
     };
     const supervisor = new LarkEventConsumeSupervisor({
       executable: this.options.executable,
-      env: this.options.env,
-      eventKey: key,
-      identity,
-      profile,
       schedule: this.options.schedule,
-      beforeConnect: async () => {
-        const loggedIn = await this.channel.ready();
-        if (!supervisor.isRunning()) return { proceed: false, retry: false };
-        if (identity === 'bot' && this.options.botPeers) {
-          let peers: LarkBotEventPeer[] = [];
-          try {
-            peers = await this.options.botPeers();
-          } catch {
-            peers = [];
-          }
-          if (!supervisor.isRunning()) return { proceed: false, retry: false };
-          const conflict = detectBotEventBusConflict({
-            selfOwner: 'workbench-lark-channel',
-            eventKey: key,
-            identity: 'bot',
-            profile: this.channel.settings().profile,
-            appId: this.channel.currentAppId(),
-            peers,
-          });
-          this.channel.setBotConflict(conflict);
-          if (conflict) {
-            return { proceed: false, status: 'busy-elsewhere' };
-          }
-        } else if (identity === 'bot') {
-          this.channel.setBotConflict(null);
-        }
-        if (!loggedIn) {
-          return { proceed: false, status: 'unavailable' };
-        }
-        return { proceed: true, botAppId: this.channel.currentAppId() };
-      },
-      ...(identity === 'bot'
-        ? {
-            lease: {
-              leaseDir,
-              ownerStack: 'workbench-daemon',
-              holderId: 'workbench-lark-channel',
-              onLeaseConflict: (outcome) => {
-                this.channel.setBotConflict(
-                  leaseBlockingOwnerToBotConflict(outcome.blocking_owner, key, 'workbench-lark-channel'),
-                );
-              },
-            },
-          }
-        : {}),
+      ...(identity === 'bot' ? workbenchBotConsumer({
+        owner: 'workbench-lark-channel',
+        eventKey: key,
+        profile,
+        env: this.options.env,
+        leaseDir: this.options.leaseDir,
+        peers: this.options.botPeers,
+        prepare: async () => ({ ready: await this.channel.ready(), appId: this.channel.currentAppId() }),
+        onConflict: conflict => this.channel.setBotConflict(conflict),
+      }) : {
+        identity, eventKey: key, profile, env: this.options.env,
+        beforeConnect: async () => ({ proceed: await this.channel.ready() }),
+      }),
       onStatusChange: (next) => {
         entry.status = next;
         this.publish();

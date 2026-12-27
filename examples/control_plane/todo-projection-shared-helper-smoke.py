@@ -40,13 +40,11 @@ from loopx.control_plane.todos.contract import (  # noqa: E402
     TODO_TASK_CLASS_ADVANCEMENT,
     TODO_TASK_CLASS_MONITOR,
 )
-from loopx.control_plane.todos.todo_semantics import (  # noqa: E402
+from loopx.control_plane.todos.todo_semantics import (
+    read_todo_summary,  # noqa: E402
     todo_item_claimed_by_agent_or_unclaimed as shared_todo_item_claimed_by_agent_or_unclaimed,
     todo_item_is_deferred as shared_todo_item_is_deferred,
     todo_projection_sort_key as shared_todo_projection_sort_key,
-    todo_summary_first_executable_item as shared_first_executable_todo_item,
-    todo_summary_monitor_items as shared_todo_summary_monitor_items,
-    todo_summary_open_task_counts as shared_todo_summary_open_task_counts,
 )
 from loopx.control_plane.scheduler.external_evidence_observation import (  # noqa: E402
     projected_monitor_handle,
@@ -375,7 +373,7 @@ def assert_monitor_item_collection_parity(summary: dict) -> None:
         "todo_monitor_unscheduled",
         "todo_monitor_p0",
     ]
-    selected_ids = [item["todo_id"] for item in shared_todo_summary_monitor_items(summary)]
+    selected_ids = [item["todo_id"] for item in read_todo_summary(summary).monitors]
     assert selected_ids == expected_ids, selected_ids
 
     handle = projected_monitor_handle(summary)
@@ -385,7 +383,7 @@ def assert_monitor_item_collection_parity(summary: dict) -> None:
 
 
 def assert_open_task_count_state_machine(summary: dict) -> None:
-    counts = shared_todo_summary_open_task_counts(summary)
+    counts = read_todo_summary(summary).counts
     assert counts == {
         "open": 5,
         "advancement": 3,
@@ -408,7 +406,7 @@ def assert_open_task_count_state_machine(summary: dict) -> None:
             )
         ],
     }
-    hidden_counts = shared_todo_summary_open_task_counts(hidden_summary)
+    hidden_counts = read_todo_summary(hidden_summary).counts
     assert hidden_counts["open"] == 3, hidden_counts
     # A bounded legacy projection cannot classify the two unseen items.
     assert hidden_counts["advancement"] == 1, hidden_counts
@@ -438,14 +436,14 @@ def assert_open_task_count_state_machine(summary: dict) -> None:
             )
         ],
     }
-    explicit_counts = shared_todo_summary_open_task_counts(explicit_backlog_summary)
+    explicit_counts = read_todo_summary(explicit_backlog_summary).counts
     assert explicit_counts["open"] == 4, explicit_counts
     assert explicit_counts["advancement"] == 1, explicit_counts
     assert explicit_counts["monitor"] == 1, explicit_counts
 
 
 def assert_first_executable_item_parity(summary: dict) -> None:
-    selected = shared_first_executable_todo_item(summary)
+    selected = read_todo_summary(summary).first_executable
     assert isinstance(selected, dict), summary
     assert selected["todo_id"] == "todo_advancement_p0", selected
 

@@ -9,6 +9,8 @@ import pytest
 from loopx.control_plane.quota.live_decision import build_live_quota_should_run_decision
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload, quota_todo_item
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 GOAL = "quota-replan-fixture"
 AGENT = "fixture-agent"

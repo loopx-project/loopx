@@ -34,30 +34,25 @@ def test_diagnose_zero_any_budgets_and_identity() -> None:
     assert diagnose.STATUS_CONTRACT_SIGNAL_LIMIT is contract_projection.STATUS_CONTRACT_SIGNAL_LIMIT
     assert diagnose.USER_DIAGNOSE_PROMPT is diagnose_markdown.USER_DIAGNOSE_PROMPT
     assert diagnose.render_diagnosis_markdown is diagnose_markdown.render_diagnosis_markdown
-    assert diagnose._scheduler_hint_line is diagnose_markdown._scheduler_hint_line
-    assert diagnose._goal_frontier_projection_line is diagnose_markdown._goal_frontier_projection_line
-    assert diagnose._compact_scheduler_hint is diagnose_projection._compact_scheduler_hint
-    assert diagnose._first_agent_todo_text is diagnose_projection._first_agent_todo_text
 
 
 def test_mapping_proxy_projection_and_non_mutating_compaction() -> None:
-    assert diagnose._open_count(MappingProxyType({"open_count": True, "items": [{"text": "a"}]})) == 1
-    assert diagnose._open_count(MappingProxyType({"open": 4})) == 4
-
     source_agent = {"required_reads": ["GOAL.md"], "action_portfolio_ref": "drop", "suggested_action_count": 2}
     source_cli = {"command": "loopx status", "selection_policy_ref": "drop", "selection_command": "drop"}
     contract = MappingProxyType({"agent_channel": source_agent, "cli_channel": source_cli})
-    compacted = diagnose._compact_interaction_contract(contract)
+    packets, ov_ic = diagnose_projection.project_goals(True, None, [{"quota": {
+        "interaction_contract": contract,
+        "user_todo_summary": MappingProxyType({"open_count": True, "items": [{"text": "a"}]}),
+        "agent_todo_summary": MappingProxyType({"open": 4}),
+    }}])
+    assert packets[0]["todo_evidence"]["user_open_count"] == 1
+    assert packets[0]["todo_evidence"]["agent_open_count"] == 4
+    compacted = packets[0]["interaction_contract"]
     assert "action_portfolio_ref" in source_agent
     assert "selection_policy_ref" in source_cli
     assert compacted["agent_channel"] == {"required_reads": ["GOAL.md"]}
     assert compacted["cli_channel"] == {"command": "loopx status"}
 
-    packet: dict[str, object] = {"goal_id": "g1", "interaction_contract": compacted}
-    overview = diagnose._goal_list_view(packet, selected=True)
-    orig_ic = packet["interaction_contract"]
-    ov_ic = overview["interaction_contract"]
-    assert isinstance(orig_ic, dict) and orig_ic["agent_channel"] == {"required_reads": ["GOAL.md"]}
     assert isinstance(ov_ic, dict) and ov_ic == {
         "agent_channel": {},
         "cli_channel": {"command": "loopx status"},
@@ -79,10 +74,10 @@ def test_mapping_proxy_projection_and_non_mutating_compaction() -> None:
             "reset_policy": {"reset_token": "tok-1", "app_automation_initial_rrule": "FREQ=MINUTELY"},
         }
     )
-    compact_hint = diagnose._compact_scheduler_hint(hint)
+    rows, _ = diagnose_projection.project_goals(True, None, [{"quota": {"scheduler_hint": hint}}])
+    compact_hint = rows[0]["quota_signals"]["scheduler_hint"]
     assert "app_automation" in compact_hint and "codex_app" not in compact_hint
-    line = diagnose._scheduler_hint_line(compact_hint)
-    assert line is not None and "app_automation_apply=none" in line
+    assert "app_automation_apply=none" in diagnose.render_diagnosis_markdown({"selected": rows[0]})
 
     md = diagnose.render_diagnosis_markdown(
         MappingProxyType(
@@ -190,7 +185,7 @@ def test_diagnose_offers_scoped_retries_without_selecting_a_peer(
     (None, False, "terminal_no_followup"),
 ])
 def test_diagnose_preserves_scoped_migration_and_terminal_guidance(
-    agent_id: str | None, migration: bool, action: str,
+    agent_id: str | None, migration: bool, action: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     quota = {
         "goal_id": "demo", "effective_action": action, "recommended_action": "original",
@@ -198,10 +193,12 @@ def test_diagnose_preserves_scoped_migration_and_terminal_guidance(
             "registry_migration_required": migration, "registered_agents": ["peer-a", "peer-b"],
         },
     }
-    packet = diagnose._build_goal_packet(
-        status_payload={}, item=None, quota=quota, registry_path=Path("registry.json"),
+    monkeypatch.setattr(diagnose, "collect_status", lambda **kw: {})
+    monkeypatch.setattr(diagnose, "build_quota_should_run", lambda *a, **kw: quota)
+    packet = diagnose.collect_diagnosis(
+        registry_path=Path("registry.json"), runtime_root_override=None, goal_id="demo",
         limit=2, agent_id=agent_id,
-    )
+    )["selected"]
     assert packet["recommended_action"] == "original"
     commands = packet["agent_commands"]
     assert isinstance(commands, list)

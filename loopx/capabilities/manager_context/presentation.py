@@ -1,8 +1,10 @@
 """Owner-local collaboration readback in the conversation that delegated it."""
 
 from collections import OrderedDict
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
+from stat import S_ISREG
 import sys
 from threading import Lock
 from typing import Any
@@ -60,44 +62,87 @@ _PLAIN_TURN_LOCK = Lock()
 _PLAIN_TURN_FINGERPRINTS: OrderedDict[Path, tuple[int, int, int, int, int]] = OrderedDict()
 
 
-def _load_collaboration_turn(store, session_id: str, turn_id: str):
-    turn_path_fn = getattr(store, "_turn_path", None)
-    fp: tuple[int, int, int, int, int] | None = None
-    path: Path | None = None
-    if sys.platform != "win32" and callable(turn_path_fn):
-        try:
-            candidate = turn_path_fn(session_id, turn_id)
-            if isinstance(candidate, Path):
-                path = candidate
-                st = path.stat()
-                fp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
-                with _PLAIN_TURN_LOCK:
-                    if _PLAIN_TURN_FINGERPRINTS.get(path) == fp:
-                        _PLAIN_TURN_FINGERPRINTS.move_to_end(path)
-                        return {"response": {}}
-        except (OSError, ValueError):
-            fp = None
-    load_turn = getattr(store, "load_turn")
-    turn = load_turn(session_id, turn_id) or {}
-    if path is not None and fp is not None and isinstance(turn, dict):
-        response = turn.get("response")
-        if (
-            turn.get("status") in _TERMINAL_STATUSES
-            and isinstance(response, dict)
-            and response.get("context_handoff_receipts") is None
-            and not response.get("context_handoff_receipt")
-        ):
+def _plain_revision(path: Path):
+    st = path.lstat()
+    if not S_ISREG(st.st_mode):
+        raise ValueError("not a regular Turn file")
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+def _collaboration_turns(store, session_id: str, ids: list[str]):
+    turns, revisions, missing = {}, {}, []
+    path_for = getattr(store, "_turn_path", None)
+    for tid in ids:
+        if sys.platform != "win32" and callable(path_for):
             try:
-                st_after = path.stat()
-                if (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns, st_after.st_ctime_ns, st_after.st_size) == fp:
+                path = path_for(session_id, tid)
+                if isinstance(path, Path):
+                    fp = _plain_revision(path)
+                    with _PLAIN_TURN_LOCK:
+                        if _PLAIN_TURN_FINGERPRINTS.get(path) == fp:
+                            _PLAIN_TURN_FINGERPRINTS.move_to_end(path)
+                            turns[tid] = {"response": {}}
+                            continue
+                    revisions[tid] = path, fp
+            except (OSError, ValueError):
+                pass
+        missing.append(tid)
+    if missing:
+        batch = getattr(store, "collaboration_turns", None)
+        turns.update(batch(session_id, missing) if callable(batch) else {
+            tid: store.load_turn(session_id, tid) or {} for tid in missing
+        })
+    for tid, (path, fp) in revisions.items():
+        turn = turns[tid]
+        response = turn.get("response")
+        if (turn.get("status") in _TERMINAL_STATUSES and isinstance(response, dict)
+                and response.get("context_handoff_receipts") is None
+                and not response.get("context_handoff_receipt")):
+            try:
+                if _plain_revision(path) == fp:
                     with _PLAIN_TURN_LOCK:
                         _PLAIN_TURN_FINGERPRINTS[path] = fp
                         _PLAIN_TURN_FINGERPRINTS.move_to_end(path)
                         while len(_PLAIN_TURN_FINGERPRINTS) > _PLAIN_TURN_CACHE_MAX:
                             _PLAIN_TURN_FINGERPRINTS.popitem(last=False)
-            except OSError:
+            except (OSError, ValueError):
                 pass
-    return turn
+    return turns
+
+
+@lru_cache(maxsize=4)
+def _route_discovery(directory: Path):
+    from ..native_chat.file_discovery import FileChatDiscovery
+
+    return FileChatDiscovery()
+
+
+def _recovery_paths(root, session_id, missing_clients, read):
+    """Cache only locator fields. Always reopen candidates for the source and receipt checks."""
+    if not missing_clients:
+        return
+    directory = _resolve("_root")(root) / "roundtrips"
+
+    def read_hint(path):
+        try:
+            return read(path)
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def locate(_path, route):
+        if not route:
+            return None  # Retry transient failures even if the fingerprint stays unchanged.
+        sid, client = route.get("session_id"), route.get("client_turn_id")
+        if not isinstance(sid, str) or (client is not None and not isinstance(client, str)):
+            return {}
+        return {"session_id": sid, "client_turn_id": client}
+
+    for path, hint, _ in _route_discovery(directory).rows_with_fingerprints(
+        directory, sorted(directory.glob("*.json"))[:2000],
+        read=read_hint, project=locate, copy_cached=False,
+    ):
+        if hint and hint["session_id"] == session_id and hint["client_turn_id"] in missing_clients:
+            yield path
 
 
 def project_collaboration(
@@ -109,7 +154,7 @@ def project_collaboration(
         return messages
     # Prefer the saved answer; when it was lost, keep the commitment on the
     # original user message. Never append a synthetic answer or mutate Chat.
-    carriers, turns = {}, {}
+    carriers = {}
     for message in messages if context_messages is None else context_messages:
         tid = message.get("turn_id")
         if not tid or message.get("origin") == "manager_followup":
@@ -132,10 +177,9 @@ def project_collaboration(
             and carriers.get(message.get("turn_id")) == message.get("message_id")
             and message.get("message_id") not in visible_ids
         ] + messages
-    for message in messages:
-        tid = message.get("turn_id")
-        if tid and carriers.get(tid) == message.get("message_id") and tid not in turns:
-            turns[tid] = _load_collaboration_turn(store, session_id, tid)
+    ids = dict.fromkeys(tid for message in messages if (tid := message.get("turn_id"))
+                        and carriers.get(tid) == message.get("message_id"))
+    turns = _collaboration_turns(store, session_id, list(ids))
     # A private managed Session also carries scheduler Turns. Use the
     # original ingress scope before looking for a lost delegation across
     # other Sessions. Preserve the historical fallback for missing origins.
@@ -157,11 +201,7 @@ def project_collaboration(
     # Keep the same bounded historical discovery as the existing Inbox readback.
     read_fn = _resolve("_read")
     is_source_host = _resolve("is_source_chat_host")
-    for path in (
-        sorted((_resolve("_root")(root) / "roundtrips").glob("*.json"))[:2000]
-        if missing_clients
-        else []
-    ):
+    for path in _recovery_paths(root, session_id, missing_clients, read_fn):
         try:
             route = read_fn(path)
             client = route.get("client_turn_id")

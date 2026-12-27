@@ -701,10 +701,10 @@ function unspentFirstFailure(result: JsonObject, observed: JsonObject): boolean 
     && object(result.scheduler).completed !== true;
 }
 
-function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
+function provenReplanHostFailure(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
   const recovery = object(observed.recovery), binding = unspentBinding(result, observed);
   const host = object(result.host).kind;
-  return isQuotaExhaustedHostFailure(result) && unspentFirstFailure(result, observed) && result.agent_selection == null
+  return result.status === "failed" && unspentFirstFailure(result, observed) && result.agent_selection == null
     && observed.automatic === true && object(observed.route).kind === "replan_required"
     && object(observed.route).selected_todo == null
     && binding?.binding_kind === "autonomous_replan" && binding.replan_obligation_id === obligation
@@ -1052,12 +1052,9 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       return replanFollowup(decision, waitCount, null);
     return {};
   }
-  const quotaExhaustedReplan = fresh.route === "replan_required"
-    && result.result_kind === "host_failure"
-    && (result.error_code === "quota_exhausted" || object(result.host_failure).kind === "quota_exhausted");
-  const rejected = (fresh.route === "replan_required"
-    && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"))
-    || quotaExhaustedReplan;
+  const rejected = fresh.route === "replan_required"
+    && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"
+      || result.result_kind === "host_failure");
   const failedChoice = fresh.route !== "replan_required"
     && result.status === "failed"
     && result.ok === false
@@ -1084,11 +1081,19 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || requestedObligation !== obligation) return {};
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
-    if (quotaExhaustedReplan && provenReplanQuotaExhaustion(result, observed, obligation)) {
-      const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
-      return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
-    }
-    if (!provenReplanRejection(result, observed, obligation)) return {};
+    if (result.result_kind === "host_failure") {
+      if (!provenReplanHostFailure(result, observed, obligation)) return {};
+      if (isQuotaExhaustedHostFailure(result)) {
+        const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
+        return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
+      }
+      // An unknown outcome never grants a retry. The existing changed-basis
+      // check below may open a distinct review of the same obligation.
+      const host = object(result.host);
+      if (result.error_code != null || host.kind !== "codex-app-server" || host.kind !== observed.source
+          || host.executable !== "built-in" || !isDeepStrictEqual(result.host_failure,
+            hostFailureRecordRequest({kind: "unknown", attempt_text: "1"}))) return {};
+    } else if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {
       obligation: observed.obligation, deliveredObligation: observed.delivered_obligation,
       context: observed.context, deliveredContext: observed.delivered,

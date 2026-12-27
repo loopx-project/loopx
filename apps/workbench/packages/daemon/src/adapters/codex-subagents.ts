@@ -5,8 +5,9 @@ import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { join } from 'node:path';
+import { createZstdDecompress } from 'node:zlib';
 import type { EventType, StoredEvent } from '../events.js';
-import { findSessionFile } from './session-location.js';
+import { clearSessionFileCache, findSessionFileWithStatus, type SessionFileLookup } from './session-location.js';
 import { sanitizeSubagentLabel, type ObservedHostSubagent, type ObservedHostSubagentStatus } from '../subagent-tool.js';
 import type { SubagentHistory } from './types.js';
 
@@ -14,8 +15,25 @@ const MAX_CODEX_HISTORY_EVENTS = 400;
 const MAX_CODEX_TEXT_CHARS = 32_000;
 const MAX_CODEX_TOOL_OUTPUT_CHARS = 12_000;
 const MAX_CODEX_TOOL_ARG_CHARS = 4_000;
+const MAX_DECOMPRESSED_ROLLOUT_BYTES = 128 * 1024 * 1024;
 
 export const CODEX_SESSION_ID = /^[A-Za-z0-9_-]{4,128}$/;
+
+export function matchesCodexRolloutName(name: string, id: string): boolean {
+  return name.startsWith('rollout-') && (name.endsWith(`-${id}.jsonl`) || name.endsWith(`-${id}.jsonl.zst`));
+}
+
+export async function locateCodexRolloutFile(configDir: string, sessionId: string): Promise<SessionFileLookup> {
+  const live = await findSessionFileWithStatus(join(configDir, 'sessions'), sessionId, 3, matchesCodexRolloutName);
+  if (live.path) return live;
+  const archived = await findSessionFileWithStatus(join(configDir, 'archived_sessions'), sessionId, 3, matchesCodexRolloutName);
+  if (archived.path) return archived;
+  return {
+    path: null,
+    truncated: live.truncated || archived.truncated,
+    rejectedSymlink: live.rejectedSymlink || archived.rejectedSymlink,
+  };
+}
 const CODEX_CHILD_ID = /^[A-Za-z0-9._:-]{6,128}$/;
 const CODEX_CALL_ID = /^[A-Za-z0-9._:-]{1,256}$/;
 const MAX_CACHE_ENTRIES = 128;
@@ -384,11 +402,17 @@ export class CodexLiveSubagentStore {
   }
 }
 
-function boundedLineTransform() {
+function boundedLineTransform(maxTotalBytes?: number) {
   let lineBytes = 0;
+  let totalBytes = 0;
   let dropping = false;
   return new Transform({
     transform(chunk: Buffer, _encoding, callback) {
+      totalBytes += chunk.length;
+      if (maxTotalBytes !== undefined && totalBytes > maxTotalBytes) {
+        callback(new Error('rollout_decompression_limit'));
+        return;
+      }
       let offset = 0;
       while (offset < chunk.length) {
         const newline = chunk.indexOf(0x0a, offset);
@@ -539,18 +563,20 @@ function sameFile(a: Stats, b: Stats) {
 }
 
 async function readSnapshot(path: string, sessionId: string, file: Stats, previous?: RolloutSnapshot) {
+  const compressed = path.endsWith('.zst');
+  if (compressed && file.size === 0) return null;
   const handle = await open(path, 'r');
   try {
     if (!sameFile(file, await handle.stat())) return null;
-    const base = previous?.boundary && sameFile(previous.file, file) && previous.file.size < file.size
+    const base = !compressed && previous?.boundary && sameFile(previous.file, file) && previous.file.size < file.size
       && previous.file.mtimeMs <= file.mtimeMs && previous.boundary === await boundaryAt(handle, previous.file.size)
       ? previous : undefined;
     const next: RolloutSnapshot = {
-      file, boundary: await boundaryAt(handle, file.size),
+      file, boundary: compressed ? null : await boundaryAt(handle, file.size),
       rows: new Map(), pending: new Map(base?.pending),
     };
     if (base) for (const [id, row] of base.rows) next.rows.set(id, { ...row });
-    if (file.size && !await parseRollout(handle, sessionId, base?.file.size ?? 0, next)) return null;
+    if (file.size && !await parseRollout(handle, sessionId, base?.file.size ?? 0, next, compressed)) return null;
     const latest = await lstat(path);
     if (!sameFile(file, latest) || latest.size < file.size
       || (latest.size === file.size && latest.mtimeMs !== file.mtimeMs)) return null;
@@ -558,13 +584,27 @@ async function readSnapshot(path: string, sessionId: string, file: Stats, previo
   } finally { await handle.close(); }
 }
 
-async function parseRollout(handle: FileHandle, sessionId: string, start: number, snapshot: RolloutSnapshot) {
+async function parseRollout(
+  handle: FileHandle,
+  sessionId: string,
+  start: number,
+  snapshot: RolloutSnapshot,
+  compressed: boolean,
+) {
   rolloutParseCount++;
   const { rows, pending, file } = snapshot;
   rolloutBytes += file.size - start;
   const source = handle.createReadStream({ start, end: file.size - 1, highWaterMark: 256 * 1024, autoClose: false });
-  const bounded = source.pipe(boundedLineTransform());
-  source.on('error', error => bounded.destroy(error));
+  const zstd = compressed ? createZstdDecompress() : null;
+  const bounded = boundedLineTransform(compressed ? MAX_DECOMPRESSED_ROLLOUT_BYTES : undefined);
+  if (zstd) {
+    source.pipe(zstd).pipe(bounded);
+    source.on('error', error => { zstd.destroy(error); bounded.destroy(error); });
+    zstd.on('error', error => bounded.destroy(error));
+  } else {
+    source.pipe(bounded);
+    source.on('error', error => bounded.destroy(error));
+  }
   const lines = createInterface({ input: bounded, crlfDelay: Infinity });
   let wrongSession = false;
   try {
@@ -632,7 +672,10 @@ async function parseRollout(handle: FileHandle, sessionId: string, start: number
     }
   } finally {
     lines.close();
+    source.unpipe();
+    zstd?.unpipe();
     source.destroy();
+    zstd?.destroy();
     bounded.destroy();
   }
   return !wrongSession && source.bytesRead === file.size - start;
@@ -724,12 +767,19 @@ const inFlight = new Map<string, Promise<RolloutSnapshot | null>>();
 let rolloutParseCount = 0;
 let rolloutBytes = 0;
 
-async function loadCodexRolloutRows(configDir: string, sessionId: string): Promise<ObservedHostSubagent[] | null> {
+async function loadCodexRolloutRows(
+  configDir: string,
+  sessionId: string,
+  prelocated?: SessionFileLookup,
+): Promise<ObservedHostSubagent[] | null> {
   if (typeof sessionId !== 'string' || sessionId === '.' || sessionId === '..' || !CODEX_SESSION_ID.test(sessionId)) return null;
-  const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
-  const rolloutPath = await findSessionFile(join(configDir, 'sessions'), sessionId, 3, matches)
-    ?? await findSessionFile(join(configDir, 'archived_sessions'), sessionId, 3, matches);
-  if (!rolloutPath) return null;
+  const located = prelocated ?? await locateCodexRolloutFile(configDir, sessionId);
+  if (!located.path) {
+    // Reject symlinks and truncated/unreadable directory scans fail-closed,
+    // while treating a cleanly absent rollout (e.g. pruned or not yet written) as no disk rows.
+    return located.rejectedSymlink || located.truncated ? null : [];
+  }
+  const rolloutPath = located.path;
   try {
     const stat = await lstat(rolloutPath);
     if (!stat.isFile()) return null;
@@ -756,8 +806,12 @@ async function loadCodexRolloutRows(configDir: string, sessionId: string): Promi
 }
 
 /** Read-only observation of Codex's native rollout; it never reads or opens hub.db. */
-export async function observeCodexSubagentsFromDisk(configDir: string, sessionId: string): Promise<ObservedHostSubagent[] | null> {
-  const rows = await loadCodexRolloutRows(configDir, sessionId);
+export async function observeCodexSubagentsFromDisk(
+  configDir: string,
+  sessionId: string,
+  prelocated?: SessionFileLookup,
+): Promise<ObservedHostSubagent[] | null> {
+  const rows = await loadCodexRolloutRows(configDir, sessionId, prelocated);
   return rows ? redactedRows(rows) : null;
 }
 
@@ -766,9 +820,10 @@ export async function findCodexSubagentFromDisk(
   configDir: string,
   sessionId: string,
   conversationId: string,
+  prelocated?: SessionFileLookup,
 ): Promise<ObservedHostSubagent | null> {
   if (!validId(conversationId)) return null;
-  const rows = await loadCodexRolloutRows(configDir, sessionId);
+  const rows = await loadCodexRolloutRows(configDir, sessionId, prelocated);
   if (!rows) return null;
   const match = rows.find(row => row.conversationId === conversationId);
   return match ? redactCodexSubagentRow(match) : null;
@@ -777,6 +832,7 @@ export async function findCodexSubagentFromDisk(
 export function clearCodexSubagentObserverCache() {
   rolloutCache.clear();
   inFlight.clear();
+  clearSessionFileCache();
   rolloutParseCount = 0;
   rolloutBytes = 0;
 }
@@ -840,9 +896,8 @@ export async function readCodexSubagentHistory(
   ) {
     return { events: [], truncated: false, unavailable: 'invalid_id' };
   }
-  const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
-  const rolloutPath = await findSessionFile(join(configDir, 'sessions'), conversationId, 3, matches)
-    ?? await findSessionFile(join(configDir, 'archived_sessions'), conversationId, 3, matches);
+  const located = await locateCodexRolloutFile(configDir, conversationId);
+  const rolloutPath = located.path;
   if (!rolloutPath) return { events: [], truncated: false, unavailable: 'transcript_not_found' };
   try {
     const st = await lstat(rolloutPath);
@@ -900,9 +955,18 @@ export async function readCodexSubagentHistory(
     push('message.delta', { text: clampCodexText(trimmed, MAX_CODEX_TEXT_CHARS) }, ts);
   };
 
+  const compressed = rolloutPath.endsWith('.zst');
   const source = createReadStream(rolloutPath, { highWaterMark: 64 * 1024 });
-  const bounded = source.pipe(boundedLineTransform());
-  source.on('error', error => bounded.destroy(error));
+  const zstd = compressed ? createZstdDecompress() : null;
+  const bounded = boundedLineTransform(compressed ? MAX_DECOMPRESSED_ROLLOUT_BYTES : undefined);
+  if (zstd) {
+    source.pipe(zstd).pipe(bounded);
+    source.on('error', error => { zstd.destroy(error); bounded.destroy(error); });
+    zstd.on('error', error => bounded.destroy(error));
+  } else {
+    source.pipe(bounded);
+    source.on('error', error => bounded.destroy(error));
+  }
   const lines = createInterface({ input: bounded, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
@@ -1013,7 +1077,10 @@ export async function readCodexSubagentHistory(
     return { events: [], truncated: false, unavailable: 'transcript_unreadable' };
   } finally {
     lines.close();
+    source.unpipe();
+    zstd?.unpipe();
     source.destroy();
+    zstd?.destroy();
     bounded.destroy();
   }
 

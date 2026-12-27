@@ -236,7 +236,7 @@ class DshChatAdapter:
                 runtime_bin=self.runtime_bin,
                 env=segment_env,
             )
-            opened = deadline.open(client, open_params, startup_timeout=65)
+            opened = deadline.open(client, open_params)
             session_key = str(opened["session_key"])
             native_id = str(opened.get("native_session_id") or "")
             with self._slot_lock:

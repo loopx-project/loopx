@@ -19,7 +19,6 @@ import pytest
 
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     read_fixture_todos,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -32,11 +31,7 @@ from test_quota_settlement_cli import (
     _heartbeat_receipt_count, _run_cli as _run_cli_subprocess, _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="context-delivery-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _run_cli(
