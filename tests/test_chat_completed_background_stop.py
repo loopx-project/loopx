@@ -16,6 +16,7 @@ class BackgroundWire:
     def __init__(self, session, turn_id, monkeypatch, *, children=None):
         self.session, self.turn_id = session, turn_id
         self.calls, self.failure = [], None
+        self.omit_command = False
         self.children = children if children is not None else {
             name: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
             for name in ("owned", "unowned")}
@@ -33,7 +34,7 @@ class BackgroundWire:
             elif method == "thread/items/list":
                 result = {"data": [{"turnId": turn_id, "item": {
                     "type": "commandExecution", "id": "owned-command", "status": "completed"}}]
-                    if params.get("turnId") in (None, turn_id) else []}
+                    if not self.omit_command and params.get("turnId") in (None, turn_id) else []}
             elif method == "thread/turns/list":
                 result = {"data": [{"id": turn_id, "status": "completed"}]}
             elif method == "thread/backgroundTerminals/terminate":
@@ -55,7 +56,7 @@ class BackgroundWire:
             child.wait(timeout=5)
 
 
-def _completed_with_later_answer(fixture, monkeypatch, *, history_size=2):
+def _completed_with_later_answer(fixture, monkeypatch, *, history_size=2, wire_event=None):
     store, runtime, provider, transport = connect_group(fixture)
     root = provider.topic("background-root", "Start bounded background work")
     assert transport.admit("notes-app", root)["status"] == "durably_accepted"
@@ -63,6 +64,12 @@ def _completed_with_later_answer(fixture, monkeypatch, *, history_size=2):
     sid, tid = first["session_id"], first["turn_id"]
     native_id = store.load_turn(sid, tid)["upstream_turn_id"]
     wire = BackgroundWire(runtime.adapters[sid].session, native_id, monkeypatch)
+    if wire_event:
+        # A running command need not appear in persisted items until it exits.
+        wire.session.messages.put({"method": wire_event, "params": {
+            "threadId": wire.session.thread_id, "turnId": native_id,
+            "item": {"type": "commandExecution", "id": "owned-command"}}})
+        wire.omit_command = True
     for index in range(history_size - 1):
         later = provider.topic(f"later-answer-{index}", f"Keep the corrected filename {index}", root=root["message_id"])
         assert transport.admit("notes-app", later)["status"] == "durably_accepted"
@@ -108,8 +115,9 @@ def test_long_completed_history_stop_reaches_original_provider_with_one_thread_s
         runtime.close()
 
 
-def test_idle_topic_stop_finds_earlier_completed_commands_and_keeps_receipts_and_peers(ordinary, monkeypatch):  # noqa: F811
-    store, runtime, provider, transport, root, first, wire = _completed_with_later_answer(ordinary, monkeypatch)
+@pytest.mark.parametrize("wire_event", [None, "item/started", "item/completed"])
+def test_idle_topic_stop_finds_earlier_completed_commands_and_keeps_receipts_and_peers(ordinary, monkeypatch, wire_event):  # noqa: F811
+    store, runtime, provider, transport, root, first, wire = _completed_with_later_answer(ordinary, monkeypatch, wire_event=wire_event)
     sid, tid = first["session_id"], first["turn_id"]
     before = store.load_turn(sid, tid)
     peer = provider.topic("independent-topic", "Independent answer")

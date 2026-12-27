@@ -1045,8 +1045,8 @@ def advance_idle_session(
             from .managed_progress import settle_interrupted_review
 
             packet = guard.get("replan_action_packet")
-            if (session_row.get("last_error_code") == "server_restarted" and isinstance(packet, dict)
-                    and not cancelled() and settle_interrupted_review(service, actor, packet)):
+            if (isinstance(packet, dict) and not cancelled() and settle_interrupted_review(
+                    service, actor, packet, restarted=session_row.get("last_error_code") == "server_restarted")):
                 record_check(service.controller, session, "checking")
                 return None
             return material_review(guard)

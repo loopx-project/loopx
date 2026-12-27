@@ -717,7 +717,7 @@ def test_settled_native_error_releases_core_for_independent_input(tmp_path, lang
 
 
 @pytest.mark.parametrize("fault", [None, "stop", "source-changed", "unknown-native", "no-capacity", "native-changed",
-    "review-action", "post-enqueue-crash", "image-view", "checkpoint-live", "checkpoint-cold",
+    "review-action", "post-enqueue-crash", "image-view", "checkpoint-live", "checkpoint-cold", "checkpoint-returns",
     "checkpoint-before-review", "checkpoint-before-review-account-change",
     "checkpoint-injection-unknown", "checkpoint-empty", "checkpoint-settings-change", "delivered-retry"])
 def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, monkeypatch, fault):
@@ -962,7 +962,19 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
             parked = review_session["parked_native_working"]
             assert parked["thread_id"] == "working-thread" and parked["review_turn_ids"] == [done["turn_id"]]
             assert review_session["upstream_thread_id"] == "review-thread"
-            if fault == "checkpoint-cold":
+            returns = ["First follow-up", "Second follow-up"] if fault == "checkpoint-returns" else []
+            for i, text in enumerate(returns):
+                store.append_message(sid, role="agent", text=text, turn_id=original["turn_id"],
+                                     origin="manager_followup", message_id=f"handoff.{i:064x}")
+            if returns:
+                from loopx.capabilities.native_chat.codex_adapter import NativeHistoryRestoration
+                guard = NativeHistoryRestoration(runtime, review_session, None, None, lambda: None, True)
+                history = store.messages(sid)
+                for invalid in ({"origin": None}, {"turn_id": "unrelated"}, {"attachments": [{}]},
+                                {"message_id": history[-2]["message_id"]}, {"message_id": ""}):
+                    changed = [*history[:-1], {**history[-1], **invalid}]
+                    assert guard._working_suffix(changed, parked) is None
+            if fault in {"checkpoint-cold", "checkpoint-returns"}:
                 runtime.adapters.pop(sid).close_session()
                 assert store.load_session(sid)["parked_native_working"] == parked
             monkeypatch.setattr(CodexAppServerAdapter, "start_turn", start_turn)
@@ -973,7 +985,7 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
             preparation = next_turn["native_context_preparation"]
             assert preparation["source_thread_id"] == "working-thread", "observe the inherited working thread, not the isolated review"
             assert preparation["planned_method"] == ("thread/resume" if fault == "checkpoint-empty" else "thread/fork")
-            assert preparation["history_message_count"] == (0 if fault == "checkpoint-empty" else 1)
+            assert preparation["history_message_count"] == (0 if fault == "checkpoint-empty" else 1 + len(returns))
             assert preparation["native_checkpoint_requested"] and preparation["working_checkpoint_available"]
             packets = [json.loads(line) for line in capture.read_text().splitlines()][len(calls):]
             methods = [packet["method"] for packet in packets]
@@ -992,7 +1004,7 @@ def test_restarted_codex_steward_gets_one_original_read_only_answer(steward, mon
                 injected = [p["params"] for p in packets if p["method"] == "thread/inject_items"]
                 assert len(injected) == 1 and injected[0]["threadId"] == "continued-thread"
                 suffix = [(item["role"], item["content"][0]["text"]) for item in injected[0]["items"]]
-                assert suffix == [("assistant", done["response"]["message"])]
+                assert suffix == [("assistant", text) for text in [done["response"]["message"], *returns]]
                 assert "Next independent question" not in str(suffix)
                 if fault == "checkpoint-injection-unknown":
                     assert next_turn["status"] == "failed" and "turn/start" not in methods
