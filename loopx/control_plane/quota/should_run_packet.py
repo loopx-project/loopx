@@ -5,6 +5,7 @@ from .effective_action import EffectiveAction
 from ..effect_runtime import effect_runtime_result
 from .effect_program import ReceiptBoundReplayPhase, reuse_cli_settlement_plans
 from collections.abc import Callable, Mapping
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -655,6 +656,8 @@ class _QuotaDecisionRoute:
     payload_work_lane_contract: dict[str, Any] | None
     vision_baseline_initialization: bool = False
     supervised_peer_alerts: dict[str, Any] | None = None
+    projected_selected_todo: dict[str, Any] | None = None
+    projected_selected_todo_resolved: bool = False
 
 
 def _vision_recheck_wait(
@@ -1189,6 +1192,22 @@ def _project_unbound_advancement_choice(payload: dict[str, Any]) -> None:
         payload["work_lane_contract"] = {**lane, "action": instruction}
 
 
+def _route_selected_todo_projection(
+    route: _QuotaDecisionRoute,
+) -> dict[str, Any] | None:
+    if route.receipt_bound_replan_decision:
+        return None
+    if not route.replan_decision_allowed and route.projected_selected_todo_resolved:
+        return copy.deepcopy(route.projected_selected_todo)
+    return _selected_todo_projection(
+        agent_lane_next_action=route.agent_lane_next_action,
+        work_lane_contract=(
+            None if route.replan_decision_allowed else route.payload_work_lane_contract
+        ),
+        agent_scope_frontier=route.agent_scope_frontier,
+    )
+
+
 def _build_active_quota_payload(
     prepared: _QuotaDecisionPreparation,
     route: _QuotaDecisionRoute,
@@ -1321,15 +1340,7 @@ def _build_active_quota_payload(
         agent_lane_next_action=public_agent_lane_next_action,
         action_selection_qualification=prepared.action_selection_qualification,
     )
-    selected_todo_projection = (
-        None
-        if route.receipt_bound_replan_decision
-        else _selected_todo_projection(
-            agent_lane_next_action=route.agent_lane_next_action,
-            work_lane_contract=(None if route.replan_decision_allowed else route.payload_work_lane_contract),
-            agent_scope_frontier=route.agent_scope_frontier,
-        )
-    )
+    selected_todo_projection = _route_selected_todo_projection(route)
     if selected_todo_projection:
         payload["selected_todo"] = selected_todo_projection
     elif route.replan_decision_allowed:

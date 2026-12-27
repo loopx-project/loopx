@@ -450,6 +450,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     vision_acknowledgement: Payload | None = None,
     _frontier_counts: dict[str, int] | None = None,
     _idle_delegation_revision: str | None = None,
+    _blocking_handoff_gates: int | None = None,
 ) -> Payload | None:
     """Return a compact replan obligation when the goal frontier has no advancement.
 
@@ -508,7 +509,8 @@ def derive_goal_frontier_replan_obligation_from_summaries(
     return evaluate_goal_frontier_replan_obligation(
         GoalFrontierReplanFacts(
             existing_replan_required=autonomous_replan_is_required(existing_replan_obligation),
-            blocking_handoff_gate_count=_blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id),
+            blocking_handoff_gate_count=(_blocking_handoff_gates if _blocking_handoff_gates is not None
+                else _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)),
             ready_deferred_successor_count=_ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id),
             successor_vision_required=successor_vision_required,
             blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
@@ -835,13 +837,12 @@ def build_goal_frontier_projection_context_from_status(
         )
     bounded_research = _as_dict(status_payload.get("bounded_research_frontier"))
     summary = _as_dict(agent_todo_summary)
+    blocking_handoff_gates = _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
     unbound_vision_observed_at = None
     if (
         not vision_wait_state and not selectable_advancement_count
-        and not _blocking_user_open_count(user_todo_summary)
-        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
-        and not safe_non_negative_int(summary.get("current_agent_blocker_count"))
-        and not safe_non_negative_int(summary.get("monitor_due_count"))
+        and not _blocking_user_open_count(user_todo_summary) and not blocking_handoff_gates
+        and not safe_non_negative_int(summary.get("current_agent_blocker_count")) and not safe_non_negative_int(summary.get("monitor_due_count"))
         and any(gap.get("kind") == VISION_ACCEPTANCE_GAP_TRIGGER for gap in acceptance_gaps)
     ):
         unbound_vision_observed_at = receipt_bound_guard_recorded_at or now_utc_iso()
@@ -854,7 +855,7 @@ def build_goal_frontier_projection_context_from_status(
         existing_replan_obligation=replan_obligation, agent_todo_source_items=agent_todo_source_items,
         latest_replan_ack=effective_replan_ack, prior_rearm_ack=prior_rearm_ack,
         current_transition_replan_ack=replan_transition_ack, _frontier_counts=frontier_counts,
-        _idle_delegation_revision=_opt_str(intake["frontier_revision"]) if intake else None,
+        _idle_delegation_revision=_opt_str(intake["frontier_revision"]) if intake else None, _blocking_handoff_gates=blocking_handoff_gates,
         acceptance_gaps=acceptance_gaps, vision_acknowledgement=vision_acknowledgement,
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
@@ -864,7 +865,7 @@ def build_goal_frontier_projection_context_from_status(
             status_payload, goal_status=goal_status, agent_id=agent_id, items=agent_todo_source_items,
             user_open_count=_open_todo_count(user_todo_summary),
             blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
-            blocking_handoff_gate_count=_blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id),
+            blocking_handoff_gate_count=blocking_handoff_gates,
             bypass_satisfied=lambda ob: obligation_satisfied_by_ack(
                 ob, effective_replan_ack, acceptance_gaps=source_acceptance_gaps,
                 todo_succession_gap_open=todo_succession_gap_open,
@@ -875,8 +876,7 @@ def build_goal_frontier_projection_context_from_status(
         and goal_status == "active" and agent_id and agent_todo_source_items
         and not vision_wait_state and not selectable_advancement_count
         and not _ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id)
-        and not _blocking_user_open_count(user_todo_summary)
-        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
+        and not _blocking_user_open_count(user_todo_summary) and not blocking_handoff_gates
         and not safe_non_negative_int(summary.get("monitor_due_count"))
         and any(todo.get("status") == "blocked" for todo in agent_todo_source_items)
     ):

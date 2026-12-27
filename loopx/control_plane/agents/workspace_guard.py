@@ -267,11 +267,15 @@ def observe_goal_delivery_workspace_isolation(
     )
 
     goal_project_asset = goal.get("project_asset") if isinstance(goal, Mapping) else None
-    causality_todo = resolve_selected_todo_write_contract(
-        selected_todo,
+    raw_summaries = [
         goal.get("agent_todos") if isinstance(goal, Mapping) else None,
         project_asset.get("agent_todos") if isinstance(project_asset, Mapping) else None,
-        goal_project_asset.get("agent_todos") if isinstance(goal_project_asset, Mapping) else None,
+    ]
+    if isinstance(goal_project_asset, Mapping) and goal_project_asset is not project_asset:
+        raw_summaries.append(goal_project_asset.get("agent_todos"))
+    causality_todo = resolve_selected_todo_write_contract(
+        selected_todo,
+        *raw_summaries,
     )
     causality = build_delivery_workspace_causality(causality_todo)
     if (causality or {}).get("requirement") == "not_required":
