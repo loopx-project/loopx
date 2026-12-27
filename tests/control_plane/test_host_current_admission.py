@@ -7,13 +7,13 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx.configure_goal import configure_goal
 from loopx.control_plane.turn_driver import codex_cli, codex_operation_host
 from loopx.global_registry import sync_project_registry_to_global
 from tests.control_plane.test_codex_operation_launch import _bindings, _cli, _fixture
 from tests.test_loopx_turn_codex_cli import _fake_codex
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _quota(registry: Path, runtime: Path, project: Path) -> dict:

@@ -796,6 +796,35 @@ test("concurrent queue writers share only the upgrade fence through the last exi
   });
 });
 
+test("a later session can finish during a long scan without letting upgrades in", async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root, "slow");
+    await seedSession(root, "short");
+    const paths = chatStorePaths(root);
+    let entered!: () => void;
+    let release!: () => void;
+    const inside = new Promise<void>(resolve => { entered = resolve; });
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const slow = withQueueAdmission(paths, "slow", async () => {
+      entered();
+      await pause;
+    });
+    await inside;
+    const short = withQueueAdmission(paths, "short", async () => "saved");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const stalled = new Promise(resolve => { timer = setTimeout(resolve, 5000, "stalled"); });
+      assert.equal(await Promise.race([short, stalled]), "saved");
+      await assert.rejects(acquireFileMutationLock(paths.runtimeActivationPath, process.pid, 0),
+        { code: "mutation_lock_timeout" });
+    } finally {
+      clearTimeout(timer);
+      release();
+      await Promise.all([slow, short]);
+    }
+  });
+});
+
 test("failed admission preflight never runs a writer or poisons a retry", { skip: process.platform === "win32" }, async () => {
   await withTempRuntime(async root => {
     await seedSession(root);

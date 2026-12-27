@@ -139,7 +139,7 @@ import { StewardSignalReview } from './components/StewardSignalReview';
 import { hasStewardBridge, StewardOverview, useStewardBridge } from './components/StewardOverview';
 import { readGoalSurfaceChangedEvent, type GoalSurfaceChangedEvent } from './a2ui/goal-surface';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
-import { useConversationOpening, useGoalCapabilities, useGoalDialogs, useLoopxStatus, useStewardLedger } from './loopx/use-status';
+import { useConversationOpening, useDirectoryPreview, useGoalCapabilities, useGoalDialogs, useLoopxStatus, useStewardLedger } from './loopx/use-status';
 import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
@@ -1578,6 +1578,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // and subagent requests until the workspace status has settled.
   const sidebarToken = ownerView && goalReaderAvailable && !merging ? token : undefined;
   const directoryPending = loopxRead.loading && !loopxStatus;
+  const directoryPreview = useDirectoryPreview(directoryPending ? sidebarToken : undefined);
+  const displayGoals = loopxStatus?.goals ?? directoryPreview ?? [];
   const { originals, managedSessions, observe } = useManagedSidebar(
     sidebarToken, directoryPending ? null : sidebarGoals, listedThreads,
   );
@@ -3461,7 +3463,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         } : {}),
       });
     };
-    if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
+    if (joined.delivery === 'uncertain') {
+      setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: thread.id });
+    } else if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
       applyCoreBindingNotice(joined.coreBinding);
     }
   };
@@ -4747,7 +4751,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             openSteward: readOnlySession ? undefined : id => openGoalDetailReader(id, 'steward'),
             openSubagent: openSubagentPeek,
             active: onGoals || Boolean(readerGoalId),
-            goals: loopxStatus?.goals ?? [],
+            goals: displayGoals,
             needsCount: loopxNeedsYou.size,
             pending: directoryPending,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
@@ -4917,7 +4921,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       <main className={`main${!newChatGoal && (selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
         {newChatGoal ? <GoalChatCanvas key={newChatGoal.goalId} api={api} token={token} goal={newChatGoal}
           recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
-          modelsByAgent={modelsByAgent} onNeedModels={needModels}
+          modelsByAgent={modelsByAgent} onNeedModels={needModels} ownerView={ownerView}
           directoryError={directoryError} onCreated={showJoinedChat} onClose={closeGoalDialog} /> : <>
         {compact && selected && !listOpen && !onPage && hostUp && (
           <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />
@@ -5404,7 +5408,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         ) : onGoals ? (
           <div key="goals" className="scroller">
             <GoalsPage
-              goals={loopxStatus?.goals ?? []}
+              goals={displayGoals}
               attention={loopxStatus?.attention ?? []}
               threads={threads}
               pending={loopxRead.loading && !loopxStatus}

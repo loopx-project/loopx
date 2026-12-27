@@ -351,8 +351,12 @@ def test_exact_managed_open_projects_one_verified_history_and_rechecks_registrat
             page_path = f"/api/chat/sessions/{sid}?message_limit=20&message_order=tail"
             # Between admission and the journal read, an idle receiver has
             # no execution to recover and needs no further metadata RPC.
-            with patch.object(store, "_tx", wraps=store._tx) as calls:
+            from loopx.capabilities.native_chat import steward_managed_mode as managed
+            with (patch.object(store, "_tx", wraps=store._tx) as calls,
+                  patch.object(managed, "registered_managed_session_identity",
+                               wraps=managed.registered_managed_session_identity) as registrations):
                 status, opened = read(target, limit="20")
+            assert [c.kwargs["session"]["session_id"] for c in registrations.call_args_list] == [sid, sid]
             ops = [call.args[0] for call in calls.call_args_list]
             assert ops[:ops.index("session.snapshot")].count("session.load") == 1
             assert "session.load" in ops[ops.index("session.snapshot") + 1:]

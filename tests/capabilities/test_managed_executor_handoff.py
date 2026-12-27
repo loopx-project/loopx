@@ -610,6 +610,40 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     assert not pump_managed_session_monitors(runtime) and len(client.prompts) == 2 + retry_receiver
 
 
+def test_handoff_reader_requires_a_pending_transfer_on_the_registered_goal(tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat import project_context
+    from loopx.capabilities.native_chat.managed_handoff import previous_context
+    from loopx.chat.store import ChatSessionStore
+    from loopx.control_plane.turn_driver.session_recovery import record_executor_cutover
+
+    store = ChatSessionStore(tmp_path / "chat")
+    controller = SimpleNamespace(store=store, coordination_runtime_root=tmp_path)
+    root = tmp_path / "registered"
+    monkeypatch.setattr(project_context, "native_goal_source", lambda *_: (root / "registry.json", root))
+    session = dict(session_id="session", goal_id="demo", managed_agent_id="worker",
+                   upstream_thread_id="new", upstream_context_history=[{"thread_id": "old"}])
+    adapter = SimpleNamespace(upstream_thread_id="new")
+    transcript = store._session_dir("session") / "messages.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("untrusted content")
+    for lane in ("chat", "native_loopx"):
+        assert previous_context(controller, session, adapter, "Question", lane=lane) == "Question"
+
+    record_executor_cutover(root, goal_id="demo", agent_id="worker", to_executor="codex",
+                            native_session_id="new", has_prior_work=True)
+    assert previous_context(controller, session, SimpleNamespace(upstream_thread_id="other"), "Q") == "Q"
+    assert previous_context(controller, dict(session, managed_agent_id="other"), adapter, "Q") == "Q"
+    prompt = previous_context(controller, session, adapter, "Q")
+    assert "attached_handoff" in prompt and str(transcript) in prompt and "untrusted content" not in prompt
+    assert "first handoff message contains its original session reader" in prompt
+    transcript.rename(transcript.with_suffix(".saved"))
+    for symlink in (False, True):
+        if symlink:
+            transcript.symlink_to(transcript.with_suffix(".saved"))
+        prompt = previous_context(controller, session, adapter, "Q")
+        assert "Mandatory post-handoff checks" in prompt and str(transcript) not in prompt
+
+
 def test_handoff_after_prior_native_work_triggers_core_replan_and_preserves_lane_separation(
     steward, tmp_path, monkeypatch
 ):
@@ -671,15 +705,15 @@ def test_handoff_after_prior_native_work_triggers_core_replan_and_preserves_lane
     # Interactive chat probe (`lane="chat"`) sees orientation once, and acknowledging `"chat"`
     # MUST NOT suppress `"native_loopx"` orientation for the governed Turn lane!
     chat_prompt = previous_context(
-        store, moved, adapter, "Hello in chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
+        runtime, moved, adapter, "Hello in chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
     )
     assert "Mandatory post-handoff checks before ordinary edits" in chat_prompt
     delivered_context(adapter, lane="chat")
     assert previous_context(
-        store, moved, adapter, "Second chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
+        runtime, moved, adapter, "Second chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
     ) == "Second chat"
     native_prompt = previous_context(
-        store, moved, adapter, "Governed turn", lane="native_loopx", runtime_root=runtime.coordination_runtime_root,
+        runtime, moved, adapter, "Governed turn", lane="native_loopx", runtime_root=runtime.coordination_runtime_root,
     )
     assert "Mandatory post-handoff checks before ordinary edits" in native_prompt
 
@@ -750,7 +784,7 @@ def test_same_harness_in_place_handoff_preserves_identity_and_triggers_core_cuto
     assert "Mandatory post-handoff checks before ordinary edits" in orientation
     assert str(store._session_dir(sid) / "messages.jsonl") in orientation
     native_prompt = previous_context(
-        store, saved, runtime.adapters[sid], "Next turn", lane="native_loopx",
+        runtime, saved, runtime.adapters[sid], "Next turn", lane="native_loopx",
         runtime_root=runtime.coordination_runtime_root,
     )
     assert "after an in-place thread handoff (oar:antigravity)" in native_prompt
@@ -841,7 +875,7 @@ def test_oar_bloat_auto_rotation_uses_core_cutover_without_unbound_replan_stall(
         runtime.coordination_runtime_root, goal_id=goal_id, agent_id=agent, unbound=True,
     ) is None
     prompt = previous_context(
-        store, after, rotated_adapter, "Advance next slice",
+        runtime, after, rotated_adapter, "Advance next slice",
         lane="native_loopx", runtime_root=runtime.coordination_runtime_root,
     )
     assert "after an in-place thread handoff (oar:antigravity)" in prompt

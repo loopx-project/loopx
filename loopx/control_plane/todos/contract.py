@@ -176,19 +176,11 @@ def normalize_todo_completion_recovery(value: object) -> str | None:
 
 def require_todo_completion_metadata(key: str, value: object) -> str | None:
     raw = _completion_string_value(value)
-    if key == "completion_continuation":
-        normalized = _normalize_completion_cached("continuation", raw)
-        if normalized is None:
-            raise ValueError(
-                "completion_continuation must be one of: active_goal, successor, no_followup"
-            )
-    else:
-        normalized = _normalize_completion_cached("recovery", raw)
-        if normalized is None and raw != "":
-            raise ValueError(
-                "completion_recovery must be same_turn_terminal_closeout "
-                "or lifecycle_reentry_terminal_closeout"
-            )
+    continuation = key == "completion_continuation"
+    field = _TODO_METADATA_FIELD_BY_TOKEN["completion_continuation" if continuation else "completion_recovery"]
+    normalized = field.read_normalizer(raw)
+    if normalized is None and (continuation or raw != ""):
+        raise ValueError(field.invalid_message)
     return cast(str | None, normalized)
 
 
@@ -231,25 +223,13 @@ def normalize_todo_decision_scope(value: object) -> dict[str, str] | None:
     active-state comments. Status and quota expose the normalized object.
     """
 
-    raw_kind: object = None
-    raw_granularity: object = None
-    raw_scope_key: object = None
-    raw_decision_id: object = None
     if isinstance(value, dict):
-        raw_kind = value.get("kind")
-        raw_granularity = value.get("granularity")
-        raw_scope_key = value.get("scope_key")
-        raw_decision_id = value.get("decision_id")
+        parts = [value.get(key) for key in ("kind", "granularity", "scope_key")]
     else:
-        candidate = compact_todo_text(value).lower()
-        parts = candidate.split(":", 2)
+        parts = compact_todo_text(value).lower().split(":", 2)
         if len(parts) != 3:
             return None
-        raw_kind, raw_granularity, raw_scope_key = parts
-
-    kind = compact_todo_text(raw_kind).lower()
-    granularity = compact_todo_text(raw_granularity).lower()
-    scope_key = compact_todo_text(raw_scope_key).lower()
+    kind, granularity, scope_key = (compact_todo_text(part).lower() for part in parts)
     if kind not in TODO_DECISION_SCOPE_KIND_VALUES:
         return None
     if granularity not in TODO_DECISION_SCOPE_GRANULARITY_VALUES:
@@ -263,7 +243,7 @@ def normalize_todo_decision_scope(value: object) -> dict[str, str] | None:
         "granularity": granularity,
         "scope_key": scope_key,
     }
-    decision_id = normalize_todo_id(raw_decision_id)
+    decision_id = normalize_todo_id(value.get("decision_id")) if isinstance(value, dict) else None
     if decision_id:
         payload["decision_id"] = decision_id
     return payload
@@ -437,73 +417,52 @@ TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION = "todo_supervise_recommendation_v0
 _SUPERVISE_REC_FIELDS = frozenset({"schema_version", "action", "summary", "reversible", "note"})
 
 
-def normalize_todo_supervise_recommendation(value: object) -> dict[str, object] | None:
-    """Thin Python transport validator for `supervise_recommendation_v0` (canonical rules in TS)."""
-    import json
-    import re
+_PRIVATE_SUPERVISE_PATH = re.compile(r"(?:^|[\s\"'`])(?:/(?:Users|home|data\d+|root|private/var)/|[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\)")
 
-    if value is None:
-        return None
-    candidate: object = value
+
+def normalize_todo_supervise_recommendation(value: object) -> dict[str, object] | None:
+    """Validate transport fields only. TypeScript decides supervision eligibility."""
     if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return None
         try:
-            candidate = json.loads(stripped)
+            value = json.loads(value.strip())
         except json.JSONDecodeError:
             return None
-    if not isinstance(candidate, dict):
+    if not isinstance(value, dict) or value.keys() - _SUPERVISE_REC_FIELDS:
         return None
-    if set(candidate) - _SUPERVISE_REC_FIELDS:
+    version = TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION
+    if value.get("schema_version", version) != version:
         return None
-    if "schema_version" in candidate and candidate.get("schema_version") != TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION:
+    action = str(value.get("action") or "").strip().lower()
+    reversible = value.get("reversible")
+    if action not in ("complete", "delegate") or not isinstance(reversible, bool):
         return None
-    action = str(candidate.get("action") or "").strip().lower()
-    if action not in ("complete", "delegate"):
-        return None
-    reversible = candidate.get("reversible")
-    if not isinstance(reversible, bool):
-        return None
-    raw_summary = candidate.get("summary")
-    if not isinstance(raw_summary, str):
-        return None
-    summary = " ".join(raw_summary.split())
-    if not summary or len(summary) > 240:
-        return None
-    private_pat = re.compile(r"(?:^|[\s\"'`])(?:/(?:Users|home|data\d+|root|private/var)/|[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\)")
-    if private_pat.search(summary):
-        return None
-    out: dict[str, object] = {
-        "schema_version": TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
-        "action": action,
-        "summary": summary,
-        "reversible": reversible,
-    }
-    raw_note = candidate.get("note")
-    if raw_note is not None:
-        if not isinstance(raw_note, str):
+    out: dict[str, object] = {"schema_version": version, "action": action}
+    for key, limit in (("summary", 240), ("note", 400)):
+        raw = value.get(key)
+        if raw is None and key == "note":
+            continue
+        if not isinstance(raw, str):
             return None
-        note = " ".join(raw_note.split())
-        if len(note) > 400 or (note and private_pat.search(note)):
+        text = " ".join(raw.split())
+        if len(text) > limit or _PRIVATE_SUPERVISE_PATH.search(text):
             return None
-        if note:
-            out["note"] = note
+        if text:
+            out[key] = text
+        if key == "summary":
+            if not text:
+                return None
+            out["reversible"] = reversible
     return out
 
 
 def _normalize_optional_supervise_recommendation_for_write(value: object) -> dict[str, object] | None:
-    if value is None:
-        return None
     normalized = normalize_todo_supervise_recommendation(value)
-    if normalized is None:
+    if value is not None and normalized is None:
         raise ValueError("supervise_recommendation must be a valid todo_supervise_recommendation_v0 object")
     return normalized
 
 
 def supervise_recommendation_metadata_value(value: object) -> str | None:
-    import json
-
     normalized = _normalize_optional_supervise_recommendation_for_write(value)
     return None if normalized is None else json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
 
@@ -796,24 +755,13 @@ def _normalize_todo_metadata_for_write(values: Mapping[str, object]) -> dict[str
         if _metadata_value_is_present(value):
             normalized[field.key] = value
         if field.key == "removed_continuation_policy" and {
-            "continuation_policy",
-            "removed_continuation_policy",
+            "removed_continuation_policy", "continuation_policy",
         }.issubset(normalized):
-            raise ValueError(
-                "continuation_policy and removed_continuation_policy are mutually exclusive"
-            )
-        if field.key == "excluded_agents":
+            raise ValueError("continuation_policy and removed_continuation_policy are mutually exclusive")
+        if field.key == "excluded_agents" and isinstance(value, list):
             claimed_by = normalized.get("claimed_by")
-            excluded = normalized.get("excluded_agents")
-            if (
-                isinstance(claimed_by, str)
-                and claimed_by
-                and isinstance(excluded, list)
-                and claimed_by in excluded
-            ):
-                raise ValueError(
-                    f"claimed_by={claimed_by!r} cannot also appear in excluded_agents"
-                )
+            if isinstance(claimed_by, str) and claimed_by and claimed_by in value:
+                raise ValueError(f"claimed_by={claimed_by!r} cannot also appear in excluded_agents")
     return normalized
 
 
@@ -901,41 +849,31 @@ def format_todo_metadata_line(
     updated_at: str | None = None,
     superseded_by: str | None = None,
 ) -> str | None:
-    values = locals()
-    return _format_todo_metadata_values(values)
+    return _format_todo_metadata_values(locals())
 
 
-_BLOCK_READ_NORMALIZERS: dict[str, MetadataValueNormalizer] = {
-    "required_write_scopes": normalize_required_write_scopes,
-    "task_domain": normalize_todo_task_domain,
-    "task_repository": normalize_todo_task_repository,
-    "required_capabilities": normalize_required_capabilities,
-    "target_capabilities": normalize_target_capabilities,
-    "excluded_agents": normalize_todo_excluded_agents,
-    "explore_result_node_refs": normalize_explore_result_node_refs,
-    "continuation_policy": normalize_todo_continuation_policy,
-    "decision_scope": normalize_todo_decision_scope,
-    "required_decision_scopes": normalize_todo_required_decision_scopes,
-    "decision_outcome": normalize_todo_decision_outcome,
-    "decision_scope_outcomes": normalize_todo_decision_scope_outcomes,
-    "no_followup": normalize_todo_no_followup,
-    "completion_continuation": normalize_todo_completion_continuation,
-    "completion_recovery": normalize_todo_completion_recovery,
-    "global_gate": normalize_todo_global_gate,
-    "goal_bound": normalize_todo_global_gate,
+# Only these block values use the schema reader. Other fields retain their text form.
+_BLOCK_READ_NORMALIZERS = {
+    key: _TODO_METADATA_FIELD_BY_TOKEN[key].read_normalizer
+    for key in (
+        "required_write_scopes", "task_domain", "task_repository", "required_capabilities",
+        "target_capabilities", "excluded_agents", "explore_result_node_refs", "continuation_policy",
+        "decision_scope", "required_decision_scopes", "decision_outcome", "decision_scope_outcomes",
+        "no_followup", "completion_continuation", "completion_recovery", "global_gate", "goal_bound",
+    )
 }
 
 _BLOCK_TRUTHY_OR_POP_NORMALIZERS: dict[str, MetadataValueNormalizer] = {
-    "required_write_scopes": normalize_required_write_scopes,
-    "task_repository": normalize_todo_task_repository,
-    "required_capabilities": normalize_required_capabilities,
-    "target_capabilities": normalize_target_capabilities,
-    "excluded_agents": normalize_todo_excluded_agents,
-    "explore_result_node_refs": normalize_explore_result_node_refs,
-    "required_decision_scopes": require_todo_required_decision_scopes,
-    "decision_scope_outcomes": normalize_todo_decision_scope_outcomes,
-    "successor_todo_ids": normalize_todo_id_list,
+    key: _BLOCK_READ_NORMALIZERS[key]
+    for key in (
+        "required_write_scopes", "task_repository", "required_capabilities", "target_capabilities",
+        "excluded_agents", "explore_result_node_refs", "decision_scope_outcomes",
+    )
 }
+_BLOCK_TRUTHY_OR_POP_NORMALIZERS.update(
+    required_decision_scopes=require_todo_required_decision_scopes,
+    successor_todo_ids=normalize_todo_id_list,
+)
 
 _BLOCK_OPTIONAL_BOOL_NORMALIZERS: dict[str, Callable[[object], bool | None]] = {
     "no_followup": normalize_todo_no_followup,
@@ -1140,18 +1078,9 @@ def require_user_todo_task_class(
 # Status asks the canonical reader for these same facts. Keep the wire
 # projection and the standalone diagnostics adapter on one field inventory.
 TODO_CONTRACT_DIAGNOSTIC_FIELDS = (
-    "todo_id",
-    "role",
-    "status",
-    "task_class",
-    "blocks_agent",
-    "global_gate",
-    "bound_agent",
-    "goal_bound",
-    "claimed_by",
-    "excluded_agents",
-    "removed_continuation_policy",
-    "archive_state",
+    "todo_id", "role", "status", "task_class", "blocks_agent", "global_gate",
+    "bound_agent", "goal_bound", "claimed_by", "excluded_agents",
+    "removed_continuation_policy", "archive_state",
 )
 
 

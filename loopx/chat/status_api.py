@@ -8,6 +8,7 @@ import select
 import socket
 import subprocess
 import threading
+import zlib
 from collections.abc import Callable
 from functools import lru_cache
 from multiprocessing import get_context
@@ -169,11 +170,19 @@ def _discovery_contract(registry_path: Path) -> dict[str, Any]:
     }
 
 
-def _workspace_projection(options: dict[str, Any]) -> tuple[str | None, bool]:
+def _workspace_projection(options: dict[str, Any]) -> tuple[str | bytes | None, bool]:
     # Exceptions from providers may require keyword-only constructors or
     # contain local state. Pass only the refusal distinguished by this route.
     try:
-        return json.dumps(collect_status(**options), ensure_ascii=False, separators=(",", ":")), False
+        text = json.dumps(collect_status(**options), ensure_ascii=False, separators=(",", ":"))
+        # Large pipe replies yield the interpreter lock on each partial read.
+        # Compress in the isolated worker so a busy Chat process needs fewer
+        # wakeups. The HTTP response and the typed refusal stay unchanged.
+        if len(text) >= 64 * 1024:
+            packed = zlib.compress(text.encode("utf-8", "surrogatepass"), level=1)
+            if len(packed) < len(text):
+                return packed, False
+        return text, False
     except LocalCoordinationAuthorityUnavailable as exc:
         return None, exc.code == "canonical_authority_required"
     except Exception:
@@ -181,6 +190,9 @@ def _workspace_projection(options: dict[str, Any]) -> tuple[str | None, bool]:
 
 
 def _serve_workspace(pipe: Connection) -> None:
+    from ..control_plane.runtime.run_index_source import workspace_history_sources
+
+    workspace_history_sources.set({})
     with pipe:
         while True:
             try:
@@ -243,6 +255,8 @@ class WorkspaceStatusReader:
             )
         if result is None:
             raise RuntimeError("Workspace projection failed")
+        if isinstance(result, bytes):
+            result = zlib.decompress(result).decode("utf-8", "surrogatepass")
         return json.loads(result)
 
     @staticmethod
