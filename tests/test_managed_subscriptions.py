@@ -8,12 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx.capabilities.native_chat import codex_auth, managed_subscription as pins
 from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def test_subscription_reference_is_an_exact_lowercase_bare_digest():
