@@ -44,7 +44,7 @@ from .goal_subagent_api import (
 from .result_files_api import ChatResultFilesRequestMixin
 from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
-from .status_api import ChatStatusRequestMixin
+from .status_api import ChatStatusRequestMixin, WorkspaceStatusReader
 from .todo_source import review_todo_create
 from .runtime import (
     STEERING_NOT_DELIVERED_CODES,
@@ -268,6 +268,7 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
     scan_roots: list[Path]
     limit: int
     selected_goal_id: str | None
+    workspace_status_reader: WorkspaceStatusReader | None = None
     codex_bin: str
     assets_dir: Path
     verbose: bool
@@ -297,6 +298,8 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
         self.private_media_history = PrivateUnsupportedMediaHistory()
 
     def server_close(self) -> None:
+        if self.workspace_status_reader is not None:
+            self.workspace_status_reader.close()
         background_api.close_chat_background_services(self)
         if hasattr(self, "lark_app_setup_manager"):
             self.lark_app_setup_manager.close()
@@ -1718,6 +1721,8 @@ def serve_chat(
     server.scan_roots = resolved_scan_roots
     server.limit = limit
     server.selected_goal_id = goal_id
+    if goal_id is None:
+        server.workspace_status_reader = WorkspaceStatusReader()
     server.codex_bin = codex_bin
     server.assets_dir = resolved_assets
     server.verbose = verbose
