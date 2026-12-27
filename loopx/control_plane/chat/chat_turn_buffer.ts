@@ -43,8 +43,7 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
   const timeoutMs = params.force ? undefined : 0;
   try {
     const { turn } = await updateTurn({
-      ...target, turn_id,
-      expected_statuses: starting ? ["starting", "running"] : ["starting", "running", "interrupting"],
+      ...target, turn_id, expected_statuses: ["starting", "running"],
       changes: {
         last_activity_at, delta_count, ...(first_event_at ? { first_event_at } : {}),
         ...(starting ? { status: "running", upstream_turn_id: progress.upstream_turn_id } : {}),
