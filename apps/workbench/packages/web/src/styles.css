@@ -2134,7 +2134,20 @@ html.list-open body {
   -webkit-box-orient: vertical;
 }
 
-/* The ruler needs room next to the content; phones do not get one at all. */
+.topbar-actions .turn-picker {
+  width: auto;
+  max-width: 5.5rem;
+  height: 42px;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  field-sizing: content;
+}
+
+/* The native turn picker replaces the ruler on narrow screens. */
 @media (max-width: 900px) {
   .turn-ruler {
     display: none;

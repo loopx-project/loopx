@@ -1317,6 +1317,8 @@ export const en: Messages = {
   'ruler.unloaded': 'Not loaded yet. Click to view.',
 
   // Turn ruler
+  'ruler.choose': 'Jump to conversation turn',
+  'ruler.count': (n: number) => `${n} turns`,
   'ruler.jump': (n: number) => `Jump to turn ${n}`,
   'ruler.position': (n: number, total: number) => `Turn ${n} of ${total}`,
   'ruler.image': '(image)',

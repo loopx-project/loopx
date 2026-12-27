@@ -33,6 +33,7 @@ test('ruler knows unloaded and folded turns without fetching their bodies', asyn
         page.on('pageerror', error => errors.push(String(error)));
         await openUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
+        await page.getByTestId('sidebar-seg-chat').click();
         await page.locator('.thread-item', { hasText: '轮次导航' }).click();
         await page.locator('[data-turn="turn-45"]').waitFor();
         await page.waitForFunction(() => document.querySelectorAll('.turn-ruler .tick').length === 45);
@@ -40,7 +41,9 @@ test('ruler knows unloaded and folded turns without fetching their bodies', asyn
         await page.waitForTimeout(400);
         assert.equal(await page.locator('[data-turn]').count(), 8);
         assert.equal(requests.filter(url => url.includes('before=')).length, 0);
+        const picker = page.getByRole('combobox', { name: '跳转到对话轮次' });
         if (!mobile) {
+          assert.equal(await picker.count(), 0);
           const first = page.getByRole('button', { name: '跳到第 1 轮', exact: true });
           await first.focus();
           await page.getByText('尚未加载，点击查看', { exact: true }).waitFor();
@@ -58,7 +61,25 @@ test('ruler knows unloaded and folded turns without fetching their bodies', asyn
           });
           assert.equal(await page.locator('.turn-ruler .tick').count(), 45);
           assert.equal(requests.filter(url => /\/history\/(work|detail)/.test(url)).length, 0);
-        } else assert.equal(await page.locator('.turn-ruler').isVisible(), false);
+        } else {
+          assert.equal(await page.locator('.turn-ruler').isVisible(), false);
+          assert.equal(await picker.isVisible(), true);
+          assert.equal(await picker.locator('option:not([disabled])').count(), 45);
+          await picker.focus();
+          assert.equal(requests.filter(url => url.includes('before=')).length, 0);
+          await picker.selectOption({ label: '跳到第 1 轮' });
+          await page.locator('[data-turn="turn-1"]').waitFor();
+          await page.waitForFunction(() => {
+            const box = document.querySelector('[data-turn="turn-1"]').getBoundingClientRect();
+            return box.top >= 0 && box.bottom < innerHeight;
+          });
+          assert.equal(await picker.inputValue(), '');
+          await picker.selectOption({ label: '跳到第 45 轮' });
+          await page.waitForFunction(() => {
+            const box = document.querySelector('[data-turn="turn-45"]')?.getBoundingClientRect();
+            return box && box.top >= 0 && box.bottom < innerHeight;
+          });
+        }
         assert.deepEqual(errors, []);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         if (process.env.LOOPX_WORKBENCH_E2E_SHOTS_DIR) {

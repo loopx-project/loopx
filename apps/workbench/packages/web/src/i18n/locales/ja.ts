@@ -1315,6 +1315,8 @@ export const ja: Messages = {
   'ruler.unloaded': '未読み込みです。クリックして表示',
 
   // Turn ruler
+  'ruler.choose': '会話のターンに移動',
+  'ruler.count': (n: number) => `${n} ターン`,
   'ruler.jump': (n: number) => `${n} 番目のターンへ移動`,
   'ruler.position': (n: number, total: number) => `全 ${total} ターン中 ${n} 番目`,
   'ruler.image': '（画像）',

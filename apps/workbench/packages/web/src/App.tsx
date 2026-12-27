@@ -211,7 +211,7 @@ import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
 import { ThreadView } from './components/ThreadView';
 import { currentPlan, PlanButton } from './components/PlanPanel';
 import { WritingBar } from './components/WritingBar';
-import { TurnRuler } from './components/TurnRuler';
+import { MobileTurnPicker, TurnRuler } from './components/TurnRuler';
 import { NewProjectDialog, ProjectPicker, RootsDialog } from './components/Projects';
 import { NoteMarks, type NoteMark } from './components/NoteMarks';
 import { ConnectDialog, DemoBar } from './components/ConnectDialog';
@@ -5053,6 +5053,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             };
             return (
             <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
+              {selected && !skipLocalHistory && !controller.turn && !controller.discovering && (
+                <MobileTurnPicker turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />
+              )}
               <div className="managed-thread-header-tools" ref={setThreadManagedTools} />
               {selectedBoundGoalId && goalReaderAvailable && (
                 <button
