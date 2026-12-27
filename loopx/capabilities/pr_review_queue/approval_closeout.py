@@ -132,6 +132,44 @@ def evaluate_anti_entropy_shadow(request: dict[str, Any]) -> dict[str, Any]:
         }
 
 
+def _normalize_git_diff_path(raw: str) -> str:
+    normalized = raw.strip().replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.lstrip("/")
+
+
+def _iter_numstat_entries(stdout: str) -> list[tuple[str, str, str | None, str]]:
+    """Parse `git diff --numstat -z -M` output, keeping rename path pairs apart.
+
+    Rename records emit an empty path field followed by the previous and
+    current paths as separate NUL-terminated tokens, so directory prefixes and
+    dot-leading names survive without Git's brace shorthand.
+    """
+    tokens = stdout.split("\0")
+    entries: list[tuple[str, str, str | None, str]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if not token:
+            continue
+        parts = token.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        raw_add, raw_del, raw_path = parts
+        prev_raw: str | None = None
+        if raw_path == "":
+            if index + 1 >= len(tokens):
+                break
+            prev_raw, raw_path = tokens[index], tokens[index + 1]
+            index += 2
+            if not prev_raw or not raw_path:
+                continue
+        entries.append((raw_add, raw_del, prev_raw, raw_path))
+    return entries
+
+
 def evaluate_anti_entropy_shadow_for_git_diff(
     changed_files: list[str],
     *,
@@ -145,7 +183,7 @@ def evaluate_anti_entropy_shadow_for_git_diff(
     import subprocess
 
     root = Path(repo_root)
-    norm = lambda raw: raw.strip().replace("\\", "/").lstrip("./")
+    norm = _normalize_git_diff_path
     deduped = list(dict.fromkeys(norm(p) for p in changed_files if norm(p)))
     allowed = set(deduped)
     per_file: dict[str, dict[str, Any]] = {}
@@ -153,7 +191,7 @@ def evaluate_anti_entropy_shadow_for_git_diff(
         base = (base_ref or "origin/main").strip() or "origin/main"
         for diff_target in (f"{base}...HEAD", "HEAD"):
             completed = subprocess.run(
-                ["git", "diff", "--numstat", "-M", diff_target, "--"],
+                ["git", "diff", "--numstat", "-z", "-M", diff_target, "--"],
                 cwd=root,
                 text=True,
                 encoding="utf-8",
@@ -164,17 +202,10 @@ def evaluate_anti_entropy_shadow_for_git_diff(
             )
             if completed.returncode != 0:
                 continue
-            for line in completed.stdout.splitlines():
-                parts = line.split("\t", 2)
-                if len(parts) != 3:
-                    continue
-                raw_add, raw_del, raw_path = parts
+            for raw_add, raw_del, raw_prev, raw_path in _iter_numstat_entries(completed.stdout):
                 norm_path = norm(raw_path)
-                prev_path: str | None = None
-                if " => " in norm_path:
-                    before, after = norm_path.split(" => ", 1)
-                    prev_path = norm(before.strip("{}"))
-                    norm_path = norm(after.strip("{}"))
+                prev_path = norm(raw_prev) if raw_prev else None
+                prev_path = prev_path or None
                 if norm_path not in allowed:
                     continue
                 per_file[norm_path] = {
