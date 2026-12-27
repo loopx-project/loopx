@@ -107,11 +107,16 @@ function independentReplies(
   return true;
 }
 
-function missingWrite(facts: JsonObject, effectId: string, staleWrite = false): boolean {
+function recoverableWrite(facts: JsonObject, effectId: string, {stale = false, allowReceipt = false} = {}): boolean {
+  // Core restores a missing refresh event from the original run. A run alone
+  // never authorizes another write, a different binding or a second debit.
+  const receiptOnly = allowReceipt && facts.pending_writeback === false;
   const attempt = jsonObject(facts.writeback_attempt);
-  return (staleWrite || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
+  return (stale || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
     && isDeepStrictEqual(facts.observed_effects, {
       writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
+      phase: receiptOnly ? "settlement_pending" : "open",
+      run: receiptOnly ? {settlement_identity: facts.identity} : null,
     });
 }
 
@@ -185,7 +190,7 @@ export function recoverableProgress(
   if (replan && lockTimeout && interruptedWrite) {
     return currentReview && validation.validator_kind === "callback"
       && journal.result_kind === journal.host_result_kind && preparedWriteback(inspection)
-      && facts.pending_writeback === true && missingWrite(facts, bound.effect_id)
+      && facts.pending_writeback === true && recoverableWrite(facts, bound.effect_id)
       ? {retry_spend: true} : null;
   }
   if (replan) {
@@ -276,7 +281,10 @@ export function recoverableProgress(
     // provider reply. Only the journal may resolve the prepared effect again.
     return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
-  if ((prepared || repair || staleWrite || displaced) && !missingWrite(facts, bound.effect_id, staleWrite)) return null;
+  if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
+    stale: staleWrite,
+    allowReceipt: prepared && !repair && !displaced && prior._automatic_continuation === true,
+  })) return null;
   if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))
       || !todo || todo.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"
