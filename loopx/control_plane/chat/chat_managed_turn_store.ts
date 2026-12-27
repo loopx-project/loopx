@@ -43,6 +43,7 @@ import {
   scanChatTurns,
   sessionPath,
   throwChatKeyError,
+  throwChatOsError,
   throwChatRuntimeError,
   throwChatTurnPreconditionFailedError,
   throwChatTurnReplayConflictError,
@@ -754,7 +755,12 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
       ...out,
       source_number_tokens: collectOutputNumberTokens(out, turnNumbers),
     };
-  }, { heldLocks });
+  }, { heldLocks }).catch((error: unknown) => {
+    if (error instanceof Error && "syscall" in error && typeof error.syscall === "string") {
+      throwChatOsError("Chat turn acceptance storage unavailable");
+    }
+    throw error;
+  });
 }
 
 export async function claimNextQueuedTurn(params: JsonObject): Promise<JsonObject> {
