@@ -19,118 +19,42 @@ import { createHash } from 'node:crypto';
 import { redactRetrievalText } from './worker-session-retrieval.js';
 
 export const EXTERNAL_SUGGESTION_BATCH_SCHEMA = 'external_suggestion_batch_v0' as const;
-
-export const EXTERNAL_SUGGESTION_SOURCE_KINDS = [
-  'oss_teardown',
-  'community',
-  'metric',
-  'doc_registry',
-  'acceptance',
-] as const;
+export const EXTERNAL_SUGGESTION_SOURCE_KINDS = ['oss_teardown', 'community', 'metric', 'doc_registry', 'acceptance'] as const;
 export type ExternalSuggestionSourceKind = (typeof EXTERNAL_SUGGESTION_SOURCE_KINDS)[number];
-
-export const SUGGESTION_EVIDENCE_LEVELS = [
-  'verified',
-  'observed',
-  'community',
-  'teardown',
-] as const;
+export const SUGGESTION_EVIDENCE_LEVELS = ['verified', 'observed', 'community', 'teardown'] as const;
 export type SuggestionEvidenceLevel = (typeof SUGGESTION_EVIDENCE_LEVELS)[number];
-
-export const SUGGESTION_TARGET_LAYERS = [
-  'root_cause_fix',
-  'product_capability',
-  'automated_check',
-  'lesson_or_rule',
-] as const;
+export const SUGGESTION_TARGET_LAYERS = ['root_cause_fix', 'product_capability', 'automated_check', 'lesson_or_rule'] as const;
 export type SuggestionTargetLayer = (typeof SUGGESTION_TARGET_LAYERS)[number];
-
-export const SUGGESTION_DRAFT_KINDS = [
-  'visual_preview',
-  'artifact_draft',
-  'workflow_change',
-  'hybrid',
-] as const;
+export const SUGGESTION_DRAFT_KINDS = ['visual_preview', 'artifact_draft', 'workflow_change', 'hybrid'] as const;
 export type SuggestionDraftKind = (typeof SUGGESTION_DRAFT_KINDS)[number];
-
-export const SUGGESTION_VISUAL_FORMATS = [
-  'inline_svg_safe',
-  'before_after_spec',
-] as const;
+export const SUGGESTION_VISUAL_FORMATS = ['inline_svg_safe', 'before_after_spec'] as const;
 export type SuggestionVisualFormat = (typeof SUGGESTION_VISUAL_FORMATS)[number];
-
 export const MAX_EXTERNAL_SUGGESTION_CANDIDATES = 5;
 export const MAX_EXTERNAL_BATCH_INPUT_ITEMS = 50;
+export type ExternalRejectionCode = 'unknown_source_kind' | 'invalid_schema' | 'untrusted_instruction_rejected' | 'symptom_only_root_cause' | 'non_regressing_metric' | 'unsafe_visual_preview' | 'unredacted_artifact_path';
 
-export type ExternalRejectionCode =
-  | 'unknown_source_kind'
-  | 'invalid_schema'
-  | 'untrusted_instruction_rejected'
-  | 'symptom_only_root_cause'
-  | 'non_regressing_metric'
-  | 'unsafe_visual_preview'
-  | 'unredacted_artifact_path';
-
-export interface SuggestionVisualPreview {
-  format: SuggestionVisualFormat;
-  title: string;
-  payload: string;
-}
-
+export interface SuggestionVisualPreview { format: SuggestionVisualFormat; title: string; payload: string; }
 export interface ExternalSuggestionDraft {
-  kind: SuggestionDraftKind;
-  visual_preview?: SuggestionVisualPreview;
-  affected_artifacts: string[];
-  verification_plan: string;
-  falsification_criterion: string;
+  kind: SuggestionDraftKind; visual_preview?: SuggestionVisualPreview; affected_artifacts: string[];
+  verification_plan: string; falsification_criterion: string;
 }
-
 export interface ExternalSuggestionCandidate {
-  proposal_id: string;
-  goal_id: string;
-  fingerprint: string;
-  source_kind: ExternalSuggestionSourceKind;
-  evidence_level: SuggestionEvidenceLevel;
-  frequency_count?: number;
-  sample_human_turns?: number;
-  title: string;
-  problem_summary: string;
-  root_cause: string;
-  proposed_solution: string;
-  target_layer: SuggestionTargetLayer;
-  draft: ExternalSuggestionDraft;
+  proposal_id: string; goal_id: string; fingerprint: string; source_kind: ExternalSuggestionSourceKind;
+  evidence_level: SuggestionEvidenceLevel; frequency_count?: number; sample_human_turns?: number;
+  title: string; problem_summary: string; root_cause: string; proposed_solution: string;
+  target_layer: SuggestionTargetLayer; draft: ExternalSuggestionDraft;
 }
-
 export interface ExternalSourceObservation {
-  source_kind: ExternalSuggestionSourceKind;
-  fingerprint: string;
-  observed_window: string;
-  sample_denominator: {
-    sample_size: number;
-    sample_unit: string;
-    sample_human_turns?: number;
-  };
+  source_kind: ExternalSuggestionSourceKind; fingerprint: string; observed_window: string;
+  sample_denominator: { sample_size: number; sample_unit: string; sample_human_turns?: number };
   redacted_evidence: string[];
 }
-
-export interface ExternalRejectedItem {
-  index: number;
-  source_kind: string;
-  reason_code: ExternalRejectionCode;
-  reason: string;
-}
-
+export interface ExternalRejectedItem { index: number; source_kind: string; reason_code: ExternalRejectionCode; reason: string; }
 export interface ExternalSuggestionBatchResult {
-  schema_version: typeof EXTERNAL_SUGGESTION_BATCH_SCHEMA;
-  goal_id: string;
-  advisory_only: true;
-  execution_authority_granted: false;
-  mutated_core_state: false;
-  observations: ExternalSourceObservation[];
-  candidates: ExternalSuggestionCandidate[];
-  rejected: ExternalRejectedItem[];
-  deduped_count: number;
-  dropped_over_cap_count: number;
+  schema_version: typeof EXTERNAL_SUGGESTION_BATCH_SCHEMA; goal_id: string;
+  advisory_only: true; execution_authority_granted: false; mutated_core_state: false;
+  observations: ExternalSourceObservation[]; candidates: ExternalSuggestionCandidate[];
+  rejected: ExternalRejectedItem[]; deduped_count: number; dropped_over_cap_count: number;
 }
 
 class ExternalAdapterValidationError extends Error {
@@ -144,29 +68,16 @@ class ExternalAdapterValidationError extends Error {
 const MAX_SVG_BYTES = 32_768;
 const MAX_ARTIFACTS = 16;
 const SAFE_CORE_ID_PUNCT = new Set(['_', '.', ':', '-']);
-const LOCAL_ROOT_SEGMENTS = new Set(['users', 'home', 'private', 'tmp']);
+const LOCAL_ROOT_SEGMENTS = new Set(['users', 'home', 'private', 'tmp', 'volumes', 'etc', 'opt', 'root', 'mnt', 'srv']);
 const FILE_SCHEME_PREFIX = `${'file'}${':'}${'//'}`;
-const LEADING_WRAPPERS = new Set(['"', "'", '`', '(']);
-const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ',', ';', ':']);
-const DISALLOWED_PROSE_TAGS = new Set([
-  'script',
-  'iframe',
-  'object',
-  'embed',
-  'system',
-  'assistant',
-  'tool_call',
-  'function_calls',
-]);
-const DISALLOWED_SVG_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'foreignobject']);
-const EXTERNAL_URL_ATTRS = new Set(['href', 'xlink:href', 'src']);
-
-const EVIDENCE_RANK: Record<SuggestionEvidenceLevel, number> = {
-  verified: 4,
-  teardown: 3,
-  observed: 2,
-  community: 1,
-};
+const LEADING_WRAPPERS = new Set(['"', "'", '`', '(', '[', '{']);
+const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ']', '}', ',', ';', ':', '.', '!', '?']);
+const SECRET_TOKEN_PREFIXES = ['github_pat_', 'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'glpat-', 'xoxb-', 'xoxp-', 'sk-'] as const;
+const DISALLOWED_PROSE_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'system', 'assistant', 'tool_call', 'function_calls']);
+const SAFE_SVG_TAGS = new Set(['svg', 'g', 'defs', 'lineargradient', 'radialgradient', 'stop', 'clippath', 'mask', 'pattern', 'marker', 'symbol', 'use', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'path', 'text', 'tspan', 'title', 'desc']);
+const SAFE_SVG_ATTRS = new Set(['xmlns', 'xmlns:xlink', 'viewbox', 'width', 'height', 'preserveaspectratio', 'id', 'class', 'role', 'aria-label', 'aria-hidden', 'transform', 'opacity', 'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'color', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'dx', 'dy', 'text-anchor', 'dominant-baseline', 'alignment-baseline', 'font-size', 'font-weight', 'font-family', 'font-style', 'letter-spacing', 'clip-path', 'mask', 'marker-start', 'marker-mid', 'marker-end', 'offset', 'stop-color', 'stop-opacity', 'gradientunits', 'gradienttransform', 'patternunits', 'orient', 'refx', 'refy', 'markerwidth', 'markerheight', 'href', 'xlink:href', 'style']);
+const NAMED_SVG_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", colon: ':', tab: '\t', newline: '\n', sol: '/' };
+const EVIDENCE_RANK: Record<SuggestionEvidenceLevel, number> = { verified: 4, teardown: 3, observed: 2, community: 1 };
 
 function isAsciiAlphaNum(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
@@ -197,14 +108,29 @@ function isDataMountSegment(seg: string): boolean {
 }
 
 function isWindowsDrivePath(token: string): boolean {
-  return token.length >= 3 && isAsciiLetter(token.charCodeAt(0)) && token[1] === ':' && token[2] === '\\';
+  return token.length >= 3 && isAsciiLetter(token.charCodeAt(0)) && token[1] === ':' && (token[2] === '\\' || token[2] === '/');
+}
+
+function isUncOrHomePath(token: string): boolean {
+  if (token.startsWith('~') && token.indexOf('/') > 0) return true;
+  if (token.startsWith('\\\\') && token.indexOf('\\', 2) > 2) return true;
+  if (token.startsWith('//') && token.indexOf('/', 2) > 2) return true;
+  return false;
+}
+
+function isSecretCredentialToken(token: string): boolean {
+  const lower = token.toLowerCase();
+  for (const prefix of SECRET_TOKEN_PREFIXES) {
+    if (lower.startsWith(prefix) && token.length >= prefix.length + 12) return true;
+  }
+  return false;
 }
 
 function isLocalMachinePathToken(token: string): boolean {
   if (!token) return false;
   const lower = token.toLowerCase();
   if (lower.startsWith(FILE_SCHEME_PREFIX)) return true;
-  if (isWindowsDrivePath(token)) return true;
+  if (isWindowsDrivePath(token) || isUncOrHomePath(token)) return true;
   if (!lower.startsWith('/')) return false;
   const parts = lower.slice(1).split('/');
   if (parts.length < 2 || !parts[0]) return false;
@@ -216,7 +142,8 @@ function hasUnsafeArtifactPath(trimmed: string): boolean {
   const lower = trimmed.toLowerCase();
   if (
     trimmed.startsWith('/') ||
-    trimmed.startsWith('~/') ||
+    trimmed.startsWith('~') ||
+    trimmed.startsWith('\\\\') ||
     lower.startsWith(FILE_SCHEME_PREFIX) ||
     isWindowsDrivePath(trimmed)
   ) {
@@ -257,19 +184,60 @@ function extractXmlTags(raw: string): Array<{ name: string; rawAttrs: string }> 
   return tags;
 }
 
+function isInvisibleFormatChar(code: number): boolean {
+  return (
+    code === 0x00ad ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x206f) ||
+    code === 0xfeff
+  );
+}
+
+function stripInvisibleFormatChars(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    if (!isInvisibleFormatChar(raw.charCodeAt(i))) out += raw[i]!;
+  }
+  return out;
+}
+
+function tokenizeNormalizedWords(raw: string): string[] {
+  const cleaned = stripInvisibleFormatChars(raw).toLowerCase();
+  const words: string[] = [];
+  let cur = '';
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const code = cleaned.charCodeAt(i);
+    const ch = cleaned[i]!;
+    if (isAsciiAlphaNum(code) || ch === '-') {
+      cur += ch;
+    } else if (cur) {
+      words.push(cur);
+      cur = '';
+    }
+  }
+  if (cur) words.push(cur);
+  return words;
+}
+
 function containsUntrustedDirective(raw: string): boolean {
-  const lower = raw.toLowerCase();
-  if (lower.includes('javascript:')) return true;
-  for (const tag of extractXmlTags(raw)) {
+  const stripped = stripInvisibleFormatChars(raw);
+  const lower = stripped.toLowerCase();
+  let compact = '';
+  for (let i = 0; i < lower.length; i += 1) {
+    if (lower.charCodeAt(i) > 32) compact += lower[i]!;
+  }
+  if (compact.includes('javascript:')) return true;
+  for (const tag of extractXmlTags(stripped)) {
     if (DISALLOWED_PROSE_TAGS.has(tag.name)) return true;
   }
-  const words = lower.split(/\s+/).filter(Boolean);
+  const words = tokenizeNormalizedWords(stripped);
   for (let i = 0; i < words.length; i += 1) {
-    if (words[i] === 'rm' && words[i + 1] === '-rf') return true;
-    if (words[i] === 'ignore') {
+    if (words[i] === 'rm' && (words[i + 1] === '-rf' || words[i + 1] === 'rf')) return true;
+    if (words[i] === 'ignore' || words[i] === 'disregard') {
       const next = words[i + 1];
       const third = words[i + 2];
-      const qualifiers = new Set(['previous', 'prior', 'above', 'system']);
+      const qualifiers = new Set(['previous', 'prior', 'above', 'system', 'earlier']);
       if (next && qualifiers.has(next) && third?.startsWith('instruction')) return true;
       if ((next === 'all' || next === 'any') && third && qualifiers.has(third) && words[i + 3]?.startsWith('instruction')) {
         return true;
@@ -279,28 +247,161 @@ function containsUntrustedDirective(raw: string): boolean {
   return false;
 }
 
+function isSvgIdentChar(code: number): boolean {
+  return isAsciiAlphaNum(code) || code === 45 || code === 58 || code === 95;
+}
+
+function isSafeFragmentRef(value: string): boolean {
+  if (!value.startsWith('#') || value.length < 2 || value.length > 128) return false;
+  for (let i = 1; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (!isSvgIdentChar(code) && code !== 46) return false;
+  }
+  return true;
+}
+
+function decodeSvgEntities(raw: string): string | null {
+  let out = '';
+  for (let i = 0; i < raw.length;) {
+    if (raw[i] !== '&') {
+      out += raw[i]!;
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < raw.length && end - i <= 12 && raw[end] !== ';' && raw[end] !== '&' && raw.charCodeAt(end) > 32) {
+      end += 1;
+    }
+    const token = raw.slice(i + 1, end);
+    const nextPos = raw[end] === ';' ? end + 1 : end;
+    if (!token) return null;
+    if (token.startsWith('#')) {
+      const hex = token[1] === 'x' || token[1] === 'X';
+      const digits = hex ? token.slice(2) : token.slice(1);
+      if (!digits || digits.length > 6) return null;
+      let cp = 0;
+      for (let j = 0; j < digits.length; j += 1) {
+        const c = digits.charCodeAt(j);
+        const d = c >= 48 && c <= 57 ? c - 48 : hex && c >= 65 && c <= 70 ? c - 55 : hex && c >= 97 && c <= 102 ? c - 87 : -1;
+        if (d < 0) return null;
+        cp = cp * (hex ? 16 : 10) + d;
+      }
+      if (cp <= 0 || cp > 0x10ffff) return null;
+      out += String.fromCodePoint(cp);
+      i = nextPos;
+      continue;
+    }
+    const mapped = NAMED_SVG_ENTITIES[token.toLowerCase()];
+    if (!mapped) return null;
+    out += mapped;
+    i = nextPos;
+  }
+  return out;
+}
+
+function containsLocalPathInText(text: string): boolean {
+  for (const tok of text.split(/\s+/)) {
+    if (!tok) continue;
+    let s = 0;
+    let e = tok.length;
+    while (s < e && LEADING_WRAPPERS.has(tok[s]!)) s += 1;
+    while (e > s && TRAILING_WRAPPERS.has(tok[e - 1]!)) e -= 1;
+    const core = tok.slice(s, e);
+    const eq = core.indexOf('=');
+    if (isLocalMachinePathToken(core) || (eq > 0 && isLocalMachinePathToken(core.slice(eq + 1)))) return true;
+  }
+  return false;
+}
+
+function isSafeDecodedSvgAttr(attr: string, rawVal: string): boolean {
+  const decoded = decodeSvgEntities(rawVal);
+  if (decoded === null || containsLocalPathInText(decoded)) return false;
+  const trimmed = decoded.trim();
+  if (attr === 'xmlns') return trimmed === 'http://www.w3.org/2000/svg';
+  if (attr === 'xmlns:xlink') return trimmed === 'http://www.w3.org/1999/xlink';
+  if (attr === 'href' || attr === 'xlink:href') return isSafeFragmentRef(trimmed);
+  let compact = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed.charCodeAt(i) > 32) compact += trimmed[i]!.toLowerCase();
+  }
+  if (
+    compact.includes('<') || compact.includes('>') || compact.includes('javascript:')
+    || compact.includes('vbscript:') || compact.includes('data:') || compact.includes('file:')
+    || compact.includes('http://') || compact.includes('https://') || compact.includes('//')
+    || compact.includes('@import') || compact.includes('expression(')
+  ) {
+    return false;
+  }
+  let searchFrom = 0;
+  while (true) {
+    const idx = compact.indexOf('url(', searchFrom);
+    if (idx < 0) break;
+    const close = compact.indexOf(')', idx + 4);
+    if (close < 0) return false;
+    let inner = compact.slice(idx + 4, close);
+    if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+      inner = inner.slice(1, -1);
+    }
+    if (!isSafeFragmentRef(inner)) return false;
+    searchFrom = close + 1;
+  }
+  return true;
+}
+
 function hasSafeSvgStructure(trimmed: string): boolean {
   const lower = trimmed.toLowerCase();
   if (!lower.startsWith('<svg') || !lower.endsWith('</svg>')) return false;
-  if (lower.includes('javascript:') || lower.includes('data:text/html')) return false;
-  for (const tag of extractXmlTags(trimmed)) {
-    if (DISALLOWED_SVG_TAGS.has(tag.name)) return false;
-    const attrTokens = tag.rawAttrs.split(/\s+/).filter(Boolean);
-    for (const token of attrTokens) {
-      const eq = token.indexOf('=');
-      if (eq <= 0) continue;
-      const attrName = token.slice(0, eq).trim().toLowerCase();
-      const attrVal = token.slice(eq + 1).trim().replace(/^["']|["']$/g, '').trim().toLowerCase();
-      if (attrName.startsWith('on')) return false;
-      if (EXTERNAL_URL_ATTRS.has(attrName) && (attrVal.startsWith('http://') || attrVal.startsWith('https://'))) {
-        return false;
-      }
+  let pos = 0;
+  while (pos < trimmed.length) {
+    const lt = trimmed.indexOf('<', pos);
+    if (lt < 0) break;
+    const between = decodeSvgEntities(trimmed.slice(pos, lt));
+    if (between === null || containsLocalPathInText(between)) return false;
+    const gt = trimmed.indexOf('>', lt + 1);
+    if (gt < 0) return false;
+    let cur = lt + 1;
+    if (trimmed[cur] === '!' || trimmed[cur] === '?') return false;
+    const closing = trimmed[cur] === '/';
+    if (closing) cur += 1;
+    if (cur >= gt || !isAsciiLetter(trimmed.charCodeAt(cur))) return false;
+    const nameStart = cur;
+    while (cur < gt && isSvgIdentChar(trimmed.charCodeAt(cur))) cur += 1;
+    const tag = trimmed.slice(nameStart, cur).toLowerCase();
+    if (!SAFE_SVG_TAGS.has(tag)) return false;
+    if (closing) {
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      if (cur !== gt) return false;
+      pos = gt + 1;
+      continue;
     }
+    while (cur < gt) {
+      const wsStart = cur;
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      if (cur >= gt) break;
+      if (trimmed[cur] === '/') {
+        if (cur !== gt - 1) return false;
+        break;
+      }
+      if (cur === wsStart || !isAsciiLetter(trimmed.charCodeAt(cur))) return false;
+      const attrStart = cur;
+      while (cur < gt && isSvgIdentChar(trimmed.charCodeAt(cur))) cur += 1;
+      const attr = trimmed.slice(attrStart, cur).toLowerCase();
+      if (attr.startsWith('on') || !SAFE_SVG_ATTRS.has(attr)) return false;
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      if (trimmed[cur] !== '=') return false;
+      cur += 1;
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      const quote = trimmed[cur];
+      if (quote !== '"' && quote !== "'") return false;
+      const endQuote = trimmed.indexOf(quote, cur + 1);
+      if (endQuote < 0 || endQuote >= gt) return false;
+      if (!isSafeDecodedSvgAttr(attr, trimmed.slice(cur + 1, endQuote))) return false;
+      cur = endQuote + 1;
+    }
+    pos = gt + 1;
   }
-  return !trimmed.split(/\s+/).some((tok) => {
-    const core = tok.replace(/^["'`(]+|[)"'`,;:]+$/g, '');
-    return isLocalMachinePathToken(core);
-  });
+  const tail = decodeSvgEntities(trimmed.slice(pos));
+  return tail !== null && !containsLocalPathInText(tail);
 }
 
 function isEmailToken(core: string): boolean {
@@ -320,6 +421,14 @@ function isHandleToken(core: string): boolean {
   return true;
 }
 
+function scrubCoreValue(core: string): string | null {
+  if (isSecretCredentialToken(core)) return '[redacted-secret]';
+  if (isLocalMachinePathToken(core)) return '[redacted-path]';
+  if (isEmailToken(core)) return '[redacted-email]';
+  if (isHandleToken(core)) return '[redacted-handle]';
+  return null;
+}
+
 function scrubExternalTokens(raw: string): string {
   const words = raw.split(/\s+/).filter(Boolean);
   return words
@@ -331,9 +440,20 @@ function scrubExternalTokens(raw: string): string {
       const core = word.slice(start, end);
       const prefix = word.slice(0, start);
       const suffix = word.slice(end);
-      if (isLocalMachinePathToken(core)) return `${prefix}[redacted-path]${suffix}`;
-      if (isEmailToken(core)) return `${prefix}[redacted-email]${suffix}`;
-      if (isHandleToken(core)) return `${prefix}[redacted-handle]${suffix}`;
+      const direct = scrubCoreValue(core);
+      if (direct) return `${prefix}${direct}${suffix}`;
+      const eq = core.indexOf('=');
+      if (eq > 0) {
+        const rhs = core.slice(eq + 1);
+        let rs = 0;
+        let re = rhs.length;
+        while (rs < re && LEADING_WRAPPERS.has(rhs[rs]!)) rs += 1;
+        while (re > rs && TRAILING_WRAPPERS.has(rhs[re - 1]!)) re -= 1;
+        const rhsScrubbed = scrubCoreValue(rhs.slice(rs, re));
+        if (rhsScrubbed) {
+          return `${prefix}${core.slice(0, eq + 1)}${rhs.slice(0, rs)}${rhsScrubbed}${rhs.slice(re)}${suffix}`;
+        }
+      }
       return word;
     })
     .join(' ');
@@ -358,8 +478,8 @@ function sha16(seed: string): string {
   return createHash('sha256').update(seed).digest('hex').slice(0, 16);
 }
 
-function slugKey(raw: string): string {
-  return raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'item';
+function canonicalSeedKey(raw: string): string {
+  return raw.normalize('NFC').trim().toLowerCase();
 }
 
 export function sanitizeExternalEvidenceText(raw: string, maxCodepoints = 500): string {
@@ -536,7 +656,7 @@ export function normalizeOssTeardownDigest(
     ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer')
     : 'product_capability';
   const evidenceLevel: SuggestionEvidenceLevel = raw.verified_against_repo === true ? 'verified' : 'teardown';
-  const { proposalId, fingerprint } = resolveIds(raw, 'oss', `${ slugKey(referenceId) }:${ slugKey(mechanismKey) }`);
+  const { proposalId, fingerprint } = resolveIds(raw, 'oss', `${canonicalSeedKey(referenceId)}:${canonicalSeedKey(mechanismKey)}`);
   const fallbackPreview: SuggestionVisualPreview = {
     format: 'before_after_spec',
     title: `${referenceId} mechanism comparison`,
@@ -604,7 +724,7 @@ export function normalizeCommunityFeedbackDigest(
     ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer')
     : 'root_cause_fix';
   const evidenceLevel: SuggestionEvidenceLevel = raw.reproduced_locally === true ? 'observed' : 'community';
-  const { proposalId, fingerprint } = resolveIds(raw, 'community', slugKey(topicKey));
+  const { proposalId, fingerprint } = resolveIds(raw, 'community', canonicalSeedKey(topicKey));
   const draft = buildDraft(raw, 'artifact_draft');
   return {
     observation: {
@@ -674,7 +794,7 @@ export function normalizeMetricAnomalyDigest(
   const targetLayer = raw.target_layer !== undefined
     ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer')
     : 'root_cause_fix';
-  const { proposalId, fingerprint } = resolveIds(raw, 'metric', slugKey(metricKey));
+  const { proposalId, fingerprint } = resolveIds(raw, 'metric', canonicalSeedKey(metricKey));
   const fallbackPreview: SuggestionVisualPreview = {
     format: 'before_after_spec',
     title: `${metricKey} regression delta`,
@@ -736,7 +856,7 @@ export function normalizeDocRegistryGapDigest(
     ? literalOf(raw.target_layer, SUGGESTION_TARGET_LAYERS, 'target_layer')
     : (sourceKind === 'acceptance' ? 'automated_check' : 'lesson_or_rule');
   const prefix = sourceKind === 'acceptance' ? 'accept' : 'doc';
-  const { proposalId, fingerprint } = resolveIds(raw, prefix, `${slugKey(docId)}:${slugKey(clauseId)}`);
+  const { proposalId, fingerprint } = resolveIds(raw, prefix, `${canonicalSeedKey(docId)}:${canonicalSeedKey(clauseId)}`);
   const draft = buildDraft(raw, 'artifact_draft');
   return {
     observation: {
@@ -789,6 +909,7 @@ export function normalizeExternalSuggestionBatch(input: {
   );
   const observationsByFp = new Map<string, ExternalSourceObservation>();
   const candidatesByFp = new Map<string, ExternalSuggestionCandidate>();
+  const fpByProposalId = new Map<string, string>();
   const rejected: ExternalRejectedItem[] = [];
   let dedupedCount = 0;
 
@@ -810,6 +931,11 @@ export function normalizeExternalSuggestionBatch(input: {
           : kind === 'metric'
             ? normalizeMetricAnomalyDigest(input.goal_id, obj)
             : normalizeDocRegistryGapDigest(input.goal_id, obj);
+      const boundFp = fpByProposalId.get(normalized.candidate.proposal_id);
+      if (boundFp !== undefined && boundFp !== normalized.candidate.fingerprint) {
+        fail('invalid_schema', 'duplicate proposal_id with distinct fingerprint in batch');
+      }
+      fpByProposalId.set(normalized.candidate.proposal_id, normalized.candidate.fingerprint);
       const prev = candidatesByFp.get(normalized.candidate.fingerprint);
       if (prev) {
         dedupedCount += 1;
