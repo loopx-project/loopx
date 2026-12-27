@@ -275,7 +275,7 @@ export interface StewardLedgerDeps {
   coreUrl?: URL | null;
   dataDir: string;
   feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
-  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now'>>;
+  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'noProgressThreshold' | 'now'>>;
 }
 
 export interface StewardLedgerReadOptions {
@@ -1998,13 +1998,13 @@ export function stewardServer(service: StewardLedgerService): Server {
                 }),
             limit: typeof params.limit === 'number' ? params.limit : undefined,
           }).map(task => {
-            const evidence = service.supervision.currentTaskEvidence(task);
+            const evidence = service.supervision.currentTaskEvidence(task, true);
             if (!evidence) return task;
             const { closeout, review, nextRetryAt } = evidence;
             // Only transport typed, turn-bound facts. A worker report is never acceptance.
             return {
               ...task,
-              ...(closeout ? { workerReport: { status: closeout.status, verification: closeout.verification } } : {}),
+              ...(closeout ? { workerReport: closeout } : {}),
               ...(review ? { reviewStatus: review.reviewStatus } : {}),
               ...(nextRetryAt ? { nextRetryAt } : {}),
             };
