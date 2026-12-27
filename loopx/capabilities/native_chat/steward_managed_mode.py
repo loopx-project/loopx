@@ -652,8 +652,10 @@ class ManagedSessionTurn:
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
             **steward_recovery_basis,
         }
-        # Core checks active native Turns by identity, regardless of work queued behind them.
-        if turn is None or request.get("work_kind") != "native_turn":
+        # Owner input can queue behind an active Turn. Core checks its binding
+        # directly; create_queued_turn alone checks capacity under the session lock.
+        kind = request.get("work_kind")
+        if kind != "owner_instruction" and (turn is None or kind != "native_turn"):
             admission["queued_turn_count"] = len(self.store.queued_turns(actor["session_id"]))
         result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", admission)
 
