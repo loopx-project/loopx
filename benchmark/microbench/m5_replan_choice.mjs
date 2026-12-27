@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {resolveQuotaRunDecision} from "../../loopx/control_plane/quota/run_decision.ts";
 import {performance} from "node:perf_hooks";
+import {settlementIdentityPayload} from "../../loopx/control_plane/effect_program.ts";
+import {projectRecordedPeriodicReviews} from "../../loopx/control_plane/work_items/replan_context.ts";
 import {projectReplanSemantics} from "../../loopx/control_plane/work_items/replan_semantics.ts";
 
 const due = {kind: "periodic_review_due"};
@@ -99,6 +101,27 @@ assert.throws(() => qualify({...skip, stride_decision: legacy.stride_decision}),
 assert.equal(qualify(legacy).accepted, true);
 assert.equal(qualify(legacy).periodic_review, undefined);
 
+// Model the existing evidence codec's persisted rows after qualification.
+// A paid-work identity binds the Todo. The ACK carries the separate review id.
+function recorded(proposal, position) {
+  const identity = settlementIdentityPayload({goal_id: "goal-sum", agent_id: "worker",
+    todo_id: todo, turn_instance_id: "turn-" + position});
+  return {goal_id: identity.goal_id, agent_id: identity.agent_id, todo_id: todo,
+    generated_at: new Date(position * 1000).toISOString(),
+    _source_facts: {...identity, settlement_identity: identity, history_position: position,
+      agent_vision: {...proposal, periodic_review: undefined,
+        schema_version: "goal_vision_replan_contract_v0", agent_id: identity.agent_id},
+      autonomous_replan_ack: {schema_version: "autonomous_replan_ack_v0", recorded: true,
+        semantic_delta: {...qualify(proposal), schema_version: "replan_semantic_delta_v0",
+          obligation_id: point.obligation_id, trigger_kinds: [due.kind]}}}};
+}
+const history = [skip, review, legacy].map(recorded);
+const report = projectRecordedPeriodicReviews([...history, history[0]], "goal-sum", null);
+assert.equal(report.without_explicit_choice, 1);
+assert.equal(report.unreadable_or_conflicting, 0);
+const answers = report.decisions.map(d => [d.review, d.declared_path]).sort();
+assert.deepEqual(answers, [[false, "continue"], [true, "continue"]]);
+
 const bytes = value => Buffer.byteLength(JSON.stringify(value));
 const arms = [skip, review].map(proposal => {
   const result = qualify(proposal);
@@ -117,7 +140,7 @@ for (let block = -50; block < 500; block++) {
     if (block >= 0) arm.samples.push(micros);
   }
 }
-console.log(JSON.stringify({routes, requirements_bytes: bytes(packet), arms: arms.map(({proposal, samples}) => {
+console.log(JSON.stringify({routes, answers, requirements_bytes: bytes(packet), arms: arms.map(({proposal, samples}) => {
   samples.sort((x, y) => x - y);
   const percentile = p => Number(samples[Math.ceil(p * samples.length) - 1].toFixed(3));
   return {review: proposal.periodic_review.review, proposal_bytes: bytes(proposal),

@@ -6,7 +6,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
-import {FRESH_PATH_DISPOSITIONS, requiredSemanticOutcomes, retainedVision} from "./replan_semantics.ts";
+import {FRESH_PATH_DISPOSITIONS, onlyPeriodic, requiredSemanticOutcomes, retainedVision} from "./replan_semantics.ts";
 import {readReplanSnapshot} from "./replan_history_snapshot.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
@@ -15,7 +15,8 @@ import {normalizeGoalPathDelta, publicSafeCompactText} from "../goals/vision_che
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import {normalizeHeartbeatReplanObligationId, normalizeHeartbeatTodoId} from "../quota/heartbeat_receipt_identity.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
-import {LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
+import {resolveOwnerGoalRef} from "./autonomous_replan_ack_history_policy.ts";
+import {periodicReviewChoice, LIVE_STRIDE_STRATEGY, normalizeRecordedStrideDecision, normalizeStrideStrategy, projectStrideExploreBasis, STRIDE_REVIEW_REFERENCE_LIMIT} from "./stride_policy.ts";
 import {hasMetaGoalVerificationValue, matchesQuestionYardstick, passesMetaGoalVerification,
   selectOrdinaryWorkYardstick, settledMetaGoalVerification, settledMetaGoalVerificationEvidence,
   type MetaGoalMeasurementBasis, type MetaGoalVerification} from "./meta_goal_measurements.ts";
@@ -382,6 +383,82 @@ function inGoalScope(current: JsonObject | null, recorded: unknown): boolean {
   const ref = objectOrNull(recorded);
   return current ? ref?.goal_id === current.goal_id && ref?.goal_instance_id === current.goal_instance_id
     : recorded == null;
+}
+
+function matchesRecordedChoice(source: JsonObject, decision: JsonObject, delta: JsonObject, choice: JsonObject): boolean {
+  if (!isRecordedTodoSettlement(objectOrNull(source.settlement_identity)!) || source.replan_obligation_id != null ||
+      !Array.isArray(delta.trigger_kinds) || !onlyPeriodic({...delta, triggers: delta.trigger_kinds.map(kind => ({kind}))}) ||
+      choice.reference_obligation_id !== delta.obligation_id) return false;
+  const stride = objectOrNull(decision.stride_decision);
+  if (choice.review === false) return !stride && objectOrNull(decision.path_delta)?.outcome !== "replan";
+  return !!stride && stride.reference_context_id === choice.reference_context_id &&
+    stride.reference_obligation_id === choice.reference_obligation_id;
+}
+
+/** Owner-local readback over ordered replan evidence rows. No admission, spend,
+ * offer denominator or independent verification can be inferred from an ACK. */
+export function projectRecordedPeriodicReviews(rows: JsonObject[], goalId: string, goalRef: unknown) {
+  const owner = resolveOwnerGoalRef(goalRef, goalId);
+  const effects = new Map<string, {
+    position: number; agent: string; turn: string; decision: JsonObject; choice: JsonObject | null;
+  } | null>();
+  for (const row of orderedDecisionRows(rows, {goal_ref: owner}, true)) {
+    const source = objectOrNull(row._source_facts)!;
+    const agent = row.agent_id;
+    if (row.goal_id !== goalId || typeof agent !== "string" || !ID.test(agent) ||
+        isAccountingRow(row) || !acceptedDecisionSource(row)) continue;
+    const identity = objectOrNull(source.settlement_identity)!;
+    const turn = String(identity.turn_instance_id);
+    const key = JSON.stringify([agent, turn, identity.effect_id]);
+    const decision = recordedDecision(row);
+    const ack = objectOrNull(source.autonomous_replan_ack)!;
+    const delta = objectOrNull(ack.semantic_delta)!;
+    let choice: JsonObject | null;
+    try { choice = periodicReviewChoice(delta.periodic_review); }
+    catch (error) {
+      if (!(error instanceof EffectRuntimeRequestError)) throw error;
+      effects.set(key, null);
+      continue;
+    }
+    const prior = effects.get(key);
+    const conflict = prior === null || (prior && (prior.decision.evidence_ref !== decision?.evidence_ref ||
+      prior.choice?.review !== choice?.review || prior.choice?.reference_context_id !== choice?.reference_context_id ||
+      prior.choice?.reference_obligation_id !== choice?.reference_obligation_id));
+    if (!decision || conflict || (choice && !matchesRecordedChoice(source, decision, delta, choice))) {
+      effects.set(key, null);
+      continue;
+    }
+    // Newest first. Exact replicas keep the original append position.
+    effects.set(key, {agent, turn, position: Number(source.history_position), decision, choice});
+  }
+
+  // Only a later explicit review of the original reference is a self-report.
+  // A successful task on the same lane, however recent, cannot supply it.
+  const reviews = new Map<string, {position: number; turn: string; report: JsonObject} | null>();
+  for (const entry of effects.values()) {
+    if (!entry) continue;
+    const report = objectOrNull(objectOrNull(entry.decision.stride_decision)?.previous_review);
+    if (!report) continue;
+    const key = JSON.stringify([entry.agent, report.reference_decision_ref]);
+    reviews.set(key, reviews.has(key) ? null : {position: entry.position, turn: entry.turn, report});
+  }
+  const decisions = [];
+  let withoutChoice = 0, unreadable = 0;
+  for (const entry of effects.values()) {
+    if (!entry) { unreadable++; continue; }
+    const {agent, turn, decision, choice} = entry;
+    if (!choice) { withoutChoice++; continue; }
+    const follow = reviews.get(JSON.stringify([agent, decision.evidence_ref]));
+    const later = follow && follow.position > entry.position && follow.turn !== turn ? follow : null;
+    decisions.push({agent_id: agent, turn_instance_id: turn, todo_id: decision.todo_id,
+      decision_ref: decision.evidence_ref, obligation_id: choice.reference_obligation_id,
+      context_id: choice.reference_context_id, review: choice.review,
+      declared_path: objectOrNull(decision.path_delta)!.outcome,
+      later_self_report: later ? {turn_instance_id: later.turn, adoption: later.report.adoption,
+        information_gain: later.report.information_gain, goal_gain: later.report.goal_gain} : null});
+  }
+  return {goal_id: goalId, goal_ref: owner, decisions, without_explicit_choice: withoutChoice,
+    unreadable_or_conflicting: unreadable};
 }
 
 function acknowledgedBlockedReviewRevisions(request: JsonObject, agent: string): Set<string> {

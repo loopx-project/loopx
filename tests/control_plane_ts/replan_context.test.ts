@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {createHash} from "node:crypto";
-import {projectReplanContext, validateReplanContext} from "../../loopx/control_plane/work_items/replan_context.ts";
+import {projectReplanContext, projectRecordedPeriodicReviews, validateReplanContext} from "../../loopx/control_plane/work_items/replan_context.ts";
 import {settlementIdentityPayload, type JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "../../loopx/control_plane/work_items/stride_policy.ts";
 
@@ -1468,4 +1468,58 @@ test("repeated in-window Todo runs do not crowd out distinct pre-window fixes vi
   assert.equal(boundaryIds.filter(id => id === "todo_series").length, 2);
   assert.ok(boundaryIds.includes("todo_fix_a"));
   assert.ok(boundaryIds.includes("todo_fix_b"));
+});
+
+test("periodic answers use accepted Todo receipts, isolate lifetimes and suppress contradictory replays", () => {
+  const owner = {goal_id: "goal-a", goal_instance_id: "ginst_" + "a".repeat(32)};
+  const record = reviewed();
+  const facts = record._source_facts;
+  facts.goal_ref = owner;
+  const choice = {review: false, reference_obligation_id: "replan-" + "1".repeat(16),
+    reference_context_id: "replan-context-" + "1".repeat(24)};
+  const vision = facts.agent_vision as JsonObject;
+  vision.path_delta = {...vision.path_delta as JsonObject, outcome: "continue", changed: [], retained: ["Stay."]};
+  const ack = facts.autonomous_replan_ack as JsonObject;
+  const delta = ack.semantic_delta as JsonObject;
+  Object.assign(delta, {periodic_review: choice, trigger_kinds: ["periodic_review_due"],
+    obligation_id: choice.reference_obligation_id});
+  const read = (...rows: JsonObject[]) => projectRecordedPeriodicReviews(rows, "goal-a", owner);
+  const patch = (fields: JsonObject) => ({...record, _source_facts: {...facts, ...fields}});
+  const amend = (fields: JsonObject) => patch({autonomous_replan_ack: {...ack, semantic_delta: {...delta, ...fields}}});
+  const expected = read(record);
+  assert.equal(expected.decisions.length, 1);
+  const [answer] = expected.decisions;
+  assert.equal(answer.review, false);
+  assert.equal(answer.decision_ref, followthrough(projectReplanContext({...request, rows: [record],
+    goal_facts: {goal_ref: owner}})).previous_decision.evidence_ref);
+  assert.ok(!JSON.stringify(expected).includes("Stay."));
+  assert.deepEqual(read(record, patch({history_position: 10})), expected);
+  assert.equal(projectRecordedPeriodicReviews([record], "goal-a", null).decisions.length, 0);
+  assert.throws(() => projectRecordedPeriodicReviews([record], "goal-b", owner), /GoalRef/);
+  for (const bad of [patch({goal_ref: null}), patch({goal_ref: {...owner, goal_instance_id: "ginst_" + "b".repeat(32)}}),
+    patch({settlement_identity: {...facts.settlement_identity as JsonObject, effect_id: "sibling"}}),
+    patch({turn_instance_id: "other"}), patch({history_position: undefined}), patch({quota_spend_commit: {}}),
+    amend({accepted: false}), amend({periodic_review: {...choice, review: "false"}}),
+    amend({periodic_review: {...choice, review: true}}), amend({obligation_id: "replan-" + "2".repeat(16)}),
+    amend({trigger_kinds: ["periodic_review_due", "typed_progress_repeat"]})]) {
+    assert.equal(read(bad).decisions.length, 0);
+  }
+  const other = amend({periodic_review: {...choice, reference_context_id: "replan-context-" + "2".repeat(24)}});
+  assert.equal(read(record, other, record).unreadable_or_conflicting, 1);
+  assert.equal(read(other, record).decisions.length, 0);
+
+  const later = reviewed(2);
+  later._source_facts.goal_ref = owner;
+  const stride = strideControlContract({context_id: choice.reference_context_id},
+    choice.reference_obligation_id).minimal_example as JsonObject;
+  const previous = {reference_decision_ref: answer.decision_ref, adoption: "executed",
+    information_gain: "new_evidence", goal_gain: "regressed", evidence_refs: ["evidence:result"], lesson: "Private lesson."};
+  (later._source_facts.agent_vision as JsonObject).stride_decision = {...stride, previous_review: previous};
+  const observed = read(later, record, patch({history_position: 9}));
+  assert.equal(observed.without_explicit_choice, 1);
+  assert.equal(observed.decisions[0].later_self_report?.goal_gain, "regressed");
+  assert.ok(!JSON.stringify(observed).includes("Private lesson."));
+  assert.equal(read(later, patch({history_position: 3})).decisions[0].later_self_report, null);
+  previous.reference_decision_ref = "replan-decision-" + "c".repeat(24);
+  assert.equal(read(record, later).decisions[0].later_self_report, null);
 });

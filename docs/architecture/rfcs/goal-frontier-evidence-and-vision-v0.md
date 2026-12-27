@@ -131,6 +131,25 @@ Keep `periodic_review.review` for current readers and historical receipts.
 A stride with no explicit answer has unknown intent. Extending the choice to
 other triggers requires a versioned cutover with one writer and no history rewrite.
 
+**What a local count means.** Feed ordered evidence rows from an authorized
+snapshot into [`projectRecordedPeriodicReviews`](../../../loopx/control_plane/work_items/replan_context.ts).
+Keep exact Goal instances separate from alias-only history. Within that scope,
+count an accepted Todo writeback once per Agent, Turn and effect. Its semantic ACK
+binds the periodic obligation and context. A decline and a review can both
+declare continuation. Show the explicit answer separately from the declared
+path and any later execution. Exclude conflicting copies. Show readable decisions
+without an explicit answer separately from unreadable or conflicting decisions.
+These counts cover qualifying records in the supplied window only.
+
+The ACK alone cannot distinguish ordinary work with no question, an Agent-initiated
+change, mandatory review, rejected input or failed execution. Require the original
+offer and attempt evidence for those counts. Leave intent unknown when absent.
+A unique later `previous_review` from the same Agent citing the exact decision
+provides a self-report, including regressions and unknowns. Keep missing reports
+distinct. Measure time to verified improvement only from independently accepted
+evidence for the same requirement revision and baseline. A self-report cannot
+establish that time or a causal gain. Keep private reasoning out of the view.
+
 ### Facts and transitions
 
 Build a read-only view from existing typed records. Join by Goal and Agent,
