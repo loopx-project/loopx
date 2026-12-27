@@ -6149,7 +6149,7 @@ export const en: Messages = {
   'a2ui.suggestions.layer.root_cause_fix': 'Root-cause fix',
   'a2ui.suggestions.layer.product_capability': 'Product capability',
   'a2ui.suggestions.layer.automated_check': 'Automated check',
-  'a2ui.suggestions.layer.workflow_rule': 'Workflow rule',
+  'a2ui.suggestions.layer.lesson_or_rule': 'Workflow rule',
   'a2ui.synth.banner.explore': 'Grounded observations and open hypotheses',
   'a2ui.synth.banner.decide': 'Choose the direction; a human starts the sandbox build',
   'a2ui.synth.banner.review': 'Review the sandbox evidence and pull request',

@@ -6141,7 +6141,7 @@ export const zh = {
   'a2ui.suggestions.layer.root_cause_fix': '根因修复',
   'a2ui.suggestions.layer.product_capability': '产品能力',
   'a2ui.suggestions.layer.automated_check': '自动检查',
-  'a2ui.suggestions.layer.workflow_rule': '协作规范',
+  'a2ui.suggestions.layer.lesson_or_rule': '协作规范',
   'a2ui.synth.banner.explore': '已有观测证据与待验证假设',
   'a2ui.synth.banner.decide': '请选定修复方向，确认后再启动隔离构建',
   'a2ui.synth.banner.review': '审阅隔离构建证据与拉取请求',

@@ -649,7 +649,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     </div>;
   }
 
-  const isDemoClient = Boolean((api as { isDemo?: boolean }).isDemo);
+  const isDemoClient = Boolean(api.demo);
   function wrapOverview(canvas: ReactNode) {
     if (overview && liveData && ready && viewed === 'explore') {
       return <GoalSurfaceOverview reader={overview} token={token} detail={ready.detail} data={liveData} sinceChanges={sinceChanges}>

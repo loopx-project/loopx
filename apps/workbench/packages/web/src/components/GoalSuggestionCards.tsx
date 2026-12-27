@@ -29,7 +29,7 @@ const LAYER_LABELS: Record<SuggestionTargetLayer, MessageKey> = {
   root_cause_fix: 'a2ui.suggestions.layer.root_cause_fix',
   product_capability: 'a2ui.suggestions.layer.product_capability',
   automated_check: 'a2ui.suggestions.layer.automated_check',
-  workflow_rule: 'a2ui.suggestions.layer.workflow_rule',
+  lesson_or_rule: 'a2ui.suggestions.layer.lesson_or_rule',
 };
 
 function makeOperationId(proposalId: string, decision: SuggestionCardDecision): string {
@@ -42,29 +42,14 @@ function makeOperationId(proposalId: string, decision: SuggestionCardDecision): 
 function DraftVisualCanvas({ item }: { item: SuggestionProposal }) {
   const preview = item.draft.visualPreview;
   if (preview?.format === 'inline_svg_safe') {
-    return (
-      <img
-        className="gs-sug-svg"
-        src={svgToDataUrl(preview.payload)}
-        alt={preview.title || item.title}
-        loading="lazy"
-      />
-    );
+    return <img className="gs-sug-svg" src={svgToDataUrl(preview.payload)} alt={preview.title || item.title} loading="lazy" />;
   }
   if (preview?.format === 'before_after_spec') {
     const { before, after } = splitBeforeAfterSpec(preview.payload);
     return (
       <div className="gs-sug-compare">
-        <div className="gs-sug-pane" data-side="before">
-          <span className="gs-sug-pane-tag">{t('a2ui.suggestions.before')}</span>
-          <span>{before}</span>
-        </div>
-        {after && (
-          <div className="gs-sug-pane" data-side="after">
-            <span className="gs-sug-pane-tag">{t('a2ui.suggestions.after')}</span>
-            <span>{after}</span>
-          </div>
-        )}
+        <div className="gs-sug-pane" data-side="before"><span className="gs-sug-pane-tag">{t('a2ui.suggestions.before')}</span><span>{before}</span></div>
+        {after && <div className="gs-sug-pane" data-side="after"><span className="gs-sug-pane-tag">{t('a2ui.suggestions.after')}</span><span>{after}</span></div>}
       </div>
     );
   }
@@ -73,28 +58,14 @@ function DraftVisualCanvas({ item }: { item: SuggestionProposal }) {
       <span className="gs-sug-pane-tag">{t(LAYER_LABELS[item.targetLayer])}</span>
       <span>{item.proposedSolution}</span>
       {item.draft.affectedArtifacts.length > 0 && (
-        <div className="gs-sug-files">
-          {item.draft.affectedArtifacts.slice(0, 2).map(path => (
-            <code key={path}>{path}</code>
-          ))}
-        </div>
+        <div className="gs-sug-files">{item.draft.affectedArtifacts.slice(0, 2).map(path => <code key={path}>{path}</code>)}</div>
       )}
     </div>
   );
 }
 
-export function GoalSuggestionCards({
-  goalId,
-  token,
-  writable,
-  disabled = false,
-  onAdopted,
-}: {
-  goalId: string;
-  token?: string;
-  writable: boolean;
-  disabled?: boolean;
-  onAdopted?: (todoId: string | null) => void;
+export function GoalSuggestionCards({ goalId, token, writable, disabled = false, onAdopted }: {
+  goalId: string; token?: string; writable: boolean; disabled?: boolean; onAdopted?: (todoId: string | null) => void;
 }) {
   const [snapshot, setSnapshot] = useState<GoalSuggestionsSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -158,6 +129,9 @@ export function GoalSuggestionCards({
         currentSnapshot: snapshot,
       });
       if (!result.confirmed) {
+        if (result.snapshot !== snapshot) {
+          setSnapshot(result.snapshot);
+        }
         setActionNotice({
           ok: false,
           text: result.error && result.error !== 'Readback did not confirm suggestion decision'
@@ -188,22 +162,12 @@ export function GoalSuggestionCards({
           </div>
           {active.length > 1 && (
             <div className="gs-sug-layouts" role="group" aria-label={t('a2ui.suggestions.title')}>
-              <button
-                type="button"
-                className="gs-sug-layout-btn"
-                data-testid="goal-suggestions-layout-gallery"
-                aria-pressed={layout === 'gallery'}
-                onClick={() => setLayout('gallery')}
-              >
+              <button type="button" className="gs-sug-layout-btn" data-testid="goal-suggestions-layout-gallery"
+                aria-pressed={layout === 'gallery'} onClick={() => setLayout('gallery')}>
                 {t('a2ui.suggestions.layoutGallery')}
               </button>
-              <button
-                type="button"
-                className="gs-sug-layout-btn"
-                data-testid="goal-suggestions-layout-focus"
-                aria-pressed={layout === 'focus'}
-                onClick={() => setLayout('focus')}
-              >
+              <button type="button" className="gs-sug-layout-btn" data-testid="goal-suggestions-layout-focus"
+                aria-pressed={layout === 'focus'} onClick={() => setLayout('focus')}>
                 {t('a2ui.suggestions.layoutFocus')}
               </button>
             </div>
@@ -251,34 +215,18 @@ export function GoalSuggestionCards({
               : null;
             if (compact) {
               return (
-                <article
-                  key={item.proposalId}
-                  className="gs-sug-card"
-                  data-compact="true"
-                  data-proposal-id={item.proposalId}
-                >
+                <article key={item.proposalId} className="gs-sug-card" data-compact="true" data-proposal-id={item.proposalId}>
                   <div className="gs-sug-meta">
                     <span className="gs-sug-pill">{t(SOURCE_LABELS[item.sourceKind])}</span>
                     <strong className="gs-sug-title">{item.title}</strong>
                     {freq && <span>{freq}</span>}
                   </div>
                   <div className="gs-sug-actions">
-                    <button
-                      type="button"
-                      className="ghost"
-                      data-testid={`sug-focus-${item.proposalId}`}
-                      onClick={() => setFocusedId(item.proposalId)}
-                    >
+                    <button type="button" className="ghost" data-testid={`sug-focus-${item.proposalId}`} onClick={() => setFocusedId(item.proposalId)}>
                       {t('a2ui.suggestions.expand')}
                     </button>
                     {writable && (
-                      <button
-                        type="button"
-                        className="primary"
-                        disabled={busyKey !== null}
-                        data-testid={`sug-adopt-${item.proposalId}`}
-                        onClick={() => void act(item.proposalId, 'adopt')}
-                      >
+                      <button type="button" className="primary" disabled={busyKey !== null} data-testid={`sug-adopt-${item.proposalId}`} onClick={() => void act(item.proposalId, 'adopt')}>
                         {t('a2ui.suggestions.adopt')}
                       </button>
                     )}
@@ -287,18 +235,9 @@ export function GoalSuggestionCards({
               );
             }
             return (
-              <article
-                key={item.proposalId}
-                className="gs-sug-card"
-                data-proposal-id={item.proposalId}
-              >
-                <button
-                  type="button"
-                  className="gs-sug-visual"
-                  data-testid={`sug-visual-${item.proposalId}`}
-                  aria-label={`${t('a2ui.suggestions.fullDraft')} · ${item.title}`}
-                  onClick={() => setDrawerId(item.proposalId)}
-                >
+              <article key={item.proposalId} className="gs-sug-card" data-proposal-id={item.proposalId}>
+                <button type="button" className="gs-sug-visual" data-testid={`sug-visual-${item.proposalId}`}
+                  aria-label={`${t('a2ui.suggestions.fullDraft')} · ${item.title}`} onClick={() => setDrawerId(item.proposalId)}>
                   <DraftVisualCanvas item={item} />
                 </button>
                 <div className="gs-sug-meta">
@@ -307,49 +246,23 @@ export function GoalSuggestionCards({
                   {freq && <span>{freq}</span>}
                 </div>
                 <h3 className="gs-sug-title">{item.title}</h3>
-                <p className="gs-sug-root">
-                  {t('a2ui.suggestions.rootCausePrefix')}
-                  {item.rootCause}
-                </p>
+                <p className="gs-sug-root">{t('a2ui.suggestions.rootCausePrefix')}{item.rootCause}</p>
                 <div className="gs-sug-actions">
                   {writable && (
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={busyKey !== null}
-                      data-testid={`sug-adopt-${item.proposalId}`}
-                      onClick={() => void act(item.proposalId, 'adopt')}
-                    >
+                    <button type="button" className="primary" disabled={busyKey !== null} data-testid={`sug-adopt-${item.proposalId}`} onClick={() => void act(item.proposalId, 'adopt')}>
                       {t('a2ui.suggestions.adopt')}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="ghost"
-                    data-testid={`sug-draft-${item.proposalId}`}
-                    onClick={() => setDrawerId(item.proposalId)}
-                  >
+                  <button type="button" className="ghost" data-testid={`sug-draft-${item.proposalId}`} onClick={() => setDrawerId(item.proposalId)}>
                     {t('a2ui.suggestions.fullDraft')}
                   </button>
                   {writable && (
                     <>
                       <span className="gs-sug-spacer" />
-                      <button
-                        type="button"
-                        className="ghost"
-                        disabled={busyKey !== null}
-                        data-testid={`sug-defer-${item.proposalId}`}
-                        onClick={() => void act(item.proposalId, 'defer')}
-                      >
+                      <button type="button" className="ghost" disabled={busyKey !== null} data-testid={`sug-defer-${item.proposalId}`} onClick={() => void act(item.proposalId, 'defer')}>
                         {t('a2ui.suggestions.defer')}
                       </button>
-                      <button
-                        type="button"
-                        className="ghost"
-                        disabled={busyKey !== null}
-                        data-testid={`sug-dismiss-${item.proposalId}`}
-                        onClick={() => void act(item.proposalId, 'dismiss')}
-                      >
+                      <button type="button" className="ghost" disabled={busyKey !== null} data-testid={`sug-dismiss-${item.proposalId}`} onClick={() => void act(item.proposalId, 'dismiss')}>
                         {t('a2ui.suggestions.dismiss')}
                       </button>
                     </>
@@ -379,36 +292,17 @@ export function GoalSuggestionCards({
               <DraftVisualCanvas item={drawerProposal} />
             </div>
             <dl className="gs-sug-dl">
-              <div>
-                <dt>{t('a2ui.suggestions.fieldProblem')}</dt>
-                <dd>{drawerProposal.problemSummary}</dd>
-              </div>
-              <div>
-                <dt>{t('a2ui.suggestions.fieldRootCause')}</dt>
-                <dd>{drawerProposal.rootCause}</dd>
-              </div>
-              <div>
-                <dt>{t('a2ui.suggestions.fieldSolution')}</dt>
-                <dd>{drawerProposal.proposedSolution}</dd>
-              </div>
+              <div><dt>{t('a2ui.suggestions.fieldProblem')}</dt><dd>{drawerProposal.problemSummary}</dd></div>
+              <div><dt>{t('a2ui.suggestions.fieldRootCause')}</dt><dd>{drawerProposal.rootCause}</dd></div>
+              <div><dt>{t('a2ui.suggestions.fieldSolution')}</dt><dd>{drawerProposal.proposedSolution}</dd></div>
               {drawerProposal.draft.affectedArtifacts.length > 0 && (
                 <div>
                   <dt>{t('a2ui.suggestions.fieldArtifacts')}</dt>
-                  <dd className="gs-sug-files">
-                    {drawerProposal.draft.affectedArtifacts.map(path => (
-                      <code key={path}>{path}</code>
-                    ))}
-                  </dd>
+                  <dd className="gs-sug-files">{drawerProposal.draft.affectedArtifacts.map(path => <code key={path}>{path}</code>)}</dd>
                 </div>
               )}
-              <div>
-                <dt>{t('a2ui.suggestions.fieldVerification')}</dt>
-                <dd>{drawerProposal.draft.verificationPlan}</dd>
-              </div>
-              <div>
-                <dt>{t('a2ui.suggestions.fieldFalsification')}</dt>
-                <dd>{drawerProposal.draft.falsificationCriterion}</dd>
-              </div>
+              <div><dt>{t('a2ui.suggestions.fieldVerification')}</dt><dd>{drawerProposal.draft.verificationPlan}</dd></div>
+              <div><dt>{t('a2ui.suggestions.fieldFalsification')}</dt><dd>{drawerProposal.draft.falsificationCriterion}</dd></div>
             </dl>
           </div>
         </Dialog>

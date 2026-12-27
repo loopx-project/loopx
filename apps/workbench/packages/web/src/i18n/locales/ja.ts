@@ -6139,7 +6139,7 @@ export const ja: Messages = {
   'a2ui.suggestions.layer.root_cause_fix': '根本修正',
   'a2ui.suggestions.layer.product_capability': '製品機能',
   'a2ui.suggestions.layer.automated_check': '自動チェック',
-  'a2ui.suggestions.layer.workflow_rule': '運用ルール',
+  'a2ui.suggestions.layer.lesson_or_rule': '運用ルール',
   'a2ui.synth.banner.explore': '観測された根拠と未検証の仮説',
   'a2ui.synth.banner.decide': '方針を選び、確認後に分離ビルドを開始します',
   'a2ui.synth.banner.review': '分離ビルドの検証結果とプルリクエストを確認',

@@ -14,7 +14,7 @@ export type SuggestionTargetLayer =
   | 'root_cause_fix'
   | 'product_capability'
   | 'automated_check'
-  | 'workflow_rule';
+  | 'lesson_or_rule';
 
 export type SuggestionDraftKind = 'visual_preview' | 'artifact_draft' | 'workflow_change' | 'hybrid';
 
@@ -91,7 +91,7 @@ const TARGET_LAYERS = new Set<SuggestionTargetLayer>([
   'root_cause_fix',
   'product_capability',
   'automated_check',
-  'workflow_rule',
+  'lesson_or_rule',
 ]);
 const DRAFT_KINDS = new Set<SuggestionDraftKind>([
   'visual_preview',
@@ -100,8 +100,25 @@ const DRAFT_KINDS = new Set<SuggestionDraftKind>([
   'hybrid',
 ]);
 const STATUSES = new Set<SuggestionStatus>(['open', 'adopted', 'deferred', 'dismissed']);
-const FORBIDDEN_SVG_TAGS = new Set(['script', 'foreignobject', 'iframe', 'object', 'embed']);
-const EXT_URL_ATTRS = new Set(['href', 'xlink:href', 'src']);
+const SAFE_SVG_TAGS = new Set([
+  'svg', 'g', 'defs', 'lineargradient', 'radialgradient', 'stop', 'clippath', 'mask', 'pattern',
+  'marker', 'symbol', 'use', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'path',
+  'text', 'tspan', 'title', 'desc',
+]);
+const SAFE_SVG_ATTRS = new Set([
+  'xmlns', 'xmlns:xlink', 'viewbox', 'width', 'height', 'preserveaspectratio', 'id', 'class',
+  'role', 'aria-label', 'aria-hidden', 'transform', 'opacity', 'fill', 'fill-opacity', 'fill-rule',
+  'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin',
+  'stroke-dasharray', 'stroke-dashoffset', 'color', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy',
+  'r', 'rx', 'ry', 'd', 'points', 'dx', 'dy', 'text-anchor', 'dominant-baseline',
+  'alignment-baseline', 'font-size', 'font-weight', 'font-family', 'font-style', 'letter-spacing',
+  'clip-path', 'mask', 'marker-start', 'marker-mid', 'marker-end', 'offset', 'stop-color',
+  'stop-opacity', 'gradientunits', 'gradienttransform', 'patternunits', 'orient', 'refx', 'refy',
+  'markerwidth', 'markerheight', 'href', 'xlink:href', 'style',
+]);
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", colon: ':', tab: '\t', newline: '\n', sol: '/',
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -126,60 +143,145 @@ function isIdentChar(code: number): boolean {
   return isAsciiAlpha(code) || (code >= 48 && code <= 57) || code === 45 || code === 58 || code === 95;
 }
 
-/** Linear tag/attribute validator matching Core suggestions.ts without multi-branch regexes. */
-export function isSafeInlineSvg(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 48_000) return false;
-  const low = trimmed.toLowerCase();
-  if (!low.startsWith('<svg') || !low.endsWith('</svg>') || low.includes('javascript:') || low.includes('data:text/html')) {
+function isSafeFragmentRef(value: string): boolean {
+  if (!value.startsWith('#') || value.length < 2 || value.length > 128) return false;
+  for (let i = 1; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (!isIdentChar(code) && code !== 46) return false;
+  }
+  return true;
+}
+
+function decodeSvgEntities(raw: string): string | null {
+  let out = '';
+  for (let i = 0; i < raw.length;) {
+    if (raw[i] !== '&') {
+      out += raw[i]!;
+      i += 1;
+      continue;
+    }
+    let end = i + 1;
+    while (end < raw.length && end - i <= 12 && raw[end] !== ';' && raw[end] !== '&' && raw.charCodeAt(end) > 32) {
+      end += 1;
+    }
+    const token = raw.slice(i + 1, end);
+    const nextPos = raw[end] === ';' ? end + 1 : end;
+    if (!token) return null;
+    if (token.startsWith('#')) {
+      const hex = token[1] === 'x' || token[1] === 'X';
+      const digits = hex ? token.slice(2) : token.slice(1);
+      if (!digits || digits.length > 6) return null;
+      let cp = 0;
+      for (let j = 0; j < digits.length; j += 1) {
+        const c = digits.charCodeAt(j);
+        const d = c >= 48 && c <= 57 ? c - 48 : hex && c >= 65 && c <= 70 ? c - 55 : hex && c >= 97 && c <= 102 ? c - 87 : -1;
+        if (d < 0) return null;
+        cp = cp * (hex ? 16 : 10) + d;
+      }
+      if (cp <= 0 || cp > 0x10ffff) return null;
+      out += String.fromCodePoint(cp);
+      i = nextPos;
+      continue;
+    }
+    const mapped = NAMED_ENTITIES[token.toLowerCase()];
+    if (!mapped) return null;
+    out += mapped;
+    i = nextPos;
+  }
+  return out;
+}
+
+function isSafeDecodedSvgAttr(attr: string, rawVal: string): boolean {
+  const decoded = decodeSvgEntities(rawVal);
+  if (decoded === null) return false;
+  const trimmed = decoded.trim();
+  if (attr === 'xmlns') return trimmed === 'http://www.w3.org/2000/svg';
+  if (attr === 'xmlns:xlink') return trimmed === 'http://www.w3.org/1999/xlink';
+  if (attr === 'href' || attr === 'xlink:href') return isSafeFragmentRef(trimmed);
+  let compact = '';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed.charCodeAt(i) > 32) compact += trimmed[i]!.toLowerCase();
+  }
+  if (
+    compact.includes('<') || compact.includes('>') || compact.includes('javascript:')
+    || compact.includes('vbscript:') || compact.includes('data:') || compact.includes('file:')
+    || compact.includes('http://') || compact.includes('https://') || compact.includes('//')
+    || compact.includes('@import') || compact.includes('expression(')
+  ) {
     return false;
   }
+  let searchFrom = 0;
+  while (true) {
+    const idx = compact.indexOf('url(', searchFrom);
+    if (idx < 0) break;
+    const close = compact.indexOf(')', idx + 4);
+    if (close < 0) return false;
+    let inner = compact.slice(idx + 4, close);
+    if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+      inner = inner.slice(1, -1);
+    }
+    if (!isSafeFragmentRef(inner)) return false;
+    searchFrom = close + 1;
+  }
+  return true;
+}
+
+/** Strict tag/attribute allowlist + entity-decoding SVG validator matching Core suggestions.ts without regexes. */
+export function isSafeInlineSvg(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 32_768 || trimmed.includes('\0')) return false;
+  const low = trimmed.toLowerCase();
+  if (!low.startsWith('<svg') || !low.endsWith('</svg>')) return false;
   let pos = 0;
-  while (pos < low.length) {
-    const lt = low.indexOf('<', pos);
+  while (pos < trimmed.length) {
+    const lt = trimmed.indexOf('<', pos);
     if (lt < 0) break;
-    const gt = low.indexOf('>', lt + 1);
+    const textChunk = decodeSvgEntities(trimmed.slice(pos, lt));
+    if (textChunk === null) return false;
+    const gt = trimmed.indexOf('>', lt + 1);
     if (gt < 0) return false;
     let cur = lt + 1;
-    if (low[cur] === '/') cur += 1;
-    while (cur < gt && low.charCodeAt(cur) <= 32) cur += 1;
+    if (trimmed[cur] === '!' || trimmed[cur] === '?') return false;
+    const closing = trimmed[cur] === '/';
+    if (closing) cur += 1;
+    if (cur >= gt || !isAsciiAlpha(trimmed.charCodeAt(cur))) return false;
     const nameStart = cur;
-    while (cur < gt && isIdentChar(low.charCodeAt(cur))) cur += 1;
-    const tag = low.slice(nameStart, cur);
-    if (FORBIDDEN_SVG_TAGS.has(tag)) return false;
+    while (cur < gt && isIdentChar(trimmed.charCodeAt(cur))) cur += 1;
+    const tag = trimmed.slice(nameStart, cur).toLowerCase();
+    if (!SAFE_SVG_TAGS.has(tag)) return false;
+    if (closing) {
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      if (cur !== gt) return false;
+      pos = gt + 1;
+      continue;
+    }
     while (cur < gt) {
-      while (cur < gt && (low.charCodeAt(cur) <= 32 || low[cur] === '/')) cur += 1;
+      const wsStart = cur;
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      if (cur >= gt) break;
+      if (trimmed[cur] === '/') {
+        if (cur !== gt - 1) return false;
+        break;
+      }
+      if (cur === wsStart || !isAsciiAlpha(trimmed.charCodeAt(cur))) return false;
       const attrStart = cur;
-      while (cur < gt && isIdentChar(low.charCodeAt(cur))) cur += 1;
-      if (cur === attrStart) {
-        cur += 1;
-        continue;
-      }
-      const attr = low.slice(attrStart, cur);
-      while (cur < gt && low.charCodeAt(cur) <= 32) cur += 1;
-      let val = '';
-      if (low[cur] === '=') {
-        cur += 1;
-        while (cur < gt && low.charCodeAt(cur) <= 32) cur += 1;
-        const quote = low[cur];
-        if (quote === '"' || quote === "'") {
-          const endQuote = low.indexOf(quote, cur + 1);
-          val = endQuote > cur && endQuote < gt ? low.slice(cur + 1, endQuote).trim() : '';
-          cur = endQuote > cur ? endQuote + 1 : gt;
-        } else {
-          const valStart = cur;
-          while (cur < gt && low.charCodeAt(cur) > 32) cur += 1;
-          val = low.slice(valStart, cur).trim();
-        }
-      }
-      if (attr.startsWith('on')) return false;
-      if (EXT_URL_ATTRS.has(attr) && (val.startsWith('http://') || val.startsWith('https://') || val.startsWith('//'))) {
-        return false;
-      }
+      while (cur < gt && isIdentChar(trimmed.charCodeAt(cur))) cur += 1;
+      const attr = trimmed.slice(attrStart, cur).toLowerCase();
+      if (attr.startsWith('on') || !SAFE_SVG_ATTRS.has(attr)) return false;
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      if (trimmed[cur] !== '=') return false;
+      cur += 1;
+      while (cur < gt && trimmed.charCodeAt(cur) <= 32) cur += 1;
+      const quote = trimmed[cur];
+      if (quote !== '"' && quote !== "'") return false;
+      const endQuote = trimmed.indexOf(quote, cur + 1);
+      if (endQuote < 0 || endQuote >= gt) return false;
+      if (!isSafeDecodedSvgAttr(attr, trimmed.slice(cur + 1, endQuote))) return false;
+      cur = endQuote + 1;
     }
     pos = gt + 1;
   }
-  return true;
+  return decodeSvgEntities(trimmed.slice(pos)) !== null;
 }
 
 export function svgToDataUrl(svg: string): string {
@@ -292,22 +394,36 @@ export function parseGoalSuggestionsPayload(raw: unknown): GoalSuggestionsSnapsh
     throw new Error(isRecord(raw) && typeof raw.error === 'string' ? raw.error : 'Invalid suggestions response');
   }
   const providerRevision = nonEmptyText(raw.provider_revision ?? raw.providerRevision);
-  const rawAll = Array.isArray(raw.proposals) ? raw.proposals : [];
-  const rawActive = Array.isArray(raw.active_proposals) ? raw.active_proposals : null;
+  const hasAll = Array.isArray(raw.proposals);
+  const rawAll = hasAll ? (raw.proposals as unknown[]) : [];
+  const rawActive = Array.isArray(raw.active_proposals) ? (raw.active_proposals as unknown[]) : null;
   const proposals: SuggestionProposal[] = [];
+  const rejectedIds = new Set<string>();
   let rejectedCount = 0;
   for (const item of rawAll) {
     const parsed = parseSuggestionProposal(item);
-    if (parsed) proposals.push(parsed);
-    else rejectedCount += 1;
+    if (parsed) {
+      proposals.push(parsed);
+    } else {
+      rejectedCount += 1;
+      const badId = isRecord(item) ? nonEmptyText(item.proposal_id ?? item.proposalId) : null;
+      if (badId) rejectedIds.add(badId);
+    }
   }
   let activeProposals: SuggestionProposal[];
   if (rawActive) {
     activeProposals = [];
     for (const item of rawActive) {
       const parsed = parseSuggestionProposal(item);
-      if (parsed && parsed.status === 'open') activeProposals.push(parsed);
-      else if (!parsed) rejectedCount += 1;
+      if (parsed && parsed.status === 'open') {
+        activeProposals.push(parsed);
+      } else if (!parsed && !hasAll) {
+        const badId = isRecord(item) ? nonEmptyText(item.proposal_id ?? item.proposalId) : null;
+        if (!badId || !rejectedIds.has(badId)) {
+          rejectedCount += 1;
+          if (badId) rejectedIds.add(badId);
+        }
+      }
     }
   } else {
     activeProposals = proposals.filter(item => item.status === 'open');
@@ -419,16 +535,27 @@ export async function decideGoalSuggestion(params: {
   });
   const writeBody = await res.json().catch(() => null);
   if (!res.ok || !isRecord(writeBody) || writeBody.ok !== true) {
+    const reasonCode = isRecord(writeBody) && typeof writeBody.reason_code === 'string'
+      ? writeBody.reason_code
+      : isRecord(writeBody) && typeof writeBody.error_kind === 'string'
+        ? writeBody.error_kind
+        : '';
     const msg = isRecord(writeBody) && typeof writeBody.error === 'string'
       ? writeBody.error
-      : isRecord(writeBody) && typeof writeBody.reason_code === 'string'
-        ? writeBody.reason_code
-        : `HTTP ${res.status}`;
+      : reasonCode || `HTTP ${res.status}`;
+    let fallbackSnapshot = params.currentSnapshot;
+    if (res.status === 409 || reasonCode === 'suggestion_revision_conflict') {
+      try {
+        fallbackSnapshot = await fetchGoalSuggestions(params.goalId, params.token, params.signal);
+      } catch {
+        // Keep currentSnapshot if refresh also fails.
+      }
+    }
     return {
       confirmed: false,
       proposalStatus: null,
       adoptedTodoId: null,
-      snapshot: params.currentSnapshot,
+      snapshot: fallbackSnapshot,
       error: msg,
     };
   }

@@ -58,30 +58,37 @@ function makeProposal(id: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
-test('isSafeInlineSvg and parseGoalSuggestionsPayload fail closed on unsafe SVG and unknown enums', () => {
-  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'), true);
+test('isSafeInlineSvg and parseGoalSuggestionsPayload fail closed on unsafe SVG, enforce lesson_or_rule enum, and never double-count rejected items across proposals and active_proposals', () => {
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10" xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'), true);
   assert.equal(isSafeInlineSvg('<svg onload="alert(1)"></svg>'), false);
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><rect/onload="alert(1)"/></svg>'), false);
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><animate attributeName="x" onbegin="alert(1)"/></svg>'), false);
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><a xlink:href="&#106;avascript:alert(1)"><text>x</text></a></svg>'), false);
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><use xlink:href="&#106;avascript:alert(1)"/></svg>'), false);
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><use href="//evil.example/x"/></svg>'), false);
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><rect style="fill:url(//evil.example/p)"/></svg>'), false);
   assert.equal(isSafeInlineSvg('<svg><script>alert(1)</script></svg>'), false);
   assert.equal(isSafeInlineSvg('<svg><foreignObject><div>html</div></foreignObject></svg>'), false);
   assert.equal(isSafeInlineSvg('<svg><a href="https://evil.example"><text>x</text></a></svg>'), false);
 
+  const okRule = makeProposal('sug_rule_ok', { target_layer: 'lesson_or_rule' });
+  const badEnum = makeProposal('sug_bad_enum', { source_kind: 'unknown_vendor_feed' });
+  const badSvg = makeProposal('sug_bad_svg', {
+    draft: {
+      ...makeProposal('x').draft,
+      visual_preview: { format: 'inline_svg_safe', title: 'XSS', payload: '<svg><rect/onload="evil()"/></svg>' },
+    },
+  });
   const parsed = parseGoalSuggestionsPayload({
     ok: true,
     provider_revision: 'sqlite:rev:3',
-    proposals: [
-      makeProposal('sug_ok'),
-      makeProposal('sug_bad_enum', { source_kind: 'unknown_vendor_feed' }),
-      makeProposal('sug_bad_svg', {
-        draft: {
-          ...makeProposal('x').draft,
-          visual_preview: { format: 'inline_svg_safe', title: 'XSS', payload: '<svg onclick="evil()"></svg>' },
-        },
-      }),
-    ],
+    proposals: [okRule, badEnum, badSvg],
+    active_proposals: [okRule, badEnum, badSvg],
   });
   assert.equal(parsed.activeProposals.length, 1);
-  assert.equal(parsed.activeProposals[0]!.proposalId, 'sug_ok');
-  assert.equal(parsed.rejectedCount, 2);
+  assert.equal(parsed.activeProposals[0]!.proposalId, 'sug_rule_ok');
+  assert.equal(parsed.activeProposals[0]!.targetLayer, 'lesson_or_rule');
+  assert.equal(parsed.rejectedCount, 2, 'same invalid item in proposals and active_proposals must count once');
 });
 
 test('GoalSuggestionCards stays completely quiet (null) on 404 default-off and empty active queues', async (ctx: TestContext) => {
@@ -112,13 +119,10 @@ test('GoalSuggestionCards renders gallery & focus layouts, opens single-layer dr
   const sug1 = makeProposal('sug_1');
   const sug2 = makeProposal('sug_2', {
     source_kind: 'community',
+    target_layer: 'lesson_or_rule',
     draft: {
       ...makeProposal('sug_2').draft,
-      visual_preview: {
-        format: 'before_after_spec',
-        title: 'Timeline before/after',
-        payload: '9 ad-hoc status pings || 1 pre-deadline proof card',
-      },
+      visual_preview: null,
     },
   });
 
@@ -209,4 +213,60 @@ test('GoalSuggestionCards renders gallery & focus layouts, opens single-layer dr
   assert.deepEqual(adoptedIds, ['todo_sug_1']);
   assert.equal(ui.root.findAllByProps({ 'data-testid': 'sug-adopt-sug_1' }).length, 0);
   assert.equal(ui.root.findAllByProps({ 'data-testid': 'sug-adopt-sug_2' }).length, 1);
+  // sug_2 with target_layer='lesson_or_rule' renders its localized layer tag
+  assert.ok(textOf(ui.root).includes('Workflow rule') || textOf(ui.root).includes('协作规范'));
+});
+
+test('GoalSuggestionCards auto-refetches provider_revision after suggestion_revision_conflict so retry succeeds without page reload', async (ctx: TestContext) => {
+  const sug = makeProposal('sug_rev', { target_layer: 'lesson_or_rule' });
+  let serverRevision = 'sqlite:rev:1';
+  let adopted = false;
+  const sentRevisions: Array<string | undefined> = [];
+
+  ctx.mock.method(globalThis, 'fetch', async (_url: string | URL, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      sentRevisions.push(body.expected_provider_revision);
+      if (body.expected_provider_revision !== 'sqlite:rev:2') {
+        serverRevision = 'sqlite:rev:2';
+        return Response.json(
+          { ok: false, reason_code: 'suggestion_revision_conflict', error: 'stale provider_revision' },
+          { status: 409 },
+        );
+      }
+      adopted = true;
+      serverRevision = 'sqlite:rev:3';
+      return Response.json({ ok: true, proposal_status: 'adopted', adopted_todo_id: 'todo_rev_ok' });
+    }
+    const item = adopted ? { ...sug, status: 'adopted', adopted_todo_id: 'todo_rev_ok' } : sug;
+    return Response.json({
+      ok: true,
+      provider_revision: serverRevision,
+      active_proposals: adopted ? [] : [item],
+      proposals: [item],
+    });
+  });
+
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(GoalSuggestionCards, { goalId: 'goal-1', token: 'tok', writable: true }));
+    await flush();
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // First click hits 409 suggestion_revision_conflict and automatically refreshes snapshot to sqlite:rev:2
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'sug-adopt-sug_rev' }).props.onClick();
+    await flush(8);
+  });
+  assert.deepEqual(sentRevisions, ['sqlite:rev:1']);
+  assert.equal(ui.root.findAllByProps({ 'data-testid': 'sug-adopt-sug_rev' }).length, 1);
+
+  // Immediate second click sends refreshed sqlite:rev:2 without full page reload and succeeds
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'sug-adopt-sug_rev' }).props.onClick();
+    await flush(8);
+  });
+  assert.deepEqual(sentRevisions, ['sqlite:rev:1', 'sqlite:rev:2']);
+  assert.equal(ui.root.findAllByProps({ 'data-testid': 'sug-adopt-sug_rev' }).length, 0);
 });
