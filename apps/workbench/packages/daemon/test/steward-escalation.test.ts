@@ -68,6 +68,7 @@ async function harness(t: TestContext, trusted = false) {
       await new Promise<void>((r) => server.close(() => r()));
     }
     ledger.dispose();
+    await manager.shutdown();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });

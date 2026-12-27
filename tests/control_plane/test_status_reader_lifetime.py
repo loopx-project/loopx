@@ -344,3 +344,67 @@ def test_workspace_polls_share_only_the_next_fresh_read(status_server, monkeypat
     revision = 3
     assert fetch() == (200, 3)
     assert reads == [1, 2, 3]
+
+
+def test_workspace_worker_reads_each_revision_and_scoped_reads_stay_local(status_server, monkeypatch):
+    from http.client import HTTPConnection
+    from loopx.chat import status_api
+
+    server, _ = status_server
+    server.selected_goal_id = None
+    reader = server.workspace_status_reader = status_api.WorkspaceStatusReader()
+    registry = json.loads(server.registry_path.read_text())
+
+    def fetch(query=""):
+        conn = HTTPConnection(*server.server_address, timeout=60)
+        try:
+            conn.request("GET", "/status.json" + query)
+            with conn.getresponse() as response:
+                assert response.status == 200
+                return json.load(response)
+        finally:
+            conn.close()
+
+    # A spawned reader imports the real collector. The scoped handler must
+    # remain independent even when a full-workspace worker already exists.
+    monkeypatch.setattr(status_api, "collect_status", lambda **kw: {"scope": kw["goal_id"]})
+    for name in ("First", "Updated"):
+        registry["goals"][0]["display_name"] = name
+        server.registry_path.write_text(json.dumps(registry))
+        answer = fetch()
+        assert [g["display_name"] for g in answer["run_history"]["goals"]] == [name]
+        assert str(server.runtime_root) not in json.dumps(answer)
+    assert fetch("?goal_id=goal-alpha")["scope"] == "goal-alpha"
+    reader.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        reader()
+
+
+def test_workspace_worker_does_not_transport_private_exceptions(monkeypatch):
+    from loopx.chat import status_api
+
+    def unavailable(**_):
+        raise status_api.LocalCoordinationAuthorityUnavailable(
+            "private", code="canonical_authority_required", payload={"private": True},
+        )
+
+    monkeypatch.setattr(status_api, "collect_status", unavailable)
+    assert status_api._workspace_projection({}) == (None, True)
+    monkeypatch.setattr(status_api, "collect_status", lambda **_: 1 / 0)
+    assert status_api._workspace_projection({}) == (None, False)
+
+
+def test_workspace_close_releases_inflight_reads_and_bounds_backlog():
+    from loopx.chat.status_api import WorkspaceStatusReader
+
+    reader = WorkspaceStatusReader()
+    try:
+        pipes = [reader._acquire(), reader._acquire()]
+        workers = list(reader._workers.values())
+        with pytest.raises(RuntimeError, match="busy"):
+            reader()
+        assert all(worker.is_alive() for worker in workers)
+    finally:
+        reader.close()
+    assert all(pipe.closed for pipe in pipes)
+    assert all(not worker.is_alive() for worker in workers)

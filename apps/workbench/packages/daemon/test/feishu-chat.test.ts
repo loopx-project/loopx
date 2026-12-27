@@ -895,7 +895,7 @@ test('CLIs whose receive lines omit the quoted message get it with one lookup be
 
 for (const mode of ['lookupFail', 'lookupTimeout', 'lookupGarbage']) {
   test(`a quote lookup that fails (${mode}) lets the message go to the active thread, without a failure on record`, async () => {
-    const h = await setup({ legacyEventSchema: true, [mode]: true }, { lookupTimeoutMs: 200 });
+    const h = await setup({ legacyEventSchema: true, [mode]: true }, mode === 'lookupTimeout' ? { lookupTimeoutMs: 1500 } : {});
     try {
       h.settings();
       h.deliver(event('om_seed', 'first topic'));
@@ -932,7 +932,7 @@ for (const mode of ['lookupFail', 'lookupTimeout', 'lookupGarbage']) {
 
 test('a /stop whose quoted conversation cannot be looked up stops nothing, and asks which one to stop', async () => {
   // lark-cli 1.0.65 names no quoted message on the event line. Here the lookup for it times out.
-  const h = await setup({ legacyEventSchema: true, lookupTimeout: true }, { lookupTimeoutMs: 200 });
+  const h = await setup({ legacyEventSchema: true, lookupTimeout: true }, { lookupTimeoutMs: 1500 });
   try {
     h.settings();
     h.deliver(event('om_a', 'approve hold'));
@@ -1039,7 +1039,7 @@ for (const source of ['event', 'lookup'] as const) {
 
 test('the conversation named on the stop confirmation stops only when its own button is pressed', async () => {
   // The lookup cannot say whether a message quotes anything, here because the API refuses it.
-  const h = await setup({ legacyEventSchema: true, lookupFail: true }, { lookupTimeoutMs: 200 });
+  const h = await setup({ legacyEventSchema: true, lookupFail: true });
   try {
     h.settings();
     h.deliver(event('om_hold', 'approve hold'));
@@ -1076,7 +1076,7 @@ test('the conversation named on the stop confirmation stops only when its own bu
 });
 
 test('an approval answer that may quote another conversation is held until its target is known', async () => {
-  const h = await setup({ legacyEventSchema: true, lookupFail: true }, { lookupTimeoutMs: 200 });
+  const h = await setup({ legacyEventSchema: true, lookupFail: true });
   try {
     h.settings();
     h.deliver(event('om_a', 'approve hold'));
