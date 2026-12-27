@@ -75,8 +75,8 @@ function isGoalResults(path: string | null): boolean {
   return path !== null && /^\/api\/chat\/goal-results(?:[;/]|$)/.test(path);
 }
 
-function isGoalTodoSupervise(path: string | null): boolean {
-  return path !== null && /^\/api\/chat\/goals\/[^/]+\/todo-supervise\/*(?:;[^/]*)?$/.test(path);
+function isGoalOwnerMutationRoute(path: string | null): boolean {
+  return path !== null && /^\/api\/chat\/goals\/[^/]+\/(?:todo-supervise|suggestions)\/*(?:;[^/]*)?$/.test(path);
 }
 
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
@@ -247,10 +247,10 @@ export function proxyToCore(
     const taskReturns = path === '/api/chat/todo/returns';
     const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
     const report = isGoalResults(path);
-    const superviseWrite = (req.method ?? '').toUpperCase() === 'POST' && isGoalTodoSupervise(path);
-    if ((requiresLocalOwner(path) || superviseWrite) && (options?.localOwner !== true || invalidReturnRoute || ((report || superviseWrite) && !localCore(core)))) {
+    const goalOwnerWrite = (req.method ?? '').toUpperCase() === 'POST' && isGoalOwnerMutationRoute(path);
+    if ((requiresLocalOwner(path) || goalOwnerWrite) && (options?.localOwner !== true || invalidReturnRoute || ((report || goalOwnerWrite) && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report || superviseWrite ? 'owner_required' : 'handoff_owner' }));
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report || goalOwnerWrite ? 'owner_required' : 'handoff_owner' }));
       resolve();
       return;
     }
@@ -268,7 +268,7 @@ export function proxyToCore(
     let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
     if ((canUseStewardUploads && attachmentRequest) ||
-        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || superviseWrite))) headers['x-loopx-local-owner'] = '1';
+        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || goalOwnerWrite))) headers['x-loopx-local-owner'] = '1';
     // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {

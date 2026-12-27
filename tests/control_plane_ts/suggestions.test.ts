@@ -13,17 +13,11 @@ import {executeGoalSuggestions} from "../../loopx/control_plane/work_items/sugge
 
 const goalId = "goal-suggestions-parity";
 const sampleCandidate = (idx: number, overrides: JsonObject = {}): JsonObject => ({
-  proposal_id: `sug_${idx}`,
-  fingerprint: `fp_issue_${idx}`,
-  source_kind: "trajectory_friction",
-  evidence_level: "verified",
-  frequency_count: 6,
-  sample_human_turns: 30,
-  title: `Root-cause card ${idx}`,
+  proposal_id: `sug_${idx}`, fingerprint: `fp_issue_${idx}`, source_kind: "trajectory_friction",
+  evidence_level: "verified", frequency_count: 6, sample_human_turns: 30, title: `Root-cause card ${idx}`,
   problem_summary: "Repeated status checks observed across 30 manual turns.",
   root_cause: "Diagnostics view lacked frozen startup revision.",
-  proposed_solution: "Expose frozen runtime revision in Diagnostics.",
-  target_layer: "product_capability",
+  proposed_solution: "Expose frozen runtime revision in Diagnostics.", target_layer: "product_capability",
   draft: {
     kind: "visual_preview",
     visual_preview: {format: "inline_svg_safe", title: "Before vs After", payload: "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>"},
@@ -78,46 +72,28 @@ for (const provider of ["file", "sqlite"] as const) {
     const todoId = String(winners[0]!.adopted_todo_id);
     assert.equal(winners[0]!.promoted_todo_id, todoId);
 
-    // Lost readback recovery: querying receipt + replaying exact operation_id + idempotent adopt without revision
     const winnerOp = winners[0] === cardAdopt ? "op-card-adopt-1" : "op-dream-approve-1";
     const receiptLookup = await executeGoalSuggestions(store, {operation: "receipt", goal_id: goalId, receipt_operation_id: winnerOp});
-    assert.equal(receiptLookup.ok, true);
-    assert.equal(receiptLookup.status, "found");
+    assert.equal(receiptLookup.ok, true); assert.equal(receiptLookup.status, "found");
     const replay = await executeGoalSuggestions(store, {
       operation: "decide", goal_id: goalId, operation_id: winnerOp, proposal_id: "sug_1",
-      decision: "adopt", registered_agents: ["agy-cli"],
-      ...(winnerOp === "op-card-adopt-1" ? {claimed_by: "agy-cli"} : {}),
+      decision: "adopt", registered_agents: ["agy-cli"], ...(winnerOp === "op-card-adopt-1" ? {claimed_by: "agy-cli"} : {}),
     });
-    assert.equal(replay.status, "replayed");
-    assert.equal(replay.adopted_todo_id, todoId);
-    const idempotent = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: "op-idem-1", proposal_id: "sug_1", decision: "approve",
-    });
-    assert.equal(idempotent.status, "no_change");
-    assert.equal(idempotent.promoted_todo_id, todoId);
+    assert.equal(replay.status, "replayed"); assert.equal(replay.adopted_todo_id, todoId);
+    const idempotent = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "op-idem-1", proposal_id: "sug_1", decision: "approve"});
+    assert.equal(idempotent.status, "no_change"); assert.equal(idempotent.promoted_todo_id, todoId);
 
-    // 2. Deferral & Reflect math: 1 adopted + 4 deferred => adoption_rate 1.0, decision_coverage 0.2
     for (const i of [2, 3, 4, 5]) {
-      const d = await executeGoalSuggestions(store, {
-        operation: "decide", goal_id: goalId, operation_id: `defer-${i}`, proposal_id: `sug_${i}`, decision: "defer",
-      });
+      const d = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: `defer-${i}`, proposal_id: `sug_${i}`, decision: "defer"});
       assert.equal(d.ok, true);
     }
-    const lockedDefer = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: "illegal-adopt-deferred", proposal_id: "sug_2", decision: "adopt",
-    });
-    assert.equal(lockedDefer.ok, false);
-    assert.equal(lockedDefer.reason_code, "suggestion_deferred_requires_reopen");
+    const lockedDefer = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "illegal-adopt-deferred", proposal_id: "sug_2", decision: "adopt"});
+    assert.equal(lockedDefer.ok, false); assert.equal(lockedDefer.reason_code, "suggestion_deferred_requires_reopen");
 
-    const metricsView = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId});
-    const metrics = metricsView.reflect_metrics as JsonObject;
-    assert.equal(metrics.adoption_rate, 1);
-    assert.equal(metrics.decision_coverage, 0.2);
+    const metrics = (await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId})).reflect_metrics as JsonObject;
+    assert.equal(metrics.adoption_rate, 1); assert.equal(metrics.decision_coverage, 0.2);
 
-    // 3. Reopen sug_2, then race adopt vs dismiss on exact revision; verify suppression & exposure-adjusted doubling
-    const reopened = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: "reopen-2", proposal_id: "sug_2", decision: "reopen",
-    });
+    const reopened = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "reopen-2", proposal_id: "sug_2", decision: "reopen"});
     assert.equal(reopened.ok, true);
     const revBeforeRace = String(reopened.provider_revision);
     const dismissed = await executeGoalSuggestions(store, {
@@ -126,11 +102,9 @@ for (const provider of ["file", "sqlite"] as const) {
     });
     assert.equal(dismissed.ok, true);
     const staleAdopt = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: "stale-adopt-2", proposal_id: "sug_2",
-      decision: "adopt", expected_provider_revision: revBeforeRace,
+      operation: "decide", goal_id: goalId, operation_id: "stale-adopt-2", proposal_id: "sug_2", decision: "adopt", expected_provider_revision: revBeforeRace,
     });
-    assert.equal(staleAdopt.ok, false);
-    assert.equal(staleAdopt.reason_code, "suggestion_revision_conflict");
+    assert.equal(staleAdopt.ok, false); assert.equal(staleAdopt.reason_code, "suggestion_revision_conflict");
 
     // Raw count increase without exposure doubling stays suppressed; 2x rate lifts while keeping original rejection
     const rawCountTry = await executeGoalSuggestions(store, {
