@@ -62,6 +62,7 @@ export type SteeringUpdate = {
   images?: ChatImage[];
   turnId?: string;
   queuedTurnId?: string;
+  optimistic?: boolean;
 };
 
 const HTML_DATA_IMAGE_RE = /<img\b[^>]*\bsrc=["'](data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+))["']/i;
@@ -131,6 +132,10 @@ function hex(digest: Uint8Array): string {
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+export function steerMarker(id: string) {
+  return { id, clientIngressId: id, messageId: 'steer-' + hex(hash(new TextEncoder().encode(id))) };
+}
+
 export async function imageKey(images: ChatImage[]): Promise<string | undefined> {
   if (!images.length) return undefined;
   const bytes = new TextEncoder().encode(JSON.stringify(images));
@@ -188,7 +193,7 @@ function chatImageBytes(entries: readonly Pick<ChatImage, 'data_url'>[]): number
   }, 0);
 }
 
-async function prepareChatImage(file: File): Promise<DraftChatImage> {
+export async function prepareChatImage(file: File): Promise<DraftChatImage> {
   const image = await prepareImage(file);
   URL.revokeObjectURL(image.previewUrl);
   return { id: image.id, name: image.name, data_url: `data:${image.mimeType};base64,${image.data}` };
@@ -224,6 +229,7 @@ export interface OriginalConversationComposerProps {
   };
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
+  submitActive?: (input: { message: string; images: ChatImage[]; steerTarget?: string }) => boolean;
   onTurnQueued?: (turnId: string, input: ManagerMessage) => void;
   steerEvents?: readonly SteeringUpdate[];
   history?: readonly ManagerMessage[];
@@ -260,9 +266,9 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     target.executorId, target.requiredMode,
     ...(operatorLinkId ? [operatorLinkId] : [])]);
   const [draft, setDraft] = useState('');
-  const [submission, setSubmission] = useState<{ key: string; mode: ComposerSubmitMode; text: string } | null>(null);
-  const busy = !!submission;
-  const pending = submission?.key === storageKey && submission.mode !== 'send' ? submission : null;
+  const [busy, setBusy] = useState(false);
+  const submittedDraft = useRef(false);
+  useLayoutEffect(() => { submittedDraft.current = false; });
   const [error, setError] = useState<string | null>(null);
   const attemptKey = useRef(storageKey);
   const submittedImages = useRef<ChatImage[]>([]);
@@ -501,7 +507,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       // External permission changes can retain this editor across storage keys.
       controller.current?.abort();
       controller.current = null;
-      setSubmission(null);
+      setBusy(false);
       setError(null);
       // Never turn a saved attempt into a new operation on another binding.
       if (savedAttempt.current) clearComposer();
@@ -610,7 +616,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     if (!current) return;
     controller.current = null;
     current.abort();
-    setSubmission(null);
+    setBusy(false);
     setError(t('loopx.original.receiptTimeout'));
   }
 
@@ -631,14 +637,13 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     if (!turnId || !retry || attemptKey.current !== storageKey) return;
     const event = props.steerEvents?.find(row => row.turnId === turnId && !row.queuedTurnId && row.id === retry.id);
     // Core's steeringMessageId is also present on history-only restores without SSE.
-    const marker = { id: retry.id, clientIngressId: retry.id,
-      messageId: 'steer-' + hex(hash(new TextEncoder().encode(retry.id))) };
+    const marker = steerMarker(retry.id);
     const stored = props.history?.some(row => !row.queueInputCancelled
       && matchesTurnSteerMarker(row, turnId, marker));
     if (!event && !stored) return;
     controller.current?.abort();
     controller.current = null;
-    setSubmission(null);
+    setBusy(false);
     if (event && !stored) {
       // Real event markers may omit the submitted text and attachments.
       onSteered?.(turnId, { ...event, clientIngressId: retry.id, message: retry.message,
@@ -658,13 +663,27 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     const message = resolvedNotes.length > 0 ? withNotes(resolvedNotes, rawDraft) : rawDraft;
     if (!canSubmitMode(mode) || controller.current
       || (mode === 'steer' && !retry?.steerTarget && !split.canSteer)) return;
+    if (props.submitActive && !retry && activeTurn && mode !== 'send') {
+      if (submittedDraft.current) return;
+      submittedDraft.current = true;
+      const submitted = props.submitActive({
+        message: message || (mode === 'queue' ? t('images.image') : ''), images: plainImages,
+        steerTarget: mode === 'steer' ? activeTurn.turnId : undefined,
+      });
+      if (submitted) {
+        clearComposer();
+        textarea.current?.focus?.();
+      } else {
+        submittedDraft.current = false;
+        setError(t('loopx.original.sendError'));
+      }
+      return;
+    }
     setPasteBlocked(false);
     const action = new AbortController();
     controller.current = action;
     setError(null);
-    // Capture the actual shortcut or menu action before any asynchronous work.
-    setSubmission({ key: storageKey, mode: retry?.turnId ? 'send' : mode,
-      text: (retry?.message ?? message) || t('images.image') });
+    setBusy(true);
     try {
       const key = await imageKey(plainImages);
       if (action.signal.aborted) return;
@@ -717,7 +736,6 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
               imageKey: key,
               queued: true,
             };
-            setSubmission({ key: storageKey, mode: 'queue', text: steerMessage || t('images.image') });
           } else {
             throw steerCause;
           }
@@ -807,7 +825,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     } finally {
       if (controller.current === action) {
         controller.current = null;
-        setSubmission(null);
+        setBusy(false);
       }
     }
   }
@@ -847,28 +865,17 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
 
   // Empty and unfocused, the whole composer is one quiet pill. Focus, a draft, an attachment,
   // selection notes, recovery, or an open + menu expands it into the full composer card.
-  const collapsed = !!pending || (!focused && !draft && images.length === 0 && notes.length === 0 && !retry && !busy);
+  const collapsed = (!focused && !draft && images.length === 0 && notes.length === 0 && !retry && !busy);
   const collapsedPlaceholder = hasActiveTurn
     ? t('loopx.original.queueCollapsedPlaceholder')
     : t('loopx.original.speakPlaceholder');
   // Selection notes are real unsent content: the split send button must own the action slot,
   // never the running-turn Stop button, and the pill must not collapse on blur.
   const showStop = Boolean(activeTurn && !draft && images.length === 0 && notes.length === 0 && !retry && stopSlot);
-  const showSplit = Boolean(!pending && !retry && activeTurn && hasDraftContent);
-  const preview = pending && <div className="queue original-queue-tray" role="status"
-    data-queue-pending={pending.mode === 'queue' ? 'true' : undefined}
-    data-steer-pending={pending.mode === 'steer' ? 'true' : undefined}>
-    <div className="queue-item">
-      <span className="queue-badge">{t(pending.mode === 'steer' ? 'loopx.original.steerPending' : 'loopx.original.queuePending')}</span>
-      <span className="queue-text" title={pending.text}>{pending.text}</span>
-      {images.length > 0 && <span className="queue-attachments">
-        {t('loopx.original.queueAttachmentCount', images.length)}
-      </span>}
-    </div>
-  </div>;
+  const showSplit = Boolean(!retry && activeTurn && hasDraftContent);
   const form = <form className="original-composer" data-original-composer-mode={composerModeAttr}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
-    <ConversationImages images={pending ? [] : images} remove={index => {
+    <ConversationImages images={images} remove={index => {
       if (!canEditImages) return;
       const targetImage = imagesRef.current[index];
       if (!targetImage) return;
@@ -891,7 +898,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
-    {!pending && notes.length > 0 ? (
+    {notes.length > 0 ? (
       <div className="notes" aria-label={t('composer.notes', notes.length)}>
         {notes.map((n, i) => {
           const boundImages = (n.attachedImageIds ?? [])
@@ -1079,7 +1086,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         }}
         aria-label={t('loopx.original.message')}
         placeholder={collapsed ? collapsedPlaceholder : placeholderText}
-        value={pending ? '' : draft}
+        value={draft}
         readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
         onChange={e => { setDraft(e.target.value); setPasteBlocked(false); }}
       />
@@ -1174,5 +1181,5 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     {waitForImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.waitForImages')}</p>}
     {(error || storageFailed) && <p role="alert" className="goal-failure">{error || t('loopx.original.sendError')}</p>}
   </form>;
-  return <>{preview}{form}</>;
+  return form;
 }

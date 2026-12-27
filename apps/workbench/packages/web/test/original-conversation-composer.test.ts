@@ -574,54 +574,26 @@ test('steer against an unstarted active turn falls back to Core durable queue im
   assert.equal(sessionStorage.getItem(retryStorageKey), null);
 });
 
-test('queue click previews the frozen input before a receipt, restores on failure and retries once', async ctx => {
+test('a single submit transfers the draft to the active queue and immediately releases the editor', async ctx => {
   const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
-  const posts: string[] = [];
-  let respond!: (response: Response) => void;
-  ctx.mock.method(globalThis, 'fetch', async (url: string | URL, init?: RequestInit) => {
-    if (!String(url).endsWith('/native-turn')) return Response.json({}, { status: 404 });
-    posts.push(JSON.parse(String(init?.body)).operation_id);
-    return new Promise<Response>(resolve => { respond = resolve; });
-  });
-  const queued = ctx.mock.fn();
+  const submitActive = ctx.mock.fn((_input: unknown) => true);
   let ui!: ReturnType<typeof create>;
   await act(async () => {
     ui = create(React.createElement(OriginalConversationComposer, {
-      target: retryTarget, onHistory: () => {}, onTurnQueued: queued,
+      target: retryTarget, onHistory() {}, submitActive,
       activeTurn: { turnId: 'current', status: 'running', eventsPath: '/events', startedAt: null },
     }));
   });
   ctx.after(() => act(() => ui.unmount()));
   const input = () => ui.root.findByType('textarea');
   const submit = () => ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
-  const preview = () => ui.root.findAllByProps({ 'data-queue-pending': 'true' });
-  const message = 'Review the layout';
-  act(() => { input().props.onChange({ target: { value: message } }); });
+  act(() => { input().props.onChange({ target: { value: 'Review the layout' } }); });
   act(() => { void submit(); void submit(); });
-  assert.equal(preview().length, 1);
-  assert.ok(textOf(preview()[0]).includes(message));
-  assert.equal(preview()[0]!.findAllByType('button').length, 0);
+  assert.equal(submitActive.mock.calls.length, 1);
+  assert.deepEqual(submitActive.mock.calls[0].arguments[0], { message: 'Review the layout', images: [], steerTarget: undefined });
   assert.equal(input().props.value, '');
-  await act(async () => { await flushTicks(); });
-  assert.equal(posts.length, 1);
-  assert.equal(queued.mock.calls.length, 0);
-  await act(async () => { respond(Response.json({ ok: false }, { status: 503 })); await flushTicks(); });
-  assert.equal(preview().length, 0);
-  assert.equal(input().props.value, message);
-  assert.ok(ui.root.findByProps({ role: 'alert' }));
-  await act(async () => { void submit(); await flushTicks(); });
-  assert.equal(posts.length, 2);
-  assert.equal(posts[1], posts[0]);
-  assert.equal(preview().length, 1);
-  await act(async () => {
-    respond(Response.json({ ok: true, session_id: retryTarget.sessionId,
-      client_turn_id: 'managed.input.' + posts[0], turn_id: 'next', status: 'queued' }));
-    await flushTicks();
-  });
-  assert.equal(preview().length, 0);
-  assert.equal(queued.mock.calls.length, 1);
-  assert.equal(queued.mock.calls[0]!.arguments[0], 'next');
-  assert.equal(input().props.value, '');
+  assert.equal(input().props.disabled || input().props.readOnly, false);
+  assert.equal(ui.root.findAllByProps({ 'data-queue-pending': 'true' }).length, 0);
 });
 
 for (const storedId of [false, true]) test('restored insertion requires exact user history via ' + (storedId ? 'Core message ID' : 'ingress ID'), async ctx => {
@@ -649,4 +621,31 @@ for (const storedId of [false, true]) test('restored insertion requires exact us
   assert.equal(input().readOnly, false);
   assert.equal(sessionStorage.getItem(retryStorageKey), null);
   await act(async () => ui.unmount());
+});
+
+test('switching sessions before image hashing retains the text and never retries without the image', async ctx => {
+  const { React, act, create } = await renderComposer(ctx);
+  const { useOriginalOutbox } = await import('../src/components/original-outbox');
+  const post = ctx.mock.method(globalThis, 'fetch', async () => Response.json({}));
+  let box!: ReturnType<typeof useOriginalOutbox>;
+  function Surface({ sessionId }: { sessionId: string }) {
+    box = useOriginalOutbox({ ...retryTarget, sessionId }, 'tab', undefined, [], [], () => {}, async () => {});
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  const surface = (sessionId: string) => React.createElement(Surface, { sessionId });
+  act(() => { ui = create(surface('first')); });
+  const message = 'Keep this caption';
+  act(() => { box.submit({ message, images: [{ name: 'icon.png', data_url: 'data:image/png;base64,AA==' }] }); });
+  act(() => ui.update(surface('second')));
+  assert.equal(box.requests.size, 0);
+  act(() => ui.update(surface('first')));
+  const [row] = [...box.requests.values()];
+  assert.equal(row.message, message);
+  assert.equal(row.imageCount, 1);
+  assert.equal(row.images.length, 0);
+  await act(async () => { box.retry(row); await flushTicks(); });
+  assert.equal(post.mock.calls.length, 0);
+  assert.equal(row.failure, t('loopx.original.reselectImages'));
+  act(() => ui.unmount());
 });
