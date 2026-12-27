@@ -1896,6 +1896,30 @@
   background: transparent !important;
   padding-top: 0;
   pointer-events: none;
+  /* A definite viewport-sized cap lets max-height animate to 0; real composers
+     are far shorter, and upward popovers stay visible (overflow is only hidden
+     in the collapsed state). The ResizeObserver feeding --chat-bottom-overlap
+     follows the collapsing slot height. */
+  max-height: 100dvh;
+  transition: max-height 0.28s ease, opacity 0.2s ease;
+}
+
+.composer-slot.is-collapsed {
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-slot { transition: none; }
+}
+
+/* Restore affordance shown in the jump-anchor while the composer is collapsed. */
+.composer-restore-btn {
+  background: var(--surface) !important;
+  border: 1px solid var(--wb-border-card) !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08) !important;
 }
 
 .composer-slot::before,

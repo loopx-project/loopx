@@ -2878,6 +2878,7 @@ export const ja: Messages = {
   'app.dismiss': '通知を閉じる',
   'app.emptyScratch': '何をしましょうか？',
   'app.emptyIn': (folder: string) => `${folder || 'ここ'} で何をしましょうか？`,
+  'app.composerShow': '入力欄を表示',
   'app.toBottom': '一番下へ',
   'app.placeholder.demo': 'hub に接続するとメッセージを送れます',
   'app.placeholder.continue': 'このスレッドを続ける',

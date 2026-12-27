@@ -2882,6 +2882,7 @@ export const en: Messages = {
   'app.dismiss': 'Dismiss',
   'app.emptyScratch': 'What should we do?',
   'app.emptyIn': (folder: string) => `What should we do in ${folder || 'here'}?`,
+  'app.composerShow': 'Show composer',
   'app.toBottom': 'Back to bottom',
   'app.placeholder.demo': 'Connect a hub to send messages',
   'app.placeholder.continue': 'Continue this thread',

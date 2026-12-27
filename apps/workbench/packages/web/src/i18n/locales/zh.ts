@@ -2880,6 +2880,7 @@ export const zh = {
   'app.dismiss': '关闭提示',
   'app.emptyScratch': '我们应该做些什么？',
   'app.emptyIn': (folder: string) => `我们应该在 ${folder || '这里'} 中做些什么？`,
+  'app.composerShow': '展开输入框',
   'app.toBottom': '回到底部',
   'app.placeholder.demo': '连接 hub 后就能发消息',
   'app.placeholder.continue': '继续这个对话',

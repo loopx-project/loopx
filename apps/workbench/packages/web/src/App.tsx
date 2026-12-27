@@ -84,6 +84,7 @@ import { Composer, prefillComposerDraft, replaceAutomaticComposerReference, useD
 import { goalOptimizeAvailable } from './components/GoalOptimizeStrip';
 import type { DraftSendIdentity } from './drafts';
 import { quoteMarkdown } from './clipboard';
+import { decideComposerCollapse } from './composer-scroll';
 import { HandToAssistant, type MessageSnapshot } from './components/MessageActions';
 import { pendingThreadReference, type ContextReference } from './context-references';
 import { CollaborationMenu } from './components/CollaborationMenu';
@@ -219,7 +220,7 @@ import { DemoApi, DemoError } from './demo/DemoApi';
 import { EMPTY_MODEL_PREFERENCE } from '../../daemon/src/model-preferences';
 import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
 import { IconTooltipLayer } from './components/IconTooltip';
-import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconInfo, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, IconWorktree, LooMark } from './components/icons';
+import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconInfo, IconKeyboard, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, IconWorktree, LooMark } from './components/icons';
 import { StatReadings } from './components/SessionStats';
 import { ThreadTracePanel } from './components/TracePanel';
 import { chooseLocale, locale, LOCALES, localeChoice, t } from './i18n';
@@ -961,6 +962,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [permissionSignal, setPermissionSignal] = useState(0);
   const [modelSignal, setModelSignal] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
+  // Chrome-style composer collapse while reading history: the floating composer
+  // slides away after scrolling toward newer content; a small restore button
+  // (or focusing the input) brings it back.
+  const [composerCollapsed, setComposerCollapsed] = useState(false);
+  const composerScrollRef = useRef<{ lastTop: number }>({ lastTop: 0 });
+  const composerFocusedRef = useRef(false);
   // The thread has turns older than the ones loaded; they are fetched a page at a time.
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -2125,7 +2132,53 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     else if (byHand) stickToBottom.current = false;
     readingPosition.capture();
     setAtBottom(near);
+    const decision = decideComposerCollapse(
+      { collapsed: composerCollapsed, lastScrollTop: composerScrollRef.current.lastTop },
+      el.scrollTop,
+      { userInitiated: byHand, focused: composerFocusedRef.current, nearBottom: near },
+    );
+    composerScrollRef.current.lastTop = decision.lastScrollTop;
+    setComposerCollapsed(prev => (prev === decision.collapsed ? prev : decision.collapsed));
   };
+
+  // Reset collapse per thread and react to composer focus (keyboard/tap).
+  useEffect(() => {
+    setComposerCollapsed(false);
+    composerScrollRef.current.lastTop = scrollerRef.current?.scrollTop ?? 0;
+    composerFocusedRef.current = false;
+  }, [selectedId]);
+
+  useEffect(() => {
+    const slot = mainRef.current?.querySelector<HTMLElement>(':scope > .composer-slot');
+    if (!slot) return;
+    const isComposerTarget = (target: EventTarget | null) =>
+      target instanceof HTMLElement && slot.contains(target)
+      && Boolean(target.closest('textarea, input, [contenteditable="true"], .command-menu, .action-sheet'));
+    const onFocusIn = (event: FocusEvent) => {
+      if (isComposerTarget(event.target)) {
+        composerFocusedRef.current = true;
+        setComposerCollapsed(false);
+      }
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      if (isComposerTarget(event.target) && !(event.relatedTarget instanceof Node && slot.contains(event.relatedTarget))) {
+        composerFocusedRef.current = false;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+    };
+  }, [selectedId]);
+
+  const expandComposer = useCallback(() => {
+    setComposerCollapsed(false);
+    composerFocusedRef.current = false;
+    const input = mainRef.current?.querySelector<HTMLTextAreaElement>('.composer-slot .composer textarea');
+    input?.focus({ preventScroll: true });
+  }, []);
 
   // The turn a search led to: shown once it is on the page, which for an old turn means fetching back to it.
   useEffect(() => {
@@ -5666,6 +5719,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         )}
 
         <div className="jump-anchor">
+          {selected && !onPage && composerCollapsed && (
+            <button className="jump-btn composer-restore-btn" type="button" aria-label={t('app.composerShow')} title={t('app.composerShow')} onClick={expandComposer}>
+              <IconKeyboard size={17} />
+            </button>
+          )}
           {selected && !onPage && !atBottom && (
             <button className="jump-btn" aria-label={t('app.toBottom')} onClick={jumpToBottom}>
               <IconArrowDown size={17} />
@@ -5674,7 +5732,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         </div>
 
         {!onPage && !(host && !hostUp) && (
-        <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
+        <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}${composerCollapsed ? ' is-collapsed' : ''}`}>
         {selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && (
           <>
           <TurnFeedback control={goalTurns} />
