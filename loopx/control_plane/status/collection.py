@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
@@ -181,6 +182,34 @@ def _canonical_runtime_for_goal(
     return Path(route["source_runtime_root"])
 
 
+@contextmanager
+def _workspace_todo_reads(
+    snapshot: CanonicalTodoSnapshot,
+    runtime_root: Path,
+    registry: dict[str, Any],
+    *,
+    goal_filter: str | None,
+    activation_filter: GoalActivationState | None,
+    agent_lane_id: str | None,
+) -> Iterator[None]:
+    """Overlap only the isolated workspace's two independent full reads."""
+    if (
+        workspace_history_sources.get() is None or goal_filter is not None
+        or activation_filter is not None or agent_lane_id is not None
+    ):
+        yield
+        return
+    members = [str(goal["id"]) for goal in registry_goals(registry) if goal.get("id")]
+    if not members:
+        yield
+        return
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="workspace-todos") as pool:
+        pending = pool.submit(copy_context().run, snapshot.prefetch, runtime_root, members)
+        yield
+        # Join the only producer before contract and attention consume the snapshot.
+        pending.result()
+
+
 def collect_status(
     *,
     registry_path: Path,
@@ -284,23 +313,10 @@ def collect_status(
 
     todo_snapshot = CanonicalTodoSnapshot(runtime_root_for_goal=canonical_runtime_for_goal)
 
-    # Only the isolated, unfiltered workspace has two independent full reads.
-    # Join the single snapshot producer before contract or attention consumes it.
-    prefetch_ids = []
-    if (
-        goal_filter is None and activation_filter is None and agent_lane_id is None
-        and workspace_history_sources.get() is not None
+    with _workspace_todo_reads(
+        todo_snapshot, runtime_root, registry, goal_filter=goal_filter,
+        activation_filter=activation_filter, agent_lane_id=agent_lane_id,
     ):
-        prefetch_ids = [str(goal["id"]) for goal in registry_goals(registry) if goal.get("id")]
-    executor = (
-        ThreadPoolExecutor(max_workers=1, thread_name_prefix="workspace-todos")
-        if prefetch_ids else nullcontext()
-    )
-    with executor as pool:
-        pending = (
-            pool.submit(copy_context().run, todo_snapshot.prefetch, runtime_root, prefetch_ids)
-            if pool else None
-        )
         # A standalone scoped read detaches the same reduced output as a Turn.
         # Keep its local replan view independent of the shared input.
         history_collection = context.collect_status_history(
@@ -316,8 +332,6 @@ def collect_status(
             **({"index_observer": observe_goal_index} if observe_index else {}),
         )
         history_read_at = now_utc_iso()
-        if pending is not None:
-            pending.result()
     history = history_collection.status_history
     # Semantic history already selected the latest decision for each
     # agent over the entire index, before the recent-run display limit.
