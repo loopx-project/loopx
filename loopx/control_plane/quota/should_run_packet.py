@@ -120,7 +120,6 @@ from .settlement_precedence import (
     _execution_obligation as _execution_obligation,
     _resolve_external_evidence_observation,
     deferred_receipt_bound_skip_fields,
-    reference_duplicate_fallback_guidance as reference_duplicate_fallback_guidance,
     settled_replay_fields,
     apply_settled_monitor_precedence,
     HEARTBEAT_SETTLED_REPLAY_REASON,
