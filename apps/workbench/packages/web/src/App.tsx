@@ -139,20 +139,20 @@ import { StewardSignalReview } from './components/StewardSignalReview';
 import { hasStewardBridge, StewardOverview, useStewardBridge } from './components/StewardOverview';
 import { readGoalSurfaceChangedEvent, type GoalSurfaceChangedEvent } from './a2ui/goal-surface';
 import { buildStewardBoardModel, useStewardSurface, type StewardBoardLaneId } from './loopx/steward-board';
-import { useConversationOpening, useGoalCapabilities, useGoalDialogs, useLoopxStatus, useStewardLedger } from './loopx/use-status';
+import { useConversationOpening, useDirectoryPreview, useGoalCapabilities, useGoalDialogs, useLoopxStatus, useStewardLedger } from './loopx/use-status';
 import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ObserveManagedActivity, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
 import { scheduleStewardTasksRead } from './loopx/steward-tasks-loader';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
-import { LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
+import { LaunchedConversation, ManagedConversation, OriginalConversations, RecentReplies } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { RenameGoalDialog } from './components/RenameGoalDialog';
 import { GoalDetails } from './components/GoalDetails';
-import { GoalTodoDock } from './components/GoalTodoDock';
+import { GoalTodoDock, type GoalTodoDockMergeSlot } from './components/GoalTodoDock';
 import { GoalsPage } from './components/GoalsPage';
 import {
   directoryNeedsYouIds,
@@ -175,7 +175,7 @@ import { extractHostSubagentsFromEvents, isAsyncSubagentHost, isDispatchEvent, t
 import { useGoalSubagents, useManagedSessionSubagents } from './loopx/use-goal-subagents';
 import { buildManagedSubagentEntries, mergeHostSubagentsByGoal } from './loopx/managed-subagents';
 import type { ManagerDelegation } from './loopx/manager';
-import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
+import { MainConversationDock, type MainDockTab, type MainDockTodoMergeHost } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import { FileLinkJump, type EntityTarget, type FileLinkHandlers } from './components/EntityMarkdown';
 import { OPTIMISTIC_THREAD_PREFIX } from './optimistic';
@@ -1578,6 +1578,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // and subagent requests until the workspace status has settled.
   const sidebarToken = ownerView && goalReaderAvailable && !merging ? token : undefined;
   const directoryPending = loopxRead.loading && !loopxStatus;
+  const directoryPreview = useDirectoryPreview(directoryPending ? sidebarToken : undefined);
+  const displayGoals = loopxStatus?.goals ?? directoryPreview ?? [];
   const { originals, managedSessions, observe } = useManagedSidebar(
     sidebarToken, directoryPending ? null : sidebarGoals, listedThreads,
   );
@@ -1607,8 +1609,49 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)
     : undefined;
   const [receiverSlot, setReceiverSlot] = useState<HTMLDivElement | null>(null);
+  // Never share previous reads across logins, hosts, link views or Hub lifetimes.
+  const recentReplies = useMemo(() => sidebarToken && hostUp ? new RecentReplies() : undefined, [api, sidebarToken, hostUp]);
+  useEffect(() => () => recentReplies?.clear(), [recentReplies]);
+  const [dockMergeSlots, setDockMergeSlots] = useState<{ goalId: string; pillsSlot: HTMLDivElement | null; panelSlot: HTMLDivElement | null }>({
+    goalId: '',
+    pillsSlot: null,
+    panelSlot: null,
+  });
+  const [supPanelOpenNonce, setSupPanelOpenNonce] = useState(0);
+  const closeMainDockPanelRef = useRef<(() => void) | null>(null);
+  const todoMergeHost = useMemo<MainDockTodoMergeHost>(() => ({
+    onPillsSlot: (el, gid) => {
+      setDockMergeSlots(prev => {
+        if (!el) return prev.goalId === gid ? { ...prev, pillsSlot: null } : prev;
+        if (prev.goalId === gid && prev.pillsSlot === el) return prev;
+        return { goalId: gid, pillsSlot: el, panelSlot: prev.goalId === gid ? prev.panelSlot : null };
+      });
+    },
+    onPanelSlot: (el, gid) => {
+      setDockMergeSlots(prev => {
+        if (!el) return prev.goalId === gid ? { ...prev, panelSlot: null } : prev;
+        if (prev.goalId === gid && prev.panelSlot === el) return prev;
+        return { goalId: gid, pillsSlot: prev.goalId === gid ? prev.pillsSlot : null, panelSlot: el };
+      });
+    },
+    onSupPanelOpened: () => setSupPanelOpenNonce(n => n + 1),
+    closePanelRef: closeMainDockPanelRef,
+  }), []);
+  const todoDockMerge = useMemo<GoalTodoDockMergeSlot | undefined>(() => {
+    if (!dockMergeSlots.goalId || !dockMergeSlots.pillsSlot || !dockMergeSlots.panelSlot) return undefined;
+    return {
+      goalId: dockMergeSlots.goalId,
+      pillsSlot: dockMergeSlots.pillsSlot,
+      panelSlot: dockMergeSlots.panelSlot,
+      supPanelOpenNonce,
+      onTodoExpand: () => closeMainDockPanelRef.current?.(),
+    };
+  }, [dockMergeSlots, supPanelOpenNonce]);
   const receiverAccess = {
+    recent: recentReplies && selected && !selected.archivedAt && sidebarReceiver(selected)
+      ? { replies: recentReplies, thread: selected.id } : undefined,
     replySlot: receiverSlot,
+    todoDockMerge,
     readOnly: linkView && (readOnlySession || !authKind.linkId),
     operatorLinkId: linkView && !readOnlySession ? authKind.linkId : undefined,
     onOpenAccess: () => openSettings('access'),
@@ -3420,7 +3463,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         } : {}),
       });
     };
-    if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
+    if (joined.delivery === 'uncertain') {
+      setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: thread.id });
+    } else if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
       applyCoreBindingNotice(joined.coreBinding);
     }
   };
@@ -4706,7 +4751,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             openSteward: readOnlySession ? undefined : id => openGoalDetailReader(id, 'steward'),
             openSubagent: openSubagentPeek,
             active: onGoals || Boolean(readerGoalId),
-            goals: loopxStatus?.goals ?? [],
+            goals: displayGoals,
             needsCount: loopxNeedsYou.size,
             pending: directoryPending,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
@@ -4876,7 +4921,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       <main className={`main${!newChatGoal && (selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
         {newChatGoal ? <GoalChatCanvas key={newChatGoal.goalId} api={api} token={token} goal={newChatGoal}
           recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
-          modelsByAgent={modelsByAgent} onNeedModels={needModels}
+          modelsByAgent={modelsByAgent} onNeedModels={needModels} ownerView={ownerView}
           directoryError={directoryError} onCreated={showJoinedChat} onClose={closeGoalDialog} /> : <>
         {compact && selected && !listOpen && !onPage && hostUp && (
           <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />
@@ -5363,7 +5408,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         ) : onGoals ? (
           <div key="goals" className="scroller">
             <GoalsPage
-              goals={loopxStatus?.goals ?? []}
+              goals={displayGoals}
               attention={loopxStatus?.attention ?? []}
               threads={threads}
               pending={loopxRead.loading && !loopxStatus}
@@ -5696,6 +5741,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             sharedState={loopMatter}
             openTab={mainDockTab}
             onOpenTabChange={setMainDockTab}
+            todoMergeHost={todoMergeHost}
             inlineGateIds={goalTurns.turns.flatMap(item => item.status === 'needs_user' && item.gate ? [item.gate.gateId] : [])}
             onOpenOverview={() => { if (desktop === 'open' || sideOpen) { clearOverviewPanels(); setActiveOverviewOpen(true); } else { setActiveOverviewOpen(!activeOverviewOpen); } }}
             onOpenOriginal={ownerView && goalReaderAvailable && !merging
@@ -5720,6 +5766,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             writable={ownerView}
             activeTurn={Boolean(running || controller.turn)}
             queuedCount={controller.turn ? 0 : (selected?.queued?.length ?? 0)}
+            mergeSlot={todoDockMerge}
             onOpenTasks={() => openGoalDetailReader(selectedBoundGoalId, 'tasks', { cadenceThreadId: selected.id })}
             onAutoSupervise={async (instruction) => { await send(instruction, []); }}
             onChanged={goalsChanged}

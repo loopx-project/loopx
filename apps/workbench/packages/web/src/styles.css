@@ -4097,6 +4097,12 @@ a.pop-item {
 .attached-history .row .ghost { align-self: flex-start; margin-top: 8px; }
 .attached-history .row.user .ghost { align-self: flex-end; }
 .attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
+.original-preview .original-answer { white-space: pre-wrap; line-height: 1.6; }
+.original-sync {
+  position: sticky; bottom: 0; background: var(--bg); color: var(--muted);
+  text-align: center; font-size: 13px; padding: 8px; overflow-wrap: anywhere;
+}
+.original-sync .ghost { margin-inline-start: 8px; }
 .receiver-reply-slot:empty { display: none; }
 .receiver-reply-slot .original-composer { margin: 0; max-height: 42dvh; overflow-y: auto; }
 .receiver-reply-slot .original-composer textarea { font-size: 15px; }

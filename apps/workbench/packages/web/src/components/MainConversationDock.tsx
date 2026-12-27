@@ -42,6 +42,13 @@ export { filterMainDockApprovalCards };
 export type MainDockTab = 'approvals' | 'done';
 export type MainDockInlinePanel = 'approvals' | 'in_progress' | 'unseen_done' | 'done' | null;
 
+export interface MainDockTodoMergeHost {
+  onPillsSlot: (el: HTMLDivElement | null, goalId: string) => void;
+  onPanelSlot: (el: HTMLDivElement | null, goalId: string) => void;
+  onSupPanelOpened: () => void;
+  closePanelRef: { current: (() => void) | null };
+}
+
 export interface MainConversationDockProps {
   api: Api;
   token: string | undefined;
@@ -62,6 +69,7 @@ export interface MainConversationDockProps {
   onOpenTabChange?: (tab: MainDockTab | null) => void;
   /** Called whenever the active inline panel changes so the conversation stream can avoid duplicating visible task cards. */
   onActivePanelChange?: (panel: MainDockInlinePanel) => void;
+  todoMergeHost?: MainDockTodoMergeHost;
   inlineGateIds?: readonly string[];
   onOpenOverview?: () => void;
   onOpenThread: (threadId: string) => void;
@@ -128,6 +136,7 @@ export function MainConversationDock({
   openTab,
   onOpenTabChange: setOpenTab,
   onActivePanelChange,
+  todoMergeHost,
   inlineGateIds,
   onOpenOverview,
   onOpenThread,
@@ -260,7 +269,10 @@ export function MainConversationDock({
 
   useEffect(() => {
     onActivePanelChange?.(activeSupPanel);
-  }, [activeSupPanel, onActivePanelChange]);
+    if (activeSupPanel) {
+      todoMergeHost?.onSupPanelOpened();
+    }
+  }, [activeSupPanel, onActivePanelChange, todoMergeHost]);
 
   const rawSelectedCardId = selectedCardIdByScope[scopeKey] ?? null;
   const activeDecisionCard = useMemo(
@@ -366,6 +378,24 @@ export function MainConversationDock({
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
     if (openTab) setOpenTab?.(null);
   }, [activeSupPanel, closeSupPanel, approvalCards, scopeKey, setOpenTab]);
+
+  useEffect(() => {
+    if (!todoMergeHost) return;
+    todoMergeHost.closePanelRef.current = closeSupPanel;
+    return () => {
+      if (todoMergeHost.closePanelRef.current === closeSupPanel) {
+        todoMergeHost.closePanelRef.current = null;
+      }
+    };
+  }, [todoMergeHost, closeSupPanel]);
+
+  const handlePanelSlotRef = useCallback((el: HTMLDivElement | null) => {
+    todoMergeHost?.onPanelSlot(el, goalId);
+  }, [todoMergeHost, goalId]);
+
+  const handlePillsSlotRef = useCallback((el: HTMLDivElement | null) => {
+    todoMergeHost?.onPillsSlot(el, goalId);
+  }, [todoMergeHost, goalId]);
 
   const clearSelectedCard = useCallback(() => {
     setSelectedCardIdByScope((prev) => ({ ...prev, [scopeKey]: null }));
@@ -1323,6 +1353,8 @@ export function MainConversationDock({
         </article>
       )}
 
+      {todoMergeHost && <div ref={handlePanelSlotRef} className="wb-sup-merged-panel" />}
+
       <div className="wb-sup-pills" data-testid="wb-sup-pills" role="tablist" aria-label={t('mainConv.dock.label')}>
         {approvalCards.length > 0 && (
           <button
@@ -1376,6 +1408,7 @@ export function MainConversationDock({
             {failedSettledCount > 0 && <span className="wb-sup-pill-fail">{t('mainConv.sup.pillFailed', failedSettledCount)}</span>}
           </button>
         )}
+        {todoMergeHost && <div ref={handlePillsSlotRef} className="wb-sup-merged-pills" role="presentation" />}
       </div>
     </section>
   );
