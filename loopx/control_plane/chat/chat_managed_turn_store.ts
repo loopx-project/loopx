@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { join } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
 import type { SourceNumbers } from "../runtime_decode.ts";
 import {
@@ -33,19 +32,16 @@ import {
   dirOpaqueId,
   eventPath,
   isRecord,
-  listDirSafe,
   loadSessionFromPath,
   loadSessionParsed,
   loadTurnFromPath,
   messagesPath,
   opaqueId,
   parseHeldLocks,
-  readChatJsonParsed,
   readJsonlParsed,
   readStrictTurnState,
-  sessionDir,
+  scanChatTurns,
   sessionPath,
-  throwChatAcceptanceReadError,
   throwChatKeyError,
   throwChatRuntimeError,
   throwChatTurnPreconditionFailedError,
@@ -174,13 +170,8 @@ export async function preparedManagedTurnRequest(params: JsonObject): Promise<Js
   return await withChatLocks(paths, [sPath], async () => {
     const session = await loadSessionFromPath(sPath, paths);
     const activeId = session?.active_turn_id ?? null;
-    const turnsDir = join(sessionDir(paths, sessionId), "turns");
-    await assertContainedNonSymlink(paths, turnsDir);
-    const names = await listDirSafe(turnsDir);
     const prepared: { value: JsonObject; numbers: SourceNumbers }[] = [];
-    for (const name of names) {
-      if (!name.endsWith(".json") || name.endsWith(".events.json")) continue;
-      const parsed = await readChatJsonParsed(join(turnsDir, name), paths);
+    for await (const parsed of scanChatTurns(paths, sessionId, "discovery")) {
       const payload = parsed.value;
       if (payload.schema_version !== CHAT_TURN_SCHEMA_VERSION) continue;
       const hasPrepared =
@@ -460,9 +451,6 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
   const heldLocks = parseHeldLocks(params.held_locks);
 
   return await withChatLocks(paths, [paths.runtimeActivationPath, sPath], async () => {
-    const turnsDir = join(sessionDir(paths, sessionId), "turns");
-    await assertContainedNonSymlink(paths, turnsDir);
-    const names = await listDirSafe(turnsDir);
     const hintTurnId =
       typeof params.hint_turn_id === "string" && params.hint_turn_id
         ? params.hint_turn_id
@@ -493,41 +481,20 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
       }
     }
     if (existing === null) {
-      for (const name of names) {
-      if (!name.endsWith(".json") || name.endsWith(".events.json")) continue;
-      const stem = name.slice(0, -".json".length);
-      const tFile = join(turnsDir, name);
-      let parsed;
-      try {
-        parsed = await readStrictTurnState(tFile, sessionId, stem, paths);
-      } catch {
-        throwChatAcceptanceReadError(
-          "Existing Chat Turn state could not be verified; retry the same client_turn_id.",
-        );
-      }
-      const turn = parsed.value;
-      if (existing === null && turn.client_turn_id === clientId) {
-        if (
-          turn.schema_version !== CHAT_TURN_SCHEMA_VERSION ||
-          turn.session_id !== sessionId ||
-          turn.turn_id !== stem ||
-          turn.client_turn_id !== clientId
-        ) {
-          throwChatAcceptanceReadError(
-            "Matched Chat Turn is unavailable; retry the same client_turn_id.",
-          );
+      for await (const parsed of scanChatTurns(paths, sessionId, "acceptance")) {
+        const turn = parsed.value;
+        if (existing === null && turn.client_turn_id === clientId) {
+          existing = turn;
+          existingNumbers = parsed.numbers;
+          if (
+            typeof turn.status === "string" &&
+            TERMINAL_TURN_STATES.has(turn.status) &&
+            !Object.hasOwn(turn, "_acceptance")
+          ) {
+            turns.push(turn);
+            break;
+          }
         }
-        existing = turn;
-        existingNumbers = parsed.numbers;
-        if (
-          typeof turn.status === "string" &&
-          TERMINAL_TURN_STATES.has(turn.status) &&
-          !Object.hasOwn(turn, "_acceptance")
-        ) {
-          turns.push(turn);
-          break;
-        }
-      }
         turns.push(turn);
       }
     }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, symlink, writeFile, mkdir } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -759,6 +759,82 @@ test("review regressions: tokens on spread/read, validate_session snapshot, corr
         }),
       /immutable queued-Turn observation/,
     );
+  });
+});
+
+test("unavailable Turn inventory never grants an empty queue or creates a duplicate", async () => {
+  await withTempRuntime(async (root) => {
+    const paths = chatStorePaths(root);
+    await seedSession(root);
+    const request = { runtime_root: root, session_id: "sess-1", client_turn_id: "original",
+      origin: "web", message: "correct the plan", max_pending: 1 };
+    const enqueue = { ...request, op: "queue.create" };
+    const original = await transactChatStore(enqueue);
+    const dir = join(paths.sessionsRoot, "sess-1", "turns");
+    const before = await readdir(dir);
+    const session = JSON.parse(await readFile(sessionPath(paths, request.session_id), "utf8"));
+    const check = async () => {
+      for (const op of ["queue.list", "session.prepared_turn_request"]) {
+        await assert.rejects(transactChatStore({ ...request, op }), { code: "chat_os_error" });
+      }
+      await assert.rejects(transactChatStore({ ...request, op: "queue.list", strict: true }),
+        { code: "chat_os_error" });
+      await assert.rejects(transactChatStore(enqueue), { code: "chat_turn_acceptance_read_error" });
+      await assert.rejects(transactChatStore({ ...request, op: "session.accept_managed_turn",
+        client_turn_id: "next", expected_updated_at: session.updated_at }),
+        { code: "chat_turn_acceptance_read_error" });
+    };
+    await rename(dir, dir + ".saved");
+    await writeFile(dir, "not a directory");
+    await check();
+    await rm(dir);
+    await rename(dir + ".saved", dir);
+
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      // Listing is denied while named writes are possible.
+      await chmod(dir, 0o300);
+      try {
+        await check();
+      } finally {
+        await chmod(dir, 0o700);
+      }
+      const path = turnPath(paths, request.session_id, String((original.turn as JsonObject).turn_id));
+      await chmod(path, 0);
+      try {
+        await check();
+      } finally {
+        await chmod(path, 0o600);
+      }
+    }
+    assert.deepEqual(await readdir(dir), before);
+    const replay = await transactChatStore(enqueue);
+    assert.equal(replay.created, false);
+    assert.deepEqual(replay.turn, original.turn);
+  });
+});
+
+test("queue replay stops at a verified match but a fresh request must verify later rows", async () => {
+  await withTempRuntime(async (root) => {
+    const paths = chatStorePaths(root);
+    await seedSession(root);
+    const request = { op: "queue.create", runtime_root: root, session_id: "sess-1",
+      client_turn_id: "original", origin: "web", message: "first", max_pending: 5 };
+    const turns = [];
+    for (const client_turn_id of ["a", "b"]) {
+      const result = await transactChatStore({ ...request, client_turn_id });
+      turns.push(result.turn as JsonObject);
+    }
+    const dir = join(paths.sessionsRoot, "sess-1", "turns");
+    const files = (await readdir(dir)).filter(name => name.endsWith(".json") && !name.endsWith(".events.json"));
+    assert.equal(files.length, 2);
+    const first = turns.find(turn => files[0] === turn.turn_id + ".json")!;
+    await writeFile(join(dir, files[1]), "{");
+    const replay = await transactChatStore({ ...request, client_turn_id: first.client_turn_id });
+    assert.equal(replay.created, false);
+    assert.deepEqual(replay.turn, first);
+    await assert.rejects(transactChatStore(request), { code: "chat_turn_acceptance_read_error" });
+    const queue = await transactChatStore({ ...request, op: "queue.list" });
+    assert.deepEqual(queue.turns, [first]);
   });
 });
 
