@@ -916,7 +916,7 @@ def execute_steward_turn(
                 from .managed_handoff import previous_context
 
                 prompt = previous_context(
-                    host.store, host.store.load_session(session_id) or {}, adapter, prompt,
+                    host.controller, host.store.load_session(session_id) or {}, adapter, prompt,
                     lane="native_loopx", runtime_root=Path(runtime_root),
                 )
             if managed_todo_execution or (managed_native and dispatch_governance):

@@ -715,8 +715,8 @@ class ManagedSessionTurn:
                 raise ValueError("the original managed executor binding is unavailable")
         owner = adapter.session if codex else adapter
         prior = owner._launch_guard
-        message = previous_context(self.store, session, adapter, turn["message"],
-            lane="native_loopx", runtime_root=self.controller.coordination_runtime_root)
+        # Direct owner input shares interactive context, not governed work acknowledgement.
+        message = previous_context(self.controller, session, adapter, turn["message"])
 
         @contextmanager
         def launch() -> Iterator[None]:
@@ -736,7 +736,7 @@ class ManagedSessionTurn:
         try:
             with observe_goal_execution(self.store.root.parent, session["goal_id"], host=session["agent_id"]):
                 result = adapter.start_native_task_turn(message, event_sink, policy, attachments=turn.get("attachments"))
-            delivered_context(adapter, lane="native_loopx")
+            delivered_context(adapter)
             return result
         finally:
             owner._launch_guard = prior
