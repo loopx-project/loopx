@@ -376,7 +376,8 @@ def test_carrier_metadata_preserves_unconditional_stride_and_rejects_non_boolean
 
 
 @pytest.mark.parametrize("typed", [False, True])
-def test_repeat_retention_needs_review_of_subsequent_work(typed):
+@pytest.mark.parametrize("state", ["active", "vision_patch_proposed"])
+def test_repeat_retention_needs_review_of_subsequent_work(typed, state):
     from loopx.control_plane.work_items.progress_observation import (
         build_replan_action_packet, semantic_delta_from_writeback,
     )
@@ -400,7 +401,7 @@ def test_repeat_retention_needs_review_of_subsequent_work(typed):
     packet = build_replan_action_packet(obligation, normal_delivery_allowed=True)
     assert packet["writeback_contract"]["repeat_retention"]["todo_ids"] == ["todo-a"]
     choice = packet["writeback_contract"]["periodic_review"]
-    proposal = {**prior_vision, "state": "active",
+    proposal = {**prior_vision, "state": state,
         "vision_patch": {**prior_vision["vision_patch"], "last_patch_summary": "Batch two."},
         "path_delta": {**prior_vision["path_delta"], "evidence_refs": ["artifact:batch-two"]},
         "periodic_review": {**{k: v for k, v in choice.items() if k != "options"}, "review": False}}

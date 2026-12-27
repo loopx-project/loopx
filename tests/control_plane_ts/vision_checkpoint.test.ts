@@ -80,6 +80,23 @@ test("authoring examples distinguish ordinary continuation from autonomous durab
   })), /changes durable fields acceptance_summary/);
 });
 
+test("either periodic choice requires an explicit replan to change durable fields", () => {
+  const existing = {vision_patch: {acceptance_summary: "Verify both outputs.", role_scope: "Check results."}};
+  for (const review of [false, true]) {
+    const periodic_review = {review, reference_context_id: "replan-context-" + "1".repeat(24),
+      reference_obligation_id: "replan-" + "2".repeat(16)};
+    const prepare = (vision_patch: Record<string, unknown>, replan = false) => buildVisionCheckpoint(prepareRequest({
+      existing_agent_vision: existing,
+      agent_vision_packet: {...(visionAuthoringContract(replan).minimal_example as Record<string, unknown>), vision_patch, periodic_review},
+    }));
+    assert.doesNotThrow(() => prepare(existing.vision_patch));
+    assert.throws(() => prepare({acceptance_summary: "Verify both outputs."}), /changes durable fields role_scope/);
+    const changed = {...existing.vision_patch, acceptance_summary: "Verify the first output."};
+    assert.throws(() => prepare(changed), /changes durable fields acceptance_summary/);
+    if (review) assert.doesNotThrow(() => prepare(changed, true));
+  }
+});
+
 test("autonomous JSON authoring retains the complete current packet before changing evidence", () => {
   const contract = visionAuthoringContract(true);
   assert.match(String(contract.authoring_hint), /JSON replaces the complete packet/);

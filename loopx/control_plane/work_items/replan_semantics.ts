@@ -1097,9 +1097,12 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const emptyAdvancementFrontier = freshPath && request.open_runnable_advancement_count === 0 &&
     kinds.some(kind => kind === "periodic_review_due" || kind === "long_todo_chain");
   const runnableCount = request.open_runnable_advancement_count;
+  // Keeping the default Vision must not require relabeling it as active.
+  // The runnable binding below establishes Todo eligibility, not the Vision state.
+  const continuingVision = vision.state === lifecycle.default_state || vision.state === "active";
   if (continueWork && (strideDecision || !freshPath || request.runnable_bound_todo_id !== retained ||
       typeof runnableCount !== "number" || !Number.isSafeInteger(runnableCount) || runnableCount < 1 ||
-      !["continue", "no_change"].includes(pathOutcome) || vision.state !== "active" ||
+      !["continue", "no_change"].includes(pathOutcome) || !continuingVision ||
       !strings(vision.todo_delta).includes("retain:" + retained))) {
     throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
   }

@@ -276,6 +276,8 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
         "path_delta": {"outcome": "continue", "prior_assumption": "The retained task can compute the sum.",
             "observed_reality": "The sum passed independent validation.", "retained": ["Use both inputs."],
             "evidence_refs": ["artifact:answer.txt"]}}
+    if entry in {"continue", "turn-continue"}:
+        vision["state"] = packet["writeback_contract"]["vision_authoring"]["minimal_example"]["state"]
     (project / "plan.json").write_text(json.dumps({"inputs": [17, 25]}))
     if entry in {"turn", "turn-continue", "turn-review"}:
         from loopx.capabilities.native_chat.managed_goal_continuation import _bound_continuation_decision
@@ -333,7 +335,6 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
             assert refused["replan_transition"]["host_action"] == "read_current_replan_context"
             assert refused["replan_transition"]["reason_code"] == "stride_review_basis_mismatch"
             assert _classification_count(runtime, "quota_slot_spent") == 1
-            assert _classification_count(runtime, "quota_slot_spent") == 1
         if entry != "continue":
             vision["stride_decision"] = selected["replan_action_packet"]["stride_control"]["minimal_example"]
         path.write_text(json.dumps(vision))
@@ -382,6 +383,7 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
         assert "periodic_review" not in delta
     if entry in {"continue", "turn-continue"}:
         assert work["agent_vision"].get("stride_decision") is None
+        assert work["agent_vision"]["state"] == "vision_patch_proposed"
     else:
         assert work["agent_vision"]["stride_decision"]["reference_obligation_id"] == packet["obligation_id"]
     assert _classification_count(runtime, "quota_slot_spent") == 2
@@ -544,6 +546,13 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
                 assert rc == 1 and "periodic_review" in str(refused), refused
                 assert _classification_count(runtime, "quota_slot_spent") == i + 1
             vision["path_delta"]["evidence_refs"] = [work["evidence_ref"]]
+            # A combined work Turn does not pass the standalone replan flag.
+            # Even with genuine progress, continuation cannot rewrite acceptance.
+            changed = {**vision, "vision_patch": {"acceptance_summary": "Check only the first input."}}
+            path.write_text(json.dumps(changed))
+            rc, refused = _run_cli(registry, runtime, *commit, cwd=project)
+            assert rc == 1 and "changes durable fields acceptance_summary" in str(refused), refused
+            assert _classification_count(runtime, "quota_slot_spent") == i + 1
             # A prior artifact label reused in the observation is not its canonical work receipt.
             stride = selected["replan_action_packet"]["stride_control"]["minimal_example"]
             review = stride["previous_review"]

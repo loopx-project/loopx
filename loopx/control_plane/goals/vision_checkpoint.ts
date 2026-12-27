@@ -895,7 +895,8 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
   }
 
   if (
-    request.require_path_delta_for_durable_change &&
+    // Combined work can carry a periodic choice without the standalone replan flag.
+    (request.require_path_delta_for_durable_change || review !== null) &&
     Object.keys(existing).length > 0
   ) {
     const existingPatch = typeof existing.vision_patch === "object" &&
