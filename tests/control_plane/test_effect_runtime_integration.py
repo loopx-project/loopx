@@ -282,7 +282,10 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
     "runtime.run_context_retention.project", "quota.prior_host_turn_closeout.preflight",
     "todo.read", "quota.turn_envelope.evaluate", "goal.vision_checkpoint.evaluate",
 ])
-@pytest.mark.parametrize("transport", ["tcp", "stdio"])
+@pytest.mark.parametrize(
+    "transport",
+    ["tcp", pytest.param("stdio", marks=pytest.mark.skipif(os.name == "nt", reason="stdio transport requires POSIX pipes"))],
+)
 def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, transport):
     # Spy at the last common boundary, after both automatic and explicit transport selection.
     seen = []

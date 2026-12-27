@@ -251,6 +251,9 @@ _PUBLIC_COMPAT_REEXPORTS = {
     # established names for callers that reach them as attributes of `loopx.status`.
     "CONNECTED_ADAPTER_STATUSES": "loopx.control_plane.status.adapter_status_vocabulary",
     "CONNECTED_DELIVERY_ADAPTER_STATUSES": "loopx.control_plane.status.adapter_status_vocabulary",
+    "compact_controller_readiness": "loopx.control_plane.runtime.run_compaction",
+    "compact_human_reward": "loopx.control_plane.runtime.run_compaction",
+    "compact_operator_gate_resume_contract": "loopx.control_plane.runtime.run_compaction",
 }
 
 
