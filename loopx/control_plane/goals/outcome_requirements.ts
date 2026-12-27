@@ -390,6 +390,16 @@ function waitingWithoutSuccessor(todo: JsonObject, work: ReadonlyMap<string, Jso
   });
 }
 
+// A check run's timestamp and operation ID change on every retry. Only
+// include evidence for this criterion and any intervening verified recovery.
+function checkpointResult(result: JsonObject, regressions: JsonObject | undefined): JsonObject {
+  const id = String(result.criterion_id);
+  const oracle = result.oracle_evidence as JsonObject | undefined;
+  return {...result,
+    ...(regressions && Object.hasOwn(regressions, id) ? {regression_ref: regressions[id]} : {}),
+    ...(oracle ? {oracle_evidence: Object.fromEntries(Object.entries(oracle).filter(([key]) => key !== "checked_at"))} : {})};
+}
+
 // Only waiting work binds its evidence and reason to the scope ACK. Evidence
 // is opaque here; the review decides whether the new information changes work.
 function waitEvidence(todo: JsonObject): JsonObject {
@@ -594,16 +604,6 @@ export function outcomeContextNavigation(head: JsonObject, goalId: string, agent
       "All outcomes remain in goal_acceptance_contract. Use the same capture's generic field index and selectors for detail. " +
       "Incomplete coverage calls for judgment and relevant expansion, not an automatic full-file read. " +
       "Goal intent, required criteria, permissions, stops and verification obligations still apply."};
-}
-
-// A check run's timestamp and operation ID change on every retry. Only
-// include evidence for this criterion and any intervening verified recovery.
-function checkpointResult(result: JsonObject, regressions: JsonObject | undefined): JsonObject {
-  const id = String(result.criterion_id);
-  const oracle = result.oracle_evidence as JsonObject | undefined;
-  return {...result,
-    ...(regressions && Object.hasOwn(regressions, id) ? {regression_ref: regressions[id]} : {}),
-    ...(oracle ? {oracle_evidence: Object.fromEntries(Object.entries(oracle).filter(([key]) => key !== "checked_at"))} : {})};
 }
 
 /** Re-use after the host observes oracle freshness; raw stored evidence cannot
