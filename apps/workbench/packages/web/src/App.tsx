@@ -144,10 +144,10 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ObserveManagedActivity, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ObserveManagedActivity, sidebarReceiver, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
 import { scheduleStewardTasksRead } from './loopx/steward-tasks-loader';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
-import { LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
+import { LaunchedConversation, ManagedConversation, OriginalConversations, RecentReplies } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
 import { AgentHandoffDialog } from './components/AgentHandoffDialog';
 import { RenameGoalDialog } from './components/RenameGoalDialog';
@@ -1607,7 +1607,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)
     : undefined;
   const [receiverSlot, setReceiverSlot] = useState<HTMLDivElement | null>(null);
+  // Never share previous reads across logins, hosts, link views or Hub lifetimes.
+  const recentReplies = useMemo(() => sidebarToken && hostUp ? new RecentReplies() : undefined, [api, sidebarToken, hostUp]);
+  useEffect(() => () => recentReplies?.clear(), [recentReplies]);
   const receiverAccess = {
+    recent: recentReplies && selected && !selected.archivedAt && sidebarReceiver(selected)
+      ? { replies: recentReplies, thread: selected.id } : undefined,
     replySlot: receiverSlot,
     readOnly: linkView && (readOnlySession || !authKind.linkId),
     operatorLinkId: linkView && !readOnlySession ? authKind.linkId : undefined,

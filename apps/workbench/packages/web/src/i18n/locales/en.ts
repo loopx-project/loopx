@@ -4158,6 +4158,7 @@ export const en: Messages = {
   'loopx.original.noAgents': 'No registered agents',
   'loopx.original.empty': 'No external runs',
   'loopx.original.noMessages': 'No text messages',
+  'loopx.original.syncing': 'Last viewed · Read-only while syncing…',
   'loopx.original.loadingHistory': 'Still loading conversation history…',
   'loopx.original.historyTimeout': 'Loading conversation history timed out.',
   'loopx.original.error': 'External runs could not be verified. Refresh and try again.',
