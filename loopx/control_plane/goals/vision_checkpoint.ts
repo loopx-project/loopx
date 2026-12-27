@@ -482,6 +482,11 @@ function normalizeGoalVisionState(value: unknown): string {
 }
 
 /** The existing lifecycle vocabulary is shared with the Python read model. */
+export function goalVisionStateIsClosed(value: unknown): boolean {
+  try { return lifecycle.closed_states.includes(normalizeGoalVisionState(value)); }
+  catch { return false; }
+}
+
 export function goalVisionStateIsOpen(value: unknown): boolean {
   try { return !lifecycle.closed_states.includes(normalizeGoalVisionState(value)); }
   catch { return false; }

@@ -6,15 +6,9 @@ import re
 
 from ..todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from ..todos.todo_semantics import (
+    TodoSummaryRead, read_todo_summary,
     todo_summary_claim_scope_agent_id,
-    todo_summary_has_only_future_scoped_monitor_work,
-    todo_summary_monitor_due_count,
-    todo_summary_monitor_due_items,
-    todo_summary_monitor_items,
-    todo_summary_monitor_schedule_gap_count,
-    todo_summary_monitor_schedule_gap_items,
     todo_summary_open_count,
-    todo_summary_open_task_counts,
 )
 
 
@@ -61,10 +55,10 @@ def _monitor_item_has_observation_state(item: dict[str, Any]) -> bool:
 
 
 def _external_dependency_monitors_needing_first_observation(
-    summary: dict[str, Any] | None,
+    summary: TodoSummaryRead,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for item in todo_summary_monitor_items(summary):
+    for item in summary.monitors:
         target_key = str(item.get("target_key") or "").strip()
         if not target_key:
             continue
@@ -76,12 +70,16 @@ def _external_dependency_monitors_needing_first_observation(
 
 
 def projected_monitor_handle(summary: dict[str, Any] | None) -> dict[str, Any] | None:
+    return _projected_monitor_handle(read_todo_summary(summary))
+
+
+def _projected_monitor_handle(summary: TodoSummaryRead) -> dict[str, Any] | None:
     actionable_items = [
-        *todo_summary_monitor_due_items(summary),
+        *summary.due,
         *_external_dependency_monitors_needing_first_observation(summary),
-        *todo_summary_monitor_schedule_gap_items(summary),
+        *summary.gaps,
     ]
-    monitor_items = actionable_items or todo_summary_monitor_items(summary)
+    monitor_items = actionable_items or summary.monitors
     for item in monitor_items:
         target_key = str(item.get("target_key") or "").strip()
         if not target_key:
@@ -106,17 +104,6 @@ def projected_monitor_handle(summary: dict[str, Any] | None) -> dict[str, Any] |
     return None
 
 
-def scoped_monitor_watch_without_advancement(summary: dict[str, Any] | None) -> bool:
-    if not isinstance(summary, dict):
-        return False
-    if not todo_summary_claim_scope_agent_id(summary):
-        return False
-    if not todo_summary_monitor_items(summary):
-        return False
-    counts = todo_summary_open_task_counts(summary)
-    return counts["complete"] is True and counts["advancement"] == 0
-
-
 def _monitor_item_matches_handle(
     item: dict[str, Any],
     handle: dict[str, Any] | None,
@@ -133,7 +120,7 @@ def _monitor_item_matches_handle(
 
 
 def _selected_monitor_needs_first_dependency_observation(
-    summary: dict[str, Any] | None,
+    summary: TodoSummaryRead,
     handle: dict[str, Any] | None,
 ) -> bool:
     return any(
@@ -147,14 +134,14 @@ def _matches_any(patterns: tuple[re.Pattern[str], ...], texts: list[str]) -> boo
 
 
 def _monitor_window_allows_poll_signal(
-    summary: dict[str, Any] | None,
+    summary: TodoSummaryRead,
     *,
     scoped_monitor_watch: bool,
     scoped_monitor_handle: dict[str, Any] | None,
     selected_dependency_monitor_pending: bool,
 ) -> bool:
     if (
-        todo_summary_has_only_future_scoped_monitor_work(summary)
+        summary.future_only
         and not selected_dependency_monitor_pending
     ):
         return False
@@ -162,8 +149,8 @@ def _monitor_window_allows_poll_signal(
         return False
     if (
         scoped_monitor_watch
-        and todo_summary_monitor_due_count(summary) <= 0
-        and todo_summary_monitor_schedule_gap_count(summary) <= 0
+        and summary.counts["monitor_due"] <= 0
+        and summary.counts["monitor_schedule_gap"] <= 0
         and not selected_dependency_monitor_pending
     ):
         return False
@@ -173,7 +160,7 @@ def _monitor_window_allows_poll_signal(
 def _external_evidence_observation_is_early_future_monitor(
     observation: dict[str, Any] | None,
     *,
-    agent_todo_summary: dict[str, Any] | None,
+    agent_todo_summary: TodoSummaryRead,
 ) -> bool:
     if not isinstance(observation, dict):
         return False
@@ -185,8 +172,8 @@ def _external_evidence_observation_is_early_future_monitor(
     if not str(handle.get("next_due_at") or "").strip():
         return False
     return bool(
-        todo_summary_monitor_due_count(agent_todo_summary) <= 0
-        and todo_summary_monitor_schedule_gap_count(agent_todo_summary) <= 0
+        agent_todo_summary.counts["monitor_due"] <= 0
+        and agent_todo_summary.counts["monitor_schedule_gap"] <= 0
         and not _selected_monitor_needs_first_dependency_observation(
             agent_todo_summary,
             handle,
@@ -198,6 +185,7 @@ def build_external_evidence_poll_signal(
     item: dict[str, Any],
     *,
     agent_todo_summary: dict[str, Any] | None,
+    summary_read: TodoSummaryRead | None = None,
 ) -> dict[str, Any] | None:
     """Detect launched external work whose next safe step is observation."""
 
@@ -208,11 +196,12 @@ def build_external_evidence_poll_signal(
     ):
         return None
 
-    scoped_monitor_handle = projected_monitor_handle(agent_todo_summary)
-    scoped_monitor_watch = scoped_monitor_watch_without_advancement(agent_todo_summary)
+    summary_read = summary_read or read_todo_summary(agent_todo_summary)
+    scoped_monitor_handle = _projected_monitor_handle(summary_read)
+    scoped_monitor_watch = summary_read.scoped_watch
     selected_dependency_monitor_pending = (
         _selected_monitor_needs_first_dependency_observation(
-            agent_todo_summary,
+            summary_read,
             scoped_monitor_handle,
         )
     )
@@ -292,7 +281,7 @@ def build_external_evidence_poll_signal(
     else:
         return None
     if not _monitor_window_allows_poll_signal(
-        agent_todo_summary,
+        summary_read,
         scoped_monitor_watch=scoped_monitor_watch,
         scoped_monitor_handle=scoped_monitor_handle,
         selected_dependency_monitor_pending=selected_dependency_monitor_pending,
@@ -337,7 +326,10 @@ def build_external_evidence_observation_obligation(
     ):
         return None
     explicit_wait = state == "waiting" and str(item.get("waiting_on") or "") == "external_evidence"
-    poll_signal = build_external_evidence_poll_signal(item, agent_todo_summary=agent_todo_summary)
+    summary_read = read_todo_summary(agent_todo_summary)
+    poll_signal = build_external_evidence_poll_signal(
+        item, agent_todo_summary=agent_todo_summary, summary_read=summary_read,
+    )
     if not explicit_wait and not poll_signal:
         return None
     if (
@@ -417,7 +409,7 @@ def build_external_evidence_observation_obligation(
         obligation["monitor_handle"] = monitor_handle
     if _external_evidence_observation_is_early_future_monitor(
         obligation,
-        agent_todo_summary=agent_todo_summary,
+        agent_todo_summary=summary_read,
     ):
         obligation["poll_window_status"] = "before_next_due"
     return obligation

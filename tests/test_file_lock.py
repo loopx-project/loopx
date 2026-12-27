@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -409,7 +410,15 @@ def test_cross_runtime_lock_reclaims_a_dead_typescript_holder(tmp_path: Path, st
     assert not effect_lock.exists()
 
 
-def test_cross_runtime_abandonment_keeps_live_native_claim_then_recovers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("full_disk", [False, True])
+def test_cross_runtime_abandonment_keeps_live_native_claim_then_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_disk: bool,
+) -> None:
+    if full_disk:
+        def unavailable(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "disk full")
+
+        monkeypatch.setattr(Path, "touch", unavailable)
     target = tmp_path / ".goal-lifetime"
     effect_lock = file_lock._effect_mutation_lock_path(target)
     native = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -437,6 +446,28 @@ def test_cross_runtime_abandonment_keeps_live_native_claim_then_recovers(tmp_pat
         if native.poll() is None:
             native.kill()
             native.wait(timeout=5)
+
+
+def test_unpublished_abandonment_does_not_retire_replacement(tmp_path, monkeypatch):
+    target = tmp_path / "turn"
+    marker = file_lock._effect_mutation_lock_path(target)
+
+    def unavailable(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with monkeypatch.context() as fault:
+        with exclusive_mutation_file_lock(target):
+            fault.setattr(file_lock, "_claim_effect_mutation_lock", unavailable)
+            fault.setattr(Path, "touch", unavailable)
+
+    # Even identical contents do not transfer an earlier release to a new file.
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(marker.read_bytes())
+    replacement.replace(marker)
+    with pytest.raises(LockAcquireTimeoutError):
+        with exclusive_mutation_file_lock(target, timeout_seconds=0):
+            pytest.fail("the new file is still owned")
+    assert marker.exists()
 
 
 def test_cross_runtime_lock_reclaims_a_stale_malformed_holder(tmp_path: Path) -> None:

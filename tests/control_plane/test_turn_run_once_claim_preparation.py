@@ -12,14 +12,8 @@ from loopx.control_plane.turn_driver.codex_execution_preparation import (
     ExecutionPreparationClaimFailed,
     builtin_execution_preparation_claim,
 )
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "turn-run-once-claim-prep-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 GOAL = "goal-claim-preparation"

@@ -77,7 +77,11 @@ export function useOriginalQueue({
     setError(null);
     setRevision(n => n + 1);
   };
-  const turns = rows.filter(row => !cancelled.has(row.turnId) && !promoted.has(row.turnId));
+  // A slow or failed FIFO read cannot put an already claimed input back
+  // behind itself. Unlike cancellation, claiming keeps the prompt in history.
+  const [departed, setDeparted] = useState<Set<string>>(new Set());
+  const turns = rows.filter(row => row.turnId !== turnId && !departed.has(row.turnId)
+    && !cancelled.has(row.turnId) && !promoted.has(row.turnId));
   const latest = useRef({ turns, messages });
   latest.current = { turns, messages };
   const messageForTurn = (id: string) =>
@@ -88,11 +92,13 @@ export function useOriginalQueue({
     setRows([]);
     setError(null);
     setCancelled(new Set());
+    setDeparted(new Set());
     setPromoted(new Map());
     setRevision(0);
   }, [selected?.sessionId, selected?.instance, token]);
   useLayoutEffect(() => {
     setInsertions([]);
+    if (turnId) setRows(previous => previous.filter(row => row.turnId !== turnId));
   }, [selected?.sessionId, selected?.instance, token, turnId]);
   useLayoutEffect(() => {
     setBusy(null);
@@ -106,7 +112,9 @@ export function useOriginalQueue({
     if (!selected || !active || (!turnId && !revision)) return;
     const controller = new AbortController();
     void readOriginalQueue(selected, token, controller.signal).then(snapshot => {
-      if (!controller.signal.aborted) setRows(snapshot.turns);
+      if (!controller.signal.aborted) {
+        setRows(snapshot.turns.filter(row => row.turnId !== snapshot.activeTurnId && row.turnId !== turnId));
+      }
     }).catch(cause => {
       if (controller.signal.aborted) return;
       // Older Cores have no queue endpoint. Never drop the last verified rows on a transient error.
@@ -192,7 +200,11 @@ export function useOriginalQueue({
       return true;
     } catch (cause) {
       if (!signal.aborted) {
-        setError(formatQueueMutationError(cause));
+        if (cause instanceof OriginalQueueMutationError && cause.errorCode === 'queue_turn_already_started') {
+          setDeparted(previous => new Set(previous).add(id));
+        } else {
+          setError(formatQueueMutationError(cause));
+        }
         reload();
       }
       return false;
