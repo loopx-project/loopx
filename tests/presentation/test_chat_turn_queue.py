@@ -153,7 +153,6 @@ def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypa
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     from loopx.chat import ingress_queue as iq_mod
-    from loopx.file_lock import exclusive_file_lock
     store, runtime, contexts, request, capture, *_ = ordinary
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
     sid, active, queued, _ = held_queue(ordinary)
@@ -163,11 +162,10 @@ def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypa
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     entered, proceed = Event(), Event()
     real_transact = iq_mod.chat_store_transact
-    session_path = store._session_path(sid)
 
     def pause(runtime_root, op, params=None, **kwargs):
         if op == "queue.mutate":
-            with exclusive_file_lock(session_path):
+            with store._locked_session_path(sid, "pause_queue_mutate") as session_path:
                 entered.set()
                 assert proceed.wait(5)
                 return real_transact(runtime_root, op, params, **kwargs, held_lock_paths=(session_path,))
