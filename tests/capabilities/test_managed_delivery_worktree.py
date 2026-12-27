@@ -43,6 +43,10 @@ def prepare_peer_repository(runtime, goal_id, original):
     git(repo, "remote", "add", "origin", "https://example.invalid/team/project.git")
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     original.write_text("local edit")
+    register_peer(runtime, goal_id, repo)
+
+
+def register_peer(runtime, goal_id, repo):
     registry = json.loads(runtime.registry_path.read_text())
     goal = next(g for g in registry["goals"] if g["id"] == goal_id)
     goal["coordination"]["registered_agents"].append("peer")
@@ -51,6 +55,37 @@ def prepare_peer_repository(runtime, goal_id, original):
     goal["coordination"]["write_scope"] = [repo.resolve().as_posix() + "/**"]
     goal["coordination"].pop("checkpointed_boundary_authority", None)
     runtime.registry_path.write_text(json.dumps(registry))
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_without_git(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    service, session, actor, _, original, _ = managed_fixture(
+        steward, tmp_path, monkeypatch, provider, candidate=_progress_candidate(),
+    )
+    sid, agent = session["session_id"], actor["agent_id"]
+    register_peer(runtime, actor["goal_id"], original.parent)
+    todo = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--action-kind", "validate",
+        "--text", "Check the readiness signal and record progress.", "--execute")["todo_id"]
+    calls = []
+    run = subprocess.run
+
+    def without_git(argv, *args, **kwargs):
+        if argv[0] == "git":
+            calls.append(argv)
+            raise FileNotFoundError("git")
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", without_git)
+    service.prepare_continuation(sid, agent_id=agent)
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    for index in range(2):
+        turn, created = service.submit(sid, agent_id=agent, operation_id=f"local-{index}", todo_id=todo, _automatic=True)
+        assert created and turn["loopx_request"]["actor"]["workspace_path"] == str(original.parent)
+        result = finish(runtime, turn)["response"]["native_loopx"]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert not calls and not store.load_session(sid).get("managed_worktree")
 
 
 def _progress_candidate():

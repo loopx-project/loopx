@@ -14,7 +14,7 @@ from ...control_plane.agents.workspace_guard import (
 )
 from ...control_plane.runtime.time import parse_timestamp
 from ...extensions.process_runtime import no_console_creationflags
-from ...repository_identity import workspace_git_environment
+from ...repository_identity import has_git_marker, workspace_git_environment
 
 
 def bind_initial_worktree(store: Any, row: dict[str, Any], reserved_session: str | None,
@@ -307,6 +307,9 @@ def initial_executor_worktree(controller: Any, scope: Mapping[str, Any], executo
     from .managed_goal_continuation import _should_run_guard, workspace_repair_decision
     from .steward_managed_mode import ManagedSessionTurn, _registered_goal_identity, registered_managed_session_identity
 
+    # A plain Goal needs no speculative task selection or checkout before opening.
+    if not has_git_marker(Path(scope["managed_workspace_path"])):
+        return None
     gid, agent = scope["goal_id"], scope["managed_agent_id"]
     registry, root = native_goal_source(controller, gid)
     goal = _registered_goal_identity(load_goal_from_registry(registry, gid))
