@@ -341,6 +341,7 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
                          queued_turn_id: str | None, origin: str | None,
                          attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Persist native identity before IO and settle its original receipt afterward."""
+    from .antigravity_adapter import AntigravityAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
 
     native: dict[str, Any] = {
@@ -349,10 +350,10 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
         "client_message_id": _steering_client_message_id(session_id, client_ingress_id),
         "queued_turn_id": queued_turn_id, "origin": origin,
     }
-    if isinstance(adapter, OarChatAdapter):
+    if isinstance(adapter, (OarChatAdapter, AntigravityAdapter)):
         native.update(
             {
-                "adapter_kind": "oar_runtime",
+                "adapter_kind": "oar_runtime" if isinstance(adapter, OarChatAdapter) else "antigravity_ls",
                 "session_id": session_id,
                 "client_ingress_id": client_ingress_id,
             }
@@ -410,6 +411,7 @@ def _steering_evidence(row: dict[str, Any]) -> dict[str, Any]:
 def reconcile_steering_delivery(controller, session, receipt, *, attachments=None) -> dict[str, Any] | None:
     """Read native evidence for the saved operation without sending its input."""
     from .codex_adapter import CodexAppServerAdapter
+    from .antigravity_adapter import AntigravityAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...chat.store import CHAT_SESSION_MODE_MANAGED
     from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
@@ -421,7 +423,7 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
     turn = controller.store.load_turn(session_id, capture["local_turn_id"])
     adapter = controller.adapters.get(session_id)
     live_codex = isinstance(adapter, CodexAppServerAdapter) and adapter.healthcheck()
-    live_oar = isinstance(adapter, OarChatAdapter) and adapter.healthcheck()
+    live_bound = isinstance(adapter, (OarChatAdapter, AntigravityAdapter)) and adapter.healthcheck()
     session_thread_id = session.get("upstream_thread_id")
     ingress_id = str(receipt.get("client_ingress_id") or "")
     facts = {
@@ -433,7 +435,7 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
         ),
         "session_thread_id": session_thread_id,
         "adapter_thread_id": (
-            adapter.upstream_thread_id if (live_codex or live_oar) else session_thread_id
+            adapter.upstream_thread_id if (live_codex or live_bound) else session_thread_id
         ),
         "turn": {key: (turn or {}).get(key) for key in ("turn_id", "upstream_turn_id")},
     }
