@@ -22,7 +22,6 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from tests.control_plane.host_process_fixture import (
     assert_host_capture_readback,
@@ -30,11 +29,7 @@ from tests.control_plane.host_process_fixture import (
 )
 from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="thin-delta-driver-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _fixture_module():

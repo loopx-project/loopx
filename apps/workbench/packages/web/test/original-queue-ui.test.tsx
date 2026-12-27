@@ -1157,7 +1157,7 @@ test('failed queue reorder displays localized error without clearing it or leaki
   });
   assert.equal(env.posts.length, 1);
   assert.equal(env.posts[0]!.url, `${queuePath}/reorder`);
-  const alert = env.ui.root.findByProps({ role: 'alert' });
+  const alert = env.ui.root.findByProps({ role: 'alert', className: 'goal-failure original-queue-error' });
   assert.equal(textOf(alert), t('loopx.original.queueErrorSteeringInProgress'));
   assert.doesNotMatch(textOf(alert), /queue_steering_in_progress/);
 });
@@ -1212,7 +1212,7 @@ test('queue mutation errors show localized copy without exposing snake_case code
     env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick();
     await env.flush(); await env.flush();
   });
-  const alert = env.ui.root.findByProps({ role: 'alert' });
+  const alert = env.ui.root.findByProps({ role: 'alert', className: 'goal-failure original-queue-error' });
   assert.doesNotMatch(textOf(alert), /queue_mutation_source_unavailable/);
   assert.match(textOf(alert), /无法|不支持|cannot|編集|削除|更新/);
 
@@ -1222,7 +1222,7 @@ test('queue mutation errors show localized copy without exposing snake_case code
       key: 'Escape', preventDefault() {},
     });
   });
-  assert.equal(env.ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(env.ui.root.findAllByProps({ role: 'alert', className: 'goal-failure original-queue-error' }).length, 0);
 
   // User can reopen edit and save cleanly after a prior failure.
   await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
@@ -1233,6 +1233,32 @@ test('queue mutation errors show localized copy without exposing snake_case code
     env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick();
     await env.flush(); await env.flush();
   });
-  assert.equal(env.ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(env.ui.root.findAllByProps({ role: 'alert', className: 'goal-failure original-queue-error' }).length, 0);
   assert.match(env.queueText(), /Saved after retry/);
+});
+
+test('an active input cannot remain in a late queue snapshot or hide its prompt', async ctx => {
+  const env = await mountConversation(ctx, {
+    queue: [queueRow(activeTurnId, 'Active original prompt'), queueRow('q-1', 'Waiting task')],
+  });
+  const tray = env.ui.root.findByProps({ 'data-original-queue': 'true' });
+  assert.equal(tray.props['data-queued-count'], 1);
+  assert.doesNotMatch(textOf(tray), /Active original prompt/);
+  assert.match(textOf(env.ui.root.findByType('ol')), /Active original prompt/);
+});
+
+test('a claim racing a mutation retires only that row despite a stale reload', async ctx => {
+  const env = await mountConversation(ctx, {
+    queueInputHandler: () => Response.json({ ok: false, error_code: 'queue_turn_already_started' }, { status: 409 }),
+  });
+  await env.expandQueue();
+  await env.act(async () => {
+    env.ui.root.findAllByProps({ 'data-queue-cancel': 'true' })[0]!.props.onClick();
+    await env.flush(); await env.flush();
+  });
+  const tray = env.ui.root.findByProps({ 'data-original-queue': 'true' });
+  assert.equal(tray.props['data-queued-count'], 1);
+  assert.match(textOf(tray), /Second queued text/);
+  assert.match(textOf(env.ui.root.findByType('ol')), /Full first queued text/);
+  assert.ok(!textOf(env.ui.root).includes(t('loopx.original.queueErrorAlreadyStarted')));
 });

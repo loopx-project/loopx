@@ -156,7 +156,7 @@ function interruptedProgress() {
   return { goal, session, request, answer, summary, terminal };
 }
 
-test('the current projection wins over a cached original terminal without granting verification', async () => {
+test('one history page pairs the current recovery with the original terminal without reconnecting', async () => {
   const { ManagedGoals } = await import('../src/adapters/loopx/managed-goals.js');
   const { goal, session, request, answer, summary, terminal } = interruptedProgress();
   const bindings = new LoopxBindings(join(tmpdir(), randomUUID(), 'threads.json'));
@@ -165,17 +165,15 @@ test('the current projection wins over a cached original terminal without granti
   reader.quota = async () => undefined;
   reader.sessions = async () => [session];
   const saved = globalThis.fetch;
-  let recovered = false, hasSummary = false, terminalReads = 0;
+  let recovered = false, hasSummary = false;
+  const original = { ...terminal, session_id: session.session_id };
+  let receipts: unknown = [original];
   globalThis.fetch = async input => {
     const path = new URL(String(input)).pathname;
     if (path === '/api/actions') return Response.json({});
-    if (path.endsWith('/events')) {
-      terminalReads++;
-      return new Response('data: ' + JSON.stringify({ kind: 'turn.completed', created_at: terminal.updated_at,
-        session_id: session.session_id, turn_id: 't', payload: { response: terminal.response } }));
-    }
+    assert.equal(new URL(String(input)).searchParams.get('turn_receipts'), '1');
     assert.equal(path, '/api/chat/sessions/thread');
-    return Response.json({ ok: true, session, messages: [request, { ...answer, progress_recovered: recovered },
+    return Response.json({ ok: true, session, terminal_turns: receipts, messages: [request, { ...answer, progress_recovered: recovered },
       ...(hasSummary ? [summary] : [])] });
   };
   const read = async () => (await reader.read('g', {} as never)).turns[0];
@@ -193,7 +191,18 @@ test('the current projection wins over a cached original terminal without granti
     assert.equal(current.progressRecovered, true);
     recovered = false;
     assert.equal((await read()).status, 'failed');
-    assert.equal(terminalReads, 1);
+    receipts = [];
+    const archived = await reader.read('g', {} as never);
+    assert.equal(archived.coverage.truncated, true);
+    assert.deepEqual(archived.turns, []);
+    receipts = undefined;
+    await assert.rejects(read, /Turn history unavailable/);
+    for (const other of [{ session_id: 'other' }, { status: 'running' }, { origin: 'web' }]) {
+      receipts = [{ ...original, ...other }];
+      await assert.rejects(read, /Unverified managed session/);
+    }
+    receipts = [original, original];
+    await assert.rejects(read, /Unverified managed session/);
   } finally {
     globalThis.fetch = saved;
   }

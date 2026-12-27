@@ -9,11 +9,6 @@ from typing import Any
 
 from ..chat.store import scheduled_task_completion_request
 from ..control_plane.runtime.time import parse_timestamp
-from ..file_lock import (
-    LOCK_HOLDER_DEAD,
-    lock_holder_liveness,
-    lock_holder_matches_local_machine,
-)
 
 
 def prioritize_deferred(sessions: list[Mapping[str, object]], cache: Mapping[str, float]) -> None:
@@ -176,21 +171,6 @@ def _draining_inbox(
         logging.getLogger(__name__).debug("Draining Inbox deferred (%s)", type(exc).__name__)
 
 
-def _dead_local_execution_lock(controller: Any, session_id: str, turn_id: str) -> bool:
-    """Return True only when the turn's local `.execution.lock` belongs to a dead PID."""
-    lock_path_fn = getattr(controller.store, "turn_execution_lock_path", None)
-    if not callable(lock_path_fn):
-        return False
-    try:
-        lock_path = lock_path_fn(session_id, turn_id)
-        if not isinstance(lock_path, (str, os.PathLike)):
-            return False
-        state, observed = lock_holder_liveness(lock_path)
-    except (OSError, ValueError, TypeError):
-        return False
-    return state == LOCK_HOLDER_DEAD and lock_holder_matches_local_machine(observed)
-
-
 def idle_for_poll(
     controller: Any, session: Mapping[str, object], observations: dict[str, Any],
 ) -> bool:
@@ -200,12 +180,13 @@ def idle_for_poll(
     session_id, active = str(session["session_id"]), session.get("active_turn_id")
     if isinstance(active, str) and active:
         turn = controller.store.load_turn(session_id, active)
-        dead_native_orphan = (
-            turn is not None
-            and turn.get("origin") == "native_loopx"
-            and _dead_local_execution_lock(controller, session_id, active)
-        )
-        if turn is not None and (scheduled_task_completion_request(turn) is not None or dead_native_orphan):
+        # A service can outlive its worker. Only the controller may decide
+        # loss under the execution fence. Skip the hot path for local work.
+        check_native = turn is not None and turn.get("origin") == "native_loopx"
+        if check_native and callable(getattr(controller, "_has_live_turn_worker", None)):
+            with controller.lock:
+                check_native = not controller._has_live_turn_worker(session, turn)
+        if turn is not None and (check_native or scheduled_task_completion_request(turn) is not None):
             recover_fn = getattr(controller, "recover_exited_turn", None)
             if callable(recover_fn):
                 recover_fn(session_id, active)

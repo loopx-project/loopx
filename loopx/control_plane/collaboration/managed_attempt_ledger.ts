@@ -32,7 +32,8 @@ export interface ManagedAttemptSlot {
 
 export type ManagedRetryDecision =
   | { retry_allowed: true; retry_operation: string }
-  | { retry_allowed: false; next_eligible_at_ms?: number };
+  | { retry_allowed: false }
+  | { retry_allowed: false; next_eligible_at_ms: number; reason: string };
 
 const QUOTA_RETRY_SUFFIX_RE = /^(.+)\.quota-retry\.([1-9][0-9]*)$/u;
 const PRELIMINARY_SUFFIX_RE = /^(.+?)\.(precommit-retry(?:\.admission-retry)?|admission-retry)$/u;
@@ -120,10 +121,11 @@ export function evaluateManagedRetryDelay(
   nowMs: number,
   delaySeconds: number,
   retryOperation: string,
+  reason: string,
 ): ManagedRetryDecision {
   const dueMs = Number(completedMicros / 1000n) + delaySeconds * 1000;
   return nowMs < dueMs
-    ? { retry_allowed: false, next_eligible_at_ms: dueMs }
+    ? { retry_allowed: false, next_eligible_at_ms: dueMs, reason }
     : { retry_allowed: true, retry_operation: retryOperation };
 }
 

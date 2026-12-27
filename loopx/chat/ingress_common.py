@@ -537,8 +537,12 @@ def chat_store_transact(
     on_error_path: Callable[[Path], None] | None = None,
 ) -> dict[str, object]:
     """Dispatch one atomic disk transaction to the TypeScript Chat store owner."""
-    from ..control_plane.effect_runtime import effect_runtime_result
-    from ..control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
+    from ..control_plane.effect_runtime import (
+        CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result,
+    )
+    from ..control_plane.runtime.effect_client_errors import (
+        EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeResponseAmbiguous,
+    )
     from ..control_plane.runtime.tcp_pool import source_number_tokens
 
     payload: dict[str, object] = {
@@ -554,7 +558,22 @@ def chat_store_transact(
         if tokens:
             payload["source_number_tokens"] = tokens
     try:
-        raw: object = effect_runtime_result("chat.store.transact", payload, large_local_snapshot=True)
+        # Keep the bridge connected while canonical writes wait for a lock.
+        durable_write = op in {"turn.update", "session.update", "event.append_batch", "turn.checkpoint_progress",
+                               "session.handoff_check", "session.handoff_commit", "queue.create"}
+        # The transport otherwise creates a private file for every small read.
+        # A reply over the frame limit closes the connection without a frame.
+        # Only pure reads can be repeated after such an ambiguous response.
+        inline = payload["op"] in ("session.load", "session.public", "session.snapshot", "turn.load", "turn.history")
+        try:
+            raw: object = effect_runtime_result(
+                "chat.store.transact", payload, large_local_snapshot=not inline,
+                timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS if durable_write else None,
+            )
+        except (EffectRuntimeResponseAmbiguous, EffectRuntimeRejected) as exc:
+            if not inline or (isinstance(exc, EffectRuntimeRejected) and exc.diagnostic_code != "request_too_large"):
+                raise
+            raw = effect_runtime_result("chat.store.transact", payload, large_local_snapshot=True)
     except EffectRuntimeRemoteError as exc:
         _raise_chat_store_error(exc, on_error_path=on_error_path)
         raise

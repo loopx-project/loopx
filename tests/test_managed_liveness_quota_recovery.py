@@ -631,7 +631,7 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
     assert effect_runtime_result(admit, received(failure_kind="unknown")) == ready
     delayed = received(quota_reset_seconds=7200)
     assert effect_runtime_result(admit, delayed) == {
-        "retry_allowed": False, "next_eligible_at_ms": completed_ms + 7_200_000,
+        "retry_allowed": False, "reason": "quota_exhausted", "next_eligible_at_ms": completed_ms + 7_200_000,
     }
     for invalid in (received(state_written=True), received(journal="absent"), received(failure_kind="timeout")):
         assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
@@ -663,7 +663,7 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
         retry["prior"]["loopx_request"] = params["request"]
         retry["prior"]["client_turn_id"] = "managed." + base_op + suffix
         assert effect_runtime_result("collaboration.session.managed_turn.admit", params) == {
-            "retry_allowed": False, "next_eligible_at_ms": due,
+            "retry_allowed": False, "reason": "quota_exhausted", "next_eligible_at_ms": due,
         }
         retry["now_ms"] = due
         assert effect_runtime_result("collaboration.session.managed_turn.admit", params) == {
@@ -682,7 +682,7 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
         prior["client_turn_id"] = "managed." + base_op + suffix
         native = prior["response"]["native_loopx"]
         row = _local_observation(native)
-        assert effect_runtime_result(admit, params) == {"retry_allowed": False, "next_eligible_at_ms": due}
+        assert effect_runtime_result(admit, params) == {"retry_allowed": False, "reason": "quota_exhausted", "next_eligible_at_ms": due}
         retry["now_ms"] = due
         assert effect_runtime_result(admit, params) == {"retry_allowed": True, "retry_operation": base_op + successor}
         for source, field in ((row["readback"], "todo_write_performed"), (row, "external_writes_performed"),
@@ -1103,7 +1103,7 @@ def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.Mo
     assert admit_retry(slot, silent, {})["retry_operation"] == slot + ".precommit-retry"
     assert admit_retry(slot, {**silent, "delta_count": 1}, {})["retry_allowed"] is False
 
-    # 2c. lock_acquire_timeout with null effects and absent journal recovers via transient_prehost_recovery; state_written=True fails closed.
+    # 2c. lock_acquire_timeout with null effects and absent journal recovers; state_written=True fails closed.
     lock_nl = {
         "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
         "error_code": "lock_acquire_timeout",
@@ -1111,11 +1111,11 @@ def test_phase5c_live_recovery_invariants(tmp_path: Path, monkeypatch: pytest.Mo
     }
     assert admit_retry(
         slot, {"status": "completed", "error_code": None, "has_error": False, "upstream_turn_id": "u-2", "response": {"native_loopx": lock_nl}},
-        {"transient_prehost_recovery": True},
+        {},
     )["retry_operation"] == slot + ".precommit-retry"
     assert admit_retry(
         slot, {"status": "completed", "error_code": None, "has_error": False, "response": {"native_loopx": {**lock_nl, "effects": {**lock_nl["effects"], "state_written": True}}}},
-        {"transient_prehost_recovery": True},
+        {},
     )["retry_allowed"] is False
 
     # 3. resolve_fresh_turn preserves pre-reservation cadence for native_selector.allows when reserve() flipped to minimum_interval_wait.

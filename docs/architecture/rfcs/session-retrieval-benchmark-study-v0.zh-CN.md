@@ -153,6 +153,8 @@ Stage 1B: Tier-1 配对决策点在线回放 (2 个独立模型家族 + 零召�
 | M1 · Stage 1 配对决策点研究 | **开放** — 需在两个独立模型家族上通过隔离的 Workbench Unix 套接字在线回放底座完成评测，具备完整的 Provider 实报遥测与干净零召回哨兵 | 完成核心矩阵（`A0`、`A1` `T_gated`/`T_passive`、`D_oracle`、`A3`）+ 零召回哨兵的配对报告与明确 Go/No-Go 结论（通过前维持 `promptMode=off`） |
 | `v0` 之后（延后） | M1 通过 Go 门禁，且后续 RFC 申请 C4 默认开启或跨宿主扩展 | 可选 `A2a`/`A2b` 跨宿主面板及/或 Stage 2 `EdgeBench` Checkpoint 分叉与黄金集完整预算报告 |
 
+**2026-12-26 评估结论：暂不晋升。** [在线回放工具](../../../benchmark/microbench/m4_live_replay.py) 已随 #12364 合入。真实 Workbench 套接字和 CLI 测试验证了调用链。单模型家族试点采用估算 Token，无法证明两族各自达标或哨兵开销符合 §9。保持手动检索（`promptMode=off`）。确认性运行前按独立任务族冻结非劣界值、样本量和停止规则。两族分别提交五臂配对结果、Provider 实报用量和零召回哨兵开销后再评估。
+
 ## 12. 待决事项（已收敛）
 
 1. **团队共建长程轨迹提取格式对齐——已解决 / 收敛：** 公开长历史任务 Schema、证据移除对照规则与独立贡献者审阅现由 [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench) 与 [`benchmark/microbench/m4_cases/OPEN_EVALUATION.md`](../../../benchmark/microbench/m4_cases/OPEN_EVALUATION.md) 承载，`loopx` 仅负责 Workbench 专属的 Tier-0 检查与 Stage 1B Unix 套接字回放夹具。
@@ -164,7 +166,29 @@ Stage 1B: Tier-1 配对决策点在线回放 (2 个独立模型家族 + 零召�
 
 - **2026-12-16（`#10853`）：** 接受初始有界 Session 检索机制研究契约。
 - **2026-12-17（`#11512`）：** 同步基线至 `main@300f8eef60`（反映已合入的 `#10814` Workbench 检索与 `#10828` `turn-memory`）；将 `v0` 必测矩阵收敛为基于长程轨迹冻结决策点的自包含 `A0` / `A1` / `D_oracle` / `A3` 对照；明确 Workbench 提示词解耦与守护进程套接字回放前置条件；将外部 Obelisk CLI 对照臂（`A2a`/`A2b`）与 Linux `EdgeBench` 长程实验调整为可选/`v0` 之后门禁。
-- **2026-12-24（本次修订）：** 同步基线至 `main@fe528b4beb`：标记 M0 已合入（`#11513` 提示词模式解耦、`#11515` Tier-0 M4 套件），关联独立仓库 [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench)（`6a1a018d14`、`1ee79a88dd`）并关闭待决事项 #1，在第 9 节将 `repeated_dead_end_rate` 锁定为唯一预注册主效率指标（完整/缓存分层 Token 与墙钟耗时作为次级成本护栏并保留哨兵 `<= 5%` 约束），在双模型家族 Stage 1B 资格确认完成前维持 `promptMode=off`。
+- **2026-12-24：** 同步基线至 `main@fe528b4beb`：标记 M0 已合入（`#11513` 提示词模式解耦、`#11515` Tier-0 M4 套件），关联独立仓库 [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench)（`6a1a018d14`、`1ee79a88dd`）并关闭待决事项 #1，在第 9 节将 `repeated_dead_end_rate` 锁定为唯一预注册主效率指标（完整/缓存分层 Token 与墙钟耗时作为次级成本护栏并保留哨兵 `<= 5%` 约束），在双模型家族 Stage 1B 资格确认完成前维持 `promptMode=off`。
+
+### 2026-12-27 双模型探索复验，维持 `promptMode=off`
+
+截至主线 `e80530e636`，#12585 已区分未探测与有历史、执行探针、无重复且通过的联合结果。原门控在固定名称下，Astra 从 18/24 提至 23/24，30B 仍为 0/24。改传结构化参数分别为 19/24 和 0/24。提前退出也会降低重复死路率。
+
+下表每格为 24 题通过数和每成功 Token（输入含缓存一次，加生成，失败也计入）。星号表示失败调用用量缺失，仅为下界。
+
+|候选换位|Qwen3-Coder-30B-A3B 4-bit|GPT-6.3 Astra|
+|---|---:|---:|
+|无历史|6 / 6,023|10 / 205,329*|
+|自动短片段|16 / 2,507|24 / 37,991|
+|自动完整搜索回执|17 / 5,720|23 / 41,786|
+|提示查询短片段|19 / 2,610|24 / 53,340|
+|提示查询完整回执|15 / 6,900|24 / 55,198|
+
+两种模型在此模板上用自动短片段的单位成功成本最低。短片段与完整回执也有元数据差异，通过率差异未达显著。独立单轮代码修复（6 组相反政策，基线每组生成一次，两侧共用）中，Astra 从 6/12 到 11/12，30B 从 1/12 到 0/12。仅计回归和目标行为，不计引用。不能外推跨任务收益或视为 §9 验收通过。
+
+复验命令见下。仅选择 A0 和 auto_short，串行执行。完整面板按种子 530 打乱 24 种排列，同题两组共用映射，候选展示顺序固定。按请求 locate 后搜索一次 probe，每条最多 420 字符，合计 3400。哨兵不预取。自动查询由评测器发起，不能据此推断模型主动采纳。历史实验使用受限动作接口，仓库的实时执行器仅复现对照设计，耗时和 Token 需重新测量。
+
+```sh
+uv run --extra test python -m benchmark.microbench.run --suite m4 --tier 1 --live --m4-pair-limit 24 --m4-permuted-comparison
+```
 
 ## 附录 B. 被拒备选方案
 

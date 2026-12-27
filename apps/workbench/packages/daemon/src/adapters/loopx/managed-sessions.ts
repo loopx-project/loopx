@@ -127,6 +127,66 @@ export class ManagedSessions {
     return (await this.sessions(goalId, agentId)).goal_instance_id;
   }
 
+  /** Reads whether a registered member already has an open Core managed_runtime session. */
+  async memberDirectory(goalId: string, agentId: string): Promise<{ goalInstanceId: string | null; hasSessions: boolean }> {
+    const list = await this.sessions(goalId, agentId);
+    return { goalInstanceId: list.goal_instance_id, hasSessions: list.sessions.length > 0 };
+  }
+
+  /** Register a new named member on an existing Goal via Core's canonical registry owner. */
+  async registerMember(goalId: string, agentId: string): Promise<{
+    registered: boolean;
+    conflict?: boolean;
+    registeredAgents?: string[];
+  }> {
+    this.require(localCore(this.core), 'local_only');
+    try {
+      const result = await coreJson<{
+        ok?: boolean;
+        agent_id?: string;
+        registered_agents?: string[];
+      }>('/api/chat/goals/agents', {
+        body: { goal_id: goalId, agent_id: agentId, require_new: true },
+        redirect: 'error',
+        timeoutMs: 30_000,
+      }, this.core);
+      this.require(result?.ok === true, 'incomplete');
+      return {
+        registered: true,
+        registeredAgents: Array.isArray(result.registered_agents) ? result.registered_agents : undefined,
+      };
+    } catch (error) {
+      if (error instanceof CoreError && error.status === 409) {
+        const body = error.body as { error_kind?: unknown; registered_agents?: unknown } | undefined;
+        if (body?.error_kind === 'agent_identity_already_registered') {
+          return {
+            registered: false,
+            conflict: true,
+            registeredAgents: Array.isArray(body.registered_agents)
+              ? body.registered_agents.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+              : undefined,
+          };
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Submit the user's opening message directly to an idle managed session when auto-continue is off. */
+  async submitInitialTurn(sessionId: string, input: ManagedInitialInput, clientTurnId: string): Promise<string> {
+    const sent = await this.request<{ session_id: string; turn_id: string }>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`,
+      {
+        message: input.text ?? '',
+        client_turn_id: clientTurnId,
+        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+      },
+      30_000,
+    );
+    this.require(sent.session_id === sessionId && typeof sent.turn_id === 'string' && sent.turn_id.trim().length > 0, 'receiver');
+    return sent.turn_id;
+  }
+
   /** Refresh a pointer with outline metadata only. A replacement session never inherits the row. */
   async activity({ source, sessionId }: Pointer, duringScan: boolean) {
     if (!sessionId) return;

@@ -349,11 +349,19 @@ def test_in_flight_overlap_and_merged_cross_model_routing_and_duplicate_self_rev
     )
     by_num = {row["number"]: row for row in packet["pull_requests"]}
     assert by_num[11598]["in_flight_overlaps"][0]["number"] == 11602
-    assert by_num[11598]["risk_lane"]["risk_lane"] == "slow_lane"
-    assert "in_flight_module_collision" in by_num[11598]["risk_lane"]["reasons"]
+    assert by_num[11598]["risk_lane"]["risk_lane"] == "fast_lane"
+    assert by_num[11598]["risk_lane"]["fast_lane_eligible"] is True
+    assert by_num[11598]["risk_lane"]["escalation_target"] == "cross_seat_fast_lane"
+    assert by_num[11598]["risk_lane"]["in_flight_collision"] is True
+    assert by_num[11598]["risk_lane"]["overlap_observation_status"] == "observed"
+    assert by_num[11598]["risk_lane"]["reasons"] == []
+    assert by_num[11598]["risk_lane"]["advisory_reasons"] == ["in_flight_module_collision"]
+    assert any("[P1 In-Flight Overlap]" in note for note in by_num[11598]["risk_notes"])
     assert "anti_entropy_review_checklist" not in by_num[11598]["risk_lane"]
     assert not any("[Slow-Lane Anti-Entropy:" in note for note in by_num[11598]["risk_notes"])
+    assert by_num[11602]["risk_lane"]["risk_lane"] == "slow_lane"
     assert by_num[11602]["risk_lane"]["architecture_bloat"] is True
+    assert by_num[11602]["risk_lane"]["advisory_reasons"] == ["in_flight_module_collision"]
     assert "anti_entropy_review_checklist" not in by_num[11602]["risk_lane"]
 
     opt_in_packet = build_pr_review_packet(
@@ -366,13 +374,14 @@ def test_in_flight_overlap_and_merged_cross_model_routing_and_duplicate_self_rev
         anti_entropy_review=True,
     )
     opt_in_by_num = {row["number"]: row for row in opt_in_packet["pull_requests"]}
-    assert len(opt_in_by_num[11598]["risk_lane"]["anti_entropy_review_checklist"]) == 4
+    assert "anti_entropy_review_checklist" not in opt_in_by_num[11598]["risk_lane"]
+    assert len(opt_in_by_num[11602]["risk_lane"]["anti_entropy_review_checklist"]) == 4
     assert sum(
-        1 for note in opt_in_by_num[11598]["risk_notes"]
+        1 for note in opt_in_by_num[11602]["risk_notes"]
         if note.startswith("[Slow-Lane Anti-Entropy:")
     ) == 4
 
-    slow_only = build_pr_review_packet(
+    fast_only = build_pr_review_packet(
         pull_requests=prs,
         repository="loopx-project/loopx",
         limit=10,
@@ -381,7 +390,17 @@ def test_in_flight_overlap_and_merged_cross_model_routing_and_duplicate_self_rev
         risk_lane_filter="fast_lane",
         wait_for_ci=False,
     )
-    assert slow_only["pull_requests"] == []
+    assert [row["number"] for row in fast_only["pull_requests"]] == [11598]
+    slow_only = build_pr_review_packet(
+        pull_requests=prs,
+        repository="loopx-project/loopx",
+        limit=10,
+        source="fixture",
+        reviewer_login="loopx-agent",
+        risk_lane_filter="slow_lane",
+        wait_for_ci=False,
+    )
+    assert [row["number"] for row in slow_only["pull_requests"]] == [11602]
 
     # Duplicate author-owned same-SHA COMMENTED: APPROVE must fail result_check, while cross-model GPT passes
     base_packet, result = _review()
@@ -482,3 +501,97 @@ def test_steward_signal_monitor_flags_and_freezes_architecture_bloat_and_collisi
     assert alerts[0]["colliding_pr_numbers"] == [11602]
     # Routine optimistic mergeable list excludes frozen bloated/colliding PRs, keeping only clean fast-lane #11616
     assert [row["number"] for row in obs["scoped_repository_items"]] == [11616]
+
+
+def test_shared_queue_routing_consistency_across_query_modes_two_seats_and_negative_escalations(
+    tmp_path, capsys
+) -> None:
+    from loopx.capabilities.pr_review_queue.core import build_pull_request_review_queue_observation
+
+    h_ov, h_peer, h_red, h_esc, h_stale, h_old = ("5" * 40, "6" * 40, "7" * 40, "8" * 40, "9" * 40, "1" * 40)
+    glm_body = (
+        f"Reviewer: model_agent · glm-5.4 · Zhipu · self_reported\n\nCurrent reviewed head is {h_ov}.\n\n"
+        + "\n\n".join(
+            f"## {sec}\n" + ("Verified deterministic VerifyTree slice against current head invariants. " * 3)
+            for sec in ("动机", "改动思路", "具体改动", "对主干的风险", "我的整体评价")
+        )
+        + "\n\nEnglish verdict: APPROVE"
+    )
+    def _mk_pr(num: int, author: str, head: str, day: int, files: list[str], add: int, delete: int, **extra: object) -> dict[str, object]:
+        return {
+            "number": num, "title": f"PR {num}", "state": "OPEN", "author": {"login": author},
+            "headRefOid": head, "createdAt": f"2026-12-{day:02d}T01:00:00Z", "updatedAt": f"2026-12-{day:02d}T01:00:00Z",
+            "changedFiles": len(files), "additions": add, "deletions": delete,
+            "files": [{"path": p, "additions": add, "deletions": delete} for p in files],
+            "reviews_complete": True, "reviews": [], **extra,
+        }
+    def _mk_rev(rid: int, state: str, login: str, assoc: str, oid: str, body: str) -> dict[str, object]:
+        return {
+            "id": rid, "state": state, "author": {"login": login, "is_bot": False},
+            "authorAssociation": assoc, "commit": {"oid": oid}, "submittedAt": "2026-12-24T02:00:00Z",
+            "url": f"https://github.com/loopx-project/loopx/pull/1#pullrequestreview-{rid}", "body": body,
+        }
+
+    prs = [
+        _mk_pr(11758, "contrib-a", h_ov, 20, [
+            "loopx/control_plane/verify_tree/drift_guard.ts",
+            "loopx/control_plane/verify_tree/domain_pack_validate_cli.ts",
+            "tests/control_plane/test_verify_tree_release_invariants.py",
+        ], 197, 84, reviews=[_mk_rev(9001, "APPROVED", "cocolord", "MEMBER", h_ov, glm_body)]),
+        _mk_pr(11982, "loopx-agent", h_peer, 21, ["loopx/control_plane/verify_tree/pack_helper.ts"], 80, 10),
+        _mk_pr(12010, "loopx-agent", h_red, 22, ["loopx/control_plane/quota/turn_envelope.ts"], 90, 15),
+        _mk_pr(12020, "contrib-b", h_esc, 23, ["loopx/cli_commands/doctor.py"], 60, 10,
+               reviews=[_mk_rev(9002, "CHANGES_REQUESTED", "loopx-agent", "MEMBER", h_esc, "Cross-layer drift.\nReview-Escalation: gpt")]),
+        _mk_pr(12030, "contrib-c", h_stale, 24, ["docs/guides/overview.md"], 25, 5,
+               body="> Review-Escalation: gpt\n```text\nReview-Escalation: maintainer\n```",
+               reviews=[
+                   _mk_rev(9003, "CHANGES_REQUESTED", "loopx-agent", "MEMBER", h_old, "Review-Escalation: gpt"),
+                   _mk_rev(9004, "DISMISSED", "loopx-agent", "MEMBER", h_stale, "Review-Escalation: maintainer"),
+                   _mk_rev(9005, "COMMENTED", "outsider", "NONE", h_stale, "Review-Escalation: maintainer"),
+               ],
+               comments=[{"author": {"login": "outsider"}, "authorAssociation": "NONE", "body": "Review-Escalation: gpt"}]),
+    ]
+    common = {"repository": "loopx-project/loopx", "reviewer_login": "loopx-agent", "wait_for_ci": False}
+    full_fwd = build_pr_review_packet(pull_requests=prs, limit=100, source="github_cli", source_scan={"complete": True}, reviewer_model_family="gemini", review_order="forward", **common)
+    full_rev = build_pr_review_packet(pull_requests=prs, limit=100, source="github_cli", source_scan={"complete": True}, reviewer_model_family="gemini", review_order="reverse", **common)
+    paginated = build_pr_review_packet(pull_requests=prs[:2], limit=2, source="github_cli", source_scan={"complete": False}, reviewer_model_family="gemini", review_order="forward", **common)
+    single_tgt = build_pr_review_packet(pull_requests=[prs[0]], limit=100, source="github_cli_exact_targets", source_scan={"complete": True, "mode": "exact_targets"}, target_exact_heads=[f"11758@{h_ov}"], reviewer_model_family="gemini", review_order="forward", **common)
+    multi_tgt = build_pr_review_packet(pull_requests=[prs[0], prs[2]], limit=100, source="github_cli_exact_targets", source_scan={"complete": True, "mode": "exact_targets"}, target_exact_heads=[f"11758@{h_ov}", f"12010@{h_red}"], reviewer_model_family="gemini", review_order="forward", **common)
+
+    for mode, pkt in [("full_fwd", full_fwd), ("full_rev", full_rev), ("paginated", paginated), ("single", single_tgt), ("multi", multi_tgt)]:
+        row = next(r for r in pkt["pull_requests"] if r["number"] == 11758)
+        assert (row["risk_lane"]["risk_lane"], row["risk_lane"]["escalation_target"], row["review_action_kind"]) == (
+            "fast_lane", "cross_seat_fast_lane", "rereview_pull_request_exact_head",
+        ), mode
+    assert single_tgt["pull_requests"][0]["risk_lane"]["overlap_observation_status"] == "unobserved_target_query"
+    assert paginated["pull_requests"][0]["risk_lane"]["overlap_observation_status"] == "incomplete_queue"
+    by_num = {r["number"]: r for r in full_fwd["pull_requests"]}
+    assert (by_num[11758]["risk_lane"]["overlap_observation_status"], by_num[11758]["risk_lane"]["advisory_reasons"]) == ("observed", ["in_flight_module_collision"])
+    assert (by_num[12010]["risk_lane"]["risk_lane"], by_num[12020]["risk_lane"]["risk_lane"], by_num[12020]["risk_lane"]["escalation_target"]) == ("slow_lane", "slow_lane", "gpt")
+    assert (by_num[12030]["risk_lane"]["risk_lane"], by_num[12030]["risk_lane"]["explicit_escalation"]) == ("fast_lane", None)
+
+    seat_a = build_pr_review_packet(pull_requests=prs, limit=100, source="github_cli", source_scan={"complete": True}, reviewer_model_family="gemini", review_order="forward", risk_lane_filter="fast_lane", **common)
+    seat_b = build_pr_review_packet(pull_requests=prs, limit=100, source="github_cli", source_scan={"complete": True}, reviewer_model_family="gpt", review_order="reverse", risk_lane_filter="slow_lane", **common)
+    seat_a_nums = [r["number"] for r in seat_a["review_sequence"]]
+    seat_b_nums = [r["number"] for r in seat_b["review_sequence"]]
+    assert (seat_a_nums, seat_b_nums) == ([11758, 12030, 11982], [12010, 12020])
+    assert set(seat_a_nums).isdisjoint(seat_b_nums) and set(seat_a_nums) | set(seat_b_nums) == {11758, 11982, 12010, 12020, 12030}
+
+    obs_fast = build_pull_request_review_queue_observation(repository="loopx-project/loopx", pull_requests=seat_a["pull_requests"], result_completeness=seat_a["result_completeness"], review_order="forward", risk_lane="fast_lane")
+    obs_slow = build_pull_request_review_queue_observation(repository="loopx-project/loopx", pull_requests=seat_b["pull_requests"], result_completeness=seat_b["result_completeness"], review_order="reverse", risk_lane="slow_lane")
+    assert (obs_fast["candidate"]["number"], obs_fast["candidate"]["todo_preview"]["action_kind"], obs_slow["candidate"]["number"]) == (11758, "rereview_pull_request_exact_head", 12010)
+    assert obs_fast["queue_fingerprint"] != obs_slow["queue_fingerprint"]
+    obs_trunc = build_pull_request_review_queue_observation(repository="loopx-project/loopx", pull_requests=paginated["pull_requests"], result_completeness=paginated["result_completeness"], previous_observation=obs_fast, review_order="forward", risk_lane="fast_lane")
+    assert (obs_trunc["observation_state"], obs_trunc["baseline_preserved"], obs_trunc["recommended_limit"], obs_trunc["rerun_cli_args"]) == (
+        "not_observed", True, paginated["result_completeness"]["recommended_limit"], paginated["result_completeness"]["rerun_cli_args"],
+    )
+
+    fixture_path = tmp_path / "shared-queue.json"
+    fixture_path.write_text(json.dumps({"repository": "loopx-project/loopx", "reviewer_login": "loopx-agent", "pull_requests": prs}), encoding="utf-8")
+    ckpt = tmp_path / "fast-lane-monitor.json"
+    base_cli = ["--format", "json", "pr-review", "--fixture", str(fixture_path), "--reviewer-model-family", "gemini", "--autonomous-observation", "--observation-state-file", str(ckpt)]
+    assert cli_main([*base_cli, "--risk-lane", "fast_lane"]) == 0
+    fast_cli_pkt = json.loads(capsys.readouterr().out)
+    assert (fast_cli_pkt["autonomous_review"]["risk_lane"], fast_cli_pkt["autonomous_review"]["candidate"]["number"]) == ("fast_lane", 11758)
+    assert cli_main([*base_cli, "--risk-lane", "slow_lane"]) == 1
+    assert "risk_lane" in json.loads(capsys.readouterr().out)["error"]

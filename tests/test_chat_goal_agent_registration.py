@@ -4,6 +4,7 @@ import http.client
 import json
 from pathlib import Path
 import threading
+from unittest.mock import patch
 
 import pytest
 
@@ -348,7 +349,17 @@ def test_exact_managed_open_projects_one_verified_history_and_rechecks_registrat
             # selected, registered conversation can request a first page.
             assert read(target, None, limit="20") == (200, directory)
             page_path = f"/api/chat/sessions/{sid}?message_limit=20&message_order=tail"
-            status, opened = read(target, limit="20")
+            # Between admission and the journal read, an idle receiver has
+            # no execution to recover and needs no further metadata RPC.
+            from loopx.capabilities.native_chat import steward_managed_mode as managed
+            with (patch.object(store, "_tx", wraps=store._tx) as calls,
+                  patch.object(managed, "registered_managed_session_identity",
+                               wraps=managed.registered_managed_session_identity) as registrations):
+                status, opened = read(target, limit="20")
+            assert [c.kwargs["session"]["session_id"] for c in registrations.call_args_list] == [sid, sid]
+            ops = [call.args[0] for call in calls.call_args_list]
+            assert ops[:ops.index("session.snapshot")].count("session.load") == 1
+            assert "session.load" in ops[ops.index("session.snapshot") + 1:]
             page = opened.pop("history")
             assert status == 200 and opened == directory and page == read(page_path, None)[1]
             assert page["messages"] == plain["messages"][-20:]
@@ -358,7 +369,39 @@ def test_exact_managed_open_projects_one_verified_history_and_rechecks_registrat
             assert cursor
             earlier = read(page_path + "&" + urlencode({"message_cursor": cursor}), None)[1]
             assert earlier["messages"] == plain["messages"][-40:-20]
+            # A busy receiver still runs recovery. Its result, not the
+            # directory's earlier state, must supply the visible snapshot.
+            with monkeypatch.context() as recovery:
+                recovered = []
+
+                def finish_turn(key):
+                    recovered.append(key)
+                    store.update_session(key, status="ready", active_turn_id=None)
+
+                store.update_session(sid, status="busy", active_turn_id="inflight")
+                recovery.setattr(controller, "recover_exited_turn", finish_turn)
+                status, active = read(target, limit="20")
+                assert status == 200 and recovered == [sid]
+                assert active["history"]["session"]["active_turn_id"] is None
+                assert active["history"]["messages"] == page["messages"]
+
             original = store.session_snapshot
+            # A subscription handoff after projection must not return the
+            # first receiver's messages even if Goal membership is unchanged.
+            with monkeypatch.context() as handoff:
+                load = store.load_session
+
+                def switch_after_snapshot(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    handoff.setattr(store, "load_session", lambda key: {
+                        **load(key), "managed_subscription": {"slot": "other"},
+                    })
+                    return result
+
+                handoff.setattr(store, "session_snapshot", switch_after_snapshot)
+                status, denied = read(target, limit="20")
+                assert status == 409 and "Chapter" not in json.dumps(denied)
+
             projections = []
 
             def revoke(*args, **kwargs):
