@@ -10,7 +10,7 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
+from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least, timestamp_deadline_us
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.host_failure import extract_quota_reset_seconds
 from ...control_plane.turn_driver.loop_controller import (
@@ -556,22 +556,37 @@ def recovery_probe(
     bypass: dict[str, str] | None = None,
 ) -> Recover:
     """The adapter observes the existing records. Managed admission decides whether to proceed."""
-    def probe(operation: str, prior: Mapping[str, Any]) -> bool:
+    sid = actor["session_id"]
+
+    def decline(due_ms: int | None = None) -> bool:
         from .managed_goal_continuation import record_check
 
-        sid = actor["session_id"]
         # A watch folds several windows. Report only its final disposition.
         if watch is None:
-            record_check(service.controller, sid, "admission_failed")
+            if due_ms is None:
+                record_check(service.controller, sid, "admission_failed")
+            else:
+                record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
+        return False
+
+    def probe(operation: str, prior: Mapping[str, Any]) -> bool:
         due_ms = quota_cooldown_due_ms(prior)
         if due_ms is not None and due_ms > time.time_ns() // 1_000_000:
-            if watch is None:
-                record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
-            return False
+            return decline(due_ms)
+        if not prior.get("turn_id") or has_steward_delivery_output(prior):
+            return decline()
         cooldown = steward_monitor_turns.ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS
-        if (not timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None)
-                or has_steward_delivery_output(prior) or not prior.get("turn_id")):
-            return False
+        if timestamp_age_at_least(prior.get("completed_at"), cooldown, now=None):
+            return admit(operation, prior) or decline()
+        # Schedule a check, never a retry permit. A future completion cannot
+        # postpone the whole session. Round up only for the millisecond display.
+        due = timestamp_deadline_us(prior.get("completed_at"), cooldown)
+        if (due is not None and due <= time.time_ns() // 1000 + cooldown * 1_000_000
+                and classify_native_payload_effects(completed_native_execution(prior)) == "zero_write"):
+            return decline((due + 999) // 1000)
+        return decline()
+
+    def admit(operation: str, prior: Mapping[str, Any]) -> bool:
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if watch is not None:
             request["registered_watch"] = watch

@@ -185,7 +185,11 @@ test('a long cadence is never labeled stalled while an unavailable checkout gets
   const now = Date.UTC(2031, 0, 2, 2);
   const nextAt = now + 720 * 60_000;
   const snapshot = { state: 'scheduled', checkedAt: now - 200_000, nextAt, worktree: false, action: null };
-  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt, now)!, retry: false });
+  assert.deepEqual(continuationNotice({ ...snapshot, nextAt: now + 59_999 }, now),
+    { text: tr('loopx.handoff.scheduledCheck', tr('time.soon')), retry: false });
+  assert.deepEqual(continuationNotice({ ...snapshot, state: 'admission_failed', checkedAt: now }, now),
+    { text: tr('loopx.handoff.admissionError'), retry: true });
+  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.scheduledCheck', formatWakeLabel(nextAt, now)!), retry: false });
   assert.deepEqual(continuationNotice(snapshot, nextAt + 1), { text: tr('loopx.handoff.outdated'), retry: true });
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required', checkedAt: now }, now)?.retry, false);
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required' }, now)?.retry, true);
@@ -257,12 +261,12 @@ test('the managed reader keeps the receiver status and its actions together outs
   const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
   assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
   const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
-  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
+  assert.equal(schedule(), tr('loopx.handoff.scheduledCheck', formatWakeLabel(nextAt)!));
   // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
   assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
-  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
+  assert.equal(schedule(), tr('loopx.handoff.scheduledCheck', formatWakeLabel(nextAt)!));
 });
 
 test('a recent native reply ends its long submission without renewing unrelated or expired checks', async () => {

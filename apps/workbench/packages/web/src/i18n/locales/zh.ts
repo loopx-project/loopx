@@ -4977,7 +4977,7 @@ export const zh = {
   'loopx.handoff.adaptive': '跟随目标调度',
   'loopx.handoff.minimum': (duration: string) => '最小间隔 ' + duration,
   'loopx.handoff.earliest': (time: string) => '最早可运行时间为 ' + time,
-  'loopx.handoff.nextWakePrefix': '下次',
+  'loopx.handoff.scheduledCheck': (when: string) => `${when}自动检查续跑条件`,
   'loopx.handoff.cadenceError': '暂时无法核实目标的调度间隔，请稍后重试。',
   'loopx.handoff.activationError': '原会话已停用。继续交接以核实托管会话的续跑状态。',
   'loopx.handoff.preparationError': '无法准备托管工作区或通过续跑检查。请核对目标仓库和运行条件后重试。',

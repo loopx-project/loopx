@@ -228,6 +228,42 @@ def test_deferred_sibling_uses_first_free_tick_without_repeating_other_lanes(mon
         assert reports.call_count == 3 and watches.call_count == 2
 
 
+def test_precommit_wait_is_a_recheck_not_an_admission_or_a_failure(monkeypatch):
+    import time
+
+    actor = {"session_id": "original", "agent_id": "worker"}
+    controller = SimpleNamespace(_managed_continuation_checks={})
+    service = SimpleNamespace(controller=controller, _request=Mock(return_value={"actor": actor}))
+    probe = managed_retry.recovery_probe(service, actor, todo_id="todo_a")
+    native = {"ok": False, "status": "failed", "result_kind": "host_failure",
+              "effects": {"host_invoked": True, "state_written": False,
+                          "quota_spent": False, "scheduler_acknowledged": False}}
+    turn = {"turn_id": "one", "status": "completed", "completed_at": "2024-01-01T00:00:00.000001Z",
+            "response": {"native_loopx": native}}
+    due_ns = 1_704_067_260_000_001_000
+    now = due_ns - 1
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    checks = controller._managed_continuation_checks
+    assert not probe("first", turn)
+    assert checks["original"]["state"] == "scheduled"
+    assert checks["original"]["next_eligible_at_ms"] == 1_704_067_260_001
+    for invalid in (None, "invalid", "2099-01-01T00:00:00Z"):
+        assert not probe("first", {**turn, "completed_at": invalid})
+        assert checks["original"]["state"] == "admission_failed"
+    assert not probe("first", {**turn, "response": {**turn["response"], "context_handoff": True}})
+    assert checks["original"]["state"] == "admission_failed"
+    native["effects"]["quota_spent"] = True
+    assert not probe("first", turn)
+    assert checks["original"]["state"] == "admission_failed"
+    native["effects"]["quota_spent"] = False
+    service._request.assert_not_called()
+    # At the exact deadline the original request is checked again. It is missing here.
+    now = due_ns
+    assert not probe("first", turn)
+    service._request.assert_called_once()
+    assert checks["original"]["state"] == "admission_failed"
+
+
 @pytest.mark.parametrize("operation", ["advancement.choice.digest", "replan.digest"])
 @pytest.mark.parametrize("code", ["lock_acquire_timeout", "quota_canonical_source_changed"])
 def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monkeypatch, operation, code, tmp_path):

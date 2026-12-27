@@ -293,7 +293,7 @@ export function continuationNotice(
   if (!check) return null;
   const note = (text: string, retry = false) => ({ text, retry });
   if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
-    return note(t('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(check.nextAt, now));
+    return note(t('loopx.handoff.scheduledCheck', formatWakeLabel(check.nextAt, now)!));
   }
   const age = check.checkedAt ? now - check.checkedAt : 0;
   if (check.state === 'workspace_required') return age < 120_000
