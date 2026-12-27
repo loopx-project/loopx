@@ -21,6 +21,17 @@
     "process_hang_seconds": null,
     "stale_blocker_coma_turns": 5
   },
+  "formal_abba_active_compute_policy": {
+    "excluded_non_active_intervals": [
+      "quota_wait",
+      "pause",
+      "retry_backoff",
+      "judge_scoring"
+    ],
+    "min_active_seconds_per_abba_block": 115200,
+    "min_active_seconds_per_slot": 28800,
+    "short_run_disposition": "diagnostic_only_zero_formal_credit"
+  },
   "one_click_capture_requests": {
     "ad_placement_optimization": {
       "components": [
@@ -237,6 +248,7 @@
     "vliw_kernel_optimization": {
       "domain": "deterministic_cycle_optimization",
       "max_window_seconds": 57600,
+      "metric_direction": "lower_is_better",
       "parity_checks": [
         "initial_code_vs_anthropic_5452f74bd",
         "scorer_cycle_count_and_correctness_parity",

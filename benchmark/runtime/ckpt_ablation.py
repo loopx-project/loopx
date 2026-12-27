@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import time
 from typing import Any, Callable
@@ -26,7 +27,14 @@ from benchmark.runtime.bench_ckpt import (
     restore_bench_ckpt,
     verify_bench_ckpt,
 )
-from benchmark.runtime.bench_ckpt_configs import DEFAULT_FAULT_ONLY_STOP_POLICY
+from benchmark.runtime.active_clock_ledger import (
+    DEFAULT_MAX_CONTROL_PLANE_OVERHEAD_RATIO as OVERHEAD_LIMIT,
+    FORMAL_SLOT_MIN_ACTIVE_SECONDS,
+    SUMMARY_SCHEMA_VERSION as CLOCK_SUMMARY_SCHEMA,
+)
+from benchmark.runtime.bench_ckpt_configs import (
+    AUTHORIZED_COMPUTE_BOUNDARY, DEFAULT_FAULT_ONLY_STOP_POLICY, TARGET_BENCHMARK_PROFILES,
+)
 from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES
 from loopx.file_lock import write_bytes_atomic, write_json_atomic
 
@@ -119,6 +127,26 @@ class ArmSwitchContract:
         if self.stagnation_selective_reset:
             active.append("stagnation_selective_reset=on")
         return active
+
+    def worker_environment(self) -> dict[str, str]:
+        """Only the worker consumes these overrides. No edits to the process environment."""
+        from benchmark.runtime.codex import (
+            LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV, LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+        )
+        from loopx.capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+
+        if self.attribution_kind != "baseline" and self.fold_high_watermark_ratio is None:
+            raise ValueError(f"plan does not match worker capabilities, unwired_or_always_on_ablation_arm: {self.arm_id}")
+        resolved = resolve_turn_execution_config_for_goal(
+            cli_fold_mode=self.fold_mode, goal_policy={},
+            cli_semantic_unit_fold=self.to_core_turn_execution_params().get("cli_semantic_unit_fold"),
+        )
+        if resolved["fold_mode"] != self.fold_mode:
+            raise ValueError("Fold configuration differs from the planned arm")
+        return {
+            LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: self.context_strategy_mode,
+            LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV: json.dumps(resolved["semantic_unit_fold"] or {"enabled": False}),
+        }
 
     def to_core_turn_execution_params(self) -> dict[str, Any]:
         """Project onto existing Core turn_execution_config + benchmark worker flags."""
@@ -448,10 +476,13 @@ def build_abba_schedule(
     # Preserve existing plan digests for the original default direction.
     if score_direction != "higher_is_better":
         plan["score_direction"] = score_direction
-    plan["plan_sha256"] = hashlib.sha256(
-        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    plan["plan_sha256"] = _plan_digest(plan)
     return plan
+
+
+def _plan_digest(plan: dict[str, Any]) -> str:
+    payload = {k: v for k, v in plan.items() if k != "plan_sha256"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def deterministic_smoke_arm_driver(
@@ -687,6 +718,135 @@ def _share(part: float | None, total: float | None) -> float | None:
     return part / total if part is not None and total else None
 
 
+def _check_checkpoint(checkpoint: dict[str, Any], direction: str) -> None:
+    metadata = checkpoint.get("manifest", {}).get("point_metadata", {})
+    profile = TARGET_BENCHMARK_PROFILES.get(checkpoint.get("task_id"), {})
+    extra = metadata.get("extra_metadata", {})
+    for source in (
+        checkpoint, metadata, profile, extra, metadata.get("score_receipt", {}),
+        metadata.get("paired_eligibility", {}), extra.get("paired_eligibility", {}),
+    ):
+        if source.get("paired_eligible", True) is not True:
+            raise ValueError("checkpoint_paired_ineligible")
+        if (source.get("higher_is_better", direction == "higher_is_better") is not (direction == "higher_is_better")
+                or any(source.get(key, direction) != direction for key in ("score_polarity", "metric_direction"))):
+            raise ValueError("metric_direction_conflict")
+
+
+def _fresh_fold_digest(receipt: Any, ratio: float) -> str | None:
+    """Inspect applied driver evidence only. Never synthesize a fold from a preflight."""
+    if not isinstance(receipt, dict) or (
+        receipt.get("schema_version") != "loopx_semantic_unit_fold_swap_v0"
+        or receipt.get("operator") != "FoldToReceipt" or receipt.get("status") != "committed"
+        or receipt.get("trust_level") != "tool" or receipt.get("replayed", False) is not False
+        or "reverted_before_turn_id" in receipt
+    ):
+        return None
+    bounds = receipt.get("reclaim_bounds")
+    if not isinstance(bounds, dict):
+        return None
+    turn = bounds.get("before_turn_id")
+    if not isinstance(turn, str) or not turn or turn.strip() != turn or len(turn) > 256:
+        return None
+    occupied, window = bounds.get("context_tokens"), bounds.get("context_window")
+    if (type(occupied) is not int or type(window) is not int
+            or not 0 < occupied < 2**53 or not 0 < window < 2**53 or occupied / window < ratio):
+        return None
+    digest = receipt.get("receipt_sha256")
+    hashes = (digest, bounds.get("native_session_sha256"), bounds.get("native_input_sha256"))
+    return digest if all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes) else None
+
+
+def _verified_clock(row: dict[str, Any], target: int) -> bool:
+    """Keep the clock summary separate from the resumable slot's own schema."""
+    clock = row.get("active_clock")
+    if not isinstance(clock, dict) or clock.get("schema_version") != CLOCK_SUMMARY_SCHEMA:
+        return False
+    if (clock.get("source") != "execution_intervals" or clock.get("min_active_compute_seconds") != target
+            or clock.get("active_compute_verified") is not True or clock.get("active_budget_met") is not True
+            or clock.get("retry_splitting_verified") is not True or clock.get("open_span_active") is not False
+            or type(clock.get("unsplit_retry_count")) is not int or clock["unsplit_retry_count"] != 0):
+        return False
+    # The report and its clock must describe the same measured intervals.
+    for key in ("active_compute_seconds", "control_plane_seconds", "excluded_wait_seconds",
+                "excluded_pause_seconds", "excluded_retry_seconds", "excluded_judge_seconds",
+                "unsplit_retry_count", "retry_splitting_verified", "active_compute_verified", "active_budget_met"):
+        if key in row and (type(row[key]) is not type(clock.get(key)) or row[key] != clock[key]):
+            return False
+    excluded = [_observed_total([clock], key, seconds=True) for key in (
+        "excluded_wait_seconds", "excluded_pause_seconds", "excluded_retry_seconds", "excluded_judge_seconds",
+    )]
+    if None in excluded or "control_plane_seconds" not in row:
+        return False
+    control = _observed_total([clock], "control_plane_seconds", seconds=True)
+    if control is None:
+        return False
+    excluded_total = round(sum(v for v in excluded if v is not None), 6)
+    accounted = round(row["active_compute_seconds"] + control + excluded_total, 6)
+    return (accounted <= row["total_wall_seconds"] + 1e-6
+            and row.get("paused_quota_wait_seconds", excluded[0]) == excluded[0]
+            and clock.get("excluded_non_active_seconds") == excluded_total
+            and clock.get("total_accounted_seconds") == accounted)
+
+
+def _formal_exclusions(
+    plan: dict[str, Any], rows: list[dict[str, Any]], checkpoint: dict[str, Any],
+) -> list[str]:
+    """Study eligibility only. Independent scoring and cost verification still apply."""
+    policy = plan.get("slot_budget_policy", {})
+    target = policy.get("active_compute_seconds")
+    if type(target) is not int or target < FORMAL_SLOT_MIN_ACTIVE_SECONDS or policy.get("allow_short_slot_diagnostic"):
+        return ["diagnostic_budget"]
+    if (checkpoint.get("checkpoint_sha256") != plan["checkpoint_sha256"]
+            or not re.fullmatch("[0-9a-f]{64}", str(plan["checkpoint_sha256"]))):
+        return ["checkpoint_mismatch"]
+    if plan["plan_sha256"] != _plan_digest(plan):
+        return ["plan_mismatch"]
+    if policy != SlotBudgetPolicy(active_compute_seconds=target).to_dict():
+        return ["invalid_budget_policy"]
+    if any(type(row.get("slot_index")) is not int or row.get("restore_mode") != plan["restore_mode"] for row in rows):
+        return ["invalid_slot_identity"]
+    reasons: set[str] = set()
+    seen: set[str] = set()
+    for row in rows:
+        if any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) for k in ("peak_score", "final_score")):
+            reasons.add("invalid_score")
+        if (row.get("status") not in ("completed", "finished") or row.get("restored_score_verified") is not True
+                or any(row.get(key) != plan[key] for key in ("checkpoint_sha256", "plan_sha256"))
+                or row.get("driver_kind") != "local_subscription_driver"
+                or row.get("provider") not in AUTHORIZED_COMPUTE_BOUNDARY["allowed_providers"]
+                or any(not isinstance(row.get(k), str) or not row[k].strip() or row[k] != rows[0].get(k)
+                       for k in ("provider", "model", "effort", "driver_name"))):
+            reasons.add("unmatched_execution")
+        if not _verified_clock(row, target):
+            reasons.add("unverified_active_time")
+        # A cheap slot must not hide another slot exceeding a limit.
+        for part, total in (("control_plane_seconds", "active_compute_seconds"),
+                            ("control_plane_tool_steps", "total_tool_steps"),
+                            ("control_plane_token_steps", "cumulative_token_steps")):
+            ratio = _share(_observed_total([row], part, seconds=part.endswith("_seconds")),
+                           _observed_total([row], total, seconds=total.endswith("_seconds"), positive=True))
+            if ratio is None or ratio >= OVERHEAD_LIMIT:
+                reasons.add("unverified_slot_overhead")
+        receipts = row.get("fold_receipts")
+        arm = CANONICAL_ABLATION_ARMS[row["arm_id"]]
+        if arm.attribution_kind == "baseline":
+            if receipts != []:
+                reasons.add("unverified_baseline")
+        elif arm.fold_high_watermark_ratio is None or arm.attribution_kind != "single_factor":
+            reasons.add("unverified_treatment")
+        elif not isinstance(receipts, list) or not receipts:
+            reasons.add("missing_fold_receipt")
+        else:
+            for receipt in receipts:
+                digest = _fresh_fold_digest(receipt, arm.fold_high_watermark_ratio)
+                if not digest or digest in seen:
+                    reasons.add("invalid_or_reused_fold")
+                else:
+                    seen.add(digest)
+    return sorted(reasons)
+
+
 def summarize_ablation_results(
     *,
     plan: dict[str, Any],
@@ -733,6 +893,8 @@ def summarize_ablation_results(
             driver_kind="deterministic_smoke",
             driver_name=effective_driver_name,
         )
+    if evidence_tier == "long_horizon_real_subscription":
+        _check_checkpoint(checkpoint_info, score_direction)
     base_score = float(checkpoint_info["score"])
     dead_ends = set(checkpoint_info.get("dead_end_fingerprints", []))
 
@@ -795,7 +957,7 @@ def summarize_ablation_results(
         unmeasured_boundaries = [key for key, value in ratios.items() if value is None]
         if coverage_mode == "unmeasured":
             three_dim_status = "unmeasured"
-        elif any(value >= 0.05 for value in ratios.values() if value is not None):
+        elif any(value >= OVERHEAD_LIMIT for value in ratios.values() if value is not None):
             three_dim_status = "fail"
         elif not full:
             three_dim_status = "partial_wrapper_only"
@@ -806,7 +968,9 @@ def summarize_ablation_results(
 
         billing_values = {r.get("billing_usd", "unknown") for r in rows}
         billing_usd: Any = "unknown"
-        if all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in billing_values) and billing_values:
+        if evidence_tier == "deterministic_smoke" and all(
+            type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in billing_values
+        ) and billing_values:
             billing_usd = round(sum(float(r["billing_usd"]) for r in rows), 6)
 
         arm_summaries[arm_id] = {
@@ -830,7 +994,7 @@ def summarize_ablation_results(
             "paused_quota_wait_seconds": paused_sec,
             "quota_pause_count": _observed_total(rows, "quota_pause_count"),
             "control_plane_overhead_ratio": overhead_ratio,
-            "control_plane_under_5pct": overhead_ratio is not None and overhead_ratio < 0.05,
+            "control_plane_under_5pct": overhead_ratio is not None and overhead_ratio < OVERHEAD_LIMIT,
             "control_plane_coverage_mode": coverage_mode,
             "three_dim_overhead_status": three_dim_status,
             "three_dim_overhead_under_5pct": three_dim_status == "pass",
@@ -839,7 +1003,7 @@ def summarize_ablation_results(
                 "total_tool_steps": total_tool_steps,
                 "control_plane_tool_steps": cp_tool_steps,
                 "control_plane_tool_step_ratio": cp_tool_ratio,
-                "control_plane_tool_step_under_5pct": cp_tool_ratio < 0.05 if cp_tool_ratio is not None else None,
+                "control_plane_tool_step_under_5pct": cp_tool_ratio < OVERHEAD_LIMIT if cp_tool_ratio is not None else None,
                 "wasted_tool_steps": wasted_tool_steps,
                 "wasted_tool_step_rate": _share(wasted_tool_steps, total_tool_steps),
                 "tool_steps_per_score_gain": _share(total_tool_steps, total_positive_gain),
@@ -851,7 +1015,7 @@ def summarize_ablation_results(
                 "control_plane_context_tokens": _observed_total(rows, "control_plane_context_tokens"),
                 "control_plane_token_steps": cp_token_steps,
                 "control_plane_token_steps_share": cp_token_steps_share,
-                "control_plane_context_under_5pct": cp_token_steps_share < 0.05 if cp_token_steps_share is not None else None,
+                "control_plane_context_under_5pct": cp_token_steps_share < OVERHEAD_LIMIT if cp_token_steps_share is not None else None,
                 "oversized_tool_output_count": _observed_total(rows, "oversized_tool_output_count"),
                 "oversized_tool_output_tokens": oversized_tokens,
                 "oversized_tool_output_share": _share(oversized_tokens, _observed_total(rows, "total_tool_output_tokens")),
@@ -949,7 +1113,20 @@ def summarize_ablation_results(
     all_three_dim_verified = complete and all(
         item["three_dim_overhead_under_5pct"] for item in arm_summaries.values()
     )
+    exclusions: list[str] = []
+    if evidence_tier != "long_horizon_real_subscription":
+        exclusions.append("diagnostic_only")
+    elif not complete:
+        exclusions.append("incomplete_schedule")
+    else:
+        exclusions = _formal_exclusions(plan, slot_results, checkpoint_info)
+        if plan.get("score_direction", "higher_is_better") != score_direction:
+            exclusions.append("unbound_score_direction")
+        if not all_three_dim_verified:
+            exclusions.append("unverified_arm_overhead")
     return {
+        "all_pairs_formal_eligible": not exclusions,
+        "formal_exclusions": exclusions,
         "schema_version": CKPT_ABLATION_SUMMARY_SCHEMA,
         "evidence_tier": evidence_tier,
         "driver_kind": effective_driver_kind,
@@ -982,6 +1159,8 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
         f"- **Checkpoint SHA-256**: `{summary['checkpoint_sha256']}`",
         f"- **Checkpoint Score**: `{summary['checkpoint_score']}` (`{summary.get('score_direction', 'higher_is_better')}`)",
         f"- **Schedule complete**: `{summary.get('schedule_complete', False)}`",
+        f"- **Formal ABBA eligible**: `{summary.get('all_pairs_formal_eligible', False)}`",
+        f"- **Exclusions**: {', '.join(summary.get('formal_exclusions', [])) or 'none'}",
         f"- **Active Time Control-Plane < 5%**: `{summary['all_arms_control_plane_under_5pct']}`",
         f"- **Full 3D Control-Plane Overhead Verified (< 5% on Active Time + Tool-Steps + Token-Steps)**: `{summary.get('all_arms_three_dim_control_plane_verified', False)}`",
         "",
@@ -1179,6 +1358,12 @@ def run_ckpt_ablation(
         raise ValueError(f"Ablation output directory already exists: {output_dir}")
     if existing and (not plan_path.is_file() or plan_path.is_symlink()):
         raise ValueError("Cannot resume without the original ablation-plan.json")
+    environments = {}
+    if evidence_tier == "long_horizon_real_subscription":
+        _check_checkpoint(verified, score_direction)
+        if target is not None and target >= FORMAL_SLOT_MIN_ACTIVE_SECONDS:
+            for aid in {slot["arm_id"] for slot in plan["slots"]}:
+                environments[aid] = CANONICAL_ABLATION_ARMS[aid].worker_environment()
     if not existing:
         output_dir.mkdir(parents=True, mode=0o700)
 
@@ -1249,6 +1434,8 @@ def run_ckpt_ablation(
                 driver_slot = dict(slot, score_direction=score_direction)
                 if slot_budget is not None:
                     driver_slot["slot_budget_policy"] = slot_budget.to_dict()
+                if environments:
+                    driver_slot["worker_env"] = dict(environments[slot["arm_id"]])
                 run_result = driver(driver_slot, clone_info, verified)
                 if run_result.get("status") == "completed":
                     run_result = dict(run_result, status="finished")

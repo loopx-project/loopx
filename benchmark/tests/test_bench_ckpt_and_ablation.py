@@ -30,6 +30,7 @@ from benchmark.runtime.ckpt_ablation import (
     CKPT_ABLATION_SUMMARY_SCHEMA,
     ArmSwitchContract,
     FaultStopPolicy,
+    SlotBudgetPolicy,
     build_abba_schedule,
     deterministic_smoke_arm_driver,
     enforce_local_subscription_only,
@@ -458,9 +459,37 @@ def test_simulated_driver_cannot_emit_real_subscription_evidence_tier(tmp_path: 
             evidence_tier="long_horizon_real_subscription",
         )
 
+    for aid in ("arm3a_stride_only", "arm2a_session_retrieval_only", "arm2b_turn_memory_only"):
+        out = tmp_path / aid
+        with pytest.raises(ValueError, match="unwired_or_always_on_ablation_arm"):
+            run_ckpt_ablation(
+                checkpoint_root=ckpt_dir, expected_sha256=packed["checkpoint_sha256"], output_dir=out,
+                arm_ids=["arm0_baseline", aid], arm_driver=lambda *_: pytest.fail("unexpected driver"),
+                env={}, evidence_tier="long_horizon_real_subscription",
+                slot_budget=SlotBudgetPolicy(active_compute_seconds=28800),
+            )
+        assert not out.exists()
+
     # Positive control: an explicit non-smoke driver may emit long_horizon_real_subscription and is named in reports.
     def custom_local_subscription_driver(slot: dict, clone_info: dict, checkpoint_info: dict) -> dict:
-        assert slot["slot_budget_policy"]["active_compute_seconds"] == 7200
+        if slot["slot_budget_policy"]["active_compute_seconds"] == 28800:
+            from benchmark.runtime.codex import Execution
+            from benchmark.runtime.worker import turn_command
+            from benchmark.tests.test_turn_semantic_unit_fold_wiring import _base_turn_env
+
+            cmd = turn_command(
+                _base_turn_env(tmp_path) | slot["worker_env"],
+                Execution(mode="turn", validation_command=("python", "validator.py")), "wake-test",
+            )
+            cfg = json.loads(cmd[cmd.index("--semantic-unit-fold-json") + 1])
+            if slot["abba_position"].startswith("A"):
+                assert cfg == {"enabled": False}
+            else:
+                assert cfg["enabled"] is True and cfg["mode"] == "high_watermark"
+                assert cfg["high_watermark_ratio"] == 0.75
+        else:
+            assert slot["slot_budget_policy"]["active_compute_seconds"] == 7200
+            assert "worker_env" not in slot
         assert slot["score_direction"] == "higher_is_better"
         return {
             "status": "completed",
@@ -501,6 +530,14 @@ def test_simulated_driver_cannot_emit_real_subscription_evidence_tier(tmp_path: 
     assert real_summary["driver_name"] == "custom_local_subscription_driver"
     real_md = (real_out / "ablation-summary.md").read_text(encoding="utf-8")
     assert "`custom_local_subscription_driver` (`local_subscription_driver`)" in real_md
+
+    wall_only = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir, expected_sha256=packed["checkpoint_sha256"],
+        output_dir=tmp_path / "formal", arm_ids=two_arms, env={},
+        arm_driver=custom_local_subscription_driver, evidence_tier="long_horizon_real_subscription",
+        slot_budget=SlotBudgetPolicy(active_compute_seconds=28800),
+    )
+    assert not wall_only["all_pairs_formal_eligible"]
 
 
 def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
@@ -785,6 +822,8 @@ def test_ckpt_ablation_lossless_resume_min_active_hours_and_plan_guard(tmp_path:
     assert summary["resumed_slot_count"] == 2
     assert summary["min_active_hours_per_slot"] == 8.0
     assert summary["all_slots_active_target_met"] is True
+    assert not summary["all_pairs_formal_eligible"]
+    assert "unverified_active_time" in summary["formal_exclusions"]
     assert summary["schedule_complete"] and len(summary["abba_pairs"]) == 1
     invoked.clear()
     assert run_ckpt_ablation(**args)["resumed_slot_count"] == 4
