@@ -572,7 +572,7 @@ def resolve_validated_progress_continuation_step(
         final = receipts[expected_todo]
         if final.status == "stopped" or history.get("exhausted") is True:
             if on_stop is not None:
-                on_stop(final, history.get("incomplete_retry"))
+                on_stop(final, history.get("stop_window"))
             return None
         if history.get("exhausted") is not False:
             return None

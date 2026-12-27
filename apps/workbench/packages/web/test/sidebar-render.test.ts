@@ -394,7 +394,7 @@ test('Codex Goal subagent appears under its Sidebar Goal group and clears on ter
   const parent = { id: 'codex-sidebar-parent', title: 'Synthetic Codex Goal thread', agent: 'codex', agentSessionId: 'synthetic-codex-parent-001',
     cwd: '/synthetic/workspace', cwdReal: '/synthetic/workspace', status: 'idle', queued: [], createdAt: at, updatedAt: at,
     loopxInfo: { goalId, goalTitle: 'Synthetic Codex Goal', missing: false } } as unknown as Thread;
-  const entry = (state: 'running' | 'completed') => ({ id: 'host:synthetic-codex-child-001', goalId,
+  const entry = (state: 'running' | 'completed') => ({ id: 'host:synthetic-codex-child-001', goalId, parentThreadId: parent.id,
     agentId: 'call_synthetic_codex_child_001', displayName: 'Synthetic Worker', role: 'Synthetic Worker', hostSurface: null,
     source: 'host_subagent' as const, state, active: state === 'running', live: state === 'running', summary: null, updatedAt: at,
     conversationId: 'synthetic-codex-child-001', requestId: null, target: { kind: 'none' as const } });
@@ -403,28 +403,41 @@ test('Codex Goal subagent appears under its Sidebar Goal group and clears on ter
     hostSubagentsByGoal: new Map([[goalId, [entry('running')]]]),
     goals: [{ goalId, title: 'Synthetic Codex Goal', activationState: 'active', hostTurns: null }],
   };
+  const props = {
+    threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
+    coreDirectory, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+  };
   let renderer!: ReactTestRenderer;
   try {
-    const props = {
-      threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
-      coreDirectory, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
-    };
     await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, props)); });
     const group = renderer.root.findByProps({ 'data-loop-goal': goalId });
     assert.ok(group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).some(row => row.props['data-dispatch-source'] === 'host_subagent'));
     const hostRow = group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).find(row => row.props['data-dispatch-source'] === 'host_subagent')!;
     assert.equal(hostRow.findByProps({ className: 'wb-dispatch-source' }).children.join(''), '子 Agent');
     assert.equal(hostRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+    const running = entry('running');
+    const second = { ...running, id: 'host:second', agentId: 'call_second', conversationId: 'child_second' };
+    const siblings = { ...props, coreDirectory: { ...coreDirectory, hostSubagentsByGoal: new Map([[goalId, [running, second]]]) } };
+    await act(async () => renderer.update(createElement(Sidebar, siblings)));
+    const children = group.findByProps({ 'data-testid': 'sidebar-subagent-children' });
+    const toggle = children.findByProps({ 'aria-expanded': false });
+    assert.equal(children.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    assert.equal(toggle.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('loopx.dispatch.runningCount', 2));
+    await act(async () => toggle.props.onClick());
+    assert.equal(children.findAllByProps({ 'data-nested-subagent': 'true' }).length, 2);
+
     const historical = { ...parent, loopxInfo: { ...parent.loopxInfo!, missing: true, goalTitle: 'Earlier' } };
-    await act(async () => renderer.update(createElement(Sidebar, { ...props, threads: [historical] })));
+    await act(async () => renderer.update(createElement(Sidebar, { ...siblings, threads: [historical] })));
     const missing = renderer.root.findByProps({ 'data-loop-goal': goalId });
     assert.equal(missing.props['aria-label'], 'Earlier');
+    assert.equal(missing.findAllByProps({ 'data-testid': 'sidebar-subagent-children' }).length, 0);
     assert.equal(missing.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
     await act(async () => renderer.update(createElement(Sidebar, props)));
     const restored = renderer.root.findByProps({ 'data-loop-goal': goalId });
     assert.equal(restored.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 1);
     await act(async () => renderer.update(createElement(Sidebar, {
-      ...props, coreDirectory: { ...coreDirectory, hostSubagentsByGoal: new Map([[goalId, [entry('completed')]]]) },
+      ...props,
+      coreDirectory: { ...coreDirectory, hostSubagentsByGoal: new Map([[goalId, [entry('completed')]]]) },
     })));
     assert.equal(restored.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
   } finally {

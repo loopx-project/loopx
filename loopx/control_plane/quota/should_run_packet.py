@@ -1020,6 +1020,7 @@ def _resolve_quota_should_run_route(
                     external_evidence_observation=external_evidence_observation,
                 ),
                 monitor_debt_active=prepared.monitor_debt_arbitration.get("active") is True,
+                held_frontier_reviewed=prepared.held_frontier_reviewed and normal_delivery_allowed,
             )
         )
         had_frontier_before_alert = agent_scope_frontier is not None

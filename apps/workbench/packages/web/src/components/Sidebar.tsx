@@ -301,6 +301,26 @@ function GroupAdd({ label, onClick, goalId, reason }: { label: string; onClick: 
 /** The key that shows and hides the list, as Codex has it. */
 export const SIDEBAR_SHORTCUT = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⇧⌘S' : 'Ctrl+Shift+S';
 
+function NestedSubagents({ entries, selectedId, renderRow }: {
+  entries: DispatchedAgentEntry[];
+  selectedId?: string | null;
+  renderRow: (entry: DispatchedAgentEntry) => ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  if (entries.length < 2 || entries.some(e => e.state !== 'running' || e.id === selectedId)) {
+    return <>{entries.map(renderRow)}</>;
+  }
+  return <>
+    <button type="button" className="loop-goal-dispatch-row" aria-expanded={expanded}
+      onClick={() => setExpanded(open => !open)}>
+      <IconChevron size={12} open={expanded} />
+      <span className="wb-dispatch-name">{t('loopx.dispatch.host')}</span>
+      <span className="wb-dispatch-state">{t('loopx.dispatch.runningCount', entries.length)}</span>
+    </button>
+    {expanded && entries.map(renderRow)}
+  </>;
+}
+
 export function Sidebar({
   personalDirectory,
   storagePrefix = 'calli.sidebar',
@@ -1457,7 +1477,8 @@ export function Sidebar({
                       data-parent-original-session={row.sessionId}
                       data-parent-agent-id={row.agentId}
                       aria-label={`${formatManagedOriginalLabel(row, agents)} · ${t('loopx.dispatch.host')}`}>
-                      {nestedChildren.map(child => renderDispatchRow(child, true, row))}
+                      <NestedSubagents entries={nestedChildren} selectedId={directory?.selectedSubagentId}
+                        renderRow={child => renderDispatchRow(child, true, row)} />
                     </div>
                   )}
                 </Fragment>;
@@ -1472,7 +1493,8 @@ export function Sidebar({
                         data-testid="sidebar-subagent-children"
                         data-parent-thread-id={item.thread.id}
                         aria-label={`${item.thread.title || item.thread.id} · ${t('loopx.dispatch.host')}`}>
-                        {nestedChildren.map(child => renderDispatchRow(child, true))}
+                        <NestedSubagents entries={nestedChildren} selectedId={directory?.selectedSubagentId}
+                          renderRow={child => renderDispatchRow(child, true)} />
                       </div>
                     )}
                   </Fragment>;

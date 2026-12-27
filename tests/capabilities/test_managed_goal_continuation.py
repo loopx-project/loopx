@@ -501,6 +501,9 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
         def load_session(self, _sid):
             return {"continue_goal": True}
 
+        def previous_reply_turn(self, _sid):
+            return None
+
         def turn_for_client(self, _sid, client_id, *, observe_client=None):
             return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
 
@@ -1416,7 +1419,7 @@ def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeyp
         op = continuation._next_advancement(
             store, actor, base=base, todo_ids=set(ids), max_turns=limit,
             decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append,
-            on_wait=lambda read_only, deadline: observed.append((read_only, deadline)),
+            on_wait=lambda read_only, window: observed.append((read_only, window)),
         )
         assert requests == ["progress_history"]
         return op, observed
@@ -2234,7 +2237,8 @@ def test_check_continuation_marks_ready_deferred_successor_eligible_without_muta
     assert all(argv[:2] == ["quota", "should-run"] for argv in commands)
 
 
-def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch):
+@pytest.mark.parametrize("stop", [None, "before_update", "after_update"])
+def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch, stop):
     reopened_todo = {
         "todo_id": "todo_sched_001",
         "role": "agent",
@@ -2278,9 +2282,18 @@ def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_norma
         "session_id": "sess_deferred",
     }
 
-    accepted = continuation.advance_idle_session(service, actor)
-    assert accepted == {"turn_id": "turn_reopened"}
+    def cancelled():
+        return stop == "before_update" or (stop == "after_update" and guard_state["reopened"])
+
+    accepted = continuation.advance_idle_session(service, actor, cancelled=cancelled)
     update_calls = [argv for argv in calls if argv[:2] == ["todo", "update"]]
+    if stop:
+        assert accepted is None
+        service.submit.assert_not_called()
+        assert len(update_calls) == int(stop == "after_update")
+        assert sum(argv[:2] == ["quota", "should-run"] for argv in calls) == 1
+        return
+    assert accepted == {"turn_id": "turn_reopened"}
     assert update_calls == [[
         "todo", "update",
         "--goal-id", "example",

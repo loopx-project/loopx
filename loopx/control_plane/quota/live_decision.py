@@ -67,8 +67,7 @@ from .live_decision_turn_reads import (
     _fresh_operator_inbox_read_required as _fresh_operator_inbox_read_required,
     _fresh_read_covers_all_pending_material as _fresh_read_covers_all_pending_material,
     _fresh_read_covers_pending_count,
-    held_frontier_bypass_request,
-    manager_planning_request,
+    review_requests,
     _turn_start_required_reads,
     merge_turn_start_required_reads,
     read_live_quota_snapshot as read_live_quota_snapshot,
@@ -407,12 +406,9 @@ def build_live_quota_should_run_decision(
         )
     )
     unbound_turn = not (receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id)
-    planning_request = manager_planning_request(
-        turn_start_hook_dispatch, agent_id, root=runtime_root, goal_id=goal_id,
-        unbound=unbound_turn,
-    )
-    if planning_request:
-        decision_status_payload["delegation_planning_request"] = planning_request
+    decision_status_payload.update(review_requests(
+        turn_start_hook_dispatch, agent_id, root=runtime_root, goal_id=goal_id, unbound=unbound_turn,
+    ))
     from ..turn_driver.session_recovery import pending_executor_handoff_replan_request
 
     handoff_request = pending_executor_handoff_replan_request(
@@ -420,11 +416,6 @@ def build_live_quota_should_run_decision(
     )
     if handoff_request:
         decision_status_payload["executor_handoff_replan_request"] = handoff_request
-    bypass_request = held_frontier_bypass_request(
-        runtime_root, goal_id=goal_id, agent_id=agent_id, unbound=unbound_turn,
-    )
-    if bypass_request:
-        decision_status_payload["held_frontier_bypass_request"] = bypass_request
     app_scheduler_state: dict[str, object] | None = None
 
     def observe_app_scheduler_state(readback: Mapping[str, object]) -> None:
