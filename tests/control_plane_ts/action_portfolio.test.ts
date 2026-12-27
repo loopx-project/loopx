@@ -131,15 +131,38 @@ test("automatic choices fill three slots from runnable work without relaxing bin
     const available = rows.filter((_, i) => mask & (1 << i)).map(row => row.todo_id);
     const packet = projectQuotaActionPortfolio({
       ...request, automatic_todo_ids: [blocked.todo_id, "todo_unknown001", ...available].reverse(),
+      acceptance_gaps: [{kind: "vision_acceptance_gap", acceptance_summary: "Verify all segments."}],
     })!;
     const portfolio = packet.action_portfolio as Record<string, unknown>;
     const policy = portfolio.selection_policy as Record<string, unknown>;
     const offers = portfolio.suggested_actions as {todo_id: string}[];
     assert.deepEqual(offers.map(item => item.todo_id), available.slice(0, 3));
+    const horizon = packet.planning_horizon as Record<string, unknown>;
+    const items = horizon.work_items as {todo_id: string; planning_state: string}[];
+    if (available.includes(rows[0].todo_id)) {
+      assert.equal(horizon.selected_todo_id, rows[0].todo_id);
+    } else {
+      assert.equal(policy.recommendation_role, "none");
+      assert.ok(offers.every(item => !("selection_role" in item)));
+      assert.ok(!("primary" in portfolio) && !("selected_todo_id" in horizon));
+      assert.ok(!items.some(item => item.planning_state === "selected"));
+      assert.deepEqual(items.slice(0, available.length).map(item => item.todo_id), available);
+    }
     assert.equal(policy.requires_explicit_turn_binding, true);
     assert.equal(policy.direct_delivery_before_selection, false);
     assert.deepEqual(packet.agent_todo_planning_inventory, inventory);
   }
+});
+
+test("a session with no matching work cannot inherit the only runnable task", () => {
+  const primary = candidate("todo_hidden001", "Verify a separate change.", "P1");
+  const packet = projectQuotaActionPortfolio(planningPacketRequest(primary, [], [], {
+    automatic_todo_ids: ["todo_other001"],
+  }))!;
+  const portfolio = packet.action_portfolio as Record<string, unknown>;
+  assert.deepEqual(portfolio.suggested_actions, []);
+  assert.ok(!("primary" in portfolio));
+  assert.equal((portfolio.selection_policy as Record<string, unknown>).direct_delivery_before_selection, false);
 });
 
 test("planning packet gates optional lenses without leaking its inventory", () => {

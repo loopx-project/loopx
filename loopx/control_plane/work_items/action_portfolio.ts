@@ -127,16 +127,6 @@ function suggestedActionProjection(candidate: ActionCandidate): JsonObject {
   return projected;
 }
 
-function allowedActionProjection(
-  candidate: ActionCandidate,
-  selectionRole: "recommended" | "alternative",
-): JsonObject {
-  return {
-    ...suggestedActionProjection(candidate),
-    selection_role: selectionRole,
-  };
-}
-
 function unavailableProjection(candidate: ActionCandidate): JsonObject {
   const projected: JsonObject = {
     todo_id: candidate.todo_id,
@@ -257,21 +247,24 @@ function projectQuotaActionPortfolioV1(
 
   // Count distinct runnable identities before session filtering. Hiding an
   // alternative cannot turn an explicit choice into a direct delivery.
-  const requiresExplicitTurnBinding = requirePlanningChoice ||
+  const requiresExplicitTurnBinding = !showPrimary || requirePlanningChoice ||
     primary.claim_required_before_work === true || seen.size > 1;
   if (!requiresExplicitTurnBinding && unavailableHigherPriority.length === 0) {
     return null;
   }
+  // A retained global anchor cannot be the default for this session. Use
+  // the same unbound choice projection for the portfolio and its horizon.
+  const recommend = showPrimary && !progress;
   const suggestions = showPrimary ? [primary, ...alternatives] : alternatives;
   return {
     schema_version: ACTION_PORTFOLIO_SCHEMA_VERSION,
-    ...(progress ? {} : {primary: primaryProjection(primary)}),
+    ...(recommend ? {primary: primaryProjection(primary)} : {}),
     selection_policy: {
       decision_owner: "agent",
       mode: requiresExplicitTurnBinding
         ? "explicit_turn_binding"
         : "recommended_only",
-      recommendation_role: progress ? "none" : requiresExplicitTurnBinding
+      recommendation_role: !recommend ? "none" : requiresExplicitTurnBinding
         ? "default_not_binding"
         : "only_runnable_action",
       requires_explicit_turn_binding: requiresExplicitTurnBinding,
@@ -285,9 +278,10 @@ function projectQuotaActionPortfolioV1(
         ...suggestedActionProjection(candidate),
         recent_progress_turns: progress.filter(id => id === candidate.todo_id).length,
       }))
-      : suggestions.map(candidate =>
-        allowedActionProjection(candidate, candidate === primary ? "recommended" : "alternative")
-      ),
+      : suggestions.map(candidate => ({
+        ...suggestedActionProjection(candidate),
+        ...(showPrimary ? {selection_role: candidate === primary ? "recommended" : "alternative"} : {}),
+      })),
     unavailable_higher_priority: unavailableHigherPriority.map(
       unavailableProjection,
     ),
