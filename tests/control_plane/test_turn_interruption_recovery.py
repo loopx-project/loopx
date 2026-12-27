@@ -20,8 +20,6 @@ import time
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
 )
@@ -43,6 +41,8 @@ from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 ROOT = Path(__file__).resolve().parents[2]
 # At each physical cut: writeback runs, debit runs, writeback receipts, debit receipts.

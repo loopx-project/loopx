@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from canonical_authority_fixture import initialize_canonical_authority
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.quota.blocked_transition_notice import collect_blocked_transition_notices
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

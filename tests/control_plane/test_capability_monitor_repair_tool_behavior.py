@@ -143,7 +143,7 @@ def test_real_quota_capability_repair_executes_before_monitor_fallback(
         "capability_gate"
     ]["repair_missing"]
     from loopx.control_plane.todos.todo_semantics import (
-        todo_summary_monitor_schedule_gap_items,
+        read_todo_summary,
     )
 
     summary = quota_result["agent_todo_summary"]
@@ -153,7 +153,7 @@ def test_real_quota_capability_repair_executes_before_monitor_fallback(
             summary["monitor_schedule_gap_items_ref"]
             == "$.agent_todo_summary.monitor_open_items"
         )
-        gap_items = todo_summary_monitor_schedule_gap_items(summary)
+        gap_items = read_todo_summary(summary).gaps
     assert gap_items[0]["todo_id"] == CAPABILITY_REPAIR_MONITOR_TODO_ID
 
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, symlink, writeFile, mkdir } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -22,6 +22,7 @@ import {
   sessionPath,
   turnPath,
   withChatLocks,
+  withQueueAdmission,
 } from "../../loopx/control_plane/chat/chat_store_io.ts";
 import { transactChatStore } from "../../loopx/control_plane/chat/chat_store_handler.ts";
 import {
@@ -759,6 +760,210 @@ test("review regressions: tokens on spread/read, validate_session snapshot, corr
         }),
       /immutable queued-Turn observation/,
     );
+  });
+});
+
+test("concurrent queue writers share only the upgrade fence through the last exit", { timeout: 15000 }, async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root, "left");
+    await seedSession(root, "right");
+    const paths = chatStorePaths(root);
+    let entered!: () => void;
+    let leave!: () => void;
+    const inside = new Promise<void>(resolve => { entered = resolve; });
+    const exit = new Promise<void>(resolve => { leave = resolve; });
+    const left = withQueueAdmission(paths, "left", async () => {
+      entered();
+      await exit;
+      return "saved";
+    });
+    const right = withQueueAdmission(paths, "right", async () => {
+      await inside;
+      throw new Error("right rejected");
+    });
+    try {
+      await assert.rejects(right, /right rejected/);
+      // Despite the other writer's failure, both exclusion boundaries are live.
+      for (const path of [paths.runtimeActivationPath, sessionPath(paths, "left")]) {
+        await assert.rejects(acquireFileMutationLock(path, process.pid, 0), { code: "mutation_lock_timeout" });
+      }
+    } finally {
+      leave();
+      assert.equal(await left, "saved");
+    }
+    const upgrade = await acquireFileMutationLock(paths.runtimeActivationPath, process.pid, 0);
+    await releaseFileMutationLock(upgrade.targetPath, upgrade.token);
+  });
+});
+
+test("a later session can finish during a long scan without letting upgrades in", async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root, "slow");
+    await seedSession(root, "short");
+    const paths = chatStorePaths(root);
+    let entered!: () => void;
+    let release!: () => void;
+    const inside = new Promise<void>(resolve => { entered = resolve; });
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const slow = withQueueAdmission(paths, "slow", async () => {
+      entered();
+      await pause;
+    });
+    await inside;
+    const short = withQueueAdmission(paths, "short", async () => "saved");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const stalled = new Promise(resolve => { timer = setTimeout(resolve, 5000, "stalled"); });
+      assert.equal(await Promise.race([short, stalled]), "saved");
+      await assert.rejects(acquireFileMutationLock(paths.runtimeActivationPath, process.pid, 0),
+        { code: "mutation_lock_timeout" });
+    } finally {
+      clearTimeout(timer);
+      release();
+      await Promise.all([slow, short]);
+    }
+  });
+});
+
+test("failed admission preflight never runs a writer or poisons a retry", { skip: process.platform === "win32" }, async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root);
+    const paths = chatStorePaths(root);
+    let calls = 0;
+    const write = () => withQueueAdmission(paths, "sess-1", async () => ++calls);
+    await symlink(sessionPath(paths, "sess-1"), paths.runtimeActivationPath);
+    const denied = await Promise.allSettled([write(), write()]);
+    assert.deepEqual(denied.map(r => r.status), ["rejected", "rejected"]);
+    assert.equal(calls, 0);
+    await rm(paths.runtimeActivationPath);
+    assert.equal(await write(), 1);
+  });
+});
+
+test("simultaneous submissions retain per-session replay identity and capacity", async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root);
+    const send = (id: string) => transactChatStore({ runtime_root: root, session_id: "sess-1",
+      op: "queue.create", client_turn_id: id, origin: "web", message: "first", max_pending: 1 });
+    const pair = await Promise.all([send("same"), send("same")]);
+    assert.equal(pair.filter(r => r.created).length, 1);
+    assert.deepEqual(pair[0].turn, pair[1].turn);
+    await assert.rejects(send("other"), /session_queue_full/);
+  });
+});
+
+test("terminal observations cannot hide a replay, replacement, unreadable file or capacity", async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root);
+    const paths = chatStorePaths(root);
+    const input = { op: "queue.create", runtime_root: root, session_id: "sess-1",
+      client_turn_id: "first", origin: "web", message: "original", max_pending: 1 };
+    const queued = (await transactChatStore(input)).turn as JsonObject;
+    const path = turnPath(paths, input.session_id, String(queued.turn_id));
+    const done = { ...queued, status: "completed", response: { text: "finished" } };
+    await writeFile(path, JSON.stringify(done));
+    const list = () => transactChatStore({ ...input, op: "queue.list", strict: true });
+    const next = { ...input, client_turn_id: "next" };
+    assert.deepEqual((await list()).turns, []);
+    assert.deepEqual((await list()).turns, []);
+    const replay = await transactChatStore(input);
+    assert.equal(replay.created, false);
+    assert.deepEqual(replay.turn, done);
+    await assert.rejects(transactChatStore({ ...input, message: "changed" }), /different request/);
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      await chmod(path, 0);
+      try {
+        await assert.rejects(transactChatStore(next), { code: "chat_turn_acceptance_read_error" });
+      } finally {
+        await chmod(path, 0o600);
+      }
+    }
+    assert.deepEqual((await list()).turns, []);
+    await writeFile(path + ".new", JSON.stringify({ ...done, session_id: "sess-2" }));
+    await rename(path + ".new", path);
+    await assert.rejects(list(), { code: "chat_os_error" });
+    await assert.rejects(transactChatStore(next), { code: "chat_turn_acceptance_read_error" });
+    await writeFile(path, JSON.stringify(done));
+    assert.deepEqual((await list()).turns, []);
+    await writeFile(path, JSON.stringify(queued));
+    assert.deepEqual((await list()).turns, [queued]);
+    await assert.rejects(transactChatStore(next), /session_queue_full/);
+  });
+});
+
+test("unavailable Turn inventory never grants an empty queue or creates a duplicate", async () => {
+  await withTempRuntime(async (root) => {
+    const paths = chatStorePaths(root);
+    await seedSession(root);
+    const request = { runtime_root: root, session_id: "sess-1", client_turn_id: "original",
+      origin: "web", message: "correct the plan", max_pending: 1 };
+    const enqueue = { ...request, op: "queue.create" };
+    const original = await transactChatStore(enqueue);
+    const dir = join(paths.sessionsRoot, "sess-1", "turns");
+    const before = await readdir(dir);
+    const session = JSON.parse(await readFile(sessionPath(paths, request.session_id), "utf8"));
+    const check = async () => {
+      for (const op of ["queue.list", "session.prepared_turn_request"]) {
+        await assert.rejects(transactChatStore({ ...request, op }), { code: "chat_os_error" });
+      }
+      await assert.rejects(transactChatStore({ ...request, op: "queue.list", strict: true }),
+        { code: "chat_os_error" });
+      await assert.rejects(transactChatStore(enqueue), { code: "chat_turn_acceptance_read_error" });
+      await assert.rejects(transactChatStore({ ...request, op: "session.accept_managed_turn",
+        client_turn_id: "next", expected_updated_at: session.updated_at }),
+        { code: "chat_turn_acceptance_read_error" });
+    };
+    await rename(dir, dir + ".saved");
+    await writeFile(dir, "not a directory");
+    await check();
+    await rm(dir);
+    await rename(dir + ".saved", dir);
+
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      // Listing is denied while named writes are possible.
+      await chmod(dir, 0o300);
+      try {
+        await check();
+      } finally {
+        await chmod(dir, 0o700);
+      }
+      const path = turnPath(paths, request.session_id, String((original.turn as JsonObject).turn_id));
+      await chmod(path, 0);
+      try {
+        await check();
+      } finally {
+        await chmod(path, 0o600);
+      }
+    }
+    assert.deepEqual(await readdir(dir), before);
+    const replay = await transactChatStore(enqueue);
+    assert.equal(replay.created, false);
+    assert.deepEqual(replay.turn, original.turn);
+  });
+});
+
+test("queue replay stops at a verified match but a fresh request must verify later rows", async () => {
+  await withTempRuntime(async (root) => {
+    const paths = chatStorePaths(root);
+    await seedSession(root);
+    const request = { op: "queue.create", runtime_root: root, session_id: "sess-1",
+      client_turn_id: "original", origin: "web", message: "first", max_pending: 5 };
+    const turns = [];
+    for (const client_turn_id of ["a", "b"]) {
+      const result = await transactChatStore({ ...request, client_turn_id });
+      turns.push(result.turn as JsonObject);
+    }
+    const dir = join(paths.sessionsRoot, "sess-1", "turns");
+    const files = (await readdir(dir)).filter(name => name.endsWith(".json") && !name.endsWith(".events.json"));
+    assert.equal(files.length, 2);
+    const first = turns.find(turn => files[0] === turn.turn_id + ".json")!;
+    await writeFile(join(dir, files[1]), "{");
+    const replay = await transactChatStore({ ...request, client_turn_id: first.client_turn_id });
+    assert.equal(replay.created, false);
+    assert.deepEqual(replay.turn, first);
+    await assert.rejects(transactChatStore(request), { code: "chat_turn_acceptance_read_error" });
+    const queue = await transactChatStore({ ...request, op: "queue.list" });
+    assert.deepEqual(queue.turns, [first]);
   });
 });
 
