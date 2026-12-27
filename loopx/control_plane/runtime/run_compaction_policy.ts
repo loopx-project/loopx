@@ -401,9 +401,9 @@ export function evaluateRunCompactionPolicy(params: JsonObject): JsonObject {
       result = projectRunFields(params.run, params);
       break;
     case "compact_run_batch": {
-      if (!Array.isArray(params.runs) || !params.runs.length || params.runs.length > 32 ||
+      if (!Array.isArray(params.runs) || !params.runs.length || params.runs.length > 8 ||
           !Array.isArray(params.lifecycle_priority) || params.include_fields !== undefined) {
-        throw new EffectRuntimeRequestError("Run batch requires 1–32 runs and a lifecycle priority");
+        throw new EffectRuntimeRequestError("Run batch requires 1–8 runs and a lifecycle priority");
       }
       result = {items: params.runs.map(run => projectRunFields(run, params))};
       break;

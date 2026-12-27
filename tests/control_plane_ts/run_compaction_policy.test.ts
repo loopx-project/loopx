@@ -274,7 +274,7 @@ test("run batches use complete scalar semantics in input order and reject invali
     items: runs.map(run => evaluateRunCompactionPolicy({...base, operation: "compact_run_fields", run}).result),
   });
   for (const invalid of [
-    {...request, runs: []}, {...request, runs: Array(33).fill(reward)},
+    {...request, runs: []}, {...request, runs: Array(9).fill(reward)},
     {...request, runs: [reward, null]}, {...request, include_fields: []},
     {...request, lifecycle_priority: null}, {...request, lifecycle_priority: [1]},
   ]) {

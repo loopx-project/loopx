@@ -245,13 +245,13 @@ def test_bounded_history_batches_preserve_order_sparse_runs_and_recorded_nulls(m
 
     context = status.build_status_runtime_summary_context()
     rows: list[dict[str, Any]] = [
-        {"run_id": str(i), "human_reward": {"decision": "approve"}} for i in range(33)
+        {"run_id": str(i), "human_reward": {"decision": "approve"}} for i in range(9)
     ]
     rows.insert(1, {"run_id": "local", "classification": "ok"})
     rows.extend([
         rows[0],
         {"classification": "quota_monitor_poll", "lifecycle_flags": None, "lifecycle_phase": None},
-        {"run_id": "large", "human_reward": {}, "detail": "例" * 180000},
+        {"run_id": "large", "human_reward": {}, "detail": "例" * 22000},
         rows[0], rows[1], rows[0],
     ])
     expected = [status.compact_run(row) for row in rows]
@@ -273,12 +273,12 @@ def test_bounded_history_batches_preserve_order_sparse_runs_and_recorded_nulls(m
         quota_status=lambda _: {},
         recent_run_limit=len(rows),
     )
-    assert calls == [2, 32, 3, 1, 2]
+    assert calls == [2, 8, 3, 1, 2]
     assert result["goals"][0]["latest_runs"] == expected[:2]
     assert result["goals"][0]["latest_status_run"] == expected[2]
     assert result["recent_runs"] == expected
-    assert result["recent_runs"][35]["lifecycle_flags"] is None
-    assert result["recent_runs"][0]["lifecycle_flags"] is not result["recent_runs"][34]["lifecycle_flags"]
+    assert result["recent_runs"][11]["lifecycle_flags"] is None
+    assert result["recent_runs"][0]["lifecycle_flags"] is not result["recent_runs"][10]["lifecycle_flags"]
 
 
 def test_invalid_run_batch_never_returns_a_partial_projection(monkeypatch: Any) -> None:

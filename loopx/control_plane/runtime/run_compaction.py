@@ -163,8 +163,8 @@ def _needs_projection(run: dict[str, Any]) -> bool:
     )
 
 
-_MAX_BATCH_ROWS = 32
-_MAX_BATCH_BYTES = 512 * 1024
+_MAX_BATCH_ROWS = 8
+_MAX_BATCH_BYTES = 64 * 1024
 
 
 def project_run_fields(
