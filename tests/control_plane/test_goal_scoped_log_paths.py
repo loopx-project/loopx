@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from loopx.control_plane.agents.supervisor_events import (
-    build_supervisor_proposal_event,
+    record_supervisor_proposal,
     supervisor_event_log_path,
 )
 from loopx.rollout_event_log import build_rollout_event, rollout_event_log_path
@@ -49,9 +49,10 @@ def test_rollout_event_builder_rejects_unsafe_goal_id() -> None:
         build_rollout_event(goal_id="../escape", event_kind="validation")
 
 
-def test_supervisor_event_builder_rejects_unsafe_goal_id() -> None:
+def test_supervisor_event_builder_rejects_unsafe_goal_id(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="single path segment"):
-        build_supervisor_proposal_event(
+        record_supervisor_proposal(
+            log_path=tmp_path / "events.jsonl", execute=True,
             goal_id="../escape",
             supervisor={"agent_id": "supervisor", "supervised_agents": []},
             decision={
