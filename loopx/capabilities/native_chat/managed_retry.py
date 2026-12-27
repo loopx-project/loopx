@@ -541,6 +541,23 @@ def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], turns:
     return result.get("unstarted") is True
 
 
+def _interruption_trace(prior: Mapping[str, Any], events: list[Any]) -> bool:
+    # Only a contiguous trace through terminalization can attest that Stop
+    # was absent. Match the native start to the durable Chat binding as well.
+    if (not events or events[0].get("kind") != "turn.queued" or not _intact_opening(events)
+            or events[-1].get("kind") != "turn." + str(prior.get("status"))):
+        return False
+    terminal = events[-1].get("payload")
+    if not isinstance(terminal, Mapping) or ("error_code" in terminal and terminal["error_code"] != prior.get("error_code")):
+        return False
+    upstream = prior.get("upstream_turn_id")
+    starts = [row.get("payload") for row in events if row.get("kind") == "turn.started"]
+    if upstream is None:
+        return not starts
+    return (isinstance(upstream, str) and bool(upstream) and len(starts) == 1
+            and isinstance(starts[0], Mapping) and starts[0].get("upstream_turn_id") == upstream)
+
+
 def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
     return (prior.get("response") is None and "execution_dispatch" not in prior
             and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
@@ -810,7 +827,7 @@ def quota_recovery_probe(
             events = service.store.recovery_events(
                 sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
             )
-            if not events or events[0].get("kind") != "turn.queued":
+            if not _interruption_trace(prior, events):
                 return None
             found_key = find_loopx_turn_key_by_instance(
                 root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_instance_id=request["turn_instance_id"],
@@ -846,6 +863,9 @@ def quota_recovery_probe(
                 projected["quota_reset_seconds"] = reset
         observed = _retry_observation(prior, None if (pre_dispatch or restart_probe) else projected)
         if restart_probe:
+            prepared = prior.get("native_context_preparation")
+            if isinstance(prepared, Mapping) and prepared.get("planned_method") == "thread/resume":
+                observed["source_thread_id"] = prepared.get("source_thread_id")
             observed["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
         selection_facts = (
             {"selection_event": projected, "selection_quota_exhausted": True}
