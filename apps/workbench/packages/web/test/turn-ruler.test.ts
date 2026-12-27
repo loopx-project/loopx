@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import * as React from 'react';
 import { createElement, type RefObject } from 'react';
 import TestRenderer, { act, type ReactTestRenderer } from 'react-test-renderer';
-import { TurnRuler, normalizeTurnIds } from '../src/components/TurnRuler.js';
+import { MobileTurnPicker, TurnRuler, normalizeTurnIds } from '../src/components/TurnRuler.js';
 import type { TurnPreview } from '../src/timeline.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -91,6 +91,26 @@ test('normalizeTurnIds strips empty/non-string entries and deduplicates in order
     normalizeTurnIds(['t1', '', null, 't2', 't1', undefined, 42, '0', 't3', 't2', '']),
     ['t1', 't2', '0', 't3'],
   );
+});
+
+test('mobile turn picker stays out of short conversations and jumps by indexed id', async () => {
+  const jumps: string[] = [];
+  const picker = (turnIds: string[]) => createElement(MobileTurnPicker, { turnIds, onJump: id => jumps.push(id) });
+  let renderer!: ReactTestRenderer;
+  await act(async () => { renderer = TestRenderer.create(picker(['first', 'next'])); });
+  try {
+    assert.equal(renderer.toJSON(), null);
+    await act(async () => { renderer.update(picker(['first', 'middle', 'last'])); });
+    const select = renderer.root.findByType('select');
+    assert.deepEqual(select.findAllByType('option').map(option => option.props.value), ['', 'first', 'middle', 'last']);
+    assert.deepEqual(jumps, []);
+    select.props.onChange({ currentTarget: { value: 'middle' } });
+    assert.deepEqual(jumps, ['middle']);
+    await act(async () => { renderer.update(picker([])); });
+    assert.equal(renderer.toJSON(), null);
+  } finally {
+    await act(async () => { renderer.unmount(); });
+  }
 });
 
 test('TurnRuler caps ticks at MAX_VISIBLE, keeps uniform 10px spacing, deduplicates dirty ids, and renders at most one active tick', async () => {

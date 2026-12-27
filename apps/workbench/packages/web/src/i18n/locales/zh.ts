@@ -1317,6 +1317,8 @@ export const zh = {
   'ruler.unloaded': '尚未加载，点击查看',
 
   // Turn ruler
+  'ruler.choose': '跳转到对话轮次',
+  'ruler.count': (n: number) => `${n} 轮`,
   'ruler.jump': (n: number) => `跳到第 ${n} 轮`,
   'ruler.position': (n: number, total: number) => `第 ${n} 轮，共 ${total} 轮`,
   'ruler.image': '（图片）',

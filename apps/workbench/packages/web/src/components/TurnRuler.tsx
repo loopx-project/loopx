@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import type { TurnPreview } from '../timeline';
 import { t } from '../i18n';
+import { useMinWidth } from '../hooks';
 
 interface Props {
   threadId?: string;
@@ -14,6 +15,20 @@ interface Props {
 
 /** Fewer turns than this and the ruler is not worth its space. */
 const MIN_TURNS = 3;
+
+/** Narrow screens lack a gutter. Use the same full index without fetching turn bodies. */
+export function MobileTurnPicker({ turnIds, onJump }: Pick<Props, 'turnIds' | 'onJump'>) {
+  const wide = useMinWidth(901);
+  if (wide || turnIds.length < MIN_TURNS) return null;
+  return (
+    <select className="turn-picker" aria-label={t('ruler.choose')} value=""
+      onChange={event => onJump(event.currentTarget.value)}>
+      <option value="" disabled>{t('ruler.count', turnIds.length)}</option>
+      {turnIds.map((id, index) => <option key={id} value={id}>{t('ruler.jump', index + 1)}</option>)}
+    </select>
+  );
+}
+
 /** Ticks sit at one even pitch, and the ruler never grows past MAX_VISIBLE of them, like Codex:
  *  a long thread shows a window of its turns, which follows the reading and can be scrolled. */
 const PITCH = 10;
