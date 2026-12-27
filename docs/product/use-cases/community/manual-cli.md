@@ -69,8 +69,22 @@ With this isolated runtime's defaults, LoopX creates one local SQLite authority
 database for the Goal. The registry and the example note are separate files.
 See [SQLite storage and compatibility](faq.md#where-does-the-state-live).
 
-To check the permission boundary, try the completion step **before the
-valid completion** with the same Todo and Agent, but omit
-`--claim-operation-id "$claim"`. The command must reject the request and
-the Todo must remain open. Restore the original claim argument and complete
-the exercise.
+## Optional exercise: check the missing claim reference
+
+Run the full block again, inserting this snippet after the successful
+`grep` and before the original `todo complete`. Keep that completion command.
+The `if` handles the expected failure so `set -e` won't exit early. Check the
+rejection reason and the `open` Todo before completing it with the original
+claim reference.
+
+```sh
+  if rejected=$(quickstart_loopx todo complete --goal-id quickstart --todo-id "$todo" \
+    --agent-id local-reviewer \
+    --evidence "NOTES.md:1 contains the Summary heading (checked locally)." --execute); then
+    echo 'Unexpected success without a claim reference' >&2
+    exit 1
+  fi
+  printf '%s\n' "$rejected" | jq -e '.error_code == "lease_fence_required"'
+  quickstart_loopx todo list --goal-id quickstart --todo-id "$todo" |
+    jq -e '.todo.status == "open"'
+```

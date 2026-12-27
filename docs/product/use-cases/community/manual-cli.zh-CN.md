@@ -63,6 +63,21 @@ LTS）和 `jq`。尚未安装 `loopx` 时，先看[安装指南](../../../guides
 及其证据，并确认租约已经结束。示例按独立运行目录的默认设置为 Goal 创建一个
 本地 SQLite 权威数据库。项目注册表和发布说明另存。详见 [SQLite 存储与兼容性](faq.zh-CN.md)。
 
-要检查权限边界，可在**带凭证的完成命令执行之前**，用同一个 Todo 和 Agent
-试一次不带 `--claim-operation-id "$claim"` 的完成命令。操作应被拒绝，Todo
-仍为 open。加回原领取凭证再完成练习。
+## 可选练习：确认缺少领取凭据的请求会被拒绝
+
+重新运行上面的完整代码块，在 `grep` 成功后、原来的 `todo complete` 之前
+插入下面这段。保留原完成命令。这里用 `if` 接住预期的失败，避免
+`set -e` 提前退出。前两项检查应确认拒绝原因和任务仍为 `open`，
+随后原命令带上领取凭据完成任务。
+
+```sh
+  if rejected=$(quickstart_loopx todo complete --goal-id quickstart --todo-id "$todo" \
+    --agent-id local-reviewer \
+    --evidence "NOTES.md:1 contains the Summary heading (checked locally)." --execute); then
+    echo 'Unexpected success without a claim reference' >&2
+    exit 1
+  fi
+  printf '%s\n' "$rejected" | jq -e '.error_code == "lease_fence_required"'
+  quickstart_loopx todo list --goal-id quickstart --todo-id "$todo" |
+    jq -e '.todo.status == "open"'
+```

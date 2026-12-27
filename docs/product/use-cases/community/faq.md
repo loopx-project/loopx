@@ -138,6 +138,65 @@ this machine, run `loopx workbench start --with-core` so Workbench reuses a
 reachable Core or starts one if needed, then verify with
 `loopx workbench status` (see [Getting Started](../../../guides/getting-started.md#open-workbench)).
 
+## Will a suspended session resume automatically? How do I avoid a duplicate write?
+
+Check the last action before resuming. If your assistant disconnected while
+committing a fix, check the branch, commit history and diff in the original
+project. If the commit exists, ask the assistant to continue with verification.
+If a push timed out, check the remote branch for that commit. Hold off on
+another push while the outcome is unknown.
+
+Read the task and its evidence with
+`loopx todo list --goal-id <goal-id> --todo-id <todo-id>`. Check who holds
+the lease with `loopx task-lease inspect --goal-id <goal-id> --todo-id <todo-id>`.
+An expired lease cannot tell you whether a write failed.
+[`quota receipt`](../../../quota-allocation.md#cli-surface) checks admission for the
+original Turn. For an external write, use the original operation ID to check
+the receipt in the destination system.
+
+Resume the same Agent in the original project and check the
+[host's continuation settings](../../../guides/newcomer-command-path.md#choose-the-loop-driver).
+Codex App needs an enabled automation. Codex CLI needs an available session
+with native `/goal` active. A setup preview alone cannot wake the assistant.
+
+## Does passing the SQLite exercise cover the Core verification packs?
+
+The [SQLite exercise](manual-cli.md) runs without a model. Follow the optional
+steps at the end to omit `--claim-operation-id "$claim"`. Expect a rejection
+and an `open` Todo. Restore the original claim, complete the task, then check
+for `done`, the recorded evidence and a released lease.
+
+That covers one local task. To check Core coverage, inspect the configuration
+with `loopx goal-acceptance inspect --goal-id <goal-id>` and check which
+revision each acceptance tree result covers.
+[VerifyTree](../../../architecture/rfcs/verify-tree-v0.md) separates public
+L0/L1 checks from optional external packs.
+
+Check local configuration with
+`loopx machine-config inspect --namespace verify_tree_packs`. The exercise
+needs no mounts. If an external pack is required, an authorized maintainer
+can preview and apply the [pack configuration](../../../../loopx/capabilities/machine_configuration/verify_tree_config.py)
+locally and check the revision and manifest digest against the repository
+binding. Even a verified mount still needs a separate test result.
+Checks can run local commands.
+[Run only reviewed, trusted checks you are authorized to run](../../releases/v2.4.3.md).
+Record any pack you skipped as unverified.
+
+## How do I report a bug when all six tests pass?
+
+In the [cart exercise](../../../guides/first-bugfix-loop.md), once you fix
+the free shipping threshold, treating a zero subtotal as an empty cart can
+pass all six tests. Compare `[]` with `[0]`. Only the first cart is empty.
+The second contains one free item and still incurs shipping.
+
+Search issues and PRs for the same problem first. Add your reproduction
+to an existing report if you find one. If both inputs return zero, include
+the revision, steps, inputs, expected output (`0 500`) and actual output
+(`0 0`). Share only a public-safe synthetic example. For a fix, add this
+case as a failing regression test, verify the repair and follow the
+[contribution guide](../../../../CONTRIBUTING.md)
+to sign off with `git commit -s`.
+
 The [community assistant evaluation](golden-queries.md) uses these sources for
 onboarding and boundaries (CQ01–03, CQ05, CQ08), versioned mechanisms and
 experiments (CQ11, CQ14), and collaboration and durable FAQ updates (CQ15,
