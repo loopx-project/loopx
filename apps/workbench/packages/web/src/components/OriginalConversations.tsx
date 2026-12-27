@@ -1885,9 +1885,16 @@ function AgentConversations({
     superviseAbortRef.current = null;
   }, [selected?.sessionId]);
 
+  // A mixed task plan may await earlier edits before calling its captured sender.
+  const superviseTarget = currentRoute ?? selected;
+  const superviseEnabled = canReply && !handoffPending && canSendManagedInstruction(superviseTarget);
+  const liveSupervise = useRef<OriginalConversation | null>(null);
+  liveSupervise.current = superviseEnabled ? superviseTarget : null;
   async function handleAutoSuperviseInstruction(text: string): Promise<void> {
-    const target = currentRoute ?? selected;
-    if (!target || !canReply || !canSendManagedInstruction(target)) {
+    const target = liveSupervise.current;
+    if (!target || target.sessionId !== superviseTarget?.sessionId || target.instance !== superviseTarget.instance
+        || target.executorId !== superviseTarget.executorId || target.requiredMode !== superviseTarget.requiredMode
+        || selectedRef.current?.sessionId !== target.sessionId) {
       throw new Error(t('loopx.original.sendError'));
     }
     const sessionId = target.sessionId;
@@ -1942,7 +1949,7 @@ function AgentConversations({
         token={token}
         hostId={getLoopxHostId()}
         attentionOpenCount={goalTodoCount}
-        canReply={Boolean(canReply && canSendManagedInstruction(currentRoute ?? selected))}
+        canReply={superviseEnabled}
         writable={Boolean(canManage && !goalStopped)}
         activeTurn={Boolean(activeTurn)}
         queuedCount={queue.count}

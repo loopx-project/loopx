@@ -346,7 +346,7 @@ export function ManagedHandoffReview({ source, destinations, preferredDestinatio
       setBusy(false);
     }
   };
-  const problem = blocked || failure === 409 || failure === 404 ? t('loopx.switch.changed')
+  const problem = (blocked && !busy) || failure === 409 || failure === 404 ? t('loopx.switch.changed')
     : failure === 424 ? t('loopx.switch.modelChanged') : failure !== undefined ? t('loopx.switch.unknown') : '';
   const conflict = useContext(ManagedHandoffOwner) && !blocked && failure === 409;
   return <Dialog className="agent-handoff" title={title(destinations)}

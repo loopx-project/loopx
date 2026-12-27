@@ -4127,6 +4127,7 @@ export const en: Messages = {
   'loopx.original.dialLoadFailed': 'Could not load models.',
   'loopx.original.dialSaveFailed': 'Could not save model settings. Retry.',
   'loopx.original.dialConflict': 'Session changed. Refresh to load the current executor and settings.',
+  'loopx.original.receiptTimeout': 'No receipt yet. Retry checks the same message without sending it twice.',
   'loopx.original.sendError': 'Could not finish the message. Check the conversation and retry.',
   'loopx.original.task': 'Managed task',
   'loopx.original.chooseTask': 'Choose a task',
