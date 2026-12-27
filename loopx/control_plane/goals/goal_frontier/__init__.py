@@ -19,7 +19,7 @@ from ...todos.contract import (
 from ...todos.succession_warning import todo_succession_gap_items
 from ...todos.todo_semantics import (
     todo_advancement_frontier_counts, todo_item_is_watch_only_monitor,
-    todo_scoped_runnable_advancement_count, todo_summary_open_task_counts,
+    todo_scoped_runnable_advancement_count, read_todo_summary,
 )
 from ...todos.user_gate import open_todo_count as _open_todo_count
 from ...work_items.autonomous_replan_ack import (
@@ -298,7 +298,7 @@ def _summary_task_counts(summary: Payload | None) -> dict[str, int]:
         # Compatibility-only fallback for summaries produced before the typed
         # TypeScript lane owner exposed convergence_open_count.
         open_count = max(0, open_count - watch_only_count)
-    work_counts = todo_summary_open_task_counts(summary) if summary.get("work_counts") is not None else None
+    work_counts = read_todo_summary(summary).counts if summary.get("work_counts") is not None else None
     if isinstance(work_counts, dict):
         advancement_count = safe_non_negative_int(work_counts.get("advancement"))
         monitor_count = max(0, safe_non_negative_int(work_counts.get("monitor")) - watch_only_count)
