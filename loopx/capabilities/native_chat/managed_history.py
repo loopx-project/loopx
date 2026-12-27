@@ -22,6 +22,21 @@ from .steward_monitor_turns import (
 )
 
 
+def latest_intake(history: Sequence[Mapping[str, Any]], digest: str, revision: str | None) -> dict[str, str] | None:
+    """Locate a committed review of the same work. Core still checks the ACK."""
+    if history:
+        latest = history[0]
+        match latest.get("loopx_request"), completed_native_execution(latest):
+            case (
+                {"idle_delegation": {"held_advancement_digest": held, "frontier_revision": str(prior)}},
+                {"result_kind": "replan_required", "receipt": {
+                    "status": "committed", "lineage": {"replan_obligation_id": str(key)},
+                }},
+            ) if key and prior and held == digest and revision in (None, prior):
+                return {"frontier_revision": prior, "obligation_id": key}
+    return None
+
+
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     ref = _attempt_reference(path, turn)
     if turn.get("_managed_wake_id"):
@@ -69,7 +84,7 @@ def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
             return ref
         if result.get("result_kind") == "replan_required" and result.get("status") == "committed":
             # A review of parked work is not an external change to that work.
-            if "held_frontier_bypass" in request:
+            if "held_frontier_bypass" in request or "idle_delegation" in request:
                 return ref
             completed = parse_timestamp(turn.get("completed_at")) or started
             return {**ref, "stop_superseder": completed}
