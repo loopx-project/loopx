@@ -1,5 +1,6 @@
 /** Supporting outcomes retain planning requirements; existing acceptance owns
  * verification. Refinement cannot rewrite root intent, grant work or attest success. */
+import {isDeepStrictEqual} from "node:util";
 import type {JsonObject} from "../effect_program.ts";
 import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {indexCoordinationProjectionTodos} from "../coordination/coordination_projection.ts";
@@ -294,6 +295,11 @@ export function refineGoalOutcome(head: JsonObject, goalId: string, goalRef: Wir
     for (const item of attributed(items)) retained.set(item.id, {...item, basis_digest: basis});
     outcome.review = {basis_digest: basis, items: [...retained.values()]};
   }
+  // A fresh operation may repeat an already retained declaration. Compare
+  // the validated content, preserving explicit reviews and format changes.
+  if (previous && old && patch.review === undefined && patch.review_patch === undefined &&
+      records === (previous.schema_version === OUTCOME_RECORDS_SCHEMA) &&
+      isDeepStrictEqual({...outcome, revision: old.revision}, old)) return previous;
   // Refinement changes one outcome, not the positions of unrelated requirements
   // in canonical snapshots and their derived full/delta context.
   const outcomes = previous?.outcomes.map(row => row.id === outcomeId ? outcome : row) ?? [];
