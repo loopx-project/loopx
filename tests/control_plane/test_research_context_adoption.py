@@ -13,15 +13,11 @@ import pytest
 from loopx.cli import main
 from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.hosts.research_checkpoint import canonical_context, research_context, verify_context_sources, adopt_todo_context, _encoded
-from canonical_authority_fixture import assert_todo_read_unchanged, managed_module_sqlite_runtime
+from canonical_authority_fixture import assert_todo_read_unchanged
 from loopx.control_plane.turn_driver.codex_sessions import _store_codex_cli_session
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="res-ctx-adopt-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(autouse=True)

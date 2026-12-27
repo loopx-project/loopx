@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import promoted_create_fixture
 from loopx.cli import main as loopx_cli_main
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable, read_canonical_todos_if_promoted,
@@ -70,12 +70,7 @@ def _invoke_loopx_cli(
     assert exit_code == expected_exit, out + err
     return json.loads(out)
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "validated-create-recovery-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

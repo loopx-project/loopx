@@ -360,6 +360,56 @@ def managed_module_sqlite_runtime(tmp_path_factory, prefix: str):
         stop_disposable_effect_runtimes(runtime_tmp, captured)
 
 
+_MODULE_SQLITE_RUNTIME_STASH_KEY: Any = None
+
+
+def _retire_shared_sqlite_runtime(runtime_root: Path, original_run: Any) -> None:
+    import pytest
+    from tests.managed_effect_runtime_fixture import (
+        capture_disposable_effect_runtimes,
+        stop_disposable_effect_runtimes,
+    )
+
+    with pytest.MonkeyPatch.context() as cleanup:
+        cleanup.setattr(subprocess, "run", original_run)
+        captured = capture_disposable_effect_runtimes(runtime_root)
+        stop_disposable_effect_runtimes(runtime_root, captured)
+
+
+def share_module_sqlite_runtime_for_request(
+    tmp_path: Path,
+    request: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    prefix: str,
+) -> tuple[Path, bool]:
+    """Share one disposable SQLite Effect runtime per pytest module across imported fixtures."""
+    global _MODULE_SQLITE_RUNTIME_STASH_KEY
+    import pytest
+    from tests.managed_effect_runtime_fixture import inherit_implicit_tokenizer_cache
+
+    node = getattr(request, "node", None)
+    getparent = getattr(node, "getparent", None)
+    getfixturevalue = getattr(request, "getfixturevalue", None)
+    module_node = getparent(pytest.Module) if callable(getparent) else None
+    if module_node is None or not callable(getfixturevalue):
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+        return tmp_path, False
+
+    if _MODULE_SQLITE_RUNTIME_STASH_KEY is None:
+        _MODULE_SQLITE_RUNTIME_STASH_KEY = pytest.StashKey[Path]()
+    runtime_tmp = module_node.stash.get(_MODULE_SQLITE_RUNTIME_STASH_KEY, None)
+    if runtime_tmp is None:
+        tmp_path_factory = getfixturevalue("tmp_path_factory")
+        runtime_tmp = tmp_path_factory.mktemp(f"{prefix}-{Path(module_node.name).stem[:20]}")
+        inherit_implicit_tokenizer_cache(runtime_tmp)
+        original_run = subprocess.run
+        module_node.addfinalizer(lambda: _retire_shared_sqlite_runtime(runtime_tmp, original_run))
+        module_node.stash[_MODULE_SQLITE_RUNTIME_STASH_KEY] = runtime_tmp
+    isolate_sqlite_runtime(runtime_tmp, monkeypatch)
+    return runtime_tmp, True
+
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 

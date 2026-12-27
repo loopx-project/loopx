@@ -11,7 +11,7 @@ import threading
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import promoted_create_fixture
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat.runtime import ChatRuntimeController
@@ -21,12 +21,7 @@ from loopx.control_plane.collaboration import conversation_scope
 from loopx.control_plane.collaboration.source_grant_observation import external_source_policy
 from loopx.control_plane.collaboration.source_grant_observation import source_context_target_authority
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "bound-owner-web-input-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])
