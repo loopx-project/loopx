@@ -139,19 +139,19 @@ export interface QuotaSpendCommitResult extends JsonObject {
   reason_code?: string;
 }
 
-function stableValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableValue);
+function stableValue(value: unknown, locale: string): unknown {
+  if (Array.isArray(value)) return value.map((child) => stableValue(child, locale));
   const object = jsonObject(value);
   if (!object) return value;
   return Object.fromEntries(
     Object.entries(object)
-      .sort(([left], [right]) => left.localeCompare(right, "en-US"))
-      .map(([key, child]) => [key, stableValue(child)]),
+      .sort(([left], [right]) => left.localeCompare(right, locale))
+      .map(([key, child]) => [key, stableValue(child, locale)]),
   );
 }
 
-function canonicalJson(value: unknown): string {
-  return JSON.stringify(stableValue(value));
+function canonicalJson(value: unknown, locale = "en-US"): string {
+  return JSON.stringify(stableValue(value, locale));
 }
 
 function sha256(value: string): string {
@@ -345,7 +345,7 @@ function derivedEffectId(
   return `quota-spend:${digest.slice("sha256:".length)}`;
 }
 
-function requestDigest(request: QuotaSpendCommitRequest): string {
+function requestDigest(request: QuotaSpendCommitRequest, locale = "en-US"): string {
   const goalRef = quotaGoalRef(request.owner);
   return sha256(canonicalJson({
     schema_version: request.schema_version,
@@ -361,7 +361,19 @@ function requestDigest(request: QuotaSpendCommitRequest): string {
     after: request.after,
     resolved_agent_id: request.resolved_agent_id,
     ...(goalRef === null ? {} : { goal_ref: goalRef }),
-  }));
+  }, locale));
+}
+
+// Older receipts used the writer's ambient collation. Only on a digest miss,
+// compare the complete original request on that host, without rewriting it.
+function retainedSpendMatcher(request: QuotaSpendCommitRequest, record: JsonObject) {
+  return (retained: JsonObject, digest: string, sourceRoot: string | null) => {
+    if (matchesRetainedSettlementSpend(request, record, retained)) return true;
+    const locale = Intl.Collator().resolvedOptions().locale;
+    return locale !== "en-US" && digest === requestDigest(
+      sourceRoot ? { ...request, runtime_root: sourceRoot } : request, locale,
+    );
+  };
 }
 
 function matchesRetainedSettlementSpend(
@@ -962,7 +974,7 @@ async function evaluateQuotaSpendVerifyCommitted(
       requestDigest: fingerprint,
       ...(goalRef === null ? {} : { goalRef }),
       indexLockHeld,
-      matchesRetainedRequest: (retained) => matchesRetainedSettlementSpend(request, record, retained),
+      matchesRetainedRequest: retainedSpendMatcher(request, record),
       digestAtRuntimeRoot: (runtimeRoot) => requestDigest({ ...request, runtime_root: runtimeRoot }),
     }),
   );
@@ -1082,8 +1094,7 @@ export async function evaluateQuotaSpendCommit(
         expectedIndexDigest: stamped.request.expected_index_digest,
         ...(goalRef === null ? {} : { goalRef }),
         indexLockHeld,
-        matchesRetainedRequest: (retained) =>
-          matchesRetainedSettlementSpend(stamped.request, stamped.record, retained),
+        matchesRetainedRequest: retainedSpendMatcher(stamped.request, stamped.record),
         digestAtRuntimeRoot: (runtimeRoot) =>
           requestDigest({ ...stamped.request, runtime_root: runtimeRoot }),
         prepare: ({ jsonPath, markdownPath, indexPath: lockedIndexPath }) => {

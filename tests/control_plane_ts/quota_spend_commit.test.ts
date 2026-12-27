@@ -260,6 +260,30 @@ test("lease and spend replay identities survive a host locale change", () => {
   assert.equal(digest("cs_CZ.UTF-8"), baseline);
 });
 
+test("a pre-upgrade Czech receipt replays only the original spend", async (t) => {
+  const runtime = await tempRuntime(t);
+  const spend = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
+  const input = request(runtime, { preview: preview({ checkpoint_required: true }) });
+  const script = `import {evaluateQuotaSpendCommit} from ${JSON.stringify(spend.href)};
+    const input = ${JSON.stringify(input)};
+    // Recreate the old default collation only inside the disposable writer.
+    const compare = String.prototype.localeCompare;
+    String.prototype.localeCompare = function (other) { return compare.call(this, other); };
+    const original = await evaluateQuotaSpendCommit(input);
+    String.prototype.localeCompare = compare;
+    const retry = await evaluateQuotaSpendCommit(input);
+    input.preview.checkpoint_required = false;
+    const changed = await evaluateQuotaSpendCommit(input);
+    console.log(original.status, retry.status, changed.status,
+      original.request_digest !== retry.request_digest);`;
+  const env = { ...process.env, LANG: "cs_CZ.UTF-8", LC_ALL: "cs_CZ.UTF-8" };
+  const result = execFileSync(process.execPath, ["--input-type=module", "-e", script],
+    { encoding: "utf8", env });
+  assert.equal(result.trim(), "written replayed conflict true");
+  const index = await readFile(join(runtime, "goals", goalId, "runs", "index.jsonl"), "utf8");
+  assert.equal(index.trim().split("\n").length, 1);
+});
+
 test("preview constructs the typed public-safe spend record without writing", async () => {
   const result = await evaluateQuotaSpendCommit(request(null));
   assert.equal(result.status, "preview");
