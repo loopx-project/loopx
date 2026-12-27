@@ -68,103 +68,46 @@ def _clean_text_list(value: object, *, limit: int) -> list[str]:
 
 
 def _verified_settlement_projection(
-    *,
-    runtime_root: Path,
-    registry_path: Path,
-    goal_id: str,
-    agent_id: str,
-    turn_id: str,
-    heartbeat_receipt: Mapping[str, object] | None,
-    goal_ref: Mapping[str, object] | None,
+    settlement: QuotaSettlementReadback | None, *, runtime_root: Path, goal_id: str, turn_id: str,
 ) -> dict[str, object]:
-    identity = (
-        heartbeat_receipt.get("settlement_identity")
-        if isinstance(heartbeat_receipt, Mapping)
-        else None
-    )
-    bound_todo_id = (
-        str(identity.get("todo_id") or "").strip()
-        if isinstance(identity, Mapping)
-        else ""
-    )
-    settlement: QuotaSettlementReadback | None = _resolve("read_heartbeat_settlement")(
-        runtime_root,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        todo_id=bound_todo_id or None,
-        turn_instance_id=turn_id,
-        infer_turn_instance_id=False,
-        resolve_original_binding=True,
-        registry_path=registry_path,
-        goal_ref=goal_ref,
-    )
+    from ..control_plane.effect_program import ReceiptBoundReplayPhase, SettlementFailureKind
+
+    def unverified(reason: str) -> dict[str, object]:
+        return {
+            "settlement_verified": False,
+            "settlement_conflict_reason": reason,
+            "completion_receipt": None,
+        }
+
     if settlement is None:
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "settlement_readback_unavailable",
-            "completion_receipt": None,
-        }
+        return unverified("settlement_readback_unavailable")
+    failure = settlement.identity.failure
+    if failure and failure.kind is SettlementFailureKind.IDENTITY_MISMATCH:
+        return unverified("todo_id_mismatch")
     if settlement.successor_replan_pending or settlement.replan_execution_pending:
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "replan_conflict",
-            "completion_receipt": None,
-        }
-    if (
-        isinstance(settlement.refresh_recovery, Mapping)
-        and settlement.refresh_recovery.get("decision") == "reject"
-    ):
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "recovery_rejected",
-            "completion_receipt": None,
-        }
+        return unverified("replan_conflict")
     if (settlement.progress or {}).get("checkpoint_recovery_required") is True:
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "checkpoint_recovery_required",
-            "completion_receipt": None,
-        }
+        return unverified("checkpoint_recovery_required")
     completion_ev = settlement.completion_event
-    if not isinstance(completion_ev, Mapping):
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "missing_completion_event",
-            "completion_receipt": None,
-        }
-    replay_phase = settlement.replay_phase.value if settlement.replay_phase else None
-    settlement_ok = (
-        settlement.settlement.failure is None
-        and settlement.settlement.value is not None
-    ) or replay_phase == "settled"
-    writeback_ok = settlement.writeback_event is not None or (
-        settlement.writeback.failure is None and settlement.writeback.value is not None
-    )
-    spend_ok = settlement.spend_event is not None or (
-        settlement.spend.failure is None and settlement.spend.value is not None
-    )
-    if not (settlement_ok and writeback_ok and spend_ok):
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "unsettled_turn",
-            "completion_receipt": None,
-        }
-    ev_todo_id = str(completion_ev.get("todo_id") or bound_todo_id).strip()
-    if not ev_todo_id or (bound_todo_id and ev_todo_id != bound_todo_id):
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "todo_id_mismatch",
-            "completion_receipt": None,
-        }
+    if completion_ev is None:
+        return unverified("missing_completion_event")
+    # A settled no-spend Turn is not a paid Todo completion. Raw events alone
+    # cannot override a failed accounting check in the Core readback.
+    if (
+        settlement.replay_phase is not ReceiptBoundReplayPhase.SETTLED
+        or settlement.settlement.failure is not None
+        or settlement.spend.failure is not None
+    ):
+        return unverified("unsettled_turn")
+    identity = settlement.identity.value
+    if not identity or not identity.todo_id or completion_ev.get("todo_id") != identity.todo_id:
+        return unverified("todo_id_mismatch")
     receipt_id = str(completion_ev.get("event_id") or "").strip() or turn_id
     log_path = _resolve("rollout_event_log_path")(runtime_root, goal_id)
     if not log_path.is_file():
-        return {
-            "settlement_verified": False,
-            "settlement_conflict_reason": "missing_source_ref",
-            "completion_receipt": None,
-        }
-    source_sha = hashlib.sha256(log_path.read_bytes()).hexdigest()
+        return unverified("missing_source_ref")
+    with log_path.open("rb") as source:
+        source_sha = hashlib.file_digest(source, "sha256").hexdigest()
     raw_details = completion_ev.get("details")
     details: Mapping[str, object] = raw_details if isinstance(raw_details, Mapping) else {}
     failure_facts = _clean_text_list(details.get("failure_facts"), limit=32)
@@ -176,7 +119,7 @@ def _verified_settlement_projection(
         "settlement_verified": True,
         "settlement_conflict_reason": None,
         "completion_receipt": {
-            "todo_id": ev_todo_id,
+            "todo_id": identity.todo_id,
             "completion_receipt_id": receipt_id,
             "exit_code": 0,
             "sha256": completion_digest,
@@ -206,10 +149,23 @@ def read_quota_receipt(
             raise ValueError("quota receipt requires a registered Goal")
         runtime_root = _resolve("resolve_runtime_root")(registry, runtime_root_arg, registry_path=registry_path)
         goal_ref = goal_ref_resolver()
-        event = _resolve("find_heartbeat_receipt")(
-            runtime_root, goal_id=goal_id, agent_id=args.agent_id, turn_instance_id=turn_id,
-            goal_ref=goal_ref,
-        )
+        include_settlement = getattr(args, "include_settlement", False)
+        settlement: QuotaSettlementReadback | None = None
+        if include_settlement:
+            settlement = _resolve("read_heartbeat_settlement")(
+                runtime_root, goal_id=goal_id, agent_id=args.agent_id,
+                todo_id=getattr(args, "todo_id", None), turn_instance_id=turn_id,
+                infer_turn_instance_id=False, resolve_original_binding=True,
+                registry_path=registry_path, goal_ref=goal_ref,
+            )
+        # Use the same snapshot for both projections. A rejected binding can
+        # still display the original guard, but cannot verify a completion.
+        event = settlement.heartbeat_receipt if settlement is not None else None
+        if event is None:
+            event = _resolve("find_heartbeat_receipt")(
+                runtime_root, goal_id=goal_id, agent_id=args.agent_id,
+                turn_instance_id=turn_id, goal_ref=goal_ref,
+            )
         receipt_view = (
             _resolve("heartbeat_receipt_view")(event, turn_instance_id=turn_id, status="committed")
             if event is not None else None
@@ -218,20 +174,12 @@ def read_quota_receipt(
             ok=True, goal_id=goal_id, agent_id=args.agent_id, turn_instance_id=turn_id,
             heartbeat_receipt=receipt_view,
         )
-        if getattr(args, "include_settlement", False):
-            payload.update(
-                _verified_settlement_projection(
-                    runtime_root=runtime_root,
-                    registry_path=registry_path,
-                    goal_id=goal_id,
-                    agent_id=args.agent_id,
-                    turn_id=turn_id,
-                    heartbeat_receipt=receipt_view,
-                    goal_ref=goal_ref,
-                )
-            )
+        if include_settlement:
+            payload.update(_verified_settlement_projection(
+                settlement, runtime_root=runtime_root, goal_id=goal_id, turn_id=turn_id,
+            ))
     except (OSError, RuntimeError, ValueError) as exc:
-        payload["error"] = str(exc)
+        payload.update(ok=False, error=str(exc))
     return payload
 
 
