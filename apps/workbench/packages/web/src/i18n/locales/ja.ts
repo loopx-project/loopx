@@ -4153,6 +4153,8 @@ export const ja: Messages = {
   'loopx.original.noAgents': '登録済みのエージェントはありません',
   'loopx.original.empty': '外部セッションはありません',
   'loopx.original.noMessages': 'テキストメッセージはありません',
+  'loopx.original.loadingHistory': '会話履歴を読み込んでいます…',
+  'loopx.original.historyTimeout': '会話履歴の読み込みがタイムアウトしました。',
   'loopx.original.error': '外部セッションを確認できませんでした。更新してもう一度お試しください。',
   'loopx.original.choose': 'エージェントを選択',
   'loopx.goal.moreSections': 'その他',
