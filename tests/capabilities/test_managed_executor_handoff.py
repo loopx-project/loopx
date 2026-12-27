@@ -1073,6 +1073,9 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         ).turn
         tid = turn["turn_id"]
         store.update_turn(sid, tid, status="starting")
+        if status == "failed":
+            store.update_turn(sid, tid, upstream_turn_id="original")
+            store.append_event(sid, tid, kind="turn.started", payload={"upstream_turn_id": "original"})
         if stopped:
             # A crash after recording Stop can still leave a server_restarted terminal.
             assert store.begin_turn_interrupt(sid, tid, expected_statuses={"starting"})
@@ -1084,6 +1087,29 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
         assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
         assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
+        events = store.recovery_events(sid, tid)
+        if stopped:
+            # A valid JSONL tail with the Stop row missing is still incomplete.
+            without_stop = [e for e in events if e["kind"] != "turn.interrupt_requested"]
+            assert len(without_stop) == len(events) - 1
+            with monkeypatch.context() as gap:
+                gap.setattr(store, "recovery_events", lambda *a, **kw: without_stop)
+                assert probe(op, op, prior) is None
+            continue
+        with monkeypatch.context() as gap:
+            gap.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
+            assert probe(op, op, prior) is None
+            wrong = {**events[-1], "payload": {"error_code": "other"}}
+            gap.setattr(store, "recovery_events", lambda *a, **kw: [*events[:-1], wrong])
+            assert probe(op, op, prior) is None
+        prepared = {"planned_method": "thread/resume",
+                    "source_thread_id": store.load_session(sid)["upstream_thread_id"]}
+        resumed = {**prior, "native_context_preparation": prepared}
+        assert probe(op, op, resumed) == op + ".precommit-retry"
+        for source in (None, "", "unrelated"):
+            prepared["source_thread_id"] = source
+            assert probe(op, op, resumed) is None
+        assert probe(op, op, {**prior, "upstream_turn_id": "other"}) is None
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

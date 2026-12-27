@@ -438,7 +438,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
         || basis.journal !== "absent" || operation.endsWith(".admission-retry")) return false;
     // Chat starts its worker before opening native context. Only the intact
     // queued → failed trace qualifies before_start. Never infer it from error text.
-    if (prior.error_code === "runtime_error") {
+    if (prior.error_code === "runtime_error" || prior.error_code === "execution_worker_exited") {
       return automatic && sameRequest && typeof prior.started_at === "string"
         && parseManagedAttemptSlot(operation, {review: false, choices: request.advancement_choices !== undefined})?.is_primary === true;
     }
@@ -621,7 +621,9 @@ function quotaRecoveryAttempt(
     : typeof request.todo_id === "string" && !!request.todo_id;
   if (restartRecovery) {
     // Stop is durable before Chat changes status. Even server_restarted can mask it.
-    if (!sameRequest || !validTarget || prior.interrupt_requested !== false) {
+    if (!sameRequest || !validTarget || prior.interrupt_requested !== false
+        || (prior.source_thread_id !== undefined && (typeof prior.source_thread_id !== "string"
+            || !prior.source_thread_id || prior.source_thread_id !== session.upstream_thread_id))) {
       return {retry_allowed: false};
     }
     const inspection = jsonObject(basis.inspection);
