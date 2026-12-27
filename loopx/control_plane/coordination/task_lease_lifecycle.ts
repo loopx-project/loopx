@@ -40,7 +40,7 @@ export interface CanonicalTaskLeaseLifecycleInput {
   transfer_claim?: boolean;
   /** Admission constraint on the decision and replay, not a new business intent. */
   required_handoff_mode?: ExecutionHandoffMode;
-  /** Provider head already qualified by an enclosing authority transaction. */
+  /** Provider head from an enclosing transaction or a reviewed claim transfer. */
   expected_provider_revision?: string;
   registered_agents: readonly string[];
   now: Date;
@@ -81,7 +81,7 @@ export async function executeCanonicalTaskLeaseLifecycle(store: AuthorityStore, 
       error instanceof Error ? error.message : "invalid canonical lease mutation");
   }
   const identityInput = {...command, goal_id: input.goal_id, todo_id: input.todo_id,
-    ...(input.transfer_claim ? {transfer_claim: true} : {})};
+    ...(input.transfer_claim ? {transfer_claim: true, expected_provider_revision: input.expected_provider_revision} : {})};
   const identity = {schema_version: contract.receipt,
     operation_id: `lease-${input.operation}:${taskLeaseOperationIdentity(identityInput)!}`,
     goal_id: input.goal_id, request_sha256: taskLeaseOperationRequestDigest(identityInput)!};

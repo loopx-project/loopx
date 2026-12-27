@@ -31,11 +31,6 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
-from ...public_safe_text import (
-    PRESENTATION_LOCAL_PATH_PATTERNS,
-    SECRET_LIKE_SURFACE_PATTERN,
-)
-
 SUPPORTING_CONTENT_KINDS = frozenset({"coverage", "delivery_receipt", "runtime"})
 REPORT_IDENTITY_PATTERN = re.compile(r"^[a-z][a-z0-9_.:-]{2,127}$")
 REPORT_LANGUAGE_PATTERN = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
@@ -62,6 +57,11 @@ def validate_periodic_report_http_url(
         for char in value
     ):
         return None
+    from ...public_safe_text import (
+        PRESENTATION_LOCAL_PATH_PATTERNS,
+        SECRET_LIKE_SURFACE_PATTERN,
+    )
+
     if any(pattern.search(value) for pattern in PRESENTATION_LOCAL_PATH_PATTERNS):
         return None
     if reject_secret_shapes and SECRET_LIKE_SURFACE_PATTERN.search(value) is not None:

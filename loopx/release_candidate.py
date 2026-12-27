@@ -311,7 +311,8 @@ def collect_companion_distribution_diagnostics(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Inspect installed companions and companions required by the matching Meta."""
     from .python_install_owner import (
-        WORKSPACE_DISTRIBUTION, inspect_cli_compatibility_distribution, monolithic_cli_available,
+        WORKSPACE_DISTRIBUTION, active_core_distribution,
+        inspect_cli_compatibility_distribution, monolithic_cli_available,
     )
 
     if monolithic_cli_available():
@@ -321,6 +322,25 @@ def collect_companion_distribution_diagnostics(
     except PackageNotFoundError:
         return [], [], None
     if getattr(owner.distribution, "name", None) != "loopx-core":
+        # A full wheel and Core overwrite the same files in either install
+        # order. A dependency-only Meta does not own these runtime files.
+        if active_core_distribution() is not None and any(
+            str(item) == "loopx/python_install_owner.py"
+            and distribution_record_path(item).resolve()
+            == Path(__file__).with_name("python_install_owner.py").resolve()
+            for item in owner.distribution.files or ()
+        ):
+            return [], [{
+                "id": "python_runtime_distribution_exclusive",
+                "required": True,
+                "ok": False,
+                "detail": "The ordinary loopx distribution and loopx-core own the same runtime files.",
+            }], (
+                "Install either the ordinary loopx distribution or a matching split package set "
+                "in a separate clean environment, run `loopx doctor --installation-only --deep` "
+                "there, then switch executables. Do not uninstall either overlapping package "
+                "to repair this environment: uninstalling can remove the other package's files."
+            )
         return [], [], None
     required_pins = owner.matched_meta_requirements
     from .capabilities.agent_turn_recall.catalog_entry import inspect_agent_turn_recall_distribution

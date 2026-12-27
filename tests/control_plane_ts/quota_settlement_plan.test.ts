@@ -138,6 +138,7 @@ test("ordinary completion is conditional on deliverable acceptance, not Turn acc
   assert.equal(plan.steps[0].command_condition, "todo_deliverable_complete");
   assert.equal(plan.steps[0].conditional, undefined); // Validation itself is never optional.
   assert.match(plan.steps[0].precondition, /original declaration and current lease/);
+  assert.match(plan.steps[0].precondition, /If no check is declared, verify the outcome and close it with evidence/);
   assert.match(plan.steps[0].precondition, /Use --evidence for an artifact pointer/);
   assert.match(plan.steps[0].precondition,
     /--result-file requires approved Goal acceptance criteria bound to this Todo, not merely a Todo validator/);
@@ -337,6 +338,7 @@ test("manual periodic writeback carries only the admitted Todo lease", () => {
   assert.equal((projected.ordered_steps as Record<string, unknown>[])[1].command_template, "writeback" + proof);
   for (const changed of [
     {heartbeat_receipt: {...receipt, semantic_replan_obligation_id: "other"}},
+    {autonomous_replan_obligation: {...source.autonomous_replan_obligation, trigger_count: 2}},
     {autonomous_replan_obligation: {obligation_id: "due", triggers: [{kind: "long_todo_chain"}]}},
     {normal_delivery_allowed: false},
   ]) assert.equal(completeCliSettlementChannel({...source, ...changed}), cli);

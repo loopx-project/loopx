@@ -2045,3 +2045,53 @@ def test_real_cli_editorial_fallback_reads_canonical_work_without_display(
     assert frozen.read_bytes() == before, (
         "retry must retain the same authored-input basis"
     )
+
+
+def test_actual_work_window_streams_escaped_and_utf8_agents_and_short_circuits_boundary(
+    tmp_path: Path,
+) -> None:
+    from loopx.capabilities.periodic_report.pending_intent import _actual_work_window
+
+    runs_dir = tmp_path / "goals" / "g-stream" / "runs"
+    runs_dir.mkdir(parents=True)
+    index_path = runs_dir / "index.jsonl"
+    # Row 1: other agent (skipped by prefilter)
+    # Row 2: target agent with \u-escaped JSON agent_id (must NOT be skipped)
+    # Row 3: target agent with raw U+0085 NEL inside summary (LF-only framing)
+    rows = [
+        json.dumps(
+            {
+                "agent_id": "other-agent",
+                "generated_at": "2026-12-01T00:00:00Z",
+            }
+        ),
+        '{"agent_id": "\\u0074arget-agent", "generated_at": "2026-12-05T04:00:00Z"}',
+        json.dumps(
+            {
+                "agent_id": "target-agent",
+                "generated_at": "2026-12-06T08:00:00Z",
+                "summary": "note\x85with-nel",
+            },
+            ensure_ascii=False,
+        ),
+    ]
+    index_path.write_bytes(("\n".join(rows) + "\n").encode("utf-8"))
+
+    no_boundary = _actual_work_window(
+        runtime_root=tmp_path,
+        goal_id="g-stream",
+        agent_id="target-agent",
+        facts=[{"completed_at": "2026-12-07T00:00:00Z"}],
+        completed_at="2026-12-08T00:00:00Z",
+    )
+    assert no_boundary["start_at"].startswith("2026-12-05T04:00:00"), no_boundary
+
+    with_boundary = _actual_work_window(
+        runtime_root=tmp_path,
+        goal_id="g-stream",
+        agent_id="target-agent",
+        facts=[{"completed_at": "2026-12-07T00:00:00Z"}],
+        completed_at="2026-12-08T00:00:00Z",
+        publication_boundary="2026-12-06T00:00:00Z",
+    )
+    assert with_boundary["start_at"].startswith("2026-12-06T00:00:00"), with_boundary

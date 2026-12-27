@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
+from .control_plane.work_items.recommendation_source_io import RecommendationHistory as _RecommendationHistory
 from .control_plane.work_items.replan_history_codec import (
     REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS as _REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS,
 )
@@ -14,6 +15,8 @@ from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.runtime.promotion_readiness import (
     PROMOTION_READINESS_CLASSIFICATIONS,
     PROMOTION_READINESS_FRESHNESS_HOURS,
+    PROMOTION_READINESS_PROXY_NOTE,
+    ReadinessObservation,
     add_promotion_readiness_freshness,
     latest_promotion_readiness_event,
 )
@@ -124,10 +127,10 @@ from .control_plane.work_items.delivery_history import compact_delivery_binding,
 from .control_plane.runtime.run_compaction import (
     RUN_BASE_COMPACT_FIELDS,
     attach_run_summary_projections as _attach_run_summary_projections_read_model,
-    compact_controller_readiness,
-    compact_human_reward,
+    compact_controller_readiness as compact_controller_readiness,
+    compact_human_reward as compact_human_reward,
     compact_operator_gate,
-    compact_operator_gate_resume_contract,
+    compact_operator_gate_resume_contract as compact_operator_gate_resume_contract,
     compact_run_base as _compact_run_base_read_model,
 )
 from .control_plane.runtime.status_classifications import (
@@ -147,9 +150,6 @@ from .control_plane.runtime.decision_freshness import (
     DECISION_FRESHNESS_PROXY_NOTE,
     DECISION_FRESHNESS_WINDOW_DAYS,
 )
-from .control_plane.runtime.promotion_readiness import (
-    PROMOTION_READINESS_PROXY_NOTE,
-)
 from .control_plane.handoff.handoff_runs import (
     is_custom_post_handoff_work_run as _is_custom_post_handoff_work_run_read_model,
     is_handoff_ready_run as _is_handoff_ready_run_read_model,
@@ -161,9 +161,6 @@ from .control_plane.goals.global_registry_shadow import (
 from .control_plane.goals.path_resolution import resolve_goal_local_path
 from .control_plane.goals.goal_channel import (
     attach_goal_channel_projection as _attach_goal_channel_projection_read_model,
-)
-from .control_plane.goals.goal_vision import (
-    compact_goal_vision_packet as _compact_goal_vision_packet_read_model,
 )
 from .control_plane.runtime.session_runtime import (
     compact_session_runtime_projection_from_run,
@@ -641,6 +638,7 @@ def active_state_todo_fields(
     runtime_root: Path | None = None,
     registry_path: Path | None = None,
     todo_snapshot: _CanonicalTodoSnapshot | None = None,
+    recommendation_history: _RecommendationHistory | None = None,
     include_agent_next_actions: bool = False,
     rollout_events: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
@@ -649,6 +647,7 @@ def active_state_todo_fields(
         runtime_root=runtime_root,
         registry_path=registry_path,
         todo_snapshot=todo_snapshot,
+        recommendation_history=recommendation_history,
         include_agent_next_actions=include_agent_next_actions,
         rollout_events=rollout_events,
         resolve_goal_local_path=resolve_goal_local_path,
@@ -997,6 +996,7 @@ def build_attention_queue(
     include_stopped_goal_context: bool = False,
     events_for_goal: EventsForGoal | None = None,
     todo_snapshot: _CanonicalTodoSnapshot | None = None,
+    recommendations: Mapping[str, _RecommendationHistory] | None = None,
     current_registry: dict[str, object] | None = None,
     registry_path: Path | None = None,
     include_goal_channel_projection: bool = True,
@@ -1023,6 +1023,7 @@ def build_attention_queue(
             include_agent_next_actions=include_task_graph,
             registry_path=registry_path,
             rollout_events=supplied_events,
+            recommendation_history=recommendations.get(goal_id) if recommendations else None,
             todo_snapshot=todo_snapshot,
         )
 
@@ -1152,20 +1153,18 @@ def build_attention_queue(
 
 
 def compact_run(run: dict[str, object]) -> dict[str, object]:
+    from .control_plane.status import lifecycle_projection
+
     compact = _compact_run_base_read_model(
         run,
         run_compact_fields=RUN_COMPACT_FIELDS,
+        lifecycle_priority=lifecycle_projection.LIFECYCLE_PRIORITY,
         run_lifecycle_flags=run_lifecycle_flags,
         primary_lifecycle_phase=primary_lifecycle_phase,
-        compact_human_reward=compact_human_reward,
-        compact_operator_gate=compact_operator_gate,
         compact_autonomous_replan_ack=compact_autonomous_replan_ack,
-        compact_operator_gate_resume_contract=compact_operator_gate_resume_contract,
-        compact_controller_readiness=compact_controller_readiness,
         public_safe_compact_text=public_safe_compact_text,
         compact_subagent_run=compact_subagent_run,
         max_subagent_activity_items=MAX_SUBAGENT_ACTIVITY_ITEMS,
-        compact_agent_vision=_compact_goal_vision_packet_read_model,
     )
     return _attach_run_summary_projections_read_model(
         compact,
@@ -1227,6 +1226,8 @@ def build_status_runtime_summaries(
     include_goal_subagent_configuration: bool = False,
     events_for_goal: EventsForGoal | None = None,
     global_readiness: dict[str, object] | None = None,
+    legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
+    agent_lane_id: str | None = None,
 ) -> dict[str, object]:
     return _build_status_runtime_summaries_read_model(
         history=history,
@@ -1242,6 +1243,8 @@ def build_status_runtime_summaries(
         events_for_goal=events_for_goal,
         context=build_status_runtime_summary_context(),
         global_readiness=global_readiness,
+        legacy_observations=legacy_observations,
+        agent_lane_id=agent_lane_id,
     )
 
 

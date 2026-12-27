@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { buildPushCard, digestColor, oneLine, redactEmails, type PushCardInput } from './feishu-card.js';
-import { isValidLarkProfile, runLarkCli } from '@loopx/lark';
+import { isValidLarkProfileDraft, readLarkAuthStatus, runLarkCli } from '@loopx/lark';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
 import { LAST_BRIEF_KEY, type BriefKind, type PersonalBrief, type LastPersonalBrief } from './personal-brief.js';
 import { DEFAULT_QUIET_HOURS, KeyedCoalescer, isClock, isQuietAt, isTimeZone, quietEndsAt, tierOf, type CoalesceFlush, type QuietHours } from './push-coalescer.js';
@@ -46,7 +46,7 @@ type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: st
 /** What one message may be sent as: the card where the CLI takes it, markdown after that or instead, and the bare line after Feishu refused the content. */
 interface Payload { key: string; markdown: string; bare: string; card: PushCardInput }
 /** One push waiting for the digest that will carry it: routine ones that crowded together, or what quiet hours kept back. */
-interface DigestRoute { recipient: string; dedupeKey: string }
+interface DigestRoute { profile?: string; recipient: string; dedupeKey: string }
 interface Waiting { record: PushRecord; kind: PushKind; threadId: string | null; summary: string }
 interface MergedPush extends Waiting { delivery: DigestRoute }
 interface Held extends MergedPush { at: number; released: boolean }
@@ -59,15 +59,16 @@ interface PendingDigests {
 }
 const PENDING_DIGESTS = 'push.pendingDigests';
 
-function byRecipient<T extends MergedPush>(items: T[], fallback: string): Map<string, T[]> {
+function byRoute<T extends MergedPush>(items: T[]) {
   const groups = new Map<string, T[]>();
   for (const item of items) {
-    const recipient = item.delivery.recipient || fallback;
-    const group = groups.get(recipient);
+    const { profile, recipient } = item.delivery;
+    const key = JSON.stringify([profile, recipient]);
+    const group = groups.get(key);
     if (group) group.push(item);
-    else groups.set(recipient, [item]);
+    else groups.set(key, [item]);
   }
-  return groups;
+  return groups.values();
 }
 
 function digestKey(keys: string[]): string {
@@ -128,13 +129,13 @@ export class PushService {
   private hasPersistedDigests: boolean;
   private readonly held: Held[] = [];
   private signedInRecipient = '';
-  private recipientLookup?: Promise<Identity>;
+  private readonly recipientLookups = new Map<string, Promise<Identity>>();
   private readonly routingChecks = new Map<string, Promise<void>>();
   /** The events this push stood back for because the Feishu chat was to say them. */
   private readonly stoodBack = new Set<string>();
   /** Pushes that limits took. One the Feishu chat said instead, or the person cleared, is not among them. */
   private dropped = 0;
-  private cardSupport: { at: number; ok: boolean } | null = null;
+  private cardSupport: { profile?: string; at: number; ok: boolean } | null = null;
   private cancelTimer: (() => void) | null = null;
   private working = false;
   private draining: Promise<void> = Promise.resolve();
@@ -153,21 +154,17 @@ export class PushService {
         this.deliveries.set(item.payload.key, item);
         this.queue.push(item);
       }
+      const waiting = [...pending.windows.flatMap(([, w]) => [...w.leftOut, ...w.entries].map(e => e.value)), ...this.held];
       const records = [
-        ...pending.windows.flatMap(([, window]) => [...window.leftOut, ...window.entries].map(entry => entry.value.record)),
-        ...pending.held.map(item => item.record),
+        ...waiting.map(item => item.record),
         ...pending.deliveries.flatMap(item => item.marks),
       ];
       this.records.push(...records.sort((a, b) => b.at.localeCompare(a.at)).slice(0, 20));
-      if (!this.settings().recipient) {
-        for (const [, window] of pending.windows) {
-          for (const entry of [...window.leftOut, ...window.entries]) {
-            if (!entry.value.delivery.recipient) this.bindSignedInRecipient(entry.value);
-          }
-        }
-        for (const item of this.held) {
-          if (!item.delivery.recipient) this.bindSignedInRecipient(item);
-        }
+      // Older queues omitted the sender. Bind them once on restore. An explicit empty name means the CLI default.
+      const savedProfile = this.settings().profile ?? '';
+      for (const item of waiting) {
+        item.delivery.profile ??= savedProfile;
+        if (!item.delivery.recipient) this.bindSignedInRecipient(item);
       }
       void this.settle();
     }
@@ -188,8 +185,8 @@ export class PushService {
     return settings.recipient ? settings : { ...settings, recipient: (await this.identity()).recipient };
   }
   putSettings(input: Record<string, unknown>): PushSettings {
-    const prevProfile = this.settings().profile ?? '';
-    const next = { ...this.settings() };
+    const current = this.settings();
+    const next = { ...current };
     for (const key of ['enabled', 'waiting', 'failure', 'notice', 'scheduled', 'coalesceEnabled', 'cardEnabled'] as const) {
       if (input[key] !== undefined) {
         if (typeof input[key] !== 'boolean') throw new HttpError(400, `${key} must be a boolean`);
@@ -203,9 +200,8 @@ export class PushService {
       }
     }
     if (input.profile !== undefined) {
-      if (typeof input.profile !== 'string' || input.profile.length > 64) throw new HttpError(400, 'profile must be a string');
+      if (!isValidLarkProfileDraft(input.profile)) throw new HttpError(400, 'invalid Lark profile');
       const trimmed = input.profile.trim();
-      if (trimmed && !isValidLarkProfile(trimmed)) throw new HttpError(400, 'invalid Lark profile');
       if (trimmed) next.profile = trimmed;
       else delete next.profile;
     }
@@ -217,7 +213,8 @@ export class PushService {
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new HttpError(400, 'LoopX address must be an HTTP(S) address without credentials, query or hash');
       next.baseUrl = url.href.replace(/\/$/, '');
     }
-    if ((next.profile ?? '') !== prevProfile) {
+    if (next.profile !== current.profile) {
+      if (input.recipient === undefined) next.recipient = '';
       this.cardSupport = null;
       this.signedInRecipient = '';
     }
@@ -226,11 +223,11 @@ export class PushService {
     // What was saved, as it is used: the parts it left out are filled in, the same as a read gives.
     return this.view();
   }
-  private run(args: string[], input = ''): Promise<string> {
+  private run(profile: string | undefined, args: string[], input = ''): Promise<string> {
     return runLarkCli(args, {
       executable: this.options.executable,
       env: this.options.env,
-      profile: this.settings().profile,
+      profile,
       input,
       timeoutMs: this.options.timeoutMs ?? 15000,
       killSignal: 'SIGKILL',
@@ -240,30 +237,26 @@ export class PushService {
       sensitiveMessage: 'content_rejected',
     });
   }
-  async identity(): Promise<Identity> {
-    const profile = this.settings().profile ?? null;
+  async identity(route: Pick<PushSettings, 'profile'> = this.settings()): Promise<Identity> {
+    const profile = route.profile ?? null;
     try {
-      const raw = JSON.parse(await this.run(['auth', 'status']));
-      if (raw && typeof raw === 'object' && raw.ok === false) throw new Error('cli_failed');
-      const value = raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
-      const bot = value.identities?.bot;
-      const user = value.identities?.user;
-      const appId = typeof value.appId === 'string' && value.appId.trim() ? value.appId.trim() : null;
-      const botReady = bot?.available === true && bot?.verified !== false;
-      this.signedInRecipient = user?.available === true && typeof user.openId === 'string' ? user.openId : '';
-      return { cli: true, botReady, recipient: this.signedInRecipient, reason: botReady ? null : 'bot_not_ready', appId, profile };
+      const auth = readLarkAuthStatus(JSON.parse(await this.run(route.profile, ['auth', 'status'])));
+      if (auth.reason === 'cli_failed') throw new Error('cli_failed');
+      const { appId, botReady, userOpenId: recipient } = auth;
+      if (route.profile === this.settings().profile) this.signedInRecipient = recipient;
+      return { cli: true, botReady, recipient, reason: botReady ? null : 'bot_not_ready', appId, profile };
     } catch (e) {
       const reason = e instanceof SyntaxError ? 'invalid_status' : (e as Error).message;
       return { cli: reason !== 'cli_missing', botReady: false, recipient: '', reason, appId: null, profile };
     }
   }
   /** Whether this lark-cli takes a card, asked of its help text and never of a real send. A no is asked again later: the CLI may be installed or updated. */
-  private async cards(): Promise<boolean> {
+  private async cards(profile?: string): Promise<boolean> {
     const now = this.now();
-    if (this.cardSupport && (this.cardSupport.ok || now - this.cardSupport.at < 600_000)) return this.cardSupport.ok;
+    if (this.cardSupport && this.cardSupport.profile === profile && (this.cardSupport.ok || now - this.cardSupport.at < 600_000)) return this.cardSupport.ok;
     let ok = false;
-    try { const help = await this.run(['help', 'im', '+messages-send']); ok = help.includes('--content') && help.includes('interactive'); } catch { ok = false; }
-    this.cardSupport = { at: now, ok };
+    try { const help = await this.run(profile, ['help', 'im', '+messages-send']); ok = help.includes('--content') && help.includes('interactive'); } catch { ok = false; }
+    this.cardSupport = { profile, at: now, ok };
     return ok;
   }
   async status(summary = false) {
@@ -308,9 +301,9 @@ export class PushService {
     // Released is what a digest took. What a limit took instead is dropped, and leaves the list as one cleared does.
     const waiting = this.held.filter(item => !item.released);
     if (waiting.length && !isQuietAt(now, settings.quietHours)) {
-      for (const [recipient, group] of byRecipient(waiting, settings.recipient)) {
+      for (const group of byRoute(waiting)) {
         const dedupeKey = group.length === 1 ? group[0].delivery.dedupeKey : undefined;
-        if (this.digest(group, group.length, 'held', recipient, [], dedupeKey)) for (const item of group) item.released = true;
+        if (this.digest(group, group.length, 'held', [], dedupeKey)) for (const item of group) item.released = true;
         else for (const item of group) this.held.splice(this.held.indexOf(item), 1);
       }
     }
@@ -400,7 +393,7 @@ export class PushService {
       }
     };
     if (chatRecipient && !settings.recipient) {
-      const check = this.identity().then(route).finally(() => this.routingChecks.delete(key));
+      const check = this.identity(settings).then(route).finally(() => this.routingChecks.delete(key));
       this.routingChecks.set(key, check);
     } else route();
     return record;
@@ -425,9 +418,11 @@ export class PushService {
     // A notice counts from here, whether it goes out now, waits for a digest or for the night: a minute of quiet is not got around by either.
     if (kind === 'notice' && threadId) this.notices.set(threadId, now);
     const recipient = settings.recipient || identity?.recipient || '';
+    const { profile } = settings;
+    const cached = profile === this.settings().profile ? this.signedInRecipient : '';
+    const pending = (): MergedPush => ({ ...item, delivery: { profile: profile ?? '', recipient: recipient || cached, dedupeKey: digestKey([record.key]) } });
     if (this.quiet(now, settings, urgent)) {
-      const value: MergedPush = { ...item, delivery: { recipient: recipient || this.signedInRecipient, dedupeKey: digestKey([record.key]) } };
-      const held = this.hold(value);
+      const held = this.hold(pending());
       if (!recipient) this.bindSignedInRecipient(held);
       this.dispatch();
       return;
@@ -435,8 +430,8 @@ export class PushService {
     if (!urgent && settings.coalesceEnabled) {
       const bucket = kind === 'scheduled' ? 'scheduled' : threadId ? `thread:${threadId}` : null;
       if (bucket) {
-        const value: MergedPush = { ...item, delivery: { recipient: recipient || this.signedInRecipient, dedupeKey: digestKey([record.key]) } };
-        const { action, flushes } = this.coalescer.offer(JSON.stringify([recipient, bucket]), { at: now, summary: item.summary, value }, now);
+        const value = pending();
+        const { action, flushes } = this.coalescer.offer(JSON.stringify([profile, recipient, bucket]), { at: now, summary: item.summary, value }, now);
         for (const flush of flushes) this.release(flush);
         if (action === 'merge') {
           record.reason = 'coalesced';
@@ -452,7 +447,12 @@ export class PushService {
   }
   /** Persist the selected account while the digest waits, even if the login changes before release. */
   private bindSignedInRecipient(item: MergedPush): void {
-    const lookup = this.recipientLookup ??= this.identity().finally(() => { this.recipientLookup = undefined; });
+    const profile = item.delivery.profile ?? '';
+    let lookup = this.recipientLookups.get(profile);
+    if (!lookup) {
+      lookup = this.identity(item.delivery).finally(() => this.recipientLookups.delete(profile));
+      this.recipientLookups.set(profile, lookup);
+    }
     const check = lookup.then(({ recipient }) => {
       if (this.stopped || !recipient || item.delivery.recipient === recipient) return;
       item.delivery.recipient = recipient;
@@ -478,9 +478,9 @@ export class PushService {
   /** The digest of one merge window: its newest pushes have a line, the earliest are counted, and it stands for all of them. */
   private release(flush: CoalesceFlush<MergedPush>): void {
     const all = [...flush.leftOut, ...flush.entries].map(entry => entry.value);
-    for (const [recipient, group] of byRecipient(all, '')) {
+    for (const group of byRoute(all)) {
       const firstVisible = Math.max(0, group.length - flush.entries.length);
-      this.digest(group.slice(firstVisible), group.length, 'merged', recipient, group.slice(0, firstVisible), group[0].delivery.dedupeKey);
+      this.digest(group.slice(firstVisible), group.length, 'merged', group.slice(0, firstVisible), group[0].delivery.dedupeKey);
     }
   }
   /**
@@ -488,7 +488,7 @@ export class PushService {
    * what quiet hours kept back. `counted` are those it counts without a line of their own. True once
    * the message is queued; false when it is not to be, every push of it dropped or held instead.
    */
-  private digest(items: MergedPush[], total: number, source: 'merged' | 'held', recipient: string, counted: MergedPush[] = [], dedupeKey?: string): boolean {
+  private digest(items: MergedPush[], total: number, source: 'merged' | 'held', counted: MergedPush[] = [], dedupeKey?: string): boolean {
     if (!items.length) return false;
     const all = [...counted, ...items], marks = all.map(item => item.record), now = this.now(), settings = this.view();
     const urgent = all.some(item => tierOf(item.kind) === 'p0');
@@ -511,7 +511,8 @@ export class PushService {
     };
     // Short, and unique to this set of pushes: a retry cannot post the same digest twice.
     const key = dedupeKey ?? digestKey(marks.map(record => record.key));
-    const message = { marks, settings: { ...settings, recipient }, payload: { key, markdown: redactEmails(markdown), bare: redactEmails(bare), card } };
+    const { profile, recipient } = items[0].delivery;
+    const message = { marks, settings: { ...settings, profile, recipient }, payload: { key, markdown: redactEmails(markdown), bare: redactEmails(bare), card } };
     this.deliveries.set(key, message);
     this.queue.push(message);
     return true;
@@ -583,7 +584,7 @@ export class PushService {
         };
         const isTest = item.marks.length > 0 && item.marks.every(record => record.kind === 'test');
         if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); continue; }
-        const identity = item.identity ?? await this.identity();
+        const identity = item.identity ?? await this.identity(item.settings);
         if (this.stopped) return;
         if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); continue; }
         const recipient = item.settings.recipient || identity.recipient;
@@ -596,13 +597,13 @@ export class PushService {
         // The card first where the CLI takes it, then markdown. The bare line is the last try once Feishu refused the content:
         // said by its code, or guessed at once two tries failed that were neither a timeout nor a missing CLI. Those two are
         // not the content's doing, and are retried as they were, whole.
-        const plan: Array<'card' | 'markdown' | 'bare'> = item.settings.cardEnabled && await this.cards() ? ['card', 'markdown'] : ['markdown'];
+        const plan: Array<'card' | 'markdown' | 'bare'> = item.settings.cardEnabled && await this.cards(item.settings.profile) ? ['card', 'markdown'] : ['markdown'];
         let faults = 0;
         for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
           if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); break; }
           const step = plan[Math.min(attempt, plan.length - 1)];
           try {
-            await this.deliver(recipient, item.payload, step);
+            await this.deliver(item.settings.profile, recipient, item.payload, step);
             if (item.brief) {
               const last = this.store.hubSetting<Partial<Record<BriefKind, LastPersonalBrief>>>(LAST_BRIEF_KEY, {});
               this.store.saveHubSetting(LAST_BRIEF_KEY, { ...last, [item.brief.kind]: { text: item.brief.text, sentAt: new Date(this.now()).toISOString() } });
@@ -627,10 +628,10 @@ export class PushService {
       if (this.stopped) done(); else this.abort.signal.addEventListener('abort', done, { once: true });
     });
   }
-  private deliver(recipient: string, payload: Payload, step: 'card' | 'markdown' | 'bare'): Promise<string> {
+  private deliver(profile: string | undefined, recipient: string, payload: Payload, step: 'card' | 'markdown' | 'bare'): Promise<string> {
     const key = ['--idempotency-key', wireKey(payload.key)];
-    if (step === 'card') return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--content', JSON.stringify(buildPushCard(payload.card).card), '--msg-type', 'interactive', ...key]);
-    return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--markdown', '-', ...key], step === 'bare' ? payload.bare : payload.markdown);
+    if (step === 'card') return this.run(profile, ['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--content', JSON.stringify(buildPushCard(payload.card).card), '--msg-type', 'interactive', ...key]);
+    return this.run(profile, ['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--markdown', '-', ...key], step === 'bare' ? payload.bare : payload.markdown);
   }
   dispose() {
     this.stopped = true; this.off(); this.queue.length = 0;

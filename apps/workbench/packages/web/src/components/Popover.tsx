@@ -24,6 +24,8 @@ interface Props {
   openSignal?: number;
   /** Called once when the panel opens, whether by click or by an open signal. */
   onOpen?: () => void;
+  /** Called when the panel transitions between closed and open. */
+  onOpenChange?: (open: boolean) => void;
   /** Read a cold panel before showing it; progress stays in the existing trigger. */
   prepare?: () => Promise<void>;
   /** An owning action is waiting on another modal; let that modal own dismissal and keys. */
@@ -51,6 +53,7 @@ export function Popover({
   disabled,
   openSignal,
   onOpen,
+  onOpenChange,
   prepare,
   suspendDismissal = false,
   children,
@@ -147,9 +150,10 @@ export function Popover({
   }, [openSignal]);
 
   useEffect(() => {
+    if (open !== wasOpen.current) onOpenChange?.(open);
     if (open && !wasOpen.current) onOpen?.();
     wasOpen.current = open;
-  }, [open, onOpen]);
+  }, [open, onOpen, onOpenChange]);
 
   useEffect(() => {
     if ((!open && !preparing) || typeof document === 'undefined') return;

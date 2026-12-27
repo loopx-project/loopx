@@ -34,7 +34,6 @@ CONTENT_OPS_ITEM_NORMALIZATION_PACKET_SCHEMA_VERSION = "content_ops_item_normali
 
 _MAX_ITEM_FILE_BYTES = 256 * 1024
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
-_GITHUB_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/(\d+)/?$")
 _UNSAFE_TOKEN_CHARS_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 _WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _KNOWN_DOC_EXTENSION_RE = re.compile(r"\.(?:md|markdown|mdx|txt|rst|org|html|json)$")
@@ -427,10 +426,12 @@ def _derive_legacy_source_refs(record: Mapping[str, Any]) -> list[str]:
             raise ValueError("source_pr must be a public GitHub pull request URL")
         cleaned_pr = pr_url.strip()
         _reject_local_path_value(cleaned_pr, field="source_pr")
-        match = _GITHUB_PR_URL_RE.fullmatch(cleaned_pr)
+        from ..issue_fix.github_public import GITHUB_PULL_URL
+
+        match = GITHUB_PULL_URL.fullmatch(cleaned_pr.removesuffix("/"))
         if match is None:
             raise ValueError("source_pr must match https://github.com/<owner>/<repo>/pull/<number>")
-        pr_token = f"github-pr:{match.group(1)}"
+        pr_token = f"github-pr:{match.group('number')}"
         prior_origin = seen_origins.get(pr_token)
         if prior_origin is not None:
             if prior_origin not in {pr_token, cleaned_pr}:

@@ -453,6 +453,14 @@ def test_projected_vision_replan_settles_without_a_meta_successor(
         "lesson": "The prior work ran; assess target value and full cost before changing scope.",
     }
     second_path.write_text(json.dumps(second))
+    rc, alias_only = _run_cli(registry, runtime, *_projected_cli_args(
+        next_refresh, turn_instance_id=next_turn), cwd=project)
+    assert rc != 0 and "bound Todo" in alias_only["error"] and not alias_only.get("appended")
+    assert _spend_run_count(runtime) == 2
+    observed, = next_control["decision_followthrough"]["observations"]
+    assert observed["todo_id"] == SELECTED_REPLAN_TODO_ID
+    second["stride_decision"]["previous_review"]["evidence_refs"].append(observed["evidence_ref"])
+    second_path.write_text(json.dumps(second))
     reviewed = call(*_projected_cli_args(next_refresh, turn_instance_id=next_turn))
     assert reviewed["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True
     second_run = json.loads(Path(reviewed["json_path"]).read_text())

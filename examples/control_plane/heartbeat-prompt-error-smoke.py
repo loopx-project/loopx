@@ -6,13 +6,12 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL_ID = "heartbeat-error-goal"
-ACTIVE_STATE = Path("/tmp/heartbeat-error-goal/ACTIVE_GOAL_STATE.md")
-REGISTRY = Path("/tmp/heartbeat-error-goal/registry.json")
 AGENT_ID = "codex-side-bypass"
 SCOPE = "scope without identity"
 INVALID_SCOPE = "invalid <scope>"
@@ -37,9 +36,15 @@ def assert_failure_payload(payload: dict) -> None:
 
 
 def main() -> int:
-    ACTIVE_STATE.parent.mkdir(parents=True, exist_ok=True)
-    ACTIVE_STATE.write_text("# Active State\n", encoding="utf-8")
-    REGISTRY.write_text(
+    with tempfile.TemporaryDirectory(prefix="heartbeat-error-") as tmp:
+        return check_errors(Path(tmp).resolve())
+
+
+def check_errors(root: Path) -> int:
+    active_state = root / "ACTIVE_GOAL_STATE.md"
+    registry = root / "registry.json"
+    active_state.write_text("# Active State\n", encoding="utf-8")
+    registry.write_text(
         json.dumps(
             {
                 "goals": [
@@ -61,7 +66,7 @@ def main() -> int:
         "--goal-id",
         GOAL_ID,
         "--active-state",
-        str(ACTIVE_STATE),
+        str(active_state),
         "--agent-scope",
         SCOPE,
     )
@@ -73,7 +78,7 @@ def main() -> int:
     assert "Copy this task body into a Codex App heartbeat automation." not in markdown, markdown
     assert "````text\n\n````" not in markdown, markdown
     assert f"- goal_id: `{GOAL_ID}`" in markdown, markdown
-    assert f"- active_state = resolved_active_state: `{ACTIVE_STATE}`" in markdown, markdown
+    assert f"- active_state = resolved_active_state: `{active_state}`" in markdown, markdown
     assert "- active_state_source: `explicit`" in markdown, markdown
     assert f"- agent_scopes: `['{SCOPE}']`" in markdown, markdown
     assert "- thin: `True`" in markdown, markdown
@@ -86,7 +91,7 @@ def main() -> int:
         "--goal-id",
         GOAL_ID,
         "--active-state",
-        str(ACTIVE_STATE),
+        str(active_state),
         "--agent-scope",
         SCOPE,
     )
@@ -97,12 +102,12 @@ def main() -> int:
         "--format",
         "json",
         "--registry",
-        str(REGISTRY),
+        str(registry),
         "heartbeat-prompt",
         "--goal-id",
         GOAL_ID,
         "--active-state",
-        str(ACTIVE_STATE),
+        str(active_state),
         "--agent-id",
         AGENT_ID,
         "--agent-scope",

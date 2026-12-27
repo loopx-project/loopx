@@ -8,10 +8,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 
 from loopx.cli import main as cli_main
-from loopx.control_plane import effect_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 REPO = Path(__file__).resolve().parents[2]
@@ -20,11 +19,11 @@ WAITING = "todo_waiting"
 PREREQUISITE = "todo_prerequisite"
 FALLBACK = "todo_fallback"
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(params=["file", "sqlite"])
-def canonical_dependency(request, tmp_path, monkeypatch):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def canonical_dependency(request, tmp_path):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     state.write_text("# Synthetic dependency execution\n\n## Agent Todo\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [{
@@ -81,14 +80,7 @@ def canonical_dependency(request, tmp_path, monkeypatch):
         assert code == expected_exit, stdout_buf.getvalue() + stderr_buf.getvalue()
         return json.loads(stdout_buf.getvalue())
 
-    try:
-        yield cli
-    finally:
-        if request.param == "sqlite":
-            scoped_dir = effect_runtime._runtime_dir()
-            if any(scoped_dir.glob("runtime-*.json")):
-                effect_runtime.restart_effect_runtime(wait_for_exit=True)
-            effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)
+    yield cli
 
 
 def _acquire(cli, todo_id, owner, key, version=0, expected_exit=0):

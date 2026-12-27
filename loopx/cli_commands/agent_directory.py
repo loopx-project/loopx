@@ -8,11 +8,35 @@ they get names its own limits instead of implying presence it cannot see.
 
 from __future__ import annotations
 
-from ..agent_registry import load_goal_from_registry
-from ..control_plane.agents.directory import build_peer_agent_directory, explain_agent_routing
-from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError
-from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
+from importlib import import_module
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "load_goal_from_registry": ("..agent_registry", "load_goal_from_registry"),
+    "build_peer_agent_directory": ("..control_plane.agents.directory", "build_peer_agent_directory"),
+    "explain_agent_routing": ("..control_plane.agents.directory", "explain_agent_routing"),
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "EffectRuntimeRemoteError": ("..control_plane.effect_runtime", "EffectRuntimeRemoteError"),
+    "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK": ("..status", "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK"),
+    "collect_status": ("..status", "collect_status"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 def register_agent_directory(subparsers, add_format):
@@ -48,7 +72,7 @@ def register_agent_directory(subparsers, add_format):
 
 
 def handle_agent_directory(args, registry_path, runtime_root, print_payload, output_format):
-    goal = load_goal_from_registry(registry_path, args.goal_id)
+    goal = _lazy("load_goal_from_registry")(registry_path, args.goal_id)
     if not goal:
         payload = {
             "ok": False,
@@ -66,16 +90,18 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
         if args.routing_for is not None:
             if args.cursor is not None:
                 raise ValueError("--cursor applies only to peer listings")
-            payload = explain_agent_routing(goal, agent_id=args.agent_id, action_kind=args.routing_for)
+            payload = _lazy("explain_agent_routing")(
+                goal, agent_id=args.agent_id, action_kind=args.routing_for
+            )
             print_payload(payload, output_format(args), render_agent_directory)
             return 0
-        status_payload = collect_status(
+        status_payload = _lazy("collect_status")(
             registry_path=registry_path,
             runtime_root_override=str(runtime_root) if runtime_root else args.runtime_root,
-            limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
+            limit=_lazy("AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK"),
             goal_id=args.goal_id,
         )
-        payload = build_peer_agent_directory(
+        payload = _lazy("build_peer_agent_directory")(
             status_payload,
             goal_id=args.goal_id,
             caller_agent_id=args.agent_id,
@@ -86,8 +112,8 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
         TypeError,
         OSError,
         KeyError,
-        EffectRuntimeRemoteError,
-        LocalCoordinationAuthorityUnavailable,
+        _lazy("EffectRuntimeRemoteError"),
+        _lazy("LocalCoordinationAuthorityUnavailable"),
     ) as exc:
         payload = {
             "ok": False,
@@ -151,6 +177,14 @@ def render_agent_directory(payload):
             f"{work.get('todo_status') or ''} {work.get('priority') or ''} "
             f"claim_age={work.get('claim_age_state') or 'n/a'}{membership}"
         )
+        if work.get("claimed_by"):
+            lines[-1] += f" claimed_by={work['claimed_by']}"
+        if work.get("record_refs"):
+            lines[-1] += " records=" + ",".join(work["record_refs"])
+        if dependency := work.get("resume_dependency"):
+            lines[-1] += f" waits_for={dependency['kind']}:{dependency['target']}"
+    for step, guidance in (payload.get("collaboration") or {}).items():
+        lines.append(f"{step}: {guidance}")
     rollup = payload.get("rollup")
     if rollup:
         lines.append(

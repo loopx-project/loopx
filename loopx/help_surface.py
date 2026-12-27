@@ -11,6 +11,7 @@ from .cli_runtime import (
 )
 
 HELP_FLAGS = {"-h", "--help"}
+_CODEX_GOAL = "$loopx <goal>"
 
 
 def register_command_reference(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -36,7 +37,7 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             },
             {
                 "command": "/loopx <goal text>",
-                "purpose": "Start or continue one concrete long-running goal through the agent.",
+                "purpose": f"Start or continue a goal on slash-command hosts. In Codex use `{_CODEX_GOAL}`.",
             },
             {
                 "command": "loopx doctor",
@@ -161,11 +162,11 @@ COMMAND_GROUPS: list[dict[str, object]] = [
         "commands": [
             {
                 "command": "Codex App automation",
-                "purpose": "Use `/loopx <goal>` and let the app create or refresh the heartbeat automation.",
+                "purpose": f"Use `{_CODEX_GOAL}` and let the app create or refresh the heartbeat automation.",
             },
             {
                 "command": "Codex CLI visible goal",
-                "purpose": "Stay in the visible TUI; use `loopx codex-cli-bootstrap-message` for setup when needed.",
+                "purpose": f"Use `{_CODEX_GOAL}` in the visible TUI. Run `loopx codex-cli-bootstrap-message` for setup when needed.",
             },
             {
                 "command": "Claude Code /loop",
@@ -517,7 +518,7 @@ def render_concise_help(
             "",
             "Start here:",
             "  /loopx                         Ask the agent to inspect LoopX state.",
-            "  /loopx <goal text>             Start or continue a concrete long-running goal.",
+            f"  /loopx <goal text>             Start or continue a goal. In Codex use {_CODEX_GOAL}.",
             "  loopx doctor                   Check install, PATH, release snapshot, and skills.",
             "  loopx slash-commands --install Refresh host slash-command skill files.",
             "  loopx preset list              Show safe preset start packets.",
@@ -536,8 +537,8 @@ def render_concise_help(
             "  loopx quota should-run         Decide whether the next agent turn should run.",
             "",
             "Run the loop:",
-            "  Codex App      use /loopx <goal>; let the app set the heartbeat automation.",
-            "  Codex CLI      keep visible TUI; run loopx codex-cli-bootstrap-message.",
+            f"  Codex App      use {_CODEX_GOAL} and let the app set the heartbeat automation.",
+            f"  Codex CLI      use {_CODEX_GOAL} in the visible TUI. Setup: loopx codex-cli-bootstrap-message.",
             "  Claude Code    use installed /loopx skills; adapter only for gated native /loop.",
             "  OpenCode       opt into the goal bridge, then use loopx_goal_activate.",
             "  KunlunCode     run loopx-kunluncode connect, then loopx-kunluncode run.",

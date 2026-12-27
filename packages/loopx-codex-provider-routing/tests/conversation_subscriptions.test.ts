@@ -43,3 +43,20 @@ test("only a fresh, approved exhausted preference permits subscription failover"
     assert.equal(route(spent, change).fallback, undefined);
   }
 });
+
+test("desktop uncertainty isolates only the unverified subscription", () => {
+  const desktop = {...account("primary"), availability: "unknown"};
+  const shared = {...account("shared"), primary_used: 20};
+  const input = {...native, active_slot: desktop.slot, action: "quota_unknown", accounts: [desktop, shared],
+    policy: {...native.policy, managed_subscription_failover: true}};
+  const route = (change = {}) => conversationSubscriptions({now, preferred: desktop.slot, native: {...input, ...change}});
+  assert.deepEqual(route(), {slots: [shared.slot]});
+  assert.deepEqual(route({policy: native.policy}), {slots: [shared.slot]});
+  for (const change of [{accounts: [shared]}, {accounts: [desktop, desktop, shared]},
+      {accounts: [account("primary"), shared]}, {accounts: [{...desktop, observed_at: 79}, shared]},
+      {accounts: [desktop, {...shared, observed_at: 79}]}, {accounts: [desktop, shared, shared]},
+      {action: "switching"}, {login_matches: false}, {api_active: true}, {recovery_required: true},
+      {observer: {state: "stopped"}}]) {
+    assert.deepEqual(route(change), {slots: []});
+  }
+});

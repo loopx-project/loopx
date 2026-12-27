@@ -1,48 +1,28 @@
 from __future__ import annotations
 
 import argparse
-from functools import cache, partial
+from functools import partial
 import sys as _sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
 
-from ..capabilities.explore.composition_frontier import (
-    project_live_explore_composition_frontier as project_live_explore_composition_frontier,
-)
+from ..capabilities.explore.composition_frontier import project_live_explore_composition_frontier as project_live_explore_composition_frontier
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
-from ..control_plane.agents.workspace_guard import capture_delivery_workspace
-from ..control_plane.goals.first_party_host_admission import (
-    FirstPartyHostGoalAdmission,
-)
+from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.execution_preparation import (
     active_task_lease_matches_prepared_receipt,
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
 )
-from ..control_plane.quota.heartbeat_receipt import (
-    ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt,
-)
-from ..control_plane.quota.live_decision import (
-    build_live_quota_should_run_decision as build_live_quota_should_run_decision,
-)
-from ..control_plane.quota.settlement import (
-    SettlementIdentity,
-    SettlementStepKind,
-    read_heartbeat_settlement,
-)
-from ..control_plane.quota.settlement_workspace_causality import (
-    build_delivery_workspace_causality,
-)
-from ..control_plane.quota.spend_sources import (
-    quota_spend_source_for_execution_context as quota_spend_source_for_execution_context,
-)
-from ..control_plane.work_items.autonomous_replan_obligation import (
-    replan_obligation_id_from_packet,
-)
+from ..control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt
+from ..control_plane.quota.live_decision import build_live_quota_should_run_decision as build_live_quota_should_run_decision
+from ..control_plane.quota.settlement import SettlementStepKind, read_heartbeat_settlement
+from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context as quota_spend_source_for_execution_context
+from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
 from ..control_plane.todos.durable_completion import read_durable_completion_evidence
 from ..control_plane.turn_driver import (
     build_loopx_turn_command_validator,
@@ -67,6 +47,7 @@ from .turn_decision import (
     current_turn_host_launch_decision,
 )
 from .turn_settlement_probes import (
+    resolve_turn_settlement_identity,
     EXACT_SETTLEMENT_READBACK_NOT_FOUND as EXACT_SETTLEMENT_READBACK_NOT_FOUND,
     append_turn_settlement_event,
     build_turn_settlement_resolvers,
@@ -85,6 +66,7 @@ from .turn_todo_writeback import (
     write_turn_validated_completion,
 )
 from .turn_run_once_host_wiring import (
+    bind_turn_completion_workspace,
     build_turn_run_once_exception_payload,
     build_turn_settlement_callbacks,
     finalize_turn_run_once_result,
@@ -164,7 +146,16 @@ def execute_turn_run_once(
             goal_admission=goal_admission if args.execute else None,
             terminal_role_replay=terminal_role_replay)
         selected_todo = execution_context["selected_todo"]
-        if task_validator is None and getattr(args, "role_task_validation", None) is None and native_host_runner is None and args.agent_id:
+        # Adapter-free recovery must let the locked journal decide whether
+        # the saved result still needs an explicit validation command.
+        adapter_free_resume = args.host == "generic-cli" and raw_argv is None
+        if (
+            task_validator is None
+            and getattr(args, "role_task_validation", None) is None
+            and native_host_runner is None
+            and args.agent_id
+            and not adapter_free_resume
+        ):
             from ..control_plane.coordination.local_authority import local_authority_is_promoted
             from ..control_plane.turn_driver.command_validation import CanonicalTaskValidationUnavailable, CanonicalTurnTaskValidation
             from ..control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
@@ -191,7 +182,9 @@ def execute_turn_run_once(
                 except CanonicalTaskValidationUnavailable:
                     pass
                 else:
-                    tracker.allow_undeclared_progress = not read_only_host
+                    tracker.allow_undeclared_progress = (
+                        args.host in {"codex-cli", "oar", "dsh"} and not read_only_host
+                    )
                     if tracker.task_validator is not None or (tracker.observing_undeclared_task and tracker.allow_undeclared_progress):
                         task_validator = tracker.build_validator()
         if native_host_runner is None and args.agent_id and "executor_handoff_orientation" not in payload:
@@ -291,40 +284,9 @@ def execute_turn_run_once(
             if isinstance(payload.get("transaction"), Mapping)
             else {}
         )
-        settlement_plan = (
-            transaction.get("settlement_plan")
-            if isinstance(transaction.get("settlement_plan"), Mapping)
-            else {}
+        settlement_identity = resolve_turn_settlement_identity(
+            transaction, goal_id=args.goal_id, agent_id=args.agent_id, selected_todo=selected_todo,
         )
-        raw_identity = (
-            settlement_plan.get("identity")
-            if isinstance(settlement_plan.get("identity"), Mapping)
-            else {}
-        )
-        settlement_identity = SettlementIdentity(
-            goal_id=str(raw_identity.get("goal_id") or args.goal_id),
-            agent_id=str(raw_identity.get("agent_id") or args.agent_id),
-            todo_id=str(
-                raw_identity.get("todo_id") or selected_todo.get("todo_id") or ""
-            ),
-            turn_instance_id=str(
-                raw_identity.get("turn_instance_id")
-                or transaction.get("turn_instance_id")
-                or transaction.get("turn_key")
-                or ""
-            ),
-            replan_obligation_id=(raw_identity.get("replan_obligation_id")
-                                  if isinstance(raw_identity, Mapping) else None),
-            request_subject=raw_identity.get("request_subject"),
-            work_lane_obligation_id=(raw_identity.get("work_lane_obligation_id")
-                                     if isinstance(raw_identity, Mapping) else None),
-        )
-        persisted_effect_id = str(raw_identity.get("effect_id") or "")
-        if (
-            persisted_effect_id
-            and persisted_effect_id != settlement_identity.effect_id
-        ):
-            raise ValueError("Turn settlement identity effect_id is inconsistent")
         replan_guard_scoped = execution_context["replan_guard_scoped"]
         replan_obligation_id = (
             replan_obligation_id_from_packet(
@@ -347,55 +309,13 @@ def execute_turn_run_once(
             runtime_root=runtime_root, settlement_identity=settlement_identity,
         )
 
-        writeback_contract = execution_context["writeback"]
-        selected_todo_workspace_causality = (
-            build_delivery_workspace_causality(
-                selected_todo,
-                source="selected_todo_contract",
-            )
-            if isinstance(selected_todo, Mapping) and selected_todo.get("todo_id")
-            else None
+        workspace = bind_turn_completion_workspace(
+            project=project, registry_path=registry_path, goal_id=args.goal_id,
+            selected_todo=selected_todo, writeback=execution_context["writeback"],
+            settlement_identity=settlement_identity,
+            native_validation=native_host_runner is not None and task_validator is not None,
         )
-        delivery_workspace_path = (
-            project
-            if isinstance(
-                writeback_contract.get("delivery_workspace_causality"), dict
-            )
-            and not (settlement_identity.replan_obligation_id and not selected_todo)
-            and (
-                selected_todo_workspace_causality is None
-                or selected_todo_workspace_causality.get("requirement") != "not_required"
-            )
-            else None
-        )
-        # A non-delivery task has no repository spend requirement. Its
-        # declared completion check still belongs to the native checkout.
-        validation_only = (
-            native_host_runner is not None and task_validator is not None
-            and selected_todo_workspace_causality is not None
-            and selected_todo_workspace_causality.get("requirement") == "not_required"
-        )
-
-        @cache
-        def completion_workspace() -> dict[str, Any] | None:
-            # Admission guards the checkout before dispatch. The revision to
-            # validate is the one the host *delivered*, including its commits.
-            if validation_only:
-                from ..control_plane.todos.completion_validation import native_validation_checkout
-
-                return native_validation_checkout(registry_path, args.goal_id, project)
-            if delivery_workspace_path is None:
-                return None
-            snapshot = capture_delivery_workspace(
-                delivery_workspace_path,
-                peer_independent_worktree_required=bool(selected_todo.get("task_repository")),
-                repository_source="turn.delivery_workspace",
-            )
-            if selected_todo.get("task_repository") and not snapshot:
-                raise ValueError("the selected delivery workspace could not be verified")
-            return snapshot
-
-        if (delivery_workspace_path is not None or validation_only) and task_validator is not None:
+        if workspace.validation_path is not None and task_validator is not None:
             validate_delivery = task_validator
 
             def validate_delivered_revision(
@@ -404,7 +324,7 @@ def execute_turn_run_once(
                 if result.get("result_kind") == LoopXTurnResultKind.VALIDATED_COMPLETION.value:
                     # Freeze before running any independent command. Completion
                     # rechecks this snapshot, including the revision and layout.
-                    completion_workspace()
+                    workspace.capture()
                 return validate_delivery(plan, result)
 
             task_validator = validate_delivered_revision
@@ -437,13 +357,17 @@ def execute_turn_run_once(
                     refresh_state_run, original=settlement_identity, root=runtime_root, **params,
                 ),
                 split_vision_fn=split_candidate_vision,
+                ordinary_todo=(
+                    execution_context["effective_action"] == EffectiveAction.NORMAL_RUN.value
+                    and execution_context["replan_action_packet"] is None and bool(settlement_identity.todo_id)
+                ),
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
                 agent_id=args.agent_id,
                 selected_todo=selected_todo,
                 settlement_identity=settlement_identity,
-                delivery_workspace_path=delivery_workspace_path,
+                delivery_workspace_path=workspace.delivery_path,
                 task_lease_proof=task_lease_proof,
                 rebound_lease_active=rebound_lease_active,
                 expected_writeback_source=(cached_completion_lease or {}).get("expected_writeback_source"),
@@ -531,6 +455,19 @@ def execute_turn_run_once(
             require_effect_ref(effect_ref, SettlementStepKind.DURABLE_WRITEBACK)
             if args.execute and completion_todo_id is None:
                 rebind_resumed_settlement_lease()
+                # A prepared lease alone cannot identify a recoverable result.
+                # Once progress is validated, give Quota the original journal
+                # before refresh can lose the lease or encounter a busy writer.
+                if (
+                    native_host_runner is not None and task_lease_proof
+                    and settlement_identity.todo_id and not replan_obligation_id
+                    and result.get("result_kind") in (
+                        LoopXTurnResultKind.VALIDATED_PROGRESS.value, LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    )
+                ):
+                    bind_heartbeat_settlement_receipt(
+                        host_dispatch_turn_key=transaction["turn_key"], progress_writeback_only=True,
+                    )
             staged_successor, materialization_failure = (
                 materialize_replan_successor_before_refresh(
                     payload,
@@ -662,8 +599,8 @@ def execute_turn_run_once(
                 ),
                 note=str(result["next_action"]),
                 agent_id=args.agent_id,
-                completion_delivery_workspace=completion_workspace(),
-                completion_validation_workspace_path=project if validation_only else delivery_workspace_path,
+                completion_delivery_workspace=workspace.capture(),
+                completion_validation_workspace_path=workspace.validation_path,
                 **resolve_completion_lease(),
             )
             if completion.get("ok") is not True:
@@ -795,8 +732,7 @@ def execute_turn_run_once(
                         details={"command": "turn recovery probe", "no_followup": prior["continuation"] == "no_followup"})
                 if (
                     args.execute
-                    and selected_todo_workspace_causality is not None
-                    and selected_todo_workspace_causality.get("requirement") == "not_required"
+                    and workspace.delivery_exempt
                     and retained.workspace_causality is None
                 ):
                     bind_heartbeat_settlement_receipt()
@@ -875,7 +811,7 @@ def execute_turn_run_once(
             runtime_root=runtime_root,
             runtime_root_arg=runtime_root_arg,
             goal_ref=goal_ref,
-            delivery_workspace_path=delivery_workspace_path,
+            workspace=workspace,
             settlement_identity=settlement_identity,
             native_task=native_host_runner is not None,
             replan_guard_scoped=replan_guard_scoped,
@@ -1014,7 +950,7 @@ def execute_turn_run_once(
             ),
             host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
-        finalized = finalize_turn_run_once_result(
+        return finalize_turn_run_once_result(
             result,
             args=args,
             payload=payload,
@@ -1027,28 +963,9 @@ def execute_turn_run_once(
             goal_ref=goal_ref,
             wiring=wiring,
             writeback_abort_metadata=writeback_abort_metadata,
+            resolved_exec_config=resolved_exec_config,
             run_once_module=_sys.modules[__name__],
         )
-        if resolved_exec_config.get("active") is True and isinstance(finalized, dict):
-            finalized["turn_execution_config"] = dict(resolved_exec_config["projection"])
-        if args.execute and args.agent_id and isinstance(finalized, Mapping) and not finalized.get("replayed"):
-            from ..control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
-            from ..control_plane.turn_driver.session_recovery import observe_turn_executor_activity
-
-            effects = finalized.get("effects")
-            committed = finalized.get("status") == "committed"
-            obligation, _ = admitted_replan_obligation_and_packet(payload)
-            observe_turn_executor_activity(
-                runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, host=args.host,
-                runtime_id=getattr(args, "oar_runtime", None),
-                work_attempted=bool(isinstance(effects, Mapping) and effects.get("host_invoked") is True and selected_todo.get("todo_id")),
-                turn_committed=committed,
-                committed_replan=obligation if (
-                    committed and settlement_identity.replan_obligation_id
-                    and obligation.get("obligation_id") == settlement_identity.replan_obligation_id
-                ) else None,
-            )
-        return finalized
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         return build_turn_run_once_exception_payload(
             exc,

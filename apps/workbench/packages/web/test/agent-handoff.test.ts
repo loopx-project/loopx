@@ -5,6 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { hasLinkedReceiver, type AgentHandoff } from '../src/loopx/launch';
 import { isLoopxRow } from '../src/sidebar';
 import type { Thread } from '../src/api';
+import { openOriginalTools } from './popover-test-utils';
 
 const source = { goalId: 'book', agentId: 'editor', goalInstanceId: 'edition' };
 const handoff: AgentHandoff = { source, sessionId: 'received', turnId: 'receipt', model: 'example', effort: 'high', phase: 'completed' };
@@ -62,10 +63,14 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
   assert.match(text(), /Finished proofing/);
+  await openOriginalTools(ui);
   const toggle = ui.root.findByProps({ 'data-managed-continue': 'true' });
   assert.equal(toggle.props['aria-checked'], false);
   assert.equal(toggle.props['aria-label'], tr('loopx.handoff.managedContinue'));
+  assert.equal(toggle.props.role, 'switch');
   assert.equal(toggle.props.className, 'personal-switch');
+  assert.ok(ui.root.findByProps({ className: 'pop-item original-continue-row' }),
+    'PR C exposes continuation as a labelled + menu row while retaining the canonical switch semantics');
   assert.doesNotMatch(text(), /HANDOFF_READ/);
   assert.equal(ui.root.findAllByProps({ className: 'handoff-details' }).length, 1);
   assert.equal(ui.root.findAllByType('textarea').length, 1);
@@ -101,7 +106,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, false);
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
   assert.ok(ui.root.findByProps({ className: 'original-composer' }).findByProps({ type: 'submit' })
-    .children.includes(tr('common.send')));
+    .props['aria-label'] === tr('common.send'));
   turnLimit = '5';
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
@@ -175,11 +180,12 @@ test('handoff starts with continuation on and shows the registered minimum witho
 
 test('a long cadence is never labeled stalled while an unavailable checkout gets an explicit recovery', async () => {
   const { continuationNotice } = await import('../src/components/OriginalConversations');
-  const { t: tr, formatDateTime } = await import('../src/i18n');
+  const { t: tr } = await import('../src/i18n');
+  const { formatWakeLabel } = await import('../src/loopx/next-wake');
   const now = Date.UTC(2031, 0, 2, 2);
   const nextAt = now + 720 * 60_000;
   const snapshot = { state: 'scheduled', checkedAt: now - 200_000, nextAt, worktree: false, action: null };
-  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.earliest', formatDateTime(nextAt)), retry: false });
+  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt, now)!, retry: false });
   assert.deepEqual(continuationNotice(snapshot, nextAt + 1), { text: tr('loopx.handoff.outdated'), retry: true });
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required', checkedAt: now }, now)?.retry, false);
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required' }, now)?.retry, true);
@@ -192,7 +198,8 @@ test('a long cadence is never labeled stalled while an unavailable checkout gets
 
 test('the managed reader keeps the receiver status and its actions together outside the scrolling messages', async t => {
   const { ManagedConversation } = await import('../src/components/OriginalConversations');
-  const { t: tr, formatDateTime, localeTag } = await import('../src/i18n');
+  const { t: tr, localeTag } = await import('../src/i18n');
+  const { formatWakeLabel } = await import('../src/loopx/next-wake');
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
   Object.assign(globalThis, { React });
   t.after(() => {
@@ -233,6 +240,7 @@ test('the managed reader keeps the receiver status and its actions together outs
     }));
   });
   t.after(async () => { await act(async () => ui.unmount()); });
+  await openOriginalTools(ui);
   const bar = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
   assert.ok(bar.findAllByType('button').some(item => item.children.includes(tr('loopx.attached.source'))));
   assert.equal(bar.findByProps({ role: 'switch' }).props['aria-checked'], true);
@@ -249,12 +257,12 @@ test('the managed reader keeps the receiver status and its actions together outs
   const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
   assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
   const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
-  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
   // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
   assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
-  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
 });
 
 test('a recent native reply ends its long submission without renewing unrelated or expired checks', async () => {
@@ -345,6 +353,7 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.match(text(), /Latest chapter delivered/);
   assert.equal(openedCount, 1);
   assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
+  await openOriginalTools(ui);
   assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
   assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
   const techFold = ui.root.findByProps({ className: 'original-tech-fold' });
@@ -681,4 +690,105 @@ test('a late response cannot replace a new Goal incarnation with the same receiv
   assert.equal(requests, 2);
   assert.match(JSON.stringify(ui.toJSON()), /Reply for replacement/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Reply for edition/);
+});
+
+test('AgentHandoffDialog offers direct jump to Goal managed sessions on handoff_conflict', async t => {
+  const { AgentHandoffDialog } = await import('../src/components/AgentHandoffDialog');
+  const { t: tr } = await import('../src/i18n');
+  const priorReact = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  const priorDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    assert.equal(path, '/api/loopx/agent-handoff/external');
+    return Response.json({ error: 'conflict', code: 'handoff_conflict' }, { status: 409 });
+  });
+  const openedGoals: string[] = [];
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (priorReact) Object.defineProperty(globalThis, 'React', priorReact);
+    else Reflect.deleteProperty(globalThis, 'React');
+    if (priorDoc) Object.defineProperty(globalThis, 'document', priorDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  await act(async () => {
+    ui = create(React.createElement(AgentHandoffDialog, {
+      thread: { id: 'external', title: 'Project review', loopx: { goalId: 'sample-project' } } as any,
+      token: 'test',
+      onClose() {},
+      onOpen() {},
+      onOpenConflict: (goalId) => openedGoals.push(goalId),
+    }));
+  });
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), tr('loopx.handoff.conflict'));
+  const jump = ui.root.findByProps({ 'data-open-conflict': 'true' });
+  assert.equal(jump.children.join(''), tr('loopx.handoff.open'));
+  act(() => jump.props.onClick());
+  assert.deepEqual(openedGoals, ['sample-project']);
+});
+
+test('Codex-only quota recovery keeps the original selection and asks the user to restore access', async t => {
+  const { AgentHandoffDialog } = await import('../src/components/AgentHandoffDialog');
+  const { t: tr } = await import('../src/i18n');
+  const priorReact = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  const priorDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+  const source = { goalId: 'book', agentId: 'editor', goalInstanceId: 'edition' };
+  const completed = { source, sessionId: 'receiver', turnId: 'receipt', model: 'example', effort: 'high', phase: 'completed' };
+  const base = { agentId: 'editor', goalId: 'book', revision: 'revision', updatedAt: 'now',
+    cadence: { minIntervalMinutes: 0, eligibleNow: true, nextEligibleAtMs: null },
+    continuation: { hostWake: false, parked: false, schedules: 0, resume: false, autoHandover: false },
+    models: [{ id: 'example', label: 'Example', efforts: ['high'] }], destinations: [] };
+  let reads = 0;
+  let writes = 0;
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.equal(path, '/api/loopx/agent-handoff/external');
+    if (init.method === 'GET') {
+      reads++;
+      return Response.json(reads === 1 ? base : { ...base,
+        handoff: { source, sessionId: 'receiver', phase: 'reading', model: 'example', effort: 'high' } });
+    }
+    writes++;
+    if (writes === 1) return Response.json({ error: 'quota', code: 'handoff_quota' }, { status: 409 });
+    return Response.json({ handoff: completed });
+  });
+  let opened: unknown;
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (priorReact) Object.defineProperty(globalThis, 'React', priorReact);
+    else Reflect.deleteProperty(globalThis, 'React');
+    if (priorDoc) Object.defineProperty(globalThis, 'document', priorDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  await act(async () => {
+    ui = create(React.createElement(AgentHandoffDialog, {
+      thread: { id: 'external', title: 'Project review' } as Thread, token: 'test',
+      onClose() {}, onOpen(result) { opened = result; },
+    }));
+  });
+  assert.equal(reads, 1);
+  await act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
+  assert.equal(writes, 1);
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), tr('loopx.handoff.quota'));
+  assert.doesNotMatch(tr('loopx.handoff.quota'), /切换其他执行器/);
+  await act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
+  assert.equal(reads, 2);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(ui.root.findByProps({ className: 'primary' }).children.join(''), tr('loopx.handoff.resume'));
+  await act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
+  assert.equal(writes, 2);
+  assert.deepEqual(opened, completed);
+});
+
+test('handoff quota guidance never suggests changing the locked executor', async () => {
+  const { en } = await import('../src/i18n/locales/en');
+  const { ja } = await import('../src/i18n/locales/ja');
+  const { zh } = await import('../src/i18n/locales/zh');
+  assert.doesNotMatch(en['loopx.handoff.quota'], /another executor/i);
+  assert.doesNotMatch(zh['loopx.handoff.quota'], /切换其他执行器/);
+  assert.doesNotMatch(ja['loopx.handoff.quota'], /別の実行環境/);
+  assert.match(en['loopx.handoff.quota'], /same selection/i);
+  assert.match(zh['loopx.handoff.quota'], /重试原选择/);
+  assert.match(ja['loopx.handoff.quota'], /同じ選択/);
 });

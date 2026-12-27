@@ -64,10 +64,12 @@ def _safe_history_list(row: Mapping[str, Any]) -> list[Any]:
     return list(row["context_recovery_history"]) if isinstance(row.get("context_recovery_history"), list) else []
 
 
-def _external_lifecycle(operation: str, **payload: Any) -> dict[str, Any]:
-    return effect_runtime.effect_runtime_result(
-        "collaboration.conversation.external_request_lifecycle", {"operation": operation, **payload},
-    )
+def _external_lifecycle(operation: str, **payload: object) -> dict[str, Any]:
+    raw = payload.get("row")
+    strip = isinstance(raw, Mapping) and "attachments" in raw
+    rpc = {**payload, "row": {k: v for k, v in raw.items() if k != "attachments"}} if strip else payload
+    res = effect_runtime.effect_runtime_result("collaboration.conversation.external_request_lifecycle", {"operation": operation, **rpc})
+    return {**res, "row": {**res["row"], "attachments": raw["attachments"]}} if strip and isinstance(res.get("row"), Mapping) else res
 
 
 class ChatExternalConversations(ExternalStewardCommissionMixin):
@@ -209,7 +211,11 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         elif turn.get("status") == "failed" and session.get("agent_id") == "codex":
             # Native history cannot see a newer request that is still in the FIFO.
             # Read the Core receipt when the source journal has not settled yet.
-            later_equivalent = later_equivalent_source_input(row, read_source_controls, store.turn_for_client)
+            later_equivalent = later_equivalent_source_input(
+                row, read_source_controls, store.turn_for_client,
+                delivered_match=(result_review_evidence.delivered_reply_matcher(store, session, turn)
+                    if turn.get("error_code") == "server_restarted" and session.get("steward_context") else None),
+            )
         from ...chat.manager import steward_machine_defaults
         recovery_row = {key: value for key, value in row.items() if key != "attachments"}
         review_preparation = None

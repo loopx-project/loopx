@@ -4,19 +4,53 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .capabilities.pr_review_queue.check_attempts import superseded_cancelled_github_urls
-from .capabilities.pr_review_queue.github_source import (
-    GitHubPullRequestNotFoundError,
-    is_github_pull_request_not_found_error,
-    run_gh_json as _run_gh_json,
-)
-from .capabilities.pr_review_queue.merge_readiness import build_merge_readiness
-from .presentation.markdown import as_dict as _as_dict
-from .presentation.markdown import as_list as _as_list
-from .pr_review import _normalize_pr, _now_iso, _parse_timestamp
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "superseded_cancelled_github_urls": (
+        ".capabilities.pr_review_queue.check_attempts",
+        "superseded_cancelled_github_urls",
+    ),
+    "GitHubPullRequestNotFoundError": (
+        ".capabilities.pr_review_queue.github_source",
+        "GitHubPullRequestNotFoundError",
+    ),
+    "is_github_pull_request_not_found_error": (
+        ".capabilities.pr_review_queue.github_source",
+        "is_github_pull_request_not_found_error",
+    ),
+    "_run_gh_json": (".capabilities.pr_review_queue.github_source", "run_gh_json"),
+    "build_merge_readiness": (
+        ".capabilities.pr_review_queue.merge_readiness",
+        "build_merge_readiness",
+    ),
+    "_normalize_pr": (".pr_review", "_normalize_pr"),
+    "_now_iso": (".pr_review", "_now_iso"),
+    "_parse_timestamp": (".pr_review", "_parse_timestamp"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def _as_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _GITHUB_CHECK_SUITE_QUERY = """
@@ -73,7 +107,7 @@ def _reconcile_cancelled_check_suites(
     if not separator or not owner or not name or not head_oid:
         return
     try:
-        response = _run_gh_json(
+        response = _resolve("_run_gh_json")(
             ["api", "graphql", "-f", f"query={_GITHUB_CHECK_SUITE_QUERY}",
              "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={number}"],
             cwd=cwd,
@@ -86,7 +120,7 @@ def _reconcile_cancelled_check_suites(
         response = _as_dict(response).get(field)
     commit = _as_dict(response)
     if commit.get("oid") == head_oid:
-        urls = superseded_cancelled_github_urls(checks, commit)
+        urls = _resolve("superseded_cancelled_github_urls")(checks, commit)
         if urls:
             pull_request["superseded_cancelled_check_urls"] = sorted(urls)
 
@@ -109,13 +143,13 @@ def fetch_github_pull_request(
     if wait_for_ci:
         fields += ",statusCheckRollup"
     try:
-        payload = _run_gh_json(
+        payload = _resolve("_run_gh_json")(
             ["pr", "view", str(number), "--json", fields, "--repo", repo],
             cwd=cwd,
         )
     except Exception as exc:
-        if is_github_pull_request_not_found_error(exc):
-            raise GitHubPullRequestNotFoundError(
+        if _resolve("is_github_pull_request_not_found_error")(exc):
+            raise _resolve("GitHubPullRequestNotFoundError")(
                 repository=repo,
                 number=number,
             ) from exc
@@ -137,7 +171,7 @@ def fetch_github_pull_request(
             [payload],
             repository=repo,
             cwd=cwd,
-            run_gh_json=_run_gh_json,
+            run_gh_json=_resolve("_run_gh_json"),
         )
     return payload
 
@@ -182,7 +216,7 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
             ]
             if cursor:
                 args.extend(["-F", f"cursor={cursor}"])
-            payload = _run_gh_json(args, cwd=cwd)
+            payload = _resolve("_run_gh_json")(args, cwd=cwd)
             threads = _as_dict(
                 _as_dict(_as_dict(_as_dict(payload).get("data")).get("repository")).get(
                     "pullRequest"
@@ -235,9 +269,9 @@ def build_pr_merge_readiness_packet(
     source: str,
     wait_for_ci: bool = True,
 ) -> dict[str, Any]:
-    generated_at_text = _now_iso()
-    generated_at = _parse_timestamp(generated_at_text) or datetime.now(timezone.utc)
-    item = _normalize_pr(
+    generated_at_text = _resolve("_now_iso")()
+    generated_at = _resolve("_parse_timestamp")(generated_at_text) or datetime.now(timezone.utc)
+    item = _resolve("_normalize_pr")(
         pull_request,
         reviewer_login=reviewer_login,
         generated_at=generated_at,
@@ -245,7 +279,7 @@ def build_pr_merge_readiness_packet(
         wait_for_ci=wait_for_ci,
         repository=repository,
     )
-    payload = build_merge_readiness(
+    payload = _resolve("build_merge_readiness")(
         repository=repository,
         expected_exact_head=expected_exact_head,
         item=item,

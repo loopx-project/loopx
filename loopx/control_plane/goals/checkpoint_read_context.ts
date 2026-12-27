@@ -30,6 +30,17 @@ function dependencies(todo: JsonObject): string[] {
   return [...new Set(result)].sort();
 }
 
+/** A successfully authored Vision carries its own usage. The source writer's
+ * field limits are instructions for authoring, not evidence of a route change.
+ * Keep all diagnostics on rejected or unknown budgets. */
+function visionBasis(value: unknown): unknown {
+  const vision = jsonObject(value);
+  const budget = jsonObject(vision?.vision_budget);
+  if (budget?.schema_version !== "goal_vision_budget_v0" || budget.status !== "ok") return value;
+  const {field_limits: _limits, ...usage} = budget;
+  return {...vision, vision_budget: usage};
+}
+
 function snapshot(request: JsonObject): JsonObject {
   const identity = requireJsonObject(request.identity, "identity");
   const facts = requireJsonObject(request.facts, "facts");
@@ -57,17 +68,25 @@ function snapshot(request: JsonObject): JsonObject {
     pending.push(...dependencies(todo));
   }
   const metadata = requireJsonObject(facts.frontmatter, "frontmatter");
+  // The receipt covers the admitted task and its dependency closure. A shared
+  // Goal or identical criterion text alone cannot assign a failure to this Turn.
+  const failures = Array.isArray(facts.failed_checks) ? facts.failed_checks.filter(row => {
+    const id = requireNonEmptyString(requireJsonObject(row, "failed check").todo_id, "failed check Todo");
+    return task ? id === todoId || selected.has(id) : byId.has(id);
+  }) : [];
   const goal = {
     frontmatter: Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== "updated_at")),
     prose: facts.goal_prose,
-    acceptance: facts.acceptance,
+    acceptance: failures.length
+      ? {...requireJsonObject(facts.acceptance, "acceptance"), failed_checks: failures}
+      : facts.acceptance,
     user_todos: records.filter(todo => todo.role === "user"),
   };
   const basis: JsonObject = {
     todo: task ?? records,
     goal,
     dependencies: [...selected.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, todo]) => todo),
-    agent_vision: facts.agent_vision,
+    agent_vision: visionBasis(facts.agent_vision),
     source: facts.source,
   };
   return {basis, provider_revision: facts.provider_revision ?? null,

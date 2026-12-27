@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Mapping
-from copy import deepcopy
 import json
 import math
 import os
@@ -14,6 +13,7 @@ import zlib
 
 from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import effect_runtime_projection_result, effect_runtime_result
+from ..runtime.json_clone import clone_json_value
 from ..runtime.tcp_pool import encode_rpc_json, source_number_tokens
 from ..scheduler.execution_context import (
     SchedulerExecutionContextResolution,
@@ -67,13 +67,13 @@ def _apply_context_projection_changes(
             if not path:
                 if not isinstance(value, dict):
                     raise ValueError("projection root must be an object")
-                projected = deepcopy(value)
+                projected = clone_json_value(value)
                 continue
             key = path[-1]
             if isinstance(parent, list) and key == len(parent):
-                parent.append(deepcopy(value))
+                parent.append(clone_json_value(value))
             else:
-                parent[key] = deepcopy(value)
+                parent[key] = clone_json_value(value)
     except (KeyError, IndexError, TypeError, ValueError) as error:
         raise RuntimeError("Invalid TypeScript context projection changes") from error
     return cast(dict[str, Any], projected)
@@ -626,7 +626,7 @@ def prepare_context_delivery(
         delivery = transaction["delivery"]
         if delivery["mode"] == "full" and "context" not in delivery:
             # Preserve the separately owned delivery body for callers.
-            delivery["context"] = deepcopy(transaction["context"])
+            delivery["context"] = clone_json_value(transaction["context"])
     return transaction
 
 

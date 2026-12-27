@@ -64,6 +64,11 @@ def test_normalize_legacy_item_strips_private_paths_and_preserves_sidecar() -> N
     assert item["updated_at"] == "2026-12-10T17:30:00+08:00"
     assert item["autopublish_allowed"] is False
     assert "github-pr:10757" in item["source_refs"]
+    with_slash = normalize_legacy_content_ops_item({**legacy, "source_pr": legacy["source_pr"] + "/"})
+    assert with_slash["item"]["source_refs"] == item["source_refs"]
+    for suffix in ("//", "/files", "?view=1"):
+        with pytest.raises(ValueError, match="source_pr"):
+            normalize_legacy_content_ops_item({**legacy, "source_pr": legacy["source_pr"] + suffix})
     assert any(ref.startswith("request:af4df2f39c0be3c1") for ref in item["source_refs"])
 
     serialized_item = json.dumps(item)

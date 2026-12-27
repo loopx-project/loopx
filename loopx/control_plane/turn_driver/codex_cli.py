@@ -63,7 +63,6 @@ from .executor import (
 )
 from ..quota.execution_prompt_rules import (
     ADMITTED_TASK_SCOPE_RULE,
-    CHECKPOINTED_WRITE_APPROVAL_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE,
     WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
@@ -514,10 +513,6 @@ def _render_prompt(
             _mapping(model_request.get("detail_ref")), packet_path="detail_ref.replan_action_packet"))
     instructions.append(HOST_RESULT_VISION_DELTA_GUIDANCE)
     instructions.extend(request.get("capability_instructions") or ())
-    checkpointed_approval = (checked["checkpointed_write_approval"] if checked is not None
-        else _mapping(envelope.get("boundary")).get("checkpointed_boundary_authority"))
-    if checkpointed_approval:
-        instructions.append(CHECKPOINTED_WRITE_APPROVAL_RULE)
     if not controller_dispatch and _has_subagent_topology(request):
         instructions.extend([
             "When subagent_execution_topology is present, return one compact child_execution_receipts item for each observed child, including the actual context_mode. Never copy prompts, transcripts, tool output, credentials, private links, or local absolute paths into a receipt. If no child was observed, return an empty list.",

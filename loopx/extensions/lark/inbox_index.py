@@ -98,6 +98,14 @@ class CaptureFiles:
                 self.entries[mid] = _Entry(stamp, created, count)
             yield path, mid, created
 
+    def unchanged(self, path: Path) -> bool:
+        """Revalidate a canonical source before reusing its scan-time read."""
+        entry = self.entries.get(path.stem)
+        try:
+            return entry is not None and entry.stamp == _stamp(path.stat())
+        except OSError:
+            return False
+
     def record_write(self, path: Path, event: Mapping[str, Any]) -> None:
         """Called under the existing writer lock, immediately after atomic capture."""
         try:

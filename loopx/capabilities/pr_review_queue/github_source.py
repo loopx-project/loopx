@@ -212,6 +212,22 @@ def absent_base_profiles(
     return absent
 
 
+def _matches_git_type_change(
+    rows: list[dict[str, Any]], status: str | None, totals: dict[str, Any] | None,
+) -> bool:
+    if status != "T" or totals is None or len(rows) != 2:
+        return False
+    if any(not row["line_counts_known"] or row.get("previous_filename") is not None for row in rows):
+        return False
+    added = next((row for row in rows if row["status"] == "added"), None)
+    removed = next((row for row in rows if row["status"] == "removed"), None)
+    return (
+        added is not None and removed is not None
+        and (added["additions"], added["deletions"]) == (totals["additions"], 0)
+        and (removed["additions"], removed["deletions"]) == (0, totals["deletions"])
+    )
+
+
 def _read_git(args: list[str], *, cwd: Path) -> bytes:
     # Local objects only. Lazy fetching, external diff and textconv must not turn
     # a read-only inventory into provider execution or a network operation.
@@ -222,11 +238,59 @@ def _read_git(args: list[str], *, cwd: Path) -> bytes:
     ).stdout
 
 
+def _origin_matches_repository(repository: str, cwd: Path) -> bool:
+    remote = _read_git(["remote", "get-url", "origin"], cwd=cwd).decode().strip()
+    match = re.fullmatch(
+        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+        r"([^/]+/[^/]+?)(?:\.git)?/?", remote,
+    )
+    return bool(match and match[1].casefold() == repository.casefold())
+
+
+def compare_rebased_review(
+    *, repository: str, head: str, base: str, approval: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Qualify a single-commit rebase using local Git objects from this repository."""
+    old_head = approval["head_oid"]
+    if not all(re.fullmatch(r"[0-9a-f]{40}", oid) for oid in (head, base, old_head)):
+        return None
+    cwd = Path.cwd()
+    try:
+        if not _origin_matches_repository(repository, cwd):
+            return None
+        # No patch generation, checkout, fetch or execution of PR content.
+        def commit(oid: str) -> tuple[str, str, str]:
+            metadata = _read_git(
+                ["show", "-s", "--no-show-signature", "--no-notes", "--format=%T %ct %P", oid, "--"],
+                cwd=cwd,
+            )
+            # Reject root and merge commits, which lack a unique direct parent.
+            tree, committed_at, parent = metadata.decode("ascii").split()
+            return tree, committed_at, parent
+
+        old_tree, old_time, old_parent = commit(old_head)
+        tree, _, parent = commit(head)
+        submitted_at = datetime.fromisoformat(approval["submitted_at"].replace("Z", "+00:00"))
+        if (tree != old_tree or parent != base or parent == old_parent
+                or submitted_at.timestamp() < int(old_time)):
+            return None
+        _read_git(["merge-base", "--is-ancestor", old_parent, parent], cwd=cwd)
+        base_trees = _read_git(["rev-parse", f"{old_parent}^{{tree}}", f"{parent}^{{tree}}"],
+                               cwd=cwd).decode("ascii").splitlines()
+        if len(base_trees) != 2 or base_trees[0] != base_trees[1]:
+            return None
+        return {"prior_head_oid": old_head, "head_oid": head, "prior_base_oid": old_parent,
+                "base_oid": base, "base_tree_oid": base_trees[0], "head_tree_oid": tree,
+                "prior_review_url": approval["url"], "prior_review_id": approval["review_id"]}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def _recover_git_pr_files(
     *, repository: str, snapshot: dict[str, Any], observed: list[dict[str, Any]],
     cwd: Path | None,
 ) -> list[dict[str, Any]] | None:
-    """Reconcile local immutable objects with API-confirmed rename pairs."""
+    """Reconcile local immutable objects with API renames and split type changes."""
     cwd = cwd if cwd is not None else Path.cwd()
     head, base = snapshot.get("headRefOid"), snapshot.get("baseRefOid")
     if any(not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid)
@@ -234,12 +298,7 @@ def _recover_git_pr_files(
         return None
     head, base = cast(str, head), cast(str, base)
     try:
-        remote = _read_git(["remote", "get-url", "origin"], cwd=cwd).decode().strip()
-        match = re.fullmatch(
-            r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
-            r"([^/]+/[^/]+?)(?:\.git)?/?", remote,
-        )
-        if not match or match[1].casefold() != repository.casefold():
+        if not _origin_matches_repository(repository, cwd):
             return None
         for oid in (head, base):
             _read_git(["cat-file", "-e", f"{oid}^{{commit}}"], cwd=cwd)
@@ -270,13 +329,16 @@ def _recover_git_pr_files(
                     tokens[i].decode("ascii") for i in range(0, len(tokens), 2)}
         if len(statuses) != len(inventory) or statuses.keys() != inventory.keys():
             return None
-        api_paths: set[str] = set()
-        rename_endpoints: set[str] = set()
+        rows_by_path: dict[str, list[dict[str, Any]]] = {}
         for item in observed:
-            path = item["path"]
-            if path in api_paths:
-                return None
-            api_paths.add(path)
+            rows_by_path.setdefault(item["path"], []).append(item)
+        rename_endpoints: set[str] = set()
+        for path, rows in rows_by_path.items():
+            if len(rows) > 1:
+                if not _matches_git_type_change(rows, statuses.get(path), inventory.get(path)):
+                    return None
+                continue
+            item = rows[0]
             if item.get("status") != "renamed":
                 continue
             old = item.get("previous_filename")
@@ -288,7 +350,7 @@ def _recover_git_pr_files(
             del inventory[old]
             inventory[path] = {"path": path, "additions": item["additions"],
                                "deletions": item["deletions"], "source": "github"}
-        if not api_paths <= inventory.keys():
+        if not rows_by_path.keys() <= inventory.keys():
             return None
         # Verify Git whole-diff totals with only API-confirmed rename folding.
         # Ordinary API rows may report 0/0 for generated/omitted diffs: replacing
@@ -299,9 +361,10 @@ def _recover_git_pr_files(
                 or sum(row["additions"] or 0 for row in inventory.values()) != snapshot["additions"]
                 or sum(row["deletions"] or 0 for row in inventory.values()) != snapshot["deletions"]):
             return None
-        for item in observed:
-            inventory[item["path"]] = {key: item[key] for key in
-                                      ("path", "additions", "deletions")} | {"source": "github"}
+        for path, rows in rows_by_path.items():
+            if len(rows) == 1:
+                inventory[path] = {key: rows[0][key] for key in
+                                   ("path", "additions", "deletions")} | {"source": "github"}
         return [inventory[path] for path in sorted(inventory)]
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError, KeyError):
         return None
@@ -316,8 +379,8 @@ def _fetch_complete_pr_files(
     run_gh_json: GitHubJsonRunner,
     snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]] | None:
-    # The ordinary REST path and closeout callers retain their existing contract.
-    # Only a declared API-cap-sized PR with a versioned snapshot may use Git.
+    # The ordinary REST and closeout routes stay on the API. A versioned
+    # snapshot can also reconcile a capped result or an exact split type change.
     recover = snapshot is not None and expected_count > 3000
     version_fields = ("headRefOid", "baseRefOid", "changedFiles", "additions", "deletions")
 
@@ -328,9 +391,14 @@ def _fetch_complete_pr_files(
             current.get(key) == cast(dict[str, Any], snapshot).get(key) for key in version_fields
         )
 
+    def verified_snapshot() -> bool:
+        return snapshot is not None and all(
+            type(snapshot.get(key)) is int and snapshot[key] >= 0
+            for key in version_fields[2:]
+        ) and same_snapshot()
+
     try:
-        if recover and (any(type(cast(dict[str, Any], snapshot).get(key)) is not int or cast(dict[str, Any], snapshot)[key] < 0
-                            for key in version_fields[2:]) or not same_snapshot()):
+        if recover and not verified_snapshot():
             return None
         payload = run_gh_json(
             ["api", "--paginate", "--slurp",
@@ -347,24 +415,38 @@ def _fetch_complete_pr_files(
                 if not isinstance(item, dict):
                     return None
                 path = item.get("filename") or item.get("path")
-                if not isinstance(path, str) or not path or path in paths:
+                if not isinstance(path, str) or not path or (path in paths and snapshot is None):
                     return None
                 paths.add(path)
-                if recover and any(type(item.get(key)) is not int for key in ("additions", "deletions")):
+                line_counts_known = all(type(item.get(key)) is int for key in ("additions", "deletions"))
+                if recover and not line_counts_known:
                     return None
                 additions = int(item.get("additions") or 0)
                 deletions = int(item.get("deletions") or 0)
                 if additions < 0 or deletions < 0:
                     return None
-                row = {"path": path, "additions": additions, "deletions": deletions}
+                row: dict[str, Any] = {"path": path, "additions": additions, "deletions": deletions}
+                if item.get("status") == "renamed":
+                    row["status"] = "renamed"
+                    if isinstance(item.get("previous_filename"), str) and item["previous_filename"]:
+                        row["previous_filename"] = item["previous_filename"]
                 files.append(row)
-                observed.append(row | {"status": item.get("status"),
+                observed.append(row | {"status": item.get("status"), "line_counts_known": line_counts_known,
                                        "previous_filename": item.get("previous_filename")})
-        if len(files) == expected_count:
+        if len(paths) != len(files):
+            capped_split = recover or len(files) >= 3000
+            if len(paths) > expected_count or (not capped_split and len(paths) != expected_count):
+                return None
+            if not recover and (
+                not verified_snapshot()
+                or (capped_split and not all(row["line_counts_known"] for row in observed))
+            ):
+                return None
+        elif len(files) == expected_count:
             # REST pages are not pinned to the GraphQL detail's revision. Even
             # an ordinary PR can change without changing its file count.
             return files if snapshot is None or same_snapshot() else None
-        if not recover or not files or len(files) > expected_count:
+        elif not recover or not files or len(files) > expected_count:
             return None
         recovered = _recover_git_pr_files(
             repository=repository, snapshot=cast(dict[str, Any], snapshot), observed=observed, cwd=cwd,
@@ -674,6 +756,42 @@ def attach_pr_review_details(
         for key in ("headRefOid", "baseRefOid")
     ):
         return False
+    # GitHub computes mergeStateStatus/mergeable lazily on demand; do at most
+    # one bounded confirmation re-read when an open non-draft PR returns UNKNOWN.
+    if (
+        str(row.get("state") or "").upper() == "OPEN"
+        and row.get("isDraft") is not True
+        and (
+            str(details.get("mergeStateStatus") or "").upper() in {"", "UNKNOWN"}
+            or str(details.get("mergeable") or "").upper() in {"", "UNKNOWN"}
+        )
+    ):
+        try:
+            confirmed = run_gh_json(
+                [
+                    "pr",
+                    "view",
+                    number,
+                    "--json",
+                    ",".join(detail_fields),
+                    "--repo",
+                    repository,
+                ],
+                cwd=cwd,
+            )
+        except Exception:
+            confirmed = None
+        if (
+            isinstance(confirmed, dict)
+            and not any(key not in confirmed for key in detail_fields)
+            and isinstance(confirmed["reviews"], list)
+        ):
+            if any(
+                not row.get(key) or confirmed[key] != row[key]
+                for key in ("headRefOid", "baseRefOid")
+            ):
+                return False
+            details = confirmed
     detail_files = details["files"]
     if not isinstance(detail_files, list):
         return False

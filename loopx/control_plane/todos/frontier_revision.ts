@@ -25,6 +25,15 @@ type Row = {
   id: string; claim: string | null; excluded: string[];
   updated: string; serialized: string; advancement: boolean; actionable: boolean | null;
 };
+type PreparedAdvancementRow = Row & { updatedMicros: bigint | null; sourceIndex: number };
+
+function sameStringArray(left: readonly string[], right: unknown): boolean {
+  if (!Array.isArray(right) || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
 type LongChainObservation = {
   trigger_count: number;
   count_kind: "selectable_advancement_todos" | "selectable_open_todos" |
@@ -132,28 +141,55 @@ export function claimedAdvancementCountFromIndex(value: unknown, agent: string):
   return Object.hasOwn(counts, agent) ? counts[agent] as number : 0;
 }
 
-function checkpoint(rows: Row[] | null, agent: string | null, unclaimedOnly = false): Checkpoint {
-  if (rows === null) return {complete: false};
-  const selected = rows.filter(row => row.advancement &&
-    (!unclaimedOnly || row.claim === null) &&
-    claimAllowsAgent(row, agent));
-  if (selected.length === 0) return {complete: false};
-  const ids = new Set<string>();
-  let latest: bigint | null = null;
-  let updated = "";
-  for (const row of selected) {
-    const instant = parseTodoTimestampMicros(row.updated);
-    if (!row.id || ids.has(row.id) || instant === null) return {complete: false};
-    ids.add(row.id);
-    if (latest === null || instant > latest) { latest = instant; updated = row.updated; }
+function prepareAdvancementRows(rows: Row[] | null): PreparedAdvancementRow[] | null {
+  if (rows === null) return null;
+  const prepared: PreparedAdvancementRow[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (!row.advancement) continue;
+    prepared.push({
+      ...row,
+      updatedMicros: parseTodoTimestampMicros(row.updated),
+      sourceIndex: index,
+    });
   }
-  selected.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  prepared.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return prepared;
+}
+
+function checkpointPrepared(
+  prepared: readonly PreparedAdvancementRow[] | null,
+  agent: string | null,
+  unclaimedOnly = false,
+): Checkpoint {
+  if (prepared === null) return {complete: false};
+  const selected: PreparedAdvancementRow[] = [];
+  const owned: PreparedAdvancementRow[] = [];
+  let prevId = "";
+  let latest: bigint | null = null;
+  let latestSourceIndex = Number.POSITIVE_INFINITY;
+  let updated = "";
+  for (let index = 0; index < prepared.length; index += 1) {
+    const row = prepared[index]!;
+    if ((unclaimedOnly && row.claim !== null) || !claimAllowsAgent(row, agent)) continue;
+    if (!row.id || row.updatedMicros === null) return {complete: false};
+    if (selected.length > 0 && row.id === prevId) return {complete: false};
+    prevId = row.id;
+    selected.push(row);
+    if (agent !== null && row.claim === agent) owned.push(row);
+    if (latest === null || row.updatedMicros > latest ||
+        row.updatedMicros === latest && row.sourceIndex < latestSourceIndex) {
+      latest = row.updatedMicros;
+      latestSourceIndex = row.sourceIndex;
+      updated = row.updated;
+    }
+  }
+  if (selected.length === 0) return {complete: false};
   const digest = createHash("sha256").update(`[${selected.map(row => row.serialized).join(",")}]`).digest("hex");
   // The selectable set above also contains rows nobody has claimed yet, so any
   // other lane that claims or edits one of them moves the revision. That is a
   // real change to the measured chain but not to this agent's own work basis,
   // so the ACK fence also carries an identity over the rows this agent owns.
-  const owned = agent === null ? [] : selected.filter(row => row.claim === agent);
   // Display title and priority remain full-revision freshness, but do not buy
   // another review of the same owned work. Canonical text is the requirement
   // when no enabled acceptance contract covers this Todo, so preserve its
@@ -171,6 +207,10 @@ function checkpoint(rows: Row[] | null, agent: string | null, unclaimedOnly = fa
   return {complete: true, frontier_revision: `${REVISION}:${digest.slice(0, 24)}`,
     frontier_updated_at: updated,
     frontier_owned_identity: ownedDigest === null ? null : `${REVISION}:owned:${ownedDigest}`};
+}
+
+function checkpoint(rows: Row[] | null, agent: string | null, unclaimedOnly = false): Checkpoint {
+  return checkpointPrepared(prepareAdvancementRows(rows), agent, unclaimedOnly);
 }
 
 function readIndex(value: unknown, agent: string | null): Checkpoint | null {
@@ -305,13 +345,21 @@ export function projectAdvancementFrontier(value: unknown): JsonObject {
 function frontierIndex(rows: Row[] | null): JsonObject {
   // An excluded agent can have no claimed rows. It still needs its own lane;
   // falling back to the global unclaimed checkpoint would include excluded work.
-  const agents = [...new Set((rows ?? []).filter(row => row.advancement)
-    .flatMap(row => [...(row.claim ? [row.claim] : []), ...row.excluded]))].sort();
+  const prepared = prepareAdvancementRows(rows);
+  const agentSet = new Set<string>();
+  if (prepared !== null) {
+    for (let index = 0; index < prepared.length; index += 1) {
+      const row = prepared[index]!;
+      if (row.claim) agentSet.add(row.claim);
+      for (let j = 0; j < row.excluded.length; j += 1) agentSet.add(row.excluded[j]!);
+    }
+  }
+  const agents = [...agentSet].sort();
   const counts = claimedAdvancementCounts(rows);
   return {schema_version: INDEX, ...(counts === null ? {} : {claimed_advancement_counts: counts}),
-    all: checkpoint(rows, null),
-    unclaimed: checkpoint(rows, null, true),
-    by_agent: agents.map(agent_id => ({agent_id, ...checkpoint(rows, agent_id)}))};
+    all: checkpointPrepared(prepared, null),
+    unclaimed: checkpointPrepared(prepared, null, true),
+    by_agent: agents.map(agent_id => ({agent_id, ...checkpointPrepared(prepared, agent_id)}))};
 }
 
 /** Compose the existing index owner inside an already-required summary read.
@@ -328,7 +376,7 @@ export function projectSummaryFrontierIndex(value: unknown, source: readonly Jso
     const actionable = fact.status === "open" && !fact.done &&
       (!fact.has_resume || fact.resume_ready === true) && !fact.acceptance_blocked;
     if (row.id !== text(fact.todo_id) || row.claim !== (text(fact.claim) || null) ||
-        JSON.stringify(row.excluded) !== JSON.stringify(fact.excluded) ||
+        !sameStringArray(row.excluded, fact.excluded) ||
         row.advancement !== (fact.task_class === "advancement_task") ||
         row.actionable !== actionable || row.updated !== text(fact.updated_at || fact.completed_at)) {
       throw new EffectRuntimeRequestError("summary frontier facts disagree with the validated source");

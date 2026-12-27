@@ -1,24 +1,67 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .control_plane.presentation.global_manager_contract import (
-    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
-)
-from .control_plane.effect_runtime import effect_runtime_result
-from .control_plane.projection_envelope_facts import (
-    render_projection_envelope_markdown,
-)
-from .control_plane.runtime.time import now_utc, now_utc_iso
-from .control_plane.todos.user_gate import open_user_gate_todo_items
-from .global_todos import is_unregistered_agent_scope_miss, registered_goal_agents
-from .presentation.markdown import as_dict as _as_dict
-from .presentation.markdown import as_list as _as_list
-from .presentation.public_safety import public_safe_boundary, redact_public_text
-from .quota import build_quota_should_run
-from .status import collect_status
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "SCHEMA_VERSION": (
+        ".control_plane.presentation.global_manager_contract",
+        "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION",
+    ),
+    "effect_runtime_result": (".control_plane.effect_runtime", "effect_runtime_result"),
+    "render_projection_envelope_markdown": (
+        ".control_plane.projection_envelope_facts",
+        "render_projection_envelope_markdown",
+    ),
+    "now_utc": (".control_plane.runtime.time", "now_utc"),
+    "now_utc_iso": (".control_plane.runtime.time", "now_utc_iso"),
+    "open_user_gate_todo_items": (
+        ".control_plane.todos.user_gate",
+        "open_user_gate_todo_items",
+    ),
+    "is_unregistered_agent_scope_miss": (
+        ".global_todos",
+        "is_unregistered_agent_scope_miss",
+    ),
+    "registered_goal_agents": (".global_todos", "registered_goal_agents"),
+    "_as_dict": (".presentation.markdown", "as_dict"),
+    "_as_list": (".presentation.markdown", "as_list"),
+    "public_safe_boundary": (".presentation.public_safety", "public_safe_boundary"),
+    "redact_public_text": (".presentation.public_safety", "redact_public_text"),
+    "build_quota_should_run": (".quota", "build_quota_should_run"),
+    "collect_status": (".status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def _as_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _boundary() -> dict[str, bool]:
+    if "BOUNDARY" in globals():
+        return globals()["BOUNDARY"]
+    return _resolve("public_safe_boundary")()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "BOUNDARY":
+        return _resolve("public_safe_boundary")()
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 COMMAND = "/loopx-global-summary"
@@ -27,8 +70,6 @@ LEGACY_COMMAND_ALIASES = {
     "/loopx-summary-all": COMMAND,
     "/loop-global-summary": COMMAND,
 }
-
-BOUNDARY = public_safe_boundary()
 
 SOURCE_SURFACES = [
     "global registry compact status",
@@ -40,12 +81,12 @@ SOURCE_SURFACES = [
 
 
 def _now_iso() -> str:
-    return now_utc_iso()
+    return _resolve("now_utc_iso")()
 
 
 def _parse_time_range(value: str) -> tuple[str, datetime | None]:
     normalized = (value or "24h").strip().lower()
-    now = now_utc()
+    now = _resolve("now_utc")()
     if normalized.endswith("h") and normalized[:-1].isdigit():
         return normalized, now - timedelta(hours=int(normalized[:-1]))
     if normalized.endswith("d") and normalized[:-1].isdigit():
@@ -64,7 +105,7 @@ def _parse_datetime(value: object) -> datetime | None:
 
 
 def _redact_text(value: object, *, limit: int = 260) -> str:
-    return redact_public_text(
+    return _resolve("redact_public_text")(
         value,
         limit=limit,
         replacements=LEGACY_COMMAND_ALIASES,
@@ -79,7 +120,9 @@ def _build_goal_quota(
     agent_id: str | None,
 ) -> dict[str, Any]:
     try:
-        return build_quota_should_run(status_payload, goal_id=goal_id, agent_id=agent_id)
+        return _resolve("build_quota_should_run")(
+            status_payload, goal_id=goal_id, agent_id=agent_id
+        )
     except Exception as exc:
         return {
             "ok": False,
@@ -108,11 +151,11 @@ def _build_goal_quotas(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Collect complete scoped facts; the TS projection selects the visible lane."""
     payload = _build_goal_quota(status_payload, goal_id=goal_id, agent_id=agent_id)
-    if is_unregistered_agent_scope_miss(payload, agent_id=agent_id):
+    if _resolve("is_unregistered_agent_scope_miss")(payload, agent_id=agent_id):
         return [], False
     if agent_id is not None or payload.get("ok") is False:
         return [payload], False
-    agents = registered_goal_agents(
+    agents = _resolve("registered_goal_agents")(
         status_payload, goal_id, payload, prefer_queue_recommendation=True,
     )
     if not agents:
@@ -136,18 +179,21 @@ def _global_gates_request() -> dict[str, Any]:
 def build_global_gates_error(error: object) -> dict[str, Any]:
     return {
         "ok": False,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": _resolve("SCHEMA_VERSION"),
         "request": _global_gates_request(),
         "generated_at": _now_iso(),
         "error": _redact_text(error),
         "omissions": [
             "Raw/private failure details and local paths were intentionally omitted."
         ],
-        "boundary": BOUNDARY,
+        "boundary": _boundary(),
     }
 
 
 def render_global_gates_markdown(payload: dict[str, Any]) -> str:
+    render_projection_envelope_markdown = _resolve(
+        "render_projection_envelope_markdown"
+    )
     if not payload.get("ok"):
         lines = ["# LoopX Global Gates", "", "- ok: `False`",
                  "- error: " + _redact_text(payload.get("error"))]
@@ -198,7 +244,9 @@ def render_summary_all_markdown(payload: dict[str, Any]) -> str:
         f"- time_range: `{_as_dict(payload.get('request')).get('time_range')}`",
         f"- headline: {summary.get('headline')}",
         f"- counts: progress=`{summary.get('progress_count')}`, gates=`{summary.get('open_gate_count')}`, todos=`{summary.get('runnable_todo_count')}`, risks=`{summary.get('risk_count')}`",
-        *render_projection_envelope_markdown(payload.get("projection_envelope")),
+        *_resolve("render_projection_envelope_markdown")(
+            payload.get("projection_envelope")
+        ),
         "",
         "## Lanes",
     ]
@@ -464,7 +512,9 @@ def _status_source_facts(
 
 def _gate_source_facts(item: dict[str, Any], quota: dict[str, Any],
                        agent_id: str | None) -> dict[str, Any]:
-    formal_gates = open_user_gate_todo_items(_as_dict(quota.get("user_todo_summary")))
+    formal_gates = _resolve("open_user_gate_todo_items")(
+        _as_dict(quota.get("user_todo_summary"))
+    )
     formal_gate = _todo_item_source_facts(formal_gates[0]) if formal_gates else None
     channel = _as_dict(_as_dict(quota.get("interaction_contract")).get("user_channel"))
     routed = str(item.get("waiting_on") or "").strip() in {"controller", "user_or_controller"}
@@ -513,37 +563,43 @@ def _read_samples(status: dict[str, Any], *, agent_id: str | None,
 def build_summary_all(*, registry_path: Path, runtime_root_override: str | None,
                       agent_id: str | None, time_range: str, limit: int) -> dict[str, Any]:
     normalized_range, since = _parse_time_range(time_range)
-    status = collect_status(registry_path=registry_path,
-                            runtime_root_override=runtime_root_override,
-                            limit=max(limit, 1), recent_run_limit=max(limit * 2, 5))
+    status = _resolve("collect_status")(
+        registry_path=registry_path,
+        runtime_root_override=runtime_root_override,
+        limit=max(limit, 1),
+        recent_run_limit=max(limit * 2, 5),
+    )
     read_at = _now_iso()
     samples = _read_samples(status, agent_id=agent_id, limit=limit, gates_only=False)
-    return effect_runtime_result("presentation.global_summary.project", {
+    return _resolve("effect_runtime_result")("presentation.global_summary.project", {
         "schema_version": "global_manager_read_request_v0",
         "status": _read_facts(_status_source_facts(status, include_history=True), history=True),
         "samples": samples, "agent_id": agent_id, "limit": limit,
         "source_surfaces": SOURCE_SURFACES, "time_range": normalized_range,
         "since": int(since.timestamp() * 1_000_000) if since else None,
         "quota_read_at": read_at, "observed_at": _now_iso(), "generated_at": _now_iso(),
-        "boundary": BOUNDARY,
+        "boundary": _boundary(),
     }, large_local_snapshot=True)
 
 
 def build_global_gates(*, registry_path: Path, runtime_root_override: str | None,
                        agent_id: str | None, limit: int) -> dict[str, Any]:
     normalized_limit = max(1, limit)
-    status = collect_status(registry_path=registry_path,
-                            runtime_root_override=runtime_root_override, limit=normalized_limit)
+    status = _resolve("collect_status")(
+        registry_path=registry_path,
+        runtime_root_override=runtime_root_override,
+        limit=normalized_limit,
+    )
     healthy = status.get("ok") is True
     # The unhealthy path previously generated the error before sealing its envelope.
     error_at = _now_iso() if not healthy else None
     read_at = _now_iso() if healthy else None
     samples = (_read_samples(status, agent_id=agent_id, limit=normalized_limit, gates_only=True)
                if healthy else [])
-    return effect_runtime_result("presentation.global_gates.project", {
+    return _resolve("effect_runtime_result")("presentation.global_gates.project", {
         "schema_version": "global_manager_read_request_v0",
         "status": _read_facts(_status_source_facts(status, include_history=False)),
         "samples": samples, "agent_id": agent_id, "limit": normalized_limit,
         "quota_read_at": read_at, "observed_at": _now_iso(),
-        "generated_at": error_at or _now_iso(), "boundary": BOUNDARY,
+        "generated_at": error_at or _now_iso(), "boundary": _boundary(),
     }, large_local_snapshot=True)

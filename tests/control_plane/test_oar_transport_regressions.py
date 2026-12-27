@@ -225,6 +225,7 @@ def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_
     class MixedSessionClient(ResultClient):
         def prompt_stream(self, _params, *, on_event, timeout, idle_timeout=None):
             self.read_timeout = timeout
+            self.idle_timeout = idle_timeout
             for lane in [
                 {"sessionId": "other", "agentPath": []},
                 {"sessionId": "fixture-native", "agentPath": ["worker"]},
@@ -253,8 +254,14 @@ def test_chat_streams_only_text_from_the_current_root_session(tmp_path, adapter_
     response = adapter.start_turn("Status", record_delta)
     assert response["message"] == "Root answer."
     assert "".join(deltas) == "Root answer."
-    if adapter_kind == "acp":
-        assert client.read_timeout is None
+    assert client.read_timeout is client.idle_timeout is None
+    if adapter_kind == "claude":
+        adapter = providers.ClaudeCodeAdapter.start(
+            claude_bin=__file__, work_dir=tmp_path, oar_client=client,
+            hard_timeout_sec=31.0, idle_timeout_sec=17.0,
+        )
+        adapter.start_turn("Status", record_delta)
+        assert (client.read_timeout, client.idle_timeout) == (31.0, 17.0)
 
 
 @pytest.mark.parametrize(("timeout", "read_timeout"), [(None, None), (0.05, 15.05), (2.0, 17.0)])

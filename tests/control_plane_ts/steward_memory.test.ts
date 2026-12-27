@@ -3,6 +3,7 @@ import {test} from "node:test";
 import {
   normalizeStewardMemoryPreferences,
   normalizeStewardMemorySettings,
+  planStewardFollowupOwnerPreferences,
   planStewardMemoryTurn,
 } from "../../loopx/control_plane/collaboration/steward_memory.ts";
 
@@ -152,4 +153,41 @@ test("normalizeStewardMemoryPreferences blocks speaker/uri overrides and enforce
   assert.throws(() => normalizeStewardMemoryPreferences([
     {operation: "upsert", topic: "too-long", content: "x".repeat(1201)},
   ]));
+});
+
+test("planStewardFollowupOwnerPreferences admits only bound steward managed actors without speaker or event URIs", () => {
+  const session = {
+    channel_id: "manager.external.native.1111.3333",
+    steward_context: STEWARD_CONTEXT,
+  };
+  const validActor = {
+    schema_version: "loopx_steward_managed_actor_v0",
+    goal_id: `steward-agent-${STEWARD_CONTEXT.binding_id}`,
+    agent_id: "steward",
+    session_id: "sess-1",
+  };
+  const plan = planStewardFollowupOwnerPreferences({
+    setting: ENABLED_SETTING,
+    actor: validActor,
+    session,
+  });
+  assert.equal(plan.eligible, true);
+  assert.equal(plan.actor_peer_id, `steward-${STEWARD_CONTEXT.binding_id}`);
+  assert.equal(
+    plan.owner_preferences_uri,
+    `viking://user/steward/peers/steward-${STEWARD_CONTEXT.binding_id}/memories/preferences/owner`,
+  );
+  assert.equal("speaker_preferences_uri" in plan, false);
+  assert.equal("events_uri" in plan, false);
+
+  for (const [label, badInput] of [
+    ["disabled", {setting: {...ENABLED_SETTING, enabled: false}, actor: validActor, session}],
+    ["managed project actor", {setting: ENABLED_SETTING, actor: {...validActor, schema_version: "loopx_managed_session_actor_v0"}, session}],
+    ["binding mismatch", {setting: ENABLED_SETTING, actor: {...validActor, goal_id: "steward-agent-otherbinding"}, session}],
+    ["project session", {setting: ENABLED_SETTING, actor: validActor, session: {project_context: {kind: "project_workspace"}}}],
+    ["answer_review session", {setting: ENABLED_SETTING, actor: validActor, session: {...session, answer_review: true}}],
+  ]) {
+    const rejected = planStewardFollowupOwnerPreferences(badInput as Record<string, unknown>);
+    assert.equal(rejected.eligible, false, `${label} must be rejected`);
+  }
 });

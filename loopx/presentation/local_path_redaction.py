@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -77,7 +78,10 @@ def _root_character_atoms(
     return options, pattern
 
 
-def _local_path_pattern(replacements: list[tuple[str, str]]) -> re.Pattern[str]:
+@lru_cache(maxsize=64)
+def _compile_local_path_pattern(
+    replacements: tuple[tuple[str, str], ...],
+) -> re.Pattern[str]:
     if not replacements:
         return _CHAT_LOCAL_PATH_SURFACE_PATTERN
     separator = r"(?:[/\\]|%2[fF]|%5[cC])"
@@ -111,6 +115,10 @@ def _local_path_pattern(replacements: list[tuple[str, str]]) -> re.Pattern[str]:
         + _CHAT_LOCAL_PATH_SURFACE_PATTERN.pattern
         + ")"
     )
+
+
+def _local_path_pattern(replacements: list[tuple[str, str]]) -> re.Pattern[str]:
+    return _compile_local_path_pattern(tuple(replacements))
 
 
 def redact_local_paths(

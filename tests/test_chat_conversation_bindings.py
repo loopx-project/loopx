@@ -945,6 +945,26 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
         messages = store.messages(sid)
         feedback_rows = [row for row in messages if row["role"] == "user" and "Report feedback" in row["text"]]
         assert len(feedback_rows) == 1 and first["bundle_sha256"] in feedback_rows[0]["text"]
+
+        # Reproduce a writer claiming the Session exactly as a replay checks its route.
+        with monkeypatch.context() as patch:
+            select = bindings.app_steward_session
+
+            def busy_once():
+                patch.setattr(bindings, "app_steward_session", select)
+                with store._session_lock(sid):
+                    return select()
+
+            patch.setattr(bindings, "app_steward_session", busy_once)
+            assert feedback() == accepted
+
+        from loopx.file_lock import exclusive_file_lock
+        with exclusive_file_lock(store._session_path(sid), operation="hold_session_update"):
+            assert "feedback_route" not in read_feedback_route()
+            with pytest.raises(HTTPError) as busy:
+                feedback(text="Do not enqueue while the destination is busy")
+            assert busy.value.code == 503
+        assert store.messages(sid) == messages
         bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
                            executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
         with pytest.raises(ValueError, match="authorized report conversation is unavailable"):
@@ -1305,7 +1325,7 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
-def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa: F811
+def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch):  # noqa: F811
     from test_chat_manager_model_adoption import configure
 
     store, runtime, provider, transport, binding, _, _ = steward
@@ -1359,11 +1379,49 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa:
     assert bindings.read() == stale
     store.update_turn(sid, queued_hold["turn_id"], status="interrupted")
 
+    # A private topic is a different thread under the same binding. It must
+    # remain usable without voting for the root's executor or losing its work.
+    topic_ref = "a" * 24
+    topic = store.create_session(
+        goal_id="loopx-manager", agent_id="codex", adapter_kind=session["adapter_kind"],
+        upstream_thread_id="historical-topic", executor_endpoint_id="codex",
+        channel_id=f"{session['channel_id']}.topic.{topic_ref}",
+        steward_context={**session["steward_context"], "topic_ref": topic_ref},
+    )
+    topic_id = topic["session_id"]
+    store.append_message(topic_id, role="user", text="Keep this topic separate")
+    queued, _ = store.create_queued_turn(
+        topic_id, client_turn_id="topic-before-adoption", message="Topic work", origin="web"
+    )
+    bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    store.update_turn(topic_id, queued["turn_id"], status="interrupted")
+    # Even work admitted while Core validates the snapshot must hold publication.
+    core = bindings._core
+
+    def enqueue_during_validation(*args, **kwargs):
+        result = core(*args, **kwargs)
+        store.create_queued_turn(
+            topic_id, client_turn_id="late-topic", message="New topic work", origin="web"
+        )
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "_core", enqueue_during_validation)
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    late, = store.queued_turns(topic_id)
+    store.update_turn(topic_id, late["turn_id"], status="interrupted")
+    topic_before = store.load_session(topic_id), store.messages(topic_id)
     bindings.reconcile_steward_executors()
     reconciled = bindings.read()
     reconciled_binding = next(row for row in reconciled["bindings"] if row["binding_id"] == binding["binding_id"])
     assert reconciled_binding["executor_endpoint_id"] == "codex"
     assert reconciled["revision"] == before["revision"] + 1
+    assert (store.load_session(topic_id), store.messages(topic_id)) == topic_before
+    assert {item["session_id"] for item in bindings.local_sessions(binding["binding_id"])} == {sid, topic_id}
+    bindings.reconcile_steward_executors()
+    assert bindings.read() == reconciled
 
 
 def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(
@@ -2100,25 +2158,17 @@ def test_http_queue_retry_retains_original_managed_acceptance(ordinary, monkeypa
         assert sum(row.get("method") == "turn/start" for row in calls) == 1
 
 
-def test_bound_http_retry_repairs_interrupted_queue_input_and_enforces_revocation(ordinary, monkeypatch):  # noqa: F811
+def test_bound_http_retry_repairs_interrupted_queue_input_and_enforces_revocation(ordinary):  # noqa: F811
     store, runtime, _contexts, request, capture, _fake, workspace = ordinary
     bindings, _args, binding, session, active = _bound_project(ordinary)
     sid = session["session_id"]
     original_thread = store.load_session(sid)["upstream_thread_id"]
     message = "Continue with the complete original input: 原文\nsecond line"
-    append = store.append_message
 
-    def interrupted(*args, **kwargs):
-        if kwargs.get("role") == "user" and kwargs.get("text") in {message, "Original queued request"}:
-            raise OSError("queued input publication interrupted")
-        return append(*args, **kwargs)
-
-    # 1. Interrupted queued input repairs once on HTTP retry and completes cleanly.
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "append_message", interrupted)
-        with pytest.raises(OSError, match="queued input publication interrupted"):
-            runtime.enqueue_turn(session_id=sid, client_turn_id="original-input", message=message,
-                                 work_dir=workspace, objective="", origin="web")
+    # 1. Interrupted queued input (missing turn.queued on disk) repairs once on HTTP retry and completes cleanly.
+    original, _ = runtime.enqueue_turn(session_id=sid, client_turn_id="original-input", message=message,
+                                       work_dir=workspace, objective="", origin="web")
+    store._event_path(sid, original["turn_id"]).unlink()
     original = store.turn_for_client(sid, "original-input")
     assert original["status"] == "queued"
     assert store.load_session(sid)["active_turn_id"] == active["turn_id"]
@@ -2127,12 +2177,13 @@ def test_bound_http_retry_repairs_interrupted_queue_input_and_enforces_revocatio
         status, recovered = request(f"/api/chat/sessions/{sid}/turns", body)
         assert status == 202 and not recovered["created"]
         assert recovered["turn_id"] == original["turn_id"]
-    inputs = [row for row in store.messages(sid) if row["turn_id"] == original["turn_id"] and row["role"] == "user"]
-    assert len(inputs) == 1 and inputs[0]["text"] == message and inputs[0]["origin"] == "web"
+    assert [row for row in store.messages(sid) if row["turn_id"] == original["turn_id"] and row["role"] == "user"] == []
     assert sum(row["kind"] == "turn.queued" for row in store.events_after(sid, original["turn_id"], None)) == 1
     assert store.load_session(sid)["active_turn_id"] == active["turn_id"]
     runtime.interrupt_turn(session_id=sid, turn_id=active["turn_id"])
     assert runtime.wait_for_turn(session_id=sid, turn_id=original["turn_id"], timeout_sec=10)["status"] == "completed"
+    inputs = [row for row in store.messages(sid) if row["turn_id"] == original["turn_id"] and row["role"] == "user"]
+    assert len(inputs) == 1 and inputs[0]["text"] == message and inputs[0]["origin"] == "web"
     assert store.load_session(sid)["upstream_thread_id"] == original_thread
     assert store.load_session(sid)["goal_id"] is None
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
@@ -2145,11 +2196,9 @@ def test_bound_http_retry_repairs_interrupted_queue_input_and_enforces_revocatio
     running2, _ = runtime.enqueue_turn(session_id=sid, client_turn_id="hold-for-revoke",
                                        message="wait for interrupt", work_dir=workspace, objective="", origin="lark")
     _wait_for_native_turn(store, sid, running2["turn_id"])
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "append_message", interrupted)
-        with pytest.raises(OSError):
-            runtime.enqueue_turn(session_id=sid, client_turn_id="revoked-input", message="Original queued request",
-                                 work_dir=workspace, objective="", origin="web")
+    revoked_turn, _ = runtime.enqueue_turn(session_id=sid, client_turn_id="revoked-input", message="Original queued request",
+                                           work_dir=workspace, objective="", origin="web")
+    store._event_path(sid, revoked_turn["turn_id"]).unlink()
     revoked_turn = store.turn_for_client(sid, "revoked-input")
     bindings.disconnect(binding["binding_id"], expected_revision=bindings.read()["revision"])
     before = store.messages(sid)

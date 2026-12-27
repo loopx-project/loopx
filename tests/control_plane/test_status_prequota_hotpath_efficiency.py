@@ -1261,3 +1261,53 @@ def test_heartbeat_prequota_detects_concurrent_subprocess_todo_add_drift(
         "effect_runtime_result",
         original_witness_rpc,
     )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_turn_rechecks_todo_heads_at_selection_and_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.cli_commands import turn_decision
+
+    registry, runtime, _ = _write_goal_fixture(tmp_path / "turn", provider=provider, deferred_count=2)
+    args = argparse.Namespace(
+        goal_id=GOAL_ID, agent_id=AGENT_ID, available_capabilities=["shell"], limit=8,
+        host="codex-cli", execution_mode=None, scheduler_owner=None,
+    )
+    calls = _capture_rpc_calls(monkeypatch)
+    with effect_runtime_request_scope():
+        owner = turn_decision.build_fresh_turn_decision_owner(
+            args, registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        )
+        planned = owner.resolve()
+        assert planned["selected_todo"]["todo_id"] == "todo_adv_primary"
+        assert planned["normal_delivery_allowed"] is False
+
+        # A stale planning object must not silently mix in a later receipt.
+        _append_unrelated_rollout_events(runtime, 1)
+        with pytest.raises(ValueError, match="quota canonical source changed"):
+            owner.resolve()
+
+        # A second receipt during launch must refresh once, keeping the same task and gate.
+        original_status = turn_decision.collect_turn_status_payload
+        reads = 0
+
+        def racing_status(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal reads
+            status = original_status(*args, **kwargs)
+            reads += 1
+            if reads == 1:
+                _append_unrelated_rollout_events(runtime, 2)
+            return status
+
+        monkeypatch.setattr(turn_decision, "collect_turn_status_payload", racing_status)
+        launch = turn_decision._launch_quota_decision(
+            args, registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID,
+            receipt_bound_todo_id="todo_adv_primary", route_source=turn_decision.TURN_DECISION_ROUTE_SOURCE,
+        )
+        assert reads == 2
+        assert launch["selected_todo"]["todo_id"] == "todo_adv_primary"
+        assert launch["normal_delivery_allowed"] is False
+        batches = [params for method, params in calls if method == "todo.quota_planning.project"]
+        assert len(batches) == 4
+        assert all(len(batch["authority_checks"]) == 2 for batch in batches)

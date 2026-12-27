@@ -6,20 +6,47 @@ No new queue, scheduler, approval, result store or public identity issuer.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .action_store import ChatActionStore
-from ..turn_driver.codex_cli import load_codex_cli_session
-from ..turn_driver.host_binding import managed_executor_binding_from_host_args, turn_host_arg_option
-from ..turn_driver.execution_profile import managed_execution_profile
-from ..operator_provider import operator_provider_environ
-from ..effect_runtime import effect_runtime_request_scope
-from .operation_handoff import managed_operation_binding_current
-from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "ChatActionStore": (".action_store", "ChatActionStore"),
+    "load_codex_cli_session": ("..turn_driver.codex_cli", "load_codex_cli_session"),
+    "managed_executor_binding_from_host_args": (
+        "..turn_driver.host_binding",
+        "managed_executor_binding_from_host_args",
+    ),
+    "turn_host_arg_option": ("..turn_driver.host_binding", "turn_host_arg_option"),
+    "managed_execution_profile": ("..turn_driver.execution_profile", "managed_execution_profile"),
+    "operator_provider_environ": ("..operator_provider", "operator_provider_environ"),
+    "effect_runtime_request_scope": ("..effect_runtime", "effect_runtime_request_scope"),
+    "managed_operation_binding_current": (".operation_handoff", "managed_operation_binding_current"),
+    "collaboration_goal_scope": (".goal_instance_scope", "collaboration_goal_scope"),
+    "decide_collaboration_lifecycle": (".goal_instance_scope", "decide_collaboration_lifecycle"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _original_operation_turn(
@@ -69,24 +96,24 @@ def _original_operation_turn(
             or selected.host != executor.get("host", "codex-cli")):
         raise ValueError("original operation launch cannot retarget or replace its Turn")
     host = selected.host
-    session = load_codex_cli_session(runtime_root, lineage={
+    session = _resolve("load_codex_cli_session")(runtime_root, lineage={
         "goal_id": parameters["goal_id"], "agent_id": parameters["agent_id"],
         "todo_id": executor["todo_id"],
     }, host=host) or {}
-    environment = operator_provider_environ(bound_runtime_root=runtime_root)
-    executor_binding = managed_executor_binding_from_host_args(host_args, environ=environment)
-    profile = managed_execution_profile(environment,
+    environment = _resolve("operator_provider_environ")(bound_runtime_root=runtime_root)
+    executor_binding = _resolve("managed_executor_binding_from_host_args")(host_args, environ=environment)
+    profile = _resolve("managed_execution_profile")(environment,
         provider=selected.dsh_provider, model=selected.dsh_model,
         reasoning_effort=selected.dsh_reasoning_effort) if host == "dsh" else {
             "model": selected.codex_model, "reasoning_effort": selected.codex_reasoning_effort}
-    store = ChatActionStore(runtime_root / "chat" / "actions")
-    with effect_runtime_request_scope():
-        with collaboration_goal_scope(Path(configuration["registry_path"]),
+    store = _resolve("ChatActionStore")(runtime_root / "chat" / "actions")
+    with _resolve("effect_runtime_request_scope")():
+        with _resolve("collaboration_goal_scope")(Path(configuration["registry_path"]),
                 goal_id=parameters["goal_id"], agents=(parameters["agent_id"],),
                 caller_goal_ref=parameters.get("origin_goal_ref"), require_active=True) as scope:
-            decide_collaboration_lifecycle(scope, operation="request_create")
+            _resolve("decide_collaboration_lifecycle")(scope, operation="request_create")
             plan = store.reserve_agent_operation_turn(proposal["proposal_id"],
-                binding_current=managed_operation_binding_current(runtime_root, parameters),
+                binding_current=_resolve("managed_operation_binding_current")(runtime_root, parameters),
                 requester_agent_id=configuration["requester_agent_id"], operator_binding=dict(binding),
                 turn_launch={"turn_instance_id": turn_id, "binding_id": binding["id"],
                              "configuration_digest": config_digest},
@@ -118,9 +145,9 @@ def _original_operation_turn(
 
 def require_current_operation_scope(registry_path: Path, parameters: Mapping[str, Any]) -> None:
     """Reuse the Goal lifetime owner before either queueing or native resume."""
-    with collaboration_goal_scope(registry_path, goal_id=parameters["goal_id"],
+    with _resolve("collaboration_goal_scope")(registry_path, goal_id=parameters["goal_id"],
                                   agents=(parameters["agent_id"],), require_active=True) as scope:
-        decision = decide_collaboration_lifecycle(
+        decision = _resolve("decide_collaboration_lifecycle")(
             scope, operation="inbox_observe", record={"goal_ref": parameters.get("origin_goal_ref")}
         )
         if decision.get("kind") == "omit":
@@ -140,7 +167,7 @@ def dispatch_confirmed_operation_wake(
             "native_start_verified": False}
     if configuration is None:
         return {**base, "state": "not_configured"}
-    with effect_runtime_request_scope():
+    with _resolve("effect_runtime_request_scope")():
         try:
             from ...collaboration_mcp import Delegations
             from .delegation_context import _configuration_path
@@ -191,31 +218,33 @@ def dispatch_confirmed_operation_wake(
                 if row["identity"].get("confirmed_operation_id") != proposal["proposal_id"]:
                     raise ValueError("operation wake identity drifted")
                 return {**base, "state": "existing_delegation", "operation_id": operation_id}
-            projection = ChatActionStore._agent_operation_plan(proposal, action="project")
+            action_store_cls = _resolve("ChatActionStore")
+            arg_option = _resolve("turn_host_arg_option")
+            projection = action_store_cls._agent_operation_plan(proposal, action="project")
             if projection["status"] != "authorized_pending" or projection["host_start"] is not None:
                 return {**base, "state": "no_new_launch"}
             argv = binding["host_args"]
-            host = turn_host_arg_option(argv, "--host")
+            host = arg_option(argv, "--host")
             dsh = host == "dsh"
-            session = load_codex_cli_session(runtime_root, lineage={
+            session = _resolve("load_codex_cli_session")(runtime_root, lineage={
                 "goal_id": service.goal_id, "agent_id": binding["agent_id"],
                 "todo_id": binding["todo_id"],
             }, host=host) or {}
-            profile = managed_execution_profile(
-                operator_provider_environ(bound_runtime_root=service.root),
-                provider=turn_host_arg_option(argv, "--dsh-provider"),
-                model=turn_host_arg_option(argv, "--dsh-model"),
-                reasoning_effort=turn_host_arg_option(argv, "--dsh-reasoning-effort"),
+            profile = _resolve("managed_execution_profile")(
+                _resolve("operator_provider_environ")(bound_runtime_root=service.root),
+                provider=arg_option(argv, "--dsh-provider"),
+                model=arg_option(argv, "--dsh-model"),
+                reasoning_effort=arg_option(argv, "--dsh-reasoning-effort"),
             ) if dsh else {
-                "model": turn_host_arg_option(argv, "--codex-model"),
-                "reasoning_effort": turn_host_arg_option(argv, "--codex-reasoning-effort"),
+                "model": arg_option(argv, "--codex-model"),
+                "reasoning_effort": arg_option(argv, "--codex-reasoning-effort"),
             }
-            ChatActionStore._agent_operation_plan(
+            action_store_cls._agent_operation_plan(
                 proposal, action="wake",
-                binding_current=managed_operation_binding_current(runtime_root, parameters),
+                binding_current=_resolve("managed_operation_binding_current")(runtime_root, parameters),
                 launch_context={"host": host,
-                                "operation_tools": bool(turn_host_arg_option(argv, "--dsh-operation-module", strip=False)) if dsh else "--codex-operation-tools" in argv,
-                                "iteration_context": turn_host_arg_option(argv, "--iteration-context")},
+                                "operation_tools": bool(arg_option(argv, "--dsh-operation-module", strip=False)) if dsh else "--codex-operation-tools" in argv,
+                                "iteration_context": arg_option(argv, "--iteration-context")},
                 executor_route={"goal_id": service.goal_id, "agent_id": binding["agent_id"],
                                 "todo_id": binding["todo_id"], "host_surface": "loopx-managed-dsh" if dsh else "loopx-managed-codex",
                                 "thread_id": session.get("session_id"),

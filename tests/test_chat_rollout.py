@@ -1,4 +1,4 @@
-"""Exercise the real Chat HTTP and Session queue across two POSIX processes."""
+"""Exercise the real Chat HTTP and Session queue across consecutive POSIX worker handoffs."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import http.client
@@ -16,7 +16,6 @@ import pytest
 from loopx.chat.store import ChatSessionStore
 from loopx.hosts import chat_rollout
 from loopx.release_manifest import release_runtime_identity
-from loopx.runtime_activation import RuntimeActivationDeferred
 from test_chat_ordinary_project import ordinary as ordinary_fixture
 
 ordinary = ordinary_fixture
@@ -50,7 +49,7 @@ def run_roll(ordinary, tmp_path, late_failure):
     binding = "a" * 32
     script = fake.read_text()
     targets = {}
-    for name in ("first", "second", "broken"):
+    for name in ("first", "second", "third", "broken"):
         version = root / name
         (version / "scripts").mkdir(parents=True)
         (version / "loopx/hosts").mkdir(parents=True)
@@ -105,6 +104,7 @@ else:
     serve_chat(registry_path=Path({str(tmp_path / "absent.json")!r}), runtime_root_override=Path({str(runtime)!r}),
                host='127.0.0.1', port={port}, assets_dir=Path({str(version)!r}), codex_bin={str(adapter)!r},
                scan_roots=[Path({str(workspace)!r})], project_workspace_grant="workspace_read")
+    Path({str(version / "exited")!r}).touch()
 """)
         launcher.chmod(0o700)
 
@@ -160,10 +160,6 @@ else:
         else:
             chat_rollout.request_roll(binding, proc.pid, targets["second"])
             chat_rollout.check_roll(binding, proc.pid, targets["second"])
-            with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
-                chat_rollout.check_roll(binding, proc.pid, targets["first"])
-            with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
-                chat_rollout.request_roll(binding, proc.pid, targets["first"])
         selected = targets["first" if late_failure else "second"]
         assert request("readiness")["runtime_identity"] == selected
         verify_connections(selected)
@@ -188,6 +184,36 @@ else:
             completed(reserved, head["turn_id"])
             until(lambda: store.load_session(victim)["active_turn_id"] is None)
             assert store.load_turn(victim, lost)["status"] == "failed"
+
+            # Roll again while two different versions each own a live Turn.
+            mid = create()
+            running = submit(mid, "wait for interrupt")
+            until(lambda: store.load_turn(mid, running).get("upstream_turn_id"))
+            queued_mid = submit(mid, "after middle")
+            selected = targets["third"]
+            with pytest.raises(RuntimeError):
+                chat_rollout.check_roll(binding, proc.pid, dict(selected, source_revision="wrong"))
+            chat_rollout.check_roll(binding, proc.pid, selected)
+            assert request("readiness")["runtime_identity"] == targets["second"]
+            # Drop the acknowledgement. Reconcile by identity and repeat
+            # the same selection without replacing the new owner twice.
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(chat_rollout.directory(binding) / "control"))
+                chat_rollout.send(client, {"pid": proc.pid, "identity": selected})
+            until(lambda: request("readiness")["runtime_identity"] == selected)
+            chat_rollout.request_roll(binding, proc.pid, selected)
+            with pytest.raises(RuntimeError):
+                chat_rollout.request_roll(binding, proc.pid, targets["broken"])
+            assert request("readiness")["runtime_identity"] == selected
+            fresh = create()
+            completed(fresh, submit(fresh, "new work"))
+            assert store.load_turn(mid, queued_mid)["status"] == "queued"
+            request(f"sessions/{mid}/turns/{running}/interrupt", {})
+            completed(mid, queued_mid)
+            assert store.load_turn(mid, running)["status"] == "interrupted"
+            until(lambda: (root / "second/exited").exists())
+            assert not (root / "first/exited").exists()
+            assert not (root / "third/exited").exists()
         assert store.load_turn(a, later)["status"] == "queued"
         request(f"sessions/{a}/turns/{first}/steer", {"message": "Continue", "client_ingress_id": "adjust-one"})
         completed(a, first)
@@ -203,7 +229,10 @@ else:
             calls = root / name / "calls"
             return sum(json.loads(line).get("method") == "turn/start"
                        for line in calls.read_text().splitlines()) if calls.exists() else 0
-        assert (count("first"), count("second")) == ((4, 0) if late_failure else (2, 5))
+        if not late_failure:
+            until(lambda: (root / "first/exited").exists())
+        assert (count("first"), count("second"), count("third")) == (
+            (4, 0, 0) if late_failure else (2, 5, 3))
         assert len([m for m in store.messages(a) if m["role"] == "agent"]) == 2
         assert json.loads((chat_rollout.directory(binding) / "active.json").read_text()) == selected
     finally:
@@ -212,7 +241,7 @@ else:
 
 
 def test_managed_poll_defers_only_the_session_still_owned_by_a_peer(ordinary, monkeypatch):
-    from loopx.capabilities.native_chat import steward_monitor_pump as pump
+    from loopx.managed_runtime import scheduler as pump
     from loopx.capabilities.native_chat.turn_release import QueueClaimGate
     store, controller, *_ = ordinary
     controller.queue_claims = QueueClaimGate()
@@ -253,3 +282,42 @@ def test_check_cannot_activate_even_on_an_older_listener(monkeypatch):
         with pytest.raises(RuntimeError, match="not activated"):
             chat_rollout.request_roll("binding", 40, identity)
         assert roll.result() == {"pid": 40, "identity": identity}
+
+
+@pytest.mark.parametrize("draining", [False, True])
+def test_connection_reaches_a_live_worker_before_the_next_tick(tmp_path, monkeypatch, draining):
+    from unittest.mock import Mock
+
+    factory = Mock()
+    old, fresh = Mock(), Mock()
+    factory.side_effect = [old, fresh]
+    monkeypatch.setattr(chat_rollout, "_Generation", factory)
+    listener = chat_rollout._Listener(tmp_path, [], tmp_path / "pin", {"release_id": "active"})
+    old.process.poll.return_value = 1
+    fresh.process.poll.return_value = None
+    if draining:
+        listener.draining[Mock()] = {"unrelated"}
+
+    def connect():
+        client, server = socket.socketpair()
+        with client:
+            client.sendall(b"GET /api/chat/readiness HTTP/1.1\r\n\r\n")
+            listener.route(server)
+
+    # Several accepts may beat the supervisor's periodic liveness check.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(connect) for _ in range(4)]
+        for future in futures:
+            future.result()
+    old.dispatch.assert_not_called()
+    old.close.assert_called_once_with()
+    fresh.command.assert_called_once_with(b"F" if draining else b"I")
+    assert fresh.dispatch.call_count == 4
+    assert factory.call_count == 2
+
+    # Once descriptor transfer starts the worker may have accepted the request.
+    fresh.dispatch.side_effect = ConnectionError("acknowledgement lost")
+    with pytest.raises(ConnectionError):
+        connect()
+    assert fresh.dispatch.call_count == 5
+    assert factory.call_count == 2

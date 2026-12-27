@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import inspect
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -8,6 +7,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, TypeVar, cast, overload
+
+from ..runtime.json_clone import clone_json_mapping
 
 
 _DefaultT = TypeVar("_DefaultT")
@@ -110,34 +111,8 @@ def _invoke_registry_loader(
     return dict(loader(path))
 
 
-def _clone_json_value(value: object) -> object:
-    """Fast deep clone for plain JSON containers, falling back to copy.deepcopy."""
-    val_type = type(value)
-    if (
-        val_type is str
-        or val_type is int
-        or val_type is bool
-        or value is None
-        or val_type is float
-    ):
-        return value
-    if val_type is dict:
-        dict_value = cast(dict[object, object], value)
-        return {
-            (k if type(k) is str else _clone_json_value(k)): _clone_json_value(v)
-            for k, v in dict_value.items()
-        }
-    if val_type is list:
-        list_value = cast(list[object], value)
-        return [_clone_json_value(item) for item in list_value]
-    return copy.deepcopy(value)
-
-
 def _clone_json_dict(payload: dict[str, object]) -> dict[str, object]:
-    try:
-        return cast(dict[str, object], _clone_json_value(payload))
-    except RecursionError:
-        return copy.deepcopy(payload)
+    return clone_json_mapping(payload)
 
 
 def _index_goals_by_id(

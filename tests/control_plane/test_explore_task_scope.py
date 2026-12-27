@@ -1,5 +1,6 @@
 """Admitted work consumes its explicit question links, independently of planning."""
 import json
+import shlex
 
 import pytest
 
@@ -70,7 +71,12 @@ def test_bound_quota_context_and_cli_pages_follow_current_task_without_selecting
     unscoped = cli("explore", "turn-context", *identity)
     assert unscoped["harness"]["selected_branches"] == context["harness"]["selected_branches"]
     assert unscoped["graph"]["writeback_results"][0]["node_id"] == "other-question"
-    page = cli("explore", "turn-context", *identity, "--todo-id", fixture.TODO_ID, "--result-limit", "1")
+    commands = cli("capability", "show", "explore")["capability"]["commands"]
+    example, = [shlex.split(row["command"]) for row in commands
+                if row["command"].startswith("loopx explore turn-context ") and "--todo-id" in row["command"]]
+    values = {"<goal-id>": fixture.GOAL_ID, "<agent-id>": fixture.AGENT_ID, "<todo-id>": fixture.TODO_ID}
+    page = cli(*(values.get(arg, arg) for arg in example[1:]))
+    assert [row["finding_id"] for row in page["graph"]["writeback_results"]] == ["case-0"]
     next_args = page["graph"]["result_page"]["next_command"]
     assert next_args[next_args.index("--todo-id") + 1] == fixture.TODO_ID
     # Execute the supplied command against the same real backend and reader.

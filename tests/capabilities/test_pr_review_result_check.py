@@ -15,14 +15,15 @@ from loopx.capabilities.pr_review_queue.review_contract import (
 from loopx.cli import main
 
 
-def _review(*, area="product_runtime"):
+def _review(*, area="product_runtime", areas=None):
     item = {
         "number": 42,
         "head_oid": "a" * 40,
-        "areas": {area: 1},
+        "areas": dict(areas) if areas is not None else {area: 1},
         "review_action_kind": "review_pull_request_exact_head",
     }
-    result = build_review_plan(item)["result_template"]
+    plan = build_review_plan(item)
+    result = plan["result_template"]
     requirements = {
         row["evidence_id"]: row
         for row in build_review_execution_contract()["evidence_requirements"]
@@ -37,6 +38,12 @@ def _review(*, area="product_runtime"):
                 for field in requirement.get("fields", [])
             },
         )
+        if (
+            key == "durable_smoke_value"
+            and plan["applicability"].get("repeat_offender_escalation_required") is True
+        ):
+            for field in requirement.get("smoke_only_fields", []):
+                row[field] = "Synthetic consistency fixture, not a real review."
         if "verdict_values" in requirement:
             row["verdict"] = requirement["verdict_values"][0]
         if key == "problem_context":
@@ -1710,3 +1717,81 @@ def test_a_published_mapping_must_carry_its_immutable_revision():
     # Publishing the same mapping with its revision closes the gap.
     result["review_body"] += "Spec revision: " + revision + "\n"
     assert check_review_result(packet, result)["ok"]
+
+
+def test_mixed_production_and_test_pr_requires_durable_test_value_without_repeat_offender_escalation():
+    packet, result = _review(areas={"product_runtime": 3, "test_or_example": 1})
+    plan = build_review_plan(packet["pull_requests"][0])
+    assert plan["applicability"]["mixed_test_change"] is True
+    assert plan["applicability"]["smoke_or_example_only"] is False
+    assert plan["applicability"]["durable_smoke_value_required"] is True
+    assert plan["applicability"]["duplication_scan_required"] is True
+    assert plan["applicability"]["batch_pattern_scan_required"] is True
+    assert plan["applicability"]["repeat_offender_escalation_required"] is False
+    # Necessary security/regression test passes APPROVE without repeat_offender_escalation.
+    assert "repeat_offender_escalation" not in result["evidence"]["durable_smoke_value"]
+    result["evidence"]["durable_smoke_value"].update(
+        shipped_behavior_or_boundary_guarded=(
+            "Permission and persistence boundary: rejects unauthorized writeback and duplicate spend."
+        ),
+        existing_coverage_scan="Checked nearby tests/capabilities/ suites; no negative writeback case existed.",
+        duplication_verdict="unique_regression_guard",
+        same_author_batch_scan="Single security fix PR; no sibling batch inflation.",
+        real_product_or_repo_value_verdict="Guards irreversible writeback invariant at low runtime cost.",
+        verdict="durable_value",
+    )
+    assert check_review_result(packet, result)["ok"]
+
+    # Missing durable_smoke_value or missing scan fields cannot slip through APPROVE.
+    missing_scan = copy.deepcopy(result)
+    missing_scan["evidence"]["durable_smoke_value"]["existing_coverage_scan"] = ""
+    checked_scan = check_review_result(packet, missing_scan)
+    assert "durable_smoke_value:missing_field:existing_coverage_scan" in checked_scan["approval_blockers"]
+    assert not checked_scan["approval_consistent"]
+
+    missing_batch = copy.deepcopy(result)
+    missing_batch["evidence"]["durable_smoke_value"]["same_author_batch_scan"] = ""
+    checked_batch = check_review_result(packet, missing_batch)
+    assert "durable_smoke_value:missing_field:same_author_batch_scan" in checked_batch["approval_blockers"]
+    assert not checked_batch["approval_consistent"]
+
+    missing_entry = copy.deepcopy(result)
+    del missing_entry["evidence"]["durable_smoke_value"]
+    checked_missing = check_review_result(packet, missing_entry)
+    assert "durable_smoke_value:missing" in checked_missing["approval_blockers"]
+    assert not checked_missing["approval_consistent"]
+
+
+@pytest.mark.parametrize("blocking_verdict", ["redundant_or_avoidable", "not_yet_proven"])
+def test_mixed_pr_blocking_test_value_verdict_blocks_approve_and_allows_request_changes(
+    blocking_verdict: str,
+):
+    packet, result = _review(areas={"product_runtime": 3, "test_or_example": 1})
+    result["evidence"]["durable_smoke_value"]["verdict"] = blocking_verdict
+    blocked = check_review_result(packet, result)
+    assert "durable_smoke_value:blocking_verdict" in blocked["approval_blockers"]
+    assert "approval_contradicts_evidence" in blocked["errors"]
+    assert not blocked["ok"]
+
+    result["verdict"] = "REQUEST_CHANGES"
+    result["review_body"] = result["review_body"].replace(
+        "English verdict: APPROVE", "English verdict: REQUEST_CHANGES"
+    )
+    assert check_review_result(packet, result)["ok"]
+
+
+def test_smoke_only_pr_retains_repeat_offender_escalation_and_pure_non_test_prs_stay_unaffected():
+    smoke_packet, smoke_result = _review(area="test_or_example")
+    assert check_review_result(smoke_packet, smoke_result)["ok"]
+    del smoke_result["evidence"]["durable_smoke_value"]["repeat_offender_escalation"]
+    checked_smoke = check_review_result(smoke_packet, smoke_result)
+    assert (
+        "durable_smoke_value:missing_field:repeat_offender_escalation"
+        in checked_smoke["approval_blockers"]
+    )
+    assert not checked_smoke["approval_consistent"]
+
+    for non_test_area in ("product_runtime", "public_docs", "agent_instruction_surface"):
+        packet, result = _review(area=non_test_area)
+        assert "durable_smoke_value" not in result["evidence"]
+        assert check_review_result(packet, result)["ok"]

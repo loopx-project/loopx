@@ -132,11 +132,12 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
             # Before Metadata 2.2, an sdist's dependencies have no static guarantee.
             static_version = len(versions) == 1 and re.fullmatch(r"2\.(?:[2-9]|[1-9][0-9]+)", versions[0].strip())
             if not static_version or any(
-                field.strip().lower() == "requires-dist" for field in metadata.get_all("Dynamic", [])
+                field.strip().lower() in {"requires-dist", "requires-python"}
+                for field in metadata.get_all("Dynamic", [])
             ):
                 raise ReleaseArtifactError(
                     f"split sdist must declare static dependencies (Metadata-Version 2.2+, "
-                    f"Requires-Dist cannot be Dynamic): {artifact.name}"
+                    f"Requires-Dist and Requires-Python cannot be Dynamic): {artifact.name}"
                 )
     except (BadZipFile, EOFError, OSError, RuntimeError, tarfile.TarError) as exc:
         raise ReleaseArtifactError(f"cannot read split artifact metadata from {artifact.name}: {exc}") from exc
@@ -145,11 +146,12 @@ def _read_split_metadata(artifact: Path, identity: ReleaseIdentity) -> Message:
         raise ReleaseArtifactError(
             f"split artifact metadata identity does not match {identity.name} {identity.version}: {artifact.name}"
         )
+    if len(metadata.get_all("Requires-Python", [])) > 1:
+        raise ReleaseArtifactError(f"split artifact must declare at most one Requires-Python: {artifact.name}")
     return metadata
 
 
-def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[str]:
-    metadata = _read_split_metadata(artifact, identity)
+def _split_dependency_names(metadata: Message, artifact: Path, identity: ReleaseIdentity) -> set[str]:
     # The split preparer emits unconditional, exact pins for packages on this release train.
     pin = re.compile(rf"({_DISTRIBUTION_NAME})\s*==\s*{re.escape(identity.version)}")
     names: set[str] = set()
@@ -170,32 +172,51 @@ def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[st
 
 
 def _split_artifact_release_pins(
-    artifact: Path, identity: ReleaseIdentity, release_names: set[str],
+    metadata: Message, artifact: Path, identity: ReleaseIdentity, release_names: set[str],
 ) -> set[str]:
-    metadata = _read_split_metadata(artifact, identity)
     pins: set[str] = set()
     version = re.escape(identity.version)
     exact_version = re.compile(
-        rf"(?:\[\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*\]\s*)?"
+        rf"(?:\[(?P<extras>\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*)\]\s*)?"
         rf"(?:==\s*{version}|\(\s*==\s*{version}\s*\))"
     )
     for requirement in metadata.get_all("Requires-Dist", []):
-        specifier = requirement.partition(";")[0].strip()
+        specifier, separator, marker = requirement.partition(";")
+        specifier = specifier.strip()
         match = re.match(_DISTRIBUTION_NAME, specifier)
         if match is None:
             continue
         name = _canonical_distribution_name(match[0])
         # A Core extra may pin a companion outside Meta's mandatory inventory.
-        # Compare the pin across builds without making the companion mandatory.
+        # Preserve selection across builds; inventory inclusion does not make it a Meta dependency.
         if name not in release_names and not name.startswith("loopx-"):
             continue
-        if exact_version.fullmatch(specifier[match.end():].strip()):
-            pins.add(name)
+        if pin := exact_version.fullmatch(specifier[match.end():].strip()):
+            extras = sorted({
+                _canonical_distribution_name(extra.strip())
+                for extra in (pin["extras"] or "").split(",") if extra.strip()
+            })
+            selection = name + (f"[{','.join(extras)}]" if extras else "")
+            # Static dependency metadata must retain its marker, including on a
+            # platform-specific wheel. Do not evaluate it on the release runner:
+            # that would hide differences affecting other platforms or extras.
+            # Compare marker text conservatively; this stdlib-only verifier is
+            # not a PEP 508 parser or semantic-equivalence solver.
+            pins.add(selection + (f"; {marker.strip()}" if separator else ""))
         elif name in release_names:
             raise ReleaseArtifactError(
                 f"split dependency must pin {name}=={identity.version} in {artifact.name}: {requirement}"
             )
     return pins
+
+
+def _require_matching_python(source: Message, wheel: Message, source_path: Path, wheel_path: Path) -> None:
+    # Compare static metadata, not compatibility with the verifier's interpreter.
+    # Keep absent fields distinct from a declared range; do not solve specifier equivalence.
+    if source.get("Requires-Python") != wheel.get("Requires-Python"):
+        raise ReleaseArtifactError(
+            f"split Requires-Python differs between {wheel_path.name} and {source_path.name}"
+        )
 
 
 def distribution_files(
@@ -209,22 +230,51 @@ def distribution_files(
     wheel, sdist = _distribution_artifacts(dist_dir, identity)
     expected = [wheel, sdist]
     if split:
-        names = _split_dependency_names(wheel, identity)
-        if names != _split_dependency_names(sdist, identity):
+        wheel_metadata = _read_split_metadata(wheel, identity)
+        source_metadata = _read_split_metadata(sdist, identity)
+        names = _split_dependency_names(wheel_metadata, wheel, identity)
+        if names != _split_dependency_names(source_metadata, sdist, identity):
             raise ReleaseArtifactError("split metapackage wheel and sdist declare different dependencies")
+        _require_matching_python(source_metadata, wheel_metadata, sdist, wheel)
         release_names = names | {identity.name}
-        for name in sorted(names):
+        checked_metadata: list[tuple[Message, Path, ReleaseIdentity]] = []
+        pending = set(names)
+        visited = {identity.name}
+        while pending:
+            name = min(pending)
+            pending.remove(name)
+            if name in visited:
+                continue
+            visited.add(name)
             dependency = ReleaseIdentity(name, identity.version)
             *wheels, source = _distribution_artifacts(dist_dir, dependency, allow_wheel_variants=True)
-            source_pins = _split_artifact_release_pins(source, dependency, release_names)
+            source_metadata = _read_split_metadata(source, dependency)
+            checked_metadata.append((source_metadata, source, dependency))
+            source_pins = _split_artifact_release_pins(source_metadata, source, dependency, release_names)
             for variant in wheels:
-                pins = _split_artifact_release_pins(variant, dependency, release_names)
+                metadata = _read_split_metadata(variant, dependency)
+                checked_metadata.append((metadata, variant, dependency))
+                _require_matching_python(source_metadata, metadata, source, variant)
+                pins = _split_artifact_release_pins(metadata, variant, dependency, release_names)
                 if pins != source_pins:
                     differing = ", ".join(sorted(pins ^ source_pins))
                     raise ReleaseArtifactError(
                         f"split release pins differ between {variant.name} and {source.name}: {differing}"
                     )
+            # Include same-release extras and platform dependencies in the verified
+            # artifact inventory without evaluating markers on this build host or
+            # adding them to the metapackage's default installation requirements.
+            # Follow transitive pins once; valid dependency cycles are harmless.
+            for pin in source_pins:
+                companion = re.split(r"[\[;]", pin, maxsplit=1)[0]
+                if companion not in visited:
+                    pending.add(companion)
             expected.extend((*wheels, source))
+        # Discovery may find a companion after an earlier package referenced a
+        # conflicting version. Validate against the complete inventory so the
+        # answer never depends on package traversal order.
+        for metadata, artifact, dependency in checked_metadata:
+            _split_artifact_release_pins(metadata, artifact, dependency, visited)
     unexpected = sorted(
         path.name
         for path in dist_dir.iterdir()
@@ -326,7 +376,7 @@ def write_manifest(
 
 def verify_manifest(
     dist_dir: Path, checksum_file: Path, identity: ReleaseIdentity, *, split: bool = False,
-) -> None:
+) -> str:
     files = distribution_files(dist_dir, identity, split=split)
     expected = render_manifest(files)
     try:
@@ -338,6 +388,49 @@ def verify_manifest(
             f"checksum manifest does not match release distributions: {checksum_file}"
         )
     print(f"verified {checksum_file} for {len(files)} distributions")
+    return expected
+
+
+def verify_split_install(dist_dir: Path, checksum_file: Path, report_path: Path, identity: ReleaseIdentity) -> None:
+    """Bind a clean Meta installation report to verified release artifacts."""
+    manifest = verify_manifest(dist_dir, checksum_file, identity, split=True)
+    meta_wheel, _ = _distribution_artifacts(dist_dir, identity)
+    required = _split_dependency_names(_read_split_metadata(meta_wheel, identity), meta_wheel, identity) | {"loopx"}
+    verified_wheels: dict[str, set[str]] = {}
+    for line in manifest.splitlines():
+        digest, filename = line.split("  ", 1)
+        if filename.endswith(".whl"):
+            name = _canonical_distribution_name(filename.split("-", 1)[0])
+            verified_wheels.setdefault(name, set()).add(digest)
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report["version"] != "1" or not isinstance(report["install"], list):
+            raise ReleaseArtifactError("unsupported pip installation report")
+        installed: set[str] = set()
+        requested = []
+        for entry in report["install"]:
+            metadata = entry["metadata"]
+            name = _canonical_distribution_name(metadata["name"])
+            if not isinstance(entry["requested"], bool) or not isinstance(metadata["version"], str):
+                raise ReleaseArtifactError("invalid pip installation report entry")
+            if entry["requested"]:
+                requested.append((name, metadata["version"]))
+            if name not in verified_wheels:
+                if name == "loopx" or name.startswith("loopx-"):
+                    raise ReleaseArtifactError(f"unverified LoopX distribution in installation report: {name}")
+                continue
+            digest = entry["download_info"].get("archive_info", {}).get("hashes", {}).get("sha256")
+            if metadata["version"] != identity.version or digest not in verified_wheels[name] or name in installed:
+                raise ReleaseArtifactError(f"offline install did not use a verified wheel for {name}")
+            installed.add(name)
+        if requested != [("loopx", identity.version)]:
+            raise ReleaseArtifactError("expected the verified loopx metapackage as the only requested distribution")
+        missing = sorted(required - installed)
+        if missing:
+            raise ReleaseArtifactError("offline install omitted required distributions: " + ", ".join(missing))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ReleaseArtifactError(f"invalid split installation report: {exc}") from exc
+    print(f"verified split installation with {len(installed)} release distributions")
 
 
 def gh(*args: str) -> bytes:
@@ -547,6 +640,11 @@ def build_parser() -> argparse.ArgumentParser:
             help="require the split loopx metapackage and all of its exact same-version dependencies",
         )
 
+    install = subparsers.add_parser("verify-split-install", help="verify a clean Meta install against split artifacts")
+    install.add_argument("--dist-dir", type=Path, required=True)
+    install.add_argument("--checksum-file", type=Path, required=True)
+    install.add_argument("--report", type=Path, required=True)
+
     recovery = subparsers.add_parser("verify-publication-run", help="verify a tagged build for publication recovery")
     recovery.add_argument("--repo", required=True)
     recovery.add_argument("--run-id", required=True)
@@ -591,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
             write_manifest(args.dist_dir, args.output, identity, split=args.split)
         elif args.command == "verify-checksums":
             verify_manifest(args.dist_dir, args.checksum_file, identity, split=args.split)
+        elif args.command == "verify-split-install":
+            verify_split_install(args.dist_dir, args.checksum_file, args.report, identity)
         elif args.command == "verify-publication-run":
             verify_publication_run(args.repo, args.run_id, identity.tag, args.commit)
         elif args.command == "check-stable-runtime":

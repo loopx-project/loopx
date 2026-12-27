@@ -1,7 +1,5 @@
 """A deferred selection must expose a runnable recovery before settlement."""
-import contextlib
 from hashlib import sha256
-import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +8,7 @@ import subprocess
 import sys
 
 import pytest
-from canonical_authority_fixture import advance_canonical_fixture_authority, managed_module_sqlite_runtime, read_fixture_todos
+from canonical_authority_fixture import advance_canonical_fixture_authority, read_fixture_todos
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 from test_quota_settlement_cli import (
@@ -18,89 +16,10 @@ from test_quota_settlement_cli import (
     _configure_autonomous_replan_fixture, _configure_selected_todo_replan_fixture,
     _configure_selectable_alternative, _heartbeat_receipt_count,
     _initialize_fixture_authority, _initialize_git_checkout, _projected_cli_args,
-    _spend_run_count, _write_fixture,
+    _run_cli, _run_generated_cli, _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="selection-replan-reentry-"):
-        yield
-
-
-def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
-    from loopx.entrypoint import main as entrypoint_main
-
-    stdout_buf = io.StringIO()
-    stderr_buf = io.StringIO()
-    previous_cwd = Path.cwd() if cwd is not None else None
-    try:
-        if cwd is not None:
-            os.chdir(cwd)
-        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            try:
-                exit_code = entrypoint_main(argv)
-            except SystemExit as exc:
-                code = exc.code
-                if code is None:
-                    exit_code = 0
-                elif isinstance(code, int):
-                    exit_code = code
-                else:
-                    stderr_buf.write(str(code))
-                    exit_code = 1
-    finally:
-        if previous_cwd is not None:
-            os.chdir(previous_cwd)
-    return (int(exit_code) if isinstance(exit_code, int) else 0), stdout_buf.getvalue(), stderr_buf.getvalue()
-
-
-def _run_cli(
-    registry_path: Path,
-    runtime: Path,
-    *args: str,
-    cwd: Path | None = None,
-    raw_guard: bool = True,
-    via_subprocess: bool = False,
-) -> tuple[int, dict]:
-    if via_subprocess:
-        import test_quota_settlement_cli as quota_cli
-
-        kwargs = {"raw_guard": raw_guard}
-        if cwd is not None:
-            kwargs["cwd"] = cwd
-        return quota_cli._run_cli(registry_path, runtime, *args, **kwargs)
-    if raw_guard and args[:2] == ("quota", "should-run") and "--context-delivery" not in args:
-        args = (*args, "--context-delivery", "off")
-    code, stdout, _stderr = _invoke_loopx_entrypoint(
-        ["--registry", str(registry_path), "--runtime-root", str(runtime), "--format", "json", *args],
-        cwd=cwd,
-    )
-    return code, json.loads(stdout)
-
-
-def _run_generated_cli(
-    command: str,
-    *,
-    registry_path: Path,
-    cwd: Path | None = None,
-    via_subprocess: bool = False,
-) -> tuple[int, dict]:
-    if via_subprocess:
-        import test_quota_settlement_cli as quota_cli
-
-        kwargs: dict[str, object] = {"registry_path": registry_path}
-        if cwd is not None:
-            kwargs["cwd"] = cwd
-        return quota_cli._run_generated_cli(command, **kwargs)
-    from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
-
-    argv = shlex.split(command)
-    assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
-    if "--registry" not in argv:
-        argv[1:1] = ["--registry", str(registry_path)]
-    code, stdout, _stderr = _invoke_loopx_entrypoint(argv[1:], cwd=cwd)
-    return code, read_cli_policy_payload(stdout, returncode=code)
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _advance_frontier(project, runtime, operation_id):

@@ -118,6 +118,7 @@ def register_configure_goal_command(subparsers: argparse._SubParsersAction) -> N
         help="Enable or disable waiting-projection repair for this goal.",
     )
     configure_goal_parser.add_argument("--pr-review-wait-for-ci", action=argparse.BooleanOptionalAction, default=None, help="Whether this Goal waits for CI during PR review; omitted inherits the machine default (true).")
+    configure_goal_parser.add_argument("--pr-review-anti-entropy-review", action=argparse.BooleanOptionalAction, default=None, help="Whether this Goal attaches the 4 advisory slow-lane anti-entropy checklist items during PR review; omitted inherits the machine default (false). Fast lane and merge authority stay unchanged.")
     configure_goal_parser.add_argument("--pr-review-order", choices=("forward", "reverse"), help="Goal default PR review direction; reverse inverts the complete actionable forward queue (within each repository priority tier when multiple repositories are configured).")
     configure_goal_parser.add_argument("--pr-review-agent-order", action="append", default=[], metavar="AGENT=forward|reverse|inherit", help="Persist one registered Agent's review direction; inherit removes only its override. Repeat for multiple Agents.")
     owners = configure_goal_parser.add_mutually_exclusive_group()

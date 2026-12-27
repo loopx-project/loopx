@@ -2,9 +2,9 @@ import { execFile, spawnSync } from "node:child_process";
 import { accessSync, constants as fsConstants, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { SAFE_LARK_PROFILE_RE } from "./identities.ts";
+import { normalizeLarkProfile } from "./profile.ts";
 
-export { SAFE_LARK_PROFILE_RE };
+export * from "./profile.ts";
 
 export const LARK_IDENTITY_SUCCESS_TTL_MS = 30_000;
 export const LARK_IDENTITY_FAILURE_TTL_MS = 5_000;
@@ -40,18 +40,6 @@ export function assertNoForbiddenLarkCredentialFlags(args: readonly string[]): v
   if (findForbiddenLarkCredentialFlag(args) !== null) {
     throw new Error("forbidden_lark_credential_flag");
   }
-}
-
-export function isValidLarkProfile(profile: string): boolean {
-  return SAFE_LARK_PROFILE_RE.test(profile);
-}
-
-export function normalizeLarkProfile(profile?: string | null): string | undefined {
-  if (profile === undefined || profile === null) return undefined;
-  const trimmed = profile.trim();
-  if (!trimmed) return undefined;
-  if (!isValidLarkProfile(trimmed)) throw new Error("invalid_lark_profile");
-  return trimmed;
 }
 
 export function withLarkProfileArgs(args: readonly string[], profile?: string | null): string[] {
@@ -484,36 +472,41 @@ export interface LarkAuthStatusProbe {
   reason: string | null;
 }
 
+/** Decode the same CLI payload regardless of the caller's transport and timeout. */
+export function readLarkAuthStatus(value: unknown, profile?: string): LarkAuthStatusProbe {
+  const root = asRecord(value);
+  if (root.ok === false) {
+    return { cli: true, configured: false, appId: null, botReady: false, userReady: false, userOpenId: "", profile, reason: "cli_failed" };
+  }
+  const payload = asRecord(root.data ?? root);
+  const rawApp = payload.appId ?? payload.app_id;
+  const appId = typeof rawApp === "string" && rawApp.trim() ? rawApp.trim() : null;
+  const identities = asRecord(payload.identities);
+  const bot = asRecord(identities.bot);
+  const user = asRecord(identities.user);
+  const botReady = bot.available === true && bot.verified !== false;
+  const userOpenId = user.available === true && typeof user.openId === "string" ? user.openId : "";
+  const userReady = Boolean(userOpenId) && user.verified !== false;
+  const configured = appId !== null || botReady || userReady;
+  return {
+    cli: true,
+    configured,
+    appId,
+    botReady,
+    userReady,
+    userOpenId,
+    profile,
+    reason: botReady ? null : configured ? "bot_not_ready" : "not_configured",
+  };
+}
+
 export async function probeLarkAuthStatus(
   options: LarkCliRunOptions & { jsonFlag?: boolean } = {},
 ): Promise<LarkAuthStatusProbe> {
   const profile = normalizeLarkProfile(options.profile);
   const args = options.jsonFlag ? ["auth", "status", "--json"] : ["auth", "status"];
   try {
-    const root = asRecord(JSON.parse(await runLarkCli(args, options)));
-    if (root.ok === false) {
-      return { cli: true, configured: false, appId: null, botReady: false, userReady: false, userOpenId: "", profile, reason: "cli_failed" };
-    }
-    const payload = asRecord(root.data ?? root);
-    const rawApp = payload.appId ?? payload.app_id;
-    const appId = typeof rawApp === "string" && rawApp.trim() ? rawApp.trim() : null;
-    const identities = asRecord(payload.identities);
-    const bot = asRecord(identities.bot);
-    const user = asRecord(identities.user);
-    const botReady = bot.available === true && bot.verified !== false;
-    const userOpenId = user.available === true && typeof user.openId === "string" ? user.openId : "";
-    const userReady = Boolean(userOpenId) && user.verified !== false;
-    const configured = appId !== null || botReady || userReady;
-    return {
-      cli: true,
-      configured,
-      appId,
-      botReady,
-      userReady,
-      userOpenId,
-      profile,
-      reason: botReady ? null : configured ? "bot_not_ready" : "not_configured",
-    };
+    return readLarkAuthStatus(JSON.parse(await runLarkCli(args, options)), profile);
   } catch (err) {
     if (options.signal?.aborted) throw err;
     const reason = err instanceof SyntaxError ? "invalid_status" : (err as Error).message;

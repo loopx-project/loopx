@@ -54,8 +54,8 @@ export interface TodoProjectionMetadata {
   readonly index?: number;
 }
 
-export function canonicalTodoDomainRecord(value: unknown, label = "Todo domain record"): TodoDomainRecord {
-  const record = canonicalCoordinationRecord(value, TODO_DOMAIN_RECORD_CONTRACT, label);
+export function validateTodoDomainRecord(record: JsonObject, label = "Todo domain record"): void {
+  validateCoordinationRecord(record, TODO_DOMAIN_RECORD_CONTRACT, label);
   const terminal = record.status === "done" || record.status === "deferred";
   if (record.schema_version !== TODO_DOMAIN_ITEM_SCHEMA ||
       typeof record.todo_id !== "string" || !record.todo_id ||
@@ -67,6 +67,11 @@ export function canonicalTodoDomainRecord(value: unknown, label = "Todo domain r
       (record.archive_state !== "active" && record.archive_state !== "archive")) {
     throw new AuthorityStoreProtocolError(`${label} has invalid required semantics`);
   }
+}
+
+export function canonicalTodoDomainRecord(value: unknown, label = "Todo domain record"): TodoDomainRecord {
+  const record = canonicalCoordinationRecord(value, TODO_DOMAIN_RECORD_CONTRACT, label);
+  validateTodoDomainRecord(record, label);
   return record as TodoDomainRecord;
 }
 
@@ -90,12 +95,11 @@ function allowedFieldsForContract(contract: RecordContract, label: string): Read
   return allowed;
 }
 
-export function canonicalCoordinationRecord(
-  value: unknown,
+export function validateCoordinationRecord(
+  record: JsonObject,
   contract: RecordContract,
   label: string,
-): JsonObject {
-  const record = canonicalAuthorityObject(value, label);
+): void {
   const allowed = allowedFieldsForContract(contract, label);
   const unexpected = Object.keys(record)
     .filter((field) => !allowed.has(field))
@@ -114,6 +118,15 @@ export function canonicalCoordinationRecord(
       );
     }
   }
+}
+
+export function canonicalCoordinationRecord(
+  value: unknown,
+  contract: RecordContract,
+  label: string,
+): JsonObject {
+  const record = canonicalAuthorityObject(value, label);
+  validateCoordinationRecord(record, contract, label);
   // Preserve the generic contract's legacy `in` selection for inherited fields.
   // Shipped Todo contracts need no reconstruction: normalization already owns
   // every allowed field and nested container in canonical order.
@@ -128,12 +141,12 @@ export function canonicalCoordinationRecord(
   return record;
 }
 
-export function canonicalCoordinationTodoRecord(
-  value: unknown,
+export function validateCoordinationTodoRecord(
+  record: JsonObject,
   label = "coordination Todo read record",
-): JsonObject {
-  const record = canonicalCoordinationRecord(
-    value,
+): void {
+  validateCoordinationRecord(
+    record,
     COORDINATION_STATE_CONTRACT.todo_read_record,
     label,
   );
@@ -145,5 +158,17 @@ export function canonicalCoordinationTodoRecord(
       typeof record.source_section !== "string" || record.source_section.length === 0) {
     throw new AuthorityStoreProtocolError(`${label} has invalid required semantics`);
   }
+}
+
+export function canonicalCoordinationTodoRecord(
+  value: unknown,
+  label = "coordination Todo read record",
+): JsonObject {
+  const record = canonicalCoordinationRecord(
+    value,
+    COORDINATION_STATE_CONTRACT.todo_read_record,
+    label,
+  );
+  validateCoordinationTodoRecord(record, label);
   return record;
 }

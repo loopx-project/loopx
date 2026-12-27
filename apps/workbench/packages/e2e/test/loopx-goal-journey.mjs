@@ -8,6 +8,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { crc32, deflateSync } from 'node:zlib';
 import { startDaemon, api } from '../harness.mjs';
 
+const initialText = 'journey-staged-in-core';
 const firstText = 'journey-first-request';
 const secondText = 'journey-second-request';
 const firstAnswer = 'Initial result recorded.';
@@ -103,20 +104,37 @@ if (process.argv[2] === '--model') {
     assert.equal(await page.text(), readFileSync(new URL('../../web/dist/index.html', import.meta.url), 'utf8'));
     assert.equal(core('registry').goals.length, 0);
     const preview = await json('/api/loopx/launch/preview', {
-      agent: 'codex', cwd: options.project, permission: 'read_only', title: 'Goal journey',
+      agent: 'codex', cwd: options.project, permission: 'read_only', title: 'Goal journey', continueGoal: false,
       objective: 'Record two answers', completion: 'Both answers remain readable after a restart',
     });
     assert.equal(preview.status, 'preview_ready');
     assert.equal(core('registry').goals.length, 0, 'preview must not create a Goal');
-    const launched = await json('/api/loopx/launch/apply', { proposalId: preview.proposalId, text: firstText,
-      ...(withPicture ? { images: [{ data: picture(), mimeType: 'image/png' }] } : {}) });
-    const { goalId, threadId, turnId: firstTurn } = launched;
+    const images = withPicture ? [{ data: picture(), mimeType: 'image/png' }] : [];
+    const launched = await json('/api/loopx/launch/apply', {
+      proposalId: preview.proposalId, continueGoal: false, text: initialText, images,
+    });
+    const { goalId, threadId: managedId } = launched;
     assert.equal(goalId, preview.goalId);
-    assert.ok(threadId && firstTurn);
+    assert.ok(managedId);
+    assert.equal(launched.delivery, undefined);
+    assert.equal(launched.turnId, undefined);
+    const managed = await json(`/api/threads/${managedId}`);
+    assert.equal(managed.loopx.goalId, goalId);
+    assert.equal(managed.loopx.permission, 'read_only');
+    assert.equal(managed.loopx.managedLaunch.confirmed, true);
+    const managedSessionId = managed.loopx.managedLaunch.sessionId;
+    assert.ok(managedSessionId);
     const registered = core('registry').goals.filter((goal) => goal.id === goalId);
     assert.equal(registered.length, 1);
     assert.equal(registered[0].repo, options.project);
     assert.equal(core('status', '--goal-id', goalId, '--limit', '1').run_history.goals[0].id, goalId);
+    // Launch now stages the initial input in Core. A joined thread owns local model turns.
+    const { threadId } = await json('/api/loopx/launch/join', {
+      goalId, agent: 'codex', permission: 'read_only', cwd: options.project,
+    });
+    assert.ok(threadId && threadId !== managedId);
+    const { turnId: firstTurn } = await json(`/api/threads/${threadId}/turns`, { text: firstText, images }, 202);
+    assert.ok(firstTurn);
     const history = () => json(`/api/threads/${threadId}/history`);
     const first = await until(history, (value) => done(value, firstTurn));
     // With a picture the model names it before it answers; the answer itself is the same.
@@ -156,7 +174,9 @@ if (process.argv[2] === '--model') {
     assert.equal(final.hasOlder, false);
     assert.equal(new Set(final.events.map((event) => event.seq)).size, final.events.length);
     const threads = await json('/api/threads');
-    assert.equal(threads.filter((thread) => thread.loopx?.goalId === goalId).length, 1);
+    assert.deepEqual(threads.filter((thread) => thread.loopx?.goalId === goalId).map(t => t.id).sort(),
+      [managedId, threadId].sort());
+    assert.deepEqual(threads.find(t => t.id === managedId).loopx.managedLaunch, managed.loopx.managedLaunch);
     const finalSession = await json(`/api/threads/${threadId}`);
     assert.equal(finalSession.agentSessionId, session.agentSessionId);
     assert.deepEqual(finalSession.loopx, session.loopx);
@@ -182,15 +202,17 @@ if (process.argv[2] === '--model') {
       assert.ok(starts[index].params.input.some(part => part.type === 'text' && part.text.includes(request)));
     }
     if (withPicture) {
-      // The launch's picture was stored with the conversation and reached the model as a file of its own.
+      // The joined thread's picture was stored with the conversation and reached the model as a file of its own.
       const image = starts[0].params.input.find(part => part.type === 'localImage');
       assert.ok(image && image.path.startsWith(join(dataDir, 'attachments')) && existsSync(image.path), JSON.stringify(starts[0].params.input));
+      assert.equal(readFileSync(image.path).toString('base64'), images[0].data);
       assert.ok(answer(first, firstTurn).startsWith(`images:${image.path}`), answer(first, firstTurn));
     }
     const finalGoal = core('status', '--goal-id', goalId, '--limit', '1').run_history.goals[0];
     assert.equal(finalGoal.id, goalId);
     assert.equal(finalGoal.registry_member, true);
     process.stdout.write(JSON.stringify({ goalId, threadId, sessionId: session.agentSessionId,
+      managedSessionId, initialText, imageData: images[0]?.data,
       completedResults: 2, interruptedTurns: 1, restarts: 2, withPicture }));
   } catch (error) {
     console.error(daemon?.log());

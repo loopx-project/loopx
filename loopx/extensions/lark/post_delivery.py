@@ -16,7 +16,7 @@ from typing import Any
 from ...file_lock import exclusive_file_lock
 from .event_inbox import load_lark_event_inbox_config
 from .manager_reply_delivery import write_delivery
-from .ts_bridge import split_lark_markdown_posts
+from .outbound import _call_ts_outbound
 
 POST_PARTS_LOCATOR = re.compile(r"^lark-parts:([a-f0-9]{64})$")
 
@@ -66,10 +66,9 @@ def _result(state, receipt, verified=False, blocker=None):
     }
 
 
-def deliver_post_parts(*, receipt, intent_digest, template, reply_text, arguments):
+def deliver_post_parts(*, receipt, intent_digest, template, parts, arguments, resume_from=None):
     from .manager_reply_parts import deliver_manager_reply_parts, deliver_stall_notice
 
-    arguments = {**arguments, "text": reply_text or arguments.get("text", "")}
     path = _path(arguments["project"], arguments["config_path"], intent_digest)
     with exclusive_file_lock(
         path.with_suffix(".lock"), agent_id="lark", operation="reply_parts"
@@ -81,31 +80,29 @@ def deliver_post_parts(*, receipt, intent_digest, template, reply_text, argument
                 or state.get("provider_receipt") != receipt
             ):
                 raise ValueError("rich reply delivery intent changed")
-            expected = reply_text or arguments.get("text", "")
-            if state["delivery_parts"] != split_lark_markdown_posts(
-                expected, state["request_template"]
-            ):
-                raise ValueError("rich reply part plan changed")
+            # A matching split alone cannot prove that the prefix we read
+            # back is still present. Retry from a fresh read on any race.
+            if resume_from is not None and state != resume_from:
+                return {"ok": False, "verification_performed": True, "reply_verified": False,
+                        "blocker": "provider_delivery_intent_conflict"}
+            if resume_from is None:
+                result = _check_post_prefix(state, receipt, arguments, resume=True, direct=True)
+                if result is not None:
+                    if result.get("reply_verified") and arguments.get("delivery_attempt_recorder") is not None:
+                        arguments["delivery_attempt_recorder"](_batch_attempt(receipt, intent_digest))
+                    return result
+        elif resume_from is not None:
+            return {"ok": False, "verification_performed": False, "reply_verified": False,
+                    "blocker": "provider_verification_unavailable"}
         else:
             state = {
                 "intent_digest": intent_digest,
                 "provider_receipt": receipt,
-                "delivery_parts": split_lark_markdown_posts(reply_text, template),
+                "delivery_parts": parts,
                 "request_template": dict(template),
                 "content_format": "markdown",
             }
             write_delivery(path, state)
-        if state.get("delivery_parts_complete"):
-            if arguments.get("delivery_attempt_recorder") is not None:
-                arguments["delivery_attempt_recorder"](
-                    _batch_attempt(receipt, intent_digest)
-                )
-            return verify_post_parts(
-                receipt=receipt,
-                intent_digest=intent_digest,
-                attempt=_batch_attempt(receipt, intent_digest),
-                arguments=arguments,
-            )
         recorder = arguments.get("delivery_attempt_recorder")
         outer_hook = arguments.get("before_send")
         if outer_hook and (bind := getattr(outer_hook, "for_destination", None)):
@@ -159,6 +156,10 @@ def deliver_post_parts(*, receipt, intent_digest, template, reply_text, argument
             reply_options=options,
         )
         if result is None or result.get("reply_verified") is not True:
+            # A failed readback during recovery must not itself publish a notice.
+            if (resume_from is not None and state.get("delivery_part_attempt")
+                    and state.get("delivery_part_attempt") == resume_from.get("delivery_part_attempt")):
+                return _result(state, receipt, blocker="lark_inbox_reply_not_verified")
             state["delivery_part_stall_count"] = (
                 int(state.get("delivery_part_stall_count") or 0) + 1
             )
@@ -192,8 +193,6 @@ def deliver_post_parts(*, receipt, intent_digest, template, reply_text, argument
 
 
 def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=False):
-    from .inbox_reply import verify_lark_inbox_reply
-
     if dict(attempt) != _batch_attempt(receipt, intent_digest):
         return {
             "ok": False,
@@ -220,35 +219,46 @@ def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=Fals
             "reply_verified": False,
             "blocker": "provider_delivery_intent_conflict",
         }
-    if state["delivery_parts"] != split_lark_markdown_posts(
-        arguments["text"], state["request_template"]
-    ):
-        return {
-            "ok": False,
-            "verification_performed": True,
-            "reply_verified": False,
-            "blocker": "provider_delivery_intent_conflict",
-        }
-    parts = state["delivery_parts"]
-    for index, part in enumerate(parts):
-        prior = state.get("delivery_part_attempts", {}).get(str(index))
-        if prior is None:
-            if state.get("delivery_part_started") == index:
-                return {
-                    "ok": False,
-                    "verification_performed": True,
-                    "reply_verified": False,
-                    "blocker": "provider_message_missing",
-                }
-            if resume:
-                return deliver_post_parts(
-                    receipt=receipt,
-                    intent_digest=intent_digest,
-                    template={},
-                    reply_text="",
-                    arguments=arguments,
-                )
-            return _result(state, receipt, blocker="provider_verification_unavailable")
+    result = _check_post_prefix(state, receipt, arguments, resume=resume, direct=False)
+    if result is not None:
+        return result
+    return deliver_post_parts(
+        receipt=receipt, intent_digest=intent_digest, template=state["request_template"],
+        parts=state["delivery_parts"], arguments=arguments, resume_from=state,
+    )
+
+
+def _check_post_prefix(state, receipt, arguments, *, resume, direct):
+    """Return None only for a verified continuation of this exact journal."""
+    from .inbox_reply import verify_lark_inbox_reply
+    from .manager_reply_parts_state import PART_ATTEMPT_KEY, recorded_part_attempt
+
+    conflict = {"ok": False, "verification_performed": True, "reply_verified": False,
+                "blocker": "provider_delivery_intent_conflict"}
+    parts = state.get("delivery_parts")
+    attempts = state.get("delivery_part_attempts", {})
+    if (not isinstance(parts, list) or not isinstance(state.get("request_template"), dict)
+            or not isinstance(attempts, dict) or not all(isinstance(v, dict) for v in attempts.values())):
+        return conflict
+    fresh = direct and not attempts and "delivery_part_count" not in state and "delivery_parts_sent" not in state
+    sent = 0 if fresh else state.get("delivery_parts_sent")
+    cursor = recorded_part_attempt(state, sent)
+    plan = _call_ts_outbound({
+        "text": arguments["text"], "template": state["request_template"],
+        "count": len(parts) if fresh else state.get("delivery_part_count"), "sent": sent,
+        "positions": list(attempts), "cursor": PART_ATTEMPT_KEY in state,
+        "matches": cursor is not None and cursor == attempts.get(str(sent)),
+        **({"started": state["delivery_part_started"]} if "delivery_part_started" in state else {}),
+        "completed": state.get("delivery_parts_complete") is True,
+        "attempted": state.get("delivery_write_attempted") is True,
+        "direct": direct, "resume": resume,
+    }, post_export="planMarkdownRecovery")
+    if not plan or plan["parts"] != parts:
+        return conflict
+    if plan["action"] == "missing":
+        return _result(state, receipt, blocker="provider_message_missing")
+    for index in range(plan["verify"]):
+        prior, part = attempts[str(index)], parts[index]
         final = index == len(parts) - 1
         result = verify_lark_inbox_reply(
             project=arguments["project"],
@@ -270,14 +280,10 @@ def verify_post_parts(*, receipt, intent_digest, attempt, arguments, resume=Fals
         )
         if not result.get("reply_verified"):
             return result
-    if resume and state.get("delivery_parts_sent", 0) < len(parts):
-        return deliver_post_parts(
-            receipt=receipt,
-            intent_digest=intent_digest,
-            template={},
-            reply_text="",
-            arguments=arguments,
-        )
+    if resume and plan["action"] == "resume":
+        return None
+    if plan["action"] != "complete":
+        return _result(state, receipt, blocker="provider_verification_unavailable")
     complete = _complete_verified_post_batch(
         project=arguments["project"],
         config_path=arguments["config_path"],

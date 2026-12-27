@@ -13,16 +13,11 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="vision-budget-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -527,3 +522,40 @@ def test_historical_stride_probe_whitespace_roundtrips_with_strategy_off(tmp_pat
     after = fixture.run_status(registry, runtime)
     after_goal = next(g for g in after["run_history"]["goals"] if g["id"] == fixture.GOAL_ID)
     assert after_goal["latest_runs"][0]["agent_vision"] == goal["latest_runs"][0]["agent_vision"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize(
+    "state, canonical, expected",
+    [
+        ("constructor", "constructor", ["vision_acceptance_gap"]),
+        (" Vision-Satisfied ", "vision_closed", ["vision_successor_required"]),
+        ("vision-retired", "retired", []),
+        ("no-follow-up", "no_followup", []),
+    ],
+)
+def test_vision_lifecycle_write_and_frontier_read_agree_after_restart(
+    tmp_path, provider, state, canonical, expected
+):
+    from loopx.control_plane.goals.goal_vision_read_model import acceptance_gaps_from_agent_vision
+    from loopx.control_plane.goals.goal_vision_state import normalize_goal_vision_state
+
+    fixture = _load_fixture("vision_lifecycle_fixture")
+    registry, runtime, _ = fixture.write_fixture(tmp_path)
+    import_fixture_authority(registry, fixture.GOAL_ID, provider=provider)
+    document = tmp_path / "vision.json"
+    index = runtime / "goals" / fixture.GOAL_ID / "runs" / "index.jsonl"
+    fixture.write_json(document, {"state": state, "vision_patch": {"acceptance_summary": "Verify the export."}})
+    response = fixture.run_cli(
+        registry, runtime, vision_path=document, check=False,
+        dry_run=False, autonomous_replan_recorded=False,
+    )
+    assert response.returncode == 0, (state, response.stderr, response.stdout)
+    result = fixture.payload(response)
+    assert result["agent_vision"]["state"] == canonical == normalize_goal_vision_state(state)
+    restart_effect_runtime(wait_for_exit=True)
+    saved = json.loads(index.read_text().splitlines()[-1])["agent_vision"]
+    assert saved["state"] == canonical
+    for entry in (saved, {**saved, "state": state}):
+        gaps = acceptance_gaps_from_agent_vision(entry, goal_status="active")
+        assert [row["kind"] for row in gaps] == expected

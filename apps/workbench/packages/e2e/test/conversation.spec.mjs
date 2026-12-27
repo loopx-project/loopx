@@ -2,7 +2,7 @@
 // durations, the work group collapsing once the turn is done.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, launchBrowser, startNewThread } from '../harness.mjs';
+import { startDaemon, openConversationUi, launchBrowser, startNewThread } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -21,7 +21,7 @@ after(async () => {
 });
 
 test('a turn shows thinking, verb-first tool rows, and folds its work away when done', async () => {
-  await openUi(page, daemon);
+  await openConversationUi(page, daemon);
   await page.locator('.composer .context-btn').first().click();
   await page.getByRole('menuitemradio', { name: /^pi/ }).click();
   await page.locator('.composer textarea').click();
@@ -32,7 +32,12 @@ test('a turn shows thinking, verb-first tool rows, and folds its work away when 
   await page.locator('.thinking').waitFor({ timeout: 10_000 });
   assert.match(await page.locator('.thinking-toggle').innerText(), /思考中/);
 
-  // Tool rows appear while the turn is still running, verb first; the one in flight says so.
+  // Singleton calls stay folded around the live note. Open each one independently.
+  const liveRuns = page.locator('.work-body .run-head');
+  await liveRuns.nth(1).waitFor();
+  assert.equal(await page.locator('.step').count(), 0);
+  await liveRuns.first().click();
+  await liveRuns.nth(1).click();
   await page.locator('.step').first().waitFor({ timeout: 10_000 });
   assert.match(await page.locator('.step-title').first().innerText(), /^运行了\s+ls/);
   const inFlight = page.locator('.step', { hasText: 'npm test' });
@@ -44,7 +49,7 @@ test('a turn shows thinking, verb-first tool rows, and folds its work away when 
   await page.locator('.work-toggle', { hasText: '用时' }).first().waitFor({ timeout: 10_000 });
   const toggle = await page.locator('.work-toggle').first().innerText();
   assert.match(toggle, /用时/);
-  assert.match(toggle, /2 步/);
+  assert.doesNotMatch(toggle, /步/);
 
   // Expanding the work group again: what was said in between became the answer, so the two calls
   // are one run now, and a run of calls is one line that counts them. Opened, thinking is one
@@ -75,6 +80,7 @@ test('while a turn runs its steps stay the story: no changes card until it ends'
 
   // Mid-run: the edit has landed and the long command is in flight. The steps stay visible and
   // nothing reads as an ending the turn has not had — in particular no card of changed files.
+  await page.locator('.run-head', { hasText: '运行中' }).click();
   const longRun = page.locator('.step', { hasText: 'npm test' });
   await longRun.waitFor({ timeout: 10_000 });
   await page.waitForTimeout(300);
@@ -102,16 +108,16 @@ test('a run of calls folds into one line that counts them, and opens to the call
   await page.keyboard.type('manysteps');
   await page.keyboard.press('Enter');
 
-  // Mid-run: the four calls before the remark are one line. After the remark one call is over and
-  // one is in flight; that is not worth a count yet, so both show as themselves.
-  const inFlight = page.locator('.step', { hasText: 'npm test' });
-  await inFlight.waitFor({ timeout: 10_000 });
   const runs = page.locator('.work-body .run-head');
-  assert.equal(await runs.count(), 1);
+  await runs.nth(1).filter({ hasText: '2 步 · 运行中' }).waitFor({ timeout: 10_000 });
+  assert.equal(await runs.count(), 2);
+  assert.equal(await page.locator('.work-body .step').count(), 0);
+  assert.match(await page.locator('.work-note').innerText(), /looked around/);
   assert.equal((await runs.first().innerText()).trim(), '已浏览 2 个文件，搜索 1 次，运行 1 条命令');
-  assert.equal(await page.locator('.step', { hasText: 'src/a.ts' }).count(), 0, 'folded: its calls are not on screen');
-  assert.equal((await inFlight.locator('.step-status').innerText()).trim(), '运行中');
-  assert.equal(await page.locator('.work-body > .step', { hasText: 'npm run lint' }).count(), 1);
+  await runs.nth(1).click();
+  assert.equal(await page.locator('.step', { hasText: 'src/a.ts' }).count(), 0);
+  assert.match(await page.locator('.run-body').innerText(), /npm run lint[\s\S]*npm test[\s\S]*运行中/);
+  await runs.nth(1).click();
 
   // The line opens to its calls, in the order they were made, and closes again.
   await runs.first().click();
@@ -126,7 +132,7 @@ test('a run of calls folds into one line that counts them, and opens to the call
   await page.locator('.row.assistant', { hasText: 'all good' }).waitFor({ timeout: 15_000 });
   const toggle = page.locator('.work-toggle', { hasText: '用时' });
   await toggle.waitFor({ timeout: 10_000 });
-  assert.match(await toggle.innerText(), /6 步/);
+  assert.doesNotMatch(await toggle.innerText(), /步/);
   assert.equal(await page.locator('.work-body').count(), 0);
   await toggle.click();
   assert.deepEqual(

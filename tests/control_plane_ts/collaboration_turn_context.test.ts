@@ -247,6 +247,17 @@ test("only a complete, current unsupplied intake may wake an otherwise retained 
     assert.equal(plan([batch({...unsupplied, ...change})]), undefined);
   }
   assert.deepEqual(plan([batch({...unsupplied, unsupplied: false})]), expected);
+
+  // Batch and display boundaries cannot hide a second pending revision.
+  const next = {...unsupplied, request: {...request, request_id: "c".repeat(64)}};
+  const full = batch(unsupplied, ...Array.from({length: 127}, () => prior));
+  for (const batches of [[batch(unsupplied, next)], [full, batch(next)]]) {
+    assert.deepEqual(plan(batches), {...expected, unsupplied: true, other_unsupplied: [next.request.request_id + ":3"]});
+    assert.deepEqual(plan(batches, {unavailable_count: 1}), expected);
+    assert.deepEqual(plan(batches, {scan_complete: false}), expected);
+  }
+  const peer = {...next, request: {...next.request, agent_id: "other"}};
+  assert.throws(() => plan([full, batch(peer)]), /invalid delegation planning batch/);
 });
 
 test("waiting requests remain visible while fresh intake takes precedence across batches", () => {

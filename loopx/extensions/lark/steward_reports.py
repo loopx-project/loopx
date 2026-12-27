@@ -9,28 +9,59 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+from importlib import import_module
 import json
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from ...control_plane.collaboration.source_chat_observation import _read_json
-from ...file_lock import exclusive_file_lock, try_exclusive_file_lock
-from ...registry import atomic_write_json
-from ...capabilities.native_chat.steward_monitor import steward_monitor_delivery_dir
-from ...capabilities.native_chat.steward_reports import StewardReports
-from ...capabilities.native_chat.steward_turn import report_turn
-from ...capabilities.native_chat.steward_turn_common import (
-    StewardBindingsProtocol,
-    StewardControllerProtocol,
-    as_dict,
-    as_dict_list,
-    as_mapping,
-    as_optional_dict,
-    has_committed_steward_result,
-)
-from ...capabilities.periodic_report.cadence_journal import read_cadence_journal
-from ...capabilities.periodic_report.incremental import commit_periodic_report_publication_cursor
-from ...capabilities.periodic_report.private_generation import attempt_directory, validate_private_generation
+if TYPE_CHECKING:
+    from ...capabilities.native_chat.steward_reports import StewardReports
+    from ...capabilities.native_chat.steward_turn_common import (
+        StewardBindingsProtocol,
+        StewardControllerProtocol,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "_read_json": ("loopx.control_plane.collaboration.source_chat_observation", "_read_json"),
+    "exclusive_file_lock": ("loopx.file_lock", "exclusive_file_lock"),
+    "try_exclusive_file_lock": ("loopx.file_lock", "try_exclusive_file_lock"),
+    "atomic_write_json": ("loopx.registry", "atomic_write_json"),
+    "steward_monitor_delivery_dir": ("loopx.capabilities.native_chat.steward_monitor", "steward_monitor_delivery_dir"),
+    "StewardReports": ("loopx.capabilities.native_chat.steward_reports", "StewardReports"),
+    "report_turn": ("loopx.capabilities.native_chat.steward_turn", "report_turn"),
+    "StewardBindingsProtocol": ("loopx.capabilities.native_chat.steward_turn_common", "StewardBindingsProtocol"),
+    "StewardControllerProtocol": ("loopx.capabilities.native_chat.steward_turn_common", "StewardControllerProtocol"),
+    "as_dict": ("loopx.capabilities.native_chat.steward_turn_common", "as_dict"),
+    "as_dict_list": ("loopx.capabilities.native_chat.steward_turn_common", "as_dict_list"),
+    "as_mapping": ("loopx.capabilities.native_chat.steward_turn_common", "as_mapping"),
+    "as_optional_dict": ("loopx.capabilities.native_chat.steward_turn_common", "as_optional_dict"),
+    "has_committed_steward_result": ("loopx.capabilities.native_chat.steward_turn_common", "has_committed_steward_result"),
+    "read_cadence_journal": ("loopx.capabilities.periodic_report.cadence_journal", "read_cadence_journal"),
+    "commit_periodic_report_publication_cursor": (
+        "loopx.capabilities.periodic_report.incremental",
+        "commit_periodic_report_publication_cursor",
+    ),
+    "attempt_directory": ("loopx.capabilities.periodic_report.private_generation", "attempt_directory"),
+    "validate_private_generation": ("loopx.capabilities.periodic_report.private_generation", "validate_private_generation"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 class _LarkOwnerAttentionProtocol(Protocol):
@@ -84,7 +115,7 @@ class LarkStewardReports:
     def __init__(self, transport: _LarkTransportProtocol) -> None:
         self.transport: _LarkTransportProtocol = transport
         self.controller: StewardControllerProtocol = transport.core.controller
-        self.reports: StewardReports = StewardReports(self.controller)
+        self.reports: StewardReports = _resolve("StewardReports")(self.controller)
 
     def _original_route(
         self,
@@ -92,19 +123,21 @@ class LarkStewardReports:
         actor: Mapping[str, object],
         saved: object = None,
     ) -> dict[str, object]:
-        saved_dict = as_dict(saved) if saved is not None else None
-        route = as_dict(
+        to_dict = _resolve("as_dict")
+        to_mapping = _resolve("as_mapping")
+        saved_dict = to_dict(saved) if saved is not None else None
+        route = to_dict(
             self.transport.owner_attention._route(
-                as_dict(binding),
+                to_dict(binding),
                 saved_dict,
                 session_id=str(actor["session_id"]),
                 source_ref=str(actor["source_ref"]),
             )
         )
-        native = as_mapping(self.transport.core.read_request(str(route["request_ref"])))
+        native = to_mapping(self.transport.core.read_request(str(route["request_ref"])))
         if (
             native.get("session_id") != actor["session_id"]
-            or as_mapping(route.get("source")).get("source_ref") != actor["source_ref"]
+            or to_mapping(route.get("source")).get("source_ref") != actor["source_ref"]
         ):
             raise ValueError("the private source does not belong to the original reporting steward")
         return route
@@ -124,7 +157,7 @@ class LarkStewardReports:
         if not goal_id:
             return []
         try:
-            delivery_dir = steward_monitor_delivery_dir(self.reports.root, goal_id)
+            delivery_dir = _resolve("steward_monitor_delivery_dir")(self.reports.root, goal_id)
         except ValueError:
             return []
         if not delivery_dir.is_dir():
@@ -132,7 +165,7 @@ class LarkStewardReports:
         pending: list[Path] = []
         for path in sorted(delivery_dir.glob("*.json")):
             try:
-                item = _read_json(path)
+                item = _resolve("_read_json")(path)
             except (OSError, ValueError):
                 continue
             if (
@@ -148,22 +181,24 @@ class LarkStewardReports:
         return pending
 
     def pending(self) -> bool:
+        to_mapping = _resolve("as_mapping")
+        to_dict_list = _resolve("as_dict_list")
         return any(
             row.get("managed_actor")
             and (
                 self.reports.health(str(row["binding_id"])).get("enabled")
-                or self._pending_monitor_report_paths(as_mapping(row["managed_actor"]))
+                or self._pending_monitor_report_paths(to_mapping(row["managed_actor"]))
             )
-            for row in as_dict_list(self.transport.bindings.read().get("bindings"))
+            for row in to_dict_list(self.transport.bindings.read().get("bindings"))
         )
 
     def _committed_turn(self, actor: Mapping[str, object], window: Mapping[str, object]) -> dict[str, object] | None:
         # Same stable client identity as the original native host. Reading a
         # retained completion/event never replays an unknown or failed Turn.
-        turn = report_turn(self.controller.store, actor, window)
+        turn = _resolve("report_turn")(self.controller.store, actor, window)
         if not turn:
             return None
-        request = as_mapping(turn.get("loopx_request"))
+        request = _resolve("as_mapping")(turn.get("loopx_request"))
         if (
             request.get("work_kind") != "report"
             or request.get("actor") != actor
@@ -171,20 +206,25 @@ class LarkStewardReports:
             or request.get("report_subscription_revision") != window["subscription_revision"]
         ):
             raise ValueError("the original report Turn changed identity")
-        if has_committed_steward_result(self.controller.store, turn, runtime_root=self.reports.root, include_response=True):
+        if _resolve("has_committed_steward_result")(self.controller.store, turn, runtime_root=self.reports.root, include_response=True):
             return turn
         return None
 
     def _reconcile_monitor_reports(self, binding: Mapping[str, object], actor: dict[str, object]) -> int:
+        try_lock = _resolve("try_exclusive_file_lock")
+        read_json = _resolve("_read_json")
+        to_mapping = _resolve("as_mapping")
+        has_committed = _resolve("has_committed_steward_result")
+        write_json = _resolve("atomic_write_json")
         verified = 0
         session_id = str(actor["session_id"])
         binding_id = str(binding["binding_id"])
         for path in self._pending_monitor_report_paths(actor):
             try:
-                with try_exclusive_file_lock(path.with_suffix(".lock"), operation="return_steward_monitor_report") as acquired:
+                with try_lock(path.with_suffix(".lock"), operation="return_steward_monitor_report") as acquired:
                     if not acquired or not path.exists():
                         continue
-                    item = _read_json(path)
+                    item = read_json(path)
                     if (
                         not isinstance(item, dict)
                         or item.get("delivery_status") not in {"pending", "unconfirmed"}
@@ -200,14 +240,14 @@ class LarkStewardReports:
                     turn = self.controller.store.load_turn(session_id, turn_id)
                     if not turn:
                         continue
-                    req = as_mapping(turn.get("loopx_request"))
+                    req = to_mapping(turn.get("loopx_request"))
                     if (
                         turn.get("origin") != "native_loopx"
                         or turn.get("loopx_execution") is not True
                         or req.get("actor") != actor
                     ):
                         raise ValueError("the monitor report Turn changed identity")
-                    if not has_committed_steward_result(
+                    if not has_committed(
                         self.controller.store, turn, runtime_root=self.reports.root, include_response=True,
                     ):
                         continue
@@ -217,7 +257,7 @@ class LarkStewardReports:
                             selected = self.reports.selected(b_id)
                         except (OSError, ValueError, KeyError, TypeError):
                             return False
-                        return bool(as_mapping(selected.get("binding")).get("enabled") is True and selected.get("actor") == expected_actor)
+                        return bool(to_mapping(selected.get("binding")).get("enabled") is True and selected.get("actor") == expected_actor)
 
                     if not current():
                         continue
@@ -226,16 +266,16 @@ class LarkStewardReports:
                     if saved_route is not None and saved_route != route:
                         raise ValueError("the frozen monitor report changed its original audience")
                     if "source" not in item or "event" not in item or "original_route" not in item:
-                        original = _read_json(self.transport.root / (str(route["request_ref"]) + ".json"))
+                        original = read_json(self.transport.root / (str(route["request_ref"]) + ".json"))
                         base = {
                             k: deepcopy(v)
                             for k, v in original.items()
                             if k not in {"deliveries", "stream", "recovery_streams", "context_recovery"}
                         }
                         record: dict[str, object] = {**base, **item}
-                        record["deliveries"] = dict(as_mapping(item.get("deliveries")))
+                        record["deliveries"] = dict(to_mapping(item.get("deliveries")))
                         record["original_route"] = route
-                        atomic_write_json(path, record)
+                        write_json(path, record)
                     else:
                         record = item
                     phase = f"steward_monitor_report.{turn_id}"
@@ -254,10 +294,10 @@ class LarkStewardReports:
                         finalize_source=False,
                     )
                     record["delivery_status"] = "delivered" if delivered else "unconfirmed"
-                    atomic_write_json(path, record)
+                    write_json(path, record)
                     if not delivered or not current():
                         continue
-                    proof = as_mapping(as_mapping(record.get("deliveries")).get(phase))
+                    proof = to_mapping(to_mapping(record.get("deliveries")).get(phase))
                     if proof.get("verified") is not True:
                         raise ValueError("the monitor report reply has no verified provider receipt")
                     verified += 1
@@ -266,9 +306,21 @@ class LarkStewardReports:
         return verified
 
     def reconcile(self) -> int:
+        to_dict_list = _resolve("as_dict_list")
+        to_optional_dict = _resolve("as_optional_dict")
+        to_dict = _resolve("as_dict")
+        to_mapping = _resolve("as_mapping")
+        read_journal = _resolve("read_cadence_journal")
+        attempt_dir = _resolve("attempt_directory")
+        try_lock = _resolve("try_exclusive_file_lock")
+        validate_gen = _resolve("validate_private_generation")
+        read_json = _resolve("_read_json")
+        write_json = _resolve("atomic_write_json")
+        lock_file = _resolve("exclusive_file_lock")
+        commit_cursor = _resolve("commit_periodic_report_publication_cursor")
         verified = 0
-        for binding in as_dict_list(self.transport.bindings.read().get("bindings")):
-            actor = as_optional_dict(binding.get("managed_actor"))
+        for binding in to_dict_list(self.transport.bindings.read().get("bindings")):
+            actor = to_optional_dict(binding.get("managed_actor"))
             if not actor:
                 continue
             verified += self._reconcile_monitor_reports(binding, actor)
@@ -277,21 +329,21 @@ class LarkStewardReports:
                 subscription = self.reports.subscription(binding_id)
                 if subscription is None:
                     continue
-                journal = as_optional_dict(read_cadence_journal(runtime_root=self.reports.root, goal_id=str(actor["goal_id"])))
+                journal = to_optional_dict(read_journal(runtime_root=self.reports.root, goal_id=str(actor["goal_id"])))
                 if not journal or journal.get("publication"):
                     continue
-                window = as_dict(journal["window"])
+                window = to_dict(journal["window"])
                 window_id = str(window["window_id"])
-                folder = attempt_directory(self.reports.root, window)
+                folder = attempt_dir(self.reports.root, window)
                 if not (folder / "private-generation.json").exists():
                     continue
                 path = folder / "private-delivery.json"
-                with try_exclusive_file_lock(folder / "delivery.lock", operation="return_private_periodic_report") as acquired:
+                with try_lock(folder / "delivery.lock", operation="return_private_periodic_report") as acquired:
                     if not acquired:
                         continue
                     if not self._committed_turn(actor, window):
                         continue
-                    generation = as_mapping(validate_private_generation(folder))
+                    generation = to_mapping(validate_gen(folder))
 
                     def current(b_id: str = binding_id, win: dict[str, object] = window) -> bool:
                         return bool(self.reports.delivery_current(b_id, win))
@@ -299,13 +351,13 @@ class LarkStewardReports:
                     if not current():
                         continue
                     if path.exists():
-                        record: dict[str, object] = _read_json(path)
+                        record: dict[str, object] = read_json(path)
                         if record.get("publication_cursor"):
                             continue
                         route = self._original_route(binding, actor, record["original_route"])
                     else:
                         route = self._original_route(binding, actor)
-                        original = _read_json(self.transport.root / (str(route["request_ref"]) + ".json"))
+                        original = read_json(self.transport.root / (str(route["request_ref"]) + ".json"))
                         # Preserve the original Core correlation and provider
                         # source; only this report's reply receipt is separate.
                         record = {
@@ -321,7 +373,7 @@ class LarkStewardReports:
                             delivery_status="pending",
                             reply_placement="chat_root",
                         )
-                        atomic_write_json(path, record)
+                        write_json(path, record)
                     if (
                         record["report_window_id"] != window_id
                         or record["report_generation_id"] != generation["generation_id"]
@@ -351,10 +403,10 @@ class LarkStewardReports:
                         reply_placement=placement,
                     )
                     record["delivery_status"] = "delivered" if delivered else "unconfirmed"
-                    atomic_write_json(path, record)
+                    write_json(path, record)
                     if not delivered or not current():
                         continue
-                    proof = as_mapping(as_mapping(record.get("deliveries")).get(phase))
+                    proof = to_mapping(to_mapping(record.get("deliveries")).get(phase))
                     if proof.get("verified") is not True:
                         raise ValueError("the complete report reply has no verified provider receipt")
                     publication_id = "private-report-" + hashlib.sha256(
@@ -364,14 +416,14 @@ class LarkStewardReports:
                             ensure_ascii=False,
                         ).encode()
                     ).hexdigest()
-                    candidate = _read_json(folder / "publication-candidate.json")
-                    with self.controller.lock, exclusive_file_lock(
+                    candidate = read_json(folder / "publication-candidate.json")
+                    with self.controller.lock, lock_file(
                         self.transport.bindings.path,
                         operation="commit_original_report_publication",
                     ):
                         if not current():
                             continue
-                        cursor = commit_periodic_report_publication_cursor(
+                        cursor = commit_cursor(
                             runtime_root=self.reports.root,
                             candidate=candidate,
                             publication_id=publication_id,
@@ -379,7 +431,7 @@ class LarkStewardReports:
                             covered_until=str(window["due_at"]),
                         )
                     record.update(publication_cursor=cursor, delivery_status="delivered")
-                    atomic_write_json(path, record)
+                    write_json(path, record)
                     verified += 1
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 # Existing generation, failed/unknown sends and source failures

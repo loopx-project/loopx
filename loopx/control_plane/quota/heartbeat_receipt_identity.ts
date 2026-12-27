@@ -14,7 +14,7 @@ import {effectIdsMatch, executionRequestSubject, settlementIdentity, WORK_LANE_O
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { jsonObject, requireJsonObject } from "../runtime_decode.ts";
-import {nativeChildReportAdmission} from "../capabilities/native_child_admission.ts";
+import {admittedHeartbeatRoute} from "../capabilities/native_child_admission.ts";
 import type {ReceiptBoundReplayPhase} from "./settlement_phase.ts";
 import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
@@ -128,8 +128,7 @@ export function admitsAutonomousReplan(event: JsonObject, fact: HeartbeatReceipt
   const obligationId = normalizeHeartbeatReplanObligationId(guard.semantic_replan_obligation_id);
   return fact.settlement_effect_id !== null && obligationId !== null
     && (fact.todo_id !== null || obligationId === fact.replan_obligation_id)
-    && guard.interaction_mode === "autonomous_replan" && guard.ok === true && guard.should_run === true
-    && guard.must_attempt_work === true && guard.delivery_allowed === false && guard.quiet_noop_allowed === false;
+    && admittedHeartbeatRoute(guard, event.status, obligationId) === "autonomous_replan";
 }
 
 /**
@@ -324,9 +323,8 @@ export function heartbeatPreparedWorkAdmission(
       || (fact.settlement_effect_id !== null && !effectIdsMatch(fact.settlement_effect_id, identity.effect_id))
       || fact.closeout_required !== true
       || (Object.hasOwn(receiptDetails, "prepared_lease_required") && receiptDetails.prepared_lease_required !== true)
-      || nativeChildReportAdmission(receiptDetails, event.status, identity.effect_id, "open", false,
-        normalizeHeartbeatReplanObligationId(receiptDetails.semantic_replan_obligation_id))
-        .report_permission !== "new_operation") return null;
+      || admittedHeartbeatRoute(receiptDetails, event.status,
+        normalizeHeartbeatReplanObligationId(receiptDetails.semantic_replan_obligation_id)) === null) return null;
   return heartbeatPreparedLease(receiptDetails);
 }
 
@@ -362,6 +360,16 @@ function verifyTakeoverCommon(
   const leases = source?.leases;
   const lease = Array.isArray(leases) && leases.length === 1 ? jsonObject(leases[0]) : null;
   const old = heartbeatReceiptDetails(original);
+  // An open work guard can carry the same review across lease generations.
+  // Review-only admission and the completed-Todo path grant no new work.
+  const assigned = old.semantic_replan_obligation_id ?? "";
+  if (assigned !== (current.semantic_replan_obligation_id ?? "")) return reject();
+  if (assigned !== "") {
+    const review = normalizeHeartbeatReplanObligationId(assigned);
+    if (review === null || assigned !== review || todo?.status !== "open" ||
+        admittedHeartbeatRoute(old, null, review) !== "delivery" ||
+        admittedHeartbeatRoute(current, null, review) !== "delivery") return reject();
+  }
   if (!source || !basis || !todo || !lease || previous === null || previous.prepared_lease_epoch === undefined ||
       typeof original.event_id !== "string" || !original.event_id ||
       source.goal_id !== identity.goal_id || source.todo_id !== identity.todo_id ||
@@ -378,9 +386,7 @@ function verifyTakeoverCommon(
       lease.version <= previous.prepared_lease_version ||
       typeof lease.lease_epoch !== "number" || !Number.isSafeInteger(lease.lease_epoch) ||
       lease.lease_epoch <= previous.prepared_lease_epoch ||
-      heartbeatPreparedWorkAdmission(original, identity) === null ||
-      normalizeHeartbeatReplanObligationId(old.semantic_replan_obligation_id) !== null ||
-      normalizeHeartbeatReplanObligationId(current.semantic_replan_obligation_id) !== null) return reject();
+      heartbeatPreparedWorkAdmission(original, identity) === null) return reject();
   const keySha = createHash("sha256").update(lease.idempotency_key).digest("hex");
   const at = takeoverClock(source.observed_at), admitted = takeoverClock(original.recorded_at),
     acquired = takeoverClock(lease.acquired_at), updated = takeoverClock(lease.updated_at),
@@ -535,15 +541,27 @@ export function heartbeatWorkRequalification(
   // A waiting Todo can leave broad compatibility flags set with no selected
   // work; those flags cannot requalify a repair-only original receipt.
   if (identity.todo_id !== null && currentDetails.selected_todo_id !== identity.todo_id) return replay;
-  // No legacy/status-label compatibility for new qualifications: all modern
-  // work facts must be explicit. This reuses the report-admission predicate.
+  // Only prior receipts may use legacy admission. A fresh projection needs explicit facts.
   const oldDetails = heartbeatReceiptDetails(original);
   const originalReplan = normalizeHeartbeatReplanObligationId(oldDetails.semantic_replan_obligation_id);
   const currentReplan = normalizeHeartbeatReplanObligationId(currentDetails.semantic_replan_obligation_id);
-  if (nativeChildReportAdmission(currentDetails, null, identity.effect_id, phase, false, currentReplan)
-      .report_permission !== "new_operation") return replay;
+  const route = admittedHeartbeatRoute(currentDetails, null, currentReplan);
+  if (route === null) return replay;
   const preparedLease = identity.todo_id === null ? null : heartbeatPreparedLease(currentDetails);
   const previous = identity.todo_id === null ? null : heartbeatPreparedLease(oldDetails);
+  if (identity.todo_id !== null && route === "autonomous_replan") {
+    if (currentReplan !== originalReplan) {
+      throw receiptIdentityConflict("work requalification cannot replace the original semantic replan guard");
+    }
+    // A retained Todo identifies the settlement. Review cannot supply a new execution proof.
+    if (preparedLease !== null && !isDeepStrictEqual(preparedLease, previous)) {
+      throw receiptIdentityConflict("review cannot change the original task lease generation or version");
+    }
+    if (previous !== null && preparedLease === null && currentDetails.prepared_lease_required === true) {
+      return heartbeatLeaseTakeover(original, currentDetails, identity, previous, preparedLease);
+    }
+    return replay;
+  }
   if (previous !== null && (
       preparedLease === null || preparedLease.prepared_lease_key_sha256 !== previous.prepared_lease_key_sha256 ||
       (previous.prepared_lease_epoch === undefined
@@ -551,8 +569,7 @@ export function heartbeatWorkRequalification(
         : preparedLease.prepared_lease_epoch !== previous.prepared_lease_epoch))) {
     return heartbeatLeaseTakeover(original, currentDetails, identity, previous, preparedLease);
   }
-  if (nativeChildReportAdmission(oldDetails, original.status, identity.effect_id, phase, false, originalReplan)
-      .report_permission === "new_operation") {
+  if (admittedHeartbeatRoute(oldDetails, original.status, originalReplan) !== null) {
     if (preparedLease === null || originalReplan !== currentReplan) return replay;
     const previousVersion = previous?.prepared_lease_version ?? 0;
     // A delayed readiness evaluation can never replace a newer lease. Only

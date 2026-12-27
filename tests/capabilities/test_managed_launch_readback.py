@@ -8,7 +8,7 @@ import pytest
 from loopx.capabilities.native_chat.queue_api import ChatQueueRequestMixin
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 from tests.test_native_steward_private import finish, steward as steward
-from tests.test_native_steward_turn_host import managed_fixture
+from tests.test_native_steward_turn_host import managed_fixture, context_reads as context_reads
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -154,7 +154,7 @@ def test_first_manual_turn_preserves_a_pause_during_admission(steward, tmp_path,
     ("read_only", None),
 ])
 def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
-    steward, tmp_path, monkeypatch, mode, expected,
+    steward, tmp_path, monkeypatch, mode, expected, context_reads,
 ):
     store, runtime, *_ = steward
     _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch)
@@ -172,6 +172,7 @@ def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
     before = native_agent_todos(runtime, actor)
     assert before
     start = capture.stat().st_size
+    context_reads.clear()
     if expected is None:
         assert post(**params)[0] == 409
         assert store.turn_for_client(sid, "managed.input.same-instruction") is None
@@ -194,9 +195,32 @@ def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
     assert starts[0]["input"][0]["text"] == params["message"]
     assert native_agent_todos(runtime, actor) == before
     assert post(**{**params, "message": "A different request."})[0] == 409
+    assert context_reads == ["directory"]
+
+    events = store.events_after(sid, turn["turn_id"], None)
+    snapshots = [event["payload"] for event in events if event["kind"] == "manager.context"]
+    assert len(snapshots) == 1 and snapshots[0]["scope"] == "owner_goal"
+    assert snapshots[0]["goals"][0]["quality"] == "omitted"
+    read = runtime.adapters[sid].session.read_tool_handler
+
+    def inspect(goal_id):
+        return read("loopx_manager_read", {"view": "portfolio", "goal_id": goal_id})
+
+    assert inspect("another-goal")["error"] == "goal_outside_available_scope"
+    result = inspect(actor["goal_id"])
+    assert result["ok"] and [row["goal_id"] for row in result["rows"]] == [actor["goal_id"]]
+    assert context_reads == ["directory", "status"]
+    # Discovery still checks the live grant after startup.
+    query = {"view": "agents", "goal_id": actor["goal_id"]}
+    assert read("loopx_context_read", query)["ok"]
+    assert context_reads == ["directory", "status", "authority"]
+    store.update_session(sid, status="closed")
+    assert read("loopx_context_read", query)["error"] == "authorization_changed"
+    assert inspect(actor["goal_id"])["error"] == "authorization_changed"
+    assert context_reads == ["directory", "status", "authority"]
 
 
-def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path, monkeypatch):
+def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path, monkeypatch, context_reads):
     from tests.capabilities.test_managed_executor_handoff import _source
     store, runtime, *_ = steward
     sid, client, transfer, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
@@ -207,10 +231,12 @@ def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path
     params = dict(operation_id="handoff-input", if_permission_mode="unrestricted_explicit",
                   goal_instance_id=row.get("goal_instance_id"), message="Check the workspace.")
     assert post(if_executor_id="codex", **params)[0] == 409
+    context_reads.clear()
     status, receipt = post(if_executor_id="agy-cli", **params)
     assert status == 202, receipt
     result = finish(runtime, store.load_turn(sid, receipt["turn_id"]))
     assert result["status"] == "completed", result.get("error")
+    assert context_reads == ["directory"]
     assert len(client.prompts) == 1 and params["message"] in client.prompts[0]["input"]
     assert store.load_session(sid)["upstream_thread_id"] == row["upstream_thread_id"]
 
@@ -248,3 +274,67 @@ def test_queued_instructions_keep_the_linked_checkout_and_order(steward, tmp_pat
     assert [turn["input"][0]["text"] for turn in turns] == ["first", "second"]
     assert all(turn["sandboxPolicy"]["writableRoots"] == [checkout] for turn in turns)
     assert native_agent_todos(runtime, actor) == initial
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("pause", [False, True])
+def test_automatic_launch_yields_to_owner_before_reservation(steward, tmp_path, monkeypatch, provider, pause):
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+
+    store, runtime, *_ = steward
+    _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    sid, agent = session["session_id"], actor["agent_id"]
+    store.update_session(sid, continue_goal=True)
+    post = native_post(runtime, sid, agent)
+    offset = capture.stat().st_size
+    accept = store.accept_managed_turn
+    params = dict(message="Correct the scope.", operation_id="correction", if_executor_id="codex",
+                  if_permission_mode="workspace_write", goal_instance_id=session.get("goal_instance_id"))
+    attempts = []
+
+    def input_before_commit(*args, **kwargs):
+        attempts.append(kwargs["client_turn_id"])
+        if pause:
+            store.update_session(sid, continue_goal=False)
+        else:
+            status, receipt = post(**params)
+            assert status == 202 and receipt["status"] == "queued", receipt
+        return accept(*args, **kwargs)
+
+    with monkeypatch.context() as held:
+        held.setattr(runtime, "resume_session_queue", lambda **_kw: None)
+        held.setattr(store, "accept_managed_turn", input_before_commit)
+        assert not pump_managed_session_monitors(runtime)
+    attempt, = attempts
+    assert not runtime._steward_monitor_failure_state
+    assert store.turn_for_client(sid, attempt) is None
+    assert not store.load_session(sid).get("active_turn_id")
+    assert capture.stat().st_size == offset
+    if pause:
+        assert store.load_session(sid)["continue_goal"] is False
+        return
+    queued, = store.queued_turns(sid)
+    assert queued["client_turn_id"] == "managed.input.correction"
+    runtime.resume_session_queue(session_id=sid, work_dir=Path(session["managed_workspace_path"]), objective="Review")
+    assert finish(runtime, queued)["status"] == "completed"
+    status, replay = post(**params)
+    assert status == 202 and not replay["created"] and replay["turn_id"] == queued["turn_id"]
+    turn, = pump_managed_session_monitors(runtime)
+    assert finish(runtime, turn)["status"] == "completed"
+    calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
+    turns = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert len(turns) == 2 and turns[0]["input"][0]["text"] == params["message"]
+    assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
+
+
+def test_only_a_fresh_completed_owner_answer_wakes_continuation():
+    from loopx.capabilities.native_chat.managed_goal_continuation import should_wake_managed_continuation
+
+    answer = {"status": "completed", "loopx_request": {"work_kind": "owner_instruction"}}
+    assert should_wake_managed_continuation(answer)
+    for status in ("queued", "running", "interrupted", "failed"):
+        assert not should_wake_managed_continuation({**answer, "status": status})
+    progress = {"status": "committed", "result_kind": "validated_progress"}
+    assert not should_wake_managed_continuation(answer, recovered=progress)
+    assert not should_wake_managed_continuation({
+        **answer, "loopx_request": {"work_kind": "report"}, "response": {"native_loopx": progress}})

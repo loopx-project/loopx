@@ -16,7 +16,8 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 import test_quota_settlement_cli as fixture
 from loopx.control_plane.quota.effect_program import ReceiptBoundReplayPhase
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
@@ -99,7 +100,6 @@ print(json.dumps({"ok":True,"completed_todo_id":request["todo_id"]}))
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("owner_revises_requirements", [False, True])
 def test_stage_no_followup_runs_existing_next_stage_once(tmp_path, monkeypatch, provider, owner_revises_requirements):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = fixture._write_fixture(tmp_path)
     monkeypatch.chdir(project)
     monkeypatch.setenv("PYTHONPATH", str(fixture.REPO_ROOT))

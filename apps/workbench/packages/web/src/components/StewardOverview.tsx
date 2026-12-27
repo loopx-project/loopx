@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, StewardGovernanceTier, StewardLedgerItem, StewardLedgerSnapshot, Thread, Todo } from '../api';
 import { formatDateTime, t } from '../i18n';
-import { joinGoalConversation } from '../loopx/join';
+import { useGoalJoin } from '../loopx/join';
 import {
   fetchLarkBridgeSnapshot,
   isBridgeListenerLive,
@@ -211,7 +211,7 @@ export function StewardOverview({
   const row = (goal: LoopxGoal, waiting = false) => {
     const inlineExpanded = !onOpenGoalDetail && expandedGoalId === goal.goalId;
     const sidebarActive = Boolean(onOpenGoalDetail && activeGoalDetailId === goal.goalId);
-    return <GoalRow key={goal.goalId} token={token} goal={goal} waiting={waiting}
+    return <GoalRow key={goal.goalId} api={api} token={token} goal={goal} waiting={waiting}
       attention={attention.find(item => item.goalId === goal.goalId)} onChanged={onChanged} threads={threads}
       onOpenThread={onOpenThread} defaultAgent={defaultAgent} pickDirectory={pickDirectory} onBrowseFiles={onBrowseFiles}
       focused={focusedGoal?.goalId === goal.goalId} focusSignal={focusedGoal}
@@ -960,35 +960,26 @@ function GoalGroup({ label, count, icon, waiting = false, initiallyOpen = true, 
   </section>;
 }
 
-function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenThread, defaultAgent, pickDirectory, onBrowseFiles, expanded, renderInlineDetails = true, onToggle, focused, focusSignal, section }: {
-  token: string | undefined; goal: LoopxGoal; attention?: LoopxAttention; waiting: boolean; onChanged: () => void;
+function GoalRow({ api, token, goal, attention, waiting, onChanged, threads, onOpenThread, defaultAgent, pickDirectory, onBrowseFiles, expanded, renderInlineDetails = true, onToggle, focused, focusSignal, section }: {
+  api?: Api; token: string | undefined; goal: LoopxGoal; attention?: LoopxAttention; waiting: boolean; onChanged: () => void;
   threads: Thread[]; onOpenThread: (threadId: string) => void; defaultAgent: string; pickDirectory?: () => Promise<string | null>; onBrowseFiles?: (threadId: string) => void; expanded: boolean; renderInlineDetails?: boolean; onToggle: () => void; focused?: boolean; focusSignal?: GoalRequest; section?: GoalSection | null;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
   useEffect(() => { if (focused && expanded) rowRef.current?.scrollIntoView({ block: 'nearest' }); }, [focused, expanded, focusSignal]);
-  const [joining, setJoining] = useState(false);
-  const joiningRef = useRef(false);
+  const join = useGoalJoin(api, token, goal.goalId, goal.activationState === 'stopped');
   const [error, setError] = useState<string | null>(null);
   const bound = goalConversation(goal.goalId, threads);
   const summary = selectGoalSummary(goal.title, [attention?.topTodo?.text, waiting ? attention?.recommendedAction : attention?.nextAction]);
   const { live: liveTurns, idle: idleTurns } = countHostTurnStates(goal.hostTurns);
   const monitorSummary = attention?.monitorSummary ?? null;
   const open = async () => {
-    if (joiningRef.current) return;
+    if (join.busy) return;
     setError(null);
-    if (bound) { onOpenThread(bound.id); return; }
-    joiningRef.current = true;
-    setJoining(true);
+    if (bound && !join.receipt) { onOpenThread(bound.id); return; }
     try {
-      const cwd = pickDirectory ? await pickDirectory() : undefined;
-      if (cwd === null) return;
-      const result = await joinGoalConversation(token, { goalId: goal.goalId, agent: defaultAgent, ...(cwd ? { cwd } : {}) });
-      onOpenThread(result.threadId);
+      await join.open({ agent: defaultAgent, pickDirectory }, thread => onOpenThread(thread.id));
     } catch (cause) {
       setError(t('loopx.overview.openFailed', cause instanceof Error ? cause.message : String(cause)));
-    } finally {
-      joiningRef.current = false;
-      setJoining(false);
     }
   };
   return <div ref={rowRef} className="overview-goal" data-goal-id={goal.goalId} data-governance-tier="goal">
@@ -1016,7 +1007,7 @@ function GoalRow({ token, goal, attention, waiting, onChanged, threads, onOpenTh
       </div>
     )}
     <div className="overview-goal-actions">
-      {goal.activationState !== 'stopped' && <button type="button" className="overview-more" disabled={joining || (!defaultAgent && !bound)} aria-busy={joining} onClick={() => void open()}>{t('loopx.overview.openConversation')}</button>}
+      {goal.activationState !== 'stopped' && <button type="button" className="overview-more" disabled={join.busy || (!bound && (!api || (!defaultAgent && !join.receipt)))} aria-busy={join.busy} onClick={() => void open()}>{t('loopx.overview.openConversation')}</button>}
       <button type="button" className="overview-more" aria-expanded={expanded} onClick={onToggle}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>
       {(goal.activationState === 'active' || goal.activationState === 'stopped') && <GoalLifecycle token={token} goal={goal} onChanged={onChanged} />}
     </div>

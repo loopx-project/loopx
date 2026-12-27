@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import sys
 from threading import Event
 from types import SimpleNamespace
@@ -16,10 +17,13 @@ from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.coordination.runtime_shadow import (
     build_todo_runtime_shadow_projection,
 )
-from loopx.control_plane.testing.canary_harness import run_json_cli_result, write_fixture_registry
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "control_plane"))
-from canonical_authority_fixture import initialize_canonical_authority
+# Load only test fixtures from the checkout; product imports stay selected.
+fixture = runpy.run_path(str(Path(__file__).resolve().parents[2] / "loopx/control_plane/testing/canary_harness.py"))
+write_fixture_registry = fixture["write_fixture_registry"]
+run_cli = fixture["_run_json_cli_in_process"]
+initialize_canonical_authority = runpy.run_path(
+    str(Path(__file__).resolve().parents[2] / "tests/control_plane/canonical_authority_fixture.py")
+)["initialize_canonical_authority"]
 
 root = Path(sys.argv[1])
 project = root / "project"
@@ -129,11 +133,9 @@ for operation in ("older-export-plan", "prepare-export-check"):
         raise RuntimeError(f"Conversation preparation failed: {prepared}")
 # Simulate a lost tool reply followed by ordinary progress. The original plan
 # must reach the existing owner action, rather than a newly prepared approval.
-code, progress = run_json_cli_result("todo", "update", "--goal-id", "multi-agent-projection",
+run_cli("todo", "update", "--goal-id", "multi-agent-projection",
     "--todo-id", "todo_work", "--agent-id", "agent-a", "--note", "Work is progressing",
     registry_path=registry, runtime_root=runtime)
-if code != 0:
-    raise RuntimeError(f"Fixture progress failed: {progress}")
 recovered = adapter.session.read_tool_handler(TOOL["name"], {
     "action": "prepare_check", "operation_id": "prepare-export-check", "document": document})
 if recovered != prepared:

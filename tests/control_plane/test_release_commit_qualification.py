@@ -575,15 +575,33 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
     assert parallelism(18) == 8
     monkeypatch.setattr(os, "cpu_count", lambda: 18)
     layout = runner["_pytest_layout"]
-    assert layout(None, None) == (8, 8)
-    assert layout(None, 2) == (2, 2)
-    assert layout(None, 16) == (8, 8)
-    assert layout(10, None) == (10, 8)
-    assert layout(10, 2) == (10, 2)
-    assert layout(10, 12) == (10, 10)
-    monkeypatch.setattr(sys, "platform", "linux")
-    assert layout(16, None) == (16, 12)
-    assert parallelism(18) == 12
+    with monkeypatch.context() as probe:
+        def read_topology(argv, **kwargs):
+            assert argv == ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"]
+            assert 0 < kwargs["timeout"] <= 1
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        probe.setattr(subprocess, "check_output", read_topology)
+        reply = b"6\n"
+        assert layout(None, None) == (6, 6)
+        assert layout(None, 2) == (2, 2)
+        assert layout(None, 16) == (6, 6)
+        assert layout(10, None) == (10, 6)
+        reply = b"4"
+        assert layout(None, None) == (4, 4)
+        for reply in (b"12", b"0", b"-1", b"6 2", b"", FileNotFoundError(),
+                      subprocess.CalledProcessError(1, "sysctl"), subprocess.TimeoutExpired("sysctl", 1)):
+            assert layout(None, None) == (8, 8)
+        assert layout(None, 16) == (8, 8)
+        assert layout(10, None) == (10, 8)
+        reply = AssertionError("explicit layout and other platforms must not probe macOS")
+        assert layout(10, 2) == (10, 2)
+        assert layout(10, 12) == (10, 10)
+        probe.setattr(sys, "platform", "linux")
+        assert layout(16, None) == (16, 12)
+        assert parallelism(18) == 12
 
     parser = runner["_parser"]()
     assert parser.parse_args(["--output-dir", str(tmp_path / "out"), "--shards", "5"]).shards == 5
@@ -1378,120 +1396,79 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
 
 
 def test_qualify_release_commit_ensure_chat_bundle_flag(tmp_path: Path) -> None:
-    repo = tmp_path / "bundle-repo"
-    (repo / "loopx").mkdir(parents=True)
-    (repo / "scripts").mkdir(parents=True)
-    (repo / "tests").mkdir(parents=True)
-    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n/loopx/web/chat/\n", encoding="utf-8")
-    (repo / "pyproject.toml").write_text(
-        f'[project]\nname = "loopx"\nversion = "{__version__}"\n',
-        encoding="utf-8",
-    )
-    (repo / "loopx" / "__init__.py").write_text(
-        f'__version__ = "{__version__}"\n',
-        encoding="utf-8",
-    )
-    (repo / "tests" / "test_ok.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+    repo = _clean_release_repo(tmp_path, {"test_ok.py": "def test_ok(): pass\n"})
+    (repo / "scripts").mkdir()
+    with (repo / ".gitignore").open("a", encoding="utf-8") as ignore:
+        ignore.write("/loopx/web/chat/\n")
     log_path = tmp_path / "chat-bundle-calls.log"
-    (repo / "scripts" / "chat_bundle.py").write_text(
+    script = repo / "scripts/chat_bundle.py"
+    script.write_text(
         "import sys\n"
         "from pathlib import Path\n"
         f"log_path = Path({str(log_path)!r})\n"
         "with log_path.open('a', encoding='utf-8') as fh:\n"
         "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
-        "bundle_dir = Path('loopx/web/chat')\n"
-        "marker = bundle_dir / 'manifest.json'\n"
+        "marker = Path('loopx/web/chat/manifest.json')\n"
         "if sys.argv[1:] == ['verify', '--source']:\n"
-        "    raise SystemExit(0 if marker.is_file() else 1)\n"
+        "    raise SystemExit(0 if marker.is_file() and marker.read_text() == '{}' else 1)\n"
         "if sys.argv[1:] == ['build', '--install']:\n"
-        "    bundle_dir.mkdir(parents=True, exist_ok=True)\n"
-        "    marker.write_text('{}', encoding='utf-8')\n"
+        "    marker.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    if not marker.exists(): marker.write_text('{}', encoding='utf-8')\n"
         "    raise SystemExit(0)\n"
         "raise SystemExit(2)\n",
         encoding="utf-8",
     )
-    for args in (
-        ("init",),
-        ("config", "user.email", "loopx@example.invalid"),
-        ("config", "user.name", "LoopX Test"),
-        ("add", "."),
-        ("commit", "-m", "init"),
-    ):
-        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+    _git(repo, "add", ".gitignore", "scripts/chat_bundle.py")
+    _git(repo, "commit", "-m", "Provide the optional builder")
+    out = tmp_path / "out"
+    receipt = out / "receipt-pytest.json"
 
-    # Default off: chat_bundle.py is never invoked even when the bundle is missing.
-    out_default = tmp_path / "out-default"
-    res_default = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
-            "--repo-root",
-            str(repo),
-            "--output-dir",
-            str(out_default),
-            "--shards",
-            "1",
-            "--no-pytest-split",
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert res_default.returncode == 0, res_default.stdout + res_default.stderr
-    assert not log_path.exists()
-
-    # Opt-in --ensure-chat-bundle builds and re-verifies into gitignored loopx/web/chat/.
-    out_build = tmp_path / "out-build"
-    res_build = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
-            "--repo-root",
-            str(repo),
-            "--output-dir",
-            str(out_build),
-            "--shards",
-            "1",
-            "--no-pytest-split",
-            "--ensure-chat-bundle",
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert res_build.returncode == 0, res_build.stdout + res_build.stderr
-    assert log_path.read_text(encoding="utf-8").splitlines() == [
-        "verify --source",
-        "build --install",
-        "verify --source",
+    main = runpy.run_path(str(REPO_ROOT / "scripts/qualify_release_commit.py"))["main"]
+    args = [
+        "--repo-root", str(repo), "--output-dir", str(out),
+        "--shards", "1", "--no-pytest-split", "--resume",
     ]
-    assert _git(repo, "status", "--porcelain") == ""
 
-    # Second run sees verified bundle immediately and skips build --install.
-    log_path.unlink()
-    out_cached = tmp_path / "out-cached"
-    res_cached = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "qualify_release_commit.py"),
-            "--repo-root",
-            str(repo),
-            "--output-dir",
-            str(out_cached),
-            "--shards",
-            "1",
-            "--no-pytest-split",
-            "--ensure-chat-bundle",
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert res_cached.returncode == 0, res_cached.stdout + res_cached.stderr
-    assert log_path.read_text(encoding="utf-8").splitlines() == ["verify --source"]
+    def qualify(*options: str, calls: list[str], error: str = "") -> None:
+        log_path.unlink(missing_ok=True)
+        mask = os.umask(0o022)
+        try:
+            if error:
+                with pytest.raises(RuntimeError, match=error):
+                    main([*args, *options])
+                assert not receipt.exists()
+            else:
+                assert main([*args, *options]) == 0
+        finally:
+            os.umask(mask)
+        observed = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
+        assert observed == calls
+
+    # A builder alone does not make Chat part of the distribution.
+    qualify(calls=[])
+    with (repo / "pyproject.toml").open("a", encoding="utf-8") as config:
+        config.write('\n[tool.setuptools.package-data]\n"loopx" = ["web/chat/*.json"]\n')
+    _git(repo, "commit", "-am", "Ship Chat assets")
+
+    verify = "verify --source"
+    qualify("--only-preflight", "--preflight-since", "HEAD", calls=[])
+    qualify(calls=[verify], error="--ensure-chat-bundle")
+    qualify("--ensure-chat-bundle", calls=[verify, "build --install", verify])
+    assert _git(repo, "status", "--porcelain") == ""
+    qualify("--ensure-chat-bundle", calls=[verify])
+    qualify(calls=[verify])
+    assert json.loads(receipt.read_text(encoding="utf-8"))["status"] == "passed"
+    summary = json.loads((out / "pytest-shards-process-summary.json").read_text(encoding="utf-8"))
+    assert [shard["resumed"] for shard in summary["shards"]] == [True]
+
+    # Ignored assets can change independently of the exact same passing shard.
+    (repo / "loopx/web/chat/manifest.json").write_text("stale", encoding="utf-8")
+    qualify(calls=[verify], error="--ensure-chat-bundle")
+    # A successful build exit cannot substitute for a valid artifact.
+    qualify("--ensure-chat-bundle", calls=[verify, "build --install", verify], error="failed after build")
+    _git(repo, "rm", "scripts/chat_bundle.py")
+    _git(repo, "commit", "-m", "Remove verifier without removing packaged assets")
+    qualify(calls=[], error="chat bundle script not found")
 
 
 def test_qualify_release_commit_prefers_short_posix_tmp_base_over_long_default(

@@ -45,7 +45,7 @@ export function conversationSubscriptions({native, now, preferred}: {
   const slots: unknown = native?.policy?.slots;
   if (native?.policy?.enabled !== true || native.observer?.state !== "healthy"
       || native.login_matches !== true || native.recovery_required !== false || native.api_active !== false
-      || native.action !== "ready" || !Number.isFinite(now) || !Array.isArray(slots)
+      || !Number.isFinite(now) || !Array.isArray(slots)
       || !Array.isArray(native.slots) || !Array.isArray(native.accounts)) return {slots: []};
   const fresh = [...new Set(slots)].flatMap((slot): Account[] => {
     if (typeof slot !== "string" || !/^[a-z][a-z0-9-]{0,23}$/.test(slot) || slot === "openai-api"
@@ -55,6 +55,11 @@ export function conversationSubscriptions({native, now, preferred}: {
     return rows.length === 1 && Number.isFinite(row.observed_at)
       && row.observed_at <= now && now - row.observed_at <= 120 ? [row] : [];
   });
+  // The observer describes the desktop login. Resolve conversation capacity
+  // from each approved slot without treating uncertainty as exhaustion.
+  const active = fresh.find(a => a.slot === native.active_slot);
+  if (native.action !== "ready" && !(native.action === "quota_unknown" && active?.availability === "unknown"))
+    return {slots: []};
   const available = fresh.filter(a => a.availability === "available").map(a => a.slot);
   const fallback = preferred && native.policy.managed_subscription_failover === true
     && fresh.some(a => a.slot === preferred && a.availability === "exhausted"

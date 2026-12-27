@@ -85,7 +85,10 @@ export function selectCloseoutCandidates(
   goalId: string,
   agentId: string,
   excludeTurnInstanceId: string | null,
-  { includeUnwrittenReplans } = { includeUnwrittenReplans: false },
+  { includeUnwrittenReplans = false, progressTodoId = null }: {
+    includeUnwrittenReplans?: boolean;
+    progressTodoId?: string | null;
+  } = {},
 ): { candidates: CloseoutCandidateCheck[]; turnsValidated: number } {
   const perTurn = new Map<string, { fact: HeartbeatReceiptFact; value: JsonObject }[]>();
   const firstRecorded = new Map<string, number>();
@@ -136,6 +139,7 @@ export function selectCloseoutCandidates(
         !fact.closeout_required) {
       // Later same-Turn guard observations may omit this dispatch fact. Only
       // a receipt bound to the same settlement can publish its locator.
+      let applicable = false;
       for (const entry of entries) {
         const details = heartbeatReceiptDetails(entry.value);
         if (!Object.hasOwn(details, "host_dispatch_turn_key")) continue;
@@ -146,7 +150,13 @@ export function selectCloseoutCandidates(
           throw new EffectRuntimeRequestError("prior Host dispatch has a conflicting Turn journal locator");
         }
         dispatchJournal = { turnKey: key, goalRef: entry.value.goal_ref };
+        // Validated progress follows its selected Todo. An independent
+        // sibling or unbound portfolio can still run. A full dispatch
+        // recorded anywhere on this binding always takes precedence.
+        applicable ||= details.progress_writeback_only !== true || admittedReplan
+          || binding.binding_kind !== "todo" || binding.binding_id === progressTodoId;
       }
+      if (!applicable) dispatchJournal = undefined;
     }
     // An identity-less observation has no prepared execution to replay. A
     // later direct dispatch can still require closeout before its new work.

@@ -227,7 +227,8 @@ test("operation preflight optionally shares the existing normalized session line
   const envelope = buildTurnEnvelope({payload: complete, scheduler_execution_args: ""});
   const before = structuredClone(complete);
   const legacy = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: complete, envelope});
-  assert.equal(legacy.checkpointed_write_approval, true);
+  assert.deepEqual((envelope.boundary as JsonObject).checkpointed_boundary_authority,
+    (source.goal_boundary as JsonObject).checkpointed_boundary_authority);
   for (const carrier of [{envelope}, {complete_host_request: {
     schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"a".repeat(64)}`,
   }}]) {
@@ -522,6 +523,8 @@ test("complete recovery and historical readers share all admitted route facts", 
   for (const [effectiveAction, shouldRun, mustAttempt, delivery, quiet, userAction, route] of [
     ["normal_run", true, true, true, false, false, "ready_for_host"],
     ["control_plane_repair", true, true, true, false, false, "repair_required"],
+    ["boundary_projection_repair", true, true, false, false, false, "blocked"],
+    ["boundary_projection_repair", true, true, true, false, false, "repair_required"],
     ["autonomous_replan_required", true, true, false, false, false, "replan_required"],
     ["normal_run", true, false, false, false, false, "blocked"],
     ["normal_run", true, true, false, false, false, "blocked"],
@@ -2480,7 +2483,7 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
   source.planning_horizon = {
     ...(source.planning_horizon as JsonObject ?? {}),
     core_goal: {
-      goal_id: "g1",
+      goal_id: source.goal_id,
       objective: "Deliver X",
       acceptance_contract: {
         checks: ["pytest"],
@@ -2550,12 +2553,13 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
   assert.equal((nonWcEnvelope.action_signature as JsonObject).matches, true);
 
   // Progressive context delivery: halved unread outcome pointers & lossless Turn-2 delta recovery.
+  const scope = {goal_id: source.goal_id, agent_id: source.agent_id, session_id: "s1", context_epoch: "ep-1"};
   const progReq1: JsonObject = {
     operation: "context_delivery",
     surface: "complete_turn",
     context: composed,
     capture_id: "c1".repeat(32),
-    scope: {goal_id: "g1", agent_id: "a1", session_id: "s1", context_epoch: "ep-1"},
+    scope,
     recovery: {path: "/tmp/c1/decision.json", sha256: "b".repeat(64)},
     native_projection: {
       path: "/tmp/c1/decision.json",
@@ -2580,7 +2584,7 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
     surface: "complete_turn",
     context: editedComposed,
     capture_id: "c2".repeat(32),
-    scope: {goal_id: "g1", agent_id: "a1", session_id: "s1", context_epoch: "ep-1"},
+    scope,
     recovery: {path: "/tmp/c2/decision.json", sha256: "d".repeat(64)},
     native_projection: {
       path: "/tmp/c2/decision.json",
@@ -2607,7 +2611,18 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
     baseline: turn1Delivery,
     current: turn2FullDelivery,
   });
+  assert.equal(restored.mode, "delta");
   assert.deepEqual(restored.context, turn2Full.context);
+
+  // A peer can own the outcome without owning the consumer session. Even
+  // two identical cursor scopes must not override the actual Turn identity.
+  const peerScope = {...scope, agent_id: "a1"};
+  const peerFirst = {...progReq1, scope: peerScope};
+  const peerBaseline = applyTestChanges(peerFirst, evaluateTurnEnvelope(peerFirst).changes).delivery as JsonObject;
+  const peerNext = {...progReq2Base, scope: peerScope, baseline: peerBaseline,
+    continuity: {basis: "captured_file", capture_bytes_verified: true, target: peerBaseline.target}};
+  const peerResult = applyTestChanges(peerNext, evaluateTurnEnvelope(peerNext).changes);
+  assert.equal((peerResult.delivery as JsonObject).mode, "full");
 });
 
 test("C1 replanGoalContext and replanCliView resolve outcome_requirements_ref with intact distinct goal_objective", () => {

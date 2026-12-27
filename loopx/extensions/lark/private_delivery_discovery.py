@@ -9,9 +9,11 @@ import sys
 import zlib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
+from functools import cache
+from itertools import product
 from pathlib import Path
 from time import time_ns
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 from ...chat.attachments import CHAT_IMAGE_MAX_COUNT
 from ...chat.store import RESUMABLE_SESSION_STATES, ChatSessionStore, _read_json
@@ -26,9 +28,8 @@ from ...capabilities.native_chat.file_discovery import (
     reply_image_workspace,
 )
 from ...file_lock import try_exclusive_file_lock
+from ..ts_runtime import invoke_ts_module_export
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
-from .outbound import present_lark_conversation_text as _presentation_text
-from .ts_bridge import lark_markdown_readback_matches
 from .private_ingress import private_source_text
 from .private_progress import legacy_recovery_repairs, presentation_phase
 from .private_web_projection import _same_fields
@@ -212,36 +213,17 @@ def load_historical_image_plan(root: Path, core: ChatExternalConversations,
     return state
 
 
-_MARKDOWN_CODE_SPAN = re.compile(r"((?<!\x60)(\x60+)(?!\x60).*?(?<!\x60)\2(?!\x60))")
-_ANSWER_IMAGE = re.compile(r"""(?<!\\)!\[([^\]\n]*)\]\(\s*(?:<([^<>\n]+)>|([^\s<>()]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)""")
+def private_answer_images(
+    text: str, *, view: Literal["answer", "progress", "historical"] = "answer",
+) -> tuple[str, list[str]]:
+    # Plain completed answers need no projection until the normal send.
+    if view == "answer" and "![" not in text:
+        return text, []
+    body, targets = invoke_ts_module_export(
+        "packages/loopx-lark/src/markdown-post.ts", "privateAnswerImages", {"text": text, "view": view},
+    )
+    return body, targets
 
-
-def private_answer_images(text: str) -> tuple[str, list[str]]:
-    """Remove image previews from provider prose, leaving the canonical answer alone."""
-    lines, targets = [], []
-    fence = None
-    for line in text.splitlines(keepends=True):
-        marker = re.match(r"^ {0,3}(\x60{3,}|~{3,})(.*)$", line)
-        if marker and fence is None:
-            fence = marker[1]
-        elif marker and fence and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
-            fence = None
-        elif not fence and not line.startswith(("    ", "\t")):
-            def link(match: re.Match[str]) -> str:
-                url = match[2] or match[3]
-                if url not in targets:
-                    targets.append(url)
-                caption = match[1] or f"图片 {targets.index(url) + 1}"
-                return f"[{caption}](<{url}>)" if url.startswith("https://") and " " in url else (
-                    f"[{caption}]({url})" if url.startswith("https://") else caption)
-
-            start, chunks = 0, []
-            for span in _MARKDOWN_CODE_SPAN.finditer(line):
-                chunks.extend((_ANSWER_IMAGE.sub(link, line[start:span.start()]), span[0]))
-                start = span.end()
-            line = "".join((*chunks, _ANSWER_IMAGE.sub(link, line[start:])))
-        lines.append(line)
-    return "".join(lines), targets
 
 def allowed_answer_image_urls(source: str, targets: list[str], *, deadline: float) -> set[str]:
     """Authorize exact owner URLs and images listed by the original same-host article."""
@@ -284,28 +266,6 @@ def answer_image_source_matches(message: Mapping | None, event: Mapping) -> bool
             and bool(event["sender_id"]) and sender.get("id") == event["sender_id"]
             and message.get("msg_type", message.get("message_type")) == "text"
             and private_source_text(message) == event["content"])
-
-
-def historical_image_reply_matches(message: Mapping | None, chat_id: str, observation: Mapping,
-                                   text: str, keys: tuple[str, ...] = ()) -> bool:
-    if message is None or message.get("deleted") is True or message.get("chat_id") != chat_id:
-        return False
-    sender = message.get("sender")
-    if (not isinstance(sender, Mapping) or sender.get("sender_type") != "app"
-            or not sender.get("id") or sender["id"] not in (observation["bot_app_id"], observation["bot_open_id"])):
-        return False
-    raw_body = message.get("body")
-    if isinstance(raw_body, Mapping) and isinstance(raw_body.get("content"), str):
-        try:
-            body = json.loads(raw_body["content"])
-        except ValueError:
-            return False
-        # Raw mget keeps authored Markdown in content_v2 and a rendered preview
-        # in content. Match the authored body through the existing wire verifier.
-        if isinstance(body, Mapping) and "content_v2" in body:
-            locale = {"title": body.get("title", ""), "content": body["content_v2"]}
-            message = {**message, "body": {"content": {"zh_cn": locale}}}
-    return lark_markdown_readback_matches(text=text, message=message, image_keys=keys)
 
 
 def resumable_answer_image_session(
@@ -435,6 +395,7 @@ class PrivateDeliveryDiscovery:
         self._completed.pop(path, None)
         row = _read_json(path)
         if row["status"] != "delivered":
+            pending_terminal(row)
             triage = row.get("triage")
             if isinstance(triage, dict) and triage.get("retired"):
                 view = {"status": row["status"], "triage": {"retired": triage["retired"]}}
@@ -464,33 +425,53 @@ class PrivateDeliveryDiscovery:
         return view, repairs
 
 
-def failure_notice_receipt_unknown(record: Mapping[str, Any]) -> bool:
-    """Return True when the current terminal failure notice lost its provider receipt."""
-    if record.get("status") != "accepted" or "triage" in record:
-        return False
-    phase = presentation_phase(record, "terminal")
-    terminal = (record.get("deliveries") or {}).get(phase) or {}
-    return (
-        terminal.get("started") is True
-        and not terminal.get("attempt")
-        and terminal.get("verified") is not True
-        and terminal.get("blocker") == "provider_delivery_receipt_unknown"
-    )
+def pending_terminal(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    # A complete JSON file can still contain a torn receipt. Reject
+    # only this observation, just like a truncated file, without repair.
+    for key in ("triage", "context_recovery", "deliveries", "answer_images"):
+        if key in row and not isinstance(row[key], dict):
+            raise ValueError(f"invalid private reply {key}")
+    terminal = row.get("deliveries", {}).get(presentation_phase(row, "terminal"), {})
+    if not isinstance(terminal, dict):
+        raise ValueError("invalid private terminal receipt")
+    return terminal
 
 
-def is_answer_image_followup(record: Mapping[str, Any]) -> bool:
-    if record.get("status") != "accepted" or not isinstance(record.get("answer_images"), dict):
-        return False
-    terminal = record.get("deliveries", {}).get(presentation_phase(record, "terminal"), {})
-    return terminal.get("verified") is True
+class PrivateDeliveryHint(NamedTuple):
+    receipt_unknown: bool = False
+    image_followup: bool = False
+    wait: bool = False
+
+    @property
+    def recovery(self) -> bool:
+        return self.receipt_unknown or self.image_followup
+
+    @property
+    def recovery_options(self) -> dict[str, bool]:
+        return {"failure_notice_receipt_unknown": True} if self.receipt_unknown else {}
 
 
-def answer_image_retry_waits(record: Mapping[str, Any], now: float) -> bool:
-    if not is_answer_image_followup(record):
-        return False
-    state = record["answer_images"]
-    retry_at = state.get("next_check_at")
-    return state.get("status") != "delivered" and type(retry_at) in (int, float) and retry_at > now
+@cache
+def _delivery_hints() -> dict[tuple[bool, ...], PrivateDeliveryHint]:
+    # Eight flags have just 256 combinations. Fetch the complete truth table
+    # once, without sending any journal data or making a host call per item.
+    rows = list(product((False, True), repeat=8))
+    hints = invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", "privateDeliveryHints", rows)
+    return {key: PrivateDeliveryHint(h["receiptUnknown"], h["imageFollowup"], h["wait"])
+            for key, h in zip(rows, hints, strict=True)}
+
+
+def private_delivery_hint(row: Mapping[str, Any], now: float | None = None) -> PrivateDeliveryHint:
+    terminal = {} if row.get("status") == "delivered" else pending_terminal(row)
+    if row.get("status") != "accepted" or not terminal:
+        return PrivateDeliveryHint()
+    images = row.get("answer_images", {})
+    retry = images.get("next_check_at")
+    return _delivery_hints()[
+        "triage" in row, terminal.get("started") is True, bool(terminal.get("attempt")), terminal.get("verified") is True,
+        terminal.get("blocker") == "provider_delivery_receipt_unknown", "answer_images" in row,
+        images.get("status") == "delivered", now is not None and type(retry) in (int, float) and retry > now,
+    ]
 
 
 def historical_image_source(core: ChatExternalConversations, record: Mapping[str, Any], plan: Mapping[str, Any]) -> dict:
@@ -512,11 +493,11 @@ def historical_image_source(core: ChatExternalConversations, record: Mapping[str
     turn = core.controller.store.load_turn(record["session_id"], record["turn_id"]) or {}
     response = turn.get("response") or {}
     if (not isinstance(answer := response.get("message"), str)
-            or hashlib.sha256(answer.encode()).hexdigest() != plan["answer_sha256"]
-            or terminal.get("text") != _presentation_text(answer)
-            or (session := resumable_answer_image_session(core, native, turn)) is None):
+            or hashlib.sha256(answer.encode()).hexdigest() != plan["answer_sha256"]):
         raise ValueError("original completed answer or its authority changed")
-    image_targets = private_answer_images(answer)[1]
+    original, image_targets = private_answer_images(answer, view="historical")
+    if terminal.get("text") != original or (session := resumable_answer_image_session(core, native, turn)) is None:
+        raise ValueError("original completed answer or its authority changed")
     if "captured_images" in plan:
         if image_targets or response.get("answer_image_plan") or reply_image_workspace(session, turn) is None:
             raise ValueError("original reply is not a qualified legacy project answer")

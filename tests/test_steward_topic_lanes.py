@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any
 
+import pytest
+
 from loopx.extensions.lark.conversation_identity import identity_ref
 from test_native_steward_private import finish, steward  # noqa: F401
 
@@ -625,11 +627,13 @@ def test_auto_forked_source_thread_recovers_using_original_message_readback(  # 
 
 
 def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_thread_shapes():
-    from loopx.extensions.lark.inbox_reply import (
-        _explicit_placement_readback_matches,
-        _private_root_readback_matches,
-        _verify_explicit_placement_readback,
-    )
+    from loopx.extensions.lark.inbox_reply import _reply_readback
+
+    def placement(message, chat_id, reply_placement="chat_root", source_message_id="om_other", source_event=None):
+        return _reply_readback(
+            message=message, placement_message=message, text="", markdown=True, chat_id=chat_id,
+            reply_placement=reply_placement, source_message_id=source_message_id, source_event=source_event,
+        ).placement
 
     chat_id = "oc_test_chat"
     src_id = "om_source_root"
@@ -638,27 +642,27 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
 
     # chat_root accepts unthreaded root and a root message promoted to thread_message_position="-1",
     # A child position is a conflict and an omitted position leaves the placement unknown.
-    assert _private_root_readback_matches({"chat_id": chat_id, "message_id": "om_top"}, chat_id) is True
-    assert _private_root_readback_matches(
+    assert placement({"chat_id": chat_id, "message_id": "om_top"}, chat_id) is True
+    assert placement(
         {"chat_id": chat_id, "message_id": src_id, "thread_id": thread_id, "thread_message_position": "-1"},
         chat_id,
     ) is True
-    assert _private_root_readback_matches(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_child", "thread_id": thread_id, "thread_message_position": "0"},
         chat_id,
     ) is False
-    assert _private_root_readback_matches(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_child", "thread_id": thread_id},
         chat_id,
     ) is None
 
     # source_thread fails closed on top-level chat_root leak (no thread_id), root self-reference,
     # non-numeric position, foreign thread_id, and explicit parent_id/root_id mismatch.
-    assert _explicit_placement_readback_matches(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_leaked_root"},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
-    ) is False
-    assert _explicit_placement_readback_matches(
+    ) is None
+    assert placement(
         {
             "chat_id": chat_id, "message_id": src_id, "thread_id": thread_id,
             "thread_message_position": "-1",
@@ -666,15 +670,15 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         },
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is False
-    assert _explicit_placement_readback_matches(
+    assert placement(
         {
             "chat_id": chat_id, "message_id": "om_reply", "thread_id": thread_id,
             "thread_message_position": "bad-pos",
             "thread_replies": [{"chat_id": chat_id, "message_id": src_id, "thread_id": thread_id}],
         },
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
-    ) is False
-    assert _explicit_placement_readback_matches(
+    ) is None
+    assert placement(
         {
             "chat_id": chat_id, "message_id": "om_reply", "thread_id": "omt_wrong",
             "thread_message_position": "0",
@@ -684,7 +688,7 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         source_event={"root_id": src_id, "thread_id": thread_id},
     ) is False
     # Explicit root_id/parent_id mismatch must never fall through even when thread_replies has a matching thread_id.
-    assert _explicit_placement_readback_matches(
+    assert placement(
         {
             "chat_id": chat_id, "message_id": "om_reply", "parent_id": other_root, "root_id": other_root,
             "thread_id": thread_id, "thread_message_position": "0",
@@ -693,13 +697,13 @@ def test_explicit_placement_readback_fails_closed_on_mismatched_and_leaked_threa
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is False
     # Thread and root membership do not identify the direct parent.
-    assert _verify_explicit_placement_readback(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_reply", "root_id": src_id, "thread_id": thread_id},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id,
         source_event={"root_id": src_id, "thread_id": thread_id},
     ) is None
 
-    assert _verify_explicit_placement_readback(
+    assert placement(
         {"chat_id": chat_id, "message_id": "om_reply", "root_id": src_id, "thread_id": thread_id, "parent_id": src_id},
         chat_id=chat_id, reply_placement="source_thread", source_message_id=src_id, source_event=None,
     ) is True
@@ -1416,3 +1420,107 @@ def test_steward_queue_worker_recovers_slot_and_turn_when_lane_setup_raises(
             assert limiter._slow_active == 0
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("kind", ["text", "post"])
+def test_history_answer_uses_existing_topic_without_creating_one(steward, monkeypatch, kind):  # noqa: F811
+    from datetime import datetime, timedelta
+    from loopx.capabilities.native_chat import external_conversations
+
+    class ObservationClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(seconds=30)
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    profile = "steward-app"
+    root = provider.event(profile, "anchor", "Existing report")["message_id"]
+    ancestry = dict(root_id=root, parent_id=root, thread_id="omt_report")
+
+    def question(name):
+        event = provider.event(profile, name, "Explain the report")
+        event.update(ancestry)
+        provider.messages[event["message_id"]].update(ancestry)
+        return event, identity_ref(binding["provider_ref"], event["message_id"])
+
+    event, ref = question("live")
+    assert transport.admit(profile, event)["status"] == "durably_accepted"
+    original = transport.core.read_request(ref)
+    assert finish(runtime, original)["status"] == "completed"
+    missed, key = question("missed")
+    if kind == "post":
+        missed.update(message_type=kind, content="**Explain** the report",
+                      create_time=provider.messages[missed["message_id"]]["create_time"])
+        body = {"title": "", "content": [[{"tag": "text", "text": "Explain", "style": ["bold"]},
+                                         {"tag": "text", "text": " the report"}]]}
+        provider.messages[missed["message_id"]].update(
+            msg_type=kind, content=missed["content"], body={"content": json.dumps(body)})
+    # Observe the verified message after the source freshness interval.
+    with monkeypatch.context() as clock:
+        clock.setattr(external_conversations, "datetime", ObservationClock)
+        assert transport.admit(profile, missed, history_review=True)["status"] == "durably_accepted"
+    recovered = transport.core.read_request(key)
+    assert recovered["source"] == original["source"]
+    assert recovered["session_id"] == original["session_id"]
+    assert recovered["capture_origin"] == "provider_history"
+    assert recovered["context_recovery"]["read_only_review"] is True
+    assert finish(runtime, recovered)["status"] == "completed"
+    path = transport.root / f"{key}.json"
+    assert transport.reconcile_request(path) == 1
+    answer = json.loads(path.read_text())
+    assert answer["status"] == "delivered"
+    assert answer["deliveries"]["terminal.recovery.history.answer.1"]["verified"] is True
+    assert any(root_id == root for _, root_id, _ in provider.topic_writes)
+
+    # An unrelated topic has no original Session and cannot borrow this one.
+    ancestry.update(root_id="om_missing", parent_id="om_missing", thread_id="omt_missing")
+    provider.event(profile, "missing", "Different report")
+    other, other_key = question("unrelated")
+    assert transport.admit(profile, other, history_review=True)["status"] == "history_answer_held"
+    held = json.loads((transport.root / f"{other_key}.json").read_text())
+    assert held["history_answer_hold"] == "original_session_unavailable"
+    assert not (transport.core.root / f"{other_key}.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["text", "post"])
+def test_topic_capture_survives_session_lookup_timeout(steward, monkeypatch, kind):  # noqa: F811
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    profile = "steward-app"
+    root = provider.event(profile, "report", "Report")["message_id"]
+    ancestry = dict(root_id=root, parent_id=root, thread_id="omt_report")
+    event = provider.event(profile, "question", "Explain the report", kind=kind)
+    event.update(ancestry)
+    provider.messages[event["message_id"]].update(ancestry)
+    ref = identity_ref(binding["provider_ref"], event["message_id"])
+    path = transport.root / f"{ref}.json"
+
+    def unavailable(**kwargs):
+        assert ".topic." in kwargs["channel_id"]
+        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "list_sessions", unavailable)
+        assert transport.admit(profile, event)["status"] == "captured"
+    original = path.read_bytes()
+    assert json.loads(original)["event"] == event
+    assert path in transport.pending_delivery_paths()
+    assert not (transport.core.root / path.name).exists()
+    with monkeypatch.context() as changed:
+        changed.setattr(transport, "_binding", lambda _: {**binding, "binding_id": "replacement"})
+        assert transport.reconcile_request(path) == 0
+        assert not (transport.core.root / path.name).exists()
+    assert transport.admit(profile, {**event, "parent_id": "om_elsewhere"})["status"] == "source_conflict"
+    assert transport.admit(profile, event, history_review=True)["status"] == "history_answer_held"
+    assert path.read_bytes() == original
+
+    transport.reconcile_request(path)
+    request = transport.core.read_request(ref)
+    assert request["source"]["topic_ref"] == identity_ref(binding["provider_ref"], event["chat_id"], root)
+    assert not request.get("context_recovery")
+    assert finish(runtime, request)["status"] == "completed"
+    transport.reconcile_request(path)
+    assert json.loads(path.read_text())["deliveries"]["terminal"]["verified"] is True
+    transport.admit(profile, event)
+    assert transport.core.read_request(ref)["turn_id"] == request["turn_id"]

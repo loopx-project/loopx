@@ -24,6 +24,8 @@ from tests.control_plane.test_quota_settlement_cli import (
     _spend_run_count,
 )
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def _assert_checkpoint_instructions(rendered: str) -> None:
     assert "checkpoint-context" in rendered

@@ -5,7 +5,6 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from test_native_monitor_poll import _canonical
 from test_monitor_followthrough_contract import GOAL_ID, AGENT_ID
 from loopx.cli import main
@@ -15,11 +14,7 @@ from loopx.control_plane.todos import provider_create
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.todos import add_goal_todo, list_goal_todos, update_goal_todo
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="monitor-config-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 OBSERVED_AT = "2030-01-01T00:00:00Z"

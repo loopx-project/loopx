@@ -238,6 +238,89 @@ def test_ordinary_claim_uses_its_independent_worktree(tmp_path, monkeypatch, cap
     assert claim("b", "claim-b", expected=1)["ok"] is False
     assert not cli(["task-lease", "inspect"], "b")["active"]
 
+    # A native Turn must check the actor's checkout, even when its daemon
+    # happens to run in the directory of the original preparation claim.
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.steward_commands import NativeStewardCommandError, acquire_steward_task_lease
+
+    controller = SimpleNamespace(registry_path=registry, coordination_runtime_root=runtime)
+
+    def adopt(workspace, claim_args=None):
+        request = {
+            "actor": {"goal_id": goal, "agent_id": "agent-a", "workspace_path": workspace},
+            "todo_id": "todo_ordinary_a", "turn_instance_id": "turn-managed",
+        }
+        return acquire_steward_task_lease(
+            controller, request, "managed", recovery=False, admission_retry=False, claim_args=claim_args,
+        )
+
+    monkeypatch.chdir(a)
+    for claim_args in (None, ["todo", "claim"]):
+        with pytest.raises(NativeStewardCommandError) as refused:
+            adopt(str(b), claim_args)
+        assert refused.value.payload["error_code"] == "lease_workspace_divergence"
+        assert cli(["task-lease", "inspect"], "a")["lease"] == first
+    with pytest.raises(ValueError):
+        adopt(None)
+    assert cli(["task-lease", "inspect"], "a")["lease"] == first
+
+    monkeypatch.chdir(b)
+    execution = adopt(str(alias))
+    assert execution["write_workspace"] == first["write_workspace"]
+    assert execution["lease_epoch"] == first["lease_epoch"] + 1
+    assert execution["idempotency_key"] == "turn-managed"
+    assert cli(["task-lease", "inspect"], "a")["lease"] == execution
+    _check_leased_handoff(cli, execution, alias, b, tmp_path)
+
+
+def _check_leased_handoff(cli, lease, alias, sibling, tmp_path):
+    """A context receipt follows the Agent. Execution stays in the original worktree."""
+    proof = ["--task-lease-idempotency-key", lease["idempotency_key"],
+             "--task-lease-expected-version", str(lease["version"])]
+
+    def handoff(action, workspace, *args, session="receiver"):
+        return cli(["handoff", action], "a", "--agent-id", "agent-a", "--session-id", session,
+                   "--workspace", str(workspace), *args)
+
+    revision = handoff("inspect", alias)["provider_revision"]
+    context = tmp_path / "context.json"
+    context.write_text(json.dumps({"work_summary": "Continue the edit", "approaches_tried": [
+        {"approach": "First attempt", "outcome": "failed", "reason": "Test failed"}]}))
+    assert handoff("prepare", alias, *proof, "--operation-id", "prepare-context",
+                   "--expected-revision", revision, "--from-context", str(context), session="source")["ok"]
+    unproven = handoff("inspect", sibling)
+    assert unproven["preview"]["next_action"] == "inspect_with_proof"
+    assert "workspace_matches" not in unproven["availability"]
+    assert "workspace_matches" not in unproven["preview"]
+    stale = handoff("inspect", alias, *proof[:-1], str(lease["version"] + 1))
+    assert not stale["can_adopt"] and "workspace_matches" not in stale["preview"]
+    assert "workspace_matches" not in stale["availability"]
+    unknown = handoff("inspect", tmp_path, *proof)
+    assert unknown["availability"]["workspace_matches"] is False
+    assert unknown["preview"]["next_action"] == "resolve_execution"
+
+    # Both Git roots exist and share an origin. The process is in the sibling.
+    other = handoff("inspect", sibling, *proof)
+    assert other["can_adopt"] and other["availability"]["ready"]
+    assert other["availability"]["workspace_matches"] is False
+    assert other["preview"]["workspace_matches"] is False
+    assert other["preview"]["next_action"] == "resolve_execution"
+    assert other["preview"]["failed_attempt_count"] == 1
+    assert "original worktree" in other["next_step"]
+    assert str(tmp_path) not in json.dumps(other)
+    assert lease["idempotency_key"] not in json.dumps(other)
+
+    request = [*proof, "--operation-id", "receive-context", "--expected-revision", other["provider_revision"]]
+    adopted = handoff("adopt", sibling, *request)
+    assert adopted["ok"] and adopted["current_authority_verified"]
+    assert adopted["availability"]["workspace_matches"] is False
+    assert adopted["adoption"]["changed"] is False
+    # Local observations are fresh even when the receipt was already sealed.
+    replay = handoff("adopt", alias, *request)
+    assert replay["ok"] and replay["availability"]["workspace_matches"] is True
+    assert handoff("inspect", alias, *proof)["preview"]["next_action"] == "review_adoption"
+    assert cli(["task-lease", "inspect"], "a")["lease"] == lease
+
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="independent worktree fixture requires POSIX Git")
 @pytest.mark.parametrize("provider,command", [("file", "update"), ("sqlite", "complete")])

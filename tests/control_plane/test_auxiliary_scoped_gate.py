@@ -9,16 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_source_fixture
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, DUE_MONITOR_TODO_ID, GOAL_ID, TODO_ID,
     _append_newly_due_monitor, _run_cli, _spend_run_count, _write_fixture,
 )
 from loopx.todos import add_goal_todo, list_goal_todos, update_goal_todo
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def _scoped_fixture(tmp_path, monkeypatch, provider, route="source", *, with_gate=True):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, source = _write_fixture(tmp_path)
     _append_newly_due_monitor(project, priority="P1", watch_only=True)
     initialize_canonical_source_fixture(

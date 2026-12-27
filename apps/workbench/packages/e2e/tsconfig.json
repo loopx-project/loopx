@@ -1,13 +1,8 @@
 {
+  "extends": "../daemon/tsconfig.json",
   "compilerOptions": {
-    "target": "ES2022",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
     "allowJs": true,
-    "checkJs": false,
-    "noEmit": true,
-    "skipLibCheck": true,
-    "strict": true
+    "checkJs": false
   },
   "include": ["test/**/*.mjs", "harness.mjs"]
 }

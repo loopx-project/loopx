@@ -1112,6 +1112,7 @@ def _run_worker_locked(
 
         retry_after_error = False
         wake_completed = False
+        final_probe_taken = False
         while True:
             if decision.reset_token and decision.reset_token != previous_token:
                 unchanged_count = 0
@@ -1415,7 +1416,7 @@ def _run_worker_locked(
                 decision.unchanged_limit is not None
                 and unchanged_count >= decision.unchanged_limit
             )
-            if not (at_limit and decision.after_limit == "stop_tick_loop"):
+            if final_probe_taken or not (at_limit and decision.after_limit == "stop_tick_loop"):
                 break
 
             if (
@@ -1447,7 +1448,10 @@ def _run_worker_locked(
                     f"should_run={str(final_decision.should_run).lower()}"
                 )
                 if changed:
-                    previous_token = decision.reset_token
+                    # A new contract can share the same reset token. Apply it
+                    # immediately, but never chain final probes in one tick.
+                    unchanged_count = 0
+                    final_probe_taken = True
                     payload = final_payload
                     decision = final_decision
                     continue

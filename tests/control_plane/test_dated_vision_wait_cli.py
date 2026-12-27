@@ -184,13 +184,16 @@ def test_mixed_replan_settles_after_return_removes_delegation(tmp_path, isolated
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("host", ["attached", "turn"])
-def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, isolated_effect, provider, host):
+@pytest.mark.parametrize("peer_append", [False, True])
+def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, isolated_effect, provider, host, peer_append):
     from loopx.control_plane.collaboration.peers import request
 
     registry, runtime, state = fixture(tmp_path)
     sender = "agent-reviewer"
     configuration = json.loads(registry.read_text())
     configuration["goals"][0]["coordination"]["registered_agents"].append(sender)
+    if peer_append:
+        configuration["goals"][0]["explore_graph"] = {"enabled": True}
     registry.write_text(json.dumps(configuration))
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
     run_path = runtime / f"goals/{GOAL}/runs/vision.json"
@@ -218,6 +221,26 @@ def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, 
     scope = ("--goal-id", GOAL, "--agent-id", AGENT)
     subject = (*scope, "--request-id", incoming["request_id"])
     guard = ("quota", "should-run", "--codex-app", "--context-delivery", "off", *scope, "--turn-instance-id")
+    def record_peer_result(index):
+        from datetime import datetime, timezone
+
+        from loopx.capabilities.explore.result_log import (
+            append_explore_result_event, build_explore_finding_event, build_explore_node_event, explore_result_log_path,
+        )
+        log = explore_result_log_path(runtime, GOAL)
+        stamp = datetime.now(timezone.utc).isoformat()
+        node = f"question-peer-{index}"
+        append_explore_result_event(log, build_explore_node_event(
+            goal_id=GOAL, agent_id=sender, node_id=node, node_kind="question", recorded_at=stamp,
+            title=f"Peer question {index}"))
+        append_explore_result_event(log, build_explore_finding_event(
+            goal_id=GOAL, agent_id=sender, node_id=node, finding_id=f"finding-peer-{index}",
+            title=f"Peer result {index}", recorded_at=stamp, status="confirmed", tags=["writeback-result"],
+            work_binding={"goal_id": GOAL, "agent_id": sender, "todo_id": "todo_peer", "turn_instance_id": f"peer-{index}"}))
+
+    if peer_append:
+        for index in range(3):
+            record_peer_result(index)
     turn = "mixed-vision-link-turn"
     if host == "attached":
         admitted = call(*guard, turn)
@@ -267,6 +290,10 @@ def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, 
 
     vision = tmp_path / "linked-vision.json"
     stride = admitted["replan_action_packet"]["stride_control"]["minimal_example"]
+    if peer_append:
+        # Evict the reviewed source from the shared first page after admission.
+        stride["explore_review"].update(disposition="used", considered_refs=["finding-peer-0"])
+        record_peer_result(3)
     vision.write_text(json.dumps({
         "schema_version": "goal_vision_replan_contract_v0",
         "state": "vision_patch_proposed",
@@ -285,6 +312,13 @@ def test_mixed_replan_settles_vision_after_linking_delegation_to_todo(tmp_path, 
                  "--agent-vision-json", str(vision), "--progress-result-class", "advanced",
                  "--progress-evidence-id", "evidence:linked-delegation-todo",
                  "--no-global-sync", "--suppress-external-sinks")
+    if peer_append:
+        invalid = json.loads(vision.read_text())
+        invalid["stride_decision"]["explore_review"]["considered_refs"] = ["finding-peer-3"]
+        other = tmp_path / "undelivered.json"
+        other.write_text(json.dumps(invalid))
+        rejected = call(*(str(other) if arg == str(vision) else arg for arg in writeback), expected_code=1)
+        assert rejected["replan_transition"]["reason_code"] == "stride_review_basis_mismatch" and not rejected.get("appended")
     result = call(*writeback)
     assert result["settlement_identity"] == identity
     assert result["settlement_progress"]["state"] == "spend_required"

@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from loopx.chat.status_api import _run_status_singleflight
+
+
+def test_status_singleflight_coalesces_concurrent_and_refreshes_sequential() -> None:
+    server = SimpleNamespace()
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def producer() -> tuple[int, dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return 200, {"ok": True, "call": calls}
+
+    results: list[tuple[int, dict[str, object]]] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            results.append(_run_status_singleflight(server, ("goal-1",), producer))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for t in threads:
+        t.start()
+    assert started.wait(timeout=5.0)
+    time.sleep(0.05)
+    release.set()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert not errors
+    assert calls == 1
+    assert len(results) == 5
+    assert all(r == (200, {"ok": True, "call": 1}) for r in results)
+
+    # Sequential request after completion runs fresh (zero TTL staleness).
+    next_res = _run_status_singleflight(
+        server,
+        ("goal-1",),
+        lambda: (200, {"ok": True, "call": 2}),
+    )
+    assert next_res == (200, {"ok": True, "call": 2})
+
+    # Producer error propagates cleanly to all concurrent waiters and clears slot.
+    err_started = threading.Event()
+    err_release = threading.Event()
+
+    def failing() -> tuple[int, dict[str, object]]:
+        err_started.set()
+        err_release.wait(timeout=5.0)
+        raise RuntimeError("boom")
+
+    caught: list[str] = []
+
+    def fail_worker() -> None:
+        try:
+            _run_status_singleflight(server, ("goal-err",), failing)
+        except RuntimeError as exc:
+            caught.append(str(exc))
+
+    fthreads = [threading.Thread(target=fail_worker) for _ in range(3)]
+    for t in fthreads:
+        t.start()
+    assert err_started.wait(timeout=5.0)
+    time.sleep(0.03)
+    err_release.set()
+    for t in fthreads:
+        t.join(timeout=5.0)
+    assert caught == ["boom", "boom", "boom"]
+    assert _run_status_singleflight(server, ("goal-err",), lambda: (200, {"ok": True})) == (200, {"ok": True})
+
+
+@pytest.fixture
+def status_server(tmp_path: Path):
+    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+
+    runtime = tmp_path / "runtime"
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    registry = tmp_path / "registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "common_runtime_root": str(runtime),
+                "goals": [
+                    {
+                        "id": "goal-alpha",
+                        "repo": str(repo),
+                        "state_file": str(repo / "ACTIVE_GOAL_STATE.md"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = registry
+    server.runtime_root = runtime
+    server.scan_roots = [repo]
+    server.selected_goal_id = "goal-alpha"
+    server.limit = 10
+    server.verbose = False
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        yield server, base_url
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
+
+
+def test_status_singleflight_separates_default_and_explicit_goal_id_queries(
+    status_server, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+    from loopx.chat import status_api
+
+    _, base_url = status_server
+    started = threading.Event()
+    release = threading.Event()
+    collect_calls = 0
+    calls_lock = threading.Lock()
+
+    def slow_collect_status(**kwargs: object) -> dict[str, object]:
+        nonlocal collect_calls
+        with calls_lock:
+            collect_calls += 1
+            first_call = collect_calls == 1
+        if first_call:
+            started.set()
+            release.wait(timeout=5.0)
+        return {
+            "ok": True,
+            "goal_filter": kwargs.get("goal_id"),
+            "attention_queue": {"available": True, "item_count": 0, "items": []},
+            "run_history": {"available": True, "goal_count": 0, "run_count": 0, "goals": []},
+        }
+
+    monkeypatch.setattr(status_api, "collect_status", slow_collect_status)
+
+    def fetch_json(path: str) -> dict[str, object]:
+        with urllib.request.urlopen(f"{base_url}{path}", timeout=5.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    responses: dict[str, dict[str, object]] = {}
+
+    def fetch_default() -> None:
+        responses["default"] = fetch_json("/status.json")
+
+    def fetch_explicit() -> None:
+        responses["explicit"] = fetch_json("/status.json?goal_id=goal-alpha")
+
+    t_default = threading.Thread(target=fetch_default)
+    t_explicit = threading.Thread(target=fetch_explicit)
+    t_default.start()
+    assert started.wait(timeout=5.0)
+    t_explicit.start()
+    time.sleep(0.05)
+    release.set()
+    t_default.join(timeout=5.0)
+    t_explicit.join(timeout=5.0)
+
+    standalone_explicit = fetch_json("/status.json?goal_id=goal-alpha")
+    assert "workspace_registry_revision" not in responses["default"]
+    assert responses["explicit"]["workspace_registry_revision"] == standalone_explicit["workspace_registry_revision"]
+    assert isinstance(responses["explicit"]["workspace_registry_revision"], str)
+    assert responses["explicit"]["workspace_registry_revision"]
+
+
+@pytest.mark.parametrize("scenario", ["keep_peer", "reopen", "late"])
+def test_goal_overview_reopen_with_disconnected_leader(
+    status_server, monkeypatch: pytest.MonkeyPatch, scenario: str,
+) -> None:
+    from http.client import HTTPConnection
+    from loopx.chat import status_api
+
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
+
+    server, _ = status_server
+    state = server.scan_roots[0] / "ACTIVE_GOAL_STATE.md"
+    state.write_text("# Synthetic Goal\n\n## Agent Todo\n\n## User Todo\n", encoding="utf-8")
+    initialize_canonical_authority(
+        server.runtime_root, "goal-alpha",
+        build_todo_runtime_shadow_projection(goal_id="goal-alpha", todos=[], handoff_mode="soft_claim"),
+        state_path=state, provider="file",
+    )
+    path = "/status.json?goal_id=goal-alpha"
+    started = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    calls = []
+    collect = status_api.collect_status
+
+    def gated_collect(**kwargs):
+        i = len(calls)
+        calls.append(i)
+        started[i].set()
+        assert release[i].wait(10)
+        projection = collect(**kwargs)
+        projection["attention_queue"]["items"] = [{"goal_id": "goal-alpha", "status": str(i)}]
+        return projection
+
+    monkeypatch.setattr(status_api, "collect_status", gated_collect)
+    clients = []
+
+    def request():
+        client = HTTPConnection(*server.server_address, timeout=10)
+        clients.append(client)
+        client.request("GET", path)
+        return client
+
+    def response(client):
+        with client.getresponse() as result:
+            assert result.status == 200
+            body = json.load(result)
+            assert body["workspace_registry_revision"]
+            return body["attention_queue"]["items"][0]["status"]
+
+    def join_current():
+        # Synchronize on the actual waiter, without guessing when HTTP dispatch runs.
+        slot, = server._status_singleflight_slots.values()
+        waiting = threading.Event()
+        wait = slot.event.wait
+
+        def observe_wait():
+            waiting.set()
+            return wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(slot.event, "wait", observe_wait)
+            client = request()
+            assert waiting.wait(3)
+        return client
+
+    try:
+        leader = request()
+        assert started[0].wait(3)
+        peer = join_current()
+        leader.close()
+        old, = server._status_singleflight_slots.values()
+        if scenario == "keep_peer":
+            reopened = join_current()
+            release[0].set()
+            assert response(peer) == response(reopened) == "0"
+            assert calls == [0]
+        else:
+            peer.close()
+            reopened = request()
+            assert started[1].wait(3), "reopen blocked by abandoned readers"
+            if scenario == "late":
+                release[0].set()
+                assert old.event.wait(8)
+                another = join_current()
+            release[1].set()
+            assert response(reopened) == "1"
+            if scenario == "late":
+                assert response(another) == "1"
+            else:
+                assert not release[0].is_set()
+            assert calls == [0, 1]
+            release[0].set()
+            assert old.event.wait(8)
+    finally:
+        for gate in release:
+            gate.set()
+        for client in clients:
+            client.close()
+        for slot in list(server._status_singleflight_slots.values()):
+            slot.event.wait(8)

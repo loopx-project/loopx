@@ -351,9 +351,10 @@ class _PersistentTsHostWorker:
                 self._close_locked()
             req_id = self._next_id
             self._next_id += 1
+            # Node readline treats U+2028 and U+2029 as frame boundaries too.
             encoded = json.dumps(
                 {"id": req_id, "method": method, "params": dict(params)}, ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
+            ).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").encode("utf-8")
             if len(encoded) > MAX_TS_IPC_BYTES:
                 raise ValueError("TypeScript extension request exceeds 1000000-byte limit")
 

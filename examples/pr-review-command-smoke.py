@@ -1180,6 +1180,7 @@ def main() -> int:
         "change_proportionality": ["disproportionate", "not_yet_proven"],
         "default_off_isolation": ["not_isolated", "not_yet_proven"],
         "authority_semantics": ["misleading", "not_yet_proven"],
+        "durable_smoke_value": ["redundant_or_avoidable", "not_yet_proven"],
         "semantic_alignment": ["not_yet_proven", "violated"],
     }
     assert execution["finding_contract"]["findings_first"] is True
@@ -1208,6 +1209,18 @@ def main() -> int:
     assert merged_plan["applicability"]["negative_walkthrough_required"] is True, (
         merged_plan
     )
+    if "test_or_example" in merged_plan["applicability"]["areas"]:
+        assert merged_plan["applicability"]["mixed_test_change"] is True, merged_plan
+        assert merged_plan["applicability"]["durable_smoke_value_required"] is True, (
+            merged_plan
+        )
+        assert (
+            merged_plan["applicability"]["repeat_offender_escalation_required"]
+            is False
+        ), merged_plan
+        assert "durable_smoke_value" in merged_plan["required_evidence_ids"], (
+            merged_plan
+        )
     assert merged_plan["applicability"]["typed_state_rule_required"] is True, (
         merged_plan
     )

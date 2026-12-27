@@ -121,16 +121,6 @@ export interface CoreActionListFilter {
 
 const CORE_ACTION_KIND_SET = new Set<string>(CORE_ACTION_KINDS);
 
-const ACTIONABLE_STATUSES = new Set<string>([
-  'preview_ready',
-  'previewed',
-  'pending',
-  'awaiting_confirmation',
-  'gated',
-  'stale',
-  'failed',
-]);
-
 const SENSITIVE_KEY_RE =
   /(?:^|_)(?:token|secret|password|passwd|api_?key|authorization|auth|credential|credentials|private_?key|cookie)(?:$|_)/i;
 
@@ -208,10 +198,6 @@ export function deriveCoreActionActions(
 
 export function isCoreActionKind(value: unknown): value is CoreActionKind {
   return typeof value === 'string' && CORE_ACTION_KIND_SET.has(value);
-}
-
-export function isActionableCoreProposalStatus(status: string): boolean {
-  return ACTIONABLE_STATUSES.has(status);
 }
 
 /** Strip sensitive keys and clip oversized strings before rendering proposal parameters. */

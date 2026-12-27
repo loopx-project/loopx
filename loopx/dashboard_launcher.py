@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+from importlib import import_module
 import ipaddress
 import json
 import os
@@ -9,13 +10,33 @@ import re
 import signal
 import subprocess
 import time
+from typing import Any
 from urllib.parse import quote
 import webbrowser
 
-from .chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
-from .cli_commands.support_control_agent_runtime import ensure_agent_runtime_path
-from .hosts.kiro_cli import KIRO_CLI_BIN
-from .release_manifest import release_runtime_identity
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_CHAT_HOST": (".chat.server_defaults", "DEFAULT_CHAT_HOST"),
+    "DEFAULT_CHAT_PORT": (".chat.server_defaults", "DEFAULT_CHAT_PORT"),
+    "ensure_agent_runtime_path": (
+        ".cli_commands.support_control_agent_runtime",
+        "ensure_agent_runtime_path",
+    ),
+    "KIRO_CLI_BIN": (".hosts.kiro_cli", "KIRO_CLI_BIN"),
+    "release_runtime_identity": (".release_manifest", "release_runtime_identity"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DASHBOARD_CHAT_PATH = "/chat/"
@@ -92,7 +113,7 @@ def _probe_existing_chat(
         return "foreign"
     if goal_subagent_configuration_enabled is not None and schema != EXPECTED_CHAT_SCHEMA_VERSION:
         return "foreign"  # Readiness makes no capability/configuration claim.
-    expected_identity = release_runtime_identity(dashboard_release_root())
+    expected_identity = _resolve("release_runtime_identity")(dashboard_release_root())
     if capabilities.get("runtime_identity") != expected_identity:
         return "stale"
     if goal_subagent_configuration_enabled is not None and (
@@ -212,12 +233,12 @@ def launch_dashboard(
     runtime_root_override: Path | None = None,
     scan_roots: list[Path] | None = None,
     limit: int = 20,
-    host: str = DEFAULT_CHAT_HOST,
-    port: int = DEFAULT_CHAT_PORT,
+    host: str = "127.0.0.1",
+    port: int = 8767,
     goal_id: str | None = None,
     codex_bin: str = "codex",
     claude_bin: str = "claude",
-    kiro_cli_bin: str = KIRO_CLI_BIN,
+    kiro_cli_bin: str = "kiro-cli",
     lark_cli_bin: str | None = None,
     assets_dir: Path | None = None,
     verbose: bool = False,
@@ -225,7 +246,7 @@ def launch_dashboard(
     prefer_dev: bool = False,
     enable_goal_subagent_configuration: bool = False,
 ) -> int:
-    ensure_agent_runtime_path()
+    _resolve("ensure_agent_runtime_path")()
     release_root = dashboard_release_root()
     dev_launcher = release_root / "scripts" / "dashboard-dev.sh"
     if (prefer_dev or os.environ.get("LOOPX_DASHBOARD_DEV") == "1") and dev_launcher.is_file():

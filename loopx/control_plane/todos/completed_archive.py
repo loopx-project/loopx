@@ -5,6 +5,11 @@ from typing import Any
 from .contract import normalize_todo_task_class, parse_todo_metadata_line
 
 from ..effect_runtime import effect_runtime_result
+from .cli_constants import (
+    ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE as ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE,
+    DEFAULT_COMPLETED_TODO_ARCHIVE_HEADROOM as DEFAULT_COMPLETED_TODO_ARCHIVE_HEADROOM,
+    DEFAULT_MAX_ACTIVE_DONE_TODOS_BEFORE_ARCHIVE as DEFAULT_MAX_ACTIVE_DONE_TODOS_BEFORE_ARCHIVE,
+)
 from .active_state_editing import (
     COMPLETED_WORK_ARCHIVE_HEADING,
     TODO_SECTION_HEADINGS,
@@ -13,11 +18,6 @@ from .active_state_editing import (
     todo_blocks,
 )
 
-DEFAULT_MAX_ACTIVE_DONE_TODOS_BEFORE_ARCHIVE = 12
-DEFAULT_COMPLETED_TODO_ARCHIVE_HEADROOM = 2
-ARCHIVE_COMPLETED_DEFAULT_MAX_ACTIVE_DONE = max(
-    0, DEFAULT_MAX_ACTIVE_DONE_TODOS_BEFORE_ARCHIVE - DEFAULT_COMPLETED_TODO_ARCHIVE_HEADROOM
-)
 COMPLETED_TODO_ARCHIVE_COMMAND_TEMPLATE = (
     "loopx todo archive-completed --goal-id <goal-id> "
     "--max-active-done {max_active_done} --execute"

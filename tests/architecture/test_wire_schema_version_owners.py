@@ -6,8 +6,8 @@ payload carries -- and on the base revision each was stated more than once:
 =========================================  ====================  =========================
 decision                                   owner module          other modules that had it
 ==========================================  ====================  =========================
-``TRIGGER_DECISION_SCHEMA``                 periodic_report core  triggers, periodic_report cli, catalog_entry
-``DELIVERY_INTENT_SCHEMA``                  periodic_report bindings  lark miaoda_report, lark periodic_report_delivery, catalog_entry
+``TRIGGER_DECISION_SCHEMA``                 periodic_report contract  core, triggers, periodic_report cli, catalog_entry
+``DELIVERY_INTENT_SCHEMA``                  periodic_report contract  bindings, lark miaoda_report, lark periodic_report_delivery, catalog_entry
 ``SNAPSHOT_SCHEMA_VERSION``                 issue_fix repository_snapshot  issue_fix metrics_projection, issue_fix cli (help text)
 ``REQUEST_SCHEMA`` / ``RESPONSE_SCHEMA``    semantic_preference contract  openviking provider, catalog_entry
 =========================================  ====================  =========================
@@ -55,6 +55,7 @@ from loopx.capabilities.issue_fix.cli import register_issue_fix_commands
 from loopx.capabilities.periodic_report import bindings, triggers
 from loopx.capabilities.periodic_report import catalog_entry as periodic_catalog
 from loopx.capabilities.periodic_report import cli as periodic_cli
+from loopx.capabilities.periodic_report import contract as periodic_contract
 from loopx.capabilities.periodic_report import core as periodic_core
 from loopx.capabilities.semantic_preference import catalog_entry as sp_catalog
 from loopx.capabilities.semantic_preference import contract as sp_contract
@@ -71,20 +72,22 @@ PACKAGE_ROOT = REPO_ROOT / "loopx"
 # name -> (owner path, owner module, folded value, [(consumer path, consumer module)])
 DECISIONS: dict[str, tuple[str, ModuleType, str, list[tuple[str, ModuleType]]]] = {
     "TRIGGER_DECISION_SCHEMA": (
-        "loopx/capabilities/periodic_report/core.py",
-        periodic_core,
+        "loopx/capabilities/periodic_report/contract.py",
+        periodic_contract,
         "periodic_report_trigger_decision_v0",
         [
+            ("loopx/capabilities/periodic_report/core.py", periodic_core),
             ("loopx/capabilities/periodic_report/triggers.py", triggers),
             ("loopx/capabilities/periodic_report/cli.py", periodic_cli),
             ("loopx/capabilities/periodic_report/catalog_entry.py", periodic_catalog),
         ],
     ),
     "DELIVERY_INTENT_SCHEMA": (
-        "loopx/capabilities/periodic_report/bindings.py",
-        bindings,
+        "loopx/capabilities/periodic_report/contract.py",
+        periodic_contract,
         "periodic_report_delivery_intent_v0",
         [
+            ("loopx/capabilities/periodic_report/bindings.py", bindings),
             ("loopx/extensions/lark/miaoda_report.py", miaoda_report),
             ("loopx/extensions/lark/periodic_report_delivery.py", periodic_report_delivery),
             ("loopx/capabilities/periodic_report/catalog_entry.py", periodic_catalog),

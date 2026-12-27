@@ -46,6 +46,7 @@ import {
   leaseBlockingOwnerToBotConflict,
   matchApprovalTextReply,
   parseInputTextReply,
+  readLarkAuthStatus,
   runLarkCli,
 } from '@loopx/lark';
 import { turnOrigin, turnOutcome } from './lifecycle.js';
@@ -711,15 +712,14 @@ export class FeishuChat {
 
   private async identity(): Promise<{ cli: boolean; configured: boolean; appId: string | null; botReady: boolean; user: string; reason: string | null }> {
     try {
-      const raw = JSON.parse(await this.run(['auth', 'status']));
-      if (raw && typeof raw === 'object' && raw.ok === false) throw new Error('cli_failed');
-      const value = raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
-      const appId = typeof value.appId === 'string' && value.appId.trim() ? value.appId.trim() : null;
-      const configured = appId !== null;
+      const auth = readLarkAuthStatus(JSON.parse(await this.run(['auth', 'status'])));
+      if (auth.reason === 'cli_failed') throw new Error('cli_failed');
+      const { appId, userOpenId: user } = auth;
       this.cachedAppId = appId;
-      const botReady = configured && value.identities?.bot?.available === true && value.identities?.bot?.verified !== false;
-      const user = value.identities?.user;
-      return { cli: true, configured, appId, botReady, user: user?.available === true && typeof user.openId === 'string' ? user.openId : '', reason: !configured ? null : botReady ? null : 'bot_not_ready' };
+      // This dedicated bot needs its own App, even when a user login exists.
+      const configured = appId !== null;
+      const botReady = configured && auth.botReady;
+      return { cli: true, configured, appId, botReady, user, reason: !configured || botReady ? null : 'bot_not_ready' };
     } catch (e) {
       this.cachedAppId = null;
       const reason = e instanceof SyntaxError ? 'invalid_status' : (e as Error).message;
@@ -1380,14 +1380,19 @@ export class FeishuChat {
     return null;
   }
 
-  private handleCardAction(action: CardActionEvent): void {
-    if (this.stopped) return;
+  private canHandleCardAction(action: CardActionEvent): boolean {
+    if (this.stopped) return false;
     const settings = this.getSettings();
-    if (!settings.enabled) return;
+    if (!settings.enabled) return false;
     if (!settings.owner || action.operatorId !== settings.owner) {
       this.record(action.eventId || `${action.messageId}:${action.actionId}`, 'in', null, '', 'dropped', 'not_owner');
-      return;
+      return false;
     }
+    return true;
+  }
+
+  private handleCardAction(action: CardActionEvent): void {
+    if (!this.canHandleCardAction(action)) return;
     void this.cards
       .enqueueCardMessageAction(action.messageId, () => this.settleCardAction(action))
       .catch(() => {
@@ -1396,11 +1401,12 @@ export class FeishuChat {
   }
 
   private async settleCardAction(action: CardActionEvent): Promise<void> {
-    if (this.stopped) return;
-    const dedupKey = `${action.messageId}:${action.actionId}`;
-    if (this.cards.hasHandledAction(dedupKey)) return;
-    if (await this.cards.settleInteractiveCardAction(action)) return;
+    // Settings can change while a previous update for this message is in flight.
+    const canSettle = () => this.canHandleCardAction(action);
+    if (await this.cards.settleInteractiveCardAction(action, canSettle)) return;
+    if (!canSettle()) return;
 
+    const dedupKey = `${action.messageId}:${action.actionId}`;
     const value = action.actionValue;
     const kind = typeof value.a === 'string' ? value.a : '';
 

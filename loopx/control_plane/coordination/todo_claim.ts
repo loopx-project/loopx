@@ -36,6 +36,7 @@ import {
   normalizeIdempotencyKey,
   normalizeTtl,
 } from "../work_items/task_lease_acquire.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
 export const COORDINATION_TODO_CLAIM_RESULT_SCHEMA =
   "loopx_coordination_todo_claim_result_v0";
@@ -81,6 +82,27 @@ export interface CoordinationTodoClaimInput {
   readonly required_handoff_mode?: ExecutionHandoffMode;
   readonly dry_run: boolean;
   readonly now: Date;
+}
+
+export function todoClaimRequestIdentity(input: CoordinationTodoClaimInput) {
+  const leaseRequest = input.lease_request ?? null;
+  // Intent identity excludes observation time and current authorization facts.
+  // A receipt proves historical acceptance, never a renewed/current lease.
+  return {
+    goal_id: input.goal_id,
+    todo_id: input.todo_id,
+    claimed_by: input.claimed_by,
+    actor_agent_id: input.actor_agent_id,
+    expected_role: input.expected_role,
+    ...(input.expected_provider_revision === undefined ? {} :
+      {expected_provider_revision: input.expected_provider_revision}),
+    ...(input.transfer_grant === undefined ? {} : {transfer_grant: input.transfer_grant}),
+    dry_run: input.dry_run,
+    ...(leaseRequest === null ? {} : {lease_request: leaseRequest}),
+    ...(input.manage_execution ? {manage_execution: true} : {}),
+    ...(input.ttl_seconds === undefined ? {} : {ttl_seconds: input.ttl_seconds}),
+    ...(input.replan_obligation_id === undefined ? {} : {replan_obligation_id: input.replan_obligation_id}),
+  };
 }
 
 export interface CoordinationTodoClaimLeaseRequest {
@@ -367,8 +389,8 @@ function activeLeaseForOwner(
     return false;
   }
   if (leaseOwner !== owner) return false;
-  const expiresAt = new Date(lease.expires_at);
-  return !Number.isNaN(expiresAt.valueOf()) && expiresAt.valueOf() > now.valueOf();
+  const expiresAt = parseIsoTimestamp(lease.expires_at);
+  return expiresAt !== null && expiresAt.valueOf() > now.valueOf();
 }
 
 /**
@@ -452,23 +474,7 @@ async function executeClaimAttempt(
   }
   const leaseRequest = input.lease_request ?? null;
 
-  // Intent identity excludes observation time and current authorization facts.
-  // A receipt proves historical acceptance, never a renewed/current lease.
-  const requestIdentity = {
-    goal_id: input.goal_id,
-    todo_id: input.todo_id,
-    claimed_by: input.claimed_by,
-    actor_agent_id: input.actor_agent_id,
-    expected_role: input.expected_role,
-    ...(input.expected_provider_revision === undefined ? {} :
-      {expected_provider_revision: input.expected_provider_revision}),
-    ...(input.transfer_grant === undefined ? {} : {transfer_grant: input.transfer_grant}),
-    dry_run: input.dry_run,
-    ...(leaseRequest === null ? {} : {lease_request: leaseRequest}),
-    ...(input.manage_execution ? {manage_execution: true} : {}),
-    ...(input.ttl_seconds === undefined ? {} : {ttl_seconds: input.ttl_seconds}),
-    ...(input.replan_obligation_id === undefined ? {} : {replan_obligation_id: input.replan_obligation_id}),
-  };
+  const requestIdentity = todoClaimRequestIdentity(input);
   const requestSha = canonicalAuthoritySha256(requestIdentity);
   const receipt = new CoordinationCommandReceipt({result_schema: COORDINATION_TODO_CLAIM_RESULT_SCHEMA,
     identity: {schema_version: COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA,

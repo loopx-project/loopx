@@ -8,10 +8,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 
 from loopx.contract import check_contract
-from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from loopx.control_plane.coordination.coordination_state_contract import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
@@ -21,12 +20,7 @@ from loopx.control_plane.coordination.local_authority_shadow_projection import c
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.status import active_state_todo_fields
 
-
-@pytest.fixture(autouse=True)
-def isolated_runtime(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
-    yield
-    restart_effect_runtime()
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

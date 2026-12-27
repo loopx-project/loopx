@@ -161,7 +161,14 @@ export interface MetricRatchetState extends JsonObject {
   historical_best_basis_digest?: string | null;
 }
 
+/** Numeric parents are derived locally. External reducers own their matched observations. */
+export type MetricComposition =
+  | { kind: "sum"; metric_ids: string[] }
+  | { kind: "weighted_mean"; metric_ids: string[]; weights: number[] }
+  | { kind: "external"; metric_ids: string[]; rule: string };
+
 export interface SupersededMetricRevision extends JsonObject {
+  composition?: MetricComposition;
   revision: number;
   title: string;
   metric: string;
@@ -173,6 +180,7 @@ export interface SupersededMetricRevision extends JsonObject {
 }
 
 export interface MetricNode extends JsonObject {
+  composition?: MetricComposition;
   id: string;
   kind: "metric";
   title: string;
@@ -651,6 +659,49 @@ function normalizeBudgetEnvelope(rawValue: unknown): AcceptanceTreeBudgetEnvelop
   };
 }
 
+function compositionFields(value: unknown): { composition?: MetricComposition } {
+  if (value == null) return {};
+  const raw = treeObject(value, "metric composition");
+  const { kind, metric_ids: ids, weights } = raw;
+  treeRequire(Array.isArray(ids) && ids.length >= 2 && ids.length < 16,
+    "composition requires 2..15 metric ids");
+  const metric_ids = ids.map((id) => nodeId(id, "component metric_id"));
+  treeRequire(new Set(metric_ids).size === ids.length, "duplicate composition component");
+  const keys = Object.keys(raw);
+  if (kind === "sum" && keys.length === 2) return { composition: { kind, metric_ids } };
+  if (kind === "external" && keys.length === 3) {
+    return { composition: { kind, metric_ids, rule: boundedText(raw.rule, "composition rule") } };
+  }
+  treeRequire(kind === "weighted_mean" && keys.length === 3 && Array.isArray(weights) &&
+    weights.length === ids.length && weights.every((w) => typeof w === "number" && Number.isFinite(w) && w > 0) &&
+    Number.isFinite(weights.reduce((a, b) => a + b, 0)), "invalid metric composition or weights");
+  return { composition: { kind, metric_ids, weights } };
+}
+
+/** Validate the graph on bootstrap, durable readback and evolution. */
+function componentOrder(metrics: readonly MetricNode[]): Map<string, number> {
+  const order = new Map<string, number>();
+  const visiting = new Set<string>();
+  function visit(parent: MetricNode): void {
+    if (order.has(parent.id)) return;
+    treeRequire(!visiting.has(parent.id), "cyclic metric composition");
+    visiting.add(parent.id);
+    for (const id of parent.composition?.metric_ids ?? []) {
+      const child = metrics.find((m) => m.id === id);
+      treeRequire(child !== undefined, "unknown component metric");
+      if (parent.composition?.kind !== "external") {
+        treeRequire(child.unit === parent.unit && child.higher_is_better === parent.higher_is_better,
+          "arithmetic composition requires matching units and directions");
+      }
+      visit(child);
+    }
+    visiting.delete(parent.id);
+    order.set(parent.id, order.size);
+  }
+  metrics.forEach(visit);
+  return order;
+}
+
 function normalizeSupersededRevision(rawValue: unknown): SupersededMetricRevision {
   const raw = treeObject(rawValue, "SupersededMetricRevision");
   const revision = raw.revision;
@@ -683,6 +734,7 @@ function normalizeSupersededRevision(rawValue: unknown): SupersededMetricRevisio
     metric,
     unit,
     higher_is_better: raw.higher_is_better,
+    ...compositionFields(raw.composition),
     ...(theoreticalBound !== null ? { theoretical_bound: theoreticalBound } : {}),
     ratchet: normalizeRatchet(raw.ratchet),
     history: historyRaw
@@ -793,6 +845,7 @@ export function normalizeMetricNode(
     metric,
     unit,
     higher_is_better: raw.higher_is_better,
+    ...compositionFields(raw.composition),
     ...(theoreticalBound !== null ? { theoretical_bound: theoreticalBound } : {}),
     primary: raw.primary !== false,
     prerequisite_gate_ids: prereqSet,
@@ -915,6 +968,7 @@ function acceptanceBasisDigest(fields: {
       unit: m.unit,
       higher_is_better: m.higher_is_better,
       primary: m.primary,
+      ...(m.composition ? { composition: m.composition } : {}),
       prerequisite_gate_ids: m.prerequisite_gate_ids,
       sealed_holdout_ref: m.sealed_holdout_ref,
       ...(m.added_by !== undefined && m.added_by !== "cold_start"
@@ -964,6 +1018,7 @@ function treeContentDigest(fields: {
         ? { theoretical_bound: m.theoretical_bound }
         : {}),
       primary: m.primary,
+      ...(m.composition ? { composition: m.composition } : {}),
       prerequisite_gate_ids: m.prerequisite_gate_ids,
       runner_strategy: m.runner_strategy,
       sealed_holdout_ref: m.sealed_holdout_ref,
@@ -1003,6 +1058,7 @@ function buildAcceptanceTreeState(params: {
     "AcceptanceTree contains duplicate MetricNode ids",
   );
   treeRequire(sortedMetrics.length <= 16, "AcceptanceTree supports at most 16 MetricNodes");
+  componentOrder(sortedMetrics);
   const primaryCount = sortedMetrics.filter((m) => m.primary).length;
   treeRequire(
     sortedMetrics.length === 0 || primaryCount === 1,
@@ -1571,6 +1627,7 @@ export function evolveAcceptanceTree(
         preservedOrigin,
       );
       const definitionChanged =
+        JSON.stringify(probeMerged.composition) !== JSON.stringify(existing.composition) ||
         probeMerged.metric !== existing.metric ||
         probeMerged.unit !== existing.unit ||
         probeMerged.higher_is_better !== existing.higher_is_better;
@@ -1586,6 +1643,7 @@ export function evolveAcceptanceTree(
                 revision: current.revision,
                 title: existing.title,
                 metric: existing.metric,
+                ...(existing.composition ? { composition: existing.composition } : {}),
                 unit: existing.unit,
                 higher_is_better: existing.higher_is_better,
                 ...(existing.theoretical_bound !== undefined &&
@@ -1876,9 +1934,45 @@ export interface GateEvaluationInput {
   readonly counterexample_ref?: string | null;
 }
 
+function gateResultPassed(gate: GateNode, passed: boolean, value: unknown): boolean {
+  if (gate.threshold === null || value == null) return passed;
+  treeRequire(typeof value === "number" && Number.isFinite(value),
+    "GateEvaluationInput observed_value must be finite");
+  return passed && evaluateGateThresholdValue(gate.threshold, value);
+}
+
+/** Suppress only redundant automatic diagnostics. A fresh gate failure is
+ * required even if the previous tree already recommended repair. Pack verdicts
+ * arrive after local execution and can supersede a local result. */
+export function repeatedBlockedMetrics(
+  tree: AcceptanceTreeState, candidate: string, results: readonly (GateEvaluationInput & {candidate_ref: string})[],
+): Set<string> {
+  const blocked = new Set<string>();
+  if (tree.milestone_status !== "blocked_m1_prerequisite") return blocked;
+  const basis = acceptanceBasisDigest(tree);
+  const repeated = new Set<string>();
+  for (const gate of tree.gates) {
+    if (gate.external_pack_id || gate.verdict !== "failed" || gate.observed_basis_digest !== basis) continue;
+    const result = results.find(row => row.gate_id === gate.id && row.candidate_ref === candidate);
+    if (result && !gateResultPassed(gate, result.passed, result.observed_value) &&
+        (result.counterexample_ref ?? `counterexample:${gate.id}`) === gate.counterexample_ref) {
+      repeated.add(gate.id);
+    }
+  }
+  for (const metric of tree.metrics) {
+    const last = metric.history.at(-1);
+    if (last?.status === "diagnostic_only" && last.candidate_ref === candidate && last.basis_digest === basis &&
+        last.failing_gate_ids.some(id => repeated.has(id) && metric.prerequisite_gate_ids.includes(id))) {
+      blocked.add(metric.id);
+    }
+  }
+  return blocked;
+}
+
 export interface MetricEvaluationInput {
   readonly metric_id: string;
-  readonly value: number;
+  /** Omit for a derived arithmetic parent. */
+  readonly value?: number;
   readonly candidate_ref: string;
   readonly turn_index?: number;
   readonly relative_variance?: number | null;
@@ -2183,7 +2277,12 @@ export function evaluateAcceptanceTree(
     typeof input.candidate_ref === "string" && input.candidate_ref.trim()
       ? boundedText(input.candidate_ref, "candidate_ref", 160)
       : null;
-  const metricReadings = Array.isArray(input.metric_readings) ? input.metric_readings : [];
+  const metricReadings = Array.isArray(input.metric_readings) ? [...input.metric_readings] : [];
+  const hasComposition = current.metrics.some((m) => m.composition);
+  if (hasComposition) {
+    const order = componentOrder(current.metrics);
+    metricReadings.sort((a, b) => (order.get(a?.metric_id) ?? 0) - (order.get(b?.metric_id) ?? 0));
+  }
   const metricBatchCandidateRefs = new Set<string>();
   for (const rawReading of metricReadings) {
     const mr = treeObject(rawReading, "MetricEvaluationInput");
@@ -2238,15 +2337,7 @@ export function evaluateAcceptanceTree(
     treeRequire(gate !== undefined, "gate_results references an unknown GateNode id");
     treeRequire(typeof gr.passed === "boolean", "GateEvaluationInput passed must be boolean");
 
-    let thresholdPassed = true;
-    if (gate.threshold !== null && gr.observed_value !== undefined && gr.observed_value !== null) {
-      treeRequire(
-        typeof gr.observed_value === "number" && Number.isFinite(gr.observed_value),
-        "GateEvaluationInput observed_value must be finite",
-      );
-      thresholdPassed = evaluateGateThresholdValue(gate.threshold, gr.observed_value);
-    }
-    const effectivePassed = gr.passed && thresholdPassed;
+    const effectivePassed = gateResultPassed(gate, gr.passed, gr.observed_value);
     const priorSameBasisCounterexample =
       (gate.observed_basis_digest ?? gate.verified_basis_digest) === basisDigest
         ? gate.counterexample_ref
@@ -2332,17 +2423,32 @@ export function evaluateAcceptanceTree(
 
   const nextGates = [...gateMap.values()];
   const metricMap = new Map<string, MetricNode>(current.metrics.map((m) => [m.id, m]));
+  // Only this batch can supply components. Historical bests may belong to different candidates.
+  const batch = new Map<string, MetricTrajectoryPoint[]>();
+  const sampleKey = (id: string, ref: string, turn: unknown) => JSON.stringify([id, ref, turn ?? null]);
 
   for (const rawReading of metricReadings) {
     const mr = treeObject(rawReading, "MetricEvaluationInput");
     const mid = nodeId(mr.metric_id, "metric_id");
     const metric = metricMap.get(mid);
     treeRequire(metric !== undefined, "metric_readings references an unknown MetricNode id");
+    const candidateRef = boundedText(mr.candidate_ref, "candidate_ref", 160);
+    const formula = metric.composition;
+    const components = formula?.metric_ids.map((id) => {
+      const points = batch.get(sampleKey(id, candidateRef, mr.turn_index));
+      treeRequire(points?.length === 1, "expected one matching component per candidate and turn");
+      return points[0]!;
+    }) ?? [];
+    if (formula && formula.kind !== "external") {
+      treeRequire(mr.value === undefined, "omit value for arithmetic parent");
+      const weights = formula.kind === "weighted_mean" ? formula.weights : null;
+      const divisor = weights?.reduce((sum, w) => sum + w, 0) ?? 1;
+      mr.value = components.reduce((sum, p, i) => sum + p.value * ((weights?.[i] ?? 1) / divisor), 0);
+    }
     treeRequire(
       typeof mr.value === "number" && Number.isFinite(mr.value),
       "Metric reading value must be a finite number",
     );
-    const candidateRef = boundedText(mr.candidate_ref, "candidate_ref", 160);
     const turnIndex =
       mr.turn_index === undefined || mr.turn_index === null
         ? metric.history.length
@@ -2410,7 +2516,11 @@ export function evaluateAcceptanceTree(
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
 
-    if (failingGateIds.length > 0 || requiresPairedEvidence) {
+    for (const child of components) {
+      for (const id of child.failing_gate_ids) if (!failingGateIds.includes(id)) failingGateIds.push(id);
+    }
+    if (failingGateIds.length > 0 || requiresPairedEvidence ||
+        components.some((p) => p.status === "diagnostic_only")) {
       // M1 enforced or single-shot reading lacks required paired_abba cancellation -> diagnostic_only
       pointStatus = "diagnostic_only";
     } else {
@@ -2563,6 +2673,13 @@ export function evaluateAcceptanceTree(
       ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
     };
 
+    if (hasComposition) {
+      const key = sampleKey(mid, candidateRef, mr.turn_index);
+      const samples = batch.get(key) ?? [];
+      treeRequire(!formula || !samples.length, "duplicate parent reading for candidate and turn");
+      samples.push(point);
+      batch.set(key, samples);
+    }
     const basisReanchored =
       pointStatus === "promoted" &&
       metric.ratchet.best_basis_digest !== undefined &&

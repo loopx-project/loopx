@@ -13,17 +13,18 @@ import pytest
 
 import test_chat_ordinary_project as ordinary_fixtures
 from test_collaboration_goal_instance import _create_source_registry, _brief, INSTANCE_A
-from canonical_authority_fixture import isolate_sqlite_runtime, initialize_canonical_source_fixture
+from canonical_authority_fixture import initialize_canonical_source_fixture
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings, OriginalConversationRequests
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 from loopx.control_plane.collaboration.peers import request as peer_request, read_inbox, consume_return
 
 ordinary = ordinary_fixtures.ordinary
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(params=["file", "sqlite"])
-def project_peer(ordinary, tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def project_peer(ordinary, tmp_path, request):
     store, runtime, contexts, http, capture, fake, workspace = ordinary
     source = tmp_path / "registered-source"
     registry = _create_source_registry(source)

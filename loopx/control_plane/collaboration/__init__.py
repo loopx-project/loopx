@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
-
 
 def conversation_trigger(mode: str | None = None, **evidence: bool) -> dict[str, Any]:
+    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+
     try:
         return cast(dict[str, Any], effect_runtime_result("collaboration.conversation.trigger", {
             "mode": mode, **evidence,
@@ -49,6 +49,8 @@ def conversation_bot_loop_guard(
         payload["hop_window_seconds"] = hop_window_seconds
     if cooldown_seconds is not None:
         payload["cooldown_seconds"] = cooldown_seconds
+    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+
     try:
         return cast(
             dict[str, Any],
@@ -60,6 +62,8 @@ def conversation_bot_loop_guard(
 
 def conversation_scope(session: dict[str, Any], *, origin: str | None = None) -> dict[str, Any]:
     # Core distinguishes an absent legacy Goal field from an explicit project null.
+    from ..effect_runtime import effect_runtime_result
+
     return cast(dict[str, Any], effect_runtime_result("collaboration.conversation.scope", {
         **{key: session[key] for key in (
             "channel_id", "goal_id", "project_context", "steward_context", "managed_agent_id", "session_mode",
@@ -69,6 +73,8 @@ def conversation_scope(session: dict[str, Any], *, origin: str | None = None) ->
 
 
 def conversation_reply_context(route: dict[str, Any]) -> dict[str, Any]:
+    from ..effect_runtime import effect_runtime_result
+
     return cast(
         dict[str, Any],
         effect_runtime_result(

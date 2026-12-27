@@ -41,7 +41,7 @@ from loopx.capabilities.explore.worker_branch_plan import (  # noqa: E402
 )
 from loopx.extensions.lark.presentation import explore_results  # noqa: E402
 from loopx.extensions.lark.presentation import explore_visual_readback  # noqa: E402
-from loopx.extensions.lark.presentation import explore_visual_styles  # noqa: E402
+from loopx.extensions.lark.ts_bridge import summarize_explore_visual_sync  # noqa: E402
 
 # Both exploration planners are deny-by-default behind the per-goal
 # goal_boundary.orchestration.explore_harness gate; every library-level plan
@@ -618,7 +618,7 @@ def check_visual_marker_readback_retry_contract() -> None:
         "batch_host_wait_exhausted"
     )
 
-    summary = explore_visual_styles.summarize_explore_visual_sync(
+    summary = summarize_explore_visual_sync(
         views={"canonical": {"ok": False, "retryable": True}},
         configured_roles=["canonical"],
         recommended_roles=["canonical"],

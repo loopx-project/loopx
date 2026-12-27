@@ -284,6 +284,14 @@ def test_real_request_reservation_goal_commit_and_terminal_linkage(source_goal, 
     assert {p.relative_to(_root(f["runtime"])): p.read_bytes() for p in _root(f["runtime"]).rglob("*.json")} == saved
     assert goal_call(f, tmp_path, capsys, "inspect", agent=None)[1]["provider_revision"] == goal["provider_revision"]
     assert _control(f, rid, "inspect")["view"]["terminal_effects"][0]["terminal"] == applied["effect"]
+    code, page = _inbox(f, capsys, "read", "--attention-only")
+    assert code == 0
+    item, = page["items"]
+    assert item["request_id"] == rid and item["request_revision"] == 1
+    advice = item["receiver_followthrough"]
+    assert applied["effect"]["todo_id"] in advice["work_link_guidance"]
+    assert advice["linked_todos"] == [] and advice["answer_owed"]
+    assert not (_root(f["runtime"]) / "links" / f"{rid}.json").exists()
 
 
 def _recover(f, rid, *, execute=True):

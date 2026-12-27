@@ -52,7 +52,7 @@ function destination(entry: DispatchedAgentEntry, props: GoalDispatchProps) {
     case 'thread': return onOpenThread && (() => onOpenThread(target.threadId));
     case 'host_subagent':
       if (target.conversationId) return onOpenSubagent && (() => onOpenSubagent(entry));
-      return onOpenThread && (() => onOpenThread(target.threadId));
+      return target.source === 'managed_session' ? undefined : onOpenThread && (() => onOpenThread(target.threadId));
     case 'steward': return props.onOpenSteward;
     case 'overview': return props.onOpenExternalRuns ?? props.onOpenConversation;
     case 'task': return props.onOpenTaskSession && target.sessionId ? () => props.onOpenTaskSession!({

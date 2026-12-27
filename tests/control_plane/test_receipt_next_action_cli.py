@@ -9,7 +9,6 @@ import pytest
 import test_quota_settlement_cli as fixture
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     read_fixture_todos,
     without_resume_observation_time as stable,
 )
@@ -21,11 +20,7 @@ from loopx.control_plane.quota.settlement import read_heartbeat_settlement
 from loopx.control_plane.todos.contract import TODO_DECISION_SCOPE_OUTCOME_SCHEMA_VERSION
 from loopx.control_plane.todos.provider_projection import project_current_canonical_todos
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="receipt-next-action-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

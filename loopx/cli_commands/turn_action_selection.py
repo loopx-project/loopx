@@ -20,7 +20,7 @@ from ..control_plane.turn_driver.lane_fence import agent_lane_lock
 from ..control_plane.work_items.action_selection_contract import parse_todo_choice
 from ..turn_identity import mint_turn_instance_id, normalize_turn_instance_id
 from .turn_cadence import choice_start_id, managed_cadence_start
-from .turn_decision import FreshTurnDecisionOwner, TurnChoiceRequired
+from .turn_decision import FreshTurnDecisionOwner, TurnChoiceRequired, resolve_turn_read
 
 
 @dataclass(frozen=True)
@@ -72,9 +72,8 @@ def resolve_fresh_turn(
 ) -> tuple[FreshTurnDecisionOwner, dict[str, Any]]:
     """Every entry reads the same Quota guard. Only an executing host may answer it."""
     selectable = args.host in {"codex-cli", "oar"} or native_selector is not None
-    owner = read_owner()
     try:
-        resolved = owner.resolve()
+        owner, resolved = resolve_turn_read(read_owner)
         # A portfolio may collapse to a single executable task before observation.
         if (native_selector and resolved.get("effective_action") == EffectiveAction.NORMAL_RUN.value
                 and not native_selector.allows(resolved)):
@@ -169,11 +168,23 @@ def resolve_fresh_turn(
                     raise TimeoutError("Turn deadline expired during agent selection")
             # The agent proposes an ID. Only a new Quota read can authorize it.
             args.todo_id = choice.todo_id
-            owner = read_owner()
-            selected = owner.resolve()
+            owner, selected = resolve_turn_read(read_owner)
             if (selected.get("selected_todo") or {}).get("todo_id") != args.todo_id:
                 raise ValueError("The agent's choice no longer matches the current Turn")
-            if native_selector and not native_selector.allows(selected):
+            selector_decision = selected
+            if choice.reserved:
+                pre_cadence = decision.get("automation_cadence_readback")
+                sel_cadence = selected.get("automation_cadence_readback")
+                if (isinstance(pre_cadence, Mapping)
+                        and (pre_cadence.get("eligibility") or {}).get("eligible_now") is True
+                        and isinstance(sel_cadence, Mapping)
+                        and (sel_cadence.get("eligibility") or {}).get("reason") == "minimum_interval_wait"
+                        and (sel_cadence.get("eligibility") or {}).get("eligible_now") is False):
+                    # This invocation's own reserve() call wrote the pending reservation
+                    # before selection; preserve pre-reservation cadence eligibility for the
+                    # read-only selector check without mutating the returned Quota decision.
+                    selector_decision = {**selected, "automation_cadence_readback": pre_cadence}
+            if native_selector and not native_selector.allows(selector_decision):
                 choice.todo_id = None
                 raise TurnChoiceRequired(decision, args.turn_instance_id, automatic=bool(native_selector.automatic_ids))
             # Retain a new agent thread before the claim can commit without
@@ -223,7 +234,7 @@ def _selection_admission(
         if registry != registry_path:
             raise ValueError("Choice requires the original registry")
         try:
-            read_owner().resolve()
+            resolve_turn_read(read_owner)
         except TurnChoiceRequired as now:
             if (now.decision.get("ok") is True and now.decision.get("should_run") is True
                     and now.decision.get("action_portfolio") == decision.get("action_portfolio")

@@ -8,25 +8,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sys
 
-from ...history import load_registry
-from ...paths import resolve_runtime_root, select_default_runtime_root
-from .git_hook import (
-    EnforcementLevel,
-    git_hook_provider_status,
-    hook_runtime_contract,
-    install_git_hook_provider,
-    run_git_hook_provider,
-    uninstall_git_hook_provider,
-    verify_git_hook_provider,
-)
-from .ledger import (
-    list_pending_changes,
-    reconcile_pending_changes,
-    record_pending_change,
-    resolve_pending_change,
-    verify_pending_change,
-)
-from .policy import build_policy
 from .repository import (
     RepositoryChangeWindowError,
     expand_user_path,
@@ -65,6 +46,8 @@ def register_repository_change_window_commands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
+    from .git_hook import EnforcementLevel
+
     parser = subparsers.add_parser(
         "change-window",
         help="Gate repository changes and retain global references to blocked unmerged work.",
@@ -263,6 +246,9 @@ def _runtime_root(
     *,
     raw_registry_arg: str | Path | None = None,
 ) -> Path:
+    from ...history import load_registry
+    from ...paths import resolve_runtime_root, select_default_runtime_root
+
     expanded_override = (
         expand_user_path(runtime_root_arg, field="--runtime-root")
         if runtime_root_arg is not None
@@ -356,6 +342,23 @@ def handle_repository_change_window_command(
 ) -> int | None:
     if args.command != "change-window":
         return None
+    from .git_hook import (
+        git_hook_provider_status,
+        hook_runtime_contract,
+        install_git_hook_provider,
+        run_git_hook_provider,
+        uninstall_git_hook_provider,
+        verify_git_hook_provider,
+    )
+    from .ledger import (
+        list_pending_changes,
+        reconcile_pending_changes,
+        record_pending_change,
+        resolve_pending_change,
+        verify_pending_change,
+    )
+    from .policy import build_policy
+
     try:
         raw_registry_arg = getattr(args, "registry", None)
         runtime_root = _runtime_root(

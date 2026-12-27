@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ..command_invocation import cli_option_args, loopx_cli_argv
-from ..control_plane.todos.contract import TODO_CONTINUATION_POLICY_VALUES
+from ..control_plane.todos.cli_constants import TODO_CONTINUATION_POLICY_VALUES
 
 TODO_OPTION_FIELDS = (
     ("--role", "role"),

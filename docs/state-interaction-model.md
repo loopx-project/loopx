@@ -296,8 +296,7 @@ flowchart TB
   A -->|"artifact / validation / blocker"| GH
   C -->|"await evidence"| E["External evidence / CI / benchmark"]
   E --> GH
-  C -->|"scope mismatch"| B["Boundary repair"]
-  B --> GH
+  C -->|"conflicting lease"| GH
 ```
 
 This diagram is the compact contract behind the dashboard and heartbeat
@@ -310,8 +309,8 @@ surfaces:
   concrete question or todo, not a vague owner wait;
 - if it resolves to `await evidence`, the agent may perform bounded read-only
   polling but must not invent delivery work;
-- if it resolves to `scope mismatch`, old approval or reward is only an audit
-  anchor until a fresh boundary projection grants the required write scope.
+- if it encounters a conflicting lease, it must respect the active owner and
+  look for independent work.
 
 ### Interaction Modes
 
@@ -439,27 +438,13 @@ state, quota, policy, repo/run status, and newer evidence. The model then
 interprets whether the old decision still applies, asks the user if the answer
 is ambiguous, and records the resulting transition as a new event.
 
-For write authority, the checkpoint must become a boundary projection before
-execution. `coordination.checkpointed_boundary_authority[]` is the compact
-machine shape for this projection: fresh approved entries with public-safe
-provenance, `recorded_at`, and `write_scope` compile into
-`goal_boundary.write_scope`. Prose in a handoff, chat memory, or an old
-approval run can motivate the agent to repair the projection, but it does not
-grant write authority by itself. If a selected todo declares
-`required_write_scopes` and the compiled boundary does not cover them,
-`quota should-run` must route to `boundary_projection_repair` or a concrete
-user/controller gate instead of letting the agent perform the protected write.
-
-Write-scope patterns denote sets of possible paths, including future files.
-Every path denoted by a Todo's required scope must be covered by the union of
-active grants; matching the pattern's spelling as if it were a filename does
-not establish coverage. Goal authorization retains case-sensitive `fnmatch`
-semantics, including wildcards that can match `/`, independently of lease
-conflict comparison. Coverage search is bounded and fails closed when it cannot
-prove inclusion; narrow complex declarations to concrete scopes in that case.
-Inactive grants may explain missing-scope repair hints but do not authorize the
-write. Evaluate them only after active coverage fails; optional hint failures
-must not suppress that repair or interrupt an already authorized task.
+Fresh entries from `coordination.checkpointed_boundary_authority[]` contribute
+their paths to `goal_boundary.write_scope`. Keep provenance and expiry for
+coordination. A Todo can declare `required_write_scopes` to help peers plan
+assignments and detect conflicting leases. These paths may differ from the
+Goal's paths. That difference alone never schedules a repair or selects a
+sandbox. The current Loop permission and host policy determine execution
+access. A writable turn still needs the admitted task and its active lease.
 
 ```mermaid
 flowchart TB

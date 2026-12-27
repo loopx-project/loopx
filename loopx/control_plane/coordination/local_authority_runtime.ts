@@ -1627,8 +1627,10 @@ export async function continueLocalTodo(
     return await withCanonicalWriter(root, goalId, false, async () => {
       const store = await openRuntimeStore(root, goalId, dependencies);
       evidence.source_authority = sourceAuthorityFor(store);
-      return {...await executeTodoContinuation(store, input), ...evidence};
-    }, {businessWrite: "todo_update"});
+      return {...await executeTodoContinuation(store, input,
+        input.action === "transfer" || input.review_outputs === true || input.idle === true
+          ? claimWorkspaceObserver(input.workspace) : undefined), ...evidence};
+    }, {businessWrite: input.action === "transfer" ? "task_lease_transfer" : "todo_update"});
   } catch (error) {
     return {ok: false, status: "failed",
       reason_code: error instanceof ShadowManagementError ? error.reason_code : "invalid_continuation_request",

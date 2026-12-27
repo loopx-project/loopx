@@ -20,6 +20,117 @@ export interface HomeTarget {
   acceptance?: { gateId: string } | { ownerId: string } | { gap: Gap };
 }
 
+export interface GoalPulseTurn {
+  id: string;
+  turnNumber: number;
+  source: string;
+  status: string;
+  title: string;
+  evidenceSummary?: string | null;
+  startedAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface GoalPulseSnapshot {
+  legacy?: boolean;
+  turns: readonly GoalPulseTurn[];
+  budget: {
+    autoTurnCount?: number;
+    budgetRatio?: number | null;
+    tokensUsed?: number | null;
+    tokenBudget?: number | null;
+  };
+  coverage?: {
+    truncated?: boolean;
+    turnsReturned?: number;
+    bounded?: boolean;
+  } | null;
+}
+
+function pulseTimestamp(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * The one-line long-horizon reading: observed automatic turns, the next Core monitor due time,
+ * and the newest actual progress. No scheduler is inferred when the detail read is absent.
+ */
+export function goalPulse(
+  detail: Pick<LoopxGoalDetail, 'monitors'> & Partial<Pick<LoopxGoalDetail, 'agentTodos'>> | null | undefined,
+  snapshot: GoalPulseSnapshot | null | undefined,
+  latestProgress?: string | null,
+  now = Date.now(),
+  latestProgressAt?: string | null,
+) {
+  const valid = !!snapshot && !snapshot.legacy;
+  const autoTurns = valid ? snapshot.turns.filter(turn => turn.source === 'auto_turn') : [];
+  const windowAutoCount = autoTurns.length;
+  const budgetCount = valid ? snapshot.budget.autoTurnCount : undefined;
+  const budgetAutoCount = typeof budgetCount === 'number' && Number.isSafeInteger(budgetCount) && budgetCount >= 0
+    ? budgetCount : null;
+  // The budget summary is computed before the 40-row presentation window. Keep it as a lower bound
+  // whenever coverage is incomplete; the rows alone cannot prove an empty or exact total.
+  const autoCount = Math.max(windowAutoCount, budgetAutoCount ?? 0);
+  const autoTruncated = valid && snapshot.coverage?.truncated === true;
+  const autoCountExact = valid && snapshot.coverage?.truncated === false;
+  const autoIdle = valid && autoCount === 0 && !autoTruncated
+    && (autoCountExact || budgetAutoCount === 0);
+  const latestAuto = autoTurns.at(-1) ?? null;
+  const monitors = detail?.monitors ?? [];
+  let dueCount = 0;
+  let nextMonitor: LoopxGoalDetail['monitors'][number] | null = null;
+  let nextAt = Number.POSITIVE_INFINITY;
+  for (const monitor of monitors) {
+    if (!monitor.nextDueAt) continue;
+    const at = Date.parse(monitor.nextDueAt);
+    if (!Number.isFinite(at)) continue;
+    if (at <= now) dueCount += 1;
+    if (at < nextAt) { nextAt = at; nextMonitor = monitor; }
+  }
+  const progress = latestProgress?.trim() || null;
+  const autoRecent = latestAuto?.evidenceSummary?.trim() || latestAuto?.title?.trim() || null;
+  const autoAt = pulseTimestamp(latestAuto?.updatedAt) ?? pulseTimestamp(latestAuto?.startedAt);
+  const progressAt = pulseTimestamp(latestProgressAt);
+  let recent = autoRecent || progress;
+  let secondaryRecent: string | null = null;
+  if (progress && autoRecent && progress !== autoRecent) {
+    if (autoAt != null && progressAt != null) {
+      recent = autoAt > progressAt ? autoRecent : progress;
+    } else {
+      // Without two trustworthy timestamps, never let an old auto turn silently replace Core's latest-progress note.
+      recent = progress;
+      secondaryRecent = autoRecent;
+    }
+  }
+  return {
+    turnRead: valid,
+    autoCount,
+    windowAutoCount,
+    budgetAutoCount,
+    autoTruncated,
+    autoCountExact,
+    autoIdle,
+    autoRunning: autoTurns.some(turn => turn.status === 'running'),
+    autoQueued: autoTurns.some(turn => turn.status === 'queued'),
+    latestAuto,
+    last: valid ? snapshot.turns.at(-1) ?? null : null,
+    budgetRatio: valid ? snapshot.budget.budgetRatio ?? null : null,
+    tokensUsed: valid ? snapshot.budget.tokensUsed ?? null : null,
+    tokenBudget: valid ? snapshot.budget.tokenBudget ?? null : null,
+    monitorCount: monitors.length,
+    // A truncated Todo listing cannot prove that there are no other monitors or that this is the first due one.
+    monitorsComplete: detail?.agentTodos?.complete ?? false,
+    dueCount,
+    nextMonitor,
+    recent,
+    latestProgress: progress,
+    autoRecent,
+    secondaryRecent,
+  };
+}
+
 export interface Direction extends HomeTarget {
   id: string;
   title: string;
@@ -140,7 +251,7 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
       'draft', taskLabel, item.title);
   }
   if (!delivery) {
-    const check = data?.deliveryChecks?.find(row => row.source === 'core' && row.group !== 'other' && row.group !== 'completed');
+    const check = data?.deliveryChecks?.find(row => row.source === 'core' && row.group !== 'other' && row.group !== 'completed' && row.group !== 'deferred');
     if (check) {
       const action = check.group === 'failed' ? 'fix' : check.group === 'awaitingReview' ? 'verify' : 'follow';
       add('todo:' + check.id, t(`loopx.delivery.${action}`, check.title), taskLabel, 'tasks', taskLabel, check.title);

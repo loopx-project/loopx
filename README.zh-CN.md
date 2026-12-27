@@ -64,6 +64,7 @@ Claude Code 使用 `/loopx <复杂任务>`，其他运行时见[宿主接入](#�
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
+- **2026-12-21 · [用 LoopX 2.4.4 交接未完成的工作](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)** — 回归测试跑到一半，模型额度用完了？在 Workbench 打开这名成员，核对接手方的待办和权限，换个执行器，再回到同一目标查看下一轮结果。[查看交接步骤](docs/product/releases/v2.4.4.md#agent-handoff-1)
 - **2026-12-15 · 🖥️ LoopX Workbench（Experimental）** — 在这个处于实验性阶段的开源工作台里，集中管理多个 Agent 的对话、待办和审批。你可以在目标主对话里补充要求、审阅 Agent 提议的操作，再从待办查看交付报告。[打开托管会话](https://github.com/loopx-project/loopx/pull/11386)就能看到最新消息，[切换执行器](https://github.com/loopx-project/loopx/pull/11383)时也能保留草稿。[CLI 用户单独安装](docs/product/releases/v2.4.3.md#安装与升级) · [启动 Workbench](apps/workbench/README.md#统一启动命令) · [2.4.2](https://github.com/loopx-project/loopx/releases/tag/v2.4.2) → [2.4.3](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)
 - **2026-12-07 · 🌳 [用 Verify Tree 把用户目标和验收测试连起来](docs/architecture/rfcs/ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.zh-CN.md)** — 如果额度已扣，但回执丢了，重试会再扣一次吗？[看这条测试](https://github.com/loopx-project/loopx/blob/c995763a0876e1a33d8169069a21b89535b38a7c/tests/verify_tree/test_nextgen_quota_settlement_tree.py#L631-L650)如何重发同一请求，验证同一轮只扣一次额度。
 - **2026-11-01 · 📘 [面向 7×24 Agent 的渐进式上下文交付](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)** — 受 Compaction 周期约束的结构化差分与按需视图在 213 次模型唤醒中将单层渐进载荷降至原文 `32.5%`，112 次同周期续跑的叠加首读入口降至 `3.0%` 正文 / `5.0%` 含封装，同时保留压缩失配时原子回切完整基线的能力。
@@ -842,6 +843,8 @@ benchmark 证据、operator surface 与 IM integration、shared-goal 跨 host �
 - **开始第一次贡献：** 从 [Contributor Tasks](docs/development/contributor-tasks.md)
   选择公开任务，也可以直接提交独立完整的修复。
   [贡献指南](CONTRIBUTING.md)介绍环境搭建、验证与 PR 流程；较大改动请先讨论。
+- [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) 评测长程任务中的会话检索。
+  和你的 Agent 一起[贡献合成轨迹或挑战现有题目](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md)，真实会话留在本机。
 - **加入交流：**[Discord](https://discord.gg/XmGgQyCFZd) ·
   [飞书开发群](docs/assets/loopx-lark-developer-group.png) ·
   [微信](docs/assets/loopx-wechat-contact.png)。

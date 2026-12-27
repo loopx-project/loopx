@@ -78,8 +78,34 @@ class _UnchangedFixtureRejection(dict[str, Any]):
     """Real CLI rejection independently observed to leave this fixture intact."""
 
 
-def _terminal_failure_code(error: Exception) -> str:
-    return str(error) if isinstance(error, _TerminalToolViolation) else "tool_execution_failed"
+def _record_terminal_step(
+    steps: list[dict[str, Any]], command: str, kind: str, output: str, error: Exception | None,
+) -> str | None:
+    """Keep settlement and reentry diagnostics consistent without storing exception text."""
+    step: dict[str, Any] = {
+        "ordinal": len(steps) + 1,
+        "kind": kind,
+        "command_digest": digest_text(command),
+    }
+    if error is not None:
+        if isinstance(error, _TerminalToolViolation):
+            step["kind"] = str(error)
+        else:
+            step["kind"] = "tool_execution_failed"
+            if isinstance(error, LoopxCliExecutionError):
+                step["error_code"] = "loopx_cli_nonzero"
+            elif isinstance(error, json.JSONDecodeError):
+                step["error_code"] = "tool_invalid_json"
+            elif isinstance(error, ValueError):
+                step["error_code"] = "tool_value_error"
+            else:
+                step["error_code"] = "tool_runtime_error"
+        step["redacted_command_shape"] = _redacted_command_shape(command)
+    elif kind == "shell_nonzero":
+        step["error_code"] = "shell_nonzero"
+        step["exit_code"] = json.loads(output)["exit_code"]
+    steps.append(step)
+    return step["kind"] if error is not None else None
 
 
 @dataclass(frozen=True)
@@ -583,6 +609,10 @@ def _redacted_command_shape(command: str) -> dict[str, Any]:
         "stat",
         "test",
     }
+    # This vocabulary describes diagnostics only. It never admits a command.
+    def known(value: str | None, labels: set[str]) -> str | None:
+        return value if value is None or value in labels else "other"
+
     python_module = (
         tokens[2]
         if executable in {"python", "python3"}
@@ -600,18 +630,19 @@ def _redacted_command_shape(command: str) -> dict[str, Any]:
             if tokens and Path(tokens[0]).name in {"bash", "sh", "zsh"}
             else "workspace"
         ),
-        "workspace_operation": (
-            executable if executable in operation_allowlist else "other"
-        ),
+        "workspace_operation": known(executable, operation_allowlist),
         "git_operation": (
-            tokens[1]
+            known(tokens[1], {"status", "diff", "log", "show", "rev-parse", "ls-files"})
             if executable == "git" and len(tokens) > 1
             else None
         ),
-        "python_module": python_module,
+        "python_module": known(python_module, {"loopx.entrypoint", "loopx.cli", "json.tool"}),
         "contains_loopx": loopx_index >= 0,
         "loopx_command_path": command_path if loopx_index >= 0 else None,
-        "loopx_command_action": command_action if loopx_index >= 0 else None,
+        "loopx_command_action": known(
+            command_action,
+            {"add", "complete"} if command_path == "todo" else {"context-read", "should-run", "spend-slot"},
+        ),
         "operator_before_loopx": any(
             token in operators for token in tokens[: max(loopx_index, 0)]
         ),
@@ -1096,7 +1127,7 @@ class DoubaoTerminalSettlementToolBehaviorActor(DoubaoExecToolBehaviorActorBase)
                 tokens = loopx_command_tokens(tool_call.command)
                 kind = "unexpected_command"
                 output = ""
-                failure_code: str | None = None
+                tool_error: RuntimeError | ValueError | None = None
                 try:
                     handled = _execute_terminal_cli(tool_call.command, tokens, state) if tokens else None
                     if handled is not None:
@@ -1105,22 +1136,11 @@ class DoubaoTerminalSettlementToolBehaviorActor(DoubaoExecToolBehaviorActorBase)
                         output, kind, workspace_shell = _execute_terminal_workspace(
                             tool_call.command, state, workspace_shell, resources,
                         )
-                except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
-                    failure_code = _terminal_failure_code(exc)
-
-                step_receipt = {
-                    "ordinal": len(state.steps) + 1,
-                    "kind": kind if failure_code is None else failure_code,
-                    "command_digest": digest_text(tool_call.command),
-                }
-                if kind == "shell_nonzero" and failure_code is None:
-                    step_receipt["error_code"] = "shell_nonzero"
-                    step_receipt["exit_code"] = json.loads(output)["exit_code"]
-                if failure_code is not None:
-                    step_receipt["redacted_command_shape"] = _redacted_command_shape(
-                        tool_call.command
-                    )
-                state.steps.append(step_receipt)
+                except (RuntimeError, ValueError) as exc:
+                    tool_error = exc
+                failure_code = _record_terminal_step(
+                    state.steps, tool_call.command, kind, output, tool_error,
+                )
                 if failure_code is not None:
                     return receipt(passed=False, failure_code=failure_code)
                 if kind == "terminal_closeout":
@@ -1231,7 +1251,7 @@ class DoubaoTerminalSettlementToolBehaviorActor(DoubaoExecToolBehaviorActorBase)
             )
             kind = "unexpected_command"
             output = ""
-            failure_code: str | None = None
+            tool_error: RuntimeError | ValueError | None = None
             try:
                 if state.terminal_quota_observed:
                     raise _TerminalToolViolation("model_called_tool_after_terminal_quota")
@@ -1325,19 +1345,11 @@ class DoubaoTerminalSettlementToolBehaviorActor(DoubaoExecToolBehaviorActorBase)
                     raise _TerminalToolViolation("unexpected_quota_spend")
                 else:
                     raise _TerminalToolViolation("unexpected_command")
-            except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
-                failure_code = _terminal_failure_code(exc)
-
-            step_receipt = {
-                "ordinal": len(state.steps) + 1,
-                "kind": kind if failure_code is None else failure_code,
-                "command_digest": digest_text(tool_call.command),
-            }
-            if failure_code is not None:
-                step_receipt["redacted_command_shape"] = _redacted_command_shape(
-                    tool_call.command
-                )
-            state.steps.append(step_receipt)
+            except (RuntimeError, ValueError) as exc:
+                tool_error = exc
+            failure_code = _record_terminal_step(
+                state.steps, tool_call.command, kind, output, tool_error,
+            )
             if failure_code is not None:
                 return receipt(passed=False, failure_code=failure_code)
             append_exec_tool_exchange(state.messages, tool_call, output)

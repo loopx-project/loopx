@@ -14,6 +14,13 @@ from loopx.capabilities.decision_context.turn_start_hook import (
     extend_turn_start_dispatch,
     read_decision_context_turn_context,
 )
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "decision-ctx-hook-rt-"):
+        yield
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
@@ -32,7 +39,6 @@ def _setup_goal_fixture(
 ) -> tuple[Path, Path, Path, Path]:
     from tests.control_plane.canonical_authority_fixture import (
         initialize_canonical_authority,
-        isolate_sqlite_runtime,
     )
     from loopx.control_plane.coordination.runtime_shadow import (
         build_todo_runtime_shadow_projection,
@@ -40,9 +46,6 @@ def _setup_goal_fixture(
     from loopx.control_plane.todos.active_state_todo_parser import (
         parse_active_state_todos,
     )
-
-    if provider == "sqlite" and monkeypatch is not None:
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     repo = tmp_path / "repo"
     state_dir = repo / ".loopx" / "goals" / "ops-goal"

@@ -7,7 +7,8 @@ import { renamedPath } from '../config.js';
 import { HttpError } from '../errors.js';
 import {
   detectBotEventBusConflict,
-  isValidLarkProfile,
+  isValidLarkProfileDraft,
+  readLarkAuthStatus,
   parseLarkJsonOutput,
   resolveLarkProcess,
   runLarkCli,
@@ -252,16 +253,9 @@ export class LarkChannel {
       return [...new Map(entries.map(e => [e.id, e])).values()];
     };
     if (!Array.isArray(value.events) || value.events.length > 10 || value.events.some(key => typeof key !== 'string' || !/^[a-z][a-z0-9_.]{1,100}$/.test(key))) throw new HttpError(400, 'invalid Lark events');
-    let profile: string | undefined;
-    if (input.profile !== undefined || value.profile !== undefined) {
-      const rawProfile = input.profile !== undefined ? input.profile : value.profile;
-      if (rawProfile !== undefined && rawProfile !== null) {
-        if (typeof rawProfile !== 'string' || rawProfile.length > 64) throw new HttpError(400, 'invalid Lark profile');
-        const trimmed = rawProfile.trim();
-        if (trimmed && !isValidLarkProfile(trimmed)) throw new HttpError(400, 'invalid Lark profile');
-        profile = trimmed || undefined;
-      }
-    }
+    const rawProfile = value.profile ?? undefined;
+    if (!isValidLarkProfileDraft(rawProfile)) throw new HttpError(400, 'invalid Lark profile');
+    const profile = rawProfile?.trim();
     const w = value.workHours;
     if (!w || !Number.isInteger(w.start) || !Number.isInteger(w.end) || w.start < 0 || w.end > 24 || w.start >= w.end || !isValidTimezone(w.timeZone)) throw new HttpError(400, 'invalid working hours');
     const next: LarkChannelSettings = {
@@ -274,6 +268,10 @@ export class LarkChannel {
       workHours: { start: w.start, end: w.end, timeZone: w.timeZone },
     };
     if (JSON.stringify(next) !== JSON.stringify(this.settings())) this.invalidateMaterials(next.enabled ? 'lark_configuration_changed' : 'lark_disabled');
+    if (next.profile !== this.settings().profile) {
+      this.identity = ''; this.loggedIn = false; this.botAppId = null;
+      this.botConflict = null; this.topicErrors = []; this.probeError = null;
+    }
     this.store.saveHubSetting(SETTINGS, next);
     this.nextRunAt = nextLarkRun(next, this.now());
     for (const listener of this.settingsListeners) listener();
@@ -340,7 +338,7 @@ export class LarkChannel {
         botConflict = null;
       }
     }
-    return this.view(botConflict);
+    return this.view(settings.profile === this.settings().profile ? botConflict : this.botConflict);
   }
 
   /** Invalidate both stored bodies and in-flight reads before a new configuration can use them. */
@@ -456,11 +454,10 @@ export class LarkChannel {
   }
   private async materialIdentity(request: MaterialRequest): Promise<string> {
     const result = await this.materialCommand(['auth', 'status', '--json'], request);
-    const root = object(result.value);
-    if (result.failed || root.ok === false) throw new Error('cli_failed');
-    const user = object(object(root.data ?? root).identities?.user);
-    if (user.available !== true || user.verified === false || typeof user.openId !== 'string' || !user.openId) throw new Error('lark_not_logged_in');
-    return user.openId;
+    const auth = readLarkAuthStatus(result.value);
+    if (result.failed || auth.reason === 'cli_failed') throw new Error('cli_failed');
+    if (!auth.userReady) throw new Error('lark_not_logged_in');
+    return auth.userOpenId;
   }
   private materialCommand(args: string[], request: MaterialRequest): Promise<MaterialCommandResult> {
     return runLarkCliJsonWithExit(args, {
@@ -480,21 +477,24 @@ export class LarkChannel {
     return parseLarkOutput(await this.execute(args));
   }
   private async probe(): Promise<void> {
-    try { await this.execute(['--help']); this.cli = true; }
-    catch (e) { this.cli = false; this.loggedIn = false; this.botAppId = null; this.probeError = (e as Error).message; return; }
+    const profile = this.settings().profile;
+    let cli = false;
     try {
-      const auth = await this.json(['auth', 'status', '--json']);
-      const root = object(auth.data ?? auth);
-      this.botAppId = typeof root.appId === 'string' && root.appId.trim() ? root.appId.trim() : null;
-      const user = object(root.identities?.user);
-      const identity = typeof user.openId === 'string' ? user.openId : '';
-      const loggedIn = user.available === true && user.verified !== false && Boolean(identity);
+      await this.execute(['--help']);
+      if (profile !== this.settings().profile) return;
+      cli = true;
+      const auth = readLarkAuthStatus(await this.json(['auth', 'status', '--json']));
+      if (profile !== this.settings().profile) return;
+      this.cli = true; this.botAppId = auth.appId;
+      const { userOpenId: identity, userReady: loggedIn } = auth;
       if (this.identity && (!loggedIn || identity !== this.identity)) this.invalidateMaterials(loggedIn ? 'lark_identity_changed' : 'lark_not_logged_in');
       this.loggedIn = loggedIn; this.identity = loggedIn ? identity : '';
       this.probeError = loggedIn ? null : 'lark_not_logged_in';
-    } catch {
+    } catch (e) {
+      if (profile !== this.settings().profile) return;
       if (this.identity) this.invalidateMaterials('lark_not_logged_in');
-      this.identity = ''; this.loggedIn = false; this.botAppId = null; this.probeError = 'lark_auth_failed';
+      this.cli = cli; this.identity = ''; this.loggedIn = false; this.botAppId = null;
+      this.probeError = cli ? 'lark_auth_failed' : (e as Error).message;
     }
   }
   async search(kind: unknown, q: unknown): Promise<Array<{ id: string; name: string; hint?: string }>> {

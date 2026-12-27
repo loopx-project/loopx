@@ -44,7 +44,7 @@ try {
       if (remote) await choose('fixture-node');
       const before = await inspect();
       await page.goto(`${hub.base}/#/steward?goal=${encodeURIComponent(goalId)}&section=governance`);
-      const panel = page.locator('.goal-cadence'); const summary = panel.locator('summary');
+      const panel = page.locator('.goal-cadence'); const summary = panel.locator(':scope > summary');
       if (process.env.LOOPX_CADENCE_BASELINE_WEB) {
         await page.locator('.goal-governance').waitFor();
         assert.equal(await panel.count(), 0, 'base has no Goal execution-interval editor');
@@ -73,8 +73,19 @@ try {
       if (width === 1280) await panel.getByText('尚未设置 Goal 级间隔。', { exact: true }).waitFor();
       const initial = (await inspect()).cadence;
       const minutes = width === 1280 ? '60' : '90';
-      await input.fill(minutes); await preview.focus(); await page.keyboard.press('Enter'); await confirm.waitFor();
+      if (width === 1280) await page.locator('[data-cadence-preset="60"]').click();
+      else await input.fill(minutes);
+      await shot('presets'); await preview.focus(); await page.keyboard.press('Enter'); await confirm.waitFor();
+      const cadenceReads = async () => (await inspect()).calls.filter(call => call.method === 'GET' && call.path.includes('/automation-cadence')).length;
+      const readsBeforeHelp = await cadenceReads();
+      const help = panel.locator('.goal-cadence-about');
+      await help.locator('summary').click(); await help.locator('p').first().waitFor();
+      assert.equal(await input.inputValue(), minutes, 'help disclosure preserves the edited value and preview');
+      assert.equal(await confirm.count(), 1, 'help disclosure does not cancel the preview');
+      await help.locator('summary').click();
+      assert.equal(await cadenceReads(), readsBeforeHelp, 'nested help toggle never reloads the outer cadence editor');
       assert.equal((await inspect()).cadence.configuration_revision, initial.configuration_revision, 'preview is non-writing');
+      await preview.focus();
       await page.keyboard.press('Tab'); assert.ok(await confirm.evaluate(el => el === document.activeElement), 'forward Tab reaches explicit confirm');
       await page.keyboard.press('Tab'); await page.keyboard.press('Enter');
       assert.ok(await input.evaluate(el => el === document.activeElement)); assert.equal(await input.inputValue(), minutes);

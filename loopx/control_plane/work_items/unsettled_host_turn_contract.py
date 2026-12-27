@@ -125,7 +125,11 @@ def recovery_cli_actions(
         ])
         return actions
     if recovery.get("repair") == "resume_prior_turn":
-        prior_turn_id = str(recovery["prior_turn_instance_id"])
+        # The original receipt supplies a replan obligation. Only a Todo
+        # binding (including a legacy Todo-bound replan) accepts --todo-id.
+        guard = f"{typed_quota_guard} --turn-instance-id {shlex.quote(str(recovery['prior_turn_instance_id']))}"
+        if recovery.get("binding_kind") == "todo":
+            guard += f" --todo-id {shlex.quote(prior_todo_id)}"
         return [
             (
                 "inspect existing effects and persisted outcomes before retrying; "
@@ -134,11 +138,7 @@ def recovery_cli_actions(
                 "fresh eligibility and settlement contract; record only verified "
                 "outcomes, never fabricate progress to clear recovery"
             ),
-            (
-                f"{typed_quota_guard} --turn-instance-id "
-                f"{shlex.quote(prior_turn_id)} --todo-id "
-                f"{shlex.quote(prior_todo_id)}"
-            ),
+            guard,
             (
                 "after the original Turn is legally settled, rerun the current "
                 "Turn below; recovery itself does not spend quota"

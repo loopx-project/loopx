@@ -596,4 +596,19 @@ def test_quota_plan_rpc_count_is_independent_of_attention_page_size() -> None:
             plan = build_quota_plan(payload, mode="plan")
         assert [item["goal_id"] for item in plan["groups"]["eligible"]] == ["g"]
         counts.append(rpc.call_count)
-    assert len(set(counts)) == 1, counts
+    assert counts == [1, 1, 1]
+
+
+@pytest.mark.parametrize("mask", [[], [False, True], [0]])
+def test_quota_plan_rejects_misaligned_or_untyped_attention_flags(monkeypatch, mask) -> None:
+    from loopx.control_plane.status import diagnose_projection
+
+    def classify(operation, payload):
+        assert operation == "synthetic_contract_mask"
+        assert payload == {"items": [{"goal_id": "g", "source": "run_history"}]}
+        return {"synthetic": mask}
+
+    monkeypatch.setattr(diagnose_projection, "_invoke_policy", classify)
+    row = {"goal_id": "g", "source": "run_history", "quota": {"state": "eligible"}}
+    with pytest.raises(RuntimeError, match="synthetic_contract_mask"):
+        build_quota_plan(_status_payload(goal=_goal("g"), attention=row), mode="plan")

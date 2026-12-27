@@ -92,7 +92,8 @@ def prompt_upgrade_hook(*, registry: Path, runtime_root: Path, goal_id: str,
     def produce() -> dict[str, Any]:
         with closing(_connect(codex_automation_database(home))) as connection:
             _, item, _ = _read(home, identifier, connection)
-        applicable = (digest(item["prompt"]) == record.get("prompt_sha256")
+        applicable = (item.get("status") != "PAUSED"
+            and digest(item["prompt"]) == record.get("prompt_sha256")
             and item["target_thread_id"] == record.get("target_thread_id"))
         return {
             "schema_version": TURN_START_HOOK_RESULT_SCHEMA_VERSION,

@@ -135,14 +135,33 @@ When `writeback_contract.periodic_review` is offered, choose once in
 `review` to a boolean. With `true`, review now and submit the evidence-linked
 `stride_decision` even if the route stays unchanged. With `false`, omit the
 stride, retain the bound active Todo and give an evidence-linked `continue`
-or `no_change` path. At writeback the bound Todo itself must still be runnable
+or `no_change` path. If the previous decision continued that same Todo
+(`continue` or `no_change`), include in `path_delta.evidence_refs` a canonical
+`evidence_ref` for its subsequent work. Look in `decision_followthrough`
+under `ordinary_work.evidence` or `observations`. The record must have a
+matching Todo settlement identity and report `outcome_progress` or
+`primary_goal_outcome`. A typed observation must be `advanced`. This checks
+attribution only. Adding a descriptive plan entry leaves the binding intact.
+Other requirements for a full review still apply.
+When `decision_followthrough` contains an attributable subsequent record for the
+bound Todo, `previous_review` must cite its canonical `evidence_ref` and classify
+at least one of `adoption`, `information_gain`, or `goal_gain` from that evidence.
+Keeping all three values `unknown` is reserved for the honest no-history case;
+a citation alone does not turn an all-unknown review into an evaluation. If a
+record belongs to another Todo, omit it and reassess the bound Todo instead.
+If progress is uncertain, choose `true` and reassess
+without having to switch tasks.
+
+At writeback the bound Todo itself must still be runnable
 for the agent. Another runnable Todo cannot substitute for it. Other triggers
 keep their existing gates.
 Validate and settle the work once. Retry the original effect on interruption.
 A recommendation, planning-only receipt or outstanding settlement grants no delivery authority.
-Chat uses separate validators for read-only governance and Todo delivery.
-It requests a replan before binding the Todo and can resume the selected
-work in the same Chat turn once governance clears.
+Managed Chat can answer a periodic review and validate a selected Todo in
+one invocation when the task has a declared validator. Launch rechecks the
+same open Todo, obligation and explicit delivery grant. A missing grant
+cannot authorize work. Without a selected, independently verifiable task,
+Chat retains the read-only governance path.
 
 The receipt's `autonomous_replan_ack.semantic_delta.periodic_review` records the
 observed choice. An older full stride without a choice remains valid with
@@ -155,7 +174,18 @@ cannot establish the benefit of the other branch.
 可以在同一轮完成自主重规划和交付，包括绑定前合法新增的任务。仍需通过工作区和认领检查。
 若回写契约提供选择，在 `agent_vision.periodic_review` 复制上下文和义务标识，回答一次。
 选 `review=true` 就在本轮复盘，即使保留路线也须提交有证据的步幅决策。选 `false`
-则省去步幅决策，用证据说明继续或不变。写回时当前执行者仍须能执行所保留的绑定任务，
+则省去步幅决策，用证据说明继续或不变。若上次决策已对同一任务选择 `continue` 或
+`no_change`，本次 `path_delta.evidence_refs` 要引用该任务在上次决策后的进展记录。
+从 `decision_followthrough` 的 `ordinary_work.evidence` 或 `observations` 选取原始
+`evidence_ref`。记录须匹配任务结算身份，结果为 `outcome_progress` 或
+`primary_goal_outcome`，如有类型化观察则须为 `advanced`。此检查只确认归属。
+附加计划说明不改变原任务绑定，仍须遵守其他完整复盘要求。
+若 `decision_followthrough` 已有该绑定任务的可归属后续记录，
+`previous_review` 必须引用其规范 `evidence_ref`，并基于该证据至少判断
+`adoption`、`information_gain`、`goal_gain` 其中一项。三项全为 `unknown`
+只适用于确实没有后续记录的诚实未知；仅有引用不能把全 unknown 变成复盘。
+如果记录属于另一个 Todo，应忽略它并重新检查绑定任务。
+进展存疑时选 `true` 复盘，仍可保留原任务。写回时当前执行者仍须能执行所保留的绑定任务，
 其他可执行任务不能替代它。
 其他触发条件的门禁保持不变。验证工作后只结算一次，中断时恢复原效果。
 推荐项、纯规划回执或待结算记录均不授权交付。
@@ -347,23 +377,20 @@ instead sets `closeout_kind=typed_blocked_writeback_no_spend` and settles the
 Turn without a quota debit. Todo completion and Goal acceptance retain their
 separate checks in both cases.
 
-Repeated recovery admissions for the same bound prior Turn are limited when
-the missing receipts remain unchanged. The limit counts distinct committed
-guard admissions. Replaying a guard or receiving a host-completed event leaves
-that count as it was. Verified receipt progress or an explicit Owner resume
-renews the allowance. The Goal activation record retains the last Owner
-resume through later Controller Stop and Resume transitions. Resuming a
-Goal that is already active leaves the recorded allowance in place.
+Recovery of the same prior Turn has no attempt limit. The count of distinct
+committed recovery guards helps diagnose stalls. It never authorizes fresh
+work or a quota debit. Replays reuse the existing receipt. Verified progress
+or an explicit Owner resume resets the count. Stop, compute availability,
+host scheduling and control-writer requirements still apply.
 
 Each new recovery grant checks its admission basis under the receipt append
 lock. A contender with a stale basis reevaluates the same Turn. When an unbound
 waiting Turn becomes eligible after resume, its first positive recovery
 receipt is appended under the same lock and subsequent replays reuse it.
 
-同一原始 Turn 的缺失回执没有减少时，恢复准入有次数上限，按已提交的不同 guard
-准入计数。相同 guard 重放和宿主完成事件均保持原计数。验证到回执进展或 Owner
-显式恢复 Goal 后重新计算。Goal 激活记录会保留最近一次 Owner 恢复，后续
-Controller 停止或恢复均沿用该记录。对已启用的 Goal 再次恢复会保留既有额度。
+同一原始 Turn 的恢复没有次数上限。系统统计已提交的不同恢复准入，供诊断停滞使用。
+计数不授予新工作或扣额权限。重放沿用原回执，验证到回执进展或 Owner 显式恢复
+Goal 后重新计数。停止指令、算力限制、宿主调度和控制写入权限仍然生效。
 
 新的恢复准入会在持有回执追加锁时复核准入依据。依据已变化的并发请求用同一 Turn
 重新判定。未绑定的等待 Turn 在恢复后取得资格时，在同一把锁内追加首次准入回执，
@@ -375,7 +402,9 @@ The guard can recover the Todo ID from the original receipt. The Agent holding
 the new generation can resume that Turn only when the current lease proof and
 original binding qualify for [lease takeover](reference/protocols/turn-envelope-v0.md).
 The new preparation retains the original settlement identity and requires
-current validation before spend.
+current validation before spend. If the open Todo also has a review due,
+both guards must authorize delivery and identify the same review obligation.
+The model still decides whether to replan where that choice is offered.
 
 When recovery projects `execution_loss_closeout`, read the current Todo lease
 and use the projected `refresh-state --execution-loss-closeout --dry-run` with
@@ -398,7 +427,8 @@ absent or foreign control-writer proof holds settlement.
 用原 Turn ID 重试 `quota should-run`。省略 Todo ID 时，系统从原回执读取绑定的 Todo。
 持有新一代租约的 Agent 必须通过[租约接续校验](reference/protocols/turn-envelope-v0.md)，
 由当前租约凭据和原绑定共同确认有权恢复该 Turn。新准入准备沿用原结算身份，
-扣额前须通过当前验证。
+扣额前须通过当前验证。若进行中的任务还绑定了复盘义务，原准入和新准入必须
+都允许交付，且复盘编号相同。允许自主选择时，仍由模型决定是否重规划。
 
 恢复投影返回 `execution_loss_closeout` 时，先读当前 Todo 租约，用原 Goal、Agent、
 Todo 与 Turn 身份及当前控制写入凭据运行投影的
@@ -921,17 +951,13 @@ quiet monitor lane cannot turn that replan into a no-op; the scheduler keeps
 different agent lane remain diagnostic only and cannot clear a current-lane
 obligation.
 
-Executable todos can also declare explicit write-scope requirements through
-todo metadata, for example `required_write_scopes=runner%2F%2A%2A` or the CLI
-flag `loopx todo add --required-write-scope runner/**`. Before normal
-delivery, `quota should-run` compares the first executable advancement todo's
-`required_write_scopes` with `goal_boundary.write_scope`. If the current
-boundary does not cover the selected scope, the guard keeps `should_run=true`
-for a bounded repair turn but sets `normal_delivery_allowed=false`,
-`effective_action=boundary_projection_repair`, and
-`blocked_action_scope=boundary_projection`. The worker must repair the
-checkpointed boundary projection, rewrite the todo inside the current boundary,
-or write a concrete user/controller gate before attempting the write.
+Use `loopx todo add --required-write-scope 'runner/**'` to declare paths
+for assignment and conflict detection. A task can still run when the Goal
+lists only `docs/**` or has no paths. The scheduler checks the actual
+workspace and competing leases. Managed Codex uses the Loop permission,
+defaulting to workspace write. Choose read-only explicitly for observation.
+Full access still needs the selected session permission and an eligible host.
+Historical `boundary_projection_repair` receipts retain their original meaning.
 
 Executable todos can also declare environment capability requirements through
 todo metadata, for example `required_capabilities=shell%2Cbenchmark_runner` or

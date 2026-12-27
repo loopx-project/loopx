@@ -1104,10 +1104,10 @@ For the default desktop experience, [open Workbench](#open-workbench).
 Both use LoopX state. You can also inspect it with `loopx status` from a script
 or on a remote host.
 
-Start the installed Personal Workspace with one command:
+The deprecated `loopx dashboard` command prints migration guidance. Only for temporary recovery, explicitly start the legacy Personal Workspace:
 
 ```bash
-loopx dashboard
+loopx dashboard --legacy
 ```
 
 The installed command serves the packaged UI, status projection, and Agent Chat

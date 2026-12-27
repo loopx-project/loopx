@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { AgentInfo, Api, BriefSettings as BriefValue, LarkChannelSettings, PersonalSettings, ProactiveSettings as ProactiveValue } from '../api';
 import { t } from '../i18n';
+import { isValidLarkProfileDraft } from '@loopx/lark/profile';
 import { addRepo, settingsPayload } from '../proactive';
 import { BriefSettings } from './BriefSettings';
 import { DirectoryPicker } from './DirectoryPicker';
@@ -49,6 +50,7 @@ function AssistantFeature({ api, feature }: { api: Api; feature: 'lark' | 'brief
   const [lark, setLark] = useState<LarkChannelSettings | null>(null);
   const [brief, setBrief] = useState<BriefValue | null>(null);
   const [proactive, setProactive] = useState<ProactiveValue | null>(null);
+  const [larkRevision, refreshLark] = useState(0);
   const [saved, setSaved] = useState('null');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -58,12 +60,19 @@ function AssistantFeature({ api, feature }: { api: Api; feature: 'lark' | 'brief
   const current = feature === 'lark' ? lark : feature === 'brief' ? brief : proactive;
   const loaded = useCallback((value: LarkChannelSettings | BriefValue | ProactiveValue) => setSaved(JSON.stringify(value)), []);
   const dirty = current !== null && JSON.stringify(current) !== saved;
+  const larkValid = isValidLarkProfileDraft(lark?.profile);
   usePageDraft(dirty, busy);
   const save = async () => {
+    if (!larkValid) return;
     setBusy(true); setError(''); setSavedNotice(false);
     try {
       let next = current;
-      if (lark) { const value = await api.saveLarkChannel(lark); setLark(value); next = value; }
+      if (lark) {
+        const value = await api.saveLarkChannel(lark);
+        if ((value.profile ?? '') !== (lark.profile?.trim() ?? '')) throw new Error(t('lark.profileUnsupported'));
+        setLark(value); next = value;
+        refreshLark(n => n + 1);
+      }
       if (brief) { const value = await api.saveBriefSettings(brief); setBrief(value); next = value; }
       if (proactive) { const value = await api.saveProactiveSettings(settingsPayload(proactive)); setProactive(value); next = value; }
       setSaved(JSON.stringify(next)); setSavedNotice(true);
@@ -76,9 +85,9 @@ function AssistantFeature({ api, feature }: { api: Api; feature: 'lark' | 'brief
   };
   return <SettingsSection busy={busy} title={assistantTitle(`assistant/${feature}`)} className="personal-settings" actions={<>
     <span role="status">{savedNotice && JSON.stringify(current) === saved ? t('settings.saved') : ''}</span>
-    <button className="primary" disabled={!dirty || busy} onClick={() => void save()}>{t(busy ? 'general.saving' : 'personal.save')}</button>
+    <button className="primary" disabled={!dirty || busy || !larkValid} onClick={() => void save()}>{t(busy ? 'general.saving' : 'personal.save')}</button>
   </>}>
-    {feature === 'lark' && <LarkSettings api={api} draft={lark} onDraft={setLark} onLoaded={loaded} />}
+    {feature === 'lark' && <LarkSettings key={larkRevision} api={api} draft={lark} onDraft={setLark} onLoaded={loaded} />}
     {feature === 'brief' && <BriefSettings api={api} draft={brief} onDraft={setBrief} onLoaded={loaded} />}
     {feature === 'proactive' && <ProactiveSettings api={api} draft={proactive} canPick={!busy} onDraft={setProactive} onLoaded={loaded} onPickRepo={value => void pickRepo(value)} />}
     {error && <p className="panel-error" role="alert">{error}</p>}

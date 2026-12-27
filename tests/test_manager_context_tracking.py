@@ -432,6 +432,67 @@ def test_external_query_is_exact_audience_not_just_goal(fixture):
     assert tool().read(TOOL_NAME, {"view": "handoffs"})["included"] == 1
 
 
+def test_owner_task_handoffs_match_explicit_links_before_paging(fixture, monkeypatch):
+    from loopx.capabilities.manager_context.inspection import CONTEXT_TOOL_NAME
+    from loopx.control_plane.collaboration import links
+
+    root, registry, session, turn, target = fixture
+    tasks = ["todo_first", "todo_second"]
+    same = {"claimed_by": "worker", "text": turn["message"], "status": "done"}
+    monkeypatch.setattr(links, "list_goal_todos", lambda **_: {
+        "ok": True, "todos": [dict(same, todo_id=tid) for tid in tasks]})
+    for i in range(4):
+        deliver(root, registry, session=session, turn=dict(turn, client_turn_id=f"same-{i}"), request=target)
+    plain = query(root, registry, goal_ids=["research"], owner_scope=True)
+    newest, first, broken, second = [row["request_id"] for row in plain["rows"]]
+    link(root, registry, "research", "worker", newest, tasks[:1], [])
+    link(root, registry, "research", "worker", first, tasks, [])
+    link(root, registry, "research", "worker", second, tasks[1:], [])
+    opts = {"view": "handoffs", "goal_id": "research", "todo_id": tasks[1], "limit": 1}
+    recorded = []
+
+    def tool(owner=True, valid=lambda: True):
+        return ManagerInspection(context={"goals": [{"goal_id": "research"}]}, registry_path=registry,
+                                 runtime_root=root, owner_scope=owner, scope_valid=valid,
+                                 record=recorded.append, channel_id="manager" if owner else "manager.external.one")
+
+    for offset, expected in enumerate((first, second)):
+        page = tool().read(CONTEXT_TOOL_NAME, dict(opts, offset=offset))
+        assert page["ok"] and not page["unknown"] and page["matched"] == 2
+        assert page["next_offset"] == (1 if offset == 0 else None)
+        assert [row["request_id"] for row in page["rows"]] == [expected]
+    assert tool().read(TOOL_NAME, dict(opts, request_id=newest))["matched"] == 0
+    assert not tool().read(TOOL_NAME, dict(opts, goal_id=""))["ok"]
+    recorded.clear()
+    assert not tool(False).read(TOOL_NAME, opts)["ok"]
+    grants = iter([True, False])
+    assert tool(valid=lambda: next(grants)).read(TOOL_NAME, opts)["error"] == "authorization_changed"
+    assert recorded == []
+    path = _root(root) / "links" / (broken + ".json")
+    path.write_bytes((_root(root) / "links" / (second + ".json")).read_bytes())
+    partial = tool().read(TOOL_NAME, dict(opts, request_id=broken))
+    assert partial["unknown"] and partial["rows"] == []
+    assert query(root, registry, goal_ids=["research"], owner_scope=True)["matched"] == 4
+
+    # Losing the link between selection and rendering must not expose the
+    # request as a verified match. A fresh read uses the remaining link.
+    from loopx.capabilities.manager_context import tracking
+
+    original = tracking.read_linked_work
+
+    def remove_before_render(*args, **kwargs):
+        (_root(root) / "links" / (first + ".json")).unlink()
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tracking, "read_linked_work", remove_before_render)
+        assert not tool().read(TOOL_NAME, opts)["ok"]
+    path.unlink()
+    recovered = tool().read(TOOL_NAME, opts)
+    assert not recovered["unknown"] and recovered["matched"] == 1
+    assert recovered["rows"][0]["request_id"] == second
+
+
 @pytest.mark.parametrize("tid", [
     "todo_123456789abc", "todo_123456789abcdef0123456789",
     "todo_work-item_123", "todo_abc", "todo_" + "a" * 64,
@@ -586,6 +647,11 @@ def test_cli_links_generated_core_id_and_reads_live_state(tmp_path, monkeypatch,
     cli("manager-inbox", "acknowledge", *inbox, "--decision", "adopt", "--reason", "Resume this existing work")
     linked = cli("manager-inbox", "link", *inbox, "--related-todo-id", tid)
     assert linked["todo_ids"] == [tid]
+    status = ("manager-inbox", "status", *inbox, "--related-todo-id")
+    assert cli(*status, foreign)["matched"] == 0
+    assert cli(*status, tid)["rows"][0]["request_id"] == rid
+    cli(*status, "invalid", ok=False)
+    cli(*status, tid, "--related-todo-id", foreign, ok=False)
     path = _root(root) / "links" / (rid + ".json")
     original = path.read_bytes()
     cli("manager-inbox", "link", *inbox, "--related-todo-id", tid)
@@ -705,7 +771,7 @@ def test_receiver_keeps_unavailable_work_unknown_without_replaying_or_hiding_oth
     link(root, registry, "research", "worker", rid, ["todo_current"], [])
     path = _root(root) / "links" / (rid + ".json")
     original = path.read_bytes()
-    core["todos"][0].update(claimed_by="peer", text="Other owner's private work")
+    core["todos"][0].update(claimed_by=None, text="Other owner's private work")
     reads.clear()
     page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
     unavailable = page[rid]["receiver_followthrough"]
@@ -717,6 +783,13 @@ def test_receiver_keeps_unavailable_work_unknown_without_replaying_or_hiding_oth
     assert path.read_bytes() == original
     row = query(root, registry, goal_ids=["research"], owner_scope=True, request_id=rid)["rows"][0]
     assert row["linked_todos"][0]["status"] == "unknown"
+    core["todos"][0]["claimed_by"] = "peer"
+    page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
+    transferred = page[rid]["receiver_followthrough"]
+    assert transferred["step"] == "review_request_work" and transferred["answer_owed"]
+    assert transferred["linked_todos"] == [{"todo_id": "todo_current", "status": "unknown", "handoff_confirmed": True}]
+    assert "Other owner's private work" not in json.dumps(page)
+    assert path.read_bytes() == original
     core["todos"][0].update(claimed_by="worker", text="api_key=synthetic-secret")
     page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
     assert page[rid]["receiver_followthrough"]["linked_todos"][0]["title"] is None

@@ -286,6 +286,32 @@ test("a retained binding cannot replace fresh same-Todo executable selection", a
   } finally {await rm(root, {recursive: true, force: true});}
 });
 
+test("review-only reentry keeps a prepared Todo without qualifying delivery or takeover", async () => {
+  const {root, request, identity, event, log} = await fixture();
+  try {
+    const guard = {...event.details, interaction_mode: "autonomous_replan",
+      semantic_replan_obligation_id: "replan-0000000000000001"};
+    const prepared = {...guard, closeout_required: true, prepared_lease_required: true,
+      prepared_lease_key_sha256: "a".repeat(64), prepared_lease_epoch: 2, prepared_lease_version: 3};
+    const review = {...guard, delivery_allowed: false, closeout_required: false};
+    const managed = {...prepared, source: "loopx_turn_run_once"} as JsonObject;
+    for (const field of ["must_attempt_work", "delivery_allowed", "quiet_noop_allowed"]) delete managed[field];
+    for (const original of [{...event, status: "turn_run_once", details: managed}, {...event, details: prepared}]) {
+      await writeFile(log, JSON.stringify(original) + "\n");
+      const result = await readQuotaSettlement({...request, heartbeat_reentry_guard: review});
+      assert.deepEqual(result.heartbeat_reentry_qualification, {append: false, details: null});
+      assert.deepEqual(result.heartbeat_receipt, original);
+      const qualify = (details: JsonObject) => heartbeatWorkRequalification(original, details, identity, "open", false);
+      assert.throws(() => qualify({...prepared, ...review, prepared_lease_epoch: 3}), /original task lease/);
+      assert.throws(() => qualify({...prepared, ...review, prepared_lease_version: 4}), /original task lease/);
+      assert.throws(() => qualify(guard), /original task lease generation/);
+      assert.throws(() => qualify({...review, semantic_replan_obligation_id: "replan-0000000000000002"}), /guard/);
+      assert.throws(() => qualify({...review, prepared_lease_required: true, claim_lease_epoch: 3}), /original task lease generation/);
+      assert.throws(() => qualify({...review, prepared_lease_version: 4}), /malformed lease proof/);
+    }
+  } finally {await rm(root, {recursive: true, force: true});}
+});
+
 test("one prepared Turn admits only renewal of its original lease generation", async () => {
   const {root, identity, event} = await fixture();
   try {
@@ -345,6 +371,23 @@ test("fenced takeover preserves admission and rejects competing or stale source 
     assert.equal(details.lease_takeover_source, undefined);
     const resumed = {...original, event_id: "takeover-event", recorded_at: source.observed_at, details};
     validateHeartbeatTakeoverParent(resumed, original, identity);
+    const obligation = "replan-0000000000000001";
+    const bound = {...original, details: {...original.details, semantic_replan_obligation_id: obligation}};
+    const next = {...current, semantic_replan_obligation_id: obligation};
+    const qualified = heartbeatWorkRequalification(bound, next, identity, "open", false);
+    assert.equal(qualified.append, true);
+    assert.deepEqual(qualified.details, {...details, semantic_replan_obligation_id: obligation});
+    validateHeartbeatTakeoverParent({...resumed, details: qualified.details}, bound, identity);
+    assert.throws(() => validateHeartbeatTakeoverParent(resumed, bound, identity), /lease takeover/);
+    for (const changed of ["", "invalid", "replan-0000000000000002"]) {
+      assert.throws(() => heartbeatWorkRequalification(bound, {...next, semantic_replan_obligation_id: changed},
+        identity, "open", false), /original task lease generation/);
+    }
+    assert.throws(() => heartbeatWorkRequalification(original, next, identity, "open", false), /original task lease generation/);
+    assert.throws(() => heartbeatWorkRequalification({...bound, details: {...bound.details,
+      delivery_allowed: false, interaction_mode: "autonomous_replan"}}, next, identity, "open", false),
+      /original task lease generation/);
+    assert.equal(heartbeatWorkRequalification(bound, next, identity, "open", true).append, false);
     for (const mutate of [
       (s: typeof source) => {s.leases[0]!.owner = "competing-holder";},
       (s: typeof source) => {s.leases[0]!.status = "released";},

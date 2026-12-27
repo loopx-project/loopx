@@ -108,6 +108,25 @@ launch marker after release or reacquisition. Separate healthy and revoked
 Hosts share a real proof interval while using independent authority stores.
 Only the revoked Host should stop at the periodic check.
 
+## Managed checkout access (VT-TURN-DRIVER-07)
+
+```sh
+uv run --extra test python -m pytest -q tests/verify_tree/test_nextgen_turn_driver_executor_tree.py -k vt_turn_driver_07
+```
+
+The test drives Chat over loopback HTTP with a synthetic Codex host. On File
+and SQLite, compare the policy received at `turn/start` with the checkout,
+validation result and quota ledger after replay. The [coordination
+scope](../../docs/state-interaction-model.md) helps detect conflicting work.
+The Loop permission and host policy determine access for the admitted task.
+
+| Case | Expected result after replay |
+| --- | --- |
+| Workspace write with a repository or docs-only coordination scope | Only the independent checkout is writable. The introduction passes validation and the Todo incurs one charge. |
+| Read-only member with a repository-wide scope | No writable roots, file edit, state writeback or charge. |
+| Uncommitted edit | Validation passes, integration fails and no charge or peer reply is published. |
+| Review after a committed edit | The same session switches to read-only review and returns the follow-up once. |
+
 ## Optional Private Pack Mount Contract (`LOOPX_PRIVATE_VERIFY_TREES_DIR`)
 
 Maintainers with access to `loopx-project/loopx-verify-trees` may mount a local checkout by setting `LOOPX_PRIVATE_VERIFY_TREES_DIR` to the checkout root directory:

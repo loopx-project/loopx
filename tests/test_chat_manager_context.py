@@ -1012,10 +1012,7 @@ def test_trusted_manager_profile_rejects_endpoint_that_cannot_enforce_it(
         "sandbox": "danger-full-access",
     }
 
-    with pytest.raises(
-        CodexChatAgentError,
-        match="requires the Codex or Antigravity endpoint",
-    ) as caught:
+    with pytest.raises(CodexChatAgentError) as caught:
         runtime._start_adapter(
             agent_id="claude-code",
             work_dir=tmp_path,
@@ -1025,7 +1022,11 @@ def test_trusted_manager_profile_rejects_endpoint_that_cannot_enforce_it(
         )
 
     assert caught.value.error_code == "manager_runtime_endpoint_unsupported"
-    assert "Select the Codex or Antigravity Agent" in caught.value.gate["next_action"]
+    assert caught.value.gate["kind"] == "host_tool_gate"
+    for guidance in (str(caught.value), caught.value.gate["next_action"]):
+        assert "Codex" in guidance and "Antigravity CLI" in guidance
+        assert "Antigravity" in guidance.replace("Antigravity CLI", "")
+    assert "restricted" in caught.value.gate["next_action"]
 
 
 @pytest.mark.parametrize("initial_profile,next_profile", [("restricted", "trusted_owner"), ("trusted_owner", "restricted")])
