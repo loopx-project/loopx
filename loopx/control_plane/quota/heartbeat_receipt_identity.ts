@@ -15,6 +15,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { jsonObject, requireJsonObject } from "../runtime_decode.ts";
 import {admittedHeartbeatRoute} from "../capabilities/native_child_admission.ts";
+import {EffectiveAction} from "./effective_action.generated.ts";
 import type {ReceiptBoundReplayPhase} from "./settlement_phase.ts";
 import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
@@ -561,7 +562,22 @@ export function heartbeatWorkRequalification(
         : preparedLease.prepared_lease_epoch !== previous.prepared_lease_epoch))) {
     return heartbeatLeaseTakeover(original, currentDetails, identity, previous, preparedLease);
   }
-  if (admittedHeartbeatRoute(oldDetails, original.status, originalReplan) !== null) {
+  const previousRoute = admittedHeartbeatRoute(oldDetails, original.status, originalReplan);
+  // Periodic review may already admit planning while the selected Todo awaits
+  // its claim. The first guarded delivery must commit work admission as well
+  // as the lease, or closeout will still see a planning-only receipt.
+  if (previousRoute === "autonomous_replan" && route === "delivery" && identity.todo_id !== null) {
+    if (original.status !== EffectiveAction.NORMAL_RUN || oldDetails.selected_todo_id !== identity.todo_id ||
+        originalReplan !== currentReplan || oldDetails.semantic_replan_review_kind !== "periodic_review_due" ||
+        currentDetails.semantic_replan_review_kind !== oldDetails.semantic_replan_review_kind ||
+        oldDetails.closeout_required !== false || currentDetails.closeout_required !== true ||
+        oldDetails.prepared_lease_required !== true || currentDetails.prepared_lease_required !== true ||
+        preparedLease?.prepared_lease_epoch === undefined ||
+        preparedLease.prepared_lease_epoch !== oldDetails.claim_lease_epoch) {
+      throw receiptIdentityConflict("periodic work must match the original review and pending task claim");
+    }
+    if (previous !== null && preparedLease.prepared_lease_version < previous.prepared_lease_version) return replay;
+  } else if (previousRoute !== null) {
     if (preparedLease === null || originalReplan !== currentReplan) return replay;
     const previousVersion = previous?.prepared_lease_version ?? 0;
     // A delayed readiness evaluation can never replace a newer lease. Only

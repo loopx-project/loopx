@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from test_quota_settlement_cli import (
     _initialize_git_checkout,
     _initialize_fixture_authority,
     _run_cli,
+    _run_generated_cli,
     _write_fixture,
 )
 
@@ -456,7 +458,8 @@ def test_periodic_review_of_same_todo_cannot_borrow_sibling_delivery(tmp_path, m
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_periodic_replan_work_requires_live_claim_on_original_binding(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("entry", ["release", "continue", "review"])
+def test_periodic_replan_work_requires_live_claim_on_original_binding(tmp_path, monkeypatch, provider, entry):
     project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider, hard=True)
     binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)
     guard = ("quota", "should-run", "--codex-app", *binding, "--turn-instance-id", "claim-replan")
@@ -465,13 +468,51 @@ def test_periodic_replan_work_requires_live_claim_on_original_binding(tmp_path, 
     assert pending["execution_preparation"]["state"] == "claim_required"
     rc, claim = _run_cli(registry, runtime, "todo", "claim", *binding, "--claimed-by", AGENT_ID, cwd=project)
     assert rc == 0, claim
-    rc, ready = _run_cli(registry, runtime, *guard, cwd=project)
+    capture = tmp_path / "snapshot"
+    rc, ready = _run_cli(registry, runtime, *guard, "--decision-output-dir", str(capture), cwd=project)
     assert rc == 0 and ready["normal_delivery_allowed"], ready
     assert ready["execution_preparation"]["state"] == "ready"
     assert ready["heartbeat_receipt"]["settlement_identity"] == pending["heartbeat_receipt"]["settlement_identity"]
     assert ready["replan_action_packet"]["obligation_id"] == pending["replan_action_packet"]["obligation_id"]
     assert _classification_count(runtime, "quota_slot_spent") == 1
     proof = ready["execution_preparation"]["lease_proof"]
+    if entry != "release":
+        decision = capture / "decision.json"
+        source = json.loads(decision.read_text())
+        assert source["heartbeat_receipt"]["closeout_required"] is True
+        rc, writer = _run_cli(registry, runtime, "quota", "replan-view", "--decision-file", str(decision),
+            "--source-hash", source["contract_binding"]["content_hash"], "--replan-stage", "writeback", cwd=project)
+        assert rc == 0, writer
+        offer = writer["writeback_contract"]["periodic_review"]
+        vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
+            "vision_patch": {"acceptance_summary": "Check the sum."}, "todo_delta": ["retain:" + TODO_ID],
+            "path_delta": {"outcome": "continue", "prior_assumption": "Both inputs are available.",
+                "observed_reality": "Verified the sum.", "retained": ["Check the sum."],
+                "evidence_refs": ["artifact:answer.txt"]},
+            "periodic_review": {**{k: v for k, v in offer.items() if k != "options"}, "review": entry == "review"}}
+        if entry == "review":
+            vision["stride_decision"] = writer["stride_control"]["minimal_example"]
+        (project / "answer.txt").write_text(str(17 + 25))
+        path = tmp_path / "vision.json"
+        path.write_text(json.dumps(vision))
+        values = {"<validated_progress>": "fixture_sum", "<scale>": "implementation", "<outcome>": "outcome_progress"}
+        refresh = [values.get(x, x) for x in shlex.split(writer["settlement_command"])]
+        refresh += ["--agent-vision-json", str(path),
+            "--delivery-boundary", "semantic_closeout", "--settlement-receipt", "--no-global-sync",
+            "--suppress-external-sinks"]
+        assert "--task-lease-idempotency-key=" + proof["idempotency_key"] in refresh
+        version = refresh.index("--task-lease-expected-version") + 1
+        assert refresh[version] == str(proof["expected_version"])
+        stale = refresh.copy()
+        stale[version] = str(proof["expected_version"] + 1)
+        rc, refused = _run_generated_cli(shlex.join(stale), registry_path=registry, cwd=project)
+        assert rc == 1 and not refused["ok"], refused
+        assert _classification_count(runtime, "quota_slot_spent") == 1
+        for _ in range(2):
+            rc, result = _run_generated_cli(shlex.join(refresh), registry_path=registry, cwd=project)
+            assert rc == 0 and result["settlement_progress"]["state"] == "settled", result
+            assert _classification_count(runtime, "quota_slot_spent") == 2
+        return
     rc, released = _run_cli(registry, runtime, "task-lease", "release", "--goal-id", GOAL_ID,
         "--owner", AGENT_ID, "--todo-id", TODO_ID, "--expected-version", str(proof["expected_version"]),
         "--idempotency-key", proof["idempotency_key"], cwd=project)

@@ -286,6 +286,35 @@ test("a retained binding cannot replace fresh same-Todo executable selection", a
   } finally {await rm(root, {recursive: true, force: true});}
 });
 
+test("periodic planning admits delivery only for the original pending task claim", async () => {
+  const {root, identity, event} = await fixture();
+  try {
+    const guard = {...event.details, interaction_mode: "autonomous_replan", prepared_lease_required: true,
+      semantic_replan_obligation_id: "replan-0000000000000001", semantic_replan_review_kind: "periodic_review_due"};
+    const pending = {...guard, delivery_allowed: false, closeout_required: false, claim_lease_epoch: 2};
+    const lease = {prepared_lease_key_sha256: "a".repeat(64), prepared_lease_epoch: 2, prepared_lease_version: 3};
+    const ready = {...guard, ...lease, closeout_required: true};
+    const qualify = (old: JsonObject, current: JsonObject) => heartbeatWorkRequalification(
+      {...event, status: "normal_run", details: old}, current, identity, "open", false);
+    assert.equal(qualify(pending, pending).append, false);
+    for (const changed of [{prepared_lease_epoch: 3}, {closeout_required: false},
+      {semantic_replan_review_kind: "vision_acceptance_gap"}, {semantic_replan_obligation_id: "replan-0000000000000002"}]) {
+      assert.throws(() => qualify(pending, {...ready, ...changed}), /original review/);
+    }
+    assert.throws(() => qualify({...pending, claim_lease_epoch: null}, ready), /pending task claim/);
+    // An open receipt written by an older host may already carry the same lease.
+    const partial = {...pending, ...lease, settlement_receipt_revision: "lease_readiness"};
+    assert.equal(qualify(partial, {...ready, prepared_lease_version: 2}).append, false);
+    for (const old of [pending, partial]) {
+      const admitted = asObject(qualify(old, ready).details);
+      assert.equal(admitted.settlement_receipt_revision, "work_admission");
+      assert.equal(admitted.closeout_required, true);
+      assert.equal(admitted.delivery_allowed, true);
+      assert.equal(qualify(admitted, ready).append, false);
+    }
+  } finally { await rm(root, {recursive: true, force: true}); }
+});
+
 test("review-only reentry keeps a prepared Todo without qualifying delivery or takeover", async () => {
   const {root, request, identity, event, log} = await fixture();
   try {
