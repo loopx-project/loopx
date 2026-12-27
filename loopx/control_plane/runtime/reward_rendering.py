@@ -142,25 +142,6 @@ def _prepare_scope_value(field: str, value: object) -> object:
     return None
 
 
-def _compact_reward_lesson_scope_value(
-    field: str,
-    value: object,
-) -> str | list[str] | dict[str, object] | None:
-    prepared = _prepare_scope_value(field, value)
-    if prepared is None:
-        return None
-    result = _invoke_policy(
-        "compact_reward_lesson_scope_value", {"value": prepared}
-    ).get("value")
-    if result is None or isinstance(result, str):
-        return result
-    if isinstance(result, list) and all(isinstance(item, str) for item in result):
-        return result
-    if isinstance(result, dict):
-        return result
-    raise RuntimeError("Invalid TypeScript compact_reward_lesson_scope_value response")
-
-
 def _prepare_lesson_wire(lesson: Mapping[str, object]) -> dict[str, object]:
     kind = str(_unwrap(lesson.get("kind")) or "").strip()
     summary = str(_unwrap(lesson.get("summary")) or "").strip()
@@ -205,20 +186,6 @@ def _invoke_policy(operation: str, payload: dict[str, object]) -> dict[str, obje
     return response
 
 
-def compact_reward_lesson(lesson: Mapping[str, object]) -> dict[str, object]:
-    """Validate and compact structured lesson guidance attached to a reward."""
-    result = _invoke_policy(
-        "compact_reward_lesson",
-        {
-            "lesson": _prepare_lesson_wire(lesson),
-            "structured_scope_fields": list(HUMAN_REWARD_LESSON_STRUCTURED_SCOPE_FIELDS),
-        },
-    ).get("lesson")
-    if not isinstance(result, dict):
-        raise RuntimeError("Invalid TypeScript compact_reward_lesson response")
-    return result
-
-
 def compact_reward(
     *,
     recorded_at: str | None,
@@ -253,97 +220,28 @@ def compact_reward(
     return result
 
 
-def build_reward_coordination(
-    *,
-    goal_id: str,
-    selected_run: Mapping[str, object],
-    reward: Mapping[str, object],
-    dry_run: bool,
-) -> dict[str, object]:
-    """Build active-state coordination summary and readback pointer metadata."""
-    result = _invoke_policy(
-        "build_reward_coordination",
-        {
-            "goal_id": goal_id,
-            "selected_run": _wire_json(selected_run),
-            "reward": _wire_json(reward),
-            "dry_run": bool(dry_run),
-        },
-    ).get("coordination")
-    if not isinstance(result, dict):
-        raise RuntimeError("Invalid TypeScript build_reward_coordination response")
-    return result
-
-
-def build_active_state_entry(
-    *,
-    reward: Mapping[str, object],
-    active_state_summary: str,
-    project_agent_visibility: Mapping[str, object],
-) -> str:
-    """Format one Progress Ledger entry summarizing a human reward decision."""
-    entry = _invoke_policy(
-        "build_active_state_entry",
-        {
-            "reward": _wire_json(reward),
-            "fallback_recorded_at": now_local(),
-            "active_state_summary": active_state_summary,
-            "project_agent_visibility": _wire_json(project_agent_visibility),
-        },
-    ).get("entry")
-    if not isinstance(entry, str):
-        raise RuntimeError("Invalid TypeScript build_active_state_entry response")
-    return entry
-
-
-def update_frontmatter_timestamp(text: str, updated_at: str) -> str:
-    """Update or append ``updated_at`` inside YAML frontmatter when present."""
-    updated = _invoke_policy(
-        "update_frontmatter_timestamp", {"text": text, "updated_at": updated_at}
-    ).get("text")
-    if not isinstance(updated, str):
-        raise RuntimeError("Invalid TypeScript update_frontmatter_timestamp response")
-    return updated
-
-
-def insert_progress_ledger_entry(
-    text: str, entry: str, updated_at: str
-) -> tuple[str, bool]:
-    """Insert ``entry`` under ``## Progress Ledger`` unless already present."""
-    response = _invoke_policy(
-        "insert_progress_ledger_entry",
-        {"text": text, "entry": entry, "updated_at": updated_at},
-    )
-    updated_text, inserted = response.get("text"), response.get("inserted")
-    if not isinstance(updated_text, str) or not isinstance(inserted, bool):
-        raise RuntimeError("Invalid TypeScript insert_progress_ledger_entry response")
-    return updated_text, inserted
-
-
-def describe_active_state_effect(
-    state_update: Mapping[str, object], *, dry_run: bool
-) -> str:
-    """Describe the active-state writeback outcome in user-facing Markdown."""
-    description = _invoke_policy(
-        "describe_active_state_effect",
-        {"state_update": _wire_json(state_update), "dry_run": bool(dry_run)},
-    ).get("description")
-    if not isinstance(description, str):
-        raise RuntimeError("Invalid TypeScript describe_active_state_effect response")
-    return description
-
-
-def describe_run_overlay_effect(
-    *, appended: bool, dry_run: bool, index_path: str | None
-) -> str:
-    """Describe the run-index overlay write effect."""
-    description = _invoke_policy(
-        "describe_run_overlay_effect",
-        {"appended": bool(appended), "dry_run": bool(dry_run), "index_path": index_path},
-    ).get("description")
-    if not isinstance(description, str):
-        raise RuntimeError("Invalid TypeScript describe_run_overlay_effect response")
-    return description
+def plan_reward(
+    *, goal_id: str, selected_run: Mapping[str, object], reward: Mapping[str, object],
+    dry_run: bool, state_text: str | None,
+) -> tuple[dict[str, object], str | None, str | None, bool]:
+    """Project the run pointer and optional ledger edit from the same snapshot."""
+    result = _invoke_policy("plan_reward", {
+        "goal_id": goal_id,
+        "selected_run": _wire_json(selected_run),
+        "reward": _wire_json(reward),
+        "dry_run": dry_run,
+        "state_text": state_text,
+        "fallback_recorded_at": now_local(),
+    })
+    coordination = result.get("coordination")
+    if not isinstance(coordination, dict):
+        raise RuntimeError("Invalid reward coordination")
+    if state_text is None:
+        return coordination, None, None, False
+    text, entry, inserted = result.get("text"), result.get("entry"), result.get("inserted")
+    if not isinstance(text, str) or not isinstance(entry, str) or not isinstance(inserted, bool):
+        raise RuntimeError("Invalid reward ledger plan")
+    return coordination, text, entry, inserted
 
 
 def render_reward_markdown(payload: Mapping[str, object]) -> str:

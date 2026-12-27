@@ -38,15 +38,8 @@ export const LESSON_KINDS = new Set<string>([
 ]);
 
 const POLICY_OPERATIONS = [
-  "compact_reward_lesson_scope_value",
-  "compact_reward_lesson",
   "compact_reward",
-  "build_reward_coordination",
-  "build_active_state_entry",
-  "update_frontmatter_timestamp",
-  "insert_progress_ledger_entry",
-  "describe_active_state_effect",
-  "describe_run_overlay_effect",
+  "plan_reward",
   "render_reward_markdown",
 ] as const;
 
@@ -465,28 +458,6 @@ export function evaluateRewardRenderingPolicy(rawRequest: unknown): JsonObject {
     "operation",
     "unsupported reward rendering operation",
   );
-  if (operation === "compact_reward_lesson_scope_value") {
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      value: compactScopeValue(request.value),
-    };
-  }
-  if (operation === "compact_reward_lesson") {
-    const scopeFields = Array.isArray(request.structured_scope_fields)
-      ? request.structured_scope_fields.filter(
-          (f): f is string => typeof f === "string",
-        )
-      : [];
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      lesson: compactRewardLesson(
-        requireJsonObject(request.lesson, "lesson"),
-        scopeFields,
-      ),
-    };
-  }
   if (operation === "compact_reward") {
     return {
       schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
@@ -494,61 +465,19 @@ export function evaluateRewardRenderingPolicy(rawRequest: unknown): JsonObject {
       reward: compactReward(request),
     };
   }
-  if (operation === "build_reward_coordination") {
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      coordination: buildRewardCoordination(request),
-    };
-  }
-  if (operation === "build_active_state_entry") {
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      entry: buildActiveStateEntry(request),
-    };
-  }
-  if (operation === "update_frontmatter_timestamp") {
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      text: updateFrontmatterTimestamp(
-        String(request.text ?? ""),
-        String(request.updated_at ?? ""),
-      ),
-    };
-  }
-  if (operation === "insert_progress_ledger_entry") {
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      ...insertProgressLedgerEntry(
-        String(request.text ?? ""),
-        String(request.entry ?? ""),
-        String(request.updated_at ?? ""),
-      ),
-    };
-  }
-  if (operation === "describe_active_state_effect") {
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      description: describeActiveStateEffect(
-        asObject(request.state_update),
-        request.dry_run === true,
-      ),
-    };
-  }
-  if (operation === "describe_run_overlay_effect") {
-    return {
-      schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
-      operation,
-      description: describeRunOverlayEffect(
-        request.appended === true,
-        request.dry_run === true,
-        typeof request.index_path === "string" ? request.index_path : null,
-      ),
-    };
+  if (operation === "plan_reward") {
+    const coordination = buildRewardCoordination(request);
+    const result: JsonObject = {schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA, operation, coordination};
+    if (request.state_text === null) return result;
+    if (typeof request.state_text !== "string") {
+      throw new EffectRuntimeRequestError("expected state_text or null for reward planning");
+    }
+    const reward = asObject(request.reward);
+    const updatedAt = pyStrOrEmpty(reward.recorded_at) || pyStrOrEmpty(request.fallback_recorded_at);
+    if (!updatedAt) throw new EffectRuntimeRequestError("missing reward timestamp");
+    const entry = buildActiveStateEntry({...coordination, reward, fallback_recorded_at: updatedAt});
+    const ledger = insertProgressLedgerEntry(request.state_text, entry, updatedAt);
+    return {...result, entry, inserted: ledger.inserted, text: ledger.inserted ? ledger.text : request.state_text};
   }
   return {
     schema_version: REWARD_RENDERING_POLICY_RESULT_SCHEMA,
