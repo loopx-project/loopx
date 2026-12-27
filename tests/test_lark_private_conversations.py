@@ -2141,6 +2141,8 @@ def test_private_steward_app_recovers_queued_steering_after_restart(tmp_path, mo
             codex_bin=runtime.codex_bin, project_contexts=runtime.project_contexts,
             registry_path=runtime.registry_path,
         )
+        # A stale active Turn would also prevent a claim, masking a lost reservation.
+        assert observer.store.load_session(sid).get("active_turn_id") is None
         observer.codex_home = runtime.codex_home
         observer.manager_scope_resolver = runtime.manager_scope_resolver
         calls = [json.loads(line) for line in capture.read_text().splitlines()]

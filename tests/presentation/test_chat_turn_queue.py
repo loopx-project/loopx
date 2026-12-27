@@ -816,32 +816,12 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         })
         assert code == 409 and err["error_code"] == "queue_steering_source_unavailable", (label, code, err)
 
-    # Matching managed_runtime owner_instruction steers cleanly into the active turn.
-    code, steered = request(f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer", {
-        "target_turn_id": active, "client_ingress_id": "owner-steer-op",
-    })
-    assert code == 200 and steered["status"] == "delivered"
-    assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
-
-    # Already-delivered steering replays idempotently even after session binding drifts,
-    # while session binding drifts (loopx_tools, loopx_mode, upstream_mode, missing identities)
-    # fail closed in canonical TS plan_queued_chat_steering.
+    # Compare drift with a dispatchable instruction while the target is still live.
     from loopx.control_plane import chat_turn_acceptance as cta_mod
-    saved_session = store.load_session(sid)
-    _atomic_write_json(
-        store._session_path(sid),
-        {**saved_session, "managed_permission_mode": "unrestricted_explicit"},
-        preserve_mode=True,
-    )
-    code, replayed_steer = request(f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer", {
-        "target_turn_id": active, "client_ingress_id": "owner-steer-op",
-    })
-    assert code == 200 and replayed_steer["status"] == "delivered"
-    _atomic_write_json(store._session_path(sid), saved_session, preserve_mode=True)
-
-    active_turn_obj = store.load_turn(sid, active)
-    base_turn = store.load_turn(sid, turn_edit["turn_id"])
+    live_session = store.load_session(sid)
+    live_turn = store.load_turn(sid, active)
     for label, session_patch in (
+        ("original", {}),
         ("loopx_tools", {"loopx_tools": True}),
         ("loopx_mode", {"loopx_mode": {"enabled": True}}),
         ("upstream_mode", {"upstream_mode": "goal"}),
@@ -850,16 +830,39 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
         ("missing_managed_agent", {"managed_agent_id": None}),
     ):
         plan = cta_mod.plan_queued_chat_steering(
-            {**saved_session, **session_patch},
-            base_turn,
-            active_turn_obj,
+            {**live_session, **session_patch},
+            edited_turn,
+            live_turn,
             None,
             ingress_id=f"ing-{label}",
             operation_id=f"op-{label}",
             target=active,
             phase="prepare",
         )
-        assert plan == {"action": "reject", "error_code": "queue_steering_source_unavailable"}, label
+        if session_patch:
+            assert plan == {"action": "reject", "error_code": "queue_steering_source_unavailable"}, label
+        else:
+            assert plan["action"] == "dispatch"
+
+    path = f"/api/chat/sessions/{sid}/queue/{turn_steer['turn_id']}/steer"
+    attempt = {"target_turn_id": active, "client_ingress_id": "owner-steer-op"}
+    code, steered = request(path, attempt)
+    assert code == 200 and steered["status"] == "delivered"
+    assert store.load_turn(sid, turn_steer["turn_id"])["status"] == "completed"
+
+    # Drift permissions only after release. Restoring a live snapshot here
+    # would resurrect the completed target and block the next claim.
+    assert runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)["status"] == "completed"
+    saved_session = store.load_session(sid)
+    assert saved_session.get("active_turn_id") is None
+    _atomic_write_json(
+        store._session_path(sid),
+        {**saved_session, "managed_permission_mode": "unrestricted_explicit"},
+        preserve_mode=True,
+    )
+    assert request(path, attempt) == (code, steered)
+    _atomic_write_json(store._session_path(sid), saved_session, preserve_mode=True)
+    assert sum(json.loads(line)["method"] == "turn/steer" for line in capture.read_text().splitlines()) == 1
 
     # Strict Python facade decode rejects empty, duplicate, non-list, non-string, and non-subset outputs.
     from loopx.chat import ingress_queue as iq_mod
@@ -898,10 +901,6 @@ def test_managed_owner_instruction_queue_allows_edit_cancel_and_steer_while_non_
     assert closed_queue["turns"] and all(row["input_mutation_allowed"] is False for row in closed_queue["turns"])
     store.update_session(sid, status=orig_status)
 
-    # Release the active turn and verify the edited owner_instruction is claimed with new text,
-    # while the cancelled and steered owner_instructions are never claimed.
-    runtime.interrupt_turn(session_id=sid, turn_id=active)
-    runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
     claimed_turns = []
     while (next_turn := store.claim_next_queued_turn(sid, host_claim_id="test-owner-claim")) is not None:
         claimed_turns.append((next_turn["turn_id"], next_turn["message"]))
