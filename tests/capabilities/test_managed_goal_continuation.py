@@ -2595,7 +2595,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
 
     collect_calls = 0
     admission_calls = 0
-    observed_statuses: list[dict[str, object]] = []
+    observed_statuses: list[object] = []
 
     def fake_collect_status(**_kwargs):
         nonlocal collect_calls

@@ -26,6 +26,7 @@ from .review_body import (
     normalized_review_prose,
     parse_model_reviewer_line,
     public_redaction_errors,
+    review_agent_header,
     review_section_text,
     reviewer_declaration_lines,
     visible_review_text,
@@ -722,6 +723,21 @@ def check_review_result(
         if isinstance(raw_expected_role, str) and raw_expected_role.strip()
         else None
     )
+    if isinstance(packet_request, Mapping):
+        header = review_agent_header(
+            packet_request.get("agent_id"), expected_review_role,
+            str(matches[0].get("head_oid") or ""), declaration,
+        )
+        if header:
+            visible = [line.rstrip() for line in visible_review_text(body_text).splitlines()]
+            expected = [line.rstrip() for line in header.splitlines()]
+            if declaration.get("declared_model") == "MODEL" or declaration.get("declared_provider") == "PROVIDER":
+                errors.append("reviewer:unfilled_agent_header")
+            if visible[:4] != expected or any(
+                re.match(r"(?i)^(reviewer-role|review-agent|head)\s*:", line.strip().replace("**", ""))
+                for line in visible[4:]
+            ):
+                errors.append("reviewer:invalid_agent_header")
     errors.extend(_reviewer_errors(
         declaration,
         body_text,

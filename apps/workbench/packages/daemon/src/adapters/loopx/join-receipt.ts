@@ -4,10 +4,13 @@ import { join } from 'node:path';
 import { HttpError } from '../../errors.js';
 import type { JoinCoreBindingResult } from './core.js';
 
-interface JoinReceipt {
+export interface JoinReceipt {
   threadId: string;
   turnId?: string;
-  coreBinding: JoinCoreBindingResult;
+  coreBinding?: JoinCoreBindingResult;
+  managedAgentId?: string;
+  sessionId?: string;
+  delivery?: 'uncertain';
 }
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');

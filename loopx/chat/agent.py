@@ -30,6 +30,7 @@ from ..hosts.errors import (
     UNSUPPORTED_MODEL_NEXT_ACTION as UNSUPPORTED_MODEL_NEXT_ACTION,
     UNSUPPORTED_MODEL_SUMMARY as UNSUPPORTED_MODEL_SUMMARY,
 )
+from ..extensions.process_runtime import check_executor_wait
 from ..presentation.codex_activity import CodexActivitySteps
 from . import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -194,7 +195,7 @@ class CodexChatAgentSession:
     reasoning_effort: str | None = None
     resolved_reasoning_effort: str | None = None
     service_tier: str | None = None
-    response_timeout_sec: float = 30.0
+    response_timeout_sec: float | None = None
     idle_timeout_sec: float | None = None
     hard_timeout_sec: float | None = None
     next_request_id: int = 5
@@ -270,7 +271,7 @@ class CodexChatAgentSession:
         work_dir: Path,
         goal_id: str | None,
         objective: str,
-        response_timeout_sec: float = 30.0,
+        response_timeout_sec: float | None = None,
         idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None,
         resume_thread_id: str | None = None,
@@ -699,7 +700,7 @@ class CodexChatAgentSession:
             )
             if permissions_profile:
                 session._public_source_read_context = codex_context.public_source_read_context(host_config or {})
-            if read_only_review and session._background_terminals(time.monotonic() + response_timeout_sec):
+            if read_only_review and session._background_terminals(None if response_timeout_sec is None else time.monotonic() + response_timeout_sec):
                 raise session._runtime_error("The interrupted conversation still has background work; result review stopped.")
             # Chat keeps its Goal binding in LoopX's local Session state and supplies
             # that public-safe context in each Turn prompt. Codex Goal mode is reserved
@@ -800,14 +801,17 @@ class CodexChatAgentSession:
 
         # Serialization, delivery and response share the original RPC/Turn
         # deadline. No shorter send budget may reject an otherwise valid frame.
-        dispatch_deadline = deadline if deadline is not None else time.monotonic() + self.response_timeout_sec
-        if not self._write_lock.acquire(timeout=max(0, dispatch_deadline - time.monotonic())):
+        if deadline is None:
+            while not self._write_lock.acquire(timeout=0.5):
+                check_executor_wait()
+        elif not self._write_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             raise self._timeout_error("response_timeout", "Codex input dispatch timed out.")
         try:
             with write_guard():
                 process = self.process
+                check_executor_wait()
                 try:
-                    if time.monotonic() >= dispatch_deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         # Canonical admission itself can consume the remaining
                         # budget. No writer started, but this Session still
                         # retires its peer before releasing the launch fence.
@@ -821,7 +825,7 @@ class CodexChatAgentSession:
                     if turn_start:
                         self._first_rollout = None
                     write_process_stdin_before_deadline(
-                        process, frame, deadline=dispatch_deadline,
+                        process, frame, deadline=deadline,
                         cancel_and_reap=lambda: force_terminate_process(
                             process, process_tree_owned=self.process_tree_owned,
                         ),
@@ -830,6 +834,8 @@ class CodexChatAgentSession:
                     raise self._timeout_error(
                         "response_timeout", "Codex input dispatch timed out."
                     ) from exc
+                except CodexChatAgentError:
+                    raise
                 except RuntimeError as exc:
                     raise self._runtime_error("Codex native input cleanup could not be confirmed.") from exc
         finally:
@@ -840,6 +846,8 @@ class CodexChatAgentSession:
 
     def _unwrap_stream_message(self, raw: dict[str, Any] | Exception) -> dict[str, Any]:
         if isinstance(raw, EOFError):
+            # Other RPCs share this reader. Every waiter must see terminal EOF.
+            self.messages.put(raw)
             raise self._runtime_error(
                 "Codex app-server closed before completing the request."
             )
@@ -1010,18 +1018,25 @@ class CodexChatAgentSession:
         with self._response_waiters_lock:
             self._response_waiters[request_id] = waiter
         try:
-            response_deadline = time.monotonic() + self.response_timeout_sec
-            deadline = min(deadline, response_deadline) if deadline is not None else response_deadline
+            if self.response_timeout_sec is not None:
+                response_deadline = time.monotonic() + self.response_timeout_sec
+                deadline = min(deadline, response_deadline) if deadline is not None else response_deadline
             # A per-Turn guard replaces the session default. Acquire it only
             # inside the actual write, after waiting for the native write lock.
             if write_guard is None and method == "turn/start":
                 write_guard = self._launch_guard
-            self._write(
-                {"id": request_id, "method": method, "params": params},
-                **({"write_guard": write_guard, "deadline": deadline} if write_guard is not None else {}),
-            )
+            packet = {"id": request_id, "method": method, "params": params}
+            if write_guard is None:
+                self._write(packet)
+            else:
+                self._write(packet, write_guard=write_guard, deadline=deadline)
+            next_check = time.monotonic() + 0.5
             while True:
-                if time.monotonic() >= deadline:
+                if deadline is None and time.monotonic() >= next_check:
+                    check_executor_wait()
+                    next_check = time.monotonic() + 0.5
+                remaining = 0.1 if deadline is None else min(0.1, deadline - time.monotonic())
+                if remaining <= 0:
                     raise self._timeout_error("response_timeout", "Codex app-server timed out.")
                 try:
                     message = waiter.get_nowait()
@@ -1030,11 +1045,8 @@ class CodexChatAgentSession:
                     # dispatch fence for its next event. Wait on the response,
                     # which wakes immediately, rather than on that reader's lock.
                     if not self._message_dispatch_lock.acquire(blocking=False):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            continue
                         try:
-                            message = waiter.get(timeout=min(0.1, remaining))
+                            message = waiter.get(timeout=remaining)
                         except queue.Empty:
                             continue
                         break
@@ -1042,13 +1054,8 @@ class CodexChatAgentSession:
                         try:
                             message = waiter.get_nowait()
                         except queue.Empty:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise self._timeout_error(
-                                    "response_timeout", "Codex app-server timed out."
-                                )
                             try:
-                                raw = self.messages.get(timeout=min(0.1, remaining))
+                                raw = self.messages.get(timeout=remaining)
                             except queue.Empty:
                                 continue
                             message = self._unwrap_stream_message(raw)
@@ -1135,7 +1142,7 @@ class CodexChatAgentSession:
         selected_turn_id = str(turn_id or self.current_turn_id or "").strip()
         if not selected_turn_id:
             return
-        deadline = time.monotonic() + self.response_timeout_sec
+        deadline = time.monotonic() + (self.response_timeout_sec or 30.0)
         interrupted = False
         while True:
             native_turn = next((turn for turn in self._control_items(
@@ -1186,7 +1193,7 @@ class CodexChatAgentSession:
         candidates = list(dict.fromkeys(turn_ids))
         if not candidates:
             return []
-        deadline = time.monotonic() + self.response_timeout_sec
+        deadline = time.monotonic() + (self.response_timeout_sec or 30.0)
         live_items = {terminal["itemId"] for terminal in self._background_terminals(deadline)}
         if not live_items:
             return []
@@ -1229,7 +1236,7 @@ class CodexChatAgentSession:
                 owned_items.add(item_id)
         return owned_items
 
-    def _background_terminals(self, deadline: float) -> list[dict[str, Any]]:
+    def _background_terminals(self, deadline: float | None) -> list[dict[str, Any]]:
         terminals = list(self._control_items("thread/backgroundTerminals/list", {}, deadline))
         for terminal in terminals:
             if any(not isinstance(terminal.get(key), str) or not terminal[key]
@@ -1237,7 +1244,7 @@ class CodexChatAgentSession:
                 raise self._runtime_error("Codex returned an unbound background terminal.")
         return terminals
 
-    def _control_items(self, method: str, params: dict[str, Any], deadline: float) -> Iterator[dict[str, Any]]:
+    def _control_items(self, method: str, params: dict[str, Any], deadline: float | None) -> Iterator[dict[str, Any]]:
         cursor = None
         seen_cursors: set[str] = set()
         while True:
@@ -1264,7 +1271,7 @@ class CodexChatAgentSession:
         delivery, additional user input and unreadable inventories stop recovery.
         This is adapter IO evidence, never permission to reopen a Core Turn.
         """
-        deadline = time.monotonic() + min(self.response_timeout_sec, 5.0)
+        deadline = time.monotonic() + min(self.response_timeout_sec or 5.0, 5.0)
 
         def failed_turn(*, await_terminal: bool = False) -> dict[str, Any] | None:
             while True:

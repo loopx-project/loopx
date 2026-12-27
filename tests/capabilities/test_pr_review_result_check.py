@@ -1797,6 +1797,32 @@ def test_smoke_only_pr_retains_repeat_offender_escalation_and_pure_non_test_prs_
         assert check_review_result(packet, result)["ok"]
 
 
+def test_review_seat_self_report_and_non_seat_privacy():
+    from loopx.capabilities.pr_review_queue.review_body import review_agent_header
+
+    packet, result = _review()
+    role = "gpt-red-line-and-post-merge-sweeper"
+    packet["request"] = {"agent_id": "review-b", "reviewer_role": role}
+    reviewer = result["reviewer"]
+    reviewer["declared_review_role"] = role
+    head = "a" * 40
+    assert not review_agent_header("other", role, head, reviewer)
+    assert not review_agent_header("review-b", None, head, reviewer)
+    assert not review_agent_header("review-b", "bad\nrole", head, reviewer)
+    assert not review_agent_header("review-b", role, head, {"actor_kind": "human_operator"})
+    original = result["review_body"]
+    for model, provider in (("Example Model 1", "Example Provider"), ("MODEL", "PROVIDER")):
+        reviewer.update(declared_model=model, declared_provider=provider)
+        header = review_agent_header("review-b", role, head, reviewer)
+        assert header.startswith(f"Reviewer: model_agent · {model} · {provider} · self_reported · role={role}")
+        result["review_body"] = original.replace(REVIEWER_LINE, header)
+        check = check_review_result(packet, result)
+        if model == "MODEL":
+            assert "reviewer:unfilled_agent_header" in check["errors"]
+        else:
+            assert check["ok"], check
+
+
 def test_goal_bound_reviewer_role_and_antigravity_cli_execution_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1900,6 +1926,21 @@ def test_goal_bound_reviewer_role_and_antigravity_cli_execution_identity(
         "Reviewer: model_agent · gemini-4-carbon-low · Google · runtime_reported · low",
         with_role_line,
     )
+    header = with_role_line + "  \nReviewer-Role: review_agent  \nReview-Agent: review-a  \nHead: " + "a" * 40
+    original = result["review_body"]
+    for invalid in (
+        with_role_line,
+        header.replace("review-a", "review-b"),
+        header.replace("review_agent", "author"),
+        header.replace("a" * 40, "b" * 40),
+        header + "\nReview-Agent: review-b",
+        header.replace("Review-Agent: review-a", "<!-- Review-Agent: review-a -->"),
+    ):
+        bad = dict(result, review_body=original.replace(with_role_line, invalid))
+        assert "reviewer:invalid_agent_header" in check_review_result(
+            packet, bad, current_execution=observed_later
+        )["errors"]
+    result["review_body"] = original.replace(with_role_line, header)
     ok_check = check_review_result(packet, result, current_execution=observed_later)
     assert ok_check["ok"] is True, ok_check
     assert ok_check["reviewer_execution_current_checked"] is True

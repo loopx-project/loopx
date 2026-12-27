@@ -11,6 +11,13 @@ from test_native_steward_private import steward  # noqa: F401
 from test_manager_context_roundtrip import flow  # noqa: F401
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.extensions.lark.conversation_identity import identity_ref
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="chat-conv-bind-rt-"):
+        yield
 
 
 @pytest.mark.parametrize("fault", ["revoked", "reservation-crash"])
@@ -649,11 +656,15 @@ def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch
     for i in range(200 - len(store.messages(sid))):
         store.append_message(sid, role="user", text=f"Independent history row {i}")
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=tid)
-    load_turn, reads = store.load_turn, []
+    load_turn, collab_turns, reads = store.load_turn, store.collaboration_turns, []
     def observed(*args):
         reads.append(args)
         return load_turn(*args)
+    def observed_batch(session_id, turn_ids):
+        reads.extend((session_id, turn_id) for turn_id in turn_ids)
+        return collab_turns(session_id, turn_ids)
     monkeypatch.setattr(store, "load_turn", observed)
+    monkeypatch.setattr(store, "collaboration_turns", observed_batch)
     first = project_chat_session_snapshot(root, store, sid, registry=registry, message_limit=200)
     assert reads == [], "A page without the original carrier must not project off-page Turns"
     assert not any(row.get("collaboration") for row in first["messages"])
@@ -848,9 +859,8 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
     from loopx.control_plane.collaboration.peers import request_local_chat_collaboration
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_review import review_bundle
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
     root = runtime.coordination_runtime_root
     state = workspace / "state.md"
@@ -1002,9 +1012,8 @@ def test_calendar_review_delivers_to_default_steward_and_advances_original_windo
     from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from tests.capabilities.test_periodic_report_pending_intent import _write_editorial_response
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
     root = runtime.coordination_runtime_root
     state = workspace / "state.md"

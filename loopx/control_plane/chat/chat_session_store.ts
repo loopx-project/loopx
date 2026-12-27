@@ -1840,7 +1840,7 @@ export async function handoffCheck(params: JsonObject): Promise<JsonObject> {
   return await withChatLocks(paths, [sPath], async () => {
     const parsed = await loadSessionParsed(sPath, paths);
     const row = parsed?.value;
-    const settled = await settleExpiredQueuedTurnsUnlocked(paths, sid, Date.now());
+    const settled = await settleExpiredQueuedTurnsUnlocked(paths, sid, Date.now(), { requireIdle: true });
     if (
       !row ||
       !jsonDeepEqualWithNumbers(row, parsed.numbers, expected, expectedNumbers) ||

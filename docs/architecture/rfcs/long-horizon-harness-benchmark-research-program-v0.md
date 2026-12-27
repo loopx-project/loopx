@@ -492,9 +492,10 @@ into one number or into the ALE/LHTB/DeepSWE results.
 
 ### 3.8 External Benchmark Survey and Priority Ranking (2026-11)
 
-This 2026-11-15 audit (with a 2026-12-08 addendum adding `Infrathon`) updates
+This 2026-11-15 audit (with a 2026-12-08 addendum adding `Infrathon` and a
+2026-12-25 addendum adding `RSIBench-Infra`) updates
 the August 2026 six-benchmark primer (§3.1–§3.7) and guides integration
-sequencing (§9, §11) across EdgeBench and 21 external benchmarks. Rankings weigh
+sequencing (§9, §11) across EdgeBench and 22 external benchmarks. Rankings weigh
 four empirical criteria: (1) remaining frontier
 headroom against pure base-model scaling, (2) verifier determinism, resistance to
 Goodharting, and availability of continuous or multi-unit progress signals, (3)
@@ -524,6 +525,7 @@ baseline parity and clean E0–E2 lifecycle, integrity, and countability gates
 | **P1** | **WideSearch** | `200` (`100 EN + 100 ZH`, `18` industries); `44+` pages / `~2.3h` human time | Automated atomic table grader (`Item F1` / `Row F1` + binary `SR`); non-deterministic live web drift | Frontier `SR <= 5.1%` (`o3` multi-agent `5.1%`, single-agent `4.5%`, `Gemini 2.5 Pro 4.3%`); high fit for completeness/fan-out, low–med for iterative RSI | **Adapter + `pier` templates ready** (`widesearch/` `592` LOC, `0` executed runs); requires Linux/cloud `$HOME` bind mounts (macOS `/tmp` fails Colima) & `permitted_solving` network |
 | **P1** | **KernelBench / AlgoTune** | `KernelBench`: `250` PyTorch/CUDA ops (`L1–L3`+`L4`); `AlgoTune`: `154` SciPy/sklearn/CVXPY funcs | Deterministic correctness + GPU (`fast_p`) or CPU geom-mean speedup | `KernelBench` `<20% fast_1`; `AlgoTune` `AlgoTuner 1.72x` (`~2.05x` frontier); pure objective speedup for evolutionary/RLVR loops | **`0` code** in repo; `KernelBench` requires **NVIDIA CUDA/Triton GPU Linux/Modal** (impossible on Mac); `AlgoTune` requires **pinned multi-core Linux x86\_64** timing host |
 | **P1** | **Infrathon** | `25` AI Infra optimization tasks (`10` training + `15` inference: `11` `12h` operator + `5` `24h` module + `9` `24h` system) | Pre-GPU CPU LLM integrity review (`PASS`/`VIOLATION` via `SFORGE_LLM_JUDGE_MODEL`) + isolated held-out GPU Judge; best valid scalar score within budget | Across `150` runs (`6` models, `10,000+` H100 GPU-h), **`135/150` (`90%`)** improve best valid score in second half; equal-GPU-h Best-of-$n$ TTS reaches only **`79.4%`** (`2x T/2`) and **`77.3%`** (`4x T/4`) of continuous `24h` runs on system tasks (`4/4` pairings favor `24h`); directly stresses §2.2 rule-violation, bad local self-test, and premature-stop regimes | **SForge-compatible (`0` Infrathon-specific LOC yet; high `benchmark/edgebench/` reuse)**; `sforge/` is `Apache-2.0`, `tasks/`/judges/launchers are **`PolyForm-Noncommercial-1.0.0`** w/ manifest-scoped gated HF assets (`Infrathon/Infrathon`), separately revision-pinned upstream HF model checkpoints, `infrathon/infrathon` base images, and per-task local launcher preflight steps; **all `25` tasks require NVIDIA Hopper GPU (`0` CPU-only)**: **`11/25` `1x` GPU (`--shared-gpu`)**, **`10/25` `2x` GPUs (`21/25` `<=2` GPUs)**, `3/25` `7–8` GPUs, `1/25` `8x` P2P GPUs |
+| **P1** | **RSIBench-Infra** *(Full `20` paper / `RSIBench-Infra-Lite` `5` open-source)* | Paper Full: `20` tasks (`16` inference + `4` training, up to `32x` NVIDIA GPU / Ascend NPU); open-source **`RSIBench-Infra-Lite`**: `5` single-H200 inference tasks (`SGLang`/`vLLM`/`vLLM-Omni`); `8h` (`28800s`) solve budget | `/logs/submission/submit_oci.tar.gz` OCI layer submission -> isolated verifier (`54000s` timeout; `3600s` full-window long-context stress test) w/ deterministic accuracy gates + GRM trajectory/patch compliance veto (`succ_quality.toml`, default `openai/gpt-5.6-sol`); outputs `performance_score`, `reward`, and analytical SOL-normalized `sol_score` (`Oracle=0.500`, `SOL=1.000`) | Full `20` tasks: `66.2%` of runs beat `1.10x` valid speedup; strongest full-coverage (`20/20`) run `GPT-6 Astra + Codex` reaches **`0.667` mean `sol_score`**, `1.33x` median speedup, **`80% >=1.1x`**; `Claude Opus 5.5 + Claude Code` (`0.711` on `10/20` Full / `0.798` on `3/5` Lite) is partial coverage due to HTTP 400 safety refusals; OpenCode models score `0.570–0.627` with real gate zero-outs and `<1.0x` regressions (`infer-wan2p2ti2v-5b`, `infer-glm5p3flash-320b`, `train-qwen3-*`) | **Harbor-native (`0` RSIBench-specific LOC yet; converges onto unified `benchmark/runtime/` Harbor entrypoint)**; **`MIT` license** (`laude-institute/harbor 0.21.0`, `harbor-rewardkit 0.1.7`, Harbor Hub `rsibench-infra/rsibench-infra-lite`); `verify/README.md` excludes training/audio/embodied/live-video verifiers in Lite; default `configs/harbor-modal.yaml` uses **`3x H200`/task** (`agent`/`benchmark`/`serve`) vs **`--local-mode` `1x H200`** (`reuse_resources` vs `strict` `baseline_policy`); Git repo omits bulk eval data (`open-lite-data.json` SHA-256 Modal Volume upload) while Harbor Hub bundles dataset assets + `RSIBENCH_MODEL_CACHE_DIR`/`RSIBENCH_OFFLINE`; published H200 Oracle disables GRM whereas formal runs mandate `GRM_JUDGE_*` |
 | **P2** | **ALE-Bench (SakanaAI)** *(distinct from `ALE`)* | `40` AtCoder Heuristic Contest tasks (`C++/Rust/Py`, `300+` cases); `150`-step loops | Deterministic relative heuristic score | Strong 1-shot vs iterative separation; trails human consistency | **`0` active code** in repo; heavy multi-core Linux/AWS Docker; upstream rules bar bundling private seeds/inputs |
 | **P2** | **StartupBench** | `97` deliverable tasks (`DOCX/XLSX/PPTX/PDF`, `6` domains, `25.3` rubrics/task) | Evidence views + weighted Agent-as-Judge `0–100` (`pass >= 90`, `92%` human agr.) | Top avg `Kimi-k3 73.67`, top `pass@1` `GPT-5.6-sol 31.27%`; low–med RSI fit (open-ended deliverable rubric) | **`0` active code** in repo (planned §3.4/§9.4); multi-turn office-artifact API + Judge boundary; non-GPU |
 | **P2** | **MLE-bench** | `75` Kaggle tasks (`22` Lite `158 GB`, `3.3 TB` total); `24h` std (LB paused `2026-04`) | Deterministic Kaggle metric + medal thresholds | Main SOTA `64.44±1.18%`; contamination risk on older Kaggle comps | **`0` active code** in repo; prohibitive infra (`36 vCPU`, `440 GB RAM`, `24 GB A10 GPU`, `3.3 TB` disk, Kaggle auth/LFS) |
@@ -634,9 +636,63 @@ complete cost accounting under §6.2.
    GPU-name-disambiguated and oracle-requalified Hopper `H20 96 GB` `sm_90` per
    upstream `docs/NEW_HARDWARE.md`, never pooling raw throughput or latency
    scores across GPU card types).
-5. **Platform execution constraints:** Do not run score-countable benchmarks for Linux-seccomp,
+5. **`RSIBench-Infra` P1 Harbor-ecosystem positioning, Full vs. `Lite` scope, partial-coverage/negative-optimization caveats, and asset/GRM/cost guardrails:**
+   [`GenSI-THUAIR/RSIBench-Infra`](https://github.com/GenSI-THUAIR/RSIBench-Infra)
+   (pinned `bb77cf14c9b1e122db8c28256936fdf8ba0f7d2f`, `MIT` license; paper
+   [`arXiv:2611.24395v2`](https://arxiv.org/abs/2611.24395v2); leaderboard repo
+   [`rsibench-infra/rsibench-infra.github.io`](https://github.com/rsibench-infra/rsibench-infra.github.io)
+   @ `cd8858f535ad57011312072e825d9a4ce48f60cc`) is ranked **P1** as a
+   Harbor-native (`laude-institute/harbor 0.21.0`, `harbor-rewardkit 0.1.7`),
+   `MIT`-licensed production inference-optimization complement to SForge /
+   `PolyForm-Noncommercial-1.0.0` `Infrathon`; it does not replace GPU-free
+   **P0** benchmarks. Evaluation scope must strictly separate the paper's **Full
+   `20`-task** suite (`16` inference + `4` training, scaling up to `32x` NVIDIA
+   GPU / Ascend NPU) from the currently open-sourced **`RSIBench-Infra-Lite`
+   `5`-task single-H200 inference subset** (`infer-qwen3p8-27b`,
+   `infer-museglimmer-30b`, `infer-qwen3vl-32b`, `infer-llada2p1mini-16b`,
+   `infer-wan2p2ti2v-5b`, spanning SGLang, vLLM, and vLLM-Omni; upstream
+   `verify/README.md` explicitly excludes training, speech/audio, embodied, and
+   real-time video verifiers). Frontier reporting must preserve coverage and
+   failure caveats: across Full `20` tasks, `66.2%` of evaluated samples achieve
+   `>1.10x` valid speedup and full-coverage (`20/20`) `GPT-6 Astra + Codex`
+   reaches `0.667` mean `sol_score` (`1.33x` median speedup, `80% >=1.1x`),
+   whereas `Claude Opus 5.5 + Claude Code` (`0.711` on `10/20` Full / `0.798`
+   on `3/5` Lite) reflects **partial coverage** caused by HTTP 400
+   safety-policy refusals and cannot be pooled as a full-set average; OpenCode
+   runs (`0.570–0.627`) document real accuracy-gate zero-outs and `<1.0x`
+   negative-optimization regressions on `infer-wan2p2ti2v-5b`,
+   `infer-glm5p3flash-320b`, and `train-qwen3-*`. Each task enforces an `8h`
+   (`28800s`) solve budget and `/logs/submission/submit_oci.tar.gz` OCI
+   filesystem-layer submission graded by an isolated verifier (`54000s` timeout,
+   including `3600s` full-window stress testing on long-context tasks) that
+   applies deterministic accuracy gates (`LongBench v2` `24k`/`128k`/`256k`
+   floors, `MMMU` `847` items, `Wan2.2` LPIPS + temporal `25%`
+   positive/negative separation calibration) plus a GRM trajectory-and-patch
+   compliance veto (`succ_quality.toml`, default `openai/gpt-5.6-sol`),
+   emitting `performance_score`, `reward`, and analytical SOL-normalized
+   `sol_score` (`Oracle = 0.500`, `SOL = 1.000`; note that some SOL bounds such
+   as Qwen3.8 and Muse are analytical prefix-rate extrapolations rather than
+   empirically attained ceilings). Engineering and cost guardrails: default
+   `configs/harbor-modal.yaml` allocates **`3x H200` per task**
+   (`agent`/`benchmark`/`serve`), distinct from **`--local-mode` `1x H200`**
+   single-GPU execution and `baseline_policy` (`reuse_resources` vs `strict`);
+   the Git source repository omits bulk evaluation datasets (requiring
+   SHA-256-verified `open-lite-data.json` uploads to a Modal Volume), whereas
+   Harbor Hub dataset `rsibench-infra/rsibench-infra-lite` bundles dataset
+   assets alongside `RSIBENCH_MODEL_CACHE_DIR` / `RSIBENCH_OFFLINE` offline
+   caching; **upstream's published H200 Oracle baseline did not enable the GRM
+   compliance judge while formal runs require `GRM_JUDGE_*`**, so any LoopX
+   `C2`/`C3` comparison must first verify GRM-enabled Oracle parity, execute
+   the §5.2 Raw-Artifact Reset Baseline, include Modal GPU/CPU + GRM judge API
+   + solver model costs inside §6.2 full marginal cost accounting, lock a
+   single GPU hardware tier (`H200` and `H20` must never be pooled), never
+   vendor upstream task prompts, reference solutions, trajectories, or
+   anti-contamination canaries into LoopX, and gate any paid Modal/cloud GPU or
+   judge API execution on unified `benchmark/runtime/` Harbor readiness plus
+   explicit owner budget approval.
+6. **Platform execution constraints:** Do not run score-countable benchmarks for Linux-seccomp,
    `iptables`, CUDA, or multi-core timing suites (`EdgeBench`, `FrontierCS-2`,
-   `KernelBench`, `AlgoTune`, `Infrathon`, `SWE-bench Pro`, `tb-science`) on macOS ARM64
+   `KernelBench`, `AlgoTune`, `Infrathon`, `RSIBench-Infra`, `SWE-bench Pro`, `tb-science`) on macOS ARM64
    Rosetta/QEMU emulation; run them on pinned Linux x86\_64 (and dedicated CUDA
    or cloud hosts where required), and avoid macOS `/tmp` bind mounts on Colima
    (`widesearch/pier/README.md`).
@@ -1993,6 +2049,7 @@ This is a living research RFC, not a frozen benchmark snapshot.
 | 2026-11-15 | Codify the Bitter-Lesson boundary and five governed control-plane failure regimes (§2.2), require a matched, fully costed Raw-Artifact Reset Baseline (newly run or qualified historical reuse) for C2/C3 claims on episodic RSI / scalar optimization tracks (§5.2), and adopt the 2026-11 benchmark portfolio ranking (§3.8): **P0** (`EdgeBench`, `FrontierCS-2`, `LHTB / LHTB 2.0`, `LoopsBench`), **P1** (`SWE-Marathon`, `PaperBenchX` over `PaperBench`, `ALE` distinct from `ALE-Bench`, `WideSearch`, `KernelBench` / `AlgoTune`), **P2** (`ALE-Bench`, `StartupBench`, `MLE-bench`, `tb-science` episodic transfer samples only—excluded from RSI due to CI-locked `28800s` budget and 100% binary `reward.txt`), and **Control-Only / Deprioritized** (`DeepSWE`, `SWE-bench Pro`, `CORE-Bench`, `ScienceAgentBench`, `BixBench`, `FrontierScience`, deprecated `RE-Bench`), gating multi-arm expansion on unified `benchmark/runtime/` + Stop-hook E0–E2 readiness and Linux x86\_64 / GPU hosts. |
 | 2026-11-22 | Codify the fail-closed **Four-Tier Verification Funnel** (§5.5: Tier 0 offline invariants/`benchmark/proxy_order.py` proving E0 only -> Tier 1 sub-horizon fast efficiency-parity gate -> Tier 2 quiescent checkpoint counterfactual calibration where a §8.7 restore seam is proven, keeping §8.7 matched from-start comparisons valid without fabricating checkpoint forks or relaxing restore verification -> Tier 3 replicated promotion under either the native benchmark horizon or a separate, predeclared extended-budget probe such as `3h` native LHTB 2.0, `5h` native FrontierCS-2, `10h+` extended LHTB 2.0/FrontierCS-2, or `18h–20h` EdgeBench, separating single-study `C2` from cross-family `C3`). Native budget remains the official comparability and leaderboard contract, not an internal research ceiling; extended probes must match every arm and report a C2 claim only for the selected budget without pooling or relabeling native cells. This keeps §4 C2–C4 claim thresholds and §11.2 readiness gates intact while letting runtime/protocol optimizations prune regressions cheaply and long-horizon advantages be tested honestly. |
 | 2026-12-08 | Add `Infrathon` (`arXiv:2611.11995`, `InfrathonX/Infrathon`) to §3.8 as a **P1** GPU long-horizon AI Infra RSI candidate benchmark (`21` external benchmarks total), documenting its EdgeBench SForge lineage (`sforge/` `Apache-2.0` vs external non-vendored `PolyForm-Noncommercial-1.0.0` `tasks/`/judges), three external asset categories paired with per-task launcher preflight (manifest-declared gated `Infrathon/Infrathon` assets distinct from public Work fixtures, separately revision-pinned upstream HF model checkpoints/licenses, and `infrathon/infrathon` base images plus local holdout/quality-control archive preflight steps), four-tier Hopper GPU footprint (`0` CPU-only tasks; `11/25` `1x` `--shared-gpu` including `2` `24h` inference-system tasks and `9` `12h` operators, `21/25` `<=2` GPUs), mandatory §5.2 Raw-Artifact Reset Baseline + §6.2 `SFORGE_LLM_JUDGE_MODEL` full marginal cost accounting + single-hardware-profile comparability (`H100` vs oracle-requalified `H20 96 GB`), and gating any cloud/GPU execution on unified SForge pilot E0–E2 readiness and explicit owner GPU budget authorization. |
+| 2026-12-25 | Add `RSIBench-Infra` (`arXiv:2611.24395v2`, `GenSI-THUAIR/RSIBench-Infra` @ `bb77cf14c9b1`, `MIT` license) to §3.8 as a **P1** Harbor-native GPU AI Infra long-horizon candidate benchmark (`22` external benchmarks total, complementary to SForge/`PolyForm-Noncommercial-1.0.0` `Infrathon`), distinguishing paper Full `20` tasks (`16` inference + `4` training, up to `32x` GPU/NPU) from open-source `RSIBench-Infra-Lite` (`5` single-H200 inference tasks across SGLang/vLLM/vLLM-Omni; training/audio/embodied/live-video verifiers excluded), recording partial-coverage (`Claude Opus 5.5` HTTP 400 refusals) and `<1.0x`/gate-zero-out caveats, `8h` (`28800s`) solve + `/logs/submission/submit_oci.tar.gz` + `54000s` isolated verifier + GRM veto (`succ_quality.toml`, default `openai/gpt-5.6-sol`) + analytical SOL-normalized `sol_score`, `configs/harbor-modal.yaml` `3x H200` vs `--local-mode` `1x H200` and `baseline_policy`, Git repo `open-lite-data.json` Modal Volume vs Harbor Hub `rsibench-infra/rsibench-infra-lite` + `RSIBENCH_MODEL_CACHE_DIR`/`RSIBENCH_OFFLINE` assets, GRM-enabled Oracle parity requirement before `C2`/`C3` claims alongside §5.2/§6.2 and strict `H200` vs `H20` separation, anti-contamination exclusion of upstream tasks/solutions/trajectories/canaries, and gating any paid Modal/H200 or Judge API runs on unified `benchmark/runtime/` Harbor readiness and explicit owner budget approval. |
 
 ## 18. References
 
@@ -2034,6 +2091,10 @@ This is a living research RFC, not a frozen benchmark snapshot.
 - [Infrathon repository](https://github.com/InfrathonX/Infrathon)
 - [Infrathon paper](https://arxiv.org/abs/2611.11995)
 - [Infrathon dataset](https://huggingface.co/datasets/Infrathon/Infrathon)
+- [RSIBench-Infra project](https://rsibench-infra.github.io/)
+- [RSIBench-Infra repository](https://github.com/GenSI-THUAIR/RSIBench-Infra)
+- [RSIBench-Infra leaderboard repository](https://github.com/rsibench-infra/rsibench-infra.github.io)
+- [RSIBench-Infra paper](https://arxiv.org/abs/2611.24395v2)
 - [ALE-Bench (SakanaAI) repository](https://github.com/SakanaAI/ALE-Bench)
 - [ALE-Bench paper](https://arxiv.org/abs/2506.09050)
 - [MLE-bench repository](https://github.com/openai/mle-bench)

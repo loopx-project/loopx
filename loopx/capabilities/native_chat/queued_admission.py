@@ -341,6 +341,7 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
                          queued_turn_id: str | None, origin: str | None,
                          attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Persist native identity before IO and settle its original receipt afterward."""
+    from contextlib import nullcontext
     from ...chat.oar_chat_adapter import OarChatAdapter
 
     native: dict[str, Any] = {
@@ -358,28 +359,30 @@ def send_native_steering(controller, adapter, *, session_id: str, active_turn_id
             }
         )
     controller.store.update_ingress_receipt(session_id, client_ingress_id, native_steering=native)
-    try:
-        delivery = adapter.steer_turn(message, upstream_turn_id, native["client_message_id"],
-                                      **({"attachments": attachments} if attachments else {}))
-    except Exception:
-        controller.store.update_ingress_receipt(session_id, client_ingress_id,
-            status="failed", error_code="live_steering_rejected")
-        raise
-    landed: str | None = None
-    delivery_mode: str | None = None
-    if isinstance(delivery, dict) and delivery.get("landed") in {"steered", "queued"}:
-        landed = str(delivery["landed"])
-        expected_mode = "mid_turn_steer" if landed == "steered" else "queued_next_turn"
-        raw_mode = delivery.get("delivery_mode")
-        delivery_mode = expected_mode if raw_mode in (None, expected_mode) else str(raw_mode)
-        controller.store.update_ingress_receipt(
-            session_id,
-            client_ingress_id,
-            native_steering={**native, "landed": landed, "delivery_mode": delivery_mode},
-        )
-    record_steering_delivery(controller.store, session_id=session_id, turn_id=active_turn_id,
-        ingress_id=client_ingress_id, message=message, queued_turn_id=queued_turn_id, origin=origin,
-        landed=landed, delivery_mode=delivery_mode, attachments=attachments)
+    track = getattr(controller, "_track_in_flight_steering", None)
+    with (track(session_id, active_turn_id) if callable(track) else nullcontext()):
+        try:
+            delivery = adapter.steer_turn(message, upstream_turn_id, native["client_message_id"],
+                                          **({"attachments": attachments} if attachments else {}))
+        except Exception:
+            controller.store.update_ingress_receipt(session_id, client_ingress_id,
+                status="failed", error_code="live_steering_rejected")
+            raise
+        landed: str | None = None
+        delivery_mode: str | None = None
+        if isinstance(delivery, dict) and delivery.get("landed") in {"steered", "queued"}:
+            landed = str(delivery["landed"])
+            expected_mode = "mid_turn_steer" if landed == "steered" else "queued_next_turn"
+            raw_mode = delivery.get("delivery_mode")
+            delivery_mode = expected_mode if raw_mode in (None, expected_mode) else str(raw_mode)
+            controller.store.update_ingress_receipt(
+                session_id,
+                client_ingress_id,
+                native_steering={**native, "landed": landed, "delivery_mode": delivery_mode},
+            )
+        record_steering_delivery(controller.store, session_id=session_id, turn_id=active_turn_id,
+            ingress_id=client_ingress_id, message=message, queued_turn_id=queued_turn_id, origin=origin,
+            landed=landed, delivery_mode=delivery_mode, attachments=attachments)
     turn = controller.store.load_turn(session_id, active_turn_id)
     if turn is None:
         raise RuntimeError("live_steering_turn_missing")

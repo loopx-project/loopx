@@ -311,8 +311,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.codex_home = Path(configured_home or "~/.codex").expanduser().resolve()
         self.implicit_codex_home = None if configured_home else self.codex_home
         self.claude_bin, self.kiro_cli_bin = claude_bin, kiro_cli_bin
-        self.acp_startup_timeout_sec = startup_timeout_sec
-        self.startup_timeout_sec = 30.0 if startup_timeout_sec is None else startup_timeout_sec
+        self.startup_timeout_sec = startup_timeout_sec
         self.idle_timeout_sec = idle_timeout_sec
         self.hard_timeout_sec = hard_timeout_sec
         self.endpoint_registry = endpoint_registry or AgentEndpointRegistry(store.root)
@@ -324,6 +323,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.turn_done_events: dict[tuple[str, str], threading.Event] = {}
         self.turn_release_wakeup = TurnReleaseWakeup()
         self.lock = threading.RLock()
+        self._in_flight_steering: dict[tuple[str, str], int] = {}
+        self._steering_cond = threading.Condition(self.lock)
         self.session_open_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self.session_adapter_locks: dict[str, threading.Lock] = {}
         self.queue_claims = QueueClaimGate() if queue_rollover else None
@@ -697,6 +698,32 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 client_ingress_id=client_ingress_id, message=message, expected_turn_id=expected_turn_id,
                 _queued_turn_id=_queued_turn_id, origin=origin, attachments=attachments)
 
+    @contextmanager
+    def _track_in_flight_steering(self, session_id: str, turn_id: str) -> Iterator[None]:
+        key = (session_id, turn_id)
+        with self._steering_cond:
+            self._in_flight_steering[key] = self._in_flight_steering.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._steering_cond:
+                remaining = self._in_flight_steering.get(key, 0) - 1
+                if remaining > 0:
+                    self._in_flight_steering[key] = remaining
+                else:
+                    self._in_flight_steering.pop(key, None)
+                self._steering_cond.notify_all()
+
+    def _wait_in_flight_steering(self, session_id: str, turn_id: str, *, timeout_sec: float = 5.0) -> None:
+        key = (session_id, turn_id)
+        deadline = time.monotonic() + timeout_sec
+        with self._steering_cond:
+            while self._in_flight_steering.get(key, 0) > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._steering_cond.wait(timeout=remaining)
+
     def _steer_active_turn(
         self, *, session: Mapping[str, object], session_id: str, client_ingress_id: str,
         message: str, expected_turn_id: str | None, _queued_turn_id: str | None, origin: str | None,
@@ -764,7 +791,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         ):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
-        deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
+        deadline = time.monotonic() + min(5.0, self.startup_timeout_sec or 5.0)
         while time.monotonic() < deadline:
             turn = self.store.load_turn(session_id, active_turn_id)
             current_session = self.store.load_session(session_id) or {}
@@ -1058,8 +1085,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # Reuse one code revision across this worker's typed decisions.
                 # This caches no Session, Turn or authority facts: each checkpoint
                 # still reads current state, including after a long provider wait.
+                from ..extensions.process_runtime import executor_wait_scope
+
+                def check_stop() -> None:
+                    if self.closed.is_set() or key in self.cancelled_turns:
+                        raise CodexChatAgentError("Executor wait stopped.", error_code="interrupted", gate=None)
+
                 phase = "execute_or_finalize"
-                with effect_runtime_request_scope():
+                with effect_runtime_request_scope(), executor_wait_scope(check_stop):
                     retry_binding: dict[str, str] = {}
                     while self._run_started_turn(
                         session_id=session_id, turn_id=turn_id, message=message,
@@ -1416,7 +1449,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from ..managed_runtime import delivered_context, previous_context
 
-                        message = previous_context(self.store, session, adapter, message)
+                        message = previous_context(self, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)
@@ -1514,6 +1547,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
                 except Exception:  # noqa: BLE001 - memory writeback must fail open without breaking Turn completion.
                     pass
+            self._wait_in_flight_steering(session_id, turn_id)
             finalized = self.store.finalize_managed_turn_completion(
                 session_id,
                 turn_id,
@@ -1834,7 +1868,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if isinstance(adapter, CodexAppServerAdapter) and adapter.goal_driver is None:
                         # Never fall back to the preceding native Turn while a
                         # turn/start request is still binding the current one.
-                        deadline = time.monotonic() + adapter.session.response_timeout_sec
+                        deadline = time.monotonic() + (adapter.session.response_timeout_sec or 30.0)
                         while not upstream_turn_id and done_event is not None and not done_event.is_set():
                             if time.monotonic() >= deadline:
                                 raise TimeoutError("native Turn identity was not confirmed")

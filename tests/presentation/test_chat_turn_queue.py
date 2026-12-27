@@ -165,8 +165,7 @@ def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypa
 
     def pause(runtime_root, op, params=None, **kwargs):
         if op == "queue.mutate":
-            # Hand the live session lock to the TypeScript mutation while the claim waits.
-            with store._locked_session_path(sid, "queue_mutation_test") as session_path:
+            with store._locked_session_path(sid, "pause_queue_mutate") as session_path:
                 entered.set()
                 assert proceed.wait(5)
                 return real_transact(runtime_root, op, params, **kwargs, held_lock_paths=(session_path,))

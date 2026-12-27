@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { attachedHandoff, corePath, coreUrl, requiresLocalOwner, isStewardUploads, proxyToCore } from './adapters/loopx/proxy.js';
+import { attachedHandoff, corePath, coreUrl, isStewardUploads, ownerSessionRestriction, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -601,7 +601,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     const route = () => dispatch(req, res, url, { isPermanentToken, isLinkToken: activeLink !== null, linkScope: activeLink?.scope ?? null }, signedReportPreviewRoute);
     // Signed previews validate their own scope before touching files or Core.
-    // Downloads acquire current project roots at the point their signature has been checked.
+    // Downloads acquire current project roots after bearer or file-grant validation.
     const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
     if (signedFileRoute || signedReportPreviewRoute || download ||
         ((method === 'GET' || method === 'HEAD') && corePath(path) !== null)) return route();
@@ -1033,7 +1033,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
         const target = `/api/${rest}`;
         const targetCorePath = corePath(target);
-        if (requiresLocalOwner(targetCorePath) || isStewardUploads(targetCorePath) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
+        if (ownerSessionRestriction(targetCorePath) || isStewardUploads(targetCorePath) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
         return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }
@@ -2516,9 +2516,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       // otherwise a type the browser knows (video, PDF) opens inline.
       if (method === 'GET' && sub === 'download') {
         const path = url.searchParams.get('path');
-        // Without the permanent Bearer token (a <video> tag, a save link, or a link token) the
-        // request must carry its own signed grant.
-        if (!authCtx.isPermanentToken) {
+        // Bearerless clients (video tags and save links) need a path-scoped grant.
+        // Link credentials keep the same restricted roots as download-link below.
+        if (!authCtx.isPermanentToken && !authCtx.isLinkToken) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
         const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path, browseOptions));

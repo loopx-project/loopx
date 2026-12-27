@@ -294,3 +294,28 @@ if fault == "move":
             assert log.stat().st_size == 65536 and b"private-output" in log.read_bytes()
             if os.name == "posix":
                 assert (logs.stat().st_mode | log.stat().st_mode) & 0o077 == 0
+
+
+def test_verify_tree_pack_command_restores_sigint_only_under_sig_ign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    from scripts import qualify_release_verify_tree as vt_runner
+
+    core = tmp_path / "core"
+    runner = tmp_path / "run_verify_tree_pack.py"
+    output = tmp_path / "evidence.json"
+
+    monkeypatch.setattr(vt_runner.signal, "getsignal", lambda _sig: signal.SIG_DFL)
+    plain = vt_runner._pack_command(core, runner, "loopx-core-deep", output)
+    assert plain == [
+        sys.executable, str(runner), "--core-repo", str(core), "--pack", "loopx-core-deep",
+        "--release-evidence-out", str(output),
+    ]
+
+    if os.name == "posix":
+        monkeypatch.setattr(vt_runner.signal, "getsignal", lambda _sig: signal.SIG_IGN)
+        wrapped = vt_runner._pack_command(core, runner, "loopx-core-deep", output)
+        assert wrapped[:2] == [sys.executable, "-c"]
+        assert "SIG_DFL" in wrapped[2]
+        assert wrapped[3:] == plain[1:]

@@ -215,7 +215,6 @@ export function IconTooltipLayer() {
     };
 
     const onFocusIn = (e: FocusEvent) => {
-      if (!canHover()) return;
       const target = findTooltipTarget(e.target);
       if (!target || !target.matches(':focus-visible')) return;
       const text = readElementTooltip(target);
