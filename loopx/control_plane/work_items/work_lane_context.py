@@ -7,15 +7,8 @@ from ..agents.agent_scope import _agent_scope_monitor_blocked_resume_candidates
 from ..scheduler.external_evidence_observation import build_external_evidence_poll_signal
 from ..todos.contract import next_action_requires_advancement_text
 from ..todos.todo_semantics import (
+    read_todo_summary,
     todo_summary_claim_scope_agent_id,
-    todo_summary_first_executable_item,
-    todo_summary_monitor_due_count,
-    todo_summary_monitor_due_items,
-    todo_summary_non_watch_only_monitor_due_items,
-    todo_summary_monitor_schedule_gap_count,
-    todo_summary_monitor_schedule_gap_items,
-    todo_summary_open_task_counts,
-    todo_summary_watch_only_monitor_due_items,
 )
 from .delivery_history import project_delivery_response
 from .work_lane import (
@@ -95,40 +88,30 @@ def build_work_lane_context_contract(
     advancement_allowed: bool = True,
 ) -> dict[str, Any] | None:
     progress_scope = item_progress_scope(item)
+    summary_read = read_todo_summary(agent_todo_summary)
     external_poll_signal = build_external_evidence_poll_signal(
-        item,
-        agent_todo_summary=agent_todo_summary,
+        item, agent_todo_summary=agent_todo_summary, summary_read=summary_read,
     )
-    todo_counts = todo_summary_open_task_counts(agent_todo_summary)
+    todo_counts = summary_read.counts
     if not advancement_allowed:
         todo_counts = {**todo_counts, "advancement": 0}
-    due_monitor_items = todo_summary_monitor_due_items(agent_todo_summary)
-    due_monitor_count = todo_summary_monitor_due_count(
-        agent_todo_summary,
-        due_items=due_monitor_items,
-    )
-    watch_only_due_monitor_items = todo_summary_watch_only_monitor_due_items(
-        agent_todo_summary
-    )
-    non_watch_only_due_monitor_items = (
-        todo_summary_non_watch_only_monitor_due_items(agent_todo_summary)
-    )
+    due_monitor_items = summary_read.due
+    due_monitor_count = todo_counts["monitor_due"]
+    watch_only_due_monitor_items = summary_read.watch_due
+    non_watch_only_due_monitor_items = summary_read.ordinary_due
     if not advancement_allowed and due_monitor_count <= 0:
         # In monitor-only mode, an action phrase such as "observe result" must
         # not bypass the monitor todo's explicit cadence window.
         external_poll_signal = None
-    monitor_schedule_gap_items = todo_summary_monitor_schedule_gap_items(agent_todo_summary)
-    monitor_schedule_gap_count = todo_summary_monitor_schedule_gap_count(
-        agent_todo_summary,
-        gap_items=monitor_schedule_gap_items,
-    )
+    monitor_schedule_gap_items = summary_read.gaps
+    monitor_schedule_gap_count = todo_counts["monitor_schedule_gap"]
     first_preemptive_due_monitor = (
         non_watch_only_due_monitor_items[0]
         if non_watch_only_due_monitor_items
         else None
     )
     first_advancement = (
-        todo_summary_first_executable_item(agent_todo_summary)
+        summary_read.first_executable
         if advancement_allowed
         else None
     )

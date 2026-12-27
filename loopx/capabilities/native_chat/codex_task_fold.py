@@ -57,7 +57,7 @@ def _replace_tail(session: CodexChatAgentSession, bounds: Mapping[str, object]) 
     if (not thread or not isinstance(turn, str) or not turn or session._launch_guard is None
             or session.current_turn_id or _digest(thread) != bounds.get("native_session_sha256")):
         return False
-    deadline = time.monotonic() + min(5.0, session.response_timeout_sec)
+    deadline = time.monotonic() + min(5.0, session.response_timeout_sec or 5.0)
     try:
         prior = _tail(session, deadline)
         if (prior[:1] != [turn] or session._background_terminals(deadline)
@@ -72,11 +72,11 @@ def _replace_tail(session: CodexChatAgentSession, bounds: Mapping[str, object]) 
     try:
         result = session._request(
             "thread/revert", {"threadId": thread, "beforeTurnId": turn},
-            deadline=deadline, write_guard=session._launch_guard,
+            write_guard=session._launch_guard,
         )
     except (CodexChatAgentError, OSError):
         result = None
-    after = _tail(session, time.monotonic() + min(5.0, session.response_timeout_sec))
+    after = _tail(session, time.monotonic() + min(5.0, session.response_timeout_sec or 5.0))
     if session.thread_id == thread and after == prior:
         return False
     retained = result.get("thread") if result is not None else None

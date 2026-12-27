@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
-import shlex
 from typing import Any
 
 from ...project_prompt import host_command, shell_arg_for_host
@@ -13,8 +12,6 @@ from ..quota.settlement import render_settlement_progress_markdown
 TODO_MARKDOWN_RENDER_METHOD = "todo.markdown.render"
 TODO_MARKDOWN_RENDER_REQUEST_SCHEMA = "todo_markdown_render_request_v0"
 TODO_MARKDOWN_RENDER_RESULT_SCHEMA = "todo_markdown_render_result_v0"
-
-_LEASE_RECOVERY_STEPS = ("claim", "inspect", "acquire", "retry", "release")
 
 
 def _wire_value(value: Any) -> Any:
@@ -43,30 +40,6 @@ def _render_recovery_command(payload: Mapping[str, Any]) -> str | None:
     )
 
 
-def _resolve_lease_commands(payload: Mapping[str, Any]) -> dict[str, str]:
-    if not payload.get("error"):
-        return {}
-    recovery = payload.get("recovery")
-    if not isinstance(recovery, Mapping):
-        return {}
-    resolved: dict[str, str] = {}
-    for step in _LEASE_RECOVERY_STEPS:
-        instruction = recovery.get(step)
-        if not isinstance(instruction, Mapping) or not instruction.get("command"):
-            continue
-        command = instruction["command"]
-        arguments = instruction.get("cli_args")
-        if isinstance(arguments, list):
-            try:
-                program = shlex.split(command)[0]
-            except (ValueError, IndexError):
-                pass  # Keep the original diagnostic when guidance is malformed.
-            else:
-                command = shlex.join([program, *arguments])
-        resolved[step] = str(command)
-    return resolved
-
-
 def render_todo_markdown(payload: dict[str, Any]) -> str:
     """Delegate Todo CLI markdown rendering to the TypeScript policy owner."""
     settlement_progress_lines = (
@@ -78,7 +51,6 @@ def render_todo_markdown(payload: dict[str, Any]) -> str:
             "schema_version": TODO_MARKDOWN_RENDER_REQUEST_SCHEMA,
             "payload": _wire_value(payload),
             "rendered_recovery_command": _render_recovery_command(payload),
-            "resolved_lease_commands": _resolve_lease_commands(payload),
             "settlement_progress_lines": settlement_progress_lines,
         },
     )

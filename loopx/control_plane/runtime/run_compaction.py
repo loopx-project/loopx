@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_projection_result
+from ..goals.goal_vision import compact_goal_vision_packet
 
 RUNTIME_RUN_COMPACTION_METHOD = "runtime.run_compaction.project"
 RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA = "runtime_run_compaction_request_v0"
@@ -45,12 +47,10 @@ RUN_BASE_COMPACT_FIELDS = (
     "usage",
 )
 
-CompactProjection = Callable[[Any], Optional[dict[str, Any]]]
 LifecycleFlags = Callable[[Optional[dict[str, Any]]], list[str]]
 PrimaryLifecyclePhase = Callable[..., str]
 TextCompactor = Callable[..., Any]
 RunProjection = Callable[[dict[str, Any]], Optional[dict[str, Any]]]
-ValueProjection = Callable[[Any], Optional[dict[str, Any]]]
 SubagentRunCompactor = Callable[..., Optional[dict[str, Any]]]
 
 
@@ -87,7 +87,7 @@ def _wire_value(value: Any) -> Any:
 
 
 def _call_policy(operation: str, payload: dict[str, Any]) -> dict[str, Any] | None:
-    response = effect_runtime_result(
+    response = effect_runtime_projection_result(
         RUNTIME_RUN_COMPACTION_METHOD,
         {
             "schema_version": RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
@@ -153,102 +153,95 @@ def compact_replan_ack_feedback(run: dict[str, Any]) -> dict[str, Any] | None:
     return _call_policy("compact_replan_ack_feedback", {"run": _wire_value(run)})
 
 
+def _needs_projection(run: dict[str, Any]) -> bool:
+    return run.get("classification") == "quota_monitor_poll" or any(
+        isinstance(run.get(key), dict)
+        for key in (
+            "vision_checkpoint", "autonomous_replan_noop", "human_reward", "operator_gate",
+            "operator_gate_resume_contract", "controller_readiness",
+        )
+    )
+
+
+_MAX_BATCH_ROWS = 8
+_MAX_BATCH_BYTES = 64 * 1024
+
+
+def project_run_fields(
+    runs: list[dict[str, Any]], priority: tuple[str, ...],
+) -> list[dict[str, Any] | None]:
+    """Batch only the runs already crossing the boundary. Preserve sparse positions."""
+    projected: list[dict[str, Any] | None] = [None] * len(runs)
+    pending: list[tuple[int, dict[str, Any]]] = []
+
+    def flush() -> None:
+        if len(pending) == 1:
+            index, row = pending[0]
+            projected[index] = _call_policy("compact_run_fields", {"run": row, "lifecycle_priority": priority})
+        else:
+            result = _call_policy("compact_run_batch", {
+                "runs": [row for _, row in pending], "lifecycle_priority": priority,
+            })
+            items = result.get("items") if result else None
+            if not isinstance(items, list) or len(items) != len(pending):
+                raise RuntimeError("Incomplete compact run batch")
+            for (index, _), fields in zip(pending, items, strict=True):
+                projected[index] = fields
+        for index, _ in pending:
+            item = projected[index]
+            if not isinstance(item, dict) or not isinstance(item.get("lifecycle_flags"), list) or not isinstance(
+                item.get("lifecycle_phase"), str
+            ):
+                raise RuntimeError("Invalid compact run fields")
+        pending.clear()
+
+    size = 0
+    for index, run in enumerate(runs):
+        if not _needs_projection(run):
+            continue
+        row = _wire_value(run)
+        # Limit work per dispatch. An individually large run still uses the
+        # existing single-record snapshot transport, without combining it.
+        length = 0
+        if len(runs) > 1:
+            length = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if pending and (len(pending) == _MAX_BATCH_ROWS or size + length > _MAX_BATCH_BYTES):
+            flush()
+            size = 0
+        pending.append((index, row))
+        size += length
+    if pending:
+        flush()
+    return projected
+
+
 def compact_run_base(
     run: dict[str, Any],
     *,
     run_compact_fields: tuple[str, ...],
+    fields: dict[str, Any] | None,
     run_lifecycle_flags: LifecycleFlags,
     primary_lifecycle_phase: PrimaryLifecyclePhase,
-    compact_human_reward: CompactProjection,
-    compact_operator_gate: CompactProjection,
     compact_autonomous_replan_ack: RunProjection,
-    compact_operator_gate_resume_contract: CompactProjection,
-    compact_controller_readiness: CompactProjection,
     public_safe_compact_text: TextCompactor,
     compact_subagent_run: SubagentRunCompactor,
     max_subagent_activity_items: int,
-    compact_agent_vision: ValueProjection | None = None,
 ) -> dict[str, Any]:
     compact = {field: run[field] for field in run_compact_fields if field in run}
-    flags = run_lifecycle_flags(run)
-    compact.setdefault("lifecycle_phase", primary_lifecycle_phase(flags, fallback="run_recorded"))
-    compact.setdefault("lifecycle_flags", flags)
-
-    agent_vision = compact_agent_vision(run.get("agent_vision")) if compact_agent_vision else None
-    if agent_vision:
-        compact["agent_vision"] = agent_vision
-
-    use_default_reward = compact_human_reward is globals()["compact_human_reward"]
-    use_default_gate = compact_operator_gate is globals()["compact_operator_gate"]
-    use_default_resume = (
-        compact_operator_gate_resume_contract is globals()["compact_operator_gate_resume_contract"]
-    )
-    use_default_readiness = compact_controller_readiness is globals()["compact_controller_readiness"]
-
-    batch_fields: list[str] = []
-    if isinstance(run.get("vision_checkpoint"), dict):
-        batch_fields.append("vision_checkpoint")
-    if str(run.get("classification") or "") == "quota_monitor_poll":
-        batch_fields.append("monitor_target")
-    if run.get("classification") == "quota_monitor_poll":
-        batch_fields.append("monitor_event")
-    if isinstance(run.get("autonomous_replan_noop"), dict):
-        batch_fields.append("replan_ack_feedback")
-    if use_default_reward and isinstance(run.get("human_reward"), dict):
-        batch_fields.append("human_reward")
-    if use_default_gate and isinstance(run.get("operator_gate"), dict):
-        batch_fields.append("operator_gate")
-    if use_default_resume and isinstance(run.get("operator_gate_resume_contract"), dict):
-        batch_fields.append("operator_gate_resume_contract")
-    if use_default_readiness and isinstance(run.get("controller_readiness"), dict):
-        batch_fields.append("controller_readiness")
-
-    batched: dict[str, Any] = (
-        _call_policy(
-            "compact_run_fields",
-            {"run": _wire_value(run), "include_fields": batch_fields},
-        )
-        or {}
-        if batch_fields
-        else {}
-    )
-    for field_name in ("vision_checkpoint", "monitor_target", "monitor_event"):
-        if field_name in batched:
-            compact[field_name] = batched[field_name]
-
-    reward = batched.get("human_reward") if use_default_reward else compact_human_reward(run.get("human_reward"))
-    if reward:
-        compact["human_reward"] = reward
-
-    operator_gate = (
-        batched.get("operator_gate") if use_default_gate else compact_operator_gate(run.get("operator_gate"))
-    )
-    if operator_gate:
-        compact["operator_gate"] = operator_gate
+    if fields is not None:
+        # Recorded lifecycle values take precedence independently, including null.
+        for key, value in fields.items():
+            compact.setdefault(key, value)
+    else:
+        flags = run_lifecycle_flags(run)
+        compact.setdefault("lifecycle_phase", primary_lifecycle_phase(flags, fallback="run_recorded"))
+        compact.setdefault("lifecycle_flags", flags)
+        if vision := compact_goal_vision_packet(run.get("agent_vision")):
+            compact["agent_vision"] = vision
 
     replan_ack = compact_autonomous_replan_ack(run)
     if replan_ack:
         compact["autonomous_replan_ack"] = replan_ack
-
-    replan_feedback = batched.get("replan_ack_feedback")
-    if replan_feedback:
-        compact["replan_ack_feedback"] = replan_feedback
-
-    resume_contract = (
-        batched.get("operator_gate_resume_contract")
-        if use_default_resume
-        else compact_operator_gate_resume_contract(run.get("operator_gate_resume_contract"))
-    )
-    if resume_contract:
-        compact["operator_gate_resume_contract"] = resume_contract
-
-    readiness = (
-        batched.get("controller_readiness")
-        if use_default_readiness
-        else compact_controller_readiness(run.get("controller_readiness"))
-    )
-    if readiness:
-        compact["controller_readiness"] = readiness
 
     merge_decision = public_safe_compact_text(run.get("merge_decision"), limit=240)
     if merge_decision:

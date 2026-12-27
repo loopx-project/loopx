@@ -36,20 +36,22 @@ export function managedFixture() {
         sessions: path === directory ? sessions : [session] });
     }
     const current = sessions.find(item => path.split('?')[0] === base + '/' + encodeURIComponent(item.session_id));
-    if (current) return json({ session: current, message_page: current.message_page,
-      messages: current.pages?.[new URL(path, 'http://localhost').searchParams.get('turn_id') ?? 'tail'] ?? current.messages ?? (current.session_id === 'original' ? [
+    if (current) {
+      const messages = current.pages?.[new URL(path, 'http://localhost').searchParams.get('turn_id') ?? 'tail'] ?? current.messages ?? (current.session_id === 'original' ? [
       { turn_id: 'chat', role: 'user', origin: 'web', text: 'Not a native turn', created_at: '2026-01-01T00:00:00Z' },
       { turn_id: 'past', role: 'user', origin: 'native_loopx', created_at: '2026-01-02T00:00:00Z' },
       { turn_id: 'past', role: 'agent', text: 'Verified the projection', created_at: '2026-01-02T00:00:04Z' },
-    ] : []), active_turn: current.active_turn_id && { turn_id: current.active_turn_id, status: 'running', origin: 'native_loopx',
-      created_at: new Date().toISOString(), loopx_request: { todo_id: 't' } } });
-    const eventPath = new RegExp('^' + base + '/([^/]+)/turns/([^/]+)/events\\?').exec(path);
-    if (eventPath) {
-      const event = { turn_id: decodeURIComponent(eventPath[2]), session_id: decodeURIComponent(eventPath[1]),
-        kind: 'turn.completed', created_at: '2026-01-02T00:00:04Z',
-        payload: { response: { native_loopx: { status: 'committed', phase: 'verify', route: { selected_todo_id: 't' },
-          usage: { total_tokens: 30 }, validation: { summary: '3 checks passed' } } } } };
-      return res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('data: ' + JSON.stringify(event) + '\n\n');
+    ] : []);
+      const terminal_turns = messages.filter((m: any) => m.role === 'user' && m.origin === 'native_loopx'
+        && m.turn_id !== current.active_turn_id).map((m: any) => ({
+        turn_id: m.turn_id, session_id: current.session_id, origin: 'native_loopx', status: 'completed',
+        updated_at: '2026-01-02T00:00:04Z', response: { native_loopx: { status: 'committed', phase: 'verify',
+          route: { selected_todo_id: 't' }, usage: { total_tokens: 30 }, validation: { summary: '3 checks passed' } } },
+      }));
+      return json({ session: current, message_page: current.message_page, messages,
+        ...(path.includes('turn_receipts=1') ? { terminal_turns } : {}),
+        active_turn: current.active_turn_id && { turn_id: current.active_turn_id, status: 'running', origin: 'native_loopx',
+          created_at: new Date().toISOString(), loopx_request: { todo_id: 't' } } });
     }
     res.writeHead(404).end('{}');
   };

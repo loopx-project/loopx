@@ -30,18 +30,13 @@ from loopx.control_plane.coordination.local_authority import CanonicalAuthorityR
 from loopx.control_plane.todos.todo_summary import canonical_todo_read_record, structured_todo_item
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 GOAL_ID = "goal-stage1"
 AGENTS = ("agent-a", "agent-b")
 EVENT_LOG_NAME = "events.jsonl"
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="shared-goal-alignment-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def test_excluded_unclaimed_work_is_not_offered_to_the_agent(tmp_path):

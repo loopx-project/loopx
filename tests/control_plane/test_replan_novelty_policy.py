@@ -3,7 +3,6 @@ from __future__ import annotations
 from loopx.control_plane.goals.goal_frontier import (
     align_autonomous_replan_guidance_with_acceptance_policy,
     autonomous_replan_scope_decision,
-    compact_replan_obligation,
 )
 from loopx.control_plane.goals.goal_frontier.ack_policy import (
     autonomous_replan_ack_satisfies_obligation,
@@ -156,7 +155,12 @@ def test_compact_replan_obligation_keeps_only_authoritative_seam_refs() -> None:
             }
         ]
     )
-    compact = compact_replan_obligation(obligation)
+    from loopx.control_plane.quota.heartbeat_recommendation import build_heartbeat_recommendation
+
+    compact = build_heartbeat_recommendation(
+        item={}, goal_id="goal", state="waiting", should_run=True,
+        user_todo_summary=None, agent_todo_summary=None, replan_obligation=obligation,
+    )["replan_obligation"]
     assert compact["replan_novelty_policy"] == {
         "evidence_source": "compact_run_history",
         "delivery": "host_projected",
@@ -397,3 +401,20 @@ def test_policy_normalization_precedes_deterministic_peer_scope_selection() -> N
 
     assert len(selected) == 1
     assert selected <= set(registered_agents)
+
+
+def test_untyped_replan_flag_cannot_override_the_frontier_or_heartbeat():
+    from loopx.control_plane.goals.goal_frontier import build_goal_frontier_projection_from_summaries
+    from loopx.control_plane.quota.heartbeat_recommendation import build_heartbeat_recommendation
+
+    for required, expected in (("false", False), (1, False), (False, False), (True, True)):
+        obligation = {"required": required, "triggers": [{"kind": "periodic_review_due"}]}
+        inputs = dict(goal_id="goal", user_todo_summary=None, agent_todo_summary=None,
+                      replan_obligation=obligation)
+        frontier = build_goal_frontier_projection_from_summaries(
+            agent_id="worker", work_lane_contract=None, **inputs,
+        )
+        heartbeat = build_heartbeat_recommendation(item={}, state="waiting", should_run=True, **inputs)
+        assert frontier["replan_required"] is expected
+        assert ("autonomous_replan_decision" in frontier) is expected
+        assert (heartbeat.get("recommended_mode") == "autonomous_replan_required") is expected
