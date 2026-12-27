@@ -1,6 +1,8 @@
 /** Single TypeScript owner for LoopX run-history sub-object compaction policies. */
 import type {JsonObject, JsonValue} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {primaryLifecyclePhase, runLifecycleFlags} from "../work_items/lifecycle_policy.ts";
+import {compactGoalVisionPacket} from "../goals/goal_vision_packet_policy.ts";
 import {stripPythonWhitespace} from "../coordination/python_whitespace.ts";
 
 export const RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA = "runtime_run_compaction_request_v0";
@@ -376,7 +378,23 @@ export function evaluateRunCompactionPolicy(params: JsonObject): JsonObject {
             "operator_gate_resume_contract",
             "controller_readiness",
           ];
-      result = compactRunFieldsBatch(params.run, new Set(includeList));
+      const fields = compactRunFieldsBatch(params.run, new Set(includeList));
+      if (params.lifecycle_priority !== undefined) {
+        if (params.include_fields !== undefined || !Array.isArray(params.lifecycle_priority)
+            || !params.lifecycle_priority.every(item => typeof item === "string")) {
+          throw new EffectRuntimeRequestError("Run lifecycle requires the complete projection and a priority list");
+        }
+        const lifecyclePriority = params.lifecycle_priority;
+        const flags = runLifecycleFlags({
+          run: params.run, lifecyclePriority, humanReward: fields.human_reward,
+          operatorGate: fields.operator_gate, controllerReadiness: fields.controller_readiness,
+        });
+        fields.lifecycle_flags = flags;
+        fields.lifecycle_phase = primaryLifecyclePhase(flags, lifecyclePriority, "run_recorded");
+        const vision = compactGoalVisionPacket(params.run.agent_vision);
+        if (vision !== null) fields.agent_vision = vision;
+      }
+      result = fields;
       break;
     }
     default:
