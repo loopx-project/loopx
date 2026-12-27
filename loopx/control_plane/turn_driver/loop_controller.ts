@@ -1160,11 +1160,56 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   return {};
 }
 
+/** Project a failed invocation onto the caller's existing pending record.
+ * This never authorizes a new host invocation or settles the original Turn. */
+function pendingAfterFailure(params: JsonObject): JsonObject {
+  const result = object(params.execution), effects = object(result.effects);
+  const observed = object(result.journal_observation), recorded = object(observed.recorded_effects);
+  const failure = object(result.host_failure), code = result.error_code;
+  const resuming = params.resuming === true;
+  const preserve = {resume_turn_key: result.resume_turn_key};
+  const hold = resuming ? {pause_before_dispatch: true} : preserve;
+  if (unresolvedHostStart(observed) || preparedSpend(observed)) return hold;
+  // A confirmed lease rejection on the original writeback retry is terminal
+  // for the stale attempt, even when the journal still records preparation.
+  const recovery = jsonObject(observed.recovery_decision) ?? jsonObject(result.recovery_decision)
+    ?? object(object(result.recovery).planned);
+  if (resuming && (effects.host_invoked == null || effects.host_invoked === false)
+      && code === "refresh_task_lease_unavailable" && recovery.resume_from === "durable_writeback"
+      && recovery.reinvoke_host === false && (!preparedWriteback(observed) || recovery.retry_failed === true))
+    return {retire_reason: "frozen_writeback_failed"};
+  if (preparedWriteback(observed)) return hold;
+  if ((code === "current_turn_work_changed" || code === "current_turn_selection_changed"
+      || code === "goal_launch_not_allowed")
+      && has(effects, "host_invoked") && (effects.host_invoked === false || effects.host_invoked === null)
+      && !effects.durable_writeback && !effects.quota_spent && !effects.scheduler_acknowledged
+      && observed.available !== false && observed.status === "observed" && observed.scope === "original_turn"
+      && observed.error == null && observed.readback_error == null && observed.journal_consistent === true
+      && recorded.quota_spent === false && recorded.scheduler_acknowledged === false
+      && (has(recorded, "state_written") ? recorded.state_written : recorded.durable_writeback) === false
+      && (!has(recorded, "durable_writeback") || recorded.durable_writeback === false)) {
+    // A pre-dispatch guard can increment the first attempt before rejecting it.
+    const rejected = recorded.host_invoked === null && effects.host_invoked === false
+      && isDeepStrictEqual(observed.completed_phases, []) && failure.kind === "contract_rejected"
+      && object(params.integer_facts).failure_attempt === "1";
+    return recorded.host_invoked === false || rejected ? {retire_reason: code} : hold;
+  }
+  if (!resuming) return preserve;
+  if (effects.host_invoked === false && result.result_kind === "validation_failed"
+      && result.validation_stage === "task_postcondition" && object(result.validation).status === "failed")
+    return recovery.can_continue === false ? {retire_reason: "frozen_task_postcondition_failed"}
+      : {...preserve, pause_postcondition: true};
+  if (effects.host_invoked === false && result.result_kind === "writeback_failed")
+    return {retire_reason: "frozen_writeback_failed"};
+  return preserve;
+}
+
 /** One request carries all facts for the chosen public boundary. Preserve Python
  * input-error classes/messages; transport/internal failures remain runtime errors. */
 export function controllerRequest(params: JsonObject): JsonObject {
   try {
     switch (params.operation) {
+      case "pending_after_failure": return {ok: true, value: pendingAfterFailure(params)};
       case "direct_progress": return {ok: true, value: {eligible: directProgress(params)}};
       case "continuation_candidates": return {ok: true, value: continuationCandidates(params)};
       case "receipt": {
