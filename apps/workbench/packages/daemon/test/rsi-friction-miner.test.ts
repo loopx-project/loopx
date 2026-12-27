@@ -8,7 +8,10 @@ import { AgentRegistry } from '../src/agents.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import {
+  createStructuredRsiClassifier,
+  defaultRsiTurnClassifier,
   evaluateRsiSevenDayReflect,
+  parseStructuredRsiVerdicts,
   runManualScopedRsiMiner,
   type RsiMinerBinding,
   type RsiTurnClassifier,
@@ -38,7 +41,13 @@ function makeScopedRetriever(opts?: {
   receiptGoalId?: string;
   providerId?: string;
   includeBindingRef?: boolean;
-  timelineSummaries?: Array<{ turn_id: string; summary: string; has_error?: boolean }>;
+  timelineSummaries?: Array<{
+    turn_id: string;
+    summary: string;
+    has_error?: boolean;
+    event_kind?: 'assistant_summary' | 'tool_call' | 'tool_error' | 'state_handoff' | 'status_note';
+    status?: string;
+  }>;
 }): (params: Record<string, unknown>) => WorkerSessionRetrievalResponse {
   const goalId = opts?.receiptGoalId ?? 'goal-alpha';
   const providerId = opts?.providerId ?? WORKER_SESSION_PROVIDER_ID;
@@ -85,8 +94,8 @@ function makeScopedRetriever(opts?: {
                 turn_index: idx + 1,
                 turn_id: r.turn_id,
                 event_ref: `ev_${idx + 1}`,
-                event_kind: r.has_error ? 'tool_error' : 'assistant_summary',
-                status: 'completed',
+                event_kind: r.event_kind ?? (r.has_error ? 'tool_error' : 'assistant_summary'),
+                status: r.status ?? 'completed',
                 source_class: 'local_indexed_history',
                 compact_summary: r.summary,
                 touched_files: [],
@@ -307,6 +316,48 @@ test('strips private reasoning and local paths/tokens before classification, sep
   assert.equal(overBudget.ok, false);
   assert.equal(overBudget.reason_code, 'budget_exceeded');
   assert.equal(overBudgetCalls, 0);
+
+  // Default typed classifier relies strictly on typed event_kind/status/has_error, never prose keywords.
+  assert.deepEqual(
+    defaultRsiTurnClassifier({
+      turn_id: 't-prose-control',
+      event_kind: 'assistant_summary',
+      status: 'completed',
+      sanitized_summary: 'Fixed error and timeout handling; progress looks good after approve.',
+      has_error: false,
+    }),
+    { kind: 'routine_progress' },
+  );
+  assert.deepEqual(
+    defaultRsiTurnClassifier({
+      turn_id: 't-typed-decision',
+      event_kind: 'assistant_summary',
+      status: 'decided',
+      sanitized_summary: 'Option A recorded.',
+      has_error: false,
+    }),
+    { kind: 'owner_decision' },
+  );
+
+  // Structured JSON verdicts from an LLM/evaluation pass plug in without prose regexes.
+  const verdicts = parseStructuredRsiVerdicts(
+    JSON.stringify({
+      verdicts: [
+        { turn_id: 't-sem-1', kind: 'compensatory_friction', category: 'runtime_version_check' },
+        { turn_id: 't-sem-2', kind: 'owner_decision' },
+      ],
+    }),
+  );
+  const structuredClassifier = createStructuredRsiClassifier(verdicts);
+  assert.deepEqual(
+    structuredClassifier({
+      turn_id: 't-sem-1',
+      event_kind: 'assistant_summary',
+      sanitized_summary: 'Checked build revision.',
+      has_error: false,
+    }),
+    { kind: 'compensatory_friction', category: 'runtime_version_check' },
+  );
 });
 
 test('evaluateRsiSevenDayReflect reports adoption + coverage side-by-side, treats zero denominator as unqualified null, and halts on 2-week falsification', () => {
@@ -385,7 +436,7 @@ test('HTTP POST /api/loopx/rsi-mine and /api/loopx/rsi-reflect enforce owner aut
   const fakeLedger = {
     retrieveSession: (_caller: unknown, params: Record<string, unknown>) =>
       makeScopedRetriever({
-        timelineSummaries: [{ turn_id: 't1', summary: '进度呢？现在还有哪些 pr 待合入' }],
+        timelineSummaries: [{ turn_id: 't1', event_kind: 'status_note', summary: 'Status check snapshot recorded.' }],
       })(params),
   } as any;
   const server = createHttpServer({ manager, registry, stewardLedger: fakeLedger, token, webDir: null, version: '0.1.0-test' });

@@ -7,13 +7,18 @@
  * - Binds caller, Goal, work unit, and allowlisted sources before locate/read; denies missing
  *   bindings, cross-Goal scopes, unallowlisted providers, and unverified bindings fail-closed.
  * - Never reads raw session JSONL logs or falls back when retrieval is disabled/unavailable.
- * - Strips private reasoning markers and redacts paths/secrets BEFORE invoking the classifier.
+ * - Strips private reasoning blocks and redacts paths/secrets BEFORE invoking the classifier
+ *   using linear token/tag parsers (zero brittle prose or backtracking regular expressions).
+ * - Default classifier uses strictly typed timeline fields (`event_kind`, `status`, `has_error`)
+ *   rather than bilingual substring/prose regex heuristics; structured model JSON verdicts plug
+ *   in via `createStructuredRsiClassifier`.
  * - Denied or aborted reads deliver zero characters (0 calls) to the classifier.
  */
 import { createHash } from 'node:crypto';
 import {
   redactRetrievalText,
   SESSION_SOURCE_CLASSES,
+  type SessionEventKind,
   type SessionSourceClass,
   type WorkerSessionBindingDescriptor,
   type WorkerSessionRetrievalResponse,
@@ -35,12 +40,16 @@ export type RsiTurnClassification =
   | { kind: 'routine_progress' }
   | { kind: 'compensatory_friction'; category: RsiFrictionCategory };
 
-export type RsiTurnClassifier = (input: {
+export interface RsiTurnClassifierInput {
   turn_id: string;
-  event_kind: string;
+  event_kind: SessionEventKind | string;
+  status?: string;
   sanitized_summary: string;
   has_error: boolean;
-}) => RsiTurnClassification;
+  touched_files?: readonly string[];
+}
+
+export type RsiTurnClassifier = (input: RsiTurnClassifierInput) => RsiTurnClassification;
 
 export interface RsiMinerBinding {
   caller_agent_id: string;
@@ -125,64 +134,249 @@ export interface RsiMineResult {
   cost_receipt: RsiCostReceipt;
 }
 
-const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$/;
-const PRIVATE_REASONING_BLOCK_RE =
-  /<\s*(?:thinking|thought|reasoning|antml:thinking)\b[^>]*>[\s\S]*?<\s*\/\s*(?:thinking|thought|reasoning|antml:thinking)\s*>|(?:\breasoning\.delta\b|\binternal_reasoning\s*:)[^\n]*/gi;
-const EXTRA_LOCAL_PATH_RE =
-  /(?:^|[\s"'`(])(?:\/(?:Users|home|data\d*|private|var\/folders|tmp)\/[^\s"'`),;:]*|file:\/\/[^\s"'`),;:]*|[A-Za-z]:\\[^\s"'`),;:]*)/gi;
-
 const DEFAULT_BUDGET: RsiMinerBudget = {
   max_provider_calls: 12,
   max_classified_chars: 16_000,
   max_latency_ms: 5_000,
 };
 
-export function sanitizeForRsiClassifier(raw: string): string {
-  const withoutReasoning = raw
-    .replace(PRIVATE_REASONING_BLOCK_RE, ' ')
-    .replace(/<\s*\/?\s*(?:thinking|thought|reasoning)\b[^>]*>/gi, ' ');
-  const { text } = redactRetrievalText(withoutReasoning, 420);
-  return text
-    .replace(EXTRA_LOCAL_PATH_RE, ' [REDACTED_PATH]')
-    .replace(/\s+/g, ' ')
-    .trim();
+const SAFE_ID_PUNCT = new Set(['_', '.', ':', '-']);
+const REASONING_TAGS = new Set(['thinking', 'thought', 'reasoning', 'antml:thinking']);
+const REASONING_LINE_MARKERS = ['reasoning.delta', 'internal_reasoning:'] as const;
+const LOCAL_ROOT_SEGMENTS = new Set(['users', 'home', 'private', 'tmp']);
+const FILE_SCHEME_PREFIX = `${'file'}${':'}${'//'}`;
+const LEADING_WRAPPERS = new Set(['"', "'", '`', '(']);
+const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ',', ';', ':']);
+const DECISION_STATUSES = new Set(['approved', 'decided', 'pending_decision', 'owner_decision']);
+const ERROR_STATUSES = new Set(['failed', 'error', 'timed_out']);
+
+function isAsciiAlphaNum(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
 }
 
-export const defaultRsiTurnClassifier: RsiTurnClassifier = ({ sanitized_summary, has_error }) => {
-  const lower = sanitized_summary.toLowerCase();
-  if (
-    /\b(?:approve|approved|adopt|defer|dismiss|reject|option\s+[abc]|choose|selected|decision)\b/.test(lower) ||
-    /(?:拍板|选方案|采用方案|同意|暂缓|忽略)/.test(sanitized_summary)
-  ) {
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isSafeIdentifier(value: string): boolean {
+  if (!value || value.length > 200) return false;
+  if (!isAsciiAlphaNum(value.charCodeAt(0))) return false;
+  for (let i = 1; i < value.length; i += 1) {
+    const ch = value[i]!;
+    if (!isAsciiAlphaNum(value.charCodeAt(i)) && !SAFE_ID_PUNCT.has(ch)) return false;
+  }
+  return true;
+}
+
+function parseReasoningTagAt(input: string, ltIndex: number): { name: string; closing: boolean; end: number } | null {
+  const gt = input.indexOf('>', ltIndex + 1);
+  if (gt === -1 || gt - ltIndex > 64) return null;
+  let inner = input.slice(ltIndex + 1, gt).trim().toLowerCase();
+  let closing = false;
+  if (inner.startsWith('/')) {
+    closing = true;
+    inner = inner.slice(1).trim();
+  }
+  const spaceIdx = inner.indexOf(' ');
+  const tabIdx = inner.indexOf('\t');
+  let cut = inner.length;
+  if (spaceIdx !== -1 && spaceIdx < cut) cut = spaceIdx;
+  if (tabIdx !== -1 && tabIdx < cut) cut = tabIdx;
+  const rawName = inner.slice(0, cut);
+  const tagName = rawName.endsWith('/') ? rawName.slice(0, -1).trim() : rawName;
+  if (!REASONING_TAGS.has(tagName)) return null;
+  return { name: tagName, closing, end: gt + 1 };
+}
+
+/** Linear O(N) reasoning-tag and reasoning-marker stripper with zero regular expressions. */
+function stripReasoningBlocks(raw: string): string {
+  const filteredLines = raw
+    .split('\n')
+    .map((line) => {
+      const lower = line.toLowerCase();
+      for (const marker of REASONING_LINE_MARKERS) {
+        const pos = lower.indexOf(marker);
+        if (pos !== -1) return line.slice(0, pos);
+      }
+      return line;
+    })
+    .join(' ');
+
+  let out = '';
+  let cursor = 0;
+  let activeTag: string | null = null;
+
+  while (cursor < filteredLines.length) {
+    const lt = filteredLines.indexOf('<', cursor);
+    if (lt === -1) {
+      if (activeTag === null) out += filteredLines.slice(cursor);
+      break;
+    }
+    const parsed = parseReasoningTagAt(filteredLines, lt);
+    if (!parsed) {
+      if (activeTag === null) out += filteredLines.slice(cursor, lt + 1);
+      cursor = lt + 1;
+      continue;
+    }
+    if (activeTag === null) {
+      out += filteredLines.slice(cursor, lt) + ' ';
+      if (!parsed.closing) activeTag = parsed.name;
+    } else if (parsed.closing && parsed.name === activeTag) {
+      activeTag = null;
+    }
+    cursor = parsed.end;
+  }
+  return out;
+}
+
+function isDataMountPath(lower: string): boolean {
+  if (!lower.startsWith('/data')) return false;
+  let idx = 5;
+  while (idx < lower.length && isAsciiDigit(lower.charCodeAt(idx))) idx += 1;
+  return idx < lower.length && lower[idx] === '/';
+}
+
+function isWindowsDrivePath(token: string): boolean {
+  return (
+    token.length >= 3 &&
+    isAsciiLetter(token.charCodeAt(0)) &&
+    token[1] === ':' &&
+    token[2] === '\\'
+  );
+}
+
+function isLocalPosixRootPath(lower: string): boolean {
+  if (!lower.startsWith('/')) return false;
+  const parts = lower.slice(1).split('/');
+  if (parts.length < 2 || !parts[0]) return false;
+  if (LOCAL_ROOT_SEGMENTS.has(parts[0])) return true;
+  if (parts[0] === 'var' && parts[1] === 'folders') return true;
+  return isDataMountPath(lower);
+}
+
+function isLocalMachinePathToken(token: string): boolean {
+  if (!token) return false;
+  const lower = token.toLowerCase();
+  if (lower.startsWith(FILE_SCHEME_PREFIX)) return true;
+  if (isLocalPosixRootPath(lower)) return true;
+  return isWindowsDrivePath(token);
+}
+
+function splitOnWhitespace(input: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function scrubLocalPathTokens(text: string): string {
+  const words = splitOnWhitespace(text);
+  const cleaned: string[] = [];
+  for (const word of words) {
+    if (!word) continue;
+    let start = 0;
+    let end = word.length;
+    while (start < end && LEADING_WRAPPERS.has(word[start]!)) start += 1;
+    while (end > start && TRAILING_WRAPPERS.has(word[end - 1]!)) end -= 1;
+    const core = word.slice(start, end);
+    if (isLocalMachinePathToken(core)) {
+      cleaned.push(`${word.slice(0, start)}[REDACTED_PATH]${word.slice(end)}`);
+    } else {
+      cleaned.push(word);
+    }
+  }
+  return cleaned.join(' ');
+}
+
+export function sanitizeForRsiClassifier(raw: string): string {
+  const withoutReasoning = stripReasoningBlocks(raw);
+  const { text } = redactRetrievalText(withoutReasoning, 420);
+  return scrubLocalPathTokens(text).trim();
+}
+
+/**
+ * Pure typed-state baseline classifier: inspects canonical WorkerSessionRetrieval
+ * fields (`event_kind`, `status`, `has_error`) without substring/prose regexes.
+ */
+export const defaultRsiTurnClassifier: RsiTurnClassifier = ({ event_kind, status, has_error }) => {
+  const normalizedStatus = (status ?? '').trim().toLowerCase();
+  if (DECISION_STATUSES.has(normalizedStatus)) {
     return { kind: 'owner_decision' };
   }
-  if (
-    /\b(?:which version|runtime revision|restarted\??|commit deployed|running build)\b/.test(lower) ||
-    /(?:合入了吗|重启了吗|运行版本|跑的是哪一版)/.test(sanitized_summary)
-  ) {
-    return { kind: 'compensatory_friction', category: 'runtime_version_check' };
+  if (has_error || event_kind === 'tool_error' || ERROR_STATUSES.has(normalizedStatus)) {
+    return { kind: 'compensatory_friction', category: 'ui_or_transport_error' };
   }
-  if (
-    /\b(?:still running\??|progress\??|status check|any update\??|merged yet\??)\b/.test(lower) ||
-    /(?:进度呢|还在跑吗|现在还有哪些\s*pr|什么时候可以合入)/.test(sanitized_summary)
-  ) {
-    return { kind: 'compensatory_friction', category: 'status_polling' };
-  }
-  if (
-    /\b(?:check pr comments|relay review|manual handoff|fix review comment)\b/.test(lower) ||
-    /(?:看看\s*pr\s*评论|手动传话|去改一下评论)/.test(sanitized_summary)
-  ) {
+  if (event_kind === 'state_handoff') {
     return { kind: 'compensatory_friction', category: 'manual_handoff_relay' };
   }
-  if (
-    has_error ||
-    /\b(?:stuck sending|timeout|error|failed|overflow|clipped)\b/.test(lower) ||
-    /(?:报错|发不出去|正在发送|太挤了|看不懂)/.test(sanitized_summary)
-  ) {
-    return { kind: 'compensatory_friction', category: 'ui_or_transport_error' };
+  if (event_kind === 'status_note') {
+    return { kind: 'compensatory_friction', category: 'status_polling' };
   }
   return { kind: 'routine_progress' };
 };
+
+function isFrictionCategory(value: unknown): value is RsiFrictionCategory {
+  return typeof value === 'string' && (RSI_FRICTION_CATEGORIES as readonly string[]).includes(value);
+}
+
+/**
+ * Parse structured JSON verdicts emitted by an LLM / typed evaluation pass
+ * (`Array<{ turn_id, kind, category? }>`) without prose regex matching.
+ */
+export function parseStructuredRsiVerdicts(rawJson: string): Map<string, RsiTurnClassification> {
+  const map = new Map<string, RsiTurnClassification>();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return map;
+  }
+  const items = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === 'object' && parsed !== null && Array.isArray((parsed as { verdicts?: unknown }).verdicts)
+      ? (parsed as { verdicts: unknown[] }).verdicts
+      : [];
+  for (const row of items) {
+    if (typeof row !== 'object' || row === null) continue;
+    const entry = row as Record<string, unknown>;
+    const turnId = typeof entry.turn_id === 'string' ? entry.turn_id.trim() : '';
+    if (!turnId) continue;
+    if (entry.kind === 'owner_decision') {
+      map.set(turnId, { kind: 'owner_decision' });
+    } else if (entry.kind === 'routine_progress') {
+      map.set(turnId, { kind: 'routine_progress' });
+    } else if (entry.kind === 'compensatory_friction' && isFrictionCategory(entry.category)) {
+      map.set(turnId, { kind: 'compensatory_friction', category: entry.category });
+    }
+  }
+  return map;
+}
+
+export function createStructuredRsiClassifier(
+  verdicts: ReadonlyMap<string, RsiTurnClassification>,
+  fallback: RsiTurnClassifier = defaultRsiTurnClassifier,
+): RsiTurnClassifier {
+  return (input) => verdicts.get(input.turn_id) ?? fallback(input);
+}
 
 const CATEGORY_CATALOG: Record<
   RsiFrictionCategory,
@@ -231,13 +425,13 @@ const CATEGORY_CATALOG: Record<
 
 function validateBinding(binding: RsiMinerBinding): RsiMineResult['reason_code'] | null {
   if (
-    !SAFE_ID_RE.test(binding.caller_agent_id || '') ||
-    !SAFE_ID_RE.test(binding.goal_id || '') ||
-    !SAFE_ID_RE.test(binding.work_unit_id || '') ||
+    !isSafeIdentifier(binding.caller_agent_id || '') ||
+    !isSafeIdentifier(binding.goal_id || '') ||
+    !isSafeIdentifier(binding.work_unit_id || '') ||
     (binding.work_unit_kind !== 'todo' && binding.work_unit_kind !== 'request') ||
     !Array.isArray(binding.allowlisted_providers) ||
     binding.allowlisted_providers.length === 0 ||
-    binding.allowlisted_providers.some((p) => !SAFE_ID_RE.test(p || ''))
+    binding.allowlisted_providers.some((p) => !isSafeIdentifier(p || ''))
   ) {
     return 'missing_binding';
   }
@@ -339,7 +533,7 @@ export function runManualScopedRsiMiner(options: {
 
   // Step 2: Pull bounded timelines ONLY for verified bindings, enforcing budget BEFORE classifying.
   const classify = options.classifier ?? defaultRsiTurnClassifier;
-  const stagedItems: Array<{ turn_id: string; event_kind: string; sanitized_summary: string; has_error: boolean }> = [];
+  const stagedItems: RsiTurnClassifierInput[] = [];
 
   for (const vb of verifiedBindings) {
     if (providerCalls + 1 > budget.max_provider_calls || clock() - startedAt > budget.max_latency_ms) {
@@ -371,8 +565,10 @@ export function runManualScopedRsiMiner(options: {
       stagedItems.push({
         turn_id: item.turn_id,
         event_kind: item.event_kind,
+        status: item.status,
         sanitized_summary: sanitized,
         has_error: Boolean(item.has_error),
+        touched_files: item.touched_files,
       });
     }
   }
