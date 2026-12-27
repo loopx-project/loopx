@@ -18,6 +18,11 @@ import {
   type ProductLoopRecord,
 } from './product-loops.js';
 import { createStitchToolBridge } from './stitch-tool-bridge.js';
+import {
+  isValidSuggestionGoalId,
+  MAX_EXTERNAL_BATCH_INPUT_ITEMS,
+  normalizeExternalSuggestionBatch,
+} from './suggestion-external-adapters.js';
 
 export type GoalDetailLoader = (goalId: string, stage?: GoalSurfaceStage) => Promise<unknown> | unknown;
 
@@ -504,13 +509,35 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
     method: string,
   ): Promise<boolean> {
     const path = url.pathname;
+    const externalNormalize = /^\/api\/loopx\/goals\/([^/]+)\/suggestions\/external-normalize$/.exec(path);
     const scoped = /^\/api\/loopx\/goals\/([^/]+)\/surface\/(generate|events)$/.exec(path);
     const isGoal = path === GOAL_PREFIX || path.startsWith(`${GOAL_PREFIX}/`);
     const isLoop = path === LOOP_PREFIX || path.startsWith(`${LOOP_PREFIX}/`);
     const isMcp = path === MCP_PATH;
-    if (!scoped && !isGoal && !isLoop && !isMcp) return false;
+    if (!externalNormalize && !scoped && !isGoal && !isLoop && !isMcp) return false;
     try {
-      if (scoped) {
+      if (externalNormalize) {
+        if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+        const goalId = decodeSegment(externalNormalize[1], 'goalId');
+        if (!isValidSuggestionGoalId(goalId)) throw new HttpError(400, 'goalId must be a safe Core identifier');
+        const body = await deps.readJson(req);
+        if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
+        const bodyGoal = body.goal_id ?? body.goalId;
+        if (bodyGoal !== undefined && bodyGoal !== goalId) {
+          throw new HttpError(403, 'Cross-Goal suggestion normalization denied');
+        }
+        if (!Array.isArray(body.items) || body.items.length > MAX_EXTERNAL_BATCH_INPUT_ITEMS) {
+          throw new HttpError(400, `items must be an array of at most ${MAX_EXTERNAL_BATCH_INPUT_ITEMS} entries`);
+        }
+        const normalized = normalizeExternalSuggestionBatch({
+          goal_id: goalId,
+          items: body.items,
+          ...(typeof body.max_candidates === 'number' && Number.isSafeInteger(body.max_candidates)
+            ? { max_candidates: body.max_candidates }
+            : {}),
+        });
+        deps.sendJson(res, 200, { ok: true, ...normalized });
+      } else if (scoped) {
         const goalId = decodeSegment(scoped[1], 'goalId');
         if (scoped[2] === 'events') {
           if (method !== 'GET') throw new HttpError(405, 'method not allowed');
