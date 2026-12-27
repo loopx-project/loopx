@@ -158,6 +158,32 @@ class TurnHistorySource:
         return saved if matches_run_index_source(path, saved.source_revision, saved.digest) else None
 
 
+# Set only inside the isolated workspace reader. The existing Turn source
+# reopens and hashes the complete index before lending a decode. No projected
+# status, host observation, permission, artifact or retry decision is cached.
+workspace_history_sources: ContextVar[dict[Path, TurnHistorySource] | None] = ContextVar(
+    "workspace_history_sources", default=None,
+)
+
+
+def retain_workspace_source(sources: dict[Path, TurnHistorySource], path: Path, source: TurnHistorySource) -> None:
+    # The source can already be retained and have grown on this read.
+    sources.pop(path, None)
+    entry = source.entry
+    if entry is None or entry.snapshot.source_revision is None:
+        return
+    amount = entry.snapshot.source_revision[2]
+    # Bound by encoded bytes and number of indexes. Oversize sources still read normally.
+    if amount > 256 * 1024**2:
+        return
+    while sources and (len(sources) >= 32 or amount + sum(
+        row.entry.snapshot.source_revision[2] for row in sources.values()
+        if row.entry and row.entry.snapshot.source_revision
+    ) > 256 * 1024**2):
+        del sources[next(iter(sources))]
+    sources[path] = source
+
+
 def matches_run_index_source(
     path: Path, revision: RunIndexSourceRevision | None, digest: str | None,
 ) -> bool:

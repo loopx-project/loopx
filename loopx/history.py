@@ -6,7 +6,6 @@ import json
 import os
 import stat
 from contextlib import nullcontext
-from contextvars import ContextVar
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from heapq import merge
@@ -55,6 +54,7 @@ from .control_plane.runtime.run_index_duplicates import (
 from .control_plane.runtime.json_clone import clone_json_value
 from .control_plane.runtime.run_index_source import (
     RunIndexObserver, RunIndexSnapshot, TurnHistoryEntry, TurnHistorySource, read_run_index_snapshot,
+    retain_workspace_source, workspace_history_sources,
 )
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
@@ -591,32 +591,6 @@ def latest_status_run(runs: Sequence[dict[str, object]]) -> dict[str, object] | 
     return None
 
 
-# Set only inside the isolated workspace reader. The existing Turn source
-# reopens and hashes the complete index before lending a decode. No projected
-# status, host observation, permission, artifact or retry decision is cached.
-workspace_history_sources: ContextVar[dict[Path, TurnHistorySource] | None] = ContextVar(
-    "workspace_history_sources", default=None,
-)
-
-
-def _retain_workspace_source(sources: dict[Path, TurnHistorySource], path: Path, source: TurnHistorySource) -> None:
-    # The source can already be retained and have grown on this read.
-    sources.pop(path, None)
-    entry = source.entry
-    if entry is None or entry.snapshot.source_revision is None:
-        return
-    amount = entry.snapshot.source_revision[2]
-    # Bound by encoded bytes and number of indexes. Oversize sources still read normally.
-    if amount > 256 * 1024**2:
-        return
-    while sources and (len(sources) >= 32 or amount + sum(
-        row.entry.snapshot.source_revision[2] for row in sources.values()
-        if row.entry and row.entry.snapshot.source_revision
-    ) > 256 * 1024**2):
-        del sources[next(iter(sources))]
-    sources[path] = source
-
-
 def collect_history(
     *,
     registry_path: Path,
@@ -697,7 +671,7 @@ def collect_history(
             if source and index_snapshot.source_revision is not None:
                 source.entry = TurnHistoryEntry(index_path, index_snapshot)
                 if workspace is not None:
-                    _retain_workspace_source(workspace, index_path, source)
+                    retain_workspace_source(workspace, index_path, source)
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count

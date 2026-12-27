@@ -455,5 +455,5 @@ def test_workspace_reader_releases_an_index_that_outgrows_the_budget(tmp_path):
     source.entry = history.TurnHistoryEntry(path, history.RunIndexSnapshot(
         records=[], raw_count=0, digest=None, source_revision=(1, 2, 257 * 1024**2, 3, 4),
     ))
-    history._retain_workspace_source(sources, path, source)
+    history.retain_workspace_source(sources, path, source)
     assert not sources

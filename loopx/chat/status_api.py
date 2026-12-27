@@ -181,7 +181,7 @@ def _workspace_projection(options: dict[str, Any]) -> tuple[str | None, bool]:
 
 
 def _serve_workspace(pipe: Connection) -> None:
-    from ..history import workspace_history_sources
+    from ..control_plane.runtime.run_index_source import workspace_history_sources
 
     workspace_history_sources.set({})
     with pipe:
