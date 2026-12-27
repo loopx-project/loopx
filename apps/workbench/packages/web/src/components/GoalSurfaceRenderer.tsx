@@ -152,7 +152,7 @@ function GenerationAgentPicker({ api, value, onChange, disabled }: {
   </Popover>;
 }
 
-function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, onClassic, onChanged, onNewConversation, tools, feedback, headerSlot, onRenameGoal, reader, renderExploration }: {
+function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, goalTitle = '', refreshKey = 0, todoWritable = true, onClassic, onChanged, onNewConversation, tools, feedback, headerSlot, onRenameGoal, reader, renderExploration }: {
   api: Api;
   surfaceEvent?: GoalSurfaceChangedEvent;
   /** Host identity scoping drafts and live surface reads; null/empty for the local hub. */
@@ -163,6 +163,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   goalTitle?: string;
   /** Bumped by the reader whenever anything about the Goal changed. */
   refreshKey?: number;
+  /** Whether the caller allows Core Todo writes from in-place decision pages. */
+  todoWritable?: boolean;
   /** Returns to the classic tabs. */
   onClassic: () => void;
   onNewConversation?: () => void;
@@ -338,6 +340,15 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
 
   const ready = load?.kind === 'ready' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
   const failedLoad = load?.kind === 'failed' && load.goalId === goalId && load.hostKey === hostKey ? load : null;
+  const lastReadyRef = useRef<{ hostKey: string; goalId: string; detail?: LoopxGoalDetail; writable: boolean } | null>(null);
+  if (lastReadyRef.current && (lastReadyRef.current.hostKey !== hostKey || lastReadyRef.current.goalId !== goalId)) {
+    lastReadyRef.current = null;
+  }
+  if (ready) {
+    lastReadyRef.current = { hostKey, goalId, detail: ready.detail, writable: ready.writable };
+  }
+  const decisionDetail = ready ? ready.detail : lastReadyRef.current?.detail;
+  const decisionSurfaceWritable = ready ? ready.writable : Boolean(lastReadyRef.current?.writable);
   const document = ready?.document ?? null;
   useLayoutEffect(() => setExploring(false), [document?.source]);
   // Merge only the current Goal's typed status fields. A layout never supplies data or changes ownership.
@@ -425,6 +436,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     const { status, error } = surfaceEvent;
     if (status === 'ready' || status === 'reset') {
       setOutcome(null);
+      if (status === 'reset') setActiveDecision(null);
       if (!surfaceEvent.stage || surfaceEvent.stage === viewed) {
         flight.current = null;
         if (status === 'reset') setGeneration(undefined);
@@ -513,6 +525,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       result = { stage: null, message: cause instanceof Error ? cause.message : String(cause) };
     }
     if (!mountedRef.current || scopeRef.current.goalId !== goalId || scopeRef.current.hostKey !== hostKey) return;
+    if (!failed && actionId === 'reset_surface') setActiveDecision(null);
     // An action may have moved the Goal to another stage: the page then follows the Goal again,
     // rather than staying on a stage it was only showing.
     const followGoal = !failed && actionId !== 'reset_surface' && actionId !== 'toggle_checklist';
@@ -679,7 +692,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
         {GOAL_SURFACE_STAGES.map((name, index) => <li key={name}>
           <button type="button" className="gs-stage" data-testid={`goal-surface-stage-${name}`} aria-pressed={viewed === name}
             data-current={current === name || undefined} title={t('a2ui.stage.view', t(STAGE_KEYS[name]))}
-            disabled={working !== null} onClick={() => { setOutcome(null); setStage(name); }}>
+            disabled={working !== null} onClick={() => { setOutcome(null); setActiveDecision(null); setStage(name); }}>
             <span className="gs-stage-no" aria-hidden="true">{index + 1}</span>
             <span>{t(STAGE_KEYS[name])}</span>
             {current === name && <span className="sr-only">{t('a2ui.stage.current', t(STAGE_KEYS[name]))}</span>}
@@ -742,8 +755,8 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
           goalId={goalId}
           hostId={hostId}
           token={token}
-          detail={ready?.detail}
-          writable={Boolean(ready?.writable)}
+          detail={decisionDetail}
+          writable={decisionSurfaceWritable && todoWritable}
           onBack={() => setActiveDecision(null)}
           onDiscuss={itemActions?.discuss}
           onOpenFile={itemActions?.openFile}

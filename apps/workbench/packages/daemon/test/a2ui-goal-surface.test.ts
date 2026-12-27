@@ -945,6 +945,11 @@ test('InsightDeck validates declarative decision todoId/options and rejects unsa
   unsafeUrl.components[1].items[0].options[0].previewUrl = 'javascript:alert(1)';
   assert.equal(validateA2UISurface(unsafeUrl).ok, false);
 
+  // Reject credentialed http(s) previewUrl
+  const credentialedUrl = structuredClone(validSurface);
+  credentialedUrl.components[1].items[0].options[0].previewUrl = 'https://user:pass@example.com/preview-a';
+  assert.equal(validateA2UISurface(credentialedUrl).ok, false);
+
   // Reject duplicate option IDs
   const dupId = structuredClone(validSurface);
   dupId.components[1].items[0].options[1].id = 'A';

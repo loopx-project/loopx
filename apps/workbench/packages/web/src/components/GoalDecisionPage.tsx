@@ -24,10 +24,26 @@ export function openUserTodosOf(detail?: LoopxGoalDetail): LoopxTodoItem[] {
   return (detail?.userTodos.items ?? []).filter(item => !isTaskDone(item.status));
 }
 
+/** Match a declarative InsightDeck todoId against canonical Core user todos (accepting checklist's `todo-` prefix). */
+export function findMatchingUserTodo(
+  items: readonly LoopxTodoItem[] | undefined,
+  todoId?: string,
+): LoopxTodoItem | null {
+  const trimmed = todoId?.trim();
+  if (!trimmed || !items?.length) return null;
+  const exact = items.find(row => row.id === trimmed);
+  if (exact) return exact;
+  if (trimmed.startsWith('todo-')) {
+    const stripped = trimmed.slice(5);
+    if (stripped) return items.find(row => row.id === stripped) ?? null;
+  }
+  return null;
+}
+
 export function canOpenDecisionPage(item: InsightDeckItem, detail?: LoopxGoalDetail): boolean {
   if (item.kind !== 'decision') return false;
   if (item.options && item.options.length > 0) return true;
-  if (item.todoId) return openUserTodosOf(detail).some(row => row.id === item.todoId);
+  if (item.todoId) return Boolean(findMatchingUserTodo(openUserTodosOf(detail), item.todoId));
   return false;
 }
 
@@ -77,17 +93,17 @@ export function GoalDecisionPage({
   onResolved: (message: string) => void;
 }) {
   const openTodos = useMemo(() => openUserTodosOf(detail), [detail]);
+  const hasExplicitTodoId = Boolean(item.todoId?.trim());
   const explicitTodo = useMemo(
-    () => (item.todoId ? openTodos.find(row => row.id === item.todoId) ?? null : null),
-    [item.todoId, openTodos],
+    () => (hasExplicitTodoId ? findMatchingUserTodo(openTodos, item.todoId) : null),
+    [hasExplicitTodoId, item.todoId, openTodos],
   );
-  const [pickedTodoId, setPickedTodoId] = useState<string | null>(() => {
-    if (explicitTodo) return explicitTodo.id;
-    return openTodos.length === 1 ? openTodos[0].id : null;
-  });
+  const [pickedTodoId, setPickedTodoId] = useState<string | null>(null);
   const activeTodo = useMemo(
-    () => explicitTodo ?? (pickedTodoId ? openTodos.find(row => row.id === pickedTodoId) ?? null : null),
-    [explicitTodo, pickedTodoId, openTodos],
+    () => (hasExplicitTodoId
+      ? explicitTodo
+      : (pickedTodoId ? openTodos.find(row => row.id === pickedTodoId) ?? null : null)),
+    [hasExplicitTodoId, explicitTodo, pickedTodoId, openTodos],
   );
 
   const options = item.options ?? [];
@@ -105,6 +121,7 @@ export function GoalDecisionPage({
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const prevActiveTodoIdRef = useRef<string | null>(activeTodo?.id ?? null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -115,7 +132,20 @@ export function GoalDecisionPage({
   }, []);
 
   useEffect(() => {
-    setNativeChoice(isGate ? 'approve' : 'complete');
+    const nextId = activeTodo?.id ?? null;
+    if (!nextId) return;
+    const prevId = prevActiveTodoIdRef.current;
+    prevActiveTodoIdRef.current = nextId;
+    if (prevId !== null && prevId !== nextId) {
+      setNativeChoice(isGate ? 'approve' : 'complete');
+      return;
+    }
+    setNativeChoice(current => {
+      const validForKind = isGate
+        ? current === 'approve' || current === 'reject' || current === 'cancel'
+        : current === 'complete' || current === 'defer';
+      return validForKind ? current : (isGate ? 'approve' : 'complete');
+    });
   }, [activeTodo?.id, isGate]);
 
   const canWriteCore = writable && Boolean(activeTodo);
@@ -325,10 +355,25 @@ export function GoalDecisionPage({
         </div>
       )}
 
-      {!explicitTodo && openTodos.length > 1 && (
+      {!hasExplicitTodoId && writable && openTodos.length >= 1 && (
         <div className="gs-decision-section" data-testid="gs-decision-todo-picker">
           <p className="gs-label">{t('a2ui.decision.linkCoreTodo')}</p>
           <ul className="gs-decision-todo-list">
+            <li>
+              <button
+                type="button"
+                className="gs-decision-todo-row"
+                aria-pressed={activeTodo === null}
+                disabled={busy}
+                data-testid="gs-decision-pick-todo-none"
+                onClick={() => setPickedTodoId(null)}
+              >
+                <span className="gs-decision-radio" aria-hidden="true">
+                  {activeTodo === null && <IconCheck size={11} />}
+                </span>
+                <span className="gs-decision-todo-text">{t('a2ui.decision.noCoreTodo')}</span>
+              </button>
+            </li>
             {openTodos.map(todo => {
               const picked = todo.id === activeTodo?.id;
               return (
@@ -372,7 +417,7 @@ export function GoalDecisionPage({
         </div>
       )}
 
-      {!hasOptions && activeTodo && (
+      {!hasOptions && activeTodo && writable && (
         <div className="gs-decision-section">
           <p className="gs-label">{t('a2ui.decision.actionLabel')}</p>
           <div className="gs-solutions">
@@ -441,16 +486,18 @@ export function GoalDecisionPage({
             <span>{t('a2ui.decision.goChat')}</span>
           </button>
         )}
-        <button
-          type="button"
-          className="primary"
-          data-testid="gs-decision-submit"
-          disabled={primaryDisabled}
-          aria-busy={busy}
-          onClick={handlePrimarySubmit}
-        >
-          {primaryLabel}
-        </button>
+        {(hasOptions || canWriteCore) && (
+          <button
+            type="button"
+            className="primary"
+            data-testid="gs-decision-submit"
+            disabled={primaryDisabled}
+            aria-busy={busy}
+            onClick={handlePrimarySubmit}
+          >
+            {primaryLabel}
+          </button>
+        )}
       </footer>
     </section>
   );

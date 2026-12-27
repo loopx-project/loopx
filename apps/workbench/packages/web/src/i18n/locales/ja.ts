@@ -3982,6 +3982,7 @@ export const ja: Messages = {
   'a2ui.decision.coreBound': 'Core タスク連携',
   'a2ui.decision.optionsLabel': '候補案',
   'a2ui.decision.linkCoreTodo': '同時に更新する Core タスクを選択',
+  'a2ui.decision.noCoreTodo': 'Core タスクに連携しない（チャット送信のみ）',
   'a2ui.decision.coreTodoLabel': '対象の Core タスク',
   'a2ui.decision.actionLabel': '対応方法',
   'a2ui.decision.noteLabel': '補足メモ（任意）',

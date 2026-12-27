@@ -750,6 +750,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         goalId={goalId}
         goalTitle={goal?.title}
         refreshKey={snapshot.version}
+        todoWritable={!goalTasksReadOnly(Boolean(bound), directReader, readOnlySession) && Boolean(token) && machineAvailable && !goalStopped}
         headerSlot={headerSlot}
         onRenameGoal={rename}
         onNewConversation={onNewConversation}

@@ -9,7 +9,7 @@
 import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactElement, type ReactNode, type RefObject } from 'react';
 import type { MilestoneTrack, ComparisonMatrix, InsightDeck, InsightDeckItem } from '../../../daemon/src/a2ui-briefing';
 import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
-import { canOpenDecisionPage } from './GoalDecisionPage';
+import { canOpenDecisionPage, findMatchingUserTodo } from './GoalDecisionPage';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { isTaskDone } from '../loopx/tasks';
@@ -240,7 +240,7 @@ function Briefing({ component, resolve, ctx }: { component: MilestoneTrack | Com
     {component.type === 'ComparisonMatrix' && <Matrix matrix={component} />}
     {component.type === 'InsightDeck' && component.items.map((item, i) => {
       const { kind, title, detail, actionPrompt, actionLabel } = item;
-      const boundTodo = item.todoId ? ctx.detail?.userTodos.items.find(row => row.id === item.todoId) : undefined;
+      const boundTodo = findMatchingUserTodo(ctx.detail?.userTodos.items, item.todoId);
       const resolvedInCore = Boolean(boundTodo && isTaskDone(boundTodo.status));
       const Mark = resolvedInCore || kind === 'conclusion' ? IconCheckCircle : kind === 'decision' ? IconTarget : IconAlertTriangle;
       const openInPlace = !resolvedInCore && Boolean(ctx.onOpenDecision && canOpenDecisionPage(item, ctx.detail));

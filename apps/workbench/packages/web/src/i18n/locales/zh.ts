@@ -3984,6 +3984,7 @@ export const zh = {
   'a2ui.decision.coreBound': '关联待办',
   'a2ui.decision.optionsLabel': '备选方案',
   'a2ui.decision.linkCoreTodo': '选择要同时更新的待办',
+  'a2ui.decision.noCoreTodo': '不绑定 Core 待办（仅发送到对话）',
   'a2ui.decision.coreTodoLabel': '对应 Core 待办',
   'a2ui.decision.actionLabel': '处理方式',
   'a2ui.decision.noteLabel': '补充说明（可选）',

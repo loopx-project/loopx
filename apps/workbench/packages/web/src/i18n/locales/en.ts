@@ -3986,6 +3986,7 @@ export const en: Messages = {
   'a2ui.decision.coreBound': 'Core todo',
   'a2ui.decision.optionsLabel': 'Options',
   'a2ui.decision.linkCoreTodo': 'Select the Core todo to update',
+  'a2ui.decision.noCoreTodo': 'Do not bind a Core todo (send to chat only)',
   'a2ui.decision.coreTodoLabel': 'Bound Core todo',
   'a2ui.decision.actionLabel': 'Action',
   'a2ui.decision.noteLabel': 'Note (optional)',

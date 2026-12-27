@@ -62,7 +62,7 @@ const safeHttpUrl = (v: unknown) => {
   if (typeof v !== 'string' || v.length > 512 || !plain(v, 512)) return false;
   try {
     const parsed = new URL(v);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && !parsed.username && !parsed.password;
   } catch {
     return false;
   }
