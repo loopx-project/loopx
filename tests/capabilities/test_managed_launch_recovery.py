@@ -68,6 +68,86 @@ def test_ended_worker_before_native_context_recovers_once(steward, tmp_path, mon
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("event_saved", [False, True])
+def test_lost_chat_reply_advances_only_from_original_settlement(steward, tmp_path, monkeypatch, provider, event_saved):
+    from loopx.capabilities.native_chat import managed_progress
+    from loopx.chat.runtime import WORKER_EXITED_CODE
+    from loopx.managed_runtime.session_poll import idle_for_poll
+
+    store, runtime, *_ = steward
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    before = _start_count(capture)
+    append = store.append_event
+    run = runtime._run_turn
+    committed = []
+
+    class WorkerLost(BaseException):
+        pass
+
+    def exit_at_reply(session, turn_id, *, kind, **kwargs):
+        if kind != "native_loopx.result":
+            return append(session, turn_id, kind=kind, **kwargs)
+        committed.append(kwargs["payload"])
+        if event_saved:
+            append(session, turn_id, kind=kind, **kwargs)
+        raise WorkerLost
+
+    def worker(**kwargs):
+        try:
+            run(**kwargs)
+        except WorkerLost:
+            pass
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "append_event", exit_at_reply)
+        fault.setattr(runtime, "_run_turn", worker)
+        tid = continuation.advance_idle_session(service, actor)["turn_id"]
+        with runtime.lock:
+            done = runtime.turn_done_events.get((sid, tid))
+        assert done is None or done.wait(20)
+    original, = committed
+    assert original["status"] == "committed" and original["quota_slot_spend_count"] == 1
+    assert idle_for_poll(runtime, store.load_session(sid), {})
+    prior = store.load_turn(sid, tid)
+    assert prior["error_code"] == WORKER_EXITED_CODE and prior["response"] is None
+    events = store.recovery_events(sid, tid)
+    assert sum(row["kind"] == "native_loopx.result" for row in events) == int(event_saved)
+
+    def recover(**changes):
+        return managed_progress.recovered_progress(store, {**prior, **changes}, controller=runtime)
+
+    assert recover(loopx_request={**prior["loopx_request"], "todo_id": "other"}) is None
+    assert recover(_automatic_continuation=False) is None
+    with monkeypatch.context() as missing:
+        missing.setattr(managed_progress, "find_loopx_turn_key_by_instance", lambda *a, **k: None)
+        assert recover() is None
+        assert continuation.advance_idle_session(service, actor) is None
+    with monkeypatch.context() as conflict:
+        kind = "native_loopx.result" if event_saved else "turn.interrupt_requested"
+        changed = [dict(row) for row in events]
+        changed[-2].update(kind=kind, payload={})
+        conflict.setattr(store, "recovery_events", lambda *a, **k: changed)
+        assert recover() is None
+    with monkeypatch.context() as missing_spend:
+        from dataclasses import replace
+        from loopx.cli_commands import turn_settlement_probes as probes
+
+        read = probes.read_original_settlement
+        missing_spend.setattr(probes, "read_original_settlement", lambda **kw: replace(read(**kw), spend_run=None))
+        assert recover() is None
+    assert recover()["receipt"] == original["receipt"]
+    assert _start_count(capture) == before + 1
+    following = continuation.advance_idle_session(service, actor)
+    assert following["client_turn_id"] == prior["client_turn_id"] + ".progress.1"
+    next_result = finish(runtime, following)["response"]["native_loopx"]
+    assert next_result["receipt"]["settlement_effect_id"] != original["receipt"]["settlement_effect_id"]
+    assert recover()["receipt"] == original["receipt"]
+    assert store.load_turn(sid, tid) == prior
+    assert _start_count(capture) == before + 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_path, monkeypatch, provider):
     service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
