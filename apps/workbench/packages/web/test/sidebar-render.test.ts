@@ -338,6 +338,29 @@ test('managed Goal leaves expose running, automatic continuation, and neutral id
       } })));
       assert.equal(autoIcon(leaf('thread-auto')).length, 0);
       assert.equal(badge(threadGoal).length, 0);
+      // An old launch can survive a Goal replacement with the same id.
+      const historical = { ...threads[1]!, loopx: { ...threads[1]!.loopx!, goalTitle: 'Earlier', goalMissing: true } };
+      const actions = { ...props, coreDirectory: { ...coreDirectory, newChat() {} },
+        needsYouGoals: new Set([threadGoal]), onRenameGoal() {} };
+      await act(async () => renderer.update(createElement(Sidebar, {
+        ...actions, threads: [historical],
+      })));
+      const missingGroup = group(threadGoal);
+      assert.equal(leaf('thread-auto').props['data-binding-status'], 'goal_missing');
+      assert.equal(missingGroup.findByProps({ className: 'loop-goal-title' }).props['aria-current'], undefined);
+      assert.equal(missingGroup.findByProps({ className: 'loop-goal-rename' }).props['aria-disabled'], true);
+      assert.equal(missingGroup.findAllByProps({ className: 'sidebar-ws-dot is-waiting' }).length, 0);
+      assert.equal(badge(threadGoal).length, 0);
+      assert.equal(missingGroup.props['aria-label'], 'Earlier');
+      const add = { 'data-testid': `loop-goal-new-chat-${threadGoal}` };
+      assert.equal(missingGroup.findByProps(add).props['aria-disabled'], true);
+      await act(async () => renderer.update(createElement(Sidebar, { ...actions, threads: [threads[1]!] })));
+      const recovered = group(threadGoal);
+      assert.equal(recovered.props['aria-label'], 'Thread states');
+      assert.equal(recovered.findByProps(add).props['aria-disabled'], undefined);
+      assert.equal(recovered.findByProps({ className: 'loop-goal-rename' }).props['aria-disabled'], undefined);
+      assert.equal(recovered.findAllByProps({ className: 'sidebar-ws-dot is-waiting' }).length, 1);
+      assert.equal(autoIcon(leaf('thread-auto')).length, 1);
       const wrong = structuredClone(handedOff);
       wrong.loopx!.handoff!.source.goalId = 'other';
       await act(async () => renderer.update(createElement(Sidebar, { ...props, threads: [wrong] })));
@@ -382,21 +405,28 @@ test('Codex Goal subagent appears under its Sidebar Goal group and clears on ter
   };
   let renderer!: ReactTestRenderer;
   try {
-    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, {
+    const props = {
       threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
       coreDirectory, onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
-    })); });
+    };
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, props)); });
     const group = renderer.root.findByProps({ 'data-loop-goal': goalId });
     assert.ok(group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).some(row => row.props['data-dispatch-source'] === 'host_subagent'));
     const hostRow = group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).find(row => row.props['data-dispatch-source'] === 'host_subagent')!;
     assert.equal(hostRow.findByProps({ className: 'wb-dispatch-source' }).children.join(''), '子 Agent');
     assert.equal(hostRow.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('status.running'));
+    const historical = { ...parent, loopxInfo: { ...parent.loopxInfo!, missing: true, goalTitle: 'Earlier' } };
+    await act(async () => renderer.update(createElement(Sidebar, { ...props, threads: [historical] })));
+    const missing = renderer.root.findByProps({ 'data-loop-goal': goalId });
+    assert.equal(missing.props['aria-label'], 'Earlier');
+    assert.equal(missing.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    await act(async () => renderer.update(createElement(Sidebar, props)));
+    const restored = renderer.root.findByProps({ 'data-loop-goal': goalId });
+    assert.equal(restored.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 1);
     await act(async () => renderer.update(createElement(Sidebar, {
-      threads: [parent], agents: [{ id: 'codex', label: 'Codex', icon: 'M4 4h16v16H4z' }], sections: [], selectedId: parent.id,
-      coreDirectory: { ...coreDirectory, hostSubagentsByGoal: new Map([[goalId, [entry('completed')]]]) },
-      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+      ...props, coreDirectory: { ...coreDirectory, hostSubagentsByGoal: new Map([[goalId, [entry('completed')]]]) },
     })));
-    assert.equal(group.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
+    assert.equal(restored.findAllByProps({ 'data-testid': 'sidebar-dispatched-row' }).length, 0);
   } finally {
     renderer?.unmount();
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
@@ -1452,7 +1482,16 @@ test('sidebar session UI renders unified SVG mode icons across state transitions
       onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
     };
 
-    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, baseProps)); });
+    const focus: string[] = [];
+    const legendChild = new EventTarget();
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(Sidebar, baseProps), {
+        createNodeMock: element => ({
+          focus: () => focus.push(element.props['data-testid'] ?? element.props.className),
+          contains: (node: EventTarget) => element.props['data-testid'] === 'sidebar-legend-popover' && node === legendChild,
+        }),
+      });
+    });
 
     const rowOf = (id: string) => renderer.root.findByProps({ 'data-thread-id': id });
     const btnOf = (id: string) => rowOf(id).findByProps({ className: 'thread-item' });
@@ -1528,6 +1567,36 @@ test('sidebar session UI renders unified SVG mode icons across state transitions
     assert.equal(popover.findAllByProps({ 'data-session-mode': 'managed' }).length >= 1, true);
     assert.equal(popover.findAllByProps({ 'data-session-mode': 'attached' }).length >= 1, true);
     assert.equal(popover.findAllByProps({ 'data-session-mode': 'ordinary' }).length >= 1, true);
+
+    assert.equal(focus.at(-1), 'sidebar-legend-close');
+    await act(async () => popover.findByProps({ className: 'sidebar-legend-close' }).props.onClick());
+    assert.equal(legendBtn.props['aria-expanded'], false);
+    assert.equal(focus.at(-1), 'sidebar-legend-btn');
+
+    const priorDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const keyboard = new EventTarget();
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: keyboard });
+    try {
+      await act(async () => legendBtn.props.onClick());
+      assert.equal(focus.at(-1), 'sidebar-legend-close');
+      await act(async () => { keyboard.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })); });
+      assert.equal(legendBtn.props['aria-expanded'], false);
+      assert.equal(focus.at(-1), 'sidebar-legend-btn');
+
+      // Moving focus to another control dismisses the legend without taking focus back.
+      await act(async () => legendBtn.props.onClick());
+      const inside = Object.defineProperty(new Event('focusin'), 'target', { value: legendChild });
+      await act(async () => { keyboard.dispatchEvent(inside); });
+      assert.equal(legendBtn.props['aria-expanded'], true);
+      const focusCount = focus.length;
+      await act(async () => { keyboard.dispatchEvent(new Event('focusin')); });
+      assert.equal(legendBtn.props['aria-expanded'], false, 'focus leaving the legend dismisses it');
+      await act(async () => { keyboard.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })); });
+      assert.equal(focus.length, focusCount, 'Escape now belongs to the newly focused control');
+    } finally {
+      if (priorDocument) Object.defineProperty(globalThis, 'document', priorDocument);
+      else Reflect.deleteProperty(globalThis, 'document');
+    }
 
     // 5. Ordinary session in Chat tab keeps ordinary dot SVG even when title mimics Managed and status is running.
     await act(async () => renderer.root.findByProps({ 'data-testid': 'sidebar-seg-chat' }).props.onClick());

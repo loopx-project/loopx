@@ -231,6 +231,21 @@ export interface SidebarSessionRuntimeInput {
   isRunning?: boolean;
 }
 
+export function sidebarGoalLink(thread: Thread) {
+  const binding = thread.external ? null : goalOf(thread);
+  const info = thread.external ? (thread.external.loopx ?? null) : (thread.loopxInfo ?? null);
+  const goalMissing = Boolean(binding?.goalMissing || info?.missing);
+  // A live summary can describe a replacement with the same id as a missing binding.
+  const goalTitle = binding?.goalTitle?.trim() || (!goalMissing || info?.missing ? info?.goalTitle?.trim() : undefined);
+  return { binding, info, goalMissing, goalTitle, goalId: binding?.goalId || info?.goalId };
+}
+
+function goalNeedsAttention(thread: Thread, needsYouGoals?: ReadonlySet<string>): boolean {
+  if (!needsYouGoals?.size || thread.external) return false;
+  const { goalId, goalMissing } = sidebarGoalLink(thread);
+  return Boolean(!goalMissing && goalId && needsYouGoals.has(goalId));
+}
+
 /**
  * Classifies a sidebar thread row strictly from its authoritative LoopX binding (`thread.loopx`,
  * `thread.loopxInfo`, `thread.external?.loopx`) and verified runtime state. Never infers mode from
@@ -240,11 +255,9 @@ export function classifySidebarSession(
   thread: Thread,
   runtime: SidebarSessionRuntimeInput = {},
 ): SidebarSessionClassification {
-  const binding = thread.external ? null : goalOf(thread);
-  const info = thread.external ? (thread.external.loopx ?? null) : (thread.loopxInfo ?? null);
+  const { binding, info, goalMissing } = sidebarGoalLink(thread);
   const handoff = binding?.handoff;
   const launch = binding?.managedLaunch;
-  const goalMissing = Boolean(binding?.goalMissing || info?.missing);
   const linked = hasLinkedReceiver(binding);
   const handoffIncomplete = Boolean(handoff && !linked);
   const launchUnconfirmed = Boolean(launch && (!launch.confirmed || !linked));
@@ -335,6 +348,7 @@ export interface LoopGoalGroup {
   title: string;
   editableTitle: string;
   available: boolean;
+  goalMissing: boolean;
   hasOriginals: boolean;
   items: HostedLoop[];
 }
@@ -345,19 +359,16 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
   const groups = new Map<string, LoopGoalGroup>();
   for (const item of items) {
     const { thread, hostId } = item;
-    const info = thread.external ? thread.external.loopx : thread.loopxInfo;
-    const binding = thread.external ? null : goalOf(thread);
-    const goalId = binding?.goalId || info?.goalId;
+    const { goalId, goalTitle, goalMissing } = sidebarGoalLink(thread);
     if (!goalId) continue;
-    const missing = Boolean(info?.missing);
-    const key = JSON.stringify(['goal', hostId, goalId, missing]);
-    const name = !missing && directory.get(goalId);
+    const key = JSON.stringify(['goal', hostId, goalId, goalMissing]);
+    const name = !goalMissing && directory.get(goalId);
     let group = groups.get(key);
     if (!group) {
-      const hasOriginals = !hostId && !missing && managedGoals.has(goalId);
-      const editableTitle = goalDisplayTitle(name || (hasOriginals && managedGoals.get(goalId)) || binding?.goalTitle?.trim() || info?.goalTitle?.trim() || goalId);
+      const hasOriginals = !hostId && !goalMissing && managedGoals.has(goalId);
+      const editableTitle = goalDisplayTitle(name || (hasOriginals && managedGoals.get(goalId)) || goalTitle || goalId);
       group = {
-        key, goalId, hostId, hasOriginals, available: Boolean(name),
+        key, goalId, hostId, goalMissing, hasOriginals, available: Boolean(name),
         title: editableTitle, editableTitle, items: [],
       };
       groups.set(key, group);
@@ -369,7 +380,7 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     if (groups.has(key)) continue;
     const title = goalDisplayTitle(directory.get(goalId) || label || goalId);
     groups.set(key, { key, goalId, hostId: null, available: directory.has(goalId),
-      hasOriginals: true, title, editableTitle: title, items: [] });
+      goalMissing: false, hasOriginals: true, title, editableTitle: title, items: [] });
   }
   const counts = new Map<string, number>();
   for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);
@@ -529,12 +540,11 @@ export function buildWorkspaceChips(
     const { cwd, real } = projectDir(thread);
     if (!cwd) continue;
     const key = fold(real || cwd);
-    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
     const childList = opts.members?.get(thread.id) ?? [];
     const forkList = (opts.forks?.get(thread.id) ?? []).map((item) => item.thread).filter((f) => !f.doneAt);
     const waiting = Boolean(
       thread.waiting ||
-      (goalId && opts.needsYouGoals?.has(goalId)) ||
+      goalNeedsAttention(thread, opts.needsYouGoals) ||
       childList.some((c) => !c.doneAt && c.waiting) ||
       forkList.some((f) => f.waiting),
     );
@@ -680,7 +690,6 @@ export function partitionSidebarStatusGroups(
       rest.push(thread);
       continue;
     }
-    const goalId = thread.loopxInfo?.goalId ?? goalOf(thread)?.goalId ?? null;
     const dispatched = opts.dispatchedChildren?.get(thread.id) ?? [];
     const team = (opts.members?.get(thread.id) ?? []).filter((c) => !c.doneAt);
     const activeForks = (opts.forks?.get(thread.id) ?? []).map((item) => item.thread).filter((f) => !f.doneAt);
@@ -696,7 +705,7 @@ export function partitionSidebarStatusGroups(
       else rest.push(thread);
       continue;
     }
-    const goalWaiting = Boolean(goalId && opts.needsYouGoals?.has(goalId));
+    const goalWaiting = goalNeedsAttention(thread, opts.needsYouGoals);
     const unreadError = thread.status === 'error' && thread.unread && thread.id !== opts.selectedId;
 
     if (thread.waiting || childWaiting || goalWaiting || unreadError) {

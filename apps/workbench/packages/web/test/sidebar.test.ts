@@ -635,6 +635,26 @@ test('partitionLoopGoalGroups folds explicitly stopped Goals away from active an
   assert.equal(partitioned.stopped[0]?.available, true);
 });
 
+test('missing Goal rows ignore replacement attention without losing their own waiting state', () => {
+  const goalId = 'river';
+  const current = thread('current', {
+    loopxInfo: { goalId, goalTitle: 'Replacement', basis: 'workbench', source: 'binding' },
+    loopx: { goalId, goalAgentId: 'codex', managedAgentId: null, goalInstanceId: 'old', workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench' },
+  });
+  const opts = { selectedId: null, needsYouGoals: new Set([goalId]), label: (cwd: string) => cwd };
+  for (const stale of [
+    { ...current, loopx: { ...current.loopx!, goalMissing: true } },
+    { ...current, loopxInfo: { ...current.loopxInfo!, missing: true, goalTitle: 'Historical' } },
+  ]) {
+    for (const [row, expected] of [[stale, false], [{ ...stale, waiting: true }, true], [current, true]] as const) {
+      assert.equal(buildWorkspaceChips([row], opts)[0]?.waiting, expected);
+      assert.equal(partitionSidebarStatusGroups([row], opts).need.length, Number(expected));
+    }
+    const [group] = groupLoopsByGoal([{ thread: stale, hostId: null }], [{ goalId, title: 'Replacement' }]);
+    assert.equal(group!.title, stale.loopxInfo?.missing ? 'Historical' : goalId);
+  }
+});
+
 test('classifySidebarSession distinguishes Managed, Attached, and Ordinary strictly from authoritative binding/runtime data', () => {
   // Negative case: titles naming Managed/Attached/LoopX never promote an ordinary thread without authoritative binding.
   const fakeManagedTitle = thread('ordinary-fake-title', {
@@ -696,6 +716,11 @@ test('classifySidebarSession distinguishes Managed, Attached, and Ordinary stric
     { ...managedLaunch, loopx: { ...managedLaunch.loopx!, goalMissing: true } },
     { ...managedLaunch, loopxInfo: { ...managedLaunch.loopxInfo!, missing: true } },
   ]) {
+    const groups = groupLoopsByGoal(
+      [{ thread: stale, hostId: null }, { thread: managedLaunch, hostId: null }],
+      [{ goalId: 'g-1', title: 'Current' }], new Map([['g-1', 'Originals']]),
+    );
+    assert.deepEqual(groups.map(g => [g.available, g.hasOriginals, g.items.length]), [[false, false, 1], [true, true, 1]]);
     const result = classifySidebarSession(stale, { receiver: { goalId: 'g-1', continueGoal: true }, canContinue: true });
     assert.equal(result.bindingStatus, 'goal_missing');
     assert.equal(result.mode, 'attached');

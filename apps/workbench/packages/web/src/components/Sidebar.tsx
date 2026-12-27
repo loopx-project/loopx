@@ -26,7 +26,7 @@ import { clockLabel, deliveredPreview } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, classifySidebarOriginal, classifySidebarSession, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarBindingStatus, type SidebarKindFilter, type SidebarSessionClassification, type SidebarSessionMode, type SidebarSessionStateTone, type SidebarTabKind } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, classifySidebarOriginal, classifySidebarSession, compareBranches, filterThreadsByKind, forkGroupsByRoot, groupLoopsByGoal, isHotFork, isHotTeamMember, isLoopxRow, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, navOverflow, ownRows, partitionLoopGoalGroups, partitionSidebarStatusGroups, projectDir, resolveSidebarTabKind, sanitizeSidebarTitle, savedKindFilter, SEARCH_MIN, sidebarAttentionCount, sidebarGoalLink, sliceParallelBranches, snoozed, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadSidebarKind, withExternalSessions, type ForkSubchatItem, type HostedLoop, type HostSource, type LoopGoalGroup, type SidebarBindingStatus, type SidebarKindFilter, type SidebarSessionClassification, type SidebarSessionMode, type SidebarSessionStateTone, type SidebarTabKind } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { DialogSurface } from './Dialog';
 import { HostSwitcher } from './Hosts';
@@ -386,10 +386,16 @@ export function Sidebar({
   const legendRef = useRef<HTMLDivElement>(null);
   const legendBtnRef = useRef<HTMLButtonElement>(null);
   const legendTitleId = useId();
+  const legendCloseRef = useRef<HTMLButtonElement>(null);
+  const closeLegend = () => {
+    setLegendOpen(false);
+    legendBtnRef.current?.focus({ preventScroll: true });
+  };
   useEffect(() => {
-    if (!legendOpen || typeof document === 'undefined') return;
-    legendRef.current?.querySelector('button')?.focus();
-    const onPointerDown = (e: PointerEvent) => {
+    if (!legendOpen) return;
+    legendCloseRef.current?.focus({ preventScroll: true });
+    if (typeof document === 'undefined') return;
+    const dismissOutside = (e: PointerEvent | FocusEvent) => {
       const node = e.target as Node | null;
       if (!node) return;
       if (legendRef.current?.contains(node) || legendBtnRef.current?.contains(node)) return;
@@ -397,15 +403,17 @@ export function Sidebar({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setLegendOpen(false);
-        legendBtnRef.current?.focus();
+        closeLegend();
       }
     };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown, true);
+    const capture = { capture: true };
+    document.addEventListener('pointerdown', dismissOutside, capture);
+    document.addEventListener('focusin', dismissOutside, capture);
+    document.addEventListener('keydown', onKeyDown, capture);
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', dismissOutside, capture);
+      document.removeEventListener('focusin', dismissOutside, capture);
+      document.removeEventListener('keydown', onKeyDown, capture);
     };
   }, [legendOpen]);
   const closeSearch = () => {
@@ -663,9 +671,9 @@ export function Sidebar({
   const runningHostThreads = new Set<string>();
   const selectedSession: { current: { title: string; summary: string; mode: SidebarSessionMode; stateTone: SidebarSessionStateTone } | null } = { current: null };
   const row = (thread: Thread, rawTitle = thread.title, preview = thread.preview, on?: Elsewhere, inDone = false) => {
+    const { goalTitle, goalId } = sidebarGoalLink(thread);
     const title = sanitizeSidebarTitle(rawTitle, {
-      goalTitle: thread.loopx?.goalTitle ?? thread.loopxInfo?.goalTitle ?? thread.external?.loopx?.goalTitle,
-      goalId: thread.loopx?.goalId ?? thread.loopxInfo?.goalId ?? thread.external?.loopx?.goalId,
+      goalTitle, goalId,
       fallback: thread.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || thread.cwd,
     });
     const open = on?.open;
@@ -1160,9 +1168,9 @@ export function Sidebar({
     directory?.goals, new Map([...visibleOriginals].map(([id, rows]) => [id, rows[0]?.goalTitle ?? ''])),
   ).filter(group => byGoal || group.hasOriginals) : [];
   const selectedGroup = (directory?.selectedSubagentId && goalGroups.find(group =>
-    directory.hostSubagentsByGoal?.get(group.goalId)?.some(row => row.id === directory.selectedSubagentId),
+    !group.goalMissing && directory.hostSubagentsByGoal?.get(group.goalId)?.some(row => row.id === directory.selectedSubagentId),
   )?.key)
-    || (directory?.selectedOriginal && goalGroups.find(group => visibleOriginals.get(group.goalId)
+    || (directory?.selectedOriginal && goalGroups.find(group => group.hasOriginals && visibleOriginals.get(group.goalId)
       ?.some(row => row.sessionId === directory.selectedOriginal))?.key)
     || (selectedId && goalGroups.find(group => group.hostId === hostId && group.items.some(({ thread }) =>
       thread.id === selectedId || forks?.get(thread.id)?.some(fork => fork.thread.id === selectedId),
@@ -1189,7 +1197,7 @@ export function Sidebar({
     const allOriginals = group.hasOriginals ? visibleOriginals.get(group.goalId) ?? [] : [];
     const groupThreads = group.items.map(item => item.thread);
     const groupThreadById = new Map(groupThreads.map(th => [th.id, th]));
-    const dispatchSummary = !mergedModel && directory ? deriveGoalDispatchedAgents({
+    const dispatchSummary = !mergedModel && !group.goalMissing && directory ? deriveGoalDispatchedAgents({
       goalId: group.goalId, goal: group.available ? goalsById.get(group.goalId) : null, agents, localThreads: groupThreads,
       delegations: directory.delegationsByGoal?.get(group.goalId), hostSubagents: directory.hostSubagentsByGoal?.get(group.goalId),
     }) : null;
@@ -1286,8 +1294,7 @@ export function Sidebar({
       || dispatchSummary?.liveCount || groupThreads.some(th => th.status === 'running'));
     const open = isOpen(group.key);
     const active = group.available && directory?.selectedGoalId === group.goalId && !directory?.selectedSubagentId;
-    const need = !mergedModel && needsYouGoals.has(group.goalId)
-      && (allOriginals.length > 0 || group.items.some(item => !item.thread.loopxInfo?.missing));
+    const need = !mergedModel && !group.goalMissing && needsYouGoals.has(group.goalId);
     const machine = mergedModel && labelOf.get(group.hostId);
     const title = machine ? group.title + ' · ' + machine : group.title;
     // A thread can name a Goal before (or without) a matching directory row.
@@ -2160,9 +2167,10 @@ export function Sidebar({
               <strong id={legendTitleId}>{t('sidebar.sessionLegend.title')}</strong>
               <button
                 type="button"
+                ref={legendCloseRef}
                 className="sidebar-legend-close"
                 aria-label={t('common.close')}
-                onClick={() => { setLegendOpen(false); legendBtnRef.current?.focus(); }}
+                onClick={closeLegend}
               >
                 <IconClose size={13} />
               </button>
