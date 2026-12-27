@@ -88,6 +88,31 @@ def _decode(cli_args: list[str]) -> dict[str, object]:
     return json.loads(zlib.decompress(compressed))
 
 
+def test_gate_cooldown_uses_stable_ids_in_the_native_failure_hint() -> None:
+    from loopx.control_plane.scheduler.arbitration import SchedulerArbitration, SchedulerDisposition
+    from loopx.control_plane.scheduler.execution_context import scheduler_execution_context_for_runtime_profile
+
+    def project(ids):
+        hint = scheduler_hint.build_scheduler_hint(
+            {"goal_id": "demo", "agent_identity": {"agent_id": "agent-a"},
+             "user_todo_summary": {"gate_open_items": [{"todo_id": key} for key in ids]}},
+            arbitration=SchedulerArbitration(SchedulerDisposition.HUMAN_GATE, "human_gate", "human_gate"),
+            scheduler_execution_context=scheduler_execution_context_for_runtime_profile("codex_app_heartbeat"),
+            codex_app_current_rrule="FREQ=MINUTELY;INTERVAL=3",
+        )
+        app = hint["app_automation"]
+        facts = _decode(app["failure_hint"]["cli_args"])["host_facts"]
+        assert "todo_gate_" not in json.dumps(facts)
+        assert "notification_gate_signature" not in _decode(app["ack_hint"]["cli_args"])["host_facts"]
+        signature = facts["notification_gate_signature"]
+        assert signature == app["stateful_backoff"]["notification_gate_signature"]
+        return signature
+
+    pair = project(["todo_gate_a", "todo_gate_b"])
+    assert project(["todo_gate_b", "todo_gate_a", "todo_gate_b"]) == pair
+    assert project(["todo_gate_a"]) != pair
+
+
 def test_ack_hint_carries_bounded_native_followup_facts_without_changing_verb() -> None:
     hint = build_app_automation_scheduler_ack_hint(
         goal_id="goal-native-followup",

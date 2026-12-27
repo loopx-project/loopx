@@ -343,10 +343,7 @@ def _capability_values(source: object) -> list[str] | None:
 
 
 def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
-    base = _fields(
-        payload, ("goal_id", "effective_action", "decision", "automation_cadence")
-    )
-    goal_id = base.get("goal_id")
+    goal_id = payload.get("goal_id")
     agent_identity = _fields(payload.get("agent_identity"), ("agent_id",))
     agent = agent_identity.get("agent_id")
     agent_identity["agent_id"] = str(agent) if agent else None
@@ -357,6 +354,7 @@ def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
     )
     contract = _fields(payload.get("interaction_contract"), ("agent_channel",))
     summary = payload.get("agent_todo_summary")
+    user_summary = _fields(payload.get("user_todo_summary"), ("gate_open_items", "first_open_items"))
     projected_summary = _fields(summary, ("blocked_retry_wait", "frontier_deadline"))
     for lane in ("current_agent_claimed_monitor_items", "monitor_open_items"):
         observations = summary.get(lane) if isinstance(summary, dict) else None
@@ -371,9 +369,7 @@ def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
         )
     return {
         "goal_id": str(goal_id) if goal_id else None,
-        "effective_action": base.get("effective_action"),
-        "decision": base.get("decision"),
-        "automation_cadence": base.get("automation_cadence"),
+        **_fields(payload, ("effective_action", "decision", "automation_cadence", "gate_id", "operator_gate_id")),
         "agent_identity": agent_identity,
         "heartbeat_recommendation": _fields(
             payload.get("heartbeat_recommendation"), ("recommended_mode", "spend_policy")
@@ -394,6 +390,10 @@ def _projection_facts(payload: Mapping[str, object]) -> dict[str, object]:
             )
         },
         "agent_todo_summary": projected_summary,
+        "user_todo_summary": {
+            lane: [_fields(item, ("todo_id", "gate_id", "task_class")) for item in rows if isinstance(item, dict)]
+            for lane, rows in user_summary.items() if isinstance(rows, list)
+        },
     }
 
 

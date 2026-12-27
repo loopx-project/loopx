@@ -237,6 +237,7 @@ function attachAppFollowups(app: JsonObject, request: JsonObject, facts: JsonObj
     app.recommended_rrule = backoff.current_rrule;
     app.failure_hint = schedulerFailureHint({...scope, failed_rrule: backoff.current_rrule, observed_host_rrule: observed,
       scheduler_host_facts: facts ? {...facts, operation: "host_failure", applied_rrule: observed, observed_host_rrule: observed,
+        ...(backoff.notification_gate_signature ? {notification_gate_signature: backoff.notification_gate_signature} : {}),
         failure_kind: "host_tool_failure", source: "quota_scheduler_host_update_failure", host_match_observed: false} : null});
     if (scope.surface === "codex_app" && !app.execution_interval_policy)
       app.fallback_hint = schedulerFallbackHint({...scope, automation_id: request.automation_id});
@@ -248,8 +249,30 @@ function attachAppFollowups(app: JsonObject, request: JsonObject, facts: JsonObj
       observed_host_rrule: observed, source: "quota_scheduler_ack", host_match_observed: true} : null});
 }
 
-function notificationCooldown(profile: HintProfile, decision: SchedulerBackoffTransitionResult, request: JsonObject): JsonObject | null {
+function notificationGateSignature(payload: JsonObject): string | null {
+  const summary = jsonObject(payload.user_todo_summary);
+  const ids = new Set<string>();
+  for (const lane of ["gate_open_items", "first_open_items"]) {
+    const rows = summary?.[lane];
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      const item = jsonObject(row);
+      if (!item || (lane === "first_open_items" && item.task_class !== "user_gate")) continue;
+      const id = item.todo_id || item.gate_id;
+      if (typeof id === "string" && id.trim()) ids.add(id.trim());
+    }
+  }
+  const fallback = payload.gate_id || payload.operator_gate_id;
+  if (!ids.size && typeof fallback === "string" && fallback.trim()) ids.add(fallback.trim());
+  return ids.size ? digest(JSON.stringify([...ids].sort()), 16) : null;
+}
+
+function notificationCooldown(profile: HintProfile, decision: SchedulerBackoffTransitionResult,
+  request: JsonObject, gateSignature: string | null): JsonObject | null {
   if (profile.cadence_class !== "human_gate" || decision.host_transition !== "recorded_failure_suppressed") return null;
+  // A failed RRULE pair still suppresses host writes across gates. Its reminder
+  // window belongs only to the gate set observed when that update failed.
+  if ((decision.recorded_host_failure?.notification_gate_signature ?? null) !== gateSignature) return null;
   const failed = hintTimestamp(request, decision.recorded_host_failure?.failed_at);
   const hostInterval = schedulerRruleIntervalMinutes(decision.effective_host_rrule);
   const interval = Math.max(1, profile.notification_interval ?? decision.current_interval_minutes);
@@ -278,6 +301,10 @@ function buildCadenceHint(request: CompleteHintRequest, selected: HintProfile): 
   const stateKey = state.state_key || APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY;
   const ackCapable = schedulerAckAgentId(payload) !== null;
   const app = appAutomation(decision, cadence, identity, stateKey, ackCapable);
+  const gateSignature = profile.cadence_class === "human_gate" ? notificationGateSignature(payload) : null;
+  if (gateSignature && decision.host_transition === "apply_required") {
+    (app.stateful_backoff as JsonObject).notification_gate_signature = gateSignature;
+  }
   if (cadence.floor) {
     app.execution_interval_policy = payload.automation_cadence;
     app.guarantee = cadence.guarantee;
@@ -288,12 +315,12 @@ function buildCadenceHint(request: CompleteHintRequest, selected: HintProfile): 
     identity_signature: identity.identity_signature, progression_minutes: cadence.app});
   const withObservation = {...request, effective_host_rrule: decision.effective_host_rrule};
   attachAppFollowups(app, withObservation, facts);
-  return completeCadenceProjection(request, profile, {cadence, identity, decision, app});
+  return completeCadenceProjection(request, profile, {cadence, identity, decision, app, gateSignature});
 }
 
 interface CadenceObservation {
   cadence: Cadence; identity: HintIdentity; decision: SchedulerBackoffTransitionResult;
-  app: JsonObject;
+  app: JsonObject; gateSignature: string | null;
 }
 
 function completeCadenceProjection(request: CompleteHintRequest, profile: HintProfile, observation: CadenceObservation): JsonObject {
@@ -315,7 +342,7 @@ function completeCadenceProjection(request: CompleteHintRequest, profile: HintPr
       hot_path_runtime_fields: ["app_automation", "unchanged_poll", "reset_policy"], contains}};
   const retry = hintPendingRetry(payload);
   if (retry) hint.pending_retry = retry;
-  const cooldown = notificationCooldown(profile, decision, request);
+  const cooldown = notificationCooldown(profile, decision, request, observation.gateSignature);
   if (cooldown) hint.user_gate_notification_cooldown = cooldown;
   const frontier = hintFrontier(request);
   const frontierSeconds = frontier?.frontier_recheck_after_seconds;

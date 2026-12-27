@@ -36,6 +36,7 @@ import {
   normalizeSchedulerHostUpdateFailure,
   normalizeSchedulerRrule,
   normalizeSchedulerState,
+  notificationGateField,
   retainedSchedulerHostUpdateFailures,
   rruleForMinutes,
   schedulerRruleIntervalMinutes,
@@ -91,6 +92,7 @@ export interface SchedulerHeartbeatCommitRequest {
   failure_kind: string | null;
   observed_host_rrule: string;
   prior_host_update_failures: JsonObject[];
+  notification_gate_signature?: string;
 }
 
 /**
@@ -127,6 +129,7 @@ export interface SchedulerHeartbeatHostFactsRequest extends JsonObject {
   observed_host_rrule?: string | null;
   observed_rrule?: string | null;
   prior_host_update_failures?: JsonObject[];
+  notification_gate_signature?: string;
   /** Optional caller-owned id for events that must be distinct by contract. */
   operation_id?: string;
   /** Explicitly named alias for callers that distinguish stable event ids. */
@@ -245,6 +248,9 @@ function requestDigest(request: SchedulerHeartbeatCommitRequest): string {
     // lets retries with the same facts replay while allowing the next failure
     // to increment the retained pair count.
     semanticFacts.prior_host_update_failures = request.prior_host_update_failures;
+    if (request.notification_gate_signature) {
+      semanticFacts.notification_gate_signature = request.notification_gate_signature;
+    }
   }
   return sha256(canonicalJson(semanticFacts));
 }
@@ -416,6 +422,8 @@ function requestObject(value: unknown): SchedulerHeartbeatCommitRequest {
     failure_kind: failureKind,
     observed_host_rrule: observedHostRrule,
     prior_host_update_failures: priorHostUpdateFailures,
+    ...(operation === "host_failure" && cadenceClass === "human_gate"
+      ? notificationGateField(request.notification_gate_signature) : {}),
   };
 }
 
@@ -909,6 +917,7 @@ function buildHostFailureState(
     failure_kind: request.failure_kind || "host_tool_failure",
     failure_count: priorCount + 1,
     failed_at: request.generated_at,
+    ...notificationGateField(request.notification_gate_signature),
   } satisfies JsonObject;
   const failures = mergeSchedulerHostUpdateFailure(
     priorFailures,

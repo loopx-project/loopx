@@ -155,6 +155,14 @@ export function schedulerRruleIntervalMinutes(value: unknown): number | null {
   return interval !== null && interval > 0 ? interval : null;
 }
 
+export function notificationGateField(value: unknown): {notification_gate_signature?: string} {
+  if (value == null) return {};
+  if (typeof value !== "string" || !/^[a-f0-9]{16}$/u.test(value)) {
+    throw new EffectRuntimeRequestError("invalid scheduler notification gate signature");
+  }
+  return {notification_gate_signature: value};
+}
+
 export function normalizeSchedulerHostUpdateFailure(
   value: unknown,
 ): JsonObject | null {
@@ -183,6 +191,7 @@ export function normalizeSchedulerHostUpdateFailure(
     failure_kind: failureKind,
     failure_count: failureCount,
     failed_at: failedAt,
+    ...notificationGateField(input.notification_gate_signature),
   };
 }
 

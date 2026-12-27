@@ -176,6 +176,8 @@ def _host_facts(
         "host_match_observed": host_match_observed,
         "failure_kind": failure_kind,
         "prior_host_update_failures": prior_failures,
+        **({"notification_gate_signature": stateful_backoff["notification_gate_signature"]}
+           if operation == "host_failure" and "notification_gate_signature" in stateful_backoff else {}),
     }
 
 

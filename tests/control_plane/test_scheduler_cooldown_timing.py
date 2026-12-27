@@ -19,6 +19,12 @@ CURRENT_TIME = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
 COOLDOWN_TIMING_CASES = [
     {
+        "id": "legacy_failure_does_not_silence_an_identified_gate",
+        "elapsed_minutes": 1,
+        "gate_id": "todo_new_gate",
+        "notification_due": None,
+    },
+    {
         "id": "initial_failure_is_suppressed",
         "elapsed_minutes": 1,
         "notification_due": False,
@@ -46,7 +52,7 @@ def test_user_gate_notification_cooldown_timing(monkeypatch, case: dict) -> None
     failed_at = CURRENT_TIME - timedelta(minutes=case["elapsed_minutes"])
 
     hint = scheduler_hint_module.build_scheduler_hint(
-        {"heartbeat_recommendation": {"recommended_mode": "human_gate"}},
+        {"heartbeat_recommendation": {"recommended_mode": "human_gate"}, "gate_id": case.get("gate_id")},
         arbitration=SchedulerArbitration(
             SchedulerDisposition.HUMAN_GATE, "human_gate", "human_gate"
         ),
@@ -69,6 +75,10 @@ def test_user_gate_notification_cooldown_timing(monkeypatch, case: dict) -> None
     )
     cooldown = hint.get("user_gate_notification_cooldown")
 
+    if case["notification_due"] is None:
+        assert cooldown is None
+        assert hint["app_automation"]["host_action"] == "none_recorded_host_failure"
+        return
     assert cooldown is not None
     assert cooldown["cooldown_minutes"] == 30
     assert cooldown["reminder_window_minutes"] == 3
