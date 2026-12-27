@@ -1904,11 +1904,14 @@ for (const owner of ['', 'ou_previous']) {
       h.chat.putSettings({ owner, agent: 'claude', cwd: h.dir, echoWeb: true });
       const before = h.chat.getSettings();
       assert.deepEqual((await h.chat.status()).setup, idleSetup);
-      const waiting = await h.chat.startLogin();
+      const [waiting, shared] = await Promise.all([h.chat.startLogin(), h.chat.startLogin()]);
+      assert.deepEqual(shared.setup, waiting.setup);
+      const calls = h.calls().length;
       assert.deepEqual(waiting.setup, { state: 'waiting', url: loginUrl, reason: null, kind: 'login' });
       assert.equal(h.chat.getSettings().owner, owner);
       assert.deepEqual((await h.chat.startLogin()).setup, waiting.setup);
       assert.deepEqual((await h.chat.startSetup()).setup, waiting.setup);
+      assert.equal(h.calls().length, calls, 'reusing the QR does not spawn another identity probe');
       const logins = h.calls().filter(call => call.args[3] === 'login');
       assert.equal(logins.length, 1);
       assert.deepEqual(logins[0].args, ['--profile', 'loopx-workbench', 'auth', 'login', '--domain', 'im']);

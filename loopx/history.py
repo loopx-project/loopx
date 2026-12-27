@@ -54,6 +54,7 @@ from .control_plane.runtime.run_index_duplicates import (
 from .control_plane.runtime.json_clone import clone_json_value
 from .control_plane.runtime.run_index_source import (
     RunIndexObserver, RunIndexSnapshot, TurnHistoryEntry, TurnHistorySource, read_run_index_snapshot,
+    retain_workspace_source, workspace_history_sources,
 )
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
@@ -654,6 +655,11 @@ def collect_history(
             return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
         source = _turn_source if not tolerate_undecodable and normalized_goal_id == current_goal_id else None
+        workspace = workspace_history_sources.get() if (
+            normalized_goal_id is None and index_observer and not tolerate_undecodable and registry_member
+        ) else None
+        if workspace is not None:
+            source = workspace.get(index_path) or TurnHistorySource()
         index_snapshot = source.verified(index_path) if source else None
         if index_snapshot is None:
             if source:
@@ -664,6 +670,8 @@ def collect_history(
             )
             if source and index_snapshot.source_revision is not None:
                 source.entry = TurnHistoryEntry(index_path, index_snapshot)
+                if workspace is not None:
+                    retain_workspace_source(workspace, index_path, source)
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count

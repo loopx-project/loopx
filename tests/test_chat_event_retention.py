@@ -569,3 +569,36 @@ def test_http_pending_reader_recovers_terminal_despite_later_diagnostics(tmp_pat
         serving.join(timeout=5)
         server.server_close()
         runtime.close()
+
+
+def test_compaction_acknowledges_pages_across_sessions_before_advancing(tmp_path, monkeypatch):
+    from loopx.chat import event_cache
+
+    turn, events = _write_completed_turn(tmp_path)
+    for sid in ("aaa", "zzz"):
+        folder = turn.parents[2] / sid / "turns"
+        folder.mkdir(parents=True)
+        (folder / turn.name).write_text(turn.read_text().replace('"session"', f'"{sid}"'))
+        (folder / events.name).write_bytes(events.read_bytes())
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    original = event_cache.chat_store_transact
+    pages = []
+
+    def small(root, op, params, **kwargs):
+        assert op == "event.compact_completed"
+        if pages:
+            assert pages[-1]["next_after"] == params["after"]
+        page = original(root, op, {**params, "page_size": 1}, **kwargs)
+        pages.append(page)
+        return page
+
+    monkeypatch.setattr(event_cache, "chat_store_transact", small)
+    assert store.compact_completed_events() == 3
+    assert [key[0] for page in pages for key in page["dropped_keys"]] == ["aaa", "session", "zzz"]
+    assert "next_after" not in pages[-1]
+    pages.clear()
+    assert store.compact_completed_events() == 0
+    assert not any(page["dropped_keys"] for page in pages)
+    monkeypatch.setattr(event_cache, "chat_store_transact", lambda *a, **kw: pages[0])
+    with pytest.raises(ValueError, match="did not advance"):
+        store.compact_completed_events()
