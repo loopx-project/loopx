@@ -504,15 +504,81 @@ def record_dreaming_proposal_decision(
         include_runtime_goals=False,
     )
     source_run = _find_source_proposal(history_payload, goal_id=safe_goal_id, proposal_id=proposal_id)
-    if not source_run:
+    from .control_plane.coordination.local_authority import local_authority_is_promoted
+    from .control_plane.work_items.suggestions_runtime import execute_goal_suggestions
+
+    promoted_authority = local_authority_is_promoted(runtime_root=runtime_root, goal_id=safe_goal_id)
+    canonical_card: dict[str, Any] | None = None
+    if promoted_authority:
+        inspected = execute_goal_suggestions(
+            registry_path=registry_path, runtime_root_override=runtime_root_override,
+            goal_id=safe_goal_id, operation="inspect",
+        )
+        canonical_card = next(
+            (p for p in (inspected.get("proposals") or []) if isinstance(p, dict) and p.get("proposal_id") == proposal_id),
+            None,
+        )
+    if not source_run and not canonical_card:
         raise ValueError(f"dreaming proposal not found for goal_id={safe_goal_id} proposal_id={proposal_id}")
 
-    source_proposal = _compact_source_proposal(source_run)
+    source_proposal = _compact_source_proposal(source_run) if source_run else {
+        "generated_at": canonical_card.get("created_at") if canonical_card else None,
+        "classification": "dreaming_exploration_proposal",
+        "proposal_id": proposal_id,
+        "proposal_type": str((canonical_card or {}).get("source_kind") or "exploration"),
+        "evidence_window": "canonical_suggestion_queue",
+        "summary": str((canonical_card or {}).get("problem_summary") or ""),
+    }
     promoted_todo_id: str | None = None
     todo_result: dict[str, Any] | None = None
     todo_evidence_result: dict[str, Any] | None = None
     active_state_mutated = False
-    if decision == "approve":
+    if promoted_authority:
+        if canonical_card is None and source_run is not None and not dry_run:
+            summary_text = str(source_proposal.get("summary") or f"Dreaming proposal {proposal_id}")
+            execute_goal_suggestions(
+                registry_path=registry_path, runtime_root_override=runtime_root_override,
+                goal_id=safe_goal_id, operation="propose",
+                parameters={
+                    "operation_id": f"dreaming-import:{safe_goal_id}:{proposal_id}",
+                    "candidates": [{
+                        "proposal_id": proposal_id,
+                        "fingerprint": f"dreaming.{proposal_id}",
+                        "source_kind": "trajectory_friction",
+                        "evidence_level": "observed",
+                        "title": summary_text[:200],
+                        "problem_summary": summary_text[:500],
+                        "root_cause": summary_text[:500],
+                        "proposed_solution": str(todo_text or reason_summary or summary_text)[:500],
+                        "target_layer": "root_cause_fix",
+                        "draft": {
+                            "kind": "workflow_change",
+                            "affected_artifacts": ["ACTIVE_GOAL_STATE.md"],
+                            "verification_plan": "Verify promoted canonical Todo outcome on current Goal.",
+                            "falsification_criterion": "Revert or close if repeated run signal does not decrease.",
+                        },
+                    }],
+                },
+            )
+        transition = execute_goal_suggestions(
+            registry_path=registry_path, runtime_root_override=runtime_root_override,
+            goal_id=safe_goal_id, operation="decide", dry_run=dry_run,
+            parameters={
+                "proposal_id": proposal_id,
+                "decision": decision,
+                "reason": reason_summary,
+                **({"todo_text": str(todo_text)} if decision == "approve" and todo_text else {}),
+                **({"claimed_by": claimed_by} if claimed_by else {}),
+            },
+        )
+        if transition.get("ok") is not True:
+            raise ValueError(str(transition.get("reason") or "suggestion decision rejected"))
+        if decision == "approve" and not dry_run:
+            promoted_todo_id = str(transition.get("promoted_todo_id") or "") or None
+            todo_added = bool(transition.get("todo_added"))
+            todo_result = {"ok": True, "todo_id": promoted_todo_id, "added": todo_added}
+            active_state_mutated = bool(transition.get("changed"))
+    elif decision == "approve":
         if not dry_run:
             todo_result = _resolve("add_goal_todo")(
                 registry_path=registry_path,

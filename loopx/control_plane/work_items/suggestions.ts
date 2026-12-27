@@ -1,0 +1,372 @@
+/** Canonical per-Goal SuggestionProposal queue, suppression store, and unified
+ * card + Dreaming decision state machine over AuthorityStore (File/SQLite/PG). */
+import {createHash} from "node:crypto";
+import {isAbsolute} from "node:path";
+import type {JsonObject} from "../effect_program.ts";
+import type {AuthorityStore, AuthorityStoreHead} from "../coordination/authority_store.ts";
+import {AuthorityStoreProtocolError, canonicalAuthorityObject, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
+import {CoordinationCommandReceipt, commandReceiptResult} from "../coordination/command_receipt.ts";
+import {indexCoordinationProjection, prepareCoordinationProjectionCommit, validateCoordinationTodoReadModel} from "../coordination/coordination_projection.ts";
+import {TODO_DOMAIN_ITEM_SCHEMA} from "../coordination/coordination_state_contract.ts";
+import {openLocalAuthorityStoreHandle, localAuthorityOpenFailure} from "../coordination/local_authority_provider.ts";
+import {withCanonicalWriter, canonicalAuthorityRouteFailure} from "../coordination/local_authority_write.ts";
+import {registryAuthoritySourceCheck, uncheckedAuthoritySource, type AuthoritySourceCheck} from "../coordination/authority_source.ts";
+import {planCoordinationTodoCreate} from "../coordination/todo_create.ts";
+import {INTERNAL_STATE_PRIVATE_TEXT_PATTERNS} from "../goals/vision_checkpoint.ts";
+
+export const GOAL_SUGGESTION_QUEUE_SCHEMA = "goal_suggestion_queue_v0";
+export const GOAL_SUGGESTION_RESULT_SCHEMA = "goal_suggestion_result_v0";
+export const GOAL_SUGGESTION_OPERATION_SCHEMA = "goal_suggestion_operation_v0";
+export const SUGGESTION_SOURCE_KINDS = ["trajectory_friction", "community", "metric", "oss_teardown", "doc_registry", "acceptance"] as const;
+export const SUGGESTION_EVIDENCE_LEVELS = ["verified", "observed", "community", "teardown"] as const;
+export const SUGGESTION_TARGET_LAYERS = ["root_cause_fix", "product_capability", "automated_check", "lesson_or_rule"] as const;
+export const SUGGESTION_DRAFT_KINDS = ["visual_preview", "artifact_draft", "workflow_change", "hybrid"] as const;
+export const SUGGESTION_VISUAL_FORMATS = ["inline_svg_safe", "before_after_spec"] as const;
+export const SUGGESTION_STATUSES = ["open", "deferred", "adopted", "dismissed"] as const;
+export const SUGGESTION_DECISIONS = ["adopt", "defer", "dismiss", "approve", "reject", "reopen"] as const;
+export const MAX_ACTIVE_SUGGESTIONS_PER_GOAL = 5;
+const LIMITS = {proposals: 64, suppressions: 128, artifacts: 16, svgBytes: 32768, stateBytes: 256 * 1024};
+const PRIVATE_PATH_RE = /(?:^|[\s"'`(])(?:\/(?:Users|home|data\d*|private|var\/folders|tmp)\/|file:\/\/|[A-Za-z]:\\)/i;
+const UNSAFE_SVG_RE = /<\s*\/?\s*(?:script|iframe|object|embed|foreignObject)\b|\bon[a-z]+\s*=|javascript:|data:\s*text\/html|(?:href|xlink:href|src)\s*=\s*["']\s*https?:/i;
+
+function need(ok: unknown, reason: string, code = "suggestion_validation_failed"): asserts ok {
+  if (!ok) {
+    const err = new AuthorityStoreProtocolError(reason);
+    (err as AuthorityStoreProtocolError & {reasonCode?: string}).reasonCode = code;
+    throw err;
+  }
+}
+const obj = (v: unknown, label: string): JsonObject => canonicalAuthorityObject(v, label);
+function id(v: unknown, label: string): string {
+  need(typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v), `${label} must be a safe identifier`);
+  return v;
+}
+function literal<T extends string>(v: unknown, allowed: readonly T[], label: string): T {
+  need(typeof v === "string" && allowed.includes(v as T), `${label} must be one of: ${allowed.join(", ")}`);
+  return v as T;
+}
+function safeText(v: unknown, label: string, max = 600): string {
+  need(typeof v === "string" && v.trim() === v && v.length > 0 && [...v].length <= max && !v.includes("\0"),
+    `${label} must be nonempty bounded text`);
+  need(!PRIVATE_PATH_RE.test(v) && !INTERNAL_STATE_PRIVATE_TEXT_PATTERNS.some(p => p.test(v)),
+    `${label} contains non-redacted local paths or private content`, "suggestion_redaction_violation");
+  return v;
+}
+function posInt(v: unknown, label: string): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  need(Number.isSafeInteger(v) && Number(v) > 0, `${label} must be a positive integer`);
+  return Number(v);
+}
+function validateDraft(raw: unknown): JsonObject {
+  const d = obj(raw, "draft");
+  const kind = literal(d.kind, SUGGESTION_DRAFT_KINDS, "draft.kind");
+  need(Array.isArray(d.affected_artifacts) && d.affected_artifacts.length <= LIMITS.artifacts, "draft.affected_artifacts must be bounded");
+  const artifacts = d.affected_artifacts.map((a, i) => safeText(a, `affected_artifacts[${i}]`, 240));
+  let preview: JsonObject | undefined;
+  if (d.visual_preview !== undefined && d.visual_preview !== null) {
+    const vp = obj(d.visual_preview, "draft.visual_preview");
+    const format = literal(vp.format, SUGGESTION_VISUAL_FORMATS, "visual_preview.format");
+    const title = safeText(vp.title, "visual_preview.title", 180);
+    const payload = safeText(vp.payload, "visual_preview.payload", 16384);
+    if (format === "inline_svg_safe") {
+      need(Buffer.byteLength(payload, "utf8") <= LIMITS.svgBytes && /^\s*<svg\b[\s\S]*<\/svg>\s*$/i.test(payload) && !UNSAFE_SVG_RE.test(payload),
+        "inline_svg_safe visual_preview failed SVG sanitization", "suggestion_unsafe_svg");
+    }
+    preview = {format, title, payload};
+  }
+  return {
+    kind, ...(preview ? {visual_preview: preview} : {}), affected_artifacts: artifacts,
+    verification_plan: safeText(d.verification_plan, "draft.verification_plan", 500),
+    falsification_criterion: safeText(d.falsification_criterion, "draft.falsification_criterion", 500),
+  };
+}
+
+interface QueueState extends JsonObject {
+  schema_version: typeof GOAL_SUGGESTION_QUEUE_SCHEMA;
+  goal_id: string;
+  queue_revision: number;
+  proposals: JsonObject[];
+  suppressions: JsonObject[];
+}
+
+function readQueue(head: JsonObject, goalId: string): QueueState {
+  if (head.suggestion_queue === undefined) {
+    return {schema_version: GOAL_SUGGESTION_QUEUE_SCHEMA, goal_id: goalId, queue_revision: 0, proposals: [], suppressions: []};
+  }
+  const q = obj(head.suggestion_queue, "suggestion_queue");
+  need(q.schema_version === GOAL_SUGGESTION_QUEUE_SCHEMA && q.goal_id === goalId, "suggestion_queue identity mismatch");
+  need(Number.isSafeInteger(q.queue_revision) && Number(q.queue_revision) >= 0 && Array.isArray(q.proposals) && Array.isArray(q.suppressions),
+    "suggestion_queue corrupt");
+  return structuredClone(q) as QueueState;
+}
+
+function shouldLiftSuppression(suppressions: readonly JsonObject[], fingerprint: string, freq?: number, turns?: number): boolean {
+  const active = [...suppressions].reverse().find(s => s.fingerprint === fingerprint);
+  if (!active) return true;
+  const baseFreq = typeof active.baseline_frequency_count === "number" ? active.baseline_frequency_count : 0;
+  const baseTurns = typeof active.baseline_human_turns === "number" ? active.baseline_human_turns : 0;
+  if (!freq || !turns || baseFreq <= 0 || baseTurns <= 0) return false;
+  return (freq / turns) >= 2 * (baseFreq / baseTurns);
+}
+
+function projectView(queue: QueueState, providerRevision: string): JsonObject {
+  const proposals: JsonObject[] = queue.proposals.map(p => ({...p, promoted_todo_id: p.adopted_todo_id ?? null}));
+  const active = proposals.filter(p => p.status === "open").slice(0, MAX_ACTIVE_SUGGESTIONS_PER_GOAL);
+  const counts = {open: 0, deferred: 0, adopted: 0, dismissed: 0};
+  for (const p of proposals) counts[p.status as keyof typeof counts]++;
+  const eligible = counts.open + counts.deferred + counts.adopted + counts.dismissed;
+  const decided = counts.adopted + counts.dismissed;
+  return {
+    schema_version: GOAL_SUGGESTION_RESULT_SCHEMA, ok: true, status: "loaded", changed: false,
+    goal_id: queue.goal_id, provider_revision: providerRevision, queue_revision: queue.queue_revision,
+    active_proposals: active, proposals, suppressions: queue.suppressions,
+    reflect_metrics: {
+      eligible_count: eligible, decided_count: decided, adopted_count: counts.adopted,
+      dismissed_count: counts.dismissed, deferred_count: counts.deferred, open_count: counts.open,
+      adoption_rate: decided > 0 ? counts.adopted / decided : null,
+      decision_coverage: eligible > 0 ? decided / eligible : null,
+    },
+    execution_authority_granted: false,
+  };
+}
+
+function failure(code: string, reason: string, extra: JsonObject = {}): JsonObject & {schema_version: typeof GOAL_SUGGESTION_RESULT_SCHEMA} {
+  return {schema_version: GOAL_SUGGESTION_RESULT_SCHEMA, ok: false, status: "failed", changed: false,
+    reason_code: code, reason, execution_authority_granted: false, ...extra};
+}
+
+function makeReceipt(goalId: string, operationId: string, op: string, requestSha: string) {
+  return new CoordinationCommandReceipt({
+    result_schema: GOAL_SUGGESTION_RESULT_SCHEMA,
+    identity: {schema_version: GOAL_SUGGESTION_OPERATION_SCHEMA, operation_id: operationId, goal_id: goalId, operation: op, request_sha256: requestSha},
+    failure: (code, reason) => failure(code, reason),
+    decode: original => commandReceiptResult(original),
+  });
+}
+
+function normalizeDecision(raw: unknown): "adopt" | "defer" | "dismiss" | "reopen" {
+  const d = literal(raw, SUGGESTION_DECISIONS, "decision");
+  return d === "approve" ? "adopt" : d === "reject" ? "dismiss" : d;
+}
+
+export async function executeGoalSuggestions(
+  store: AuthorityStore, value: unknown, sourceCurrent: AuthoritySourceCheck = uncheckedAuthoritySource,
+  sourceAuthority?: string,
+): Promise<JsonObject> {
+  try {
+    const req = obj(value, "suggestion request");
+    const op = literal(req.operation, ["inspect", "propose", "decide", "receipt"] as const, "operation");
+    const goalId = id(req.goal_id, "goal_id");
+    const dryRun = req.dry_run === true;
+    const envelope = sourceAuthority ? {source_authority: sourceAuthority, decision_read_from_provider: true, legacy_fallback_used: false} : {};
+
+    if (op === "receipt") {
+      const opId = id(req.receipt_operation_id, "receipt_operation_id");
+      const found = await store.readReceipt(opId);
+      if (found.status === "found") {
+        const entry = found.receipts[0];
+        need(found.receipts.length === 1 && entry?.schema_version === GOAL_SUGGESTION_OPERATION_SCHEMA && entry.goal_id === goalId,
+          "receipt belongs to another Goal or command", "suggestion_receipt_mismatch");
+      }
+      return {schema_version: GOAL_SUGGESTION_RESULT_SCHEMA, ok: found.status === "found" || found.status === "missing",
+        ...found, historical_only: true, execution_authority_granted: false, ...envelope};
+    }
+
+    if (op === "inspect") {
+      const loaded = await store.loadAuthority();
+      if (loaded.status !== "loaded") return {...failure("suggestion_authority_unavailable", "Canonical Goal authority is unavailable"), ...loaded, ...envelope};
+      validateCoordinationTodoReadModel(loaded.head, goalId);
+      return {...projectView(readQueue(loaded.head, goalId), loaded.provider_revision), ...envelope};
+    }
+
+    const opId = id(req.operation_id, "operation_id");
+    const now = typeof req.observed_at === "string" && Number.isFinite(Date.parse(req.observed_at)) ? req.observed_at : new Date().toISOString();
+    const agents = Array.isArray(req.registered_agents) ? req.registered_agents.map((a, i) => id(a, `registered_agents[${i}]`)) : [];
+    const reqBasis = op === "propose"
+      ? {op, goalId, candidates: req.candidates ?? null}
+      : {op, goalId, proposal_id: req.proposal_id ?? null, decision: normalizeDecision(req.decision), claimed_by: req.claimed_by ?? null, todo_text: req.todo_text ?? null};
+    const receipt = makeReceipt(goalId, opId, op, canonicalAuthoritySha256(reqBasis));
+    if (!dryRun) {
+      const replayed = await receipt.read(store);
+      if (replayed !== null) return {...replayed, ok: replayed.status !== "failed", historical_only: true, execution_authority_granted: false, ...envelope};
+    }
+    if (!await sourceCurrent()) return {...failure("authority_source_changed", "Goal registry source changed before commit"), ...envelope};
+    const obs = await receipt.observe(store);
+    if (obs.kind === "receipt") return {...obs.result, ok: obs.result.status !== "failed", historical_only: true, execution_authority_granted: false, ...envelope};
+    const loaded = obs.authority;
+    if (loaded.status !== "loaded") return {...failure("suggestion_authority_unavailable", "Canonical Goal authority is unavailable"), ...loaded, ...envelope};
+    validateCoordinationTodoReadModel(loaded.head, goalId);
+    if (req.expected_provider_revision !== undefined && req.expected_provider_revision !== null) {
+      need(req.expected_provider_revision === loaded.provider_revision, "provider_revision changed; reread before retrying", "suggestion_revision_conflict");
+    }
+
+    const queue = readQueue(loaded.head, goalId);
+    let nextHead: JsonObject = structuredClone(loaded.head);
+    let resultFields: JsonObject;
+
+    if (op === "propose") {
+      need(Array.isArray(req.candidates) && req.candidates.length >= 1 && req.candidates.length <= MAX_ACTIVE_SUGGESTIONS_PER_GOAL,
+        "candidates must contain 1..5 items");
+      const acceptedIds: string[] = [], suppressedIds: string[] = [];
+      let changed = false;
+      for (const rawItem of req.candidates) {
+        const c = obj(rawItem, "candidate");
+        const pid = id(c.proposal_id, "proposal_id");
+        const fp = id(c.fingerprint, "fingerprint");
+        const freq = posInt(c.frequency_count, "frequency_count");
+        const turns = posInt(c.sample_human_turns, "sample_human_turns");
+        const normalized: JsonObject = {
+          proposal_id: pid, goal_id: goalId, fingerprint: fp,
+          source_kind: literal(c.source_kind, SUGGESTION_SOURCE_KINDS, "source_kind"),
+          evidence_level: literal(c.evidence_level, SUGGESTION_EVIDENCE_LEVELS, "evidence_level"),
+          ...(freq !== undefined ? {frequency_count: freq} : {}),
+          ...(turns !== undefined ? {sample_human_turns: turns} : {}),
+          title: safeText(c.title, "title", 200),
+          problem_summary: safeText(c.problem_summary, "problem_summary", 500),
+          root_cause: safeText(c.root_cause, "root_cause", 500),
+          proposed_solution: safeText(c.proposed_solution, "proposed_solution", 500),
+          target_layer: literal(c.target_layer, SUGGESTION_TARGET_LAYERS, "target_layer"),
+          draft: validateDraft(c.draft),
+        };
+        const contentDigest = canonicalAuthoritySha256(normalized);
+        const existing = queue.proposals.find(p => p.proposal_id === pid);
+        if (existing) {
+          need(existing.content_digest === contentDigest, `ambiguous proposal_id ${pid} with different content`, "suggestion_ambiguous_identity");
+          continue;
+        }
+        if (!shouldLiftSuppression(queue.suppressions, fp, freq, turns)) {
+          suppressedIds.push(pid);
+          continue;
+        }
+        if (queue.proposals.some(p => p.status === "open" && p.fingerprint === fp)) continue;
+        const openCount = queue.proposals.filter(p => p.status === "open").length;
+        need(openCount < MAX_ACTIVE_SUGGESTIONS_PER_GOAL && queue.proposals.length < LIMITS.proposals,
+          "active SuggestionProposal cap (5) reached for this Goal", "suggestion_active_cap_reached");
+        queue.proposals.push({...normalized, content_digest: contentDigest, status: "open", adopted_todo_id: null, revision: 1, created_at: now, updated_at: now});
+        acceptedIds.push(pid);
+        changed = true;
+      }
+      if (changed) queue.queue_revision++;
+      nextHead.suggestion_queue = queue;
+      resultFields = {changed, goal_id: goalId, canonical_effect: "none", accepted_proposal_ids: acceptedIds,
+        suppressed_proposal_ids: suppressedIds, queue_revision: queue.queue_revision};
+    } else {
+      const pid = id(req.proposal_id, "proposal_id");
+      const decision = normalizeDecision(req.decision);
+      const proposal = queue.proposals.find(p => p.proposal_id === pid);
+      need(proposal !== undefined, `proposal_id not found: ${pid}`, "suggestion_not_found");
+      if (req.expected_proposal_revision !== undefined && req.expected_proposal_revision !== null) {
+        need(Number(req.expected_proposal_revision) === proposal.revision, "proposal revision changed", "suggestion_revision_conflict");
+      }
+      const curStatus = String(proposal.status);
+      if (curStatus === "adopted" || curStatus === "dismissed") {
+        const sameIdempotent = (curStatus === "adopted" && decision === "adopt") || (curStatus === "dismissed" && decision === "dismiss");
+        need(sameIdempotent && req.expected_provider_revision === undefined && req.expected_proposal_revision === undefined,
+          `proposal ${pid} is already ${curStatus}`, "suggestion_already_decided");
+        return {schema_version: GOAL_SUGGESTION_RESULT_SCHEMA, ok: true, status: "no_change", changed: false,
+          goal_id: goalId, proposal_id: pid, decision, proposal_status: curStatus,
+          adopted_todo_id: proposal.adopted_todo_id ?? null, promoted_todo_id: proposal.adopted_todo_id ?? null,
+          provider_revision: loaded.provider_revision, queue_revision: queue.queue_revision,
+          execution_authority_granted: false, ...envelope};
+      }
+      if (curStatus === "deferred" && decision !== "reopen") {
+        need(false, "deferred proposal must be reopened before a new decision", "suggestion_deferred_requires_reopen");
+      }
+      if (decision === "reopen") {
+        need(curStatus === "deferred", "only a deferred proposal can be reopened", "suggestion_invalid_transition");
+        need(queue.proposals.filter(p => p.status === "open").length < MAX_ACTIVE_SUGGESTIONS_PER_GOAL,
+          "active SuggestionProposal cap (5) reached for this Goal", "suggestion_active_cap_reached");
+        proposal.status = "open"; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;
+        queue.queue_revision++; nextHead.suggestion_queue = queue;
+        resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision, proposal_status: "open",
+          adopted_todo_id: null, promoted_todo_id: null, queue_revision: queue.queue_revision};
+      } else if (decision === "defer") {
+        proposal.status = "deferred"; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;
+        queue.queue_revision++; nextHead.suggestion_queue = queue;
+        resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision, proposal_status: "deferred",
+          adopted_todo_id: null, promoted_todo_id: null, queue_revision: queue.queue_revision};
+      } else if (decision === "dismiss") {
+        need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
+        const reason = req.reason !== undefined && req.reason !== null ? safeText(req.reason, "reason", 260) : null;
+        proposal.status = "dismissed"; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;
+        queue.suppressions.push({
+          fingerprint: proposal.fingerprint, proposal_id: pid, reason, dismissed_at: now,
+          ...(proposal.frequency_count !== undefined ? {baseline_frequency_count: proposal.frequency_count} : {}),
+          ...(proposal.sample_human_turns !== undefined ? {baseline_human_turns: proposal.sample_human_turns} : {}),
+        });
+        queue.queue_revision++; nextHead.suggestion_queue = queue;
+        resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision, proposal_status: "dismissed",
+          adopted_todo_id: null, promoted_todo_id: null, suppressed_fingerprint: proposal.fingerprint, queue_revision: queue.queue_revision};
+      } else {
+        const claimedBy = req.claimed_by !== undefined && req.claimed_by !== null ? id(req.claimed_by, "claimed_by") : undefined;
+        if (claimedBy !== undefined) need(agents.includes(claimedBy), "claimed_by is not a registered Goal Agent");
+        const draft = obj(proposal.draft, "proposal.draft");
+        const customText = req.todo_text !== undefined && req.todo_text !== null ? safeText(req.todo_text, "todo_text", 600) : null;
+        const rawText = customText ?? `[P1] ${proposal.title} — 根因：${proposal.root_cause}；方案：${proposal.proposed_solution}（验证：${draft.verification_plan}）`;
+        const todoText = [...rawText].slice(0, 600).join("");
+        const deterministicId = "todo_sug_" + createHash("sha256").update(`${goalId}:${pid}`).digest("hex").slice(0, 20);
+        const index = indexCoordinationProjection(loaded.head, goalId);
+        const plan = planCoordinationTodoCreate({
+          goal_id: goalId, operation_id: opId, actor_agent_id: null, registered_agents: agents, dry_run: true, now: new Date(now), observed_at: now,
+          todo: {schema_version: TODO_DOMAIN_ITEM_SCHEMA, todo_id: deterministicId, role: "agent", task_class: "advancement_task",
+            action_kind: "suggestion_proposal_promotion", target_key: `suggestion:${pid}`, status: "open", done: false, archive_state: "active",
+            text: todoText, ...(claimedBy ? {claimed_by: claimedBy} : {})},
+        }, index.todos, obj(loaded.head.todo_read_model, "todo_read_model").schema_version, "role_target");
+        need(plan.status === "planned" || plan.status === "no_change", String(plan.reason ?? "failed to plan canonical Todo"), "suggestion_todo_conflict");
+        const todoId = String(plan.todo_id);
+        const mutations = plan.status === "planned" ? [{kind: "todo_upsert" as const, todo: obj(plan.todo, "planned Todo")}] : [];
+        const commit = mutations.length
+          ? prepareCoordinationProjectionCommit({goal_id: goalId, operation_id: opId, expected_provider_revision: loaded.provider_revision, projection: loaded.head, mutations})
+          : {next_projection: structuredClone(loaded.head)};
+        proposal.status = "adopted"; proposal.adopted_todo_id = todoId; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;
+        queue.queue_revision++;
+        nextHead = {...commit.next_projection, suggestion_queue: queue};
+        resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision: "adopt", proposal_status: "adopted",
+          adopted_todo_id: todoId, promoted_todo_id: todoId, todo_added: plan.status === "planned",
+          todo: plan.todo, queue_revision: queue.queue_revision};
+      }
+    }
+
+    need(Buffer.byteLength(JSON.stringify(nextHead.suggestion_queue), "utf8") <= LIMITS.stateBytes, "suggestion_queue byte budget exceeded");
+    if (!await sourceCurrent()) return {...failure("authority_source_changed", "Goal registry source changed before commit"), ...envelope};
+    if (dryRun) {
+      return {schema_version: GOAL_SUGGESTION_RESULT_SCHEMA, ok: true, status: "planned", ...resultFields,
+        changed: false, dry_run: true, provider_revision: loaded.provider_revision, execution_authority_granted: false, ...envelope};
+    }
+    const committed = await receipt.commit(store, {
+      expected_provider_revision: loaded.provider_revision, operation_id: opId, next_projection: nextHead,
+      events: [{schema_version: GOAL_SUGGESTION_OPERATION_SCHEMA, operation: op, goal_id: goalId, operation_id: opId}],
+      receipts: [{...receipt.contract.identity, result: {...resultFields, execution_authority_granted: false}}],
+    });
+    const ok = ["applied", "recovered", "replayed", "no_change"].includes(String(committed.status));
+    return {...committed, ok, execution_authority_granted: false, ...envelope};
+  } catch (error) {
+    if (error instanceof AuthorityStoreProtocolError) {
+      const code = (error as AuthorityStoreProtocolError & {reasonCode?: string}).reasonCode ?? "suggestion_rejected";
+      return failure(code, error.message, sourceAuthority ? {source_authority: sourceAuthority, decision_read_from_provider: true, legacy_fallback_used: false} : {});
+    }
+    throw error;
+  }
+}
+
+export async function goalSuggestionsLocal(value: unknown): Promise<JsonObject> {
+  const req = obj(value, "suggestion request");
+  const root = typeof req.runtime_root === "string" ? req.runtime_root.trim() : "";
+  need(isAbsolute(root), "runtime_root must be an absolute path");
+  const goalId = id(req.goal_id, "goal_id");
+  const readOnly = ["inspect", "receipt"].includes(String(req.operation)) || req.dry_run === true;
+  try {
+    return await withCanonicalWriter(root, goalId, readOnly, async () => {
+      const handle = await openLocalAuthorityStoreHandle(root, goalId, {}, {existingOnly: true});
+      const check = req.registry_source !== undefined ? registryAuthoritySourceCheck({registry_source: req.registry_source}, true) : uncheckedAuthoritySource;
+      return await executeGoalSuggestions(handle.store, req, check, handle.sourceAuthority);
+    }, readOnly ? {} : {businessWrite: "todo_create"});
+  } catch (error) {
+    const route = canonicalAuthorityRouteFailure(error);
+    if (Object.keys(route).length) return {...failure(String(route.reason_code ?? "canonical_authority_required"), String(route.reason ?? "Canonical authority required")), ...route};
+    const openFail = localAuthorityOpenFailure(error);
+    if (Object.keys(openFail).length) return {...failure("suggestion_authority_unavailable", "Canonical Goal authority unavailable"), ...openFail};
+    if (error instanceof AuthorityStoreProtocolError) return failure("suggestion_rejected", error.message);
+    throw error;
+  }
+}

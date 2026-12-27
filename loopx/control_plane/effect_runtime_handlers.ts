@@ -404,6 +404,7 @@ export function createEffectRuntimeHandlers(
     ["goal.operator_actions.project", lazyHandler(() => import("./goals/operator_actions.ts"), ({projectGoalOperatorActions}) => projectGoalOperatorActions)],
     ["goal.activation.migrate", lazyHandler(() => import("./goals/activation_migration.ts"), ({migrateGoalActivationMetadata}) => migrateGoalActivationMetadata)],
     ["goal.amendment.execute", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({goalAmendmentLocal}) => goalAmendmentLocal)],
+    ["goal.suggestions.execute", lazyHandler(() => import("./work_items/suggestions.ts"), ({goalSuggestionsLocal}) => goalSuggestionsLocal)],
     ["goal.direction.execute", lazyHandler(() => import("./goals/direction_authority.ts"), ({directionLocal}) => directionLocal)],
     ["goal.amendment_proposal.admit", lazyHandler(() => import("./goals/goal_amendment_proposal.ts"), ({admitGoalAmendmentProposal}) => admitGoalAmendmentProposal)],
     ["goal.amendment_proposal.submit", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({submitGoalAmendmentProposalRuntime}) => submitGoalAmendmentProposalRuntime)],

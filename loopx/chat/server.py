@@ -1118,6 +1118,51 @@ class ChatRequestHandler(
             return
         self._send_json(payload)
 
+    def _goal_suggestions(self, goal_id: str, *, execute: bool) -> None:
+        from urllib.parse import unquote
+        from ..control_plane.work_items.suggestions_runtime import execute_goal_suggestions
+
+        resolved_goal_id = unquote(goal_id).strip()
+        if not resolved_goal_id:
+            return self._send_error("goal_id is required", status=400)
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        runtime_root_arg = str(self.server.runtime_root_override) if self.server.runtime_root_override is not None else None
+        try:
+            self._registry_and_goal(resolved_goal_id)
+            if not execute:
+                receipt_vals = query.get("receipt_operation_id")
+                receipt_op = receipt_vals[0] if receipt_vals else None
+                payload = execute_goal_suggestions(
+                    registry_path=self.server.registry_path,
+                    runtime_root_override=runtime_root_arg,
+                    goal_id=resolved_goal_id,
+                    operation="receipt" if receipt_op else "inspect",
+                    parameters={"receipt_operation_id": receipt_op} if receipt_op else None,
+                )
+                return self._send_json(payload, status=200 if payload.get("ok") is True else 409)
+            if not is_loopback_host(str(self.server.server_address[0])):
+                return self._send_error("Suggestion mutations require a loopback server.", status=403, error_code="loopback_required")
+            if self.headers.get_all("X-LoopX-Local-Owner", []) != ["1"]:
+                return self._send_error("Owner access required for suggestion mutations.", status=403, error_code="owner_required")
+            body = self._read_json()
+            op = str(body.pop("operation", "decide"))
+            if op not in {"propose", "decide"}:
+                return self._send_error("operation must be propose or decide", status=400)
+            dry_run = bool(body.pop("dry_run", False))
+            payload = execute_goal_suggestions(
+                registry_path=self.server.registry_path,
+                runtime_root_override=runtime_root_arg,
+                goal_id=resolved_goal_id,
+                operation=op,
+                parameters=body,
+                dry_run=dry_run,
+            )
+            return self._send_json(payload, status=200 if payload.get("ok") is True else 409)
+        except KeyError:
+            return self._send_error("goal was not found", status=404)
+        except ValueError as exc:
+            return self._send_error(str(exc), status=400)
+
     def _goal_todo_supervise(self, goal_id: str, *, execute: bool) -> None:
         from urllib.parse import unquote
         from ..control_plane.todos.supervise import execute_goal_todo_supervise, plan_goal_todo_supervise
@@ -1330,6 +1375,9 @@ class ChatRequestHandler(
         if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "todo-supervise":
             with effect_runtime_request_scope():
                 return self._goal_todo_supervise(parts[3], execute=False)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "suggestions":
+            with effect_runtime_request_scope():
+                return self._goal_suggestions(parts[3], execute=False)
         if path == DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH:
             return self._handle_extension_presentation_surfaces()
         if path == DEFAULT_EXTENSION_PROJECTION_PATH:
@@ -1550,6 +1598,8 @@ class ChatRequestHandler(
             return self._project_collaboration(parts[3], apply=True)
         if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "todo-supervise":
             return self._goal_todo_supervise(parts[3], execute=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "suggestions":
+            return self._goal_suggestions(parts[3], execute=True)
         if self._dispatch_zcode_goal(path, apply=True):
             return
         post_dispatch: dict[str, Callable[[], None]] = {
