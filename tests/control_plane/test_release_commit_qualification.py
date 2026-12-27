@@ -689,8 +689,11 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         "junit_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
     }
 
-    def with_partition(row, indices, collection="a" * 64):
-        part = {"size": 15, "collection_sha256": collection, "completed": list(indices)}
+    def with_partition(row, indices, collection="a" * 64, **changes):
+        part = {
+            "size": 15, "collection_sha256": collection, "completed": list(indices),
+            "collection_skips": 0, "item_skips": 2 if row["group"] == 1 else 1, **changes,
+        }
         return {**row, "partition": part,
                 "partition_digest": "sha256:" + digest([row["junit_sha256"], part])}
 
@@ -727,6 +730,9 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         {"operator_state_used": True}, {"operator_state_used": 0},
         {"partition": None}, {"partition_digest": "wrong"},
         with_partition(receipt, [False, *range(1, 10)]),
+        with_partition(receipt, range(10), collection_skips=False),
+        with_partition(receipt, range(10), item_skips=1),
+        with_partition(receipt, range(11)),
     ):
         summary_path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
         assert reuse() is None
@@ -1280,10 +1286,12 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
 def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.delenv("DROP_RELEASE_CASE", raising=False)
     monkeypatch.delenv("REVERSE_CASES", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 6)
     qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
     repo = _clean_release_repo(tmp_path, {
+        "test_unavailable.py": "import pytest\npytest.skip('unavailable', allow_module_level=True)\n",
         "test_cases.py": (
             "from pathlib import Path\n"
             "def test_a(): pass\n"
@@ -1291,12 +1299,21 @@ def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged
         ),
         "conftest.py": """
 import os
+from xml.etree import ElementTree as ET
 import pytest
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     if config.option.group == 2 and os.environ.get("REVERSE_CASES"):
         items.reverse()
+
+def pytest_unconfigure(config):
+    if config.option.group == 2 and os.environ.get("DROP_RELEASE_CASE"):
+        report = ET.parse(config.option.xmlpath)
+        suite = report.find("testsuite")
+        suite.remove(next(case for case in suite.findall("testcase") if case.find("skipped") is None))
+        suite.set("tests", str(int(suite.get("tests")) - 1))
+        report.write(config.option.xmlpath)
 """,
     })
     out = tmp_path / "out"
@@ -1321,7 +1338,17 @@ def pytest_collection_modifyitems(config, items):
 
     second = out / "pytest-shard-2-durations.json"
     second.write_text('{"unrelated": 999}')
+    # A skipped module leaves a nonempty, internally consistent report even
+    # when the writer drops the only executed case and updates its total.
+    monkeypatch.setenv("DROP_RELEASE_CASE", "1")
+    assert run(expected=1) == [True, False]
+    assert "partition" in capsys.readouterr().err
+    assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
+    assert json.loads(merged.read_text()) == original
+    monkeypatch.delenv("DROP_RELEASE_CASE")
     assert run() == [True, False]
+    wave = json.loads((out / "pytest-shards-process-summary.json").read_text())
+    assert wave["summary"] == {"passed_count": 2, "skipped_count": 2, "failed_count": 0}
     repaired = json.loads(merged.read_text())
     assert repaired.keys() == original.keys()
     assert repaired["tests/test_cases.py::test_a"] == original["tests/test_cases.py::test_a"]
@@ -1329,7 +1356,7 @@ def pytest_collection_modifyitems(config, items):
     # The digest binds the bytes but cannot certify a contradictory passing total.
     xml = out / "pytest-shard-2.xml"
     report = ET.parse(xml)
-    case = report.find(".//testcase")
+    case = report.find(".//testcase[@name='test_b']")
     assert case is not None
     ET.SubElement(case, "failure")
     report.write(xml, encoding="utf-8")

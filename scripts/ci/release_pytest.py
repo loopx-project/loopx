@@ -14,6 +14,17 @@ class Partition:
     def __init__(self) -> None:
         self.collected: list[str] = []
         self.completed: list[str] = []
+        self.collection_skips = 0
+        self.item_skips = 0
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        # Skipped modules produce JUnit cases without running a test item.
+        if report.skipped:
+            self.collection_skips += 1
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.skipped:
+            self.item_skips += 1
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
@@ -31,6 +42,8 @@ class Partition:
         path.write_text(json.dumps({
             "collection_sha256": hashlib.sha256(json.dumps(self.collected).encode()).hexdigest(),
             "size": len(self.collected),
+            "collection_skips": self.collection_skips,
+            "item_skips": self.item_skips,
             "completed": [positions[nodeid] for nodeid in self.completed],
         }), encoding="utf-8")
 

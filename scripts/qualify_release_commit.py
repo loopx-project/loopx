@@ -560,21 +560,33 @@ def _reusable_shard(
     report = _junit_report(xml_path)
     if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
         return None
-    if groups > 1 and not _valid_partition(data):
-        return None
-    return {**data, "resumed": True, "counts": report[1]}
+    row = {**data, "resumed": True, "counts": report[1]}
+    return row if _valid_partition(row) else None
+
+
+def _partition_matches_junit(part: Mapping[str, Any], counts: Mapping[str, int]) -> bool:
+    """Each completed item contributes one parent case, even with successful subtests."""
+    if not isinstance(part.get("completed"), list):
+        return False
+    collected, skipped = part.get("collection_skips"), part.get("item_skips")
+    return (
+        type(collected) is int and collected >= 0
+        and type(skipped) is int and 0 <= skipped <= len(part["completed"])
+        and counts.get("skipped_count") == collected + skipped
+        and counts.get("passed_count") == len(part["completed"]) - skipped
+    )
 
 
 def _valid_partition(row: Mapping[str, Any]) -> bool:
     part = row.get("partition")
-    if not isinstance(part, dict):
+    if not isinstance(part, dict) or not _partition_matches_junit(part, row["counts"]):
         return False
-    size, completed = part.get("size"), part.get("completed")
+    size, completed = part.get("size"), part["completed"]
     return (
         type(size) is int and size > 0
         and isinstance(part.get("collection_sha256"), str)
         and re.fullmatch("[0-9a-f]{64}", part["collection_sha256"]) is not None
-        and isinstance(completed, list) and bool(completed)
+        and bool(completed)
         and all(type(i) is int and 0 <= i < size for i in completed)
         and row.get("partition_digest") == _canonical_sha256([row["junit_sha256"], part])
     )
@@ -807,7 +819,7 @@ def _run_shard(
         env = _isolated_env(root, repo_root=repo_root, tool_path=tool_path)
         timings = root / "durations.json"
         partition_path = root / "partition.json"
-        cmd = attempt.command(python_bin, partition_path if shards > 1 else None)
+        cmd = attempt.command(python_bin, partition_path)
         if (repo_root / "scripts" / "ci" / "pytest_timing.py").is_file():
             cmd.extend(["-p", "scripts.ci.pytest_timing", "--ci-stall-after", "120"])
         # A child may outlive its runner. Only the parent holding the output
@@ -851,12 +863,13 @@ def _run_shard(
         finally:
             attempt.shutdown(runtime_stopper)
         report = _junit_report(attempt_xml, publish_to=xml_path)
-        partition = read_release_json(partition_path) if shards > 1 and result.returncode == 0 else None
+        partition = read_release_json(partition_path) if result.returncode == 0 else None
         measured = timings.read_bytes() if result.returncode == 0 and store_durations else None
         if measured is not None:
             write_bytes_atomic(timing_cache, measured)
         # Keep the originals until the shard's evidence has been published.
-        if result.returncode == 0 and report is not None and not report[1]["failed_count"]:
+        if (result.returncode == 0 and report is not None and not report[1]["failed_count"]
+                and isinstance(partition, dict) and _partition_matches_junit(partition, report[1])):
             attempt.remove = True
         cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
     receipt: dict[str, Any] = {
@@ -1140,8 +1153,12 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         raise RuntimeError("candidate source changed during qualification")
 
     counts, all_ok = _reduce_shards(output_dir, results)
-    if all_ok and shards > 1 and not _complete_partition(results):
-        print("Incomplete or overlapping pytest partition. Check collection and rerun without --resume.", file=sys.stderr)
+    if all_ok and not _complete_partition(results):
+        print(
+            "Pytest partition is incomplete, overlaps or disagrees with JUnit counts. "
+            "Check shard reports and rerun without --resume if collection changed.",
+            file=sys.stderr,
+        )
         all_ok = False
     passed = all_ok and counts["passed_count"] > 0
     if passed and store_durations and args.durations_out is not None:
