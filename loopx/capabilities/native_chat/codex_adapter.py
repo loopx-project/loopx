@@ -430,15 +430,30 @@ class NativeHistoryRestoration:
         turns: dict[str, JsonDict] = {tid: _as_dict(store.load_turn(sid, tid)) for tid in review_ids}
         if any(turn.get("status") not in TERMINAL_TURN_STATES for turn in turns.values()):
             return None
-        suffix, seen = list[dict[str, str]](), set[str]()
+        # A delegated answer may arrive while the working thread is parked.
+        # Only carry returns anchored to a request in the verified prefix.
+        sources, returns = set[str](), set[str]()
+        suffix, seen = list[JsonDict](), set[str]()
         for index, message in enumerate(stored):
             role, tid = message.get("role"), message.get("turn_id")
+            if index < count:
+                if role == "user" and isinstance(tid, str) and tid:
+                    sources.add(tid)
+                if isinstance(prior_id := message.get("message_id"), str):
+                    returns.add(prior_id)
             if role not in {"user", "agent"} or (self.accepted_turn_id is not None and tid == self.accepted_turn_id):
                 continue
             if not isinstance(tid, str) or tid not in review_ids:
                 if index < count or (role == "user" and isinstance(tid, str) and tid and _as_dict(store.load_turn(sid, tid)).get("status") == "queued"):
                     continue
-                return None  # An unrelated visible result cannot be skipped.
+                if (role != "agent" or message.get("origin") != "manager_followup"
+                        or not isinstance(tid, str) or tid not in sources
+                        or not isinstance(mid := message.get("message_id"), str) or not mid or mid in returns
+                        or not isinstance(message.get("text"), str) or message.get("attachments") or message.get("uploads")):
+                    return None  # An unrelated visible result cannot be skipped.
+                returns.add(mid)
+                suffix.append(message)
+                continue
             if turns[tid].get("status") != "completed" or role == "user":
                 continue  # Only a completed isolated recovery's new visible answer is a suffix.
             if (not isinstance(text := message.get("text"), str) or message.get("attachments")
@@ -446,10 +461,10 @@ class NativeHistoryRestoration:
                 return None
             seen.add(tid)
             if text.strip():
-                suffix.append({"role": "assistant", "content": text})
+                suffix.append(message)
         if any(tid not in seen for tid, turn in turns.items() if turn.get("status") == "completed" and _as_dict(turn.get("response")).get("message")):
             return None
-        return suffix
+        return self.messages(suffix)
 
     def restore_working_context(self, stored: list[JsonDict], *, affinity: str) -> NativeWorkingContinuation | None:
         parked = self.session.get("parked_native_working")

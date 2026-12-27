@@ -88,8 +88,8 @@ export function normalizeCollaborationBrief(value: unknown): JsonObject {
   if (!Array.isArray(brief.inputs) || brief.inputs.length > 12) {
     throw new EffectRuntimeRequestError("brief.inputs must contain at most 12 items");
   }
-  const inputs = brief.inputs.map((raw) => {
-    const input = requireJsonObject(raw, "brief input");
+  const inputs = brief.inputs.map((raw, index) => {
+    const input = requireJsonObject(raw, `brief.inputs[${index}]`);
     exactKeys(input, ["ref", "description", "sha256", "delegation"], ["ref", "description"]);
     const ref = workspaceRef(input.ref);
     const result: JsonObject = { ref, description: text(input.description, "input.description", 1000) };

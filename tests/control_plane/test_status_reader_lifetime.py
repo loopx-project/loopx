@@ -457,3 +457,33 @@ def test_workspace_reader_releases_an_index_that_outgrows_the_budget(tmp_path):
     ))
     history.retain_workspace_source(sources, path, source)
     assert not sources
+
+
+def test_workspace_pipe_preserves_large_fresh_results_and_rejects_damaged_bytes(monkeypatch):
+    import zlib
+    from loopx.chat import status_api
+
+    payload = {"label": "更新", "history": []}
+    monkeypatch.setattr(status_api, "collect_status", lambda **_: payload)
+    reader = status_api.WorkspaceStatusReader()
+
+    class Pipe:
+        def send(self, options):
+            self.result, self.upgrade = status_api._workspace_projection(options)
+
+        def recv(self):
+            return self.result, self.upgrade
+
+    pipe = Pipe()
+    reader._idle.append(pipe)
+    assert reader() == payload
+    assert isinstance(pipe.result, str)
+    payload["history"] = [{"id": i, "text": "进度🌱" * 100} for i in range(500)]
+    assert reader() == payload
+    assert isinstance(pipe.result, bytes)
+    assert len(pipe.result) < len(json.dumps(payload, ensure_ascii=False)) // 2
+    payload["label"] = "下一轮"
+    assert reader() == payload
+    monkeypatch.setattr(pipe, "recv", lambda: (pipe.result[:-1], False))
+    with pytest.raises(zlib.error):
+        reader()
