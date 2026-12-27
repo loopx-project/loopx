@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { locale, t } from '../i18n';
 import {
   buildAutoSuperviseInstruction,
@@ -19,6 +20,20 @@ import {
 import { IconAlertTriangle, IconChevron, IconClose, IconShieldAlert } from './icons';
 
 const COLLAPSED_COUNT_DEBOUNCE_MS = 150;
+const NOTICE_AUTO_DISMISS_MS = 4500;
+
+export interface GoalTodoDockMergeSlot {
+  /** Goal owning the MainConversationDock host; GoalTodoDock only merges when its goalId matches. */
+  goalId: string;
+  /** Portal target inside MainConversationDock's `.wb-sup-pills` row. */
+  pillsSlot: HTMLDivElement | null;
+  /** Portal target inside MainConversationDock above `.wb-sup-pills` for expanded card / alerts. */
+  panelSlot: HTMLDivElement | null;
+  /** Incremented whenever MainConversationDock opens one of its own panels so GoalTodoDock collapses. */
+  supPanelOpenNonce: number;
+  /** Closes any open MainConversationDock panel when GoalTodoDock expands. */
+  onTodoExpand: () => void;
+}
 
 export interface GoalTodoDockProps {
   goalId: string | null | undefined;
@@ -30,6 +45,7 @@ export interface GoalTodoDockProps {
   activeTurn?: boolean;
   queuedCount?: number;
   refreshKey?: number;
+  mergeSlot?: GoalTodoDockMergeSlot;
   onOpenTasks: () => void;
   onAutoSupervise?: (instruction: string) => Promise<void>;
   onChanged?: () => void;
@@ -45,6 +61,7 @@ export function GoalTodoDock({
   activeTurn = false,
   queuedCount = 0,
   refreshKey = 0,
+  mergeSlot,
   onOpenTasks,
   onAutoSupervise,
   onChanged,
@@ -71,6 +88,30 @@ export function GoalTodoDock({
   const actionAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const prevRefreshRef = useRef({ refreshKey, localRefresh, expanded });
+  const prevSupPanelNonceRef = useRef<number | null>(mergeSlot?.supPanelOpenNonce ?? null);
+
+  useEffect(() => {
+    const nextNonce = mergeSlot?.supPanelOpenNonce ?? null;
+    if (nextNonce === null) {
+      prevSupPanelNonceRef.current = null;
+      return;
+    }
+    if (prevSupPanelNonceRef.current !== null && nextNonce > prevSupPanelNonceRef.current) {
+      setExpanded(false);
+    }
+    prevSupPanelNonceRef.current = nextNonce;
+  }, [mergeSlot?.supPanelOpenNonce]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => {
+      if (mountedRef.current) setNotice(null);
+    }, NOTICE_AUTO_DISMISS_MS);
+    if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof (timer as { unref?: unknown }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -375,11 +416,30 @@ export function GoalTodoDock({
 
   const badgeLabel = openCount > 9 ? '9+' : String(openCount);
   const topTitle = items[0]?.title ?? null;
+  const merged = Boolean(
+    mergeSlot
+    && goalId
+    && mergeSlot.goalId === goalId
+    && mergeSlot.pillsSlot
+    && mergeSlot.panelSlot,
+  );
+  const toggleExpanded = () => {
+    setExpanded(prev => {
+      const next = !prev;
+      if (next) mergeSlot?.onTodoExpand();
+      return next;
+    });
+  };
 
   // Quiet notice/error bar after the last open todo is resolved.
   if (openCount === 0) {
-    return (
-      <section className="goal-todo-dock is-quiet-feedback" data-testid="goal-todo-dock" aria-label={t('loopx.todoDock.ariaLabel')}>
+    const quietFeedback = (
+      <section
+        className={`goal-todo-dock is-quiet-feedback${merged ? ' is-merged-panel' : ''}`}
+        data-testid="goal-todo-dock"
+        data-merged={merged ? 'true' : undefined}
+        aria-label={t('loopx.todoDock.ariaLabel')}
+      >
         <div className="goal-todo-dock-bar">
           <span className={visibleError ? 'goal-todo-dock-feedback is-error' : 'goal-todo-dock-feedback'} role={visibleError ? 'alert' : 'status'}>
             {visibleError ?? notice}
@@ -394,6 +454,220 @@ export function GoalTodoDock({
           </button>
         </div>
       </section>
+    );
+    return merged && mergeSlot?.panelSlot ? createPortal(quietFeedback, mergeSlot.panelSlot) : quietFeedback;
+  }
+
+  const alertStrip = (visibleError || notice) ? (
+    <div
+      className={`goal-todo-dock-alert${visibleError ? ' is-error' : ''}`}
+      role={visibleError ? 'alert' : 'status'}
+      data-testid="goal-todo-dock-feedback"
+    >
+      {visibleError && <IconAlertTriangle size={13} />}
+      <span>{visibleError ?? notice}</span>
+      <button
+        type="button"
+        className="goal-todo-dock-icon-btn"
+        aria-label={t('loopx.todoDock.dismiss')}
+        onClick={() => { setActionError(null); setLoadError(null); setNotice(null); }}
+      >
+        <IconClose size={12} />
+      </button>
+    </div>
+  ) : null;
+
+  const checklistBody = expanded ? (
+    <div className="goal-todo-dock-body" data-testid="goal-todo-dock-checklist">
+      {loading && !plan ? (
+        <p className="goal-todo-dock-empty" role="status">{t('common.loading')}</p>
+      ) : loadError && !plan ? (
+        <div className="goal-todo-dock-load-error" data-testid="goal-todo-dock-load-error">
+          <p className="goal-todo-dock-empty">{t('loopx.todoDock.loadError')}</p>
+          <button
+            type="button"
+            className="goal-todo-dock-ghost"
+            data-testid="goal-todo-dock-retry-btn"
+            onClick={() => setLocalRefresh(n => n + 1)}
+          >
+            {t('common.retry')}
+          </button>
+        </div>
+      ) : items.length === 0 ? (
+        <p className="goal-todo-dock-empty">{t('loopx.todoDock.emptyList')}</p>
+      ) : (
+        <ul className="goal-todo-dock-list">
+          {items.map(item => {
+            const isGate = isNormalizedUserGateClass(item.taskClass);
+            const isHold = item.lane === 'hard_gate_hold';
+            const isDirect = item.lane === 'direct_typed_resolve';
+            const isDeferred = item.lane === 'deferred_or_blocked';
+            const isRowBusy = busyTodoId === item.todoId;
+            const laneClass = isHold ? 'is-hold' : isDirect ? 'is-direct' : isDeferred ? 'is-deferred' : 'is-auto';
+            const laneLabel = isHold
+              ? t('loopx.todoDock.laneHold')
+              : isDirect
+                ? t('loopx.todoDock.laneDirect')
+                : isDeferred
+                  ? t('loopx.todoDock.laneDeferred')
+                  : t('loopx.todoDock.laneAuto');
+            return (
+              <li
+                key={item.todoId}
+                className={`goal-todo-dock-row${isHold ? ' is-hold' : isDirect ? ' is-direct' : isDeferred ? ' is-deferred' : ''}`}
+                data-testid={`goal-todo-dock-row-${item.todoId}`}
+                data-lane={item.lane}
+              >
+                <div className="goal-todo-dock-row-main">
+                  <span className="goal-todo-dock-row-title">{item.title}</span>
+                  <div className="goal-todo-dock-row-meta">
+                    {item.priority && (
+                      <span className="goal-todo-dock-tag is-priority">{item.priority}</span>
+                    )}
+                    {item.blocking && (
+                      <span className="goal-todo-dock-tag is-blocking">{t('loopx.todoDock.blockingTag')}</span>
+                    )}
+                    <span className={`goal-todo-dock-tag ${laneClass}`}>
+                      {isHold && <IconShieldAlert size={11} />}
+                      <span>{laneLabel}</span>
+                    </span>
+                  </div>
+                </div>
+                {canMutate && (
+                  <button
+                    type="button"
+                    className="goal-todo-dock-row-action"
+                    data-testid={`goal-todo-dock-action-${item.todoId}`}
+                    disabled={busy}
+                    aria-busy={isRowBusy}
+                    onClick={() => void handleQuickResolve(item)}
+                  >
+                    {isGate ? t('loopx.todoDock.approve') : t('loopx.todoDock.complete')}
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {!(loadError && !plan) && hiddenOpenCount > 0 && (
+        <button
+          type="button"
+          className="goal-todo-dock-hidden-link"
+          data-testid="goal-todo-dock-hidden-link"
+          onClick={onOpenTasks}
+        >
+          {t('loopx.todoDock.hiddenMore', hiddenOpenCount)}
+        </button>
+      )}
+
+      <footer className="goal-todo-dock-footer">
+        <div className="goal-todo-dock-footer-actions">
+          <button
+            type="button"
+            className="goal-todo-dock-ghost"
+            data-testid="goal-todo-dock-open-all"
+            onClick={onOpenTasks}
+          >
+            {t('loopx.todoDock.openAllTasks')}
+          </button>
+          {canSupervise && (
+            <button
+              type="button"
+              className="goal-todo-dock-primary"
+              data-testid="goal-todo-dock-supervise-footer-btn"
+              data-supervise-state={superviseState}
+              title={t('loopx.todoDock.guardrail')}
+              disabled={superviseBlocked}
+              aria-busy={supervising}
+              onClick={() => void handleAutoSupervise()}
+            >
+              {superviseLabel(true)}
+            </button>
+          )}
+        </div>
+      </footer>
+    </div>
+  ) : null;
+
+  if (merged && mergeSlot?.pillsSlot && mergeSlot?.panelSlot) {
+    const mergedPills = openCount > 0 ? (
+      <>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={expanded}
+          aria-expanded={expanded}
+          className={`wb-sup-pill is-todo${expanded ? ' is-active' : ''}${subdued ? ' is-subdued' : ''}${mobileHidden ? ' is-mobile-hidden' : ''}`}
+          data-testid="goal-todo-dock-toggle"
+          data-merged="true"
+          data-mobile-hidden={mobileHidden ? 'true' : 'false'}
+          onClick={toggleExpanded}
+        >
+          <span className="wb-sup-todo-dot" aria-hidden="true" />
+          <span>{t('loopx.todoDock.summary', openCount)}</span>
+          <IconChevron size={11} open={expanded} />
+        </button>
+        {!expanded && canSupervise && (
+          <button
+            type="button"
+            className={`wb-sup-pill is-todo-supervise${superviseBlocked ? ' is-subdued-status' : ''}${mobileHidden ? ' is-mobile-hidden' : ''}`}
+            data-testid="goal-todo-dock-supervise-btn"
+            data-merged="true"
+            data-supervise-state={superviseState}
+            data-mobile-hidden={mobileHidden ? 'true' : 'false'}
+            title={t('loopx.todoDock.guardrail')}
+            disabled={superviseBlocked}
+            aria-busy={supervising}
+            onClick={() => void handleAutoSupervise()}
+          >
+            {superviseLabel(false)}
+          </button>
+        )}
+      </>
+    ) : null;
+
+    const mergedPanel = (expanded || alertStrip) ? (
+      <section
+        className={`goal-todo-dock is-merged-panel${expanded ? ' is-expanded' : ''}${subdued ? ' is-subdued' : ''}`}
+        data-testid="goal-todo-dock"
+        data-merged="true"
+        data-expanded={expanded ? 'true' : 'false'}
+        data-subdued={subdued ? 'true' : 'false'}
+        aria-label={t('loopx.todoDock.ariaLabel')}
+      >
+        {expanded && (
+          <div className="wb-sup-head">
+            <span className="wb-sup-head-title">
+              {t('loopx.todoDock.summary', openCount)}
+              {blockingCount > 0 && (
+                <span className="goal-todo-dock-blocking-summary">{t('loopx.todoDock.blockingCount', blockingCount)}</span>
+              )}
+            </span>
+            <div className="wb-sup-head-actions">
+              <button
+                type="button"
+                className="wb-sup-close"
+                data-testid="goal-todo-dock-expand-btn"
+                aria-label={t('loopx.todoDock.collapse')}
+                onClick={() => setExpanded(false)}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+        {alertStrip}
+        {checklistBody}
+      </section>
+    ) : null;
+
+    return (
+      <>
+        {mergedPills ? createPortal(mergedPills, mergeSlot.pillsSlot) : null}
+        {mergedPanel ? createPortal(mergedPanel, mergeSlot.panelSlot) : null}
+      </>
     );
   }
 
@@ -412,7 +686,7 @@ export function GoalTodoDock({
           className="goal-todo-dock-trigger"
           data-testid="goal-todo-dock-toggle"
           aria-expanded={expanded}
-          onClick={() => setExpanded(prev => !prev)}
+          onClick={toggleExpanded}
         >
           <span className="goal-todo-dock-count" aria-hidden="true">{badgeLabel}</span>
           <span className="goal-todo-dock-summary">{t('loopx.todoDock.summary', openCount)}</span>
@@ -445,7 +719,7 @@ export function GoalTodoDock({
             data-testid="goal-todo-dock-expand-btn"
             aria-expanded={expanded}
             aria-label={expanded ? t('loopx.todoDock.collapse') : t('loopx.todoDock.view')}
-            onClick={() => setExpanded(prev => !prev)}
+            onClick={toggleExpanded}
           >
             {expanded && <span>{t('loopx.todoDock.collapse')}</span>}
             <IconChevron size={12} open={expanded} />
@@ -453,138 +727,8 @@ export function GoalTodoDock({
         </div>
       </div>
 
-      {(visibleError || notice) && (
-        <div
-          className={`goal-todo-dock-alert${visibleError ? ' is-error' : ''}`}
-          role={visibleError ? 'alert' : 'status'}
-          data-testid="goal-todo-dock-feedback"
-        >
-          {visibleError && <IconAlertTriangle size={13} />}
-          <span>{visibleError ?? notice}</span>
-          <button
-            type="button"
-            className="goal-todo-dock-icon-btn"
-            aria-label={t('loopx.todoDock.dismiss')}
-            onClick={() => { setActionError(null); setLoadError(null); setNotice(null); }}
-          >
-            <IconClose size={12} />
-          </button>
-        </div>
-      )}
-
-      {expanded && (
-        <div className="goal-todo-dock-body" data-testid="goal-todo-dock-checklist">
-          {loading && !plan ? (
-            <p className="goal-todo-dock-empty" role="status">{t('common.loading')}</p>
-          ) : loadError && !plan ? (
-            <div className="goal-todo-dock-load-error" data-testid="goal-todo-dock-load-error">
-              <p className="goal-todo-dock-empty">{t('loopx.todoDock.loadError')}</p>
-              <button
-                type="button"
-                className="goal-todo-dock-ghost"
-                data-testid="goal-todo-dock-retry-btn"
-                onClick={() => setLocalRefresh(n => n + 1)}
-              >
-                {t('common.retry')}
-              </button>
-            </div>
-          ) : items.length === 0 ? (
-            <p className="goal-todo-dock-empty">{t('loopx.todoDock.emptyList')}</p>
-          ) : (
-            <ul className="goal-todo-dock-list">
-              {items.map(item => {
-                const isGate = isNormalizedUserGateClass(item.taskClass);
-                const isHold = item.lane === 'hard_gate_hold';
-                const isDirect = item.lane === 'direct_typed_resolve';
-                const isDeferred = item.lane === 'deferred_or_blocked';
-                const isRowBusy = busyTodoId === item.todoId;
-                const laneClass = isHold ? 'is-hold' : isDirect ? 'is-direct' : isDeferred ? 'is-deferred' : 'is-auto';
-                const laneLabel = isHold
-                  ? t('loopx.todoDock.laneHold')
-                  : isDirect
-                    ? t('loopx.todoDock.laneDirect')
-                    : isDeferred
-                      ? t('loopx.todoDock.laneDeferred')
-                      : t('loopx.todoDock.laneAuto');
-                return (
-                  <li
-                    key={item.todoId}
-                    className={`goal-todo-dock-row${isHold ? ' is-hold' : isDirect ? ' is-direct' : isDeferred ? ' is-deferred' : ''}`}
-                    data-testid={`goal-todo-dock-row-${item.todoId}`}
-                    data-lane={item.lane}
-                  >
-                    <div className="goal-todo-dock-row-main">
-                      <span className="goal-todo-dock-row-title">{item.title}</span>
-                      <div className="goal-todo-dock-row-meta">
-                        {item.priority && (
-                          <span className="goal-todo-dock-tag is-priority">{item.priority}</span>
-                        )}
-                        {item.blocking && (
-                          <span className="goal-todo-dock-tag is-blocking">{t('loopx.todoDock.blockingTag')}</span>
-                        )}
-                        <span className={`goal-todo-dock-tag ${laneClass}`}>
-                          {isHold && <IconShieldAlert size={11} />}
-                          <span>{laneLabel}</span>
-                        </span>
-                      </div>
-                    </div>
-                    {canMutate && (
-                      <button
-                        type="button"
-                        className="goal-todo-dock-row-action"
-                        data-testid={`goal-todo-dock-action-${item.todoId}`}
-                        disabled={busy}
-                        aria-busy={isRowBusy}
-                        onClick={() => void handleQuickResolve(item)}
-                      >
-                        {isGate ? t('loopx.todoDock.approve') : t('loopx.todoDock.complete')}
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-
-          {!(loadError && !plan) && hiddenOpenCount > 0 && (
-            <button
-              type="button"
-              className="goal-todo-dock-hidden-link"
-              data-testid="goal-todo-dock-hidden-link"
-              onClick={onOpenTasks}
-            >
-              {t('loopx.todoDock.hiddenMore', hiddenOpenCount)}
-            </button>
-          )}
-
-          <footer className="goal-todo-dock-footer">
-            <div className="goal-todo-dock-footer-actions">
-              <button
-                type="button"
-                className="goal-todo-dock-ghost"
-                data-testid="goal-todo-dock-open-all"
-                onClick={onOpenTasks}
-              >
-                {t('loopx.todoDock.openAllTasks')}
-              </button>
-              {canSupervise && (
-                <button
-                  type="button"
-                  className="goal-todo-dock-primary"
-                  data-testid="goal-todo-dock-supervise-footer-btn"
-                  data-supervise-state={superviseState}
-                  title={t('loopx.todoDock.guardrail')}
-                  disabled={superviseBlocked}
-                  aria-busy={supervising}
-                  onClick={() => void handleAutoSupervise()}
-                >
-                  {superviseLabel(true)}
-                </button>
-              )}
-            </div>
-          </footer>
-        </div>
-      )}
+      {alertStrip}
+      {checklistBody}
     </section>
   );
 }

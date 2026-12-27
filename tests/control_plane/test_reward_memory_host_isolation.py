@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 from loopx.control_plane.turn_driver import build_loopx_turn_host_request, build_loopx_turn_plan
 from loopx.control_plane.turn_driver.codex_cli import _prompt, codex_cli_result_schema
 from loopx.control_plane.turn_driver.executor import validate_loopx_turn_host_result
@@ -355,11 +357,9 @@ def test_shared_host_memory_keeps_binding_context_and_validation(recall, ingest,
 ])
 def test_real_turn_cli_memory_projection_and_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, host_kind: str, mode: str) -> None:
     from loopx.cli import main
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
     from tests.control_plane.reward_memory_host_fixture import enable_live_memory
     from test_loopx_turn_driver import _write_live_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     ingest = mode in {"ingest_only", "both_on", "oversized_recall"}
     if mode != "unconfigured":

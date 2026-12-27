@@ -188,9 +188,10 @@ def _reader_connected(reader: socket.socket | None) -> bool:
 
 
 class _InFlightStatusCall:
-    __slots__ = ("event", "result", "error", "readers")
+    __slots__ = ("event", "result", "error", "readers", "pending")
 
     def __init__(self) -> None:
+        self.pending = False
         self.readers: list[socket.socket | None] = []
         self.event = threading.Event()
         self.result: tuple[int, dict[str, Any]] | None = None
@@ -203,6 +204,7 @@ def _run_status_singleflight(
     producer: Callable[[], tuple[int, dict[str, Any]]],
     *,
     reader: socket.socket | None = None,
+    fresh: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Coalesce concurrent identical status reads on the same server instance.
 
@@ -216,9 +218,18 @@ def _run_status_singleflight(
         if slots is None:
             slots = server._status_singleflight_slots = {}
         call = slots.get(key)
-        is_leader = call is None or not any(map(_reader_connected, call.readers))
+        # A workspace refresh may follow a mutation. Join only a batch
+        # whose registry and history reads have not started yet.
+        previous = None
+        if fresh:
+            is_leader = call is None or not call.pending
+            if is_leader:
+                previous = call
+        else:
+            is_leader = call is None or not any(map(_reader_connected, call.readers))
         if is_leader:
             call = slots[key] = _InFlightStatusCall()
+            call.pending = previous is not None
         call.readers.append(reader)
 
     if not is_leader:
@@ -229,6 +240,13 @@ def _run_status_singleflight(
         return call.result
 
     try:
+        if previous is not None:
+            # A stalled source must not permanently block future refreshes.
+            # After one polling deadline, allow an independent fresh read.
+            previous.event.wait(timeout=30)
+            with _STATUS_SLOTS_LOCK:
+                call.pending = False
+            previous = None
         call.result = producer()
         return call.result
     except BaseException as exc:
@@ -392,7 +410,8 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
             )
             return
         try:
-            status_runtime_root = goal_read_runtime_root(self.server)
+            workspace = not query and goal_id is None and not delivery_review
+            scoped_root = None if workspace else goal_read_runtime_root(self.server)
             registry = {}
             if views is not None or requested_goals is not None or delivery_review:
                 # Discovery reads only metadata. Full status/runtime reads keep
@@ -438,6 +457,7 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
                     return
 
             def produce() -> tuple[int, dict[str, Any]]:
+                status_runtime_root = goal_read_runtime_root(self.server) if workspace else scoped_root
                 projection = linked if linked is not None else collect_status(
                     registry_path=self.server.registry_path,
                     # The Chat service already starts on an absent registry as an
@@ -556,10 +576,14 @@ class ChatStatusRequestMixin(StatusSurfaceRequestMixin):
                     validate_public_safe_value(projection)
                 return 200, projection
 
-            if requested_goals is None or delivery_review or linked is not None:
+            if workspace:
+                status_code, projection = _run_status_singleflight(
+                    self.server, (None,), produce, fresh=True,
+                )
+            elif requested_goals is None or delivery_review or linked is not None:
                 status_code, projection = produce()
             else:
-                key = (goal_id, activation_state_filter, directory["registry_revision"], status_runtime_root)
+                key = (goal_id, activation_state_filter, directory["registry_revision"], scoped_root)
                 status_code, projection = _run_status_singleflight(
                     self.server, key, produce, reader=getattr(self, "connection", None),
                 )

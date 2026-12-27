@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 from loopx.cli_commands.quota_capture import model_context_reference, native_context_capture_view, read_context_capture
 from loopx.control_plane.turn_driver.codex_context import _context_pages, _verified_context_pages
 from loopx.control_plane.turn_driver.decision_capture import (

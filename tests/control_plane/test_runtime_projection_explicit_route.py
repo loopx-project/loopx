@@ -385,3 +385,49 @@ def test_configure_goal_execute_refuses_ambiguous_declared_targets(
     assert code != 0
     assert "ambiguous" in json.dumps(payload)
     assert registry.read_bytes() == before
+
+
+def test_route_diagnostics_revalidate_bytes_and_keep_overlay_order(tmp_path, monkeypatch):
+    from loopx.control_plane.runtime import run_index_source as source
+
+    path = tmp_path / "goals" / "alpha" / "runs" / "index.jsonl"
+    path.parent.mkdir(parents=True)
+    first = {"generated_at": "a", "runtime_projection_route": {"route_id": "x"}}
+    latest = {"generated_at": "b", "runtime_projection_route": {"route_id": "x"}, "detail": [1, 2]}
+    rows = [first, latest, {"generated_at": "a", "human_reward": {}}, {"generated_at": "b"}]
+    raw = "".join(json.dumps(row) + "\n" for row in rows)
+    path.write_text(raw)
+    # Model a filesystem with indistinguishable revisions, including after replacement.
+    monkeypatch.setattr(source, "_run_index_revision", lambda _: (1, 2, 3, 4, 5))
+    reads = []
+    decode = source.read_run_index_snapshot
+
+    def observe(*args, **kwargs):
+        snapshot = decode(*args, **kwargs)
+        reads.append(len(snapshot.records))
+        assert all("detail" not in row for row in snapshot.records)
+        return snapshot
+
+    monkeypatch.setattr(runtime_projection_route, "read_run_index_snapshot", observe)
+
+    def select(route="x"):
+        return runtime_projection_route._latest_route_source_row(
+            runtime_root=tmp_path, goal_id="alpha", route_id=route,
+        )
+
+    row = select()
+    assert row["generated_at"] == "b"
+    row["runtime_projection_route"].clear()
+    assert select()["runtime_projection_route"] == {"route_id": "x"}
+    assert reads == [2]
+    assert select("y") is None
+    path.write_text(raw.replace('"x"', '"y"'))
+    assert select() is None
+    assert select("y")["generated_at"] == "b"
+    path.write_text(raw + '{"generated_at":"b","runtime_projection_route":null}\n')
+    assert select()["generated_at"] == "a"
+    path.write_bytes(b"\xff")
+    with pytest.raises(UnicodeDecodeError):
+        select()
+    path.unlink()
+    assert select() is None

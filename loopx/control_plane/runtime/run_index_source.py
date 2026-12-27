@@ -52,6 +52,7 @@ def read_run_index_snapshot(
     tolerate_undecodable: bool,
     skip_invalid_encoding: bool,
     observe_source_revision: bool,
+    retain_fields: tuple[str, ...] | None = None,
 ) -> RunIndexSnapshot:
     """Read stable source facts and merge existing index overlays in source order."""
     try:
@@ -113,6 +114,10 @@ def read_run_index_snapshot(
             # These are observations, never persisted index authority.
             item.pop("json_exists", None)
             item.pop("markdown_exists", None)
+            if retain_fields is not None:
+                # Identify before projecting. An omitted overlay field must
+                # preserve the prior value, while explicit null replaces it.
+                item = {name: item[name] for name in retain_fields if name in item}
             if key in positions:
                 records[positions[key]].update(item)
             else:
@@ -150,21 +155,23 @@ class TurnHistorySource:
         if entry is None or entry.path != path:
             return None
         saved = entry.snapshot
-        if saved.source_revision is None:
-            return None
-        # A stat hit alone is not authority. Reopen under current permissions,
-        # verify the bytes and reject a revision change during verification.
-        try:
-            with path.open("rb") as stream:
-                if _run_index_revision(os.fstat(stream.fileno())) != saved.source_revision:
-                    return None
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if (saved.digest == f"sha256:{digest}"
-                        and _run_index_revision(os.fstat(stream.fileno())) == saved.source_revision):
-                    return saved
-        except FileNotFoundError:
-            pass
-        return None
+        return saved if matches_run_index_source(path, saved.source_revision, saved.digest) else None
+
+
+def matches_run_index_source(
+    path: Path, revision: RunIndexSourceRevision | None, digest: str | None,
+) -> bool:
+    """Reopen under current permissions and verify stable bytes, never stat alone."""
+    if revision is None or digest is None:
+        return False
+    try:
+        with path.open("rb") as stream:
+            if _run_index_revision(os.fstat(stream.fileno())) != revision:
+                return False
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            return digest == f"sha256:{actual}" and _run_index_revision(os.fstat(stream.fileno())) == revision
+    except FileNotFoundError:
+        return False
 
 
 turn_history_source: ContextVar[TurnHistorySource | None] = ContextVar("turn_history_source", default=None)

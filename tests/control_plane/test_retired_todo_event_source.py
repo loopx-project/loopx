@@ -10,6 +10,8 @@ import urllib.request
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 from loopx.control_plane.goals.legacy_event_source import (
     RetiredTodoEventSourceError, require_no_legacy_todo_events,
 )
@@ -22,7 +24,7 @@ from loopx.todos import complete_goal_todo
 from loopx.control_plane.todos.todo_index import build_todo_index
 from loopx.control_plane.runtime.public_safety import public_safe_compact_text
 from tests.control_plane.canonical_authority_fixture import (
-    initialize_canonical_authority, initialize_canonical_source_fixture, isolate_sqlite_runtime,
+    initialize_canonical_authority, initialize_canonical_source_fixture,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.effect_runtime import restart_effect_runtime
@@ -240,7 +242,6 @@ def test_http_status_preserves_healthy_goal_when_retired_source_appears(tmp_path
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_real_directory_lifecycle_uses_canonical_state_despite_stale_audit(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text("# Goal\n\n## Agent Todo\n\n")
     runtime = tmp_path / "runtime"

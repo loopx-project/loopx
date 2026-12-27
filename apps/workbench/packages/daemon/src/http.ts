@@ -614,7 +614,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     const route = () => dispatch(req, res, url, { isPermanentToken, isLinkToken: activeLink !== null, linkScope: activeLink?.scope ?? null }, signedReportPreviewRoute);
     // Signed previews validate their own scope before touching files or Core.
-    // Downloads acquire current project roots at the point their signature has been checked.
+    // Downloads acquire current project roots after bearer or file-grant validation.
     const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
     if (signedFileRoute || signedReportPreviewRoute || download ||
         ((method === 'GET' || method === 'HEAD') && corePath(path) !== null)) return route();
@@ -2529,9 +2529,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       // otherwise a type the browser knows (video, PDF) opens inline.
       if (method === 'GET' && sub === 'download') {
         const path = url.searchParams.get('path');
-        // Without the permanent Bearer token (a <video> tag, a save link, or a link token) the
-        // request must carry its own signed grant.
-        if (!authCtx.isPermanentToken) {
+        // Bearerless clients (video tags and save links) need a path-scoped grant.
+        // Link credentials keep the same restricted roots as download-link below.
+        if (!authCtx.isPermanentToken && !authCtx.isLinkToken) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
         const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path, browseOptions));

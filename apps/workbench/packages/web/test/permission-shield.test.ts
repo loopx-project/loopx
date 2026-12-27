@@ -103,24 +103,34 @@ test('selecting a lower mode calls changeManagedPermission with the pinned revis
   act(() => ui.unmount());
 });
 
-test('full access uses an inline confirmation row in the same popover, then sends confirm_unrestricted', async ctx => {
+test('one explicit full access selection submits once and closes before readback', async ctx => {
   const onRead = ctx.mock.fn();
-  let body: Record<string, unknown> = {};
+  const bodies: Record<string, unknown>[] = [];
+  let finish!: (value: Response) => void;
+  const delayed = new Promise<Response>(resolve => { finish = resolve; });
   ctx.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
-    body = JSON.parse(String(init?.body));
-    return Response.json({ ok: true, session: receipt('unrestricted_explicit') });
+    bodies.push(JSON.parse(String(init?.body)));
+    return delayed;
   });
   const ui = create(shield(source, onRead));
-  await openShield(ui);
+  const trigger = await openShield(ui);
   const fullRow = ui.root.findAllByProps({ role: 'menuitemradio' })[2]!;
-  await act(async () => { fullRow.props.onClick(); });
-  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.allowFull')));
-  assert.equal(ui.root.findAllByType(Dialog).length, 0, 'escalation never opens a second dialog');
-  const confirm = ui.root.findByProps({ className: 'primary permission-full-allow' });
-  await act(async () => { confirm.props.onClick(); await tick(); await tick(); });
-  assert.equal(body.if_permission_mode, 'unrestricted_explicit');
-  assert.equal(body.confirm_unrestricted, true);
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.permissionShield.fullAccessHint')));
+  await act(async () => { fullRow.props.onClick(); fullRow.props.onClick(); });
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0]!.if_permission_mode, 'unrestricted_explicit');
+  assert.equal(bodies[0]!.confirm_unrestricted, true);
+  assert.equal(bodies[0]!.if_session_updated_at, source.updatedAt);
+  assert.equal(trigger.props['aria-expanded'], false);
+  assert.equal(trigger.props['aria-busy'], true);
+  assert.equal(trigger.props.disabled, true);
+  assert.equal(onRead.mock.callCount(), 0);
+  await act(async () => {
+    finish(Response.json({ ok: true, session: receipt('unrestricted_explicit') }));
+    await tick();
+  });
   assert.equal(onRead.mock.callCount(), 1);
+  assert.equal(trigger.props.disabled, false);
   act(() => ui.unmount());
 });
 

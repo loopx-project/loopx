@@ -638,7 +638,7 @@ class ManagedSessionTurn:
                 steward_recovery_basis.update(steward_host.report_timeout_basis(request))
             elif request.get("work_kind") == "monitor":
                 steward_recovery_basis.update(steward_host.monitor_restart_basis(request))
-        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
+        admission: dict[str, Any] = {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
@@ -651,7 +651,13 @@ class ManagedSessionTurn:
             **({"report_frozen_contract_recovery": frozen_contract_recovery} if frozen_contract_recovery is not None else {}),
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
             **steward_recovery_basis,
-            "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
+        }
+        # Owner input can queue behind an active Turn. Core checks its binding
+        # directly; create_queued_turn alone checks capacity under the session lock.
+        kind = request.get("work_kind")
+        if kind != "owner_instruction" and (turn is None or kind != "native_turn"):
+            admission["queued_turn_count"] = len(self.store.queued_turns(actor["session_id"]))
+        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", admission)
 
         if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
             renew_binding(self.store, session, checkout, renewal)
@@ -677,11 +683,13 @@ class ManagedSessionTurn:
                     or any(current.get(key) != original.get(key) for key in (
                         "goal_id", "managed_worktree", "managed_permission_mode", "executor_endpoint_id", "adapter_kind"))):
                 raise ValueError("managed Session or permission changed before sending")
-        if self.store.turn_for_client(session_id, client_id) is None:
+        fresh = self.store.turn_for_client(session_id, client_id) is None
+        if fresh:
             self.admit(request)
         turn, created = self.store.create_queued_turn(
             session_id, client_turn_id=client_id, origin="web", message=message, attachments=attachments,
-            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate)
+            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate,
+            session_snapshot=original if fresh else None)
         if turn.get("status") == "queued":
             self.controller.resume_session_queue(session_id=session_id, work_dir=work_dir, objective=objective)
         return turn, created

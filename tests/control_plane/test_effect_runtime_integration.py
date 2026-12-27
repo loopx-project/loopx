@@ -278,6 +278,67 @@ def test_default_runtime_request_budget_covers_typed_projection_calls(
     assert effect_runtime.DEFAULT_REQUEST_TIMEOUT_SECONDS == 10.0
 
 
+@pytest.mark.parametrize("method", [
+    "runtime.run_context_retention.project", "quota.prior_host_turn_closeout.preflight",
+    "todo.read", "quota.turn_envelope.evaluate", "goal.vision_checkpoint.evaluate",
+])
+@pytest.mark.parametrize("transport", ["tcp", "stdio"])
+def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, transport):
+    # Spy at the last common boundary, after both automatic and explicit transport selection.
+    seen = []
+    monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
+    monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", lambda: "fixture")
+    monkeypatch.setattr(effect_runtime, "_runtime_info_for_request", lambda *_a, **_kw: {"token": "fixture"})
+    pipe = SimpleNamespace(alive=True)
+    monkeypatch.setattr(effect_runtime, "_stdio_runtime", SimpleNamespace(
+        fingerprint="fixture", token="fixture", pipe=pipe,
+    ))
+
+    def respond(_info, **kw):
+        assert (kw.get("pipe") is pipe) == (transport == "stdio")
+        seen.append((kw["method"], kw["timeout"], kw.get("response_timeout")))
+        return {"result": {}}
+
+    monkeypatch.setattr(effect_runtime, "_request_with_info", respond)
+    effect_runtime.effect_runtime_result(method, {})
+    effect_runtime.effect_runtime_result(method, {}, timeout=2)
+    effect_runtime.effect_runtime_result("turn_journal.write", {})
+    assert seen == [
+        (method, 10, effect_runtime.CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS),
+        (method, 2, None), ("turn_journal.write", 10, None),
+    ]
+    assert "may have committed" not in str(effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=2))
+    assert "may have committed" in str(effect_runtime.EffectRuntimeResponseAmbiguous("turn_journal.write", timeout=2))
+
+
+def test_local_read_does_not_renew_wait_for_each_tcp_fragment(monkeypatch):
+    from loopx.control_plane.runtime import tcp_pool
+
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(tcp_pool, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    limits = []
+    sent = []
+
+    def receive(_size):
+        clock.now += 4
+        return b"x" if clock.now < 16 else b"\n"
+
+    peer = SimpleNamespace(settimeout=limits.append, sendall=sent.append, recv=receive)
+    with pytest.raises(TimeoutError):
+        tcp_pool._read_single_frame(peer, b"read\n", 2, 128, response_timeout=10)
+    assert limits == [2, 10, 6, 2]
+    assert sent == [b"read\n"]
+
+
+def test_local_read_rejects_eof_even_after_valid_json():
+    from loopx.control_plane.runtime import tcp_pool
+
+    fragments = iter([b"{}", b""])
+    peer = SimpleNamespace(settimeout=lambda _: None, sendall=lambda _: None, recv=lambda _: next(fragments))
+    with pytest.raises(ConnectionError, match="Incomplete"):
+        tcp_pool._read_single_frame(peer, b"read\n", 2, 128, response_timeout=10)
+
+
 def _shut_down_runtime():
     return effect_runtime.effect_runtime_result(
         "runtime.shutdown",

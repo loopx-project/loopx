@@ -494,10 +494,8 @@ def test_only_created_at_difference_is_not_a_conflict(
         "text": "identical body",
         "created_at": "2026-01-01T00:00:00+00:00",
     }
-    chat_store._append_jsonl_rows(
-        store._session_dir(session_id) / "messages.jsonl",
-        [first],
-    )
+    with (store._session_dir(session_id) / "messages.jsonl").open("a", encoding="utf-8") as journal:
+        journal.write(json.dumps(first) + "\n")
     replayed = store.append_message(
         session_id,
         role="user",
@@ -657,3 +655,85 @@ def test_append_completed_response_events_rejects_bigint_ulp_conflict(tmp_path: 
         store.append_completed_response_events(
             sid, tid, response={"message": "ok", "count": 1, "big_id": big_b}, idempotent=True,
         )
+
+
+def test_history_reads_use_inline_transport_and_recover_large_records(tmp_path: Path, monkeypatch) -> None:
+    from loopx.control_plane import effect_runtime
+
+    store, sid = _dedup_store(tmp_path)
+    calls = []
+    exchange = effect_runtime.effect_runtime_result
+
+    def observe(method, params, **options):
+        if method == "chat.store.transact":
+            calls.append((params["op"], options["large_local_snapshot"]))
+        return exchange(method, params, **options)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", observe)
+    session = store.load_session(sid)
+    assert session and store.public_session(session)["session_id"] == sid
+    assert store.session_snapshot(sid)["messages"] == []
+    assert store.load_turn(sid, "absent") is None
+    assert calls == [(op, False) for op in ("session.load", "session.public", "session.snapshot", "turn.load")]
+
+    # Exercise an actual oversized reply and then a large input on the same channel.
+    session["extra"] = "x" * (8 * 1024 * 1024)
+    store._session_path(sid).write_text(json.dumps(session), encoding="utf-8")
+    assert store.load_session(sid) == session
+    assert store.public_session(session)["session_id"] == sid
+    assert calls[-4:] == [("session.load", False), ("session.load", True),
+                         ("session.public", False), ("session.public", True)]
+
+
+def test_chat_store_never_replays_writes_or_semantic_rejections(tmp_path: Path, monkeypatch) -> None:
+    from loopx.chat.ingress_common import chat_store_transact
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected, EffectRuntimeResponseAmbiguous
+
+    calls = []
+
+    def fail(method, params, **options):
+        calls.append((params["op"], options["large_local_snapshot"]))
+        if params["op"] == "session.load":
+            raise EffectRuntimeRejected("invalid session", diagnostic_code="invalid_request")
+        raise EffectRuntimeResponseAmbiguous(method, timeout=1)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", fail)
+    with pytest.raises(EffectRuntimeResponseAmbiguous):
+        chat_store_transact(tmp_path, "session.update")
+    with pytest.raises(EffectRuntimeRejected):
+        chat_store_transact(tmp_path, "session.load")
+    assert calls == [("session.update", True), ("session.load", False)]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_managed_queue_lost_reply_only_recovers_an_exact_receipt(tmp_path, monkeypatch, committed):
+    from loopx.chat import ingress_queue
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+
+    store, sid = _dedup_store(tmp_path)
+    original = ingress_queue.chat_store_transact
+    witnesses = []
+
+    def lose_reply(root, op, payload, **options):
+        if op == "queue.create":
+            witnesses.append(payload["validated_session"] is not None)
+            if witnesses[-1]:
+                if committed:
+                    original(root, op, payload, **options)
+                raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=1)
+        return original(root, op, payload, **options)
+
+    monkeypatch.setattr(ingress_queue, "chat_store_transact", lose_reply)
+    request = dict(client_turn_id="managed.input.one", message="Hello", origin="web",
+                   managed_instruction={"work_kind": "owner_instruction"}, validate_session=lambda session: None,
+                   session_snapshot=store.load_session(sid))
+    if committed:
+        turn, created = store.create_queued_turn(sid, **request)
+        assert not created and turn["client_turn_id"] == request["client_turn_id"]
+        assert [row["turn_id"] for row in store.queued_turns(sid)] == [turn["turn_id"]]
+    else:
+        with pytest.raises(EffectRuntimeResponseAmbiguous):
+            store.create_queued_turn(sid, **request)
+        assert store.turn_for_client(sid, request["client_turn_id"]) is None
+    assert witnesses == [True, False]

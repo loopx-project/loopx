@@ -14,6 +14,8 @@ import sys
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 import test_goal_acceptance_cli as acceptance_fixture
 from test_goal_acceptance_cli import _configure
 from test_external_scheduler_worker import _args, worker

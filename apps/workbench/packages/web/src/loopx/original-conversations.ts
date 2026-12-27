@@ -347,10 +347,10 @@ function fetchSidebarIndex(goalId: string, token: string, signal: AbortSignal): 
 export async function managedSidebarSessions(
   goalId: string, members: readonly string[] | undefined, token: string, signal: AbortSignal,
   onVerified?: (sessions: OriginalConversation[]) => void,
+  linked?: ReadonlySet<string>,
 ) {
-  // A member can exhaust its own request, never the time budget of a sibling.
-  const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const index = await fetchSidebarIndex(goalId, token, requestSignal());
+  const rows: OriginalConversation[] = [];
+  const index = await fetchSidebarIndex(goalId, token, signal);
   if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
     throw new Error('Invalid session index');
   }
@@ -360,17 +360,15 @@ export async function managedSidebarSessions(
         || (members && !members.includes(item.managed_agent_id))
         || typeof item.session_id !== 'string' || !item.session_id
         || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
+    if (linked?.has(item.session_id)) continue;
     const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
     ids.add(item.session_id);
     candidates.set(item.managed_agent_id, ids);
   }
-  const rows: OriginalConversation[] = [];
   for (const [agentId, ids] of candidates) {
     signal.throwIfAborted();
-    const request = requestSignal();
-    const current = await originalConversations(goalId, agentId, token, request, null).catch(() => []);
+    const current = await originalConversations(goalId, agentId, token, signal, null).catch(() => []);
     signal.throwIfAborted();
-    if (request.aborted) continue;
     const verified = current.filter(row => ids.delete(row.sessionId));
     if (!verified.length) continue;
     rows.push(...verified);
@@ -1190,6 +1188,9 @@ export async function sendManagedInstruction(
     }),
   });
   const result: unknown = await response.json();
+  if (!response.ok && object(result) && result.error_code === 'runtime_response_ambiguous') {
+    throw new OriginalReceiptUnknown(t('loopx.original.sendError'));
+  }
   if (!response.ok || !object(result) || result.ok !== true || result.session_id !== target.sessionId
       || result.client_turn_id !== 'managed.input.' + operationId || typeof result.turn_id !== 'string'
       || !result.turn_id || typeof result.status !== 'string') {
@@ -1563,6 +1564,7 @@ export async function reorderOriginalQueuedTurns(
   return payload.turn_ids as string[];
 }
 
+export class OriginalReceiptUnknown extends Error {}
 export class OriginalSteerRefused extends Error {}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */

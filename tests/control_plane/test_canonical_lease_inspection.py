@@ -7,7 +7,6 @@ import sys
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityUnavailable,
@@ -19,11 +18,7 @@ from loopx.control_plane.work_items.task_lease import inspect_task_lease
 GOAL = "goal-lease-reader"
 TODO = "todo_current"
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-inspection-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _fixture(root: Path, provider: str, *, retained: bool = True, excluded: bool = False, todo_patch=None, lease_patch=None, peer: bool = False):

@@ -181,6 +181,15 @@ def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
     for change in ({"todo_id": "other"}, {"if_executor_id": "other"}, {"goal_instance_id": "stale"},
                    {"if_permission_mode": "workspace_write" if mode != "workspace_write" else "unrestricted_explicit"}):
         assert post(**{**params, **change})[0] == 409
+    # Admission must not enumerate unrelated queued work before accepting input.
+    # Queue capacity and operation replay are checked in the locked store write.
+    from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
+    original_core = ChatConversationBindings._core
+    def checked_core(operation, payload):
+        if operation == "collaboration.session.managed_turn.admit" and payload["request"]["work_kind"] == "owner_instruction":
+            assert "queued_turn_count" not in payload
+        return original_core(operation, payload)
+    monkeypatch.setattr(ChatConversationBindings, "_core", staticmethod(checked_core))
     status, receipt = post(**params)
     assert status == 202 and receipt["created"] and receipt["session_id"] == sid
     turn = store.load_turn(sid, receipt["turn_id"])

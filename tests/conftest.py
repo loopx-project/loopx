@@ -296,6 +296,16 @@ def _isolated_worker_effect_runtime(tmp_path_factory, request):
         restart_effect_runtime(wait_for_exit=True)
 
 
+@pytest.fixture(scope="module")
+def shared_module_sqlite_runtime(tmp_path_factory, request):
+    """Share one disposable SQLite-enabled Effect runtime across a test module."""
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    prefix = f"sqlite-{Path(request.node.name).stem[:24]}"
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix) as runtime_tmp:
+        yield runtime_tmp
+
+
 @pytest.fixture
 def isolated_effect_runtime(tmp_path, monkeypatch):
     temporary = tmp_path / "temporary"

@@ -377,23 +377,20 @@ instead sets `closeout_kind=typed_blocked_writeback_no_spend` and settles the
 Turn without a quota debit. Todo completion and Goal acceptance retain their
 separate checks in both cases.
 
-Repeated recovery admissions for the same bound prior Turn are limited when
-the missing receipts remain unchanged. The limit counts distinct committed
-guard admissions. Replaying a guard or receiving a host-completed event leaves
-that count as it was. Verified receipt progress or an explicit Owner resume
-renews the allowance. The Goal activation record retains the last Owner
-resume through later Controller Stop and Resume transitions. Resuming a
-Goal that is already active leaves the recorded allowance in place.
+Recovery of the same prior Turn has no attempt limit. The count of distinct
+committed recovery guards helps diagnose stalls. It never authorizes fresh
+work or a quota debit. Replays reuse the existing receipt. Verified progress
+or an explicit Owner resume resets the count. Stop, compute availability,
+host scheduling and control-writer requirements still apply.
 
 Each new recovery grant checks its admission basis under the receipt append
 lock. A contender with a stale basis reevaluates the same Turn. When an unbound
 waiting Turn becomes eligible after resume, its first positive recovery
 receipt is appended under the same lock and subsequent replays reuse it.
 
-同一原始 Turn 的缺失回执没有减少时，恢复准入有次数上限，按已提交的不同 guard
-准入计数。相同 guard 重放和宿主完成事件均保持原计数。验证到回执进展或 Owner
-显式恢复 Goal 后重新计算。Goal 激活记录会保留最近一次 Owner 恢复，后续
-Controller 停止或恢复均沿用该记录。对已启用的 Goal 再次恢复会保留既有额度。
+同一原始 Turn 的恢复没有次数上限。系统统计已提交的不同恢复准入，供诊断停滞使用。
+计数不授予新工作或扣额权限。重放沿用原回执，验证到回执进展或 Owner 显式恢复
+Goal 后重新计数。停止指令、算力限制、宿主调度和控制写入权限仍然生效。
 
 新的恢复准入会在持有回执追加锁时复核准入依据。依据已变化的并发请求用同一 Turn
 重新判定。未绑定的等待 Turn 在恢复后取得资格时，在同一把锁内追加首次准入回执，
@@ -405,7 +402,9 @@ The guard can recover the Todo ID from the original receipt. The Agent holding
 the new generation can resume that Turn only when the current lease proof and
 original binding qualify for [lease takeover](reference/protocols/turn-envelope-v0.md).
 The new preparation retains the original settlement identity and requires
-current validation before spend.
+current validation before spend. If the open Todo also has a review due,
+both guards must authorize delivery and identify the same review obligation.
+The model still decides whether to replan where that choice is offered.
 
 When recovery projects `execution_loss_closeout`, read the current Todo lease
 and use the projected `refresh-state --execution-loss-closeout --dry-run` with
@@ -428,7 +427,8 @@ absent or foreign control-writer proof holds settlement.
 用原 Turn ID 重试 `quota should-run`。省略 Todo ID 时，系统从原回执读取绑定的 Todo。
 持有新一代租约的 Agent 必须通过[租约接续校验](reference/protocols/turn-envelope-v0.md)，
 由当前租约凭据和原绑定共同确认有权恢复该 Turn。新准入准备沿用原结算身份，
-扣额前须通过当前验证。
+扣额前须通过当前验证。若进行中的任务还绑定了复盘义务，原准入和新准入必须
+都允许交付，且复盘编号相同。允许自主选择时，仍由模型决定是否重规划。
 
 恢复投影返回 `execution_loss_closeout` 时，先读当前 Todo 租约，用原 Goal、Agent、
 Todo 与 Turn 身份及当前控制写入凭据运行投影的
