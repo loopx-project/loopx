@@ -4,7 +4,8 @@ import {decodeHostProcessRequest, runHostProcess} from "./host_process.ts";
 const owner = new AbortController();
 // Private transport observations; none grants Goal or execution authority.
 type LaunchObservation = {kind: "ready"} | {kind: "not_launched"};
-const launchDeadline = process.argv[2] === "--guarded-launch" ? Number(process.argv[3]) : null;
+const guarded = process.argv[2] === "--guarded-launch";
+const launchDeadline = guarded && process.argv[3] !== undefined ? Number(process.argv[3]) : null;
 if (launchDeadline !== null && (!Number.isFinite(launchDeadline) || launchDeadline <= 0))
   throw new TypeError("invalid guarded Host bridge deadline");
 const abort = () => {
@@ -33,8 +34,8 @@ process.stdin.on("data", (chunk: Buffer) => {
   void (async () => {
     try {
       const raw = JSON.parse(line);
-      if (launchDeadline !== null) {
-        const remaining = launchDeadline - Date.now();
+      if (guarded) {
+        const remaining = launchDeadline === null ? Infinity : launchDeadline - Date.now();
         if (remaining <= 0 || owner.signal.aborted) {
           await emit({kind: "not_launched"} satisfies LaunchObservation);
           return;
@@ -56,4 +57,4 @@ process.stdin.on("data", (chunk: Buffer) => {
     finally { process.stdin.destroy(); }
   })();
 });
-if (launchDeadline !== null) await emit({kind: "ready"} satisfies LaunchObservation);
+if (guarded) await emit({kind: "ready"} satisfies LaunchObservation);

@@ -15,10 +15,10 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 import test_quota_settlement_cli as fixture
 from test_external_scheduler_worker import _args, worker
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 HOST = Path(__file__).with_name("research_comparison_fixture.py")

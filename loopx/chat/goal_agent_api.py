@@ -126,42 +126,50 @@ def handle_list_goal_agent_sessions(handler: ChatRequestHandler, query: dict[str
     try:
         # Directory reads follow the registered Goal. The execution host
         # separately admits its private checkout before starting work.
-        identity = registered_managed_session_identity(registry_path=handler.server.registry_path,
-            goal_id=goal_id, agent_id=managed_agent_id)
         store = handler.server.chat_store
         # A bound sidebar already knows the receiver. Never enumerate siblings to refresh one row.
         selected = query.get("session_id")
-        rows: list[dict[str, Any]] = (
-            [{"session_id": selected[0]}] if selected else
-            store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"])
-        )
+        opening = getattr(handler, "headers", {}).get("X-LoopX-Managed-History") if selected else None
+        binding = dict(registry_path=handler.server.registry_path, goal_id=goal_id, agent_id=managed_agent_id)
+        # Exact opens admit the Session and registration together. Publication
+        # still rechecks both after reading history.
+        identity = None if opening is not None else registered_managed_session_identity(**binding)
+        rows: list[dict[str, Any]]
+        if selected:
+            rows = [{"session_id": selected[0]}]
+        else:
+            assert identity is not None
+            rows = store.list_sessions(goal_id=goal_id, channel_id=identity["channel_id"])
         sessions = []
+        admitted = None
         for row in rows:
             session = store.load_session(row["session_id"])
             if not session or session.get("session_id") != row["session_id"] or session.get("managed_agent_id") != managed_agent_id:
                 continue
             try:
-                registered_managed_session_identity(registry_path=handler.server.registry_path,
-                    goal_id=goal_id, agent_id=managed_agent_id, session=session)
+                bound = registered_managed_session_identity(**binding, session=session)
             except (ValueError, RuntimeError):
                 continue
             if selected:
+                identity = bound
+                admitted = session
                 row = store.public_session(session)
                 permission = managed_oar_permission(handler.server.runtime_controller, session)
                 if permission is not None:
                     row["managed_permission"] = permission
             sessions.append(row)
+        if identity is None:
+            return handler._send_error("Managed conversation unavailable.", status=409)
         directory: ManagedSessionDirectory = {"ok": True, "schema_version": "loopx_chat_session_list_v1",
             "goal_id": goal_id, "managed_agent_id": managed_agent_id,
             "goal_instance_id": identity["goal_instance_id"], "sessions": sessions}
         # A normal list or revision poll never projects history. Only the exact,
         # admitted receiver can opt in, including the legacy null Goal lifetime.
-        opening = getattr(handler, "headers", {}).get("X-LoopX-Managed-History") if selected else None
         if selected and opening is not None:
-            if (not sessions or opening != json.dumps(identity["goal_instance_id"])
+            if (admitted is None or opening != json.dumps(identity["goal_instance_id"])
                     or sessions[0]["goal_instance_id"] != identity["goal_instance_id"]):
                 return handler._send_error("Managed conversation unavailable.", status=409)
-            return handler._session_snapshot(selected[0], directory=directory)
+            return handler._session_snapshot(selected[0], managed_open=(directory, admitted))
         return handler._send_json(directory)
     except (ValueError, RuntimeError, OSError, KeyError):
         return handler._send_error("The registered Agent's original managed conversations are unavailable.", status=409)

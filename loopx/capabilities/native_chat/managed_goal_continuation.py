@@ -583,7 +583,7 @@ def _next_advancement(
             cache.get(operation) if candidate_operation is not None else None
         )
         original = result = _completed_native_execution(turn)
-        if result and result.get("ok") is False:
+        if (result and result.get("ok") is False) or (result is None and turn.get("status") == "failed"):
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn, controller=controller)
             if i == len(attempts) - 1:

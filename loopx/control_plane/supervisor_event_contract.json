@@ -1,0 +1,8 @@
+{
+  "schema": "supervisor_log_event_v0",
+  "privacy": "local_private",
+  "proposal": "supervisor_proposed",
+  "receipt": "supervisor_receipt_recorded",
+  "outcomes": {"executed": "executed", "rejected": "rejected", "failed": "failed"},
+  "rollback": {"compensating": "compensating_action", "irreversible": "not_reversible"}
+}
