@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -24,7 +23,9 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from loopx.control_plane.turn_driver.host_process_transport import (
     HOST_PROCESS_RECORD_ENV, execution_host_drain, host_process_supervisor_record, run_host_process,
 )
-from loopx.control_plane.work_items.task_lease import acquire_task_lease
+from loopx.control_plane.work_items.task_lease import (
+    acquire_task_lease, inspect_task_lease, release_task_lease, renew_task_lease,
+)
 from tests.control_plane.host_process_fixture import COUNTER_PROCESS_SOURCE
 
 pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
@@ -54,21 +55,21 @@ def _build_canonical_execution(tmp_path, *, provider: str = "sqlite", ttl_second
     initialize_canonical_authority(runtime, "host-goal", projection, state_path=state, provider=provider)
     # Start the real lease after provider initialization. Cold setup must
     # not spend the deadline intended for the Host and its proof commands.
-    acquired = acquire_task_lease(registry_path=registry, runtime_root=runtime, goal_id="host-goal",
-        todo_id="todo_host", owner="worker", idempotency_key="original-execution",
-        expected_version=0, ttl_seconds=ttl_seconds)
+    target = dict(registry_path=registry, runtime_root=runtime, goal_id="host-goal", todo_id="todo_host")
+    original = dict(owner="worker", idempotency_key="original-execution")
+    acquired = acquire_task_lease(**target, **original, expected_version=0, ttl_seconds=ttl_seconds)
     lease = acquired["lease"]
     assert acquired["acquired"] and lease["version"] == lease["lease_epoch"] == 1
     assert lease["acquire_ttl_seconds"] == ttl_seconds
+    # Only fixture setup and independent readback use the lease API directly.
+    # The supervisor still executes real proof commands in separate processes.
     cli = [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json"]
-    selected = ["--goal-id", "host-goal", "--todo-id", "todo_host"]
+    selected = ["--goal-id", target["goal_id"], "--todo-id", target["todo_id"]]
     context = {"lease": lease, "ttl_seconds": ttl_seconds,
-        "renew_argv": [*cli, "task-lease", "renew", *selected, "--owner", "worker", "--idempotency-key", "original-execution"],
+        "renew_argv": [*cli, "task-lease", "renew", *selected,
+                       "--owner", original["owner"], "--idempotency-key", original["idempotency_key"]],
         "read_argv": [*cli, "task-lease", "inspect", *selected]}
-    def command(*arguments):
-        result = subprocess.run([*cli, *arguments], capture_output=True, text=True, timeout=30, check=True)
-        return json.loads(result.stdout)
-    return context, command, selected
+    return context, target, original
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
@@ -84,10 +85,10 @@ def test_long_ttl_checks_authority_without_rewriting_lease(tmp_path):
 
 
 def _check_long_lease(tmp_path, execution, *, revoke: bool, barrier: threading.Barrier | None = None):
-    context, command, selected = execution
-    command("task-lease", "renew", *selected, "--owner", "worker", "--idempotency-key",
-            "original-execution", "--expected-version", "1", "--ttl-seconds", "2700")
-    context["lease"] = command("task-lease", "inspect", *selected)["lease"]
+    context, target, original = execution
+    renewed = renew_task_lease(**target, **original, expected_version=1, ttl_seconds=2700)
+    context["lease"] = inspect_task_lease(**target)["lease"]
+    assert context["lease"] == renewed["lease"] and context["lease"]["version"] == 2
     context["ttl_seconds"] = 2700
     context["max_proof_interval_ms"] = 400
     version = context["lease"]["version"]
@@ -107,8 +108,7 @@ os.execv(sys.argv[3], sys.argv[3:])
             synced = True
             barrier.wait(timeout=15)
         if revoke and not released:
-            released.append(command("task-lease", "release", *selected, "--owner", "worker",
-                "--idempotency-key", "original-execution", "--expected-version", str(version)))
+            released.append(release_task_lease(**target, **original, expected_version=version))
 
     # Only revocation may stop the revoked Host. A fixed sleep could let it
     # exit during a slow release and exercise final proof instead of renewal.
@@ -120,7 +120,7 @@ os.execv(sys.argv[3], sys.argv[3:])
     observed = run_host_process([sys.executable, "-c", host],
         project=tmp_path, input_text="", timeout_seconds=15, delegated_lease=context, on_stdout=ready)
     phases = trace.read_text().splitlines()
-    current = command("task-lease", "inspect", *selected)["lease"]
+    current = inspect_task_lease(**target)["lease"]
     assert "renew" not in phases, "periodic proof must not rewrite a healthy long-lived lease"
     assert phases.count("read") >= (2 if revoke else 3), phases
     assert current["lease_epoch"] == context["lease"]["lease_epoch"]
@@ -142,7 +142,7 @@ def test_real_renewal_faults_keep_original_deadline_and_identity(tmp_path, fault
     # Successful recovery needs two real CLI renewals and a canonical read
     # before expiry. Keep the short deadline for all failure paths.
     ttl = 8 if fault == "lost_reply" else 4
-    context, command, selected = _build_canonical_execution(tmp_path, ttl_seconds=ttl)
+    context, target, _ = _build_canonical_execution(tmp_path, ttl_seconds=ttl)
     if fault == "rejected":
         context["renew_argv"] = [sys.executable, "-c", "import json;print(json.dumps({'ok':False}))"]
     elif fault == "hung":
@@ -180,7 +180,7 @@ sys.exit(result.returncode)
     # Keep the first observation in JUnit even if subsequent canonical readback
     # fails or pytest removes its temporary directory. Only synthetic fixtures.
     record_property("lease_supervision", json.dumps(evidence))
-    current = command("task-lease", "inspect", *selected)
+    current = inspect_task_lease(**target)
     evidence["current"] = current
     assert current["lease"]["lease_epoch"] == context["lease"]["lease_epoch"]
     assert current["lease"]["idempotency_key"] == context["lease"]["idempotency_key"]
@@ -248,7 +248,7 @@ def test_leased_supervisor_records_its_own_group_beside_the_owners_record(tmp_pa
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_released_initial_proof_explains_refusal_before_host_launch(tmp_path, provider):
-    context, command, selected = _build_canonical_execution(tmp_path, provider=provider)
+    context, target, original = _build_canonical_execution(tmp_path, provider=provider)
     marker = tmp_path / "must-not-launch"
     host = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
 
@@ -259,17 +259,17 @@ def test_released_initial_proof_explains_refusal_before_host_launch(tmp_path, pr
         assert not marker.exists()
         assert observed["lease_failure"] == {"reason": reason, "boundary": "initial_proof"}
 
-    command("task-lease", "release", *selected, "--owner", "worker",
-            "--idempotency-key", "original-execution", "--expected-version", "1")
+    released = release_task_lease(**target, **original, expected_version=1)
+    assert released["ok"] is True
     refused("lease_inactive")
 
     # VT-TURN-DRIVER-06: the same owner can hold a new active execution.
     # A newer version alone cannot authorize the old Host to launch.
-    successor = command("task-lease", "acquire", *selected, "--owner", "worker",
-                        "--idempotency-key", "next-execution", "--expected-version", "1")
+    successor = acquire_task_lease(**target, owner=original["owner"], idempotency_key="next-execution",
+                                   expected_version=1)
     assert successor["acquired"] and successor["lease"]["lease_epoch"] == 2
     refused("execution_identity_changed")
-    current = command("task-lease", "inspect", *selected)
+    current = inspect_task_lease(**target)
     assert current["active"] and current["lease"] == successor["lease"]
 
 

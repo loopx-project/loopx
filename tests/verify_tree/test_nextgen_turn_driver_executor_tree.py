@@ -1593,44 +1593,31 @@ def test_vt_turn_driver_06_delegated_task_lease_renewal_and_release_fencing(
     unchanged = task_lease("inspect")
     assert unchanged["active"] is False and unchanged["lease"] == retired["lease"]
 
+    # Releasing the lease does not transfer the Todo claim. An unrelated
+    # CLI failure or an empty selection would not establish either fence.
     rc_for_claim, for_claim, _ = _run_json(
-        *base_args,
-        "todo",
-        "claim",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--agent-id",
-        worker_b,
-        "--claimed-by",
-        worker_b,
-        "--task-lease-idempotency-key",
-        "vt-td-06-foreign-claim",
-        cwd=project_dir,
-        home_dir=home_dir,
+        *base_args, "todo", "claim", *target, "--agent-id", worker_b, "--claimed-by", worker_b,
+        "--task-lease-idempotency-key", "vt-td-06-foreign-claim", cwd=project_dir, home_dir=home_dir,
     )
-    assert rc_for_claim != 0 or for_claim.get("ok") is False, for_claim
+    assert rc_for_claim != 0 and for_claim.get("ok") is False, for_claim
+    assert for_claim.get("error_code") == "claim_owner_mismatch", for_claim
 
     rc_plan, plan, _ = _run_json(
-        *base_args,
-        "turn",
-        "plan",
-        "--goal-id",
-        goal_id,
-        "--agent-id",
-        worker_a,
-        "--host",
-        "generic-cli",
-        "--available-capability",
-        "filesystem_read",
-        "--turn-instance-id",
-        "vt-td-06-post-release",
-        cwd=project_dir,
-        home_dir=home_dir,
+        *base_args, "turn", "plan", "--goal-id", goal_id, "--agent-id", worker_a,
+        "--host", "generic-cli", "--available-capability", "filesystem_read",
+        "--turn-instance-id", "vt-td-06-post-release", cwd=project_dir, home_dir=home_dir,
     )
-    assert rc_plan == 0, plan
-    assert plan["route"]["would_invoke_host"] is False, plan
+    assert rc_plan == 0 and plan["ok"] is True, plan
+    route = plan["route"]
+    assert route["selected_todo"]["todo_id"] == todo_id
+    assert route["selected_todo"]["claimed_by"] == worker_a
+    assert route["kind"] == "blocked" and route["would_invoke_host"] is False, route
+    assert route["host_invocation_allowed"] is False, route
+    preparation = plan["work_contract"]["execution_preparation"]
+    assert preparation["todo_id"] == todo_id and preparation["agent_id"] == worker_a
+    assert preparation["state"] == "claim_required", preparation
+    assert preparation["reason_code"] == "task_lease_released", preparation
+    assert preparation["delivery_allowed"] is False, preparation
 
     # The old renewal says active and the old release says released. Neither
     # describes the next execution, even though its owner and Todo are identical.
