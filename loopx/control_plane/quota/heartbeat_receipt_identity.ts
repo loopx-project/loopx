@@ -360,6 +360,16 @@ function verifyTakeoverCommon(
   const leases = source?.leases;
   const lease = Array.isArray(leases) && leases.length === 1 ? jsonObject(leases[0]) : null;
   const old = heartbeatReceiptDetails(original);
+  // An open work guard can carry the same review across lease generations.
+  // Review-only admission and the completed-Todo path grant no new work.
+  const assigned = old.semantic_replan_obligation_id ?? "";
+  if (assigned !== (current.semantic_replan_obligation_id ?? "")) return reject();
+  if (assigned !== "") {
+    const review = normalizeHeartbeatReplanObligationId(assigned);
+    if (review === null || assigned !== review || todo?.status !== "open" ||
+        admittedHeartbeatRoute(old, null, review) !== "delivery" ||
+        admittedHeartbeatRoute(current, null, review) !== "delivery") return reject();
+  }
   if (!source || !basis || !todo || !lease || previous === null || previous.prepared_lease_epoch === undefined ||
       typeof original.event_id !== "string" || !original.event_id ||
       source.goal_id !== identity.goal_id || source.todo_id !== identity.todo_id ||
@@ -376,9 +386,7 @@ function verifyTakeoverCommon(
       lease.version <= previous.prepared_lease_version ||
       typeof lease.lease_epoch !== "number" || !Number.isSafeInteger(lease.lease_epoch) ||
       lease.lease_epoch <= previous.prepared_lease_epoch ||
-      heartbeatPreparedWorkAdmission(original, identity) === null ||
-      normalizeHeartbeatReplanObligationId(old.semantic_replan_obligation_id) !== null ||
-      normalizeHeartbeatReplanObligationId(current.semantic_replan_obligation_id) !== null) return reject();
+      heartbeatPreparedWorkAdmission(original, identity) === null) return reject();
   const keySha = createHash("sha256").update(lease.idempotency_key).digest("hex");
   const at = takeoverClock(source.observed_at), admitted = takeoverClock(original.recorded_at),
     acquired = takeoverClock(lease.acquired_at), updated = takeoverClock(lease.updated_at),

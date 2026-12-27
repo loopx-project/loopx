@@ -537,7 +537,9 @@ def chat_store_transact(
     on_error_path: Callable[[Path], None] | None = None,
 ) -> dict[str, object]:
     """Dispatch one atomic disk transaction to the TypeScript Chat store owner."""
-    from ..control_plane.effect_runtime import effect_runtime_result
+    from ..control_plane.effect_runtime import (
+        CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result,
+    )
     from ..control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
     from ..control_plane.runtime.tcp_pool import source_number_tokens
 
@@ -554,7 +556,12 @@ def chat_store_transact(
         if tokens:
             payload["source_number_tokens"] = tokens
     try:
-        raw: object = effect_runtime_result("chat.store.transact", payload, large_local_snapshot=True)
+        # Keep the bridge connected through both required progress writes.
+        stream_write = op in {"turn.update", "session.update", "event.append_batch", "turn.checkpoint_progress"}
+        raw: object = effect_runtime_result(
+            "chat.store.transact", payload, large_local_snapshot=True,
+            timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS if stream_write else None,
+        )
     except EffectRuntimeRemoteError as exc:
         _raise_chat_store_error(exc, on_error_path=on_error_path)
         raise

@@ -16,7 +16,7 @@ from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_j
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
 from .steward_commands import native_command, native_goal_source
-from .steward_turn_common import committed_steward_result_matches_request
+from .steward_turn_common import append_native_result, committed_steward_result_matches_request
 
 if TYPE_CHECKING:
     from ...chat.runtime import ChatRuntimeController
@@ -374,25 +374,28 @@ def _fields(source: Mapping[str, Any], *names: str) -> dict[str, Any]:
 def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
     *, later: list[dict[str, Any]] | None = None,
+    review: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     from ...control_plane.turn_driver.loop_controller import selection_facts
 
     request = turn["loopx_request"]
     actor = request["actor"]
-    goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
+    goal, agent = actor["goal_id"], actor["agent_id"]
+    key = failure["turn_key" if review is not None else "resume_turn_key"]
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal:
         raise ValueError("managed progress journal unavailable")
     plan = journal["plan"]
     identity = plan["transaction"]["settlement_plan"]["identity"]
     obligation = identity.get("replan_obligation_id")
+    packet: Mapping[str, Any] = {}
     if obligation:
         from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
         from .managed_route import owns_replan
 
-        admitted, _ = admitted_replan_obligation_and_packet(plan)
+        admitted, packet = admitted_replan_obligation_and_packet(plan)
         if (not isinstance(obligation, str) or admitted.get("obligation_id") != obligation
-                or not owns_replan(actor, turn, obligation) or later is not None
+                or (review is None and not owns_replan(actor, turn, obligation)) or later is not None
                 or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
             return None
     inspection = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
@@ -412,9 +415,24 @@ def _settlement_facts(
         "admitted": _fields(contract.get("agent_lane_next_action") or {}, "todo_id", "agent_id", "claimed_by", "content_revision"),
         "preparation": contract.get("execution_preparation"),
     }
-    basis["failure"].update(selection_facts(failure))
     basis["journal"]["task_validation"] = _fields(journal.get("task_validation") or {}, "ok", "status", "validator_kind")
     basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
+    if review is not None:
+        if not obligation:
+            return None
+        events = service.store.recovery_events(
+            turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
+        )
+        if not events or events[0].get("kind") != "turn.queued" or events[-1].get("kind") != "turn.failed":
+            return None
+        basis["prior"].update(_fields(turn, "turn_id", "upstream_turn_id", "error_code"))
+        basis["prior"]["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
+        basis.update(obligation=obligation, invocation=failure,
+                     context=(packet.get("stride_control") or {}).get("reference_context_id"),
+                     current_obligation=review.get("obligation_id"),
+                     current_context=(review.get("stride_control") or {}).get("reference_context_id"))
+        return basis
+    basis["failure"].update(selection_facts(failure))
     lease_failure = failure.get("error_code") == "refresh_task_lease_unavailable"
     repair_readback = lease_failure and basis["journal"]["host_result_kind"] == "repair_required"
     if not lease_failure or repair_readback:
@@ -499,6 +517,9 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         "--project", actor["workspace_path"], "--host", "generic-cli", "--resume-turn-key", key, "--execute",
     ])
     args.host, args.session_scope = req["host"], "agent"
+    if "invocation" in facts:
+        # Core validates the original Todo-less replan. Any other validator or host dispatch is refused.
+        args.validation_command_scope = "selected_todo"
     args.retry_failed_turn = facts["journal"]["status"] == "failed"
     if args.host == "oar":
         from ...chat.endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
@@ -522,7 +543,8 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             args, registry_path=registry, runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: result.update(value),
             native_host_runner=refuse_dispatch, native_task_validator=refuse_dispatch,
-            native_spend_confirmation_only=binding is None and facts.get("retry_spend") is not True,
+            native_spend_confirmation_only=(binding is None and "invocation" not in facts
+                                            and facts.get("retry_spend") is not True),
             native_session_binding_resolver=lambda _: {
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },
@@ -611,7 +633,15 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
     return _settle(service, actor, previous, [])
 
 
-def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]]) -> bool:
+def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any]) -> bool:
+    previous = next(service.store.previous_reply_turns(actor["session_id"], errors_only=True), None)
+    if not previous or (previous.get("loopx_request") or {}).get("actor") != actor:
+        return False
+    return _settle(service, actor, previous, [], review=packet)
+
+
+def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later: list[dict[str, Any]],
+            *, review: Mapping[str, Any] | None = None) -> bool:
     from .codex_context import cold_writer_busy
 
     store, controller = service.store, service.controller
@@ -632,23 +662,33 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             if window != [*later, previous]:
                 return False
             turn = window[-1]
+        elif review is not None:
+            turn = next(store.previous_reply_turns(sid, errors_only=True), None)
+            if turn != previous:
+                return False
         else:
             turn = store.previous_reply_turn(sid)
             if not turn or turn["turn_id"] != tid:
                 return False
-        failure = _failure(turn)
-        if not failure or turn["loopx_request"].get("actor") != actor or recovered_progress(store, turn):
-            return False
+        if review is not None:
+            failure = _fields(store.native_result(sid, tid), "session_id", "turn_id", "upstream_turn_id",
+                              "upstream_thread_id", "turn_key")
+            if not isinstance(failure.get("turn_key"), str):
+                return False
+        else:
+            failure = _failure(turn)
+            if not failure or turn["loopx_request"].get("actor") != actor or recovered_progress(store, turn):
+                return False
         registry, root = native_goal_source(controller, actor["goal_id"])
         try:
-            facts = _settlement_facts(service, turn, failure, root, later=later or None)
+            facts = _settlement_facts(service, turn, failure, root, later=later or None, review=review)
             if facts is None:
                 return False
             admission = service.admit(turn["loopx_request"], progress_settlement=facts)
         except (OSError, ValueError):
             # Missing historical evidence cannot authorize a write or pin a
             # different candidate. Never suppress an error after entering Turn.
-            if later:
+            if later or review is not None:
                 return False
             raise
         if admission.get("resume_progress") is not True:
@@ -687,7 +727,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         if not later:
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
                                  message_id="settled." + tid, text=saved["host_result"]["summary"])
-        store.append_event(sid, tid, kind="native_loopx.result", payload=published)
+        append_native_result(store, sid, tid, published)
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.

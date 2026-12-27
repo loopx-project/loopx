@@ -18,6 +18,8 @@ from .steward_monitor_turns import (
 )
 
 MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS = 3
+# Keep the page's last retry outside a transient executor outage. The host still owns the budget.
+MATERIAL_REVIEW_TIMEOUT_COOLDOWN_SECONDS = 30 * 60
 MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE = "material_review_recovery_exhausted"
 MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE = "material_review_unknown_effects_blocked"
 
@@ -245,6 +247,8 @@ def _resolve_material_review_operation_id(
                 retry_policy = effective_failure.get("retry")
                 if isinstance(retry_policy, Mapping) and isinstance(retry_policy.get("backoff_seconds"), int):
                     host_backoff = int(retry_policy["backoff_seconds"])
+                    if effective_failure["kind"] == "executor_timeout":
+                        host_backoff = max(host_backoff, MATERIAL_REVIEW_TIMEOUT_COOLDOWN_SECONDS)
                 cumulative_host_attempts = int(effective_failure["attempt"])
             elif host_state == "exhausted":
                 if not _check_inbox_clean():

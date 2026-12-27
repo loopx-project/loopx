@@ -28,7 +28,7 @@ The command sections below are generated from the same canonical catalog used by
 Ask the agent to inspect LoopX status, gates, todos, and next action.
 .TP
 \fB/loopx <goal text>\fR
-Start or continue one concrete long\-running goal through the agent.
+Start or continue a goal on slash\-command hosts. In Codex use `$loopx <goal>`.
 .TP
 \fBloopx doctor\fR
 Check install, PATH, release snapshot, skills, and import health.
@@ -123,10 +123,10 @@ Measure controller density and attribution gaps from compact history without rea
 .SH LOOP DRIVER HINTS
 .TP
 \fBCodex App automation\fR
-Use `/loopx <goal>` and let the app create or refresh the heartbeat automation.
+Use `$loopx <goal>` and let the app create or refresh the heartbeat automation.
 .TP
 \fBCodex CLI visible goal\fR
-Stay in the visible TUI; use `loopx codex\-cli\-bootstrap\-message` for setup when needed.
+Use `$loopx <goal>` in the visible TUI. Run `loopx codex\-cli\-bootstrap\-message` for setup when needed.
 .TP
 \fBClaude Code /loop\fR
 Use installed slash skills for `/loopx`; enable the adapter only when native `/loop` should be gated by LoopX.

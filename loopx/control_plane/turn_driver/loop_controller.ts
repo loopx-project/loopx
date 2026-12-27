@@ -20,7 +20,8 @@ import {
   interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
 import {
-  blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isValidatedWork, materialEffect, qualifyTurnResult, requireThat,
+  blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
+  materialEffect, qualifyTurnResult, requireThat,
 } from "./turn_result.ts";
 import { hostFailureRecordRequest, normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
@@ -104,9 +105,7 @@ function progressHistory(params: JsonObject): JsonObject {
   for (const [index, value] of runs.entries()) {
     const run = object(value);
     const interrupted = !has(run, "receipt");
-    const blockedNoSpend = (run.result_kind === "replan_required" || run.result_kind === "validated_progress")
-      && run.quota_slot_spend_count === 0;
-    if (interrupted || blockedNoSpend || run.result_kind === "validation_failed" || run.result_kind === "host_failure") {
+    if (interrupted || isUnspentAttempt(run) || run.result_kind === "validation_failed" || run.result_kind === "host_failure") {
       // One fresh reconciliation per rejection streak. A second malformed
       // response without intervening work must not fund an endless chain.
       if (run.result_kind === "validation_failed" && index > 0)

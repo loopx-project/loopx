@@ -7,6 +7,7 @@ import {
   completeSourceHash,
 } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
+import { historyTurnResult } from "../../loopx/control_plane/turn_driver/turn_result.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
 import type { JsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 
@@ -668,6 +669,15 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   const blockedProgress = {...blocked, result_kind: blockedProgressReceipt.result_kind, receipt: blockedProgressReceipt};
   const blockedProgressWindow = {...window, receipt: blockedProgressReceipt};
   checkNoSpendReceipt(blockedProgress);
+  const transcript = (run: JsonObject, key = receipt.turn_key) => historyTurnResult(
+    {...run, ok: true, validation: {ok: true}, resume_turn_key: key}, identity.goal_id, identity.agent_id);
+  const replay = {replayed: true, dry_run: false, effects: {...zero, host_invoked: false}};
+  assert.equal(transcript(blocked), "replan_required");
+  assert.equal(transcript(progress, "next"), "validated_progress");
+  assert.equal(transcript({...progress, ...replay, quota_slot_spend_count: 1}, "next"), "validated_progress");
+  assert.equal(transcript(blockedProgress), null);
+  assert.equal(transcript({...blockedProgress, ...replay}), null);
+  assert.equal(transcript({...progress, quota_slot_spend_count: 0}, "next"), null);
   assert.equal(history(blockedProgress).ok, false);
   assert.deepEqual(history(blockedProgress, blockedProgressWindow).value, {requires_window: true});
   assert.deepEqual(controllerRequest({

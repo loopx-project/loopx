@@ -20,7 +20,7 @@ import {
 } from "./conversation_scope.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
 import {repeatableTurnStart} from "../capability_hooks.ts";
-import {recoverableProgress} from "./managed_progress.ts";
+import {matchesReplanAttempt, recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {isQuotaExhaustedHostFailure, quotaCooldownSeconds} from "../quota/run_decision.ts";
 import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
@@ -207,17 +207,6 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
 function hasWorktreeRegistration(session: JsonObject): boolean {
   return typeof session.managed_worktree_registration === "string"
     && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
-}
-
-function matchesReplanAttempt(prior: JsonObject, request: JsonObject, attempt: string, obligation: unknown): boolean {
-  if (obligation == null) return !attempt.startsWith("replan.");
-  if (typeof obligation !== "string" || !obligation || request.todo_id != null) return false;
-  const replan = "replan." + createHash("sha256").update(obligation).digest("hex").slice(0, 40);
-  // Match the current Quota obligation, including later automatic reviews.
-  if (attempt === replan) return true;
-  const prefix = replan + ".review.", index = attempt.slice(prefix.length);
-  return prior.automatic_advancement === true && attempt.startsWith(prefix)
-    && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
 }
 
 function lastExecutorHandoff(session: JsonObject) {
@@ -407,7 +396,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
       || basis.cooled !== true || basis.before_start !== true
-      || !matchesReplanAttempt(prior, request, attempt, basis.obligation)) return false;
+      || !matchesReplanAttempt(prior.automatic_advancement, request, attempt, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
   const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
@@ -445,9 +434,15 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const refused = isManagedPreHostRefusalCode(result?.error_code);
   if (!sameRequest && moved && !refused) return false;
   if (prior.status === "failed") {
-    return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
-      && prior.response === null && prior.upstream_turn_id === null && basis.journal === "absent"
-      && !operation.endsWith(".admission-retry");
+    if (prior.first_event_at !== null || prior.response !== null || prior.upstream_turn_id !== null
+        || basis.journal !== "absent" || operation.endsWith(".admission-retry")) return false;
+    // Chat starts its worker before opening native context. Only the intact
+    // queued → failed trace qualifies before_start. Never infer it from error text.
+    if (prior.error_code === "runtime_error") {
+      return automatic && sameRequest && typeof prior.started_at === "string"
+        && parseManagedAttemptSlot(operation, {review: false, choices: request.advancement_choices !== undefined})?.is_primary === true;
+    }
+    return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null;
   }
   if (!result || !effects || !isManagedRepeatableFailure(prior, result)) return false;
   if (result.error_code === "stale_goal_authority") {
@@ -608,7 +603,7 @@ function quotaRecoveryAttempt(
     if (request.material_review_page_ref !== undefined
         || (!restartRecovery && basis.pre_dispatch_recovery !== true)
         || (!refusedReview && !restartRecovery && (prior.started_at !== null || prior.error_code !== "resume_failed"))
-        || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
+        || !matchesReplanAttempt(prior.automatic_advancement, request, slot, basis.obligation)) {
       return {retry_allowed: false};
     }
   } else if (parsed.is_primary && !restartRecovery && !transientPrehost

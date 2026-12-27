@@ -7,14 +7,8 @@ import pytest
 
 from loopx.control_plane.agents import supervisor_event_log as log
 from loopx.control_plane.agents.supervisor_events import record_supervisor_proposal, record_supervisor_receipt
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "supervisor-log-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 GOAL = "supervisor-log-fixture"
 SUPERVISOR = {"enabled": True, "agent_id": "agent-a", "supervised_agents": ["agent-b"]}

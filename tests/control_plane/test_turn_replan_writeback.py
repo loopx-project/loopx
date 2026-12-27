@@ -7,9 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from canonical_authority_fixture import (
-    managed_module_sqlite_runtime,
-)
 from test_quota_settlement_cli import (
     AGENT_ID,
     GOAL_ID,
@@ -24,11 +21,7 @@ from test_quota_settlement_cli import (
     _write_fixture,
 )
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "turn-replan-writeback-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _todo(registry, runtime):

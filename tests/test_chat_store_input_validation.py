@@ -491,10 +491,8 @@ def test_only_created_at_difference_is_not_a_conflict(
         "text": "identical body",
         "created_at": "2026-01-01T00:00:00+00:00",
     }
-    chat_store._append_jsonl_rows(
-        store._session_dir(session_id) / "messages.jsonl",
-        [first],
-    )
+    with (store._session_dir(session_id) / "messages.jsonl").open("a", encoding="utf-8") as journal:
+        journal.write(json.dumps(first) + "\n")
     replayed = store.append_message(
         session_id,
         role="user",

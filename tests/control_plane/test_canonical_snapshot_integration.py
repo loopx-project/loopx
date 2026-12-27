@@ -9,7 +9,6 @@ import pytest
 from canonical_authority_fixture import (
     advance_canonical_fixture_authority,
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination import local_authority
@@ -29,11 +28,7 @@ from loopx.control_plane.todos import provider_projection
 
 REPO = Path(__file__).resolve().parents[2]
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "canon-snap-int-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

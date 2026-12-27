@@ -18,6 +18,15 @@ class ChatTurnCompletionMixin:
         ).get("turn")
         return as_dict(raw) if isinstance(raw, dict) else None
 
+    def history_turns(self, session_id: str, messages: list[dict], active_turn_id: str | None) -> list[dict]:
+        ids = [row["turn_id"] for row in messages if row.get("role") == "user"
+               and row.get("origin") == "native_loopx" and row.get("session_id", session_id) == session_id
+               and row.get("turn_id") and row["turn_id"] != active_turn_id]
+        if not ids:
+            return []
+        result = chat_store_transact(self.root.parent, "turn.history", {"session_id": session_id, "turn_ids": ids})
+        return result["turns"]
+
     def previous_reply_turn(self, session_id: str, *, before_turn_id: str | None = None) -> dict[str, Any] | None:
         turns = chat_store_transact(
             self.root.parent, "turn.previous_replies",
@@ -40,7 +49,11 @@ class ChatTurnCompletionMixin:
         """Private provider facts, outside public Turn/event projections."""
         from ..control_plane.collaboration.source_chat_observation import _opaque_id, _read_json
 
-        return _read_json(self._session_dir(session_id) / "native-results" / f"{_opaque_id(turn_id, field='turn_id')}.json")
+        session = self._session_dir(session_id)
+        path = session / "native-results" / f"{_opaque_id(turn_id, field='turn_id')}.json"
+        if session.is_symlink() or path.parent.is_symlink() or path.is_symlink():
+            return {}
+        return _read_json(path)
 
     def retain_native_result(
         self, session_id: str, turn_id: str, result: dict[str, Any], *, completed_turn: dict[str, Any] | None = None,
@@ -52,6 +65,20 @@ class ChatTurnCompletionMixin:
             held_lock_paths=(self._turn_path(session_id, turn_id),),
             number_source={"result": result, "completed_turn": completed_turn},
         )
+
+    def checkpoint_turn_progress(
+        self, session_id: str, turn_id: str, progress: dict[str, Any], *, force: bool,
+    ) -> bool:
+        result = chat_store_transact(
+            self.root.parent, "turn.checkpoint_progress",
+            {"session_id": session_id, "turn_id": turn_id, "force": force, "progress": progress},
+            held_lock_paths=(self._turn_path(session_id, turn_id), self._session_path(session_id)),
+        )
+        if result["deferred"] is True and not force:
+            return False
+        if result["deferred"] is not False:
+            raise ValueError("invalid Turn progress acknowledgement")
+        return True
 
     def update_turn(
         self, session_id: str, turn_id: str, *, expected_statuses: set[str] | None = None, **changes: Any,

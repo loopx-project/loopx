@@ -188,7 +188,9 @@ def retry_candidate(
 ) -> tuple[str | None, Mapping[str, Any]]:
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
-    preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
+    preparing = prior.get("status") == "failed" and prior.get("error_code") in {
+        "model_auth_unavailable", "runtime_error",
+    }
     selecting = _unbound_choice(operation, prior)
     if not preparing and not selecting and (prior.get("status") != "completed" or native.get("ok") is not False
             or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
@@ -306,6 +308,11 @@ def _zero_write_hook_rows(native: Mapping[str, Any]) -> bool:
     )
 
 
+def _intact_opening(events: list[Any]) -> bool:
+    return all(row.get("sequence") == i and row.get("event_id") == str(i)
+               and "step_outcomes" not in row for i, row in enumerate(events, 1))
+
+
 def _preparation_trace(events: list[Any], tail: list[str], result: Mapping[str, Any]) -> bool:
     """Require an intact Core opening or the complete persisted manager opening."""
     kinds = [row.get("kind") for row in events]
@@ -318,9 +325,7 @@ def _preparation_trace(events: list[Any], tail: list[str], result: Mapping[str, 
             return False
     else:
         return False
-    return (events[-2].get("payload") == result
-            and all(row.get("sequence") == i and row.get("event_id") == str(i)
-                    and "step_outcomes" not in row for i, row in enumerate(events, 1)))
+    return events[-2].get("payload") == result and _intact_opening(events)
 
 
 def _only_selection_or_preparation(
@@ -537,8 +542,9 @@ def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], turns:
 
 
 def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
-    return (prior.get("response") is None
+    return (prior.get("response") is None and "execution_dispatch" not in prior
             and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
+            and _intact_opening(events) and events[0].get("payload") == {}
             and isinstance(events[-1].get("payload"), Mapping)
             and events[-1]["payload"].get("error_code") == prior.get("error_code"))
 

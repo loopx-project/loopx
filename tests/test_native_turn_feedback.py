@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_chat_ordinary_project import ordinary as history_server  # noqa: F401
 
 from loopx.capabilities.native_chat.steward_turn_context import finalize_steward_execution_response
 from loopx.capabilities.native_chat.turn_feedback import (
@@ -444,3 +445,47 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
     path.unlink()
     assert not rotates()
     assert project() == row
+
+
+def test_bounded_native_history_reads_original_receipts_without_reconnecting(history_server, monkeypatch):  # noqa: F811
+    import json
+    from loopx.chat import store_turns
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION
+
+    store, _, _, request, *_ = history_server
+    sid = store.create_session(goal_id="g", managed_agent_id="writer", agent_id="codex",
+        managed_workspace_path=str(store.root), adapter_kind="codex_app_server",
+        upstream_thread_id="thread", channel_id="agent.writer")["session_id"]
+    for tid in ("older", "failed", "wrong", "live", "missing", "ordinary"):
+        store.append_message(sid, turn_id=tid, role="user", text="work",
+                             origin="web" if tid == "ordinary" else "native_loopx")
+        if tid == "missing":
+            continue
+        file = store._turn_path(sid, tid)
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(json.dumps(dict(schema_version=CHAT_TURN_SCHEMA_VERSION, session_id=sid,
+            turn_id="other" if tid == "wrong" else tid, origin="native_loopx", loopx_execution=True,
+            status="running" if tid == "live" else "completed", sse_reconnect_count=9,
+            loopx_request={"private": True}, response={"native_loopx": {"ok": False,
+                "status": "failed", "host_evidence": {"raw": "private"}}})))
+    original = store_turns.chat_store_transact
+    batches = []
+
+    def observed(root, op, params, **kwargs):
+        if op == "turn.history":
+            batches.append(params["turn_ids"])
+        return original(root, op, params, **kwargs)
+
+    monkeypatch.setattr(store_turns, "chat_store_transact", observed)
+    url = f"/api/chat/sessions/{sid}?message_limit=5&message_order=tail"
+    assert "terminal_turns" not in request(url)[1]
+    assert request(url + "&turn_receipts=0")[0] == 400
+    assert batches == []
+    status, snapshot = request(url + "&turn_receipts=1")
+    assert status == 200, snapshot
+    assert batches == [["failed", "wrong", "live", "missing"]]
+    [row] = snapshot["terminal_turns"]
+    assert row["turn_id"] == "failed" and row["session_id"] == sid and row["status"] == "completed"
+    assert row["response"]["native_loopx"]["ok"] is False
+    assert "private" not in json.dumps(row)
+    assert store.load_turn(sid, "failed")["sse_reconnect_count"] == 9

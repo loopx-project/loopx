@@ -14,18 +14,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, ALTERNATIVE_TODO_ID,
     _heartbeat_receipt_count, _initialize_fixture_authority, _run_cli,
     _run_generated_cli, _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="refresh-settlement-recovery-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize(("provider", "profile"), [("file", "codex_app_heartbeat"), ("sqlite", "codex_app_ssh_goal")])

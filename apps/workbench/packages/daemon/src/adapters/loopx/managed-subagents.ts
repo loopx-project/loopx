@@ -7,7 +7,7 @@ import { coreJson, CoreError } from './core.js';
 export const MANAGED_SUBAGENT_ID_RE = /^[A-Za-z0-9._:-]{6,128}$/;
 export const MAX_MANAGED_SUBAGENT_SESSIONS = 64;
 const DEFAULT_CACHE_TTL_MS = 15_000;
-const OBSERVATION_TIMEOUT_MS = 500;
+const OBSERVATION_TIMEOUT_MS = 2_000;
 const STALE_READ_TTL_MS = 15_000;
 const MAX_INFLIGHT_READS = 128;
 

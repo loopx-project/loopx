@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { clearAgySubagentObserverCache } from '../src/adapters/agy-subagents.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
@@ -1085,6 +1086,116 @@ test('managed-sessions Codex history pins owning parent configDir so primary mis
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevLoopxCodexHomes === undefined) delete process.env.LOOPX_CODEX_HOMES;
     else process.env.LOOPX_CODEX_HOMES = prevLoopxCodexHomes;
+    clearCodexSubagentObserverCache();
+    await closeServer(coreServer);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('managed-sessions list() returns complete=true across mixed .jsonl, .jsonl.zst, and pruned Codex rollouts', async () => {
+  clearCodexSubagentObserverCache();
+  const root = mkdtempSync(join(tmpdir(), 'loopx-managed-codex-mixed-'));
+  const codexHome = join(root, 'codex-home');
+  const workdir = join(root, 'workspace');
+  const recentDir = join(codexHome, 'sessions', '2026', '12', '26');
+  const compressedDir = join(codexHome, 'sessions', '2026', '12', '04');
+  mkdirSync(recentDir, { recursive: true });
+  mkdirSync(compressedDir, { recursive: true });
+  mkdirSync(workdir, { recursive: true });
+
+  const recentParent = 'codex-parent-recent-0001';
+  const recentChild = 'codex-child-recent-0001';
+  const zstParent = 'codex-parent-zst-0002';
+  const zstChild = 'codex-child-zst-0002';
+  const prunedParent = 'codex-parent-pruned-0003';
+
+  writeRecords(join(recentDir, `rollout-2026-12-26T10-00-00-${recentParent}.jsonl`), [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: recentParent, cwd: workdir } },
+    {
+      timestamp: stamp(1),
+      type: 'response_item',
+      payload: {
+        type: 'collab_tool_call',
+        tool: 'spawn_agent',
+        call_id: 'call_recent_001',
+        sender_thread_id: recentParent,
+        receiver_thread_ids: [recentChild],
+        role: 'Recent Worker',
+        phase: 'completed',
+      },
+    },
+  ]);
+
+  const zstLines = [
+    { timestamp: stamp(0), type: 'session_meta', payload: { id: zstParent, cwd: workdir } },
+    {
+      timestamp: stamp(1),
+      type: 'response_item',
+      payload: {
+        type: 'collab_tool_call',
+        tool: 'spawn_agent',
+        call_id: 'call_zst_001',
+        sender_thread_id: zstParent,
+        receiver_thread_ids: [zstChild],
+        role: 'Archived Zst Worker',
+        phase: 'completed',
+      },
+    },
+  ].map(r => JSON.stringify(r)).join('\n') + '\n';
+  writeFileSync(join(compressedDir, `rollout-2026-12-04T00-34-33-${zstParent}.jsonl.zst`), zstdCompressSync(Buffer.from(zstLines, 'utf8')));
+
+  const coreServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url === '/api/attached-sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        bindings: [],
+        managed_upstream_complete: true,
+        managed_upstream_sessions: [
+          {
+            session_id: recentParent,
+            core_session_id: 'sess_codex_recent_0001',
+            goal_id: 'goal-mixed',
+            managed_agent_id: 'codex',
+            executor_endpoint_id: 'codex',
+            adapter_kind: 'codex_app_server',
+          },
+          {
+            session_id: zstParent,
+            core_session_id: 'sess_codex_zst_0002',
+            goal_id: 'goal-mixed',
+            managed_agent_id: 'codex',
+            executor_endpoint_id: 'codex',
+            adapter_kind: 'codex_app_server',
+          },
+          {
+            session_id: prunedParent,
+            core_session_id: 'sess_codex_pruned_0003',
+            goal_id: 'goal-mixed',
+            managed_agent_id: 'codex',
+            executor_endpoint_id: 'codex',
+            adapter_kind: 'codex_app_server',
+          },
+        ],
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const coreUrl = new URL(await listen(coreServer));
+  const adapters = new Map([['codex', new CodexAppServerAdapter(['codex'], { CODEX_HOME: codexHome })]]);
+  const { ManagedSessionSubagents } = await import('../src/adapters/loopx/managed-subagents.js');
+  const bridge = new ManagedSessionSubagents({ core: coreUrl, adapters, fallbackCwd: () => workdir });
+
+  try {
+    const res = await bridge.list(['sess_codex_recent_0001', 'sess_codex_zst_0002', 'sess_codex_pruned_0003']);
+    assert.equal(res.complete, true);
+    assert.deepEqual(res.observedSessionIds.sort(), ['sess_codex_pruned_0003', 'sess_codex_recent_0001', 'sess_codex_zst_0002']);
+    assert.equal(res.bySession.sess_codex_recent_0001?.[0]?.role, 'Recent Worker');
+    assert.equal(res.bySession.sess_codex_zst_0002?.[0]?.role, 'Archived Zst Worker');
+    assert.deepEqual(res.bySession.sess_codex_pruned_0003, []);
+  } finally {
     clearCodexSubagentObserverCache();
     await closeServer(coreServer);
     rmSync(root, { recursive: true, force: true });

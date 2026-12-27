@@ -998,6 +998,62 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_automatic_opening_failure_rechecks_once_in_original_session(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.steward_monitor_pump import (
+        clear_steward_monitor_check_hints, pump_managed_session_monitors,
+    )
+    from loopx.chat import coordination
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+
+    store, runtime, *_ = steward
+    sid, _, _, service, _ = _source(steward, tmp_path, monkeypatch, provider)
+    agent = store.load_session(sid)["managed_agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(True)
+        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
+    monkeypatch.setattr(coordination, "prepare_turn_context", unavailable)
+    first, = pump_managed_session_monitors(runtime)
+    finish(runtime, first)
+    prior = store.load_turn(sid, first["turn_id"])
+    assert prior["error_code"] == "runtime_error" and prior["started_at"] and len(calls) == 1
+    request = prior["loopx_request"]
+    op = prior["client_turn_id"].removeprefix("managed.")
+    check = managed_retry.recovery_probe(service, request["actor"], choices=request["advancement_choices"])
+    monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
+    assert check(op, prior)
+    for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
+                   {"first_event_at": prior["started_at"]}, {"response": {}}, {"execution_dispatch": "committed"}):
+        assert not check(op, {**prior, **change})
+    events = store.recovery_events(sid, prior["turn_id"])
+    for damaged in (
+        [events[0], {**events[1], "sequence": 3, "event_id": "3"}],
+        [events[0], {**events[1], "step_outcomes": []}],
+        *([events[0], {"kind": kind}, events[-1]] for kind in ("turn.interrupt_requested", "agent.phase", "turn.started")),
+    ):
+        with monkeypatch.context() as corrupt:
+            corrupt.setattr(store, "recovery_events", lambda *a, **k: damaged)
+            assert not check(op, prior)
+    for journal in ("unknown", "zero_write"):
+        with monkeypatch.context() as uncertain:
+            uncertain.setattr(managed_retry, "_inspect_turn_native_journals", lambda *a, **k: journal)
+            assert not check(op, prior)
+    clear_steward_monitor_check_hints(runtime, sid)
+    second, = pump_managed_session_monitors(runtime)
+    finish(runtime, second)
+    retried = store.load_turn(sid, second["turn_id"])
+    assert retried["client_turn_id"] == prior["client_turn_id"] + ".admission-retry"
+    assert retried["loopx_request"] == {**request, "turn_instance_id": request["turn_instance_id"] + ".admission-retry"}
+    clear_steward_monitor_check_hints(runtime, sid)
+    assert not pump_managed_session_monitors(runtime)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.native_chat import managed_retry as retry
 

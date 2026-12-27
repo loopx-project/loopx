@@ -638,7 +638,7 @@ class ManagedSessionTurn:
                 steward_recovery_basis.update(steward_host.report_timeout_basis(request))
             elif request.get("work_kind") == "monitor":
                 steward_recovery_basis.update(steward_host.monitor_restart_basis(request))
-        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
+        admission: dict[str, Any] = {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
@@ -651,7 +651,11 @@ class ManagedSessionTurn:
             **({"report_frozen_contract_recovery": frozen_contract_recovery} if frozen_contract_recovery is not None else {}),
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
             **steward_recovery_basis,
-            "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
+        }
+        # Core checks active native Turns by identity, regardless of work queued behind them.
+        if turn is None or request.get("work_kind") != "native_turn":
+            admission["queued_turn_count"] = len(self.store.queued_turns(actor["session_id"]))
+        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", admission)
 
         if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
             renew_binding(self.store, session, checkout, renewal)

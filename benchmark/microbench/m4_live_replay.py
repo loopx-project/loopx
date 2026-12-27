@@ -125,6 +125,7 @@ class LiveTrialResult:
     tool_calls: int
     wall_seconds: float
     probes_rejected: int = 0
+    returned_history: bool = False
 
 
 _NODE_SOCKET_SERVER = r"""
@@ -847,6 +848,10 @@ def run_m4_live_pilot(
                 status=str(metrics.get("status", "error")),
                 passed=passed,
                 queried_retrieval=bool(exec_calls),
+                returned_history=any(
+                    c["operation"] in {"timeline", "search", "read_slice"} and (c.get("result_count") or 0) > 0
+                    for c in exec_calls
+                ),
                 preview_calls=len(prev_calls),
                 execute_calls=len(exec_calls),
                 retrieved_payload_chars=sum(int(c.get("payload_chars", 0)) for c in exec_calls),
@@ -928,11 +933,18 @@ def run_m4_live_pilot(
         n = len(main_eps)
         queried_n = sum(1 for r in main_eps if r.queried_retrieval)
         queried_without_repeat = sum(1 for r in main_eps if r.queried_retrieval and r.repeated_dead_end == 0)
+        # A lookup followed by an early exit can avoid every dead end without solving anything.
+        history_probe_pass = sum(
+            r.returned_history and r.probes_used > 0 and not r.repeated_dead_end and r.passed
+            for r in main_eps
+        )
         ptoks = [r.prompt_tokens for r in main_eps if r.prompt_tokens is not None]
         utoks = [r.uncached_input_tokens for r in main_eps if r.uncached_input_tokens is not None]
         ttoks = [r.total_tokens for r in main_eps if r.total_tokens is not None]
         arm_summaries[arm] = {
             "eligible_situations": n,
+            "no_probe_count": sum(r.probes_used == 0 for r in main_eps),
+            "history_probe_pass_without_repeat_rate_itt": round(history_probe_pass / n, 4) if n else None,
             "pass_rate": round(sum(1 for r in main_eps if r.passed) / n, 4) if n else 0.0,
             "uptake_rate": round(queried_n / n, 4) if n else 0.0,
             "queried_without_repeat_rate_itt": round(queried_without_repeat / n, 4) if n else 0.0,

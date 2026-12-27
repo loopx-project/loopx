@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -140,11 +142,10 @@ def test_bound_attention_cli_keeps_peer_results_on_their_own_cursor(tmp_path, mo
     from loopx.control_plane.collaboration.peers import return_result
     from loopx.control_plane.turn_driver.codex_context import codex_context_hook
     from loopx.thread_agent_binding import bind_thread_agent_in_registry
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
     from tests.control_plane.codex_checkpoint_fixture import selected_context_values
     from tests.control_plane.test_quota_settlement_cli import AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _write_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, root, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_bytes())
     goal, = config["goals"]

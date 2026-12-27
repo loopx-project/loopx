@@ -1945,6 +1945,7 @@ function AgentConversations({
         canReply={Boolean(canReply && canSendManagedInstruction(currentRoute ?? selected))}
         writable={Boolean(canManage && !goalStopped)}
         activeTurn={Boolean(activeTurn)}
+        queuedCount={queue.count}
         onOpenTasks={onOpenGoalTasks}
         onAutoSupervise={handleAutoSuperviseInstruction}
         onChanged={onGoalChanged}
