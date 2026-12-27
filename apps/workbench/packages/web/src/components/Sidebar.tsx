@@ -646,7 +646,7 @@ export function Sidebar({
   const goalsById = new Map(coreDirectory?.goals.map(goal => [goal.goalId, goal]));
   const canContinue = (goalId: string) => {
     const goal = goalsById.get(goalId);
-    return !goal || !isGoalPaused(goal);
+    return goal ? !isGoalPaused(goal) : !coreDirectory?.pending;
   };
   // A local thread can outlive its receiver. Check the same binding as the
   // reader, then match the member and lifetime from the verified directory.

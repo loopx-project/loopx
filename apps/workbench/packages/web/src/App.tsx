@@ -4708,7 +4708,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             active: onGoals || Boolean(readerGoalId),
             goals: loopxStatus?.goals ?? [],
             needsCount: loopxNeedsYou.size,
-            pending: loopxRead.loading && !loopxStatus,
+            pending: directoryPending,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
             retry: loopxRead.reload,
             selectedGoalId: readerGoalId, originals, managedSessions,
