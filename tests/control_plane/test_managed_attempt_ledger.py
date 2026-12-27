@@ -809,6 +809,12 @@ def test_phase5_goal_frontier_held_bypass_obligation_and_anti_spin_ack() -> None
     ob_no_user = _eval(user_summary={"open_count": 0, "gate_open_items": []})
     assert ob_no_user is None or not any(t["kind"] == "held_frontier_bypass" for t in ob_no_user.get("triggers") or ())
 
+    # A ready deferred alternative can prompt planning, never direct execution.
+    agent_summary["current_agent_deferred_resume_count"] = 1
+    ready = _eval(user_summary={"open_count": 0, "gate_open_items": []})
+    assert ready and any(t["kind"] == "held_frontier_bypass" for t in ready["triggers"])
+    assert _eval(user_summary={"open_count": 0, "gate_open_items": []}, bypass=None) == ob_no_user
+
 
 def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersedes_stops(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -866,11 +872,9 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
             lambda *_a, **_kw: False,
         )
 
-        def fake_resolve(_store, _actor, _row, *, on_wait=None, on_user_action_stop=None, **_kw):
-            if stop_kind == "user_action_required" and on_user_action_stop:
-                on_user_action_stop()
+        def fake_resolve(_store, _actor, _row, *, on_wait=None, **_kw):
             if on_wait:
-                on_wait(False, None)
+                on_wait(False, {"review_if_idle": True} if stop_kind == "user_action_required" else None)
             return None
 
         monkeypatch.setattr(continuation, "_resolve_managed_advancement_operation_id", fake_resolve)
@@ -1006,7 +1010,8 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     monkeypatch.setattr(
         continuation,
         "resolve_validated_progress_continuation_step",
-        lambda **kw: kw["on_stop"](SimpleNamespace(status="stopped", result_kind="user_action_required")),
+        lambda **kw: kw["on_stop"](SimpleNamespace(status="stopped", result_kind="user_action_required"),
+                                   {"review_if_idle": True}),
     )
     fake_index = SimpleNamespace(
         attempt_count=1,
@@ -1024,7 +1029,7 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     assert continuation._next_advancement(
         store, actor, base=base, todo_ids={"todo_coarse"},
         controller=SimpleNamespace(), decision_for=lambda *_a: wake,
-        on_user_action_stop=lambda: ua_stops.append(True),
+        on_wait=lambda _, window: ua_stops.append(window["review_if_idle"]),
         wake_decision=wake, index=fake_index, owner_wake=False,
     ) is None
     assert ua_stops == [True]

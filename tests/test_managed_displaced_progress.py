@@ -969,3 +969,35 @@ def test_managed_result_requests_evidence_once_and_derives_redundant_fields():
         journal = {"status": "stopped", "result_kind": "wait", "receipt": receipt, "host_result": host}
         assert stopped_result_reason(journal, receipt) == reason
         assert stopped_result_reason(journal, {"turn_key": "other"}) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_repeated_wait_offers_replan_for_due_peer_task(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from test_native_steward_turn_host import finish, managed_fixture
+
+    service, row, _, task, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate={
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Waiting for a receipt.", "next_action": "Check for the receipt.",
+    })
+    _, runtime, *_ = steward
+    sid, agent = row["session_id"], row["managed_agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    for _ in range(2):
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+        assert turn["loopx_request"]["todo_id"] == task
+        assert turn["response"]["native_loopx"]["result_kind"] == "wait"
+        monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 65_000_000_000))
+
+    sibling = _add_sibling(runtime, actor, priority="P1")
+    cli(runtime, "todo", "update", "--goal-id", actor["goal_id"], "--todo-id", sibling, "--agent-id", agent,
+        "--status", "deferred", "--resume-when", "resume_at:2025-01-01T00:00:00Z",
+        "--reason", "Check after delivery.", "--execute")
+    offered = continuation.advance_idle_session(service, actor)
+    assert offered and offered["loopx_request"]["held_frontier_bypass"]
+    assert not offered["loopx_request"].get("todo_id")
+    assert any(t["todo_id"] == sibling and t["status"] == "deferred"
+               for t in continuation.native_agent_todos(runtime, actor))
