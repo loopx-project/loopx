@@ -511,45 +511,117 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
   const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.solution.title');
   const items = records<GoalSurfaceSolution>(resolve(component.items));
   const selectedId = text(resolve(component.selectedId));
-  return <section className="gs-card">
-    <div className="gs-card-head"><h3 className="gs-title">{title}</h3><span className="gs-count">{t('a2ui.solution.count', items.length)}</span></div>
-    {items.length ? <div className="gs-solutions">{items.map((item, index) => {
-      const id = text(item.id);
-      const risk = oneOf(item.risk, ['low', 'medium', 'high'] as const);
-      const selected = id !== null && id === selectedId;
-      const tradeoffs = strings(item.tradeoffs);
-      const previewUrl = safeSurfaceUrl(item.visualPreviewPath);
-      return <article className="gs-solution" key={id ?? index} data-selected={selected || undefined} data-trial={id === ctx.trialId || undefined}>
-        <div className="gs-row-head">
-          <p className="gs-row-title">{item.title}</p>
-          {item.recommended && <Chip tone="positive">{t('a2ui.solution.recommended')}</Chip>}
-          {selected && <Chip icon={<IconCheck size={12} />}>{t('a2ui.solution.selected')}</Chip>}
-          {risk && <Chip tone={RISK_TONE[risk]}>{t(`a2ui.solution.risk.${risk}`)}</Chip>}
-        </div>
-        {item.summary && <p className="gs-row-detail">{item.summary}</p>}
-        {item.scope && <p className="gs-meta">{item.scope}</p>}
+  const entries = items.map((item, index) => {
+    const id = text(item.id);
+    return { item, index, id, key: id ?? `idx:${index}` };
+  });
+  const defaultKey =
+    (selectedId !== null && entries.find(entry => entry.id === selectedId)?.key) ||
+    entries.find(entry => entry.item.recommended)?.key ||
+    entries[0]?.key ||
+    null;
+
+  const [focusedKey, setFocusedKey] = useState<string | null>(defaultKey);
+  const prevSelectedId = useRef<string | null>(selectedId);
+  useEffect(() => {
+    if (prevSelectedId.current !== selectedId) {
+      prevSelectedId.current = selectedId;
+      if (selectedId !== null) setFocusedKey(selectedId);
+    }
+  }, [selectedId]);
+
+  const focused = entries.find(entry => entry.key === focusedKey) ?? entries.find(entry => entry.key === defaultKey) ?? null;
+  const alternatives = focused ? entries.filter(entry => entry.key !== focused.key) : [];
+
+  const renderFocused = (entry: (typeof entries)[number]) => {
+    const { item, id } = entry;
+    const risk = oneOf(item.risk, ['low', 'medium', 'high'] as const);
+    const selected = id !== null && id === selectedId;
+    const tradeoffs = strings(item.tradeoffs);
+    const previewUrl = safeSurfaceUrl(item.visualPreviewPath);
+    const scope = text(item.scope);
+    return <article
+      className="gs-solution gs-solution-focus"
+      data-testid="gs-solution-focus"
+      data-solution-id={id ?? undefined}
+      data-selected={selected || undefined}
+      data-trial={id === ctx.trialId || undefined}
+    >
+      <div className="gs-row-head">
+        <p className="gs-row-title">{item.title}</p>
+        {item.recommended && <Chip tone="positive">{t('a2ui.solution.recommended')}</Chip>}
+        {selected && <Chip icon={<IconCheck size={12} />}>{t('a2ui.solution.selected')}</Chip>}
+        {risk && <Chip tone={RISK_TONE[risk]}>{t(`a2ui.solution.risk.${risk}`)}</Chip>}
+      </div>
+      {item.summary && <p className="gs-row-detail">{item.summary}</p>}
+      {(scope || (previewUrl && !previewUrl.startsWith('/'))) && <div className="gs-solution-meta-strip">
+        {scope && <span className="gs-solution-scope">
+          <span className="gs-label">{t('a2ui.solution.scopeLabel')}</span>
+          <span className="gs-solution-scope-val">{scope}</span>
+        </span>}
         {previewUrl && !previewUrl.startsWith('/') && (
           <a className="gs-link" href={previewUrl} target="_blank" rel="noopener noreferrer">{t('a2ui.solution.preview')}<IconExternal size={12} /></a>
         )}
-        {tradeoffs.length > 0 && <>
-          <p className="gs-label">{t('a2ui.solution.tradeoffs')}</p>
-          <ul className="gs-tradeoffs">{tradeoffs.map((tradeoff, at) => <li key={at}>{tradeoff}</li>)}</ul>
-        </>}
-        <div className="gs-solution-foot">
-          <DiscussItem next={item.title} />
-          {ctx.writable && id !== null && <div className="gs-actions-row">
-            {/* One step at a time: a proposal is chosen first, and the build then starts from the chosen one. */}
-            {selected
-              ? <button type="button" className="primary" disabled={ctx.busy} data-action="start_build" onClick={() => ctx.run('start_build', { solutionId: id })}>
-                {t('a2ui.solution.startBuild')}
-              </button>
-              : <button type="button" className="ghost" disabled={ctx.busy} data-action="select_solution" onClick={() => ctx.run('select_solution', { solutionId: id })}>
-                {t('a2ui.solution.choose')}
-              </button>}
-          </div>}
+      </div>}
+      {tradeoffs.length > 0 && <>
+        <p className="gs-label">{t('a2ui.solution.tradeoffs')}</p>
+        <ul className="gs-tradeoffs">{tradeoffs.map((tradeoff, at) => <li key={at}>{tradeoff}</li>)}</ul>
+      </>}
+      <div className="gs-solution-foot">
+        {ctx.writable && id !== null && <div className="gs-actions-row">
+          {/* One step at a time: a proposal is chosen first, and the build then starts from the chosen one. */}
+          {selected
+            ? <button type="button" className="primary" disabled={ctx.busy} data-action="start_build" onClick={() => ctx.run('start_build', { solutionId: id })}>
+              {t('a2ui.solution.startBuild')}
+            </button>
+            : <button type="button" className="primary" disabled={ctx.busy} data-action="select_solution" onClick={() => ctx.run('select_solution', { solutionId: id })}>
+              {t('a2ui.solution.choose')}
+            </button>}
+          <button type="button" className="ghost" disabled={ctx.busy} data-action="dismiss_cycle" onClick={() => ctx.run('dismiss_cycle')}>
+            {t('a2ui.solution.dismiss')}
+          </button>
+        </div>}
+        <DiscussItem next={item.title} />
+      </div>
+    </article>;
+  };
+
+  return <section className="gs-card" data-testid="gs-solutions-option-a">
+    <div className="gs-card-head"><h3 className="gs-title">{title}</h3><span className="gs-count">{t('a2ui.solution.count', items.length)}</span></div>
+    {focused ? <div className="gs-solutions-progressive">
+      {renderFocused(focused)}
+      {alternatives.length > 0 && <div className="gs-solution-alts">
+        <p className="gs-label">{t('a2ui.solution.alternatives', alternatives.length)}</p>
+        <div className="gs-solution-alt-list">
+          {alternatives.map(entry => {
+            const { item, id, key } = entry;
+            const risk = oneOf(item.risk, ['low', 'medium', 'high'] as const);
+            const selected = id !== null && id === selectedId;
+            const scope = text(item.scope);
+            return <button
+              key={key}
+              type="button"
+              className="gs-solution-alt"
+              data-testid="gs-solution-alt"
+              data-solution-id={id ?? undefined}
+              aria-expanded={false}
+              onClick={() => setFocusedKey(key)}
+            >
+              <span className="gs-solution-alt-main">
+                <span className="gs-solution-alt-title">{item.title}</span>
+                {scope && <span className="gs-solution-alt-scope">{scope}</span>}
+              </span>
+              <span className="gs-solution-alt-meta">
+                {item.recommended && <Chip tone="positive">{t('a2ui.solution.recommended')}</Chip>}
+                {selected && <Chip icon={<IconCheck size={12} />}>{t('a2ui.solution.selected')}</Chip>}
+                {risk && <Chip tone={RISK_TONE[risk]}>{t(`a2ui.solution.risk.${risk}`)}</Chip>}
+                <span className="gs-solution-alt-switch">{t('a2ui.solution.compare')}<IconChevron size={13} /></span>
+              </span>
+            </button>;
+          })}
         </div>
-      </article>;
-    })}</div> : <Empty>{t('a2ui.solution.empty')}</Empty>}
+      </div>}
+    </div> : <Empty>{t('a2ui.solution.empty')}</Empty>}
   </section>;
 }
 

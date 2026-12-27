@@ -12,7 +12,7 @@ import {
   bind, catalogDescription, catalogRoleLabel, describeSurfaceAction, describeSurfaceIssue, historyTailState, localizeSynthesizedText, measuredSamples, metricReadingState,
   nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceChangedEvent, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
   resolveJsonPointer, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel, writeGoalSurfaceMode,
-  type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDocument,
+  type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type AllowedSurfaceActionId, type GoalSurfaceDocument,
   type GoalSurfaceChangedEvent, type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
 } from '../src/a2ui/goal-surface';
 import {
@@ -2339,4 +2339,72 @@ test('DiffPreview distinguishes attached PR without diff from missing PR and loc
     }),
   }));
   assert.ok(says(withLines.root).includes(t('a2ui.pr.stats', 2, 18, 4)), 'localizes file/line stats');
+});
+
+test('SolutionCompare Option A expands recommended/chosen option first, collapses alternatives, and supports in-place switch and dismiss', async testCtx => {
+  testCtx.after(unmountAll);
+  const surface = spec([
+    { id: 'sols', type: 'SolutionCompare', title: 'Solution options', items: bind('/solutions'), selectedId: bind('/selectedSolutionId') },
+  ], 'sols');
+  const solutions = [
+    { id: 's1', title: 'Broad rewrite', summary: 'Rewrite entire renderer', risk: 'high' as const, scope: '14 files', tradeoffs: ['High churn'] },
+    { id: 's2', title: 'Focused disclosure', summary: 'Expand recommended proposal first', risk: 'low' as const, scope: '2 files', recommended: true, tradeoffs: ['One focused card at a time'], visualPreviewPath: 'https://example.com/option-a' },
+    { id: 's3', title: 'Side-by-side matrix', summary: 'Compare all columns simultaneously', risk: 'medium' as const, scope: '4 files', tradeoffs: ['Wider table on narrow screens'] },
+  ];
+  const dispatched: Array<{ actionId: string; payload?: Record<string, unknown> }> = [];
+  const run = (actionId: AllowedSurfaceActionId, payload?: Record<string, unknown>) => { dispatched.push({ actionId, payload }); };
+
+  const tree = await render(canvas({
+    surface,
+    ctx: { ...context({ goal: { id: 'g', title: 'T' }, solutions, selectedSolutionId: null }), writable: true, run },
+  }));
+
+  // Default focus picks the recommended item (s2), leaving s1 and s3 collapsed as hairline alternative rows.
+  const focused = tree.root.findByProps({ 'data-testid': 'gs-solution-focus' });
+  assert.equal(focused.props['data-solution-id'], 's2');
+  assert.ok(says(focused).includes('Focused disclosure'));
+  assert.ok(says(focused).includes('2 files'));
+  assert.ok(says(focused).includes('One focused card at a time'));
+
+  const alts = tree.root.findAllByProps({ 'data-testid': 'gs-solution-alt' });
+  assert.equal(alts.length, 2);
+  assert.deepEqual(alts.map(node => node.props['data-solution-id']), ['s1', 's3']);
+
+  // Clicking an alternative swaps it into focus in place without opening a modal.
+  await act(async () => alts[1]!.props.onClick());
+  const focusedAfterSwitch = tree.root.findByProps({ 'data-testid': 'gs-solution-focus' });
+  assert.equal(focusedAfterSwitch.props['data-solution-id'], 's3');
+  assert.ok(says(focusedAfterSwitch).includes('Side-by-side matrix'));
+  const altsAfterSwitch = tree.root.findAllByProps({ 'data-testid': 'gs-solution-alt' });
+  assert.deepEqual(altsAfterSwitch.map(node => node.props['data-solution-id']), ['s1', 's2']);
+
+  // Primary choose & dismiss buttons dispatch canonical actions for the focused proposal.
+  await act(async () => focusedAfterSwitch.findByProps({ 'data-action': 'select_solution' }).props.onClick());
+  await act(async () => focusedAfterSwitch.findByProps({ 'data-action': 'dismiss_cycle' }).props.onClick());
+  assert.deepEqual(dispatched, [
+    { actionId: 'select_solution', payload: { solutionId: 's3' } },
+    { actionId: 'dismiss_cycle', payload: undefined },
+  ]);
+
+  // Once selectedId updates from readback, focus snaps to the chosen option and exposes start_build.
+  await act(async () => {
+    tree.update(canvas({
+      surface,
+      ctx: { ...context({ goal: { id: 'g', title: 'T' }, solutions, selectedSolutionId: 's1' }), writable: true, run },
+    }));
+  });
+  const chosen = tree.root.findByProps({ 'data-testid': 'gs-solution-focus' });
+  assert.equal(chosen.props['data-solution-id'], 's1');
+  assert.equal(chosen.props['data-selected'], true);
+  await act(async () => chosen.findByProps({ 'data-action': 'start_build' }).props.onClick());
+  assert.deepEqual(dispatched.at(-1), { actionId: 'start_build', payload: { solutionId: 's1' } });
+  await unmountAll();
+
+  // Single proposal omits the alternatives section completely.
+  const single = await render(canvas({
+    surface,
+    ctx: context({ goal: { id: 'g', title: 'T' }, solutions: [solutions[1]!], selectedSolutionId: null }),
+  }));
+  assert.equal(single.root.findAllByProps({ 'data-testid': 'gs-solution-focus' }).length, 1);
+  assert.equal(single.root.findAllByProps({ 'data-testid': 'gs-solution-alt' }).length, 0);
 });
