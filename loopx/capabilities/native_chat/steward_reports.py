@@ -972,7 +972,10 @@ class ManagedSessionReports(_StewardReportsBase):
         session = self.controller.store.load_session(session_id)
         if not session or not session.get("managed_agent_id"):
             raise ValueError("select the original registered Agent Session")
-        request = as_mapping(ManagedSessionTurn(self.controller)._request(session_id, str(session["managed_agent_id"]), "report-identity"))
+        # Build the actor from the same Session that the identity check validates.
+        request = as_mapping(ManagedSessionTurn(self.controller)._request(
+            session_id, str(session["managed_agent_id"]), "report-identity", session=session,
+        ))
         actor = as_dict(request["actor"])
         managed_session_identity(
             self.controller, goal_id=str(actor["goal_id"]), agent_id=str(actor["agent_id"]),

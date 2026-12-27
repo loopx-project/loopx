@@ -220,6 +220,24 @@ def test_local_agent_calendar_report_uses_original_worker_and_verified_core_retu
     session, reports, _, task_id = configured_local_report(steward, tmp_path, monkeypatch, provider)
     store, runtime, bot, _, _, capture, _ = steward
     sid = session["session_id"]
+    # One selection must never pair the original Session with an actor from
+    # a replacement Goal. The next selection must observe the change.
+    load = store.load_session
+    original = load(sid)
+    replacement = {**original, "goal_instance_id": "ginst_" + "a" * 32}
+    versions = iter([original])
+
+    def changing_session(session_id):
+        return next(versions, replacement) if session_id == sid else load(session_id)
+
+    with monkeypatch.context() as change:
+        change.setattr(store, "load_session", changing_session)
+        selected = reports.selected(sid)
+        assert selected["session"] == original
+        assert selected["actor"]["goal_instance_id"] == original.get("goal_instance_id")
+        with pytest.raises(ValueError, match="Session identity"):
+            reports.selected(sid)
+
     recorded_reference = "https://example.org/review/42"
     cli(runtime, "todo", "update", "--goal-id", session["goal_id"], "--todo-id", task_id,
         "--agent-id", session["managed_agent_id"], "--evidence", recorded_reference)
