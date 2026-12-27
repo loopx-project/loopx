@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { EffectRuntimeLockTimeoutError } from "../effect_runtime_errors.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { appendEventsBatch } from "./chat_event_store.ts";
@@ -37,6 +38,9 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
     throwChatValueError("invalid Turn progress checkpoint");
   }
   const target = { runtime_root, session_id, held_locks };
+  // Optional progress must never queue behind a live owner. A busy lock
+  // defers the snapshot, while the caller still flushes the event journal.
+  const timeoutMs = params.force ? undefined : 0;
   try {
     const { turn } = await updateTurn({
       ...target, turn_id, expected_statuses: ["starting", "running"],
@@ -44,11 +48,12 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
         last_activity_at, delta_count, ...(first_event_at ? { first_event_at } : {}),
         ...(starting ? { status: "running", upstream_turn_id: progress.upstream_turn_id } : {}),
       },
-    });
-    if (turn) await updateSession({ ...target, changes: { last_activity_at } });
+    }, timeoutMs);
+    if (turn) await updateSession({ ...target, changes: { last_activity_at } }, timeoutMs);
     return { deferred: false };
   } catch (error) {
-    if (params.force || nodeErrCode(error) !== "ENOSPC") throw error;
+    const canDefer = error instanceof EffectRuntimeLockTimeoutError || nodeErrCode(error) === "ENOSPC";
+    if (params.force || !canDefer) throw error;
     return { deferred: true };
   }
 }
@@ -59,7 +64,7 @@ export async function checkpointTurnProgress(params: JsonObject): Promise<JsonOb
  * Shares the durable checkpoint with ``loopx/chat/runtime.py:_TurnEventBuffer``:
  * - Serializes flushes per ``(sessionId, turnId)`` and preserves unsent rows on error.
  * - Binds the upstream Turn at start and checkpoints activity through close.
- * - On ``ENOSPC`` during non-forced checkpoints, flushes the primary event journal
+ * - On contention or ``ENOSPC`` during non-forced checkpoints, flushes the primary event journal
  *   and keeps ``metadataDirty`` set rather than abandoning a live turn.
  */
 export class TurnEventBuffer {

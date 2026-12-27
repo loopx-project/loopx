@@ -47,6 +47,7 @@ import {
   throwChatValueError,
   turnPath,
   utcNowIso,
+  STREAM_WRITE_LOCK_MS,
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
@@ -968,7 +969,7 @@ export async function reserveLoopxOutcomeRequest(params: JsonObject): Promise<Js
   });
 }
 
-export async function updateSession(params: JsonObject): Promise<JsonObject> {
+export async function updateSession(params: JsonObject, timeoutMs = STREAM_WRITE_LOCK_MS): Promise<JsonObject> {
   const paths = chatStorePaths(String(params.runtime_root));
   const sessionId = String(params.session_id);
   const sPath = sessionPath(paths, sessionId);
@@ -1347,7 +1348,7 @@ export async function updateSession(params: JsonObject): Promise<JsonObject> {
       ...out,
       source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
     };
-  }, { heldLocks });
+  }, { heldLocks, timeoutMs });
 }
 
 export async function bindManagedWorktree(params: JsonObject): Promise<JsonObject> {
