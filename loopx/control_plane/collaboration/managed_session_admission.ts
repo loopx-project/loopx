@@ -927,21 +927,15 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   if (page !== undefined && (typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page))) {
     throw new EffectRuntimeRequestError("inbox review requires the original page");
   }
-  if (request.idle_delegation !== undefined) {
-    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+  const delegation = request.idle_delegation !== undefined;
+  if (delegation || request.held_frontier_bypass !== undefined) {
+    const proof = requireJsonObject(delegation ? request.idle_delegation : request.held_frontier_bypass, "held review");
     if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
-      Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
+      Object.keys(proof).length !== (delegation ? 2 : 1) || typeof proof.held_advancement_digest !== "string" ||
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
-      !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
-      throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
-    }
-  }
-  if (request.held_frontier_bypass !== undefined) {
-    const proof = requireJsonObject(request.held_frontier_bypass, "held frontier bypass review");
-    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
-      Object.keys(proof).length !== 1 || typeof proof.held_advancement_digest !== "string" ||
-      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest)) {
-      throw new EffectRuntimeRequestError("held frontier bypass requires the original held advancement digest");
+      (delegation && !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision))) {
+      throw new EffectRuntimeRequestError(delegation ? "idle review requires the original automatic delegation revision"
+        : "held frontier bypass requires the original held advancement digest");
     }
   }
   if (request.registered_watch !== undefined) {

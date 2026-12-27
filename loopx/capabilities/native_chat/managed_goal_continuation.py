@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -140,40 +139,28 @@ def _should_run_guard(
 
 def _submit_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], operation: str, observed: object,
-    *, evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
+    *, review: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     turn, created = service.submit(
         actor["session_id"], agent_id=actor["agent_id"], operation_id=operation, _automatic=True,
         _observed_activity_at=observed if isinstance(observed, str) else None,
-        **({"_idle_delegation": evidence} if evidence else {}),
-        **({"_held_frontier_bypass": bypass} if bypass else {}),
+        **({"_held_review": review} if review else {}),
     )
     return turn if created else None
 
 
 def _submit_idle_replan(
-    service: ManagedSessionTurn, actor: dict[str, Any], *, evidence: dict[str, str] | None = None,
-    bypass_digest: str | None = None, observed: str | None = None,
-    intake: dict[str, str] | None = None,
+    service: ManagedSessionTurn, actor: dict[str, Any], *, review: dict[str, str] | None = None,
+    observed: str | None = None, intake: dict[str, str] | None = None,
     cancelled: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any] | None:
-    from ...control_plane.quota.live_decision_turn_reads import (
-        held_frontier_bypass_review,
-        idle_delegation_review,
-    )
+    from ...control_plane.quota.live_decision_turn_reads import held_review_scope
     from .steward_managed_mode import managed_session_host_for_session
 
     path = actor.get("workspace_path")
     goal, agent, session = actor["goal_id"], actor["agent_id"], actor["session_id"]
-    if evidence or bypass_digest:
-        root = native_goal_source(service.controller, goal)[1]
-        review_scope = (
-            idle_delegation_review(root, goal, agent, evidence) if evidence
-            else held_frontier_bypass_review(root, goal, agent, bypass_digest or "", intake)
-        )
-    else:
-        review_scope = nullcontext()
-    with review_scope:
+    root = native_goal_source(service.controller, goal)[1] if review else None
+    with held_review_scope(root, actor, review, intake):
         guard = _should_run_guard(
             service.controller, goal_id=goal, agent_id=agent, allowed_reply_routes=(),
             defer_material_review_preemption=False, workspace=Path(path) if path else None,
@@ -183,25 +170,18 @@ def _submit_idle_replan(
     if (cadence.get("eligibility") or {}).get("eligible_now") is False or guard.get("should_run") is not True:
         return None
     action = guard.get("effective_action")
-    if (evidence or bypass_digest) and action == "autonomous_replan_required":
+    bypass = review and "frontier_revision" not in review
+    if review and action == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value:
         obligation = _replan_obligation(guard)
         triggers = (guard.get("autonomous_replan_obligation") or {}).get("triggers") or ()
-        expected_kind = "unlinked_incoming_delegation" if evidence else "held_frontier_bypass"
-        expected_rev = evidence["frontier_revision"] if evidence else bypass_digest
-        if obligation and any(t.get("kind") == expected_kind and t.get("frontier_revision") == expected_rev for t in triggers):
-            bypass = {"held_advancement_digest": bypass_digest} if bypass_digest else None
-            operation = _pending_replan(service, actor, guard, obligation, evidence=evidence, bypass=bypass)
-            return _submit_replan(service, actor, operation, observed, evidence=evidence, bypass=bypass) if operation else None
-    if bypass_digest and action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
-        if cancelled():
-            return None
-        state = _reopen_ready_deferred_successor(service, actor, guard, _inbox_binding_drift_facts(guard))
-        if state != "reopened" or cancelled():
-            return None
-        # A lifecycle update grants no Turn. Re-enter normal admission once,
-        # outside the held-frontier scope and without waiting for another poll.
-        return advance_idle_session(service, actor, cancelled=cancelled, _after_reopen=True)
-    if bypass_digest or action != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value:
+        kind = "held_frontier_bypass" if bypass else "unlinked_incoming_delegation"
+        revision = review.get("frontier_revision", review["held_advancement_digest"])
+        if obligation and any(t.get("kind") == kind and t.get("frontier_revision") == revision for t in triggers):
+            operation = _pending_replan(service, actor, guard, obligation, review=review)
+            return _submit_replan(service, actor, operation, observed, review=review) if operation else None
+    if bypass and action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
+        return _resume_ready_successor(service, actor, guard, cancelled)
+    if bypass or action != EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value:
         return None
     from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
@@ -248,18 +228,11 @@ def verify_idle_review(
     from ...control_plane.quota.live_decision_turn_reads import unsupplied_delegation_revision
 
     agent = actor["agent_id"]
-    fresh = read_delegation_turn_context(root, registry, actor["goal_id"], agent)
-    if (unsupplied_delegation_revision(fresh, agent) != evidence["frontier_revision"]
-            or advancement_snapshot_digest(native_agent_todos(controller, actor), agent)
-            != evidence["held_advancement_digest"]):
-        raise ValueError("the incoming delegation or ordinary task set changed before launch")
-
-
-def verify_held_frontier_bypass(
-    controller: Any, actor: Mapping[str, Any], bypass: Mapping[str, str],
-) -> None:
-    """Reobserve the held Todo frontier immediately before dispatching a Bypass Replan."""
-    if advancement_snapshot_digest(native_agent_todos(controller, actor), actor["agent_id"]) != bypass["held_advancement_digest"]:
+    if "frontier_revision" in evidence:
+        fresh = read_delegation_turn_context(root, registry, actor["goal_id"], agent)
+        if unsupplied_delegation_revision(fresh, agent) != evidence["frontier_revision"]:
+            raise ValueError("the incoming delegation or ordinary task set changed before launch")
+    if advancement_snapshot_digest(native_agent_todos(controller, actor), agent) != evidence["held_advancement_digest"]:
         raise ValueError("the held frontier changed before bypass replan launch")
 
 
@@ -406,64 +379,51 @@ def _known_continuation_action(action: object) -> str | None:
     return None
 
 
-def _reopen_ready_deferred_successor(
-    service: ManagedSessionTurn,
-    actor: dict[str, Any],
-    guard: Mapping[str, Any],
-    drift_facts: Mapping[str, Any],
-) -> str:
-    candidate = ready_deferred_successor_reopen_candidate(guard, agent_id=actor["agent_id"])
-    if candidate is None:
-        record_check(
-            service.controller,
-            actor["session_id"],
-            "blocked",
-            action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
-            **drift_facts,
-        )
-        return "blocked"
-    try:
-        reopened = native_command(
-            service.controller,
-            [
-                "todo", "update",
-                "--goal-id", actor["goal_id"],
-                "--todo-id", candidate["todo_id"],
-                "--agent-id", actor["agent_id"],
-                "--status", "open",
-                "--clear-resume-when",
-                "--reason", candidate["reason"],
-                "--update-expected-provider-revision", candidate["expected_provider_revision"],
-            ],
-        )
-    except NativeStewardCommandError as exc:
-        payload = exc.payload if isinstance(exc.payload, Mapping) else {}
-        code = str(payload.get("code") or payload.get("error_code") or "").strip()
-        if code in {"provider_revision_mismatch", "authority_source_changed"}:
-            return "stale"
-        reopened = None
-    except (OSError, ValueError, RuntimeError):
-        reopened = None
-    if not isinstance(reopened, Mapping) or reopened.get("ok") is not True:
-        record_check(
-            service.controller,
-            actor["session_id"],
-            "blocked",
-            action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
-            **drift_facts,
-        )
-        return "blocked"
-    return "reopened"
+def _resume_ready_successor(
+    service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any],
+    cancelled: Callable[[], bool], *, already_reopened: bool = False,
+) -> dict[str, Any] | None:
+    if cancelled():
+        return None
+    candidate = None if already_reopened else ready_deferred_successor_reopen_candidate(guard, agent_id=actor["agent_id"])
+    if candidate:
+        try:
+            reopened = native_command(
+                service.controller,
+                [
+                    "todo", "update",
+                    "--goal-id", actor["goal_id"],
+                    "--todo-id", candidate["todo_id"],
+                    "--agent-id", actor["agent_id"],
+                    "--status", "open",
+                    "--clear-resume-when",
+                    "--reason", candidate["reason"],
+                    "--update-expected-provider-revision", candidate["expected_provider_revision"],
+                ],
+            )
+            recheck = isinstance(reopened, Mapping) and reopened.get("ok") is True
+        except NativeStewardCommandError as exc:
+            payload = exc.payload if isinstance(exc.payload, Mapping) else {}
+            code = str(payload.get("code") or payload.get("error_code") or "").strip()
+            recheck = code in {"provider_revision_mismatch", "authority_source_changed"}
+        except (OSError, ValueError, RuntimeError):
+            recheck = False
+        # Neither a write nor a conflict grants a Turn. Re-enter normal admission once.
+        if recheck:
+            return None if cancelled() else advance_idle_session(service, actor, cancelled=cancelled, _after_reopen=True)
+    record_check(service.controller, actor["session_id"], "blocked",
+                 action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value, **_inbox_binding_drift_facts(guard))
+    return None
 
 
 @slow_startup("replan_history")
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
-    *, evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
+    *, review: dict[str, str] | None = None,
 ) -> str | None:
     """A later wake needs a qualified wait or a rejected replan with a changed basis."""
     candidate, due = next_replan_attempt(
-        service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000, evidence=evidence, bypass=bypass,
+        service, actor, guard, obligation, now_ms=time.time_ns() // 1_000_000, review=review,
     )
     if candidate:
         return candidate
@@ -1010,23 +970,9 @@ def advance_idle_session(
                 return delivered
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
-    drift_facts = _inbox_binding_drift_facts(guard)
-    operation: str | None = None
     if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
-        if _reopen_ready_deferred_successor(service, actor, guard, drift_facts) == "blocked":
-            return None
-        previous_actor = actor
-        actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
-        if actor != previous_actor:
-            session_row = service.store.load_session(session) or {}
-        cadence = guard.get("automation_cadence_readback") or {}
-        if (cadence.get("eligibility") or {}).get("eligible_now") is False or guard.get("should_run") is not True:
-            return None
-        action = guard.get("effective_action")
-        drift_facts = _inbox_binding_drift_facts(guard)
-        if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
-            record_check(service.controller, session, "blocked", action=action, **drift_facts)
-            return None
+        return _resume_ready_successor(service, actor, guard, cancelled, already_reopened=_after_reopen)
+    drift_facts = _inbox_binding_drift_facts(guard)
     if action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
         if not obligation:
@@ -1205,26 +1151,22 @@ def advance_idle_session(
         revision = pending_delegation_revision(guard, agent) if has_wait else None
         if require_pending and not revision:
             return None
-        digest = advancement_snapshot_digest(all_todos, agent) if revision else None
-        evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
-        if not evidence:
+        if not revision:
             review = material_review(guard)
             if review is not None:
                 return review
-        if (
-            not _after_reopen and has_frontier_hold and had_open_rows
-            and getattr(service.controller, "registry_path", None) is not None
-            and guard.get("should_run") is True
-            and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
-        ):
-            digest = digest or advancement_snapshot_digest(all_todos, agent)
-            intake = latest_intake(history, digest, revision) if digest else None
-            if digest and (not evidence or intake):
-                return _submit_idle_replan(service, actor, bypass_digest=digest, observed=observed,
-                                           cancelled=cancelled, **({"intake": intake} if intake else {}))
-        if evidence:
-            return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
-        return None
+        held = (not _after_reopen and has_frontier_hold and had_open_rows
+                and getattr(service.controller, "registry_path", None) is not None
+                and guard.get("should_run") is True
+                and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value)
+        digest = advancement_snapshot_digest(all_todos, agent) if held or revision else None
+        if not digest:
+            return None
+        intake = latest_intake(history, digest, revision) if held else None
+        proof = {"held_advancement_digest": digest}
+        if revision and not intake:
+            proof["frontier_revision"] = revision
+        return _submit_idle_replan(service, actor, review=proof, intake=intake, observed=observed, cancelled=cancelled)
 
     # Resolve each slot once. A narrower choice reuses these exact offers.
     offers: dict[str, str] = {}
