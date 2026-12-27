@@ -2237,7 +2237,8 @@ def test_check_continuation_marks_ready_deferred_successor_eligible_without_muta
     assert all(argv[:2] == ["quota", "should-run"] for argv in commands)
 
 
-def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch):
+@pytest.mark.parametrize("stop", [None, "before_update", "after_update"])
+def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch, stop):
     reopened_todo = {
         "todo_id": "todo_sched_001",
         "role": "agent",
@@ -2281,9 +2282,18 @@ def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_norma
         "session_id": "sess_deferred",
     }
 
-    accepted = continuation.advance_idle_session(service, actor)
-    assert accepted == {"turn_id": "turn_reopened"}
+    def cancelled():
+        return stop == "before_update" or (stop == "after_update" and guard_state["reopened"])
+
+    accepted = continuation.advance_idle_session(service, actor, cancelled=cancelled)
     update_calls = [argv for argv in calls if argv[:2] == ["todo", "update"]]
+    if stop:
+        assert accepted is None
+        service.submit.assert_not_called()
+        assert len(update_calls) == int(stop == "after_update")
+        assert sum(argv[:2] == ["quota", "should-run"] for argv in calls) == 1
+        return
+    assert accepted == {"turn_id": "turn_reopened"}
     assert update_calls == [[
         "todo", "update",
         "--goal-id", "example",
