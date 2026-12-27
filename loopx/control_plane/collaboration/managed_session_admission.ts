@@ -438,7 +438,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
         || basis.journal !== "absent" || operation.endsWith(".admission-retry")) return false;
     // Chat starts its worker before opening native context. Only the intact
     // queued → failed trace qualifies before_start. Never infer it from error text.
-    if (prior.error_code === "runtime_error") {
+    if (prior.error_code === "runtime_error" || prior.error_code === "execution_worker_exited") {
       return automatic && sameRequest && typeof prior.started_at === "string"
         && parseManagedAttemptSlot(operation, {review: false, choices: request.advancement_choices !== undefined})?.is_primary === true;
     }

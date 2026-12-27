@@ -189,7 +189,7 @@ def retry_candidate(
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
     preparing = prior.get("status") == "failed" and prior.get("error_code") in {
-        "model_auth_unavailable", "runtime_error",
+        "model_auth_unavailable", "runtime_error", "execution_worker_exited",
     }
     selecting = _unbound_choice(operation, prior)
     if not preparing and not selecting and (prior.get("status") != "completed" or native.get("ok") is not False
