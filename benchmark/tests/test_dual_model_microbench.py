@@ -123,20 +123,16 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 420, "ou
 
 
 def test_tier0_deterministic_differential_passes_m1_m2_m3_under_15s() -> None:
-    report = run_tier0_differential()
-    assert report["passed"] is True, report
-    assert report["wall_seconds"] < 15.0
-    assert report["cli_output_differential"]["ok"] is True
-    by_id = {row["scenario_id"]: row for row in report["scenarios"]}
-    assert set(by_id) == {
-        "m1_envelope_scoped_recovery",
-        "m2_epoch_prefetch_semantic_fold",
-        "m3_claim_block_settle_invariants",
-    }
-    assert by_id["m1_envelope_scoped_recovery"]["comparison"]["deltas"]["wire_bytes"] < 0
-    assert by_id["m2_epoch_prefetch_semantic_fold"]["comparison"]["deltas"]["prompt_tokens"] < 0
-    assert by_id["m3_claim_block_settle_invariants"]["head"]["behavior_constraint"]["passed"] is True
-    assert_public_safe_payload(report)
+    smoke = subprocess.run(
+        [sys.executable, "examples/benchmark-dual-model-microbench-smoke.py"],
+        cwd=Path(__file__).resolve().parents[2],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert smoke.returncode == 0, smoke.stdout + smoke.stderr
+    assert "benchmark-dual-model-microbench-smoke ok" in smoke.stdout
 
 
 def test_efficiency_gain_never_masks_behavior_constraint_regression() -> None:
@@ -467,20 +463,11 @@ def test_cli_dry_tier0_and_opt_in_smoke(capsys: pytest.CaptureFixture[str]) -> N
     rc = microbench_cli_main(["--tier", "both", "--format", "json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is True
     assert payload["tier0"]["passed"] is True
+    assert payload["tier0"]["wall_seconds"] < 15.0
     assert payload["tier1"]["skipped"] is True
     assert payload["tier1"]["reason"] == "live_opt_in_required"
-
-    smoke = subprocess.run(
-        [sys.executable, "examples/benchmark-dual-model-microbench-smoke.py"],
-        cwd=Path(__file__).resolve().parents[2],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert smoke.returncode == 0, smoke.stdout + smoke.stderr
-    assert "benchmark-dual-model-microbench-smoke ok" in smoke.stdout
 
 
 def test_m2_grader_rejects_keyword_fragments_missing_wrong_todo_and_contradictions() -> None:

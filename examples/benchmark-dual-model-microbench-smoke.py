@@ -133,17 +133,24 @@ class _ConformanceStubRunner:
 
 
 def main() -> int:
+    if not __debug__:
+        raise RuntimeError("This smoke requires Python assertions. Disable -O and PYTHONOPTIMIZE.")
     tier0 = run_tier0_differential()
     assert tier0["passed"] is True, json.dumps(tier0, indent=2)
     assert tier0["wall_seconds"] < 15.0, tier0["wall_seconds"]
     assert_public_safe_payload(tier0, label="tier0_smoke")
-    m2_rows = [
-        row
-        for row in tier0.get("scenarios", ())
-        if isinstance(row, dict) and row.get("scenario_id") == "m2_epoch_prefetch_semantic_fold"
-    ]
-    assert len(m2_rows) == 1, tier0.get("scenarios")
-    m2_row = m2_rows[0]
+    assert tier0["cli_output_differential"]["ok"] is True
+    by_id = {row["scenario_id"]: row for row in tier0["scenarios"]}
+    assert len(tier0["scenarios"]) == 3
+    assert set(by_id) == {
+        "m1_envelope_scoped_recovery",
+        "m2_epoch_prefetch_semantic_fold",
+        "m3_claim_block_settle_invariants",
+    }
+    assert by_id["m1_envelope_scoped_recovery"]["comparison"]["deltas"]["wire_bytes"] < 0
+    assert by_id["m3_claim_block_settle_invariants"]["head"]["behavior_constraint"]["passed"] is True
+    m2_row = by_id["m2_epoch_prefetch_semantic_fold"]
+    assert m2_row["comparison"]["deltas"]["prompt_tokens"] < 0
     assert m2_row["passed"] is True, m2_row
     assert m2_row["source_attribution"]["production_hot_path_covered"] is True, m2_row
     m2_checks = m2_row["head"]["behavior_constraint"]["checks"]
