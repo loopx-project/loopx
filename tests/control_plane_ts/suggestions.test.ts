@@ -108,6 +108,7 @@ for (const provider of ["file", "sqlite"] as const) {
       "<svg viewBox=\"0 0 10 10\"><animate attributeName=\"x\" onbegin=\"alert(1)\"/></svg>",
       "<svg viewBox=\"0 0 10 10\"><a xlink:href=\"&#106;avascript:alert(1)\"><text>x</text></a></svg>",
       "<svg viewBox=\"0 0 10 10\"><use href=\"//evil.example/x\"/></svg>",
+      "<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" style=\"background-image: \\75 rl(\\68 ttps:\\2f\\2f evil.example/p)\"/></svg>",
     ].entries()) {
       const xss = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: `xss-${idx}`, candidates: [sampleCandidate(1, {draft: {...(sampleCandidate(1).draft as JsonObject), visual_preview: {format: "inline_svg_safe", title: "XSS", payload: badSvg}}})]});
       assert.equal(xss.ok, false); assert.equal(xss.reason_code, "suggestion_unsafe_svg");
@@ -115,6 +116,15 @@ for (const provider of ["file", "sqlite"] as const) {
 
     const leak = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "leak", candidates: [sampleCandidate(2, {root_cause: "Failed reading " + "/" + "Users/alice/secret/chat.jsonl"})]});
     assert.equal(leak.ok, false); assert.equal(leak.reason_code, "suggestion_redaction_violation");
+
+    // Pre-validate reason on adopt/defer before AuthorityStore commit so unsafe reason never creates split-brain Todos
+    await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "seed-reason-guard", candidates: [sampleCandidate(3)]});
+    for (const dec of ["adopt", "defer"] as const) {
+      const badReason = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: `bad-reason-${dec}`, proposal_id: "sug_3", decision: dec, reason: "Path " + "/" + "Users/alice/private.txt"});
+      assert.equal(badReason.ok, false); assert.equal(badReason.reason_code, "suggestion_redaction_violation");
+    }
+    const checkAfter = await store.loadAuthority();
+    assert.equal(checkAfter.status, "loaded"); assert.equal((checkAfter.head.todos as unknown[]).length, 0);
   });
 
   test(`${provider}: imports historical Dreaming proposals and promoted_todo_id, and blocks ambiguous mappings`, async t => {

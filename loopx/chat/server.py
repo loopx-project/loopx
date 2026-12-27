@@ -1139,6 +1139,11 @@ class ChatRequestHandler(
         resolved_goal_id = unquote(goal_id).strip()
         if not resolved_goal_id:
             return self._send_error("goal_id is required", status=400)
+        if execute:
+            if not is_loopback_host(str(self.server.server_address[0])):
+                return self._send_error("Suggestion mutations require a loopback server.", status=403, error_code="loopback_required")
+            if self.headers.get_all("X-LoopX-Local-Owner", []) != ["1"]:
+                return self._send_error("Owner access required for suggestion mutations.", status=403, error_code="owner_required")
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         runtime_root_arg = str(self.server.runtime_root_override) if self.server.runtime_root_override is not None else None
         try:
@@ -1147,35 +1152,21 @@ class ChatRequestHandler(
                 receipt_vals = query.get("receipt_operation_id")
                 receipt_op = receipt_vals[0] if receipt_vals else None
                 payload = execute_goal_suggestions(
-                    registry_path=self.server.registry_path,
-                    runtime_root_override=runtime_root_arg,
-                    goal_id=resolved_goal_id,
-                    operation="receipt" if receipt_op else "inspect",
-                    parameters={"receipt_operation_id": receipt_op} if receipt_op else None,
+                    registry_path=self.server.registry_path, runtime_root_override=runtime_root_arg, goal_id=resolved_goal_id,
+                    operation="receipt" if receipt_op else "inspect", parameters={"receipt_operation_id": receipt_op} if receipt_op else None,
                 )
                 return self._send_json(payload, status=200 if payload.get("ok") is True else 409)
-            if not is_loopback_host(str(self.server.server_address[0])):
-                return self._send_error("Suggestion mutations require a loopback server.", status=403, error_code="loopback_required")
-            if self.headers.get_all("X-LoopX-Local-Owner", []) != ["1"]:
-                return self._send_error("Owner access required for suggestion mutations.", status=403, error_code="owner_required")
             body = self._read_json()
             op = str(body.pop("operation", "decide"))
             if op not in {"propose", "decide"}:
                 return self._send_error("operation must be propose or decide", status=400)
-            dry_run = bool(body.pop("dry_run", False))
-            sync_global = (self.server.runtime_root_override is None) and not bool(body.pop("no_global_sync", False))
+            dry_run = body.pop("dry_run", False) is True
+            sync_global = (self.server.runtime_root_override is None) and (body.pop("no_global_sync", False) is not True)
             payload = execute_goal_suggestions(
-                registry_path=self.server.registry_path,
-                runtime_root_override=runtime_root_arg,
-                goal_id=resolved_goal_id,
-                operation=op,
-                parameters=body,
-                dry_run=dry_run,
-                sync_global=sync_global,
+                registry_path=self.server.registry_path, runtime_root_override=runtime_root_arg, goal_id=resolved_goal_id,
+                operation=op, parameters=body, dry_run=dry_run, sync_global=sync_global,
             )
             return self._send_json(payload, status=200 if payload.get("ok") is True else 409)
-        except KeyError:
-            return self._send_error("goal was not found", status=404)
         except ValueError as exc:
             return self._send_error(str(exc), status=400)
 

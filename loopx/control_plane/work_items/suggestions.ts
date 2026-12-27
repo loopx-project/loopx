@@ -103,7 +103,7 @@ function isSafeSvgAttr(attr: string, rawVal: string): boolean {
   if (attr === "href" || attr === "xlink:href") return isFragRef(val);
   let cmp = "";
   for (let i = 0; i < val.length; i += 1) if (val.charCodeAt(i) > 32) cmp += val[i]!.toLowerCase();
-  if (["<", ">", "javascript:", "vbscript:", "data:", "file:", "http://", "https://", "//", "@import", "expression("].some(b => cmp.includes(b))) return false;
+  if (["\\", "<", ">", "javascript:", "vbscript:", "data:", "file:", "http://", "https://", "//", "@import", "expression("].some(b => cmp.includes(b))) return false;
   for (let at = 0;;) {
     const idx = cmp.indexOf("url(", at);
     if (idx < 0) break;
@@ -323,7 +323,7 @@ function mergeImportedDreaming(queue: QueueState, goalId: string, rawImport: unk
     const seq = decisionsById.get(pid) ?? [];
     seq.push({status, promotedTodoId, reason, decidedAt});
     decisionsById.set(pid, seq);
-    if (!importedById.has(pid) && rec.fallback_proposal !== undefined && rec.fallback_proposal !== null) {
+    if (!importedById.has(pid) && !queue.proposals.some(p => p.proposal_id === pid) && rec.fallback_proposal !== undefined && rec.fallback_proposal !== null) {
       const fb = normalizeCandidate(rec.fallback_proposal, goalId);
       need(String(fb.normalized.proposal_id) === pid, "fallback_proposal id mismatch", "suggestion_ambiguous_dreaming_import");
       if (!fallbackById.has(pid)) fallbackById.set(pid, {...fb, createdAt: decidedAt});
@@ -358,7 +358,9 @@ function mergeImportedDreaming(queue: QueueState, goalId: string, rawImport: unk
         existing.status = histDec.status; existing.adopted_todo_id = histDec.promotedTodoId; existing.revision = 2; existing.updated_at = histDec.decidedAt;
         if (histDec.status === "dismissed" && !queue.suppressions.some(s => s.proposal_id === pid)) {
           need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
-          queue.suppressions.push({fingerprint: existing.fingerprint, proposal_id: pid, reason: histDec.reason, dismissed_at: histDec.decidedAt});
+          const ef = typeof existing.frequency_count === "number" ? {baseline_frequency_count: existing.frequency_count} : {};
+          const et = typeof existing.sample_human_turns === "number" ? {baseline_human_turns: existing.sample_human_turns} : {};
+          queue.suppressions.push({fingerprint: existing.fingerprint, proposal_id: pid, reason: histDec.reason, dismissed_at: histDec.decidedAt, ...ef, ...et});
         }
         changed = true;
       } else if (!(histDec.status === "deferred" && curStatus === "open" && curRev >= 3)) {
@@ -523,6 +525,7 @@ export async function executeGoalSuggestions(
     } else {
       const pid = id(req.proposal_id, "proposal_id");
       const decision = normalizeDecision(req.decision);
+      const reason = req.reason !== undefined && req.reason !== null && String(req.reason) !== "" ? safeText(req.reason, "reason", 260) : null;
       const proposal = queue.proposals.find(p => p.proposal_id === pid);
       need(proposal !== undefined, `proposal_id not found: ${pid}`, "suggestion_not_found");
       if (req.expected_proposal_revision !== undefined && req.expected_proposal_revision !== null) {
@@ -561,7 +564,6 @@ export async function executeGoalSuggestions(
           adopted_todo_id: null, promoted_todo_id: null, proposal_summary: proposal.problem_summary, queue_revision: queue.queue_revision};
       } else if (decision === "dismiss") {
         need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
-        const reason = req.reason !== undefined && req.reason !== null ? safeText(req.reason, "reason", 260) : null;
         proposal.status = "dismissed"; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;
         queue.suppressions.push({
           fingerprint: proposal.fingerprint, proposal_id: pid, reason, dismissed_at: now,

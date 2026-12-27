@@ -125,7 +125,7 @@ def test_dreaming_cli_propose_list_and_historical_decision_import(
          "source_dreaming_proposal": {"proposal_id": "dreaming_legacy_approved", "proposal_type": "refactor_warning",
                                       "summary": "Legacy refactor warning from Dreaming lane."}},
         {"generated_at": "2026-12-25T03:00:00Z", "goal_id": goal_id, "classification": "dreaming_exploration_proposal",
-         "recommended_action": "Review open legacy dreaming proposal.", "summary": "Open historical Dreaming exploration proposal.",
+         "recommended_action": "Review open legacy dreaming proposal.", "summary": ("a" * 199) + " " + ("b" * 30),
          "dreaming": {"schema_version": "dreaming_proposal_v0", "proposal_id": "dreaming_legacy_open", "proposal_type": "exploration"}},
     ]
     with (runs_dir / "index.jsonl").open("w", encoding="utf-8") as handle:

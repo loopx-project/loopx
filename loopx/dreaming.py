@@ -547,28 +547,32 @@ def record_dreaming_proposal_decision(
     todo_result: dict[str, Any] | None = None
     todo_evidence_result: dict[str, Any] | None = None
     active_state_mutated = False
+    transition_changed = True
     if _card_sync is not None:
         promoted_todo_id = _card_sync.get("promoted_todo_id")
         todo_added = bool(_card_sync.get("todo_added"))
         todo_result = {"ok": True, "todo_id": promoted_todo_id, "added": todo_added} if decision == "approve" else None
         active_state_mutated = bool(todo_added or decision == "approve")
     elif promoted_authority:
+        clean_reason = str(reason_summary or "").strip()
         transition = execute_suggestions(
             registry_path=registry_path, runtime_root_override=runtime_root_override, goal_id=safe_goal_id,
             operation="decide", dry_run=dry_run, record_dreaming_history=False,
             parameters={
-                "proposal_id": proposal_id, "decision": decision, "reason": reason_summary,
+                "proposal_id": proposal_id, "decision": decision,
+                **({"reason": clean_reason} if clean_reason else {}),
                 **({"todo_text": str(todo_text)} if decision == "approve" and todo_text else {}),
                 **({"claimed_by": claimed_by} if claimed_by else {}),
             },
         )
         if transition.get("ok") is not True:
             raise ValueError(str(transition.get("reason") or "suggestion decision rejected"))
+        transition_changed = bool(transition.get("changed"))
         if decision == "approve" and not dry_run:
             promoted_todo_id = str(transition.get("promoted_todo_id") or "") or None
             todo_added = bool(transition.get("todo_added"))
             todo_result = {"ok": True, "todo_id": promoted_todo_id, "added": todo_added}
-            active_state_mutated = bool(transition.get("changed"))
+            active_state_mutated = transition_changed
     elif decision == "approve":
         if not dry_run:
             todo_result = _resolve("add_goal_todo")(
@@ -645,12 +649,12 @@ def record_dreaming_proposal_decision(
         "source_dreaming_proposal": source_proposal,
         "runtime_projection_route": compact_projection_route,
     }
-    runtime_history_appended = not dry_run
+    runtime_history_appended = not dry_run and transition_changed
     payload: dict[str, Any] = {
         "ok": True,
         "schema_version": DREAMING_PROPOSAL_DECISION_SCHEMA_VERSION,
         "dry_run": dry_run,
-        "appended": not dry_run,
+        "appended": runtime_history_appended,
         "registry": str(registry_path),
         "runtime_root": str(runtime_root),
         "goal_id": safe_goal_id,
@@ -679,7 +683,7 @@ def record_dreaming_proposal_decision(
             "spend_quota": False,
         },
     }
-    if dry_run:
+    if dry_run or not transition_changed:
         payload.update(
             {
                 "json_path": None,
@@ -766,12 +770,16 @@ def propose_dreaming_suggestions(
             "archive_suggestion": "automated_check", "exploration": "product_capability",
         }.get(ptype, "product_capability")
         evidence_count = len(preview.get("recent_evidence") or [])
+        compact = _resolve("public_safe_compact_text")
+        clean_sum = compact(summary_text, limit=480) or f"Dreaming {ptype} proposal for {safe_goal_id}"
+        clean_sol = compact(str(preview.get("operator_question") or summary_text), limit=480) or clean_sum
         resolved_candidates = [{
             "proposal_id": pid, "fingerprint": f"dreaming.{safe_goal_id}.{ptype}",
             "source_kind": "trajectory_friction", "evidence_level": "observed",
             **({"frequency_count": evidence_count} if evidence_count > 0 else {}),
-            "title": summary_text[:200], "problem_summary": summary_text[:500], "root_cause": summary_text[:500],
-            "proposed_solution": str(preview.get("operator_question") or summary_text)[:500], "target_layer": target_layer,
+            "title": compact(clean_sum, limit=200) or f"Dreaming proposal {pid}",
+            "problem_summary": clean_sum, "root_cause": clean_sum,
+            "proposed_solution": clean_sol, "target_layer": target_layer,
             "draft": {
                 "kind": "workflow_change", "affected_artifacts": ["ACTIVE_GOAL_STATE.md"],
                 "verification_plan": "Verify promoted canonical Todo outcome on current Goal without quota inflation.",

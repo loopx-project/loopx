@@ -24,10 +24,11 @@ _TARGET_LAYER_BY_DREAMING_TYPE = {"refactor_warning": "root_cause_fix", "memory_
 
 def _dreaming_candidate_from_summary(*, proposal_id: str, proposal_type: str, summary_text: str) -> dict[str, Any]:
     clean_summary = public_safe_compact_text(summary_text, limit=480) or f"Dreaming proposal {proposal_id}"
+    clean_title = public_safe_compact_text(clean_summary, limit=200) or f"Dreaming proposal {proposal_id}"
     return {
         "proposal_id": proposal_id, "fingerprint": f"dreaming.{proposal_id}",
         "source_kind": "trajectory_friction", "evidence_level": "observed",
-        "title": clean_summary[:200], "problem_summary": clean_summary, "root_cause": clean_summary,
+        "title": clean_title, "problem_summary": clean_summary, "root_cause": clean_summary,
         "proposed_solution": f"Review and promote Dreaming {proposal_type} proposal {proposal_id} into a bounded delivery Todo.",
         "target_layer": _TARGET_LAYER_BY_DREAMING_TYPE.get(proposal_type, "product_capability"),
         "draft": {
@@ -76,7 +77,7 @@ def collect_imported_dreaming_history(*, runtime_root: Path, goal_id: str) -> di
                 "generated_at": row.get("generated_at"),
                 "fallback_proposal": _dreaming_candidate_from_summary(proposal_id=pid, proposal_type=ptype, summary_text=summary_text),
             })
-    return {"corrupt_history_rows": int(snapshot.invalid_count + snapshot.undecodable_count), "proposals": proposals, "decisions": decisions}
+    return {"corrupt_history_rows": int(snapshot.invalid_count), "proposals": proposals, "decisions": decisions}
 
 
 @effect_runtime_request_scope()
