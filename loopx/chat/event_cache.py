@@ -220,11 +220,28 @@ class ChatEventStreamMixin:
             pending_keys = list(self._event_pending)
         for sid, tid in pending_keys:
             self.flush_events(sid, tid)
-        raw = chat_store_transact(
-            self.root.parent, "event.compact_completed", {"older_than_hours": float(older_than_hours)},
-            drop_cache=store_cache_dropper(self),
-        ).get("compacted")
-        return int(raw) if isinstance(raw, (int, float)) else 0
+        params: dict[str, object] = {"older_than_hours": float(older_than_hours), "page_size": 128}
+        total = 0
+        previous: tuple[bytes, ...] = ()
+        while True:
+            page = chat_store_transact(
+                self.root.parent, "event.compact_completed", params, drop_cache=store_cache_dropper(self),
+            )
+            count = page.get("compacted")
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid compaction result")
+            total += count
+            cursor = page.get("next_after")
+            if cursor is None:
+                return total
+            if not isinstance(cursor, list) or len(cursor) != 2 or not all(isinstance(x, str) for x in cursor):
+                raise ValueError("invalid compaction cursor")
+            # Match the store's JavaScript string ordering, including non-BMP names.
+            position = tuple(x.encode("utf-16-be") for x in cursor)
+            if position <= previous:
+                raise ValueError("compaction cursor did not advance")
+            previous = position
+            params = {**params, "after": cursor}
 
     def start_background_compaction(self) -> None:
         """Run startup replay-delta compaction off the critical HTTP readiness path."""
