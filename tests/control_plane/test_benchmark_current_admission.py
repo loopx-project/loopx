@@ -17,19 +17,12 @@ from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostR
 from loopx import contract, status as status_owner
 from loopx.cli import main
 from loopx.global_registry import sync_project_registry_to_global
-from tests.control_plane.canonical_authority_fixture import (
-    managed_module_sqlite_runtime,
-)
 from tests.control_plane.host_process_fixture import write_python_host_fixture
 from tests.control_plane import test_quota_settlement_cli as fixture
 from tests.control_plane.test_codex_operation_launch import _bindings
 from tests.test_contract_credential_pattern_precision import PRIVATE_LARK_TENANT_HOST
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="benchmark-admission-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 ROOT = Path(__file__).resolve().parents[2]

@@ -234,15 +234,18 @@ not establish recovery. These are reviewer-executed counterfactuals, not semanti
 facts inferred by the checker.
 
 Save the exact final Markdown in the result's `review_body` before `--check-result`.
-Policy revision 16 also makes reviewer attribution observable. For actionable
-live packets invoked inside a bound Codex session, `reviewer_execution` reads
-only that exact thread in its selected `CODEX_HOME`, using read-only SQLite
-discovery and bounded host-record metadata. It never searches sibling homes or
+Policy revision 16 also makes reviewer attribution observable. For actionable live packets invoked inside a bound Codex or Antigravity session,
+`reviewer_execution` reads that exact thread/conversation (`CODEX_HOME` SQLite
+plus rollout metadata for Codex, or `ANTIGRAVITY_APP_DATA_DIR/brain` /
+`~/.gemini/antigravity/brain` transcript metadata for Antigravity). It never
 uses mutable model preferences as execution evidence. The result template
 preserves the recorded model, public provider, effort and opaque observation id.
-The published `Reviewer:` line names the model/provider plus `runtime_reported`
-and the effort; missing effort is `effort_unavailable`. No session id, transcript,
-path, endpoint or account enters this public attribution.
+When the invoking Goal Agent has a configured `agent_profiles[agent_id].profile_role`,
+`request.reviewer_role` and `result_template.reviewer.declared_review_role` also
+carry that functional role, and the published `Reviewer:` line includes
+`role=<declared_review_role>` alongside model/provider, `runtime_reported` (or
+`self_reported`) and the effort (`effort_unavailable` when absent). No session
+id, transcript, path, endpoint or account enters this public attribution.
 
 `loopx pr-review --check-result RESULT --packet PACKET` rereads the invoking
 session: stale model/effort declarations, an altered snapshot or a different
@@ -253,6 +256,19 @@ error, not a PR-author finding. Inventory-only and fixture scans do not read hos
 metadata. Offline saved-packet checking proves consistency only. The bounded
 reader may retain recorded identity with `active_turn_verified=false` when the
 opening event is outside its window.
+
+For profiled public seats review-a and review-b, preserve the four opening
+lines from the actionable template. Replace MODEL and PROVIDER when self-reporting.
+The inline role describes the configured function. The next lines identify
+review capacity, public seat and exact commit. For example
+
+    Reviewer: model_agent · MODEL · PROVIDER · self_reported · role=ROLE
+    Reviewer-Role: review_agent
+    Review-Agent: review-b
+    Head: FULL_HEAD_OID
+
+The checker rejects missing, conflicting or repeated seat markers. Attribution
+does not prove independence or grant approval. Historical readback is unchanged.
 
 The same body validator is used for published review readback and merge readiness.
 Behavior-bearing reviews also fill the existing
@@ -1540,10 +1556,17 @@ the diff, and matching `risk_notes` entries prefixed
 `fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
 The checklist never changes lane thresholds or routing and adds no blocking
 gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
-the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
-requires the exact four distinct canonical ids, exact `id`/`label`/`instruction`
-fields, and non-empty strings before `loopx/pr_review.py` maps items into
-`risk_notes`.
+the checklist text and risk-lane routing: hard redlines (`exceeds_fast_lane_*`,
+`touches_redline_surface`, `architecture_bloat_pure_additive`) and verified
+current-head `Review-Escalation: gpt|maintainer` markers route to `slow_lane`,
+while module overlaps (`in_flight_module_collision`) remain advisory signals
+(`advisory_reasons`, `in_flight_overlaps`, `[P1 In-Flight Overlap]`) with
+explicit `overlap_observation_status` (`observed`, `incomplete_queue`, or
+`unobserved_target_query`) so primary lane ownership stays invariant across
+full-queue, paginated, and exact-target queries.
+`loopx/capabilities/pr_review_queue/approval_closeout.py` requires the exact
+four distinct canonical ids, exact `id`/`label`/`instruction` fields, and
+non-empty strings before `loopx/pr_review.py` maps items into `risk_notes`.
 
 ## Configure CI waiting / 配置是否等待 CI
 

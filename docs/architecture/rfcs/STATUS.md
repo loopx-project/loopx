@@ -18,10 +18,11 @@ appendix may keep dated history, but no dated log heading may precede it.
 
 [中文版](STATUS.zh-CN.md) is the semantic mirror of this file.
 
-## Accepted (64)
+## Accepted (65)
 
 | RFC | Header status | Supersedes / closes | Ledger |
 | --- | --- | --- | --- |
+| [RFC: Actionable Suggestions and Trajectory-Driven Self-Improvement Loop (v0)](actionable-suggestions-and-rsi-loop-v0.md) | Accepted | none | — |
 | [RFC: Agent IM, LoopX, And OpenViking Collaboration v0](agent-im-openviking-collaboration-v0.md) | Accepted | none | — |
 | [RFC: Agent Loop Effect Interpreter](agent-loop-effect-interpreter-v0.md) | Accepted | none | — |
 | [RFC: Agent Session Execution Modes (v0)](agent-session-execution-modes-v0.md) | Accepted | none | — |

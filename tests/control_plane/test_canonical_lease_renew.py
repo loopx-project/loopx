@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.coordination_state_contract import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
@@ -23,11 +22,7 @@ from loopx.control_plane.coordination.runtime_shadow import (
 )
 from loopx.control_plane.work_items.task_lease import renew_task_lease
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-lease-renew-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 REPO = Path(__file__).resolve().parents[2]
 

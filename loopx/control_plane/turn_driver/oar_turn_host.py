@@ -288,7 +288,7 @@ def run_oar_turn_host(
 
     try:
         with launch_ctx():
-            opened = deadline.open(client, open_params, startup_timeout=120.0)
+            opened = deadline.open(client, open_params)
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:
@@ -487,7 +487,7 @@ def choose_oar_todo(
     with launch_ctx():
         if on_dispatch is not None:
             on_dispatch()
-        session_key = str(deadline.open(client, open_params, startup_timeout=120.0)["session_key"])
+        session_key = str(deadline.open(client, open_params)["session_key"])
     try:
         prompt_result = run_guarded_oar_turn(
             client, session_key, {"sessionKey": session_key, "input": input_text}, deadline=deadline, on_event=lambda _: None,

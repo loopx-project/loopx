@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -37,6 +36,7 @@ from ..capabilities.native_chat.turn_release import (
     QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
+from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
 from ..capabilities.manager_runtime import load_bound_manager_runtime_profile
 from ..capabilities.manager_context.team_plan import (
     TeamPlanProjector,
@@ -190,38 +190,24 @@ class _TurnEventBuffer:
                 # Pending rows remain queued; retry after the normal flush interval.
                 continue
 
-    def _checkpoint_locked(self, *, force: bool = False) -> None:
+    def _checkpoint_locked(self, *, force: bool = False, start: dict[str, Any] | None = None) -> None:
         if not self.metadata_dirty:
             return
         now = time.monotonic()
         if not force and now - self.last_checkpoint_at < self.metadata_checkpoint_interval_sec:
             return
-        changes = dict(self.progress)
-        if not changes.get("first_event_at"):
-            changes.pop("first_event_at", None)
+        progress = self.progress if start is None else {**self.progress, "upstream_turn_id": start.get("upstream_turn_id")}
         try:
-            self.store.update_turn(
-                self.session_id,
-                self.turn_id,
-                expected_statuses={"starting", "running"} if "status" in changes else None,
-                **changes,
-            )
-            self.store.update_session(
-                self.session_id,
-                last_activity_at=str(changes["last_activity_at"]),
-            )
-        except OSError as exc:
-            if force or exc.errno != errno.ENOSPC:
+            saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
+        except EffectRuntimeResponseAmbiguous:
+            if force:
                 raise
-            # An ancillary progress snapshot must not abandon a live provider.
-            # Continue only after its primary event journal is durable; a full
-            # journal must not accumulate an unbounded in-memory backlog.
+            # A missing progress acknowledgement cannot invalidate a host reply.
+            # Keep the snapshot dirty, never resend the upstream invocation.
+            saved = False
+        if not saved:
             self.store.flush_events(self.session_id, self.turn_id)
-            # Keep it dirty for the next normal checkpoint, without a hot retry
-            # or another model invocation. Start/close still require persistence.
-            self.last_checkpoint_at = now
-            return
-        self.metadata_dirty = False
+        self.metadata_dirty = not saved
         self.last_checkpoint_at = now
 
     def emit(self, kind: str, payload: dict[str, Any]) -> None:
@@ -234,9 +220,6 @@ class _TurnEventBuffer:
                 self.progress["first_event_at"] = now
             if kind in {"answer.delta", "assistant.delta"}:
                 self.progress["delta_count"] = int(self.progress.get("delta_count") or 0) + 1
-            if kind == "turn.started":
-                self.progress["status"] = "running"
-                self.progress["upstream_turn_id"] = payload.get("upstream_turn_id")
             self.metadata_dirty = True
             self.store.append_event(
                 self.session_id,
@@ -245,7 +228,8 @@ class _TurnEventBuffer:
                 payload=payload,
                 buffered=True,
             )
-            self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"})
+            self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"},
+                                    start=payload if kind == "turn.started" else None)
 
     def close(self) -> None:
         with self.lock:
@@ -327,8 +311,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.codex_home = Path(configured_home or "~/.codex").expanduser().resolve()
         self.implicit_codex_home = None if configured_home else self.codex_home
         self.claude_bin, self.kiro_cli_bin = claude_bin, kiro_cli_bin
-        self.acp_startup_timeout_sec = startup_timeout_sec
-        self.startup_timeout_sec = 30.0 if startup_timeout_sec is None else startup_timeout_sec
+        self.startup_timeout_sec = startup_timeout_sec
         self.idle_timeout_sec = idle_timeout_sec
         self.hard_timeout_sec = hard_timeout_sec
         self.endpoint_registry = endpoint_registry or AgentEndpointRegistry(store.root)
@@ -780,7 +763,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         ):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
-        deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
+        deadline = time.monotonic() + min(5.0, self.startup_timeout_sec or 5.0)
         while time.monotonic() < deadline:
             turn = self.store.load_turn(session_id, active_turn_id)
             current_session = self.store.load_session(session_id) or {}
@@ -1074,8 +1057,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # Reuse one code revision across this worker's typed decisions.
                 # This caches no Session, Turn or authority facts: each checkpoint
                 # still reads current state, including after a long provider wait.
+                from ..extensions.process_runtime import executor_wait_scope
+
+                def check_stop() -> None:
+                    if self.closed.is_set() or key in self.cancelled_turns:
+                        raise CodexChatAgentError("Executor wait stopped.", error_code="interrupted", gate=None)
+
                 phase = "execute_or_finalize"
-                with effect_runtime_request_scope():
+                with effect_runtime_request_scope(), executor_wait_scope(check_stop):
                     retry_binding: dict[str, str] = {}
                     while self._run_started_turn(
                         session_id=session_id, turn_id=turn_id, message=message,
@@ -1439,7 +1428,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from ..managed_runtime import delivered_context, previous_context
 
-                        message = previous_context(self.store, session, adapter, message)
+                        message = previous_context(self, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)
@@ -1857,7 +1846,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if isinstance(adapter, CodexAppServerAdapter) and adapter.goal_driver is None:
                         # Never fall back to the preceding native Turn while a
                         # turn/start request is still binding the current one.
-                        deadline = time.monotonic() + adapter.session.response_timeout_sec
+                        deadline = time.monotonic() + (adapter.session.response_timeout_sec or 30.0)
                         while not upstream_turn_id and done_event is not None and not done_event.is_set():
                             if time.monotonic() >= deadline:
                                 raise TimeoutError("native Turn identity was not confirmed")
