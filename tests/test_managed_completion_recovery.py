@@ -1,0 +1,98 @@
+"""A completed Todo can still owe periodic review writeback on its original Turn."""
+
+import json
+import shlex
+import subprocess
+import sys
+
+import pytest
+
+from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+from test_managed_progress_recovery import _repair_failed_turn
+from test_managed_replan_refresh import _due_review
+from test_native_steward_private import finish, steward as steward_fixture
+from test_native_steward_turn_host import cli
+
+steward = steward_fixture
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_completion_recovers_only_missing_effects(steward, tmp_path, monkeypatch, provider):
+    service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    agent, goal = owner["agent_id"], owner["goal_id"]
+    root = runtime.coordination_runtime_root
+    scope = ("--goal-id", goal)
+
+    def add_check(text):
+        command = [sys.executable, "-c", "from pathlib import Path; assert Path('managed-source.txt').read_text() == 'ready'"]
+        return cli(runtime, "todo", "add", *scope, "--role", "agent", "--text", text,
+                   "--claimed-by", agent, "--action-kind", "validate",
+                   "--validation-command-json", json.dumps(command), "--execute")["todo_id"]
+
+    task = add_check("Verify the remaining readiness signal.")
+    cli(runtime, "todo", "claim", *scope, "--todo-id", task, "--agent-id", agent, "--claimed-by", agent)
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    send = CodexAppServerAdapter.start_native_task_turn
+
+    def answer(adapter, message, *args, **kwargs):
+        reply = send(adapter, message, *args, **kwargs)
+        opening, _ = json.JSONDecoder().raw_decode(message.split("Turn request:\n", 1)[1])
+        route = opening["detail_ref"]["replan_action_packet"]["writeback"]
+        packet = json.loads(subprocess.check_output(shlex.split(route), text=True))
+        offer = packet["writeback_contract"]["periodic_review"]
+        assert offer["options"] == [True, False]
+        # The task passes, but continuing would leave the agent with no runnable work.
+        vision = {
+            "schema_version": "goal_vision_replan_contract_v0", "state": "vision_patch_proposed",
+            "vision_patch": {"acceptance_summary": "Verify the remaining readiness signals."},
+            "periodic_review": {**{k: v for k, v in offer.items() if k != "options"}, "review": True},
+            "stride_decision": packet["stride_control"]["minimal_example"],
+            "path_delta": {"outcome": "continue", "prior_assumption": "The signal needs verification.",
+                           "observed_reality": "The source was ready.", "retained": ["Check the next source."],
+                           "evidence_refs": ["managed-source.txt"]},
+        }
+        result = json.loads(reply["message"])
+        assert result["result_kind"] == "validated_completion", result
+        result.update(path_delta_mode="unchanged", vision_unchanged_reason="", agent_vision_json=json.dumps(vision))
+        return {**reply, "message": json.dumps(result)}
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
+    pending, created = service.submit(sid, agent_id=agent, operation_id="selected", todo_id=task)
+    assert created
+    turn = finish(runtime, pending)
+    failed = turn["response"]["native_loopx"]
+    assert failed.get("validation") and failed["validation"]["status"] == "passed", failed
+    assert failed["result_kind"] == "writeback_failed"
+    assert failed["error_code"] == "replan_empty_frontier_requires_actionable_transition"
+    assert cli(runtime, "todo", "list", *scope, "--todo-id", task)["todo"]["status"] == "done"
+    saved = capture.read_bytes()
+    effect = failed["receipt"]["settlement_effect_id"]
+    assert effect and failed["quota_slot_spend_count"] == 0
+    events = root / "goals" / goal / "rollout-event-log.jsonl"
+
+    def effects():
+        return [
+            (row["event_kind"], row["details"].get("settlement_effect_id"))
+            for row in map(json.loads, events.read_text().splitlines())
+            if row.get("todo_id") == task and row["event_kind"] in {"todo_complete", "refresh_state", "quota_spend"}
+        ]
+
+    def resume(code):
+        return _repair_failed_turn(runtime.registry_path, root, turn["loopx_request"], failed, expected_code=code)
+
+    assert effects() == [("todo_complete", effect)]
+    assert resume(1)["error_code"] == failed["error_code"]
+    assert effects() == [("todo_complete", effect)]
+
+    successor = add_check("Verify the next independent readiness signal.")
+    recovered = resume(0)
+    assert recovered["status"] == "committed" and recovered["result_kind"] == "validated_completion"
+    assert recovered["resume_turn_key"] == failed["resume_turn_key"]
+    assert recovered["quota_slot_spend_count"] == 1
+    assert recovered["receipt"]["settlement_effect_id"] == effect
+    replay = resume(0)
+    assert replay["replayed"] and not any(replay["effects"].values())
+    assert effects() == [("todo_complete", effect), ("refresh_state", effect), ("quota_spend", effect)]
+    assert cli(runtime, "todo", "list", *scope, "--todo-id", successor)["todo"]["status"] == "open"
+    assert capture.read_bytes() == saved

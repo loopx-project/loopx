@@ -893,7 +893,7 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
     assert attempts == verifications == ["quota.spend.commit"] and saved == capture.read_bytes()
 
 
-def _repair_failed_turn(registry, root, req, result, *, resolver=None):
+def _repair_failed_turn(registry, root, req, result, *, resolver=None, expected_code=0):
     from loopx.cli_commands.turn import handle_turn_command
     from loopx.cli_runtime import _build_selected_parser
 
@@ -917,7 +917,7 @@ def _repair_failed_turn(registry, root, req, result, *, resolver=None):
         native_session_binding_resolver=lambda _: {
             "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
         },
-    ) == 0
+    ) == expected_code, repaired
     return repaired
 
 
