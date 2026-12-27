@@ -46,8 +46,10 @@ function withActivity(row: SidebarOriginal, update?: Activity) {
 }
 
 /** Discover local receivers without waiting for the full board. A directory
- * label is only a hint. Core rechecks membership and lifetime for every row. */
-export function useManagedSidebar(token: string | undefined, goals: readonly LoopxGoal[] | undefined, threads: readonly Thread[]) {
+ * label is only a hint. Core rechecks membership and lifetime for every row.
+ * null means initial status pending (links only), undefined allows discovery
+ * through the fallback registry after status failed. */
+export function useManagedSidebar(token: string | undefined, goals: readonly LoopxGoal[] | null | undefined, threads: readonly Thread[]) {
   // Thread order and timestamps change often. Only changed links need a new read.
   const links = useMemo(() => [...new Set(threads.flatMap(thread => {
     const hint = sidebarReceiver(thread);
@@ -92,7 +94,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
     void (async () => {
       const scopes = goals
         ? goals.filter(goal => goal.registeredAgents?.length)
-        : await managedSidebarGoals(token, signal).catch(() => []);
+        : goals === null ? [] : await managedSidebarGoals(token, signal).catch(() => []);
       const byGoal = new Map(scopes.map(goal => [goal.goalId, goal]));
       const pending = scopes.values();
       const bound = hints.values();
@@ -102,7 +104,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
         for (const hint of bound) {
           if (signal.aborted) return;
           const goal = byGoal.get(hint.goalId);
-          if (!goal || (goal.registeredAgents && !goal.registeredAgents.includes(hint.agentId))) continue;
+          if (goals !== null && (!goal || (goal.registeredAgents && !goal.registeredAgents.includes(hint.agentId)))) continue;
           const rows = await originalConversations(hint.goalId, hint.agentId, owner, signal, null, hint.sessionId).catch(() => []);
           const match = rows.find(row => row.sessionId === hint.sessionId && row.instance === hint.instance);
           const group = verified.get(hint.goalId) ?? [];
@@ -117,7 +119,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
               return { token: previous.token, rows };
             });
           } else if (!group.some(row => row.sessionId === match.sessionId)) {
-            publish(hint.goalId, [...group, { ...match, goalTitle: goal.title }]);
+            publish(hint.goalId, [...group, { ...match, goalTitle: goal?.title }]);
           }
         }
       }
@@ -152,7 +154,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
       for (const row of rows) {
         if (goals && !current.get(id)?.includes(row.agentId)) continue;
         if (bound.has(row.sessionId)) managedSessions.set(row.sessionId, row);
-        else visible.push(row);
+        else if (goals !== null) visible.push(row);
       }
       if (visible.length) originals.set(id, visible);
     }

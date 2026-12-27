@@ -2317,3 +2317,34 @@ test('late links bypass stalled indexes and timestamp-only changes do not restar
   await act(async () => ui.unmount());
   assert.ok(signals.every(signal => signal.aborted));
 });
+
+test('cold start verifies confirmed links before status without scanning goals or trusting an old roster', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const threads = [true, false].map(confirmed => ({ loopx: {
+    goalId: 'goal', goalInstanceId: 'lifetime', managedAgentId: 'writer',
+    managedLaunch: { sessionId: confirmed ? 'second' : 'unconfirmed', confirmed },
+  } })) as unknown as Parameters<typeof useManagedSidebar>[2];
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    return Response.json({ ...directory, sessions: [{ ...session, active_turn_id: 'live' }] });
+  });
+  let state!: ReturnType<typeof useManagedSidebar>;
+  function List({ loaded }: { loaded: boolean }) {
+    state = useManagedSidebar('owner', loaded ? empty : null, threads);
+    return null;
+  }
+  const empty: [] = [];
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(List, { loaded: false })); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(reads.length, 1);
+  assert.match(reads[0], /managed_agent_id=writer&session_id=second/);
+  assert.equal(state.managedSessions?.get('second')?.activeTurnId, 'live');
+  assert.equal(state.originals?.size, 0);
+  await act(async () => ui.update(React.createElement(List, { loaded: true })));
+  assert.equal(state.managedSessions?.size, 0);
+  assert.equal(reads.length, 1);
+});

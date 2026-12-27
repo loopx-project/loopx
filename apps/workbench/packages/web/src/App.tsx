@@ -1574,12 +1574,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     sidebarGoalsRef.current = stabilizeSidebarGoals(sidebarGoalsRef.current, loopxStatus?.goals);
     return sidebarGoalsRef.current?.goals;
   }, [loopxStatus?.goals]);
-  // Wait for the initial status directory read (or failure) before starting
-  // sidebar session discovery so cold load scans only Goals with registered agents.
-  const sidebarToken = ownerView && goalReaderAvailable && !merging && !(loopxRead.loading && !loopxStatus)
-    ? token
-    : undefined;
-  const { originals, managedSessions, observe } = useManagedSidebar(sidebarToken, sidebarGoals, listedThreads);
+  // Existing local links need only their own Core receipt. Defer discovery
+  // and subagent requests until the workspace status has settled.
+  const sidebarToken = ownerView && goalReaderAvailable && !merging ? token : undefined;
+  const directoryPending = loopxRead.loading && !loopxStatus;
+  const { originals, managedSessions, observe } = useManagedSidebar(
+    sidebarToken, directoryPending ? null : sidebarGoals, listedThreads,
+  );
   const allManagedSidebarSessions = useMemo(() => {
     const seen = new Map<string, NonNullable<typeof originals> extends Map<string, readonly (infer T)[]> ? T : never>();
     if (originals) {
@@ -1587,11 +1588,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         for (const row of rows) seen.set(row.sessionId, row);
       }
     }
-    if (managedSessions) {
+    if (!directoryPending && managedSessions) {
       for (const row of managedSessions.values()) seen.set(row.sessionId, row);
     }
     return [...seen.values()];
-  }, [originals, managedSessions]);
+  }, [originals, managedSessions, directoryPending]);
   const managedSubagents = useManagedSessionSubagents(api, allManagedSidebarSessions);
   const managedSubagentsByGoal = useMemo(
     () => buildManagedSubagentEntries(managedSubagents.data, allManagedSidebarSessions),
@@ -4707,7 +4708,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             active: onGoals || Boolean(readerGoalId),
             goals: loopxStatus?.goals ?? [],
             needsCount: loopxNeedsYou.size,
-            pending: loopxRead.loading && !loopxStatus,
+            pending: directoryPending,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
             retry: loopxRead.reload,
             selectedGoalId: readerGoalId, originals, managedSessions,
