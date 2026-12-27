@@ -1353,3 +1353,40 @@ test('sidebar header icon buttons carry self-explanatory hover titles across urg
     else Reflect.deleteProperty(globalThis, 'localStorage');
   }
 });
+
+test('Goal search distinguishes namesakes even when narrowing to one ID and opens the chosen Goal', async () => {
+  const opened: string[] = [];
+  const goals = [
+    { goalId: 'release-east', title: 'Release review', activationState: 'active' },
+    { goalId: 'release-west', title: 'Release review', activationState: 'active', registeredAgents: ['editor'] },
+    { goalId: 'project-docs', title: 'Release notes', activationState: 'active' },
+  ];
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, {
+      threads: [], agents: [], sections: [], selectedId: null,
+      coreDirectory: { goals, pending: false, failure: null, retry() {}, open(id) { opened.push(id); } },
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    })); });
+    const root = renderer!.root;
+    await act(async () => root.findByProps({ 'aria-label': t('sidebar.search') }).props.onClick());
+    const search = (value: string) => act(async () => root.findByProps({ className: 'sidebar-search' }).props.onChange({ target: { value } }));
+    const row = (id: string) => root.findByProps({ 'data-core-goal': id });
+    await search('review');
+    for (const goal of goals.slice(0, 2)) {
+      assert.equal(row(goal.goalId).findAll(node => node.children.includes(goal.goalId)).length, 1);
+    }
+    await search('editor');
+    assert.equal(row('release-west').findAll(node => node.children.includes('release-west')).length, 1);
+    await search('WEST');
+    assert.equal(row('release-west').findAll(node => node.children.includes('release-west')).length, 1);
+    await act(async () => row('release-west').props.onClick());
+    assert.deepEqual(opened, ['release-west']);
+    await search('Release notes');
+    assert.equal(row('project-docs').findAll(node => node.children.includes('project-docs')).length, 0);
+    await search('docs');
+    assert.equal(row('project-docs').findAll(node => node.children.includes('project-docs')).length, 1);
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+  }
+});

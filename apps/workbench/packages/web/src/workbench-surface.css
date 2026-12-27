@@ -720,6 +720,14 @@
   white-space: nowrap;
 }
 
+.sidebar-goal-id {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .thread-right-meta {
   flex: none;
   margin-left: auto;
