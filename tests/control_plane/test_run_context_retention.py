@@ -621,3 +621,69 @@ def test_vision_batch_preserves_order_across_size_refusal_and_rejects_malformed_
         monkeypatch.setattr(retention, "_evaluate", lambda *args: {"runs": bad})
         with pytest.raises(ValueError, match="Invalid retained vision"):
             retention._project_visions(packets)
+
+
+def test_history_projects_vision_and_lifecycle_together_without_replacing_recorded_state(monkeypatch):
+    from loopx.control_plane import effect_runtime
+
+    calls = []
+    request = effect_runtime.effect_runtime_request
+
+    def observe(method, *args, **kwargs):
+        calls.append(method)
+        return request(method, *args, **kwargs)
+
+    monkeypatch.setattr(effect_runtime, "effect_runtime_request", observe)
+    run = _run(
+        "2026-08-09T00:00:00Z",
+        human_reward={"decision": "approve", "ignored": True},
+        controller_readiness={"decision_advisor_ready": True},
+        operator_gate={"decision": "approve"},
+        agent_vision={"agent_id": AGENT_ID, "vision_patch": {"vision_summary": "Review changes", "private": True}},
+        vision_checkpoint={"decision": "patched", "ignored": True},
+    )
+    result = compact_run(run)
+    assert result["lifecycle_flags"] == ["controller_ready", "reward_judged", "operator_approved", "refreshed"]
+    assert result["lifecycle_phase"] == "controller_ready"
+    assert result["agent_vision"] == {"agent_id": AGENT_ID, "vision_patch": {"vision_summary": "Review changes"}}
+    assert result["vision_checkpoint"] == {"decision": "patched"}
+    assert result["human_reward"] == {"decision": "approve"}
+    assert calls.count("runtime.run_compaction.project") == 1
+    assert not {"goal.vision_packet.compact", "work_item.lifecycle.evaluate"}.intersection(calls)
+
+    recorded = compact_run({**run, "lifecycle_phase": None})
+    assert recorded["lifecycle_phase"] is None and recorded["lifecycle_flags"] == result["lifecycle_flags"]
+    recorded = compact_run({**run, "lifecycle_flags": []})
+    assert recorded["lifecycle_flags"] == [] and recorded["lifecycle_phase"] == "controller_ready"
+
+    # A raw record with no public fields cannot imply a judgment.
+    sparse = compact_run({"human_reward": {"ignored": True}, "operator_gate": {}, "project_map": {}})
+    assert sparse["lifecycle_flags"] == ["mapped"]
+    assert "human_reward" not in sparse and "operator_gate" not in sparse
+
+
+def test_vision_only_history_keeps_unused_material_local():
+    # The unused object cannot cross the RPC boundary.
+    result = compact_run({"agent_vision": {"agent_id": AGENT_ID}, "unrelated": object()})
+    assert result["agent_vision"] == {"agent_id": AGENT_ID}
+    assert result["lifecycle_phase"] == "run_recorded"
+
+
+def test_history_keeps_goal_and_feedback_across_inline_request_limit(monkeypatch):
+    import pytest
+    from loopx.control_plane import effect_runtime
+
+    run = {
+        "human_reward": {"decision": "approve"},
+        "agent_vision": {"agent_id": AGENT_ID},
+        "unrelated": "x" * (effect_runtime.MAX_REQUEST_BYTES + 1),
+    }
+    compact = compact_run(run)
+    assert compact["agent_vision"] == {"agent_id": AGENT_ID}
+    assert compact["lifecycle_phase"] == "reward_judged"
+    assert "unrelated" not in compact
+
+    monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES)
+    with pytest.raises(effect_runtime.EffectRuntimeRejected) as error:
+        compact_run(run)
+    assert error.value.diagnostic_code == "request_too_large"
