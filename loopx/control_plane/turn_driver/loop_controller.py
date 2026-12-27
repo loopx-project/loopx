@@ -35,7 +35,7 @@ def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
             facts["historical_route_text"] = _historical_route_text(decision)
     # JSON numbers erase Python's int/float distinction and round large ints.
     # These are exact scalar codec facts, not precomputed admission decisions.
-    source = facts.get({"receipt": "execution", "disposition": "receipt"}.get(operation, "journal"))
+    source = facts.get({"receipt": "execution", "pending_after_failure": "execution", "disposition": "receipt"}.get(operation, "journal"))
     if isinstance(source, Mapping):
         failure = source.get("host_failure")
         scalars = {"host_attempt_count": source.get("host_attempt_count"),
@@ -274,6 +274,19 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     return facts
 
 
+def pending_after_failure(execution: Mapping[str, Any], *, resuming: bool) -> dict[str, Any]:
+    """Send recovery facts only. Provider output and task text stay local."""
+    facts = {k: execution[k] for k in (
+        "error_code", "effects", "result_kind", "resume_turn_key", "validation_stage",
+        "journal_observation", "recovery_decision", "host_failure",
+    ) if k in execution}
+    for key, field in (("validation", "status"), ("recovery", "planned")):
+        source = execution.get(key)
+        if isinstance(source, Mapping):
+            facts[key] = {field: source.get(field)}
+    return _controller_result("pending_after_failure", execution=facts, resuming=resuming)
+
+
 def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
     if failure is None:
         return {}
@@ -410,6 +423,7 @@ def direct_progress_eligible(
 def scheduled_turn_followups(
     decision: Mapping[str, Any], executions: Sequence[ScheduledTurnCheck], *,
     actor: Mapping[str, Any], obligation: str | None = None, wait_count: int = 0,
+    review_history: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
     if not executions:
@@ -421,10 +435,13 @@ def scheduled_turn_followups(
         pending_delegation=review_delegations(decision, actor.get("agent_id", "")) if obligation else None,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
         checks=[check.facts() for check in executions],
+        **(review_history or {}),
     )
     followups = result.get("followups", [])
     if not isinstance(followups, list):
         raise RuntimeError("TypeScript Turn controller returned invalid followups")
+    if review_history is not None and followups:
+        review_history["host_failure_count"] = result["host_failure_count"]
     return followups
 
 

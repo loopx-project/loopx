@@ -942,9 +942,8 @@ def advance_idle_session(
     actor: dict[str, Any],
     *,
     cancelled: Callable[[], bool] = lambda: False,
-    owner_wake: bool = False,
 ) -> dict[str, Any] | None:
-    owner_wake = owner_wake or bool(getattr(service, "_wake_id", None))
+    owner_wake = bool(getattr(service, "_wake_id", None))
     agent = actor["agent_id"]
     session = actor["session_id"]
     session_row = service.store.load_session(session) or {}
@@ -1045,8 +1044,8 @@ def advance_idle_session(
             from .managed_progress import settle_interrupted_review
 
             packet = guard.get("replan_action_packet")
-            if (session_row.get("last_error_code") == "server_restarted" and isinstance(packet, dict)
-                    and not cancelled() and settle_interrupted_review(service, actor, packet)):
+            if (isinstance(packet, dict) and not cancelled() and settle_interrupted_review(
+                    service, actor, packet, restarted=session_row.get("last_error_code") == "server_restarted")):
                 record_check(service.controller, session, "checking")
                 return None
             return material_review(guard)

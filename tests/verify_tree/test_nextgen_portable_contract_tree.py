@@ -15,8 +15,11 @@ import os
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 
 def _cli_executable() -> list[str]:
@@ -771,182 +774,146 @@ def test_vt_turn_01_quota_admission_replay_and_settlement_binding(tmp_path: Path
     assert rec_payload["completion_receipt"] is not None
 
 
-def test_vt_handoff_01_mode_switch_obsolete_lease_ignore_and_transfer(tmp_path: Path) -> None:
-    """VT-HANDOFF-01: Canonical handoff-mode switch, obsolete lease/display isolation, transfer replay, and release."""
+def _bootstrap_peers(
+    root: Path, goal_id: str, provider: str, agents: tuple[str, str], *, file_mode: str,
+) -> tuple[Callable[..., dict[str, Any]], Path, Path]:
+    home_dir, project_dir = root / "home", root / "project"
+    home_dir.mkdir(parents=True)
+    project_dir.mkdir(parents=True)
+    runtime_root = home_dir / ".loopx"
+    runtime = ("--runtime-root", str(runtime_root))
+
+    def invoke(*args: str) -> dict[str, Any]:
+        rc, payload, proc = _run_json(*runtime, *args, cwd=project_dir, home_dir=home_dir)
+        assert rc == 0 and payload["ok"] is True, (args, payload, proc.stderr)
+        return payload
+
+    # Leave the default SQLite installation untouched. Only File needs an override.
+    if provider == "file":
+        config = root / "goal-storage.json"
+        config.write_text(json.dumps({
+            "schema_version": "loopx_goal_storage_defaults_v1",
+            "new_goal_provider": provider,
+            "canonical_creation": True,
+            "new_goal_handoff_mode": file_mode,
+        }), encoding="utf-8")
+        options = ("--namespace", "goal_storage", "--config-json", str(config))
+        plan = invoke("machine-config", "preview", *options)
+        invoke("machine-config", "apply", *options, "--expected-plan-revision", plan["plan_revision"], "--execute")
+
+    boot = invoke(
+        "bootstrap", "--project", str(project_dir), "--goal-id", goal_id,
+        "--objective", "Verify portable multi-agent task ownership and admission.",
+    )
+    assert boot["storage_selection"]["ok"] is True
+    assert boot["storage_selection"]["provider"] == provider
+    if file_mode == "hard_lease":
+        assert boot["storage_selection"]["handoff_mode"] == "hard_lease"
+    registry = project_dir / ".loopx" / "registry.json"
+    assert registry.is_file()
+
+    def call(*args: str) -> dict[str, Any]:
+        return invoke("--registry", str(registry), *args)
+
+    call(
+        "configure-goal", "--goal-id", goal_id, "--quota-compute", "1", "--agent-model", "peer_v1",
+        "--registered-agent", agents[0], "--registered-agent", agents[1], "--execute",
+    )
+    return call, registry, runtime_root
+
+
+def _assert_no_spend(runtime_root: Path, goal_id: str) -> None:
+    index = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
+    if index.is_file():
+        for line in index.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                assert json.loads(line).get("classification") != "quota_slot_spent"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_vt_handoff_01_mode_switch_obsolete_lease_ignore_and_transfer(tmp_path: Path, provider: str) -> None:
+    """VT-HANDOFF-01: A historical transfer cannot revive execution or change the next owner."""
     goal_id = "vt-handoff"
-    project_dir, home_dir, registry_path, runtime_root = _bootstrap_isolated_goal(
-        tmp_path,
-        goal_id=goal_id,
-        agents=("agent-a", "agent-b"),
+    call, registry_path, runtime_root = _bootstrap_peers(
+        tmp_path, goal_id, provider, ("agent-a", "agent-b"), file_mode="hard_lease",
     )
-    base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
+    goal = ("--goal-id", goal_id)
     reg_goal = json.loads(registry_path.read_text(encoding="utf-8"))["goals"][0]
-    raw_state = Path(str(reg_goal["state_file"]))
-    state_file = raw_state if raw_state.is_absolute() else (project_dir / raw_state)
+    state_file = registry_path.parent.parent / reg_goal["state_file"]
 
-    rc_s0, show0, p_s0 = _run_json(
-        *base_args, "handoff-mode", "show", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir,
-    )
-    assert rc_s0 == 0 and show0["handoff_mode"] == "hard_lease", p_s0.stderr
-    assert show0["source"] == "canonical_provider"
+    mode = call("handoff-mode", "show", *goal)
+    assert mode["handoff_mode"] == "hard_lease" and mode["source"] == "canonical_provider"
+    for target in ("soft_claim", "hard_lease"):
+        result = call("handoff-mode", "set", *goal, "--mode", target, "--operation-id", f"vt-mode-{target}")
+        assert result["changed"] is True
+        if target == "soft_claim":
+            assert call("handoff-mode", "show", *goal)["handoff_mode"] == target
 
-    rc_soft, set_soft, p_soft = _run_json(
-        *base_args,
-        "handoff-mode",
-        "set",
-        "--goal-id",
-        goal_id,
-        "--mode",
-        "soft_claim",
-        "--operation-id",
-        "vt-mode-soft",
-        cwd=project_dir,
-        home_dir=home_dir,
+    added = call(
+        "todo", "add", *goal, "--role", "agent", "--priority", "P1", "--text",
+        "Verify canonical handoff and lease inspection", "--claimed-by", "agent-a",
+        "--operation-id", "vt-handoff-add", "--execute",
     )
-    assert rc_soft == 0 and set_soft["changed"] is True, p_soft.stderr
-    rc_s1, show1, _ = _run_json(
-        *base_args, "handoff-mode", "show", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir,
-    )
-    assert rc_s1 == 0 and show1["handoff_mode"] == "soft_claim"
-
-    rc_hard, set_hard, p_hard = _run_json(
-        *base_args,
-        "handoff-mode",
-        "set",
-        "--goal-id",
-        goal_id,
-        "--mode",
-        "hard_lease",
-        "--operation-id",
-        "vt-mode-hard",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_hard == 0 and set_hard["changed"] is True, p_hard.stderr
-
-    rc_add, added, p_add = _run_json(
-        *base_args,
-        "todo",
-        "add",
-        "--goal-id",
-        goal_id,
-        "--role",
-        "agent",
-        "--priority",
-        "P1",
-        "--text",
-        "Verify canonical handoff and lease inspection",
-        "--claimed-by",
-        "agent-a",
-        "--operation-id",
-        "vt-handoff-add",
-        "--execute",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_add == 0 and added["ok"] is True, p_add.stderr
-    todo_id = str(added["todo_id"])
-
-    rc_acq, acq, p_acq = _run_json(
-        *base_args,
-        "task-lease",
-        "acquire",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        "agent-a",
-        "--idempotency-key",
-        "vt-h-a1",
-        "--expected-version",
-        "0",
-        "--ttl-seconds",
-        "600",
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_acq == 0 and acq["acquired"] is True and acq["lease"]["version"] == 1, p_acq.stderr
+    todo_id = added["todo_id"]
+    task = (*goal, "--todo-id", todo_id)
+    sender = ("--owner", "agent-a", "--idempotency-key", "vt-h-a1")
+    acq = call("task-lease", "acquire", *task, *sender, "--expected-version", "0", "--ttl-seconds", "600")
+    assert acq["acquired"] is True and acq["lease"]["version"] == 1
 
     obsolete_lease = runtime_root / "goals" / goal_id / "task-leases" / f"{todo_id}.json"
     obsolete_lease.parent.mkdir(parents=True, exist_ok=True)
     obsolete_bytes = json.dumps({"owner": "stale-agent", "version": 999}).encode("utf-8")
     obsolete_lease.write_bytes(obsolete_bytes)
+    state = state_file.read_bytes()
     state_file.unlink()
-
-    rc_insp, insp, p_insp = _run_json(
-        *base_args,
-        "task-lease",
-        "inspect",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        cwd=project_dir,
-        home_dir=home_dir,
-    )
-    assert rc_insp == 0 and insp["active"] is True, p_insp.stderr
-    assert insp["lease"]["owner"] == "agent-a" and insp["lease"]["version"] == 1
+    insp = call("task-lease", "inspect", *task)
+    assert insp["active"] is True and insp["lease"]["owner"] == "agent-a" and insp["lease"]["version"] == 1
     assert insp["lease_path"] is None and insp["legacy_fallback_used"] is False
     assert obsolete_lease.read_bytes() == obsolete_bytes
     assert not state_file.exists()
 
     state_file.write_text("---\nhandoff_mode: soft_claim\n", encoding="utf-8")
-    rc_s2, show2, _ = _run_json(
-        *base_args, "handoff-mode", "show", "--goal-id", goal_id, cwd=project_dir, home_dir=home_dir,
-    )
-    assert rc_s2 == 0 and show2["handoff_mode"] == "hard_lease"
+    assert call("handoff-mode", "show", *goal)["handoff_mode"] == "hard_lease"
 
-    transfer_args = (
-        *base_args,
-        "task-lease",
-        "transfer",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        "agent-a",
-        "--idempotency-key",
-        "vt-h-a1",
-        "--expected-version",
-        "1",
-        "--new-owner",
-        "agent-b",
-        "--new-idempotency-key",
-        "vt-h-b1",
-        "--transfer-claim",
-        "--ttl-seconds",
-        "600",
+    transfer = (
+        "task-lease", "transfer", *task, *sender, "--expected-version", "1", "--new-owner", "agent-b",
+        "--new-idempotency-key", "vt-h-b1", "--transfer-claim", "--ttl-seconds", "600",
     )
-    rc_tr, transferred, p_tr = _run_json(*transfer_args, cwd=project_dir, home_dir=home_dir)
-    assert rc_tr == 0 and transferred["transferred"] is True and transferred["transfer_claim"] is True, p_tr.stderr
-    assert transferred["claimed_by"] == "agent-b"
-    assert transferred["lease"]["version"] == 2 and transferred["lease"]["lease_epoch"] == 2
+    moved = call(*transfer)
+    assert moved["transferred"] is True and moved["transfer_claim"] is True
+    assert moved["claimed_by"] == "agent-b"
+    assert moved["lease"]["version"] == 2 and moved["lease"]["lease_epoch"] == 2
 
-    rc_rep, replayed, p_rep = _run_json(*transfer_args, cwd=project_dir, home_dir=home_dir)
-    assert rc_rep == 0 and replayed["status"] == "replayed", p_rep.stderr
-    assert replayed["original_receipt"] == transferred["original_receipt"]
-    assert replayed["lease"]["version"] == 2
+    def replay() -> None:
+        result = call(*transfer)
+        assert result["status"] == "replayed"
+        assert result["original_receipt"] == moved["original_receipt"]
+        assert result["lease"]["version"] == 2
 
-    rc_rel, released, p_rel = _run_json(
-        *base_args,
-        "task-lease",
-        "release",
-        "--goal-id",
-        goal_id,
-        "--todo-id",
-        todo_id,
-        "--owner",
-        "agent-b",
-        "--idempotency-key",
-        "vt-h-b1",
-        "--expected-version",
-        "2",
-        cwd=project_dir,
-        home_dir=home_dir,
+    replay()
+    released = call(
+        "task-lease", "release", *task, "--owner", "agent-b", "--idempotency-key", "vt-h-b1",
+        "--expected-version", "2",
     )
-    assert rc_rel == 0 and released["released"] is True and released["lease"]["status"] == "released", p_rel.stderr
+    assert released["released"] is True and released["lease"]["status"] == "released"
+    replay()
+    current = call("task-lease", "inspect", *task)
+    assert current["active"] is False
+    assert current["lease"]["status"] == "released" and current["lease"]["owner"] == "agent-b"
+    assert current["lease"]["version"] == current["lease"]["lease_epoch"] == 2
+
+    # Restore the workspace for normal admission. Neither guard is given a Todo hint.
+    state_file.write_bytes(state)
+    guard = ("quota", "should-run", *goal, "--context-delivery", "off", "--agent-id")
+    previous = call(*guard, "agent-a")
+    receiver = call(*guard, "agent-b")
+    assert previous["should_run"] is False and not previous.get("selected_todo")
+    assert receiver["should_run"] is True and receiver["selected_todo"]["todo_id"] == todo_id
+    assert receiver["selected_todo"]["claimed_by"] == "agent-b"
+    assert previous["quota"]["spent_slots"] == receiver["quota"]["spent_slots"] == 0
+    _assert_no_spend(runtime_root, goal_id)
+
+
 def test_vt_portable_05_quota_selection_claim_exclusion_and_user_gate_parity(
     tmp_path: Path,
 ) -> None:
@@ -957,91 +924,8 @@ def test_vt_portable_05_quota_selection_claim_exclusion_and_user_gate_parity(
 
     def _run_provider_gate_parity(provider: str) -> dict[str, Any]:
         root = tmp_path / provider
-        home_dir = root / "home"
-        home_dir.mkdir(parents=True, exist_ok=True)
-        project_dir = root / "project"
-        project_dir.mkdir(parents=True, exist_ok=True)
-        runtime_root = home_dir / ".loopx"
-
-        if provider != "sqlite":
-            cfg_file = root / "goal-storage.json"
-            cfg_file.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "loopx_goal_storage_defaults_v1",
-                        "new_goal_provider": provider,
-                        "canonical_creation": True,
-                        "new_goal_handoff_mode": "soft_claim",
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            rc_p, prev, p_p = _run_json(
-                "--runtime-root",
-                str(runtime_root),
-                "machine-config",
-                "preview",
-                "--namespace",
-                "goal_storage",
-                "--config-json",
-                str(cfg_file),
-                cwd=project_dir,
-                home_dir=home_dir,
-            )
-            assert rc_p == 0 and prev["ok"] is True, (prev, p_p.stderr)
-            rc_a, applied, p_a = _run_json(
-                "--runtime-root",
-                str(runtime_root),
-                "machine-config",
-                "apply",
-                "--namespace",
-                "goal_storage",
-                "--config-json",
-                str(cfg_file),
-                "--expected-plan-revision",
-                str(prev["plan_revision"]),
-                "--execute",
-                cwd=project_dir,
-                home_dir=home_dir,
-            )
-            assert rc_a == 0 and applied["ok"] is True, (applied, p_a.stderr)
-
-        rc_b, boot, proc_b = _run_json(
-            "--runtime-root",
-            str(runtime_root),
-            "bootstrap",
-            "--project",
-            str(project_dir),
-            "--goal-id",
-            goal_id,
-            "--objective",
-            "Verify portable multi-agent quota selection and user_gate resolution.",
-            cwd=project_dir,
-            home_dir=home_dir,
-        )
-        assert rc_b == 0 and boot["storage_selection"]["provider"] == provider, (boot, proc_b.stderr)
-        registry_path = project_dir / ".loopx" / "registry.json"
-        base_args = ("--registry", str(registry_path), "--runtime-root", str(runtime_root))
-
-        def _call(*args: str) -> dict[str, Any]:
-            rc, payload, proc = _run_json(*base_args, *args, cwd=project_dir, home_dir=home_dir)
-            assert rc == 0 and payload["ok"] is True, (args, payload, proc.stderr)
-            return payload
-
-        _call(
-            "configure-goal",
-            "--goal-id",
-            goal_id,
-            "--quota-compute",
-            "1",
-            "--agent-model",
-            "peer_v1",
-            "--registered-agent",
-            "worker-a",
-            "--registered-agent",
-            "worker-b",
-            "--execute",
+        _call, _, runtime_root = _bootstrap_peers(
+            root, goal_id, provider, ("worker-a", "worker-b"), file_mode="soft_claim",
         )
 
         blocked_a = _call(
@@ -1157,17 +1041,7 @@ def test_vt_portable_05_quota_selection_claim_exclusion_and_user_gate_parity(
         assert guard_a_resumed["should_run"] is True
         assert guard_a_resumed["selected_todo"]["todo_id"] == blocked_a
 
-        index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
-        index_rows = (
-            [
-                json.loads(line)
-                for line in index_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            if index_path.is_file()
-            else []
-        )
-        assert not any(row.get("classification") == "quota_slot_spent" for row in index_rows)
+        _assert_no_spend(runtime_root, goal_id)
 
         return {
             "a_blocked_requires_user": guard_a_blocked["requires_user_action"],

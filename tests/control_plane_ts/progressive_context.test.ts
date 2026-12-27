@@ -719,7 +719,7 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
         content: {
           status: "loaded", ok: true, read_complete: true, decision_read_from_provider: true,
           legacy_fallback_used: false, provider_revision: "rev-1",
-          goal_acceptance_contract: {outcome_requirements: {
+          goal_acceptance_contract: {goal_objective: {objective: "Keep the revised goal", revision: 3}, outcome_requirements: {
             schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 3,
             outcomes: [
               makeOutcome("first", "Retain complete requirement A. ".repeat(260)),
@@ -768,6 +768,7 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
       else parent[key] = structuredClone(edit.from ? get(request, edit.from) : edit.value);
     }
     return applied.initial_read_plan as {
+      opening: {selections: {pointer: string}[]};
       plan: {selections: {pointer: string}[]};
       deferred_suggested_outcomes?: string[];
       opening_context_instruction?: string;
@@ -775,6 +776,9 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
   };
   const initialPlan = readInitialPlan(12000, "cap-1");
   const pointers = initialPlan.plan.selections.map(row => row.pointer);
+  const opening = initialPlan.opening.selections.map(row => row.pointer);
+  assert.ok(opening.some(path => path.endsWith("/goal_objective") || path.endsWith("/goal_objective/objective")));
+  assert.ok(!opening.some(path => path.includes("/outcome_requirements")));
   assert.ok(!pointers.includes(prefix + "/0") && !pointers.includes(prefix + "/1"));
   assert.ok(pointers.includes(prefix + "/0/id") && pointers.includes(prefix + "/0/objective") && pointers.includes(prefix + "/0/revision"));
   assert.ok(pointers.includes(prefix + "/1/id") && pointers.includes(prefix + "/1/objective") && pointers.includes(prefix + "/1/revision"));

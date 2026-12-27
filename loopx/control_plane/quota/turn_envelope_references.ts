@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { AGENT_SCOPE_FRONTIER_ACTIONS } from "../agents/agent_scope_frontier.generated.ts";
 import {
-  exploreResultWritebackAffordance, omitUnboundExploreResultWriteback, referenceExploreResultWriteback,
+  exploreResultWritebackAffordance, omitUnboundExploreResultWriteback, referenceExploreResultDelivery, referenceExploreResultWriteback,
 } from "../capabilities/explore_context_delivery.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { assertSupportedQuotaPacket, SETTLEMENT_PLAN_SCHEMA_VERSION } from "../effect_program.ts";
@@ -14,7 +14,7 @@ import { REPLAN_SETTLEMENT_CONTRACT_SCHEMA } from "../work_items/replan_settleme
 import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../work_items/stride_policy.ts";
 import {
   contextProjectionChanges, contextProjectionIdentity, contextProjectionRetainFields,
-  contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
+  contextSourceIdentity, projectQuotaDiagnostics, resolveQuotaSummaryLanes, type ProjectionSourceValues,
 } from "./diagnostic_projection.ts";
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
@@ -71,6 +71,31 @@ export function replanAuthoringContract(payload: JsonObject, precision?: ReplanR
   const {vision_authoring_ref: _reference, ...fields} = contract;
   const resolved = {...fields, vision_authoring: step.vision_authoring};
   return precision?.retain(resolved, contract) ?? resolved;
+}
+
+export function referenceCliContext(
+  request: JsonObject, source: JsonObject, payload: JsonObject, identity: ReplanValueIdentity,
+): JsonObject {
+  if (request.vision_audit === true) payload = referenceVisionContinuation(payload, identity);
+  if (jsonObject(request.diagnostics)) payload = projectQuotaDiagnostics(payload, request.diagnostics as JsonObject);
+  if (request.goal_acceptance === true) payload = referenceGoalAcceptance(payload, identity);
+  if (request.replan_authoring === true) {
+    const shared = referenceReplanAuthoring(payload, identity);
+    if (shared !== payload) {
+      const packet = object(shared.replan_action_packet);
+      payload = {...shared, replan_action_packet: {...packet, payload_compaction: {
+        schema_version: "quota_cli_replan_action_compaction_v0", mode: "compact_hot_path",
+        compacted_fields: ["writeback_contract.vision_authoring"],
+        projection_ref: object(packet.writeback_contract).vision_authoring_ref,
+      }}};
+    }
+  }
+  if (request.task_title === true) payload = referenceCurrentTaskTitle(payload);
+  if (request.explore_guidance === true) payload = referenceExploreGuidance(payload);
+  if (request.refresh_result === true) payload = referenceExploreResultDelivery(payload, request.source_number_tokens);
+  // References and diagnostic caps share one edit transport. Untouched facts
+  // stay in the original caller, including numbers JSON.parse cannot retain.
+  return contextProjectionChanges(source, payload);
 }
 
 export function referenceReplanAuthoring(payload: JsonObject,

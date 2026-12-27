@@ -922,7 +922,7 @@ def _run_mounted_external_pack_attestation(
     pack_id: str,
     core_repo_root: Path,
     suite: str | None = None,
-    timeout_seconds: float = 1200.0,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Invoke ``scripts/run_verify_tree_pack.py`` and return its public-safe attestation receipt."""
     import sys
@@ -946,6 +946,7 @@ def _run_mounted_external_pack_attestation(
         ]
         if suite:
             cmd.extend(["--suite", suite])
+        # One child runs the entire pack. Only apply a deadline requested by the caller.
         subprocess.run(
             cmd,
             cwd=tmpdir,
