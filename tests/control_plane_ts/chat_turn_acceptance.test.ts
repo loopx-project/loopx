@@ -474,3 +474,43 @@ test("the Effect boundary rejects malformed digests and observations", () => {
     /count must not be negative/,
   );
 });
+
+test("explicit recovery dispatches only the original unstarted member input without new writes", () => {
+  const queued = settledPacket("queued");
+  const execution = {
+    started_at: false, first_event_at: false, completed_at: false,
+    upstream_turn_id: false, response: false, error_code: false, error: false,
+  };
+  const proof = {
+    turn_id: "accepted-turn", session_mode: "managed_runtime", adapter_kind: "oar_runtime",
+    managed_member: true, last_error_code: "resume_failed", continue_goal: null,
+    queued_count: 1, client_count: 1, execution, delta_count: 0,
+    has_files: false, event_count: 1, message_count: 1,
+  };
+  const plan = planChatTurnAcceptance({...queued, queued_resume: proof});
+  assert.equal(plan.kind, "accepted");
+  if (plan.kind !== "accepted") throw new Error("expected same-turn recovery");
+  assert.equal(plan.disposition, "replayed");
+  assert.equal(plan.resumed_turn_id, queued.matching_turn.turn_id);
+  assert.equal(plan.dispatch.kind, "required");
+  assert.ok(Object.values(plan.writes).every(value => value === false));
+
+  for (const other of [
+    packet(), preparedPacket(), ...["starting", "running", "completed", "failed"].map(settledPacket),
+    {...queued, active_turn: null}, {...queued, prepared_turn: {count: 2}},
+    {...queued, transcript: {count: 0}}, {...queued, queued_event: {count: 2}},
+    {...queued, request: {...queued.request, client_turn_id: "other"}},
+    {...queued, request: {...queued.request, execution_message_sha256: textDigest("different")}},
+    {...queued, transcript: {...queued.transcript, display_message_sha256: textDigest("changed")}},
+  ]) {
+    assert.equal(planChatTurnAcceptance({...other, queued_resume: proof}).kind, "rejected");
+  }
+  for (const change of [
+    {turn_id: "other"}, {session_mode: "attached"}, {adapter_kind: "other"}, {managed_member: false},
+    {last_error_code: null}, {continue_goal: false}, {continue_goal: true}, {queued_count: 2},
+    {client_count: 2}, {delta_count: 1}, {execution: {}}, {has_files: true}, {event_count: 2}, {message_count: 2},
+    ...Object.keys(execution).map(key => ({execution: {...execution, [key]: true}})),
+  ]) {
+    assert.equal(planChatTurnAcceptance({...queued, queued_resume: {...proof, ...change}}).kind, "rejected");
+  }
+});

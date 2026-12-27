@@ -180,11 +180,12 @@ test('handoff starts with continuation on and shows the registered minimum witho
 
 test('a long cadence is never labeled stalled while an unavailable checkout gets an explicit recovery', async () => {
   const { continuationNotice } = await import('../src/components/OriginalConversations');
-  const { t: tr, formatDateTime } = await import('../src/i18n');
+  const { t: tr } = await import('../src/i18n');
+  const { formatWakeLabel } = await import('../src/loopx/next-wake');
   const now = Date.UTC(2031, 0, 2, 2);
   const nextAt = now + 720 * 60_000;
   const snapshot = { state: 'scheduled', checkedAt: now - 200_000, nextAt, worktree: false, action: null };
-  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.earliest', formatDateTime(nextAt)), retry: false });
+  assert.deepEqual(continuationNotice(snapshot, now), { text: tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt, now)!, retry: false });
   assert.deepEqual(continuationNotice(snapshot, nextAt + 1), { text: tr('loopx.handoff.outdated'), retry: true });
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required', checkedAt: now }, now)?.retry, false);
   assert.equal(continuationNotice({ ...snapshot, state: 'workspace_required' }, now)?.retry, true);
@@ -197,7 +198,8 @@ test('a long cadence is never labeled stalled while an unavailable checkout gets
 
 test('the managed reader keeps the receiver status and its actions together outside the scrolling messages', async t => {
   const { ManagedConversation } = await import('../src/components/OriginalConversations');
-  const { t: tr, formatDateTime, localeTag } = await import('../src/i18n');
+  const { t: tr, localeTag } = await import('../src/i18n');
+  const { formatWakeLabel } = await import('../src/loopx/next-wake');
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
   Object.assign(globalThis, { React });
   t.after(() => {
@@ -255,12 +257,12 @@ test('the managed reader keeps the receiver status and its actions together outs
   const hours = new Intl.NumberFormat(localeTag(), { style: 'unit', unit: 'hour', unitDisplay: 'long' });
   assert.equal(bar.findByProps({ className: 'agent-handoff-cadence' }).children.join(''), tr('loopx.handoff.minimum', hours.format(12)));
   const schedule = () => bar.findByProps({ role: 'status' }).findByType('span').children.join('');
-  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
   // Older Core responses can omit the preparation flag. A fresh check still follows re-enabling.
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
   assert.equal(bar.findAllByProps({ role: 'status' }).length, 0);
   await act(async () => { bar.findByProps({ role: 'switch' }).props.onClick(); });
-  assert.equal(schedule(), tr('loopx.handoff.earliest', formatDateTime(nextAt)));
+  assert.equal(schedule(), tr('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(nextAt)!);
 });
 
 test('a recent native reply ends its long submission without renewing unrelated or expired checks', async () => {
@@ -509,20 +511,27 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', '
       return;
     }
     await act(async () => t.mock.timers.tick(10_000));
+    assert.equal(stalled[0].aborted, false);
+    assert.ok(text().includes(tr('loopx.original.loadingHistory')));
+    assert.equal(checks, 1);
+    await act(async () => t.mock.timers.tick(90_000));
+    assert.equal(stalled[0].aborted, false);
+    assert.equal(checks, 1, 'elapsed time does not discard or duplicate the read');
+    const retry = ui.root.findByProps({ role: 'status' }).findByType('button');
+    await act(async () => retry.props.onClick());
     assert.equal(stalled[0].aborted, true);
-    const retry = ui.root.findByProps({ role: 'alert' }).findByType('button');
-    if (stall === 'directory') await act(async () => t.mock.timers.tick(20_000));
-    else await act(async () => retry.props.onClick());
     assert.equal(checks, 2, 'recheck registration before retrying the transcript');
     if (stall === 'persistent' || stall === 'revoked') {
-      await act(async () => t.mock.timers.tick(15_000));
-      const alert = ui.root.findByProps({ role: 'alert' });
-      assert.ok(!text().includes(tr('common.loading')));
+      await act(async () => t.mock.timers.tick(45_000));
       assert.deepEqual(reads, ['GET ' + directory, 'GET ' + directory]);
-      if (stall === 'revoked') return;
-      assert.equal(stalled[1].aborted, true);
+      if (stall === 'revoked') {
+        assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+        return;
+      }
+      assert.equal(stalled[1].aborted, false);
       blocked = false;
-      await act(async () => alert.findByType('button').props.onClick());
+      await act(async () => ui.root.findByProps({ role: 'status' }).findByType('button').props.onClick());
+      assert.equal(stalled[1].aborted, true);
     }
     assert.match(text(), /Verified result/);
     assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)/);
@@ -549,12 +558,15 @@ test('operator link loads inline history once and loses both reply and text on r
   const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
   Object.assign(globalThis, { React });
   const reads: string[] = [];
+  let finish!: () => void;
+  const slow = new Promise<void>(resolve => { finish = resolve; });
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     reads.push(path);
     if (path.includes('native-turn?')) return Response.json({
       ok: true, available: true, session_id: 'received', managed_agent_id: 'editor',
     });
     if (reads.length > 1) return new Response(null, { status: 403 });
+    await slow;
     assert.equal(new Headers(init.headers).get('X-LoopX-Managed-History'), '"edition"');
     return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
       managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: [session],
@@ -573,6 +585,10 @@ test('operator link loads inline history once and loses both reply and text on r
     handoff, active: true, operatorLinkId: 'reader', token: 'test',
   })); });
   const text = () => JSON.stringify(ui.toJSON());
+  await act(async () => t.mock.timers.tick(22_000));
+  assert.equal(reads.filter(path => !path.includes('native-turn?')).length, 1);
+  assert.doesNotMatch(text(), /Visible chapter|textarea/);
+  await act(async () => finish());
   assert.match(text(), /Visible chapter/);
   assert.doesNotMatch(text(), /Private setup|data-managed-controls/);
   assert.equal(ui.root.findAllByType('textarea').length, 1);
@@ -789,4 +805,85 @@ test('handoff quota guidance never suggests changing the locked executor', async
   assert.match(en['loopx.handoff.quota'], /same selection/i);
   assert.match(zh['loopx.handoff.quota'], /重试原选择/);
   assert.match(ja['loopx.handoff.quota'], /同じ選択/);
+});
+
+test('a bound return shows only previous text while Core is blocked, then replaces it or forgets it on denial', async t => {
+  const { LaunchedConversation, RecentReplies } = await import('../src/components/OriginalConversations');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const replies = new RecentReplies();
+  let ui!: ReactTestRenderer;
+  t.after(() => {
+    act(() => ui?.unmount());
+    replies.clear();
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  const row = { ...session, goal_instance_id: null };
+  const success = (text: string) => Response.json({
+    ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
+    goal_instance_id: null, sessions: [row], history: {
+      ok: true, schema_version: 'loopx_chat_store_v1', session: row,
+      messages: [{ role: 'user', message_id: 'q', turn_id: 'q', text: 'Chapter?' },
+        { role: 'agent', message_id: 'a', turn_id: 'q', text }],
+    },
+  });
+  let finish!: (response: Response) => void;
+  let inspections = 0;
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('?goal_id=')) return new Promise<Response>(resolve => { finish = resolve; });
+    if (path.includes('native-turn?')) inspections++;
+    return Response.json({}, { status: 404 });
+  });
+  const open = async (key: string, thread = 'one', instance: string | null = null, readOnly = false) => {
+    const child = React.createElement(LaunchedConversation, {
+      key, active: true, token: 'test', recent: { replies, thread }, readOnly,
+      binding: { goalId: 'book', goalAgentId: 'source', goalInstanceId: instance, managedAgentId: 'editor',
+        workspace: 'book', permission: 'workspace_auto', managedLaunch: { sessionId: 'received', confirmed: true } },
+    });
+    await act(async () => { if (ui) ui.update(child); else ui = create(child); });
+  };
+  const text = () => JSON.stringify(ui.toJSON());
+  await open('fresh');
+  assert.equal(inspections, 0);
+  await act(async () => finish(success('First answer')));
+  assert.match(text(), /First answer/);
+  await open('foreign', 'two');
+  assert.doesNotMatch(text(), /First answer/);
+  await open('new lifetime', 'one', 'other');
+  assert.doesNotMatch(text(), /First answer/);
+  await open('link', 'one', null, true);
+  assert.doesNotMatch(text(), /First answer/);
+  await open('return');
+  assert.match(text(), /original-preview/);
+  assert.match(text(), /Chapter\?/);
+  assert.match(text(), /First answer/);
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  assert.equal(ui.root.findAllByProps({ className: 'original-messages original-preview' })[0].findAllByType('button').length, 0);
+  const previous = finish;
+  await open('passed over');
+  await act(async () => t.mock.timers.tick(100));
+  assert.equal(finish, previous);
+  await act(async () => t.mock.timers.tick(40));
+  const stale = finish;
+  assert.notEqual(stale, previous);
+  await open('again');
+  await act(async () => t.mock.timers.tick(140));
+  await act(async () => stale(success('Wrong generation')));
+  assert.doesNotMatch(text(), /Wrong generation/);
+  await act(async () => finish(success('New answer')));
+  assert.match(text(), /New answer/);
+  assert.doesNotMatch(text(), /First answer|original-preview/);
+  await open('expire');
+  await act(async () => t.mock.timers.tick(300_001));
+  assert.doesNotMatch(text(), /New answer|original-preview/);
+  await act(async () => finish(success('New answer')));
+  await open('deny');
+  await act(async () => t.mock.timers.tick(140));
+  assert.match(text(), /New answer/);
+  await act(async () => finish(Response.json({}, { status: 403 })));
+  assert.doesNotMatch(text(), /New answer/);
+  await open('after denial');
+  assert.doesNotMatch(text(), /New answer|original-preview/);
 });

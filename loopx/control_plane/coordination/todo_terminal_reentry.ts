@@ -22,6 +22,7 @@ export function requiresReentrySettlement(input: CoordinationTodoTerminalLifecyc
 export async function verifyReentrySettlement(runtimeRoot: string,
   input: CoordinationTodoTerminalLifecycleInput): Promise<JsonObject> {
   const {readQuotaSettlementSnapshot, readQuotaSettlementFromSnapshot,
+    indexedEvents,
     isHistoricalNonCloseoutSuccessorReplanCompletion,
     QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA} = await import("../quota/settlement_readback.ts");
   const snapshot = await readQuotaSettlementSnapshot(runtimeRoot, input.goal_id);
@@ -56,7 +57,7 @@ export async function verifyReentrySettlement(runtimeRoot: string,
     todo_id: input.todo_id, turn_instance_id: turn,
     infer_turn_instance_id: false, allow_unbound_binding: false}, snapshot);
   const historicalNonCloseoutSuccessorReplan = isHistoricalNonCloseoutSuccessorReplanCompletion(
-    snapshot.eventsByTurn.get(turn) ?? [],
+    indexedEvents(snapshot, input.goal_id, input.actor_agent_id, turn),
     resolvedIdentity,
     jsonObject(readback.heartbeat_receipt),
     jsonObject(readback.completion_event),

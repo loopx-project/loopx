@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -14,6 +15,7 @@ from ..capabilities.pr_review_queue import (
     build_pull_request_review_queue_observation,
     normalize_fresh_audit_exact_heads,
     resolve_private_verify_tree_mount,
+    run_private_verify_tree_for_review,
 )
 from ..capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
@@ -21,6 +23,7 @@ from ..capabilities.machine_configuration.builtins import (
 from ..capabilities.machine_configuration.store import read_machine_configuration
 from ..capabilities.pr_review_queue.model_coverage import current_review_model_family
 from ..capabilities.pr_review_queue.result_check import check_review_result
+from ..capabilities.pr_review_queue.review_body import review_agent_header
 from ..capabilities.pr_review_queue.readiness_observation import (
     observation_key,
     read_readiness_observations,
@@ -38,6 +41,7 @@ from ..capabilities.pr_review_queue.multirepo_scan import (
 )
 from ..file_lock import exclusive_file_lock
 from ..codex_app_thread_activity import current_codex_execution_identity
+from ..hosts.agy.thread_activity import current_antigravity_execution_identity
 from ..control_plane.projects.registry_codec import load_registry
 from ..pr_review import (
     build_pr_review_packet,
@@ -182,6 +186,17 @@ def register_pr_review_command(
         help="Filter PR review queue to optimistic fast_lane or redline slow_lane items.",
     )
     parser.add_argument(
+        "--anti-entropy-review",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Override persistent pull_request_review.anti_entropy_review for this run: "
+            "attach (--anti-entropy-review) or omit (--no-anti-entropy-review) the 4 "
+            "anti-entropy semantic review checklist items on slow_lane items as advisory "
+            "risk_notes. Default off when unconfigured; fast_lane stays unchanged."
+        ),
+    )
+    parser.add_argument(
         "--since",
         help="Only include PRs active since this ISO timestamp or YYYY-MM-DD date.",
     )
@@ -245,6 +260,69 @@ def register_pr_review_command(
             "monitor can advance to the next unhandled PR. Repeatable."
         ),
     )
+    parser.add_argument(
+        "--run-private-verify-tree",
+        metavar="NUMBER@HEAD_OID",
+        help=(
+            "Run one applicable machine-configured private VerifyTree pack in isolation "
+            "against --core-repo (default: cwd) and emit a public-safe receipt bound to NUMBER@HEAD_OID."
+        ),
+    )
+    parser.add_argument(
+        "--verify-tree-pack",
+        help="Optional mounted private VerifyTree pack_id for --run-private-verify-tree.",
+    )
+    parser.add_argument(
+        "--verify-tree-suite",
+        help="Optional suite filter for --run-private-verify-tree.",
+    )
+    parser.add_argument(
+        "--verify-tree-preflight-only",
+        action="store_true",
+        help="Inspect mount and exact-head binding without executing private VerifyTree suites (cannot pass).",
+    )
+    parser.add_argument(
+        "--core-repo",
+        help="Core repository checkout path matching NUMBER@HEAD_OID for --run-private-verify-tree (default: cwd).",
+    )
+
+
+def resolve_pr_review_runtime_root(
+    args: argparse.Namespace,
+    registry_path: Path,
+) -> Path | None:
+    """Resolve runtime root for pr-review, honoring machine VerifyTree config without requiring a registry."""
+    from ..paths import effective_runtime_root
+
+    if registry_path.exists():
+        return effective_runtime_root(registry_path, getattr(args, "runtime_root", None))
+    raw_runtime = getattr(args, "runtime_root", None)
+    if raw_runtime:
+        return Path(raw_runtime).expanduser()
+    if getattr(args, "fixture", None):
+        return None
+    env_root = os.environ.get("LOOPX_RUNTIME_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    home_root = Path.home() / ".loopx"
+    if (home_root / "machine" / "configuration.json").is_file():
+        return home_root
+    return None
+
+
+def _resolve_pr_review_repo_root(
+    *,
+    goal: dict[str, Any] | None,
+    registry_path: Path | None,
+) -> Path | None:
+    if isinstance(goal, dict) and goal.get("repo"):
+        candidate = Path(str(goal["repo"])).expanduser()
+        if not candidate.is_absolute() and registry_path is not None:
+            candidate = registry_path.parent.parent / candidate
+        if candidate.is_dir():
+            return candidate
+    cwd = Path.cwd()
+    return cwd if cwd.is_dir() else None
 
 
 def _resolve_pr_review_state_filter(
@@ -255,6 +333,43 @@ def _resolve_pr_review_state_filter(
     if raw_state is None and target_exact_heads:
         return "all"
     return normalize_pr_state_filter(raw_state)
+
+
+def _current_reviewer_execution_identity() -> dict[str, Any]:
+    """Read current host-recorded execution identity across supported CLI/App hosts."""
+    codex_execution = current_codex_execution_identity()
+    if codex_execution.get("status") == "runtime_reported":
+        return codex_execution
+    agy_execution = current_antigravity_execution_identity()
+    if agy_execution.get("status") == "runtime_reported":
+        return agy_execution
+    if codex_execution.get("reason") != "session_not_bound":
+        return codex_execution
+    if agy_execution.get("reason") != "session_not_bound":
+        return agy_execution
+    return codex_execution
+
+
+def _resolve_goal_reviewer_role(
+    goal: dict[str, Any] | None,
+    agent_id: str | None,
+) -> str | None:
+    if not isinstance(goal, dict) or not agent_id:
+        return None
+    coordination = goal.get("coordination")
+    if not isinstance(coordination, dict):
+        return None
+    profiles = coordination.get("agent_profiles")
+    if not isinstance(profiles, dict):
+        return None
+    profile = profiles.get(agent_id)
+    if not isinstance(profile, dict):
+        return None
+    raw_role = profile.get("profile_role")
+    if not isinstance(raw_role, str):
+        return None
+    role = raw_role.strip()
+    return role if role else None
 
 
 def handle_pr_review_command(
@@ -292,15 +407,19 @@ def handle_pr_review_command(
         review_agent_id = getattr(args, "agent_id", None)
         if review_agent_id and goal is None:
             raise ValueError("--agent-id requires --goal-id")
-        thread = ambient_host_thread_id("codex-app")
-        if goal is not None and thread:
-            binding = resolve_thread_agent_binding(goal, host_surface="codex-app", thread_id=thread)
-            if binding["status"] == "conflict":
-                raise ValueError("PR review thread has conflicting Agent bindings")
-            if binding["status"] == "bound":
-                if review_agent_id and review_agent_id != binding["agent_id"]:
-                    raise ValueError("PR review --agent-id conflicts with the current thread binding")
-                review_agent_id = binding["agent_id"]
+        if goal is not None:
+            for surface in ("codex-app", "agy"):
+                thread = ambient_host_thread_id(surface)
+                if not thread:
+                    continue
+                binding = resolve_thread_agent_binding(goal, host_surface=surface, thread_id=thread)
+                if binding["status"] == "conflict":
+                    raise ValueError("PR review thread has conflicting Agent bindings")
+                if binding["status"] == "bound":
+                    if review_agent_id and review_agent_id != binding["agent_id"]:
+                        raise ValueError("PR review --agent-id conflicts with the current thread binding")
+                    review_agent_id = binding["agent_id"]
+        reviewer_role = _resolve_goal_reviewer_role(goal, review_agent_id)
         review_configuration = resolve_configuration(goal, machine_configuration, review_agent_id)
         configured_repositories = list(review_configuration.get("repositories") or [])
         wait_for_ci = review_configuration["wait_for_ci"]
@@ -335,6 +454,41 @@ def handle_pr_review_command(
                 )
             print_payload(payload, output_format(args), lambda value: json.dumps(value, indent=2))
             return 1 if payload["status"] == "hold" else 0
+        if getattr(args, "run_private_verify_tree", None):
+            if any((
+                args.check_result, args.packet, args.check_merge_readiness, args.fixture,
+                args.autonomous_observation, args.observation_state_file,
+                args.previous_observation_json, args.handled_exact_head,
+                args.projected_exact_head, args.since, args.fresh_audit_exact_head,
+                target_exact_heads,
+            )):
+                raise ValueError(
+                    "--run-private-verify-tree cannot be combined with scan, fixture, result, or readiness options"
+                )
+            repository = args.repo or (
+                configured_repositories[0]
+                if goal_id and len(configured_repositories) == 1
+                else resolve_current_github_repository()
+            )
+            if not repository:
+                raise ValueError("--run-private-verify-tree requires a GitHub repository")
+            core_repo_arg = getattr(args, "core_repo", None)
+            core_repo_root = (
+                Path(core_repo_arg).expanduser().resolve()
+                if core_repo_arg
+                else (_resolve_pr_review_repo_root(goal=goal, registry_path=registry_path) or Path.cwd()).resolve()
+            )
+            payload = run_private_verify_tree_for_review(
+                runtime_root=runtime_root,
+                core_repo_root=core_repo_root,
+                target_repository=repository,
+                target_exact_head=args.run_private_verify_tree,
+                pack_id=getattr(args, "verify_tree_pack", None),
+                suite=getattr(args, "verify_tree_suite", None),
+                preflight_only=bool(getattr(args, "verify_tree_preflight_only", False)),
+            )
+            print_payload(payload, output_format(args), lambda value: json.dumps(value, indent=2))
+            return 0 if payload.get("ok") else 1
         if goal_id:
             if runtime_root is None:
                 raise ValueError("--goal-id requires an available runtime root")
@@ -377,7 +531,7 @@ def handle_pr_review_command(
                 saved_packet, saved_result,
                 current_execution=({"status": "unavailable", "reason": "fixture_mode"}
                                    if isinstance(packet_request, dict) and packet_request.get("source") == "fixture"
-                                   else current_codex_execution_identity()),
+                                   else _current_reviewer_execution_identity()),
             )
             print_payload(
                 payload, output_format(args), lambda value: json.dumps(value, indent=2)
@@ -565,7 +719,15 @@ def handle_pr_review_command(
         source = "github_cli"
         reviewer_login = None
         reviewer_model_family = None
-        mount_status = resolve_private_verify_tree_mount(goal=goal)
+        mount_status = resolve_private_verify_tree_mount(
+            goal=goal,
+            runtime_root=runtime_root,
+            repo_root=(
+                None
+                if args.fixture and not goal
+                else _resolve_pr_review_repo_root(goal=goal, registry_path=registry_path)
+            ),
+        )
         if args.fixture:
             repository_from_fixture, pull_requests, reviewer_login = load_pr_fixture(
                 Path(args.fixture).expanduser()
@@ -597,7 +759,7 @@ def handle_pr_review_command(
             if explicit_family:
                 reviewer_model_family = explicit_family
             elif goal_id and review_agent_id and reviewer_login:
-                execution = current_codex_execution_identity()
+                execution = _current_reviewer_execution_identity()
                 reviewer_model_family = current_review_model_family(execution)
             scan_options = (
                 ci_options
@@ -692,6 +854,28 @@ def handle_pr_review_command(
                 raise ValueError(
                     "observation state repository does not match the requested repository"
                 )
+            prev_autonomous = previous_observation.get("autonomous_review")
+            checkpoint_risk_lane = (
+                str(prev_autonomous.get("risk_lane") or "").strip().lower() or None
+                if isinstance(prev_autonomous, dict)
+                else None
+            )
+            requested_risk_lane_raw = str(getattr(args, "risk_lane", None) or "").strip().lower()
+            requested_risk_lane = (
+                requested_risk_lane_raw
+                if requested_risk_lane_raw in {"fast_lane", "slow_lane"}
+                else None
+            )
+            if checkpoint_risk_lane != requested_risk_lane:
+                raise ValueError(
+                    "observation state risk_lane does not match the requested --risk-lane scope"
+                )
+        explicit_anti_entropy = getattr(args, "anti_entropy_review", None)
+        effective_anti_entropy_review = (
+            explicit_anti_entropy
+            if explicit_anti_entropy is not None
+            else review_configuration.get("anti_entropy_review") is True
+        )
         payload = build_pr_review_packet(
             pull_requests=pull_requests,
             repository=repository,
@@ -710,12 +894,14 @@ def handle_pr_review_command(
             readiness_observations=readiness_observations,
             reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
             risk_lane_filter=getattr(args, "risk_lane", None),
+            anti_entropy_review=effective_anti_entropy_review,
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
         )
         payload["request"]["goal_id"] = goal_id
         payload["request"]["review_configuration"] = review_configuration
         payload["request"]["agent_id"] = review_agent_id
+        payload["request"]["reviewer_role"] = reviewer_role
         payload["request"]["review_order"] = selected_order
         # Retained for readers of the old packet, while review_order is the
         # execution authority and reverses time/ties as well as author tiers.
@@ -742,6 +928,7 @@ def handle_pr_review_command(
                 authenticated_developer_login=reviewer_login,
                 review_priority=resolved_review_priority,
                 review_order=selected_order,
+                risk_lane=getattr(args, "risk_lane", None),
                 owner_logins=payload["scheduling_policy"].get("owner_logins", []),
                 repositories=active_repositories,
             )
@@ -830,9 +1017,10 @@ def handle_pr_review_command(
             payload["ready"] = False
             payload["failed_repositories"] = list(exc.failed_repositories)
     # Publish execution provenance only on packets that ask for work.
+    resolved_role = payload.get("request", {}).get("reviewer_role") if isinstance(payload.get("request"), dict) else None
     if not args.fixture and any(item.get("review_action_kind") for item in payload.get("pull_requests", [])):
         if execution is None:
-            execution = current_codex_execution_identity()
+            execution = _current_reviewer_execution_identity()
         payload["reviewer_execution"] = execution
         if execution["status"] == "runtime_reported":
             for item in payload["pull_requests"]:
@@ -844,5 +1032,14 @@ def handle_pr_review_command(
                         "declared_reasoning_effort": execution["reasoning_effort"],
                         "execution_observation_id": execution["observation_id"],
                     }
+    if resolved_role:
+        for item in payload.get("pull_requests", []):
+            template = (item.get("review_plan") or {}).get("result_template")
+            if template:
+                reviewer = template["reviewer"]
+                reviewer["declared_review_role"] = resolved_role
+                header = review_agent_header(review_agent_id, resolved_role, item["head_oid"], reviewer)
+                if header:
+                    template["review_body"] = header + "\n\n"
     print_payload(payload, output_format(args), render_pr_review_markdown)
     return 0 if payload.get("ok") else 1

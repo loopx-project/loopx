@@ -280,3 +280,153 @@ test("verifyReentrySettlement still fails closed for delivery, requalified, disp
     );
   }
 });
+
+test("verifyReentrySettlement inspects prior same-turn quota_should_run receipts when latest guard is successor_replan_required", async t => {
+  const laterGuard = (overrides: JsonObject = {}): JsonObject => ({
+    ...baseSuccessorReplanGuard(),
+    event_id: "evt_guard_02",
+    recorded_at: "2026-12-08T10:09:00Z",
+    ...overrides,
+  });
+
+  const priorAdmissionCounterexamples: Array<{name: string; events: JsonObject[]}> = [
+    {
+      name: "prior normal_run guard followed by successor_replan_required guard",
+      events: [
+        baseSuccessorReplanGuard(
+          {delivery_allowed: true, closeout_required: true, interaction_mode: "bounded_delivery"},
+          "normal_run",
+        ),
+        laterGuard(),
+        baseCompletionEvent(),
+      ],
+    },
+    {
+      name: "prior delivery_allowed=true guard followed by successor_replan_required guard",
+      events: [
+        baseSuccessorReplanGuard({delivery_allowed: true}),
+        laterGuard(),
+        baseCompletionEvent(),
+      ],
+    },
+    {
+      name: "prior closeout_required=true guard followed by successor_replan_required guard",
+      events: [
+        baseSuccessorReplanGuard({closeout_required: true}),
+        laterGuard(),
+        baseCompletionEvent(),
+      ],
+    },
+    {
+      name: "prior host_dispatch_turn_key guard followed by successor_replan_required guard",
+      events: [
+        baseSuccessorReplanGuard({host_dispatch_turn_key: "dispatch-turn-1"}),
+        laterGuard(),
+        baseCompletionEvent(),
+      ],
+    },
+    {
+      name: "prior malformed quota_should_run guard without details followed by successor_replan_required guard",
+      events: [
+        {
+          schema_version: "loopx_rollout_event_v0",
+          event_id: "evt_guard_01",
+          goal_id: GOAL_ID,
+          event_kind: "quota_should_run",
+          agent_id: AGENT_ID,
+          run_id: TURN_ID,
+          status: "successor_replan_required",
+          recorded_at: "2026-12-08T10:08:40Z",
+          summary: "malformed prior guard",
+        },
+        laterGuard(),
+        baseCompletionEvent(),
+      ],
+    },
+  ];
+
+  for (const variant of priorAdmissionCounterexamples) {
+    const runtimeRoot = await writeRuntimeHistory(t, variant.events);
+    await assert.rejects(
+      verifyReentrySettlement(runtimeRoot, lifecycleInput()),
+      /Lifecycle closeout requires matching writeback and quota spend receipts/,
+      variant.name,
+    );
+
+    // Parity with settlement readback even if a terminal_no_followup event exists.
+    const withTerminalRoot = await writeRuntimeHistory(t, [
+      ...variant.events,
+      baseCompletionEvent(
+        {event_id: "evt_complete_closeout", status: "terminal_no_followup", recorded_at: "2026-12-08T14:00:01Z"},
+        {no_followup: true, completion_continuation: "no_followup"},
+      ),
+    ]);
+    const snapshot = await readQuotaSettlementSnapshot(withTerminalRoot, GOAL_ID);
+    const readback = readQuotaSettlementFromSnapshot({
+      schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
+      runtime_root: withTerminalRoot,
+      goal_id: GOAL_ID,
+      agent_id: AGENT_ID,
+      todo_id: TODO_ID,
+      turn_instance_id: TURN_ID,
+      infer_turn_instance_id: false,
+      allow_unbound_binding: false,
+    }, snapshot);
+    assert.equal(jsonObject(jsonObject(readback.terminal_settlement)?.payload)?.ok, false, variant.name);
+  }
+
+  // Positive control: a normal_run guard on a different turn or different agent must not block this turn.
+  const otherTurnIdentity = settlementIdentity({
+    goal_id: GOAL_ID,
+    agent_id: AGENT_ID,
+    todo_id: TODO_ID,
+    turn_instance_id: "2026-12-08T09:00:00Z",
+  });
+  const otherAgentIdentity = settlementIdentity({
+    goal_id: GOAL_ID,
+    agent_id: "agent-b",
+    todo_id: TODO_ID,
+    turn_instance_id: TURN_ID,
+  });
+  const isolatedRoot = await writeRuntimeHistory(t, [
+    {
+      ...baseSuccessorReplanGuard(
+        {
+          delivery_allowed: true,
+          closeout_required: true,
+          interaction_mode: "bounded_delivery",
+          turn_instance_id: otherTurnIdentity.turn_instance_id,
+          settlement_effect_id: otherTurnIdentity.effect_id,
+        },
+        "normal_run",
+      ),
+      event_id: "evt_other_turn_guard",
+      run_id: otherTurnIdentity.turn_instance_id,
+    },
+    {
+      ...baseSuccessorReplanGuard(
+        {
+          delivery_allowed: true,
+          closeout_required: true,
+          interaction_mode: "bounded_delivery",
+          settlement_effect_id: otherAgentIdentity.effect_id,
+        },
+        "normal_run",
+      ),
+      event_id: "evt_other_agent_guard",
+      agent_id: "agent-b",
+    },
+    baseSuccessorReplanGuard(),
+    baseCompletionEvent(),
+  ]);
+  const resolved = await verifyReentrySettlement(isolatedRoot, lifecycleInput());
+  assert.deepEqual(
+    resolved,
+    settlementIdentityPayload({
+      goal_id: GOAL_ID,
+      agent_id: AGENT_ID,
+      todo_id: TODO_ID,
+      turn_instance_id: TURN_ID,
+    }),
+  );
+});

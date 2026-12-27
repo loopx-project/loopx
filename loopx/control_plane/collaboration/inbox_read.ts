@@ -15,7 +15,7 @@ import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {isCanonicalTodoId} from "../todos/identity.ts";
 import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 import {decideCollaborationLifecycle} from "./goal_instance_lifecycle.ts";
-import {inspectCollaborationInboxReceipts, projectReceiverFollowthrough} from "./inbox_receipts.ts";
+import {amendmentWorkLinkGuidance, inspectCollaborationInboxReceipts, projectReceiverFollowthrough} from "./inbox_receipts.ts";
 import {recordControlledRequestRead} from "./request_control.ts";
 import {collaborationResultDeliveryReady, planCollaborationResult, returnMessageId} from "./result_publication.ts";
 import {confirmedTerminalReturn, terminalReturnIdentityConflict, TERMINAL_RETURN_READBACK_SUFFIX} from "./terminal_return_readback.ts";
@@ -995,11 +995,16 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   const followthrough = params.work_observations == null ? []
     : projectReceiverFollowthrough({observations: params.work_observations}).items;
   const receipts: (JsonObject | null)[] = [];
-  for (const raw of params.items) {
+  for (const [index, raw] of params.items.entries()) {
     const row = requireJsonObject(raw, "supplied request"), id = requestId(row.request_id);
     if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
-    entry(source, id);
+    const storedRequest = entry(source, id);
     lifecycle(source, "read_record", row);
+    const advice = followthrough[index];
+    if (advice) {
+      const hint = amendmentWorkLinkGuidance(storedRequest, row, advice);
+      if (hint) advice.work_link_guidance = hint;
+    }
     // A host composing an opening has not yet supplied the requests. Keep
     // the page and peer delivery contracts; admit these exact revisions later.
     if (params.defer_request_receipts === true) {

@@ -25,7 +25,11 @@ LoopX Workbench 不动 agent 本身的目录、配置和会话，装好即用。
 
 在侧栏「更多页面 → 定时任务」中，带有次数上限或截止时间的任务会显示已启动次数。失败或取消也占一次，忙碌时跳过不占次数。默认的「已开启或运行中」保留仍在执行的停用任务，点「查看会话」可打开这一轮的对话。最后一轮结束后，在「已停用」或「全部」查看结果。
 
+普通定时任务从开启时起计算漏跑，暂停期间不计。勾选「停机错过后，启动时补跑一次」后，重启时确认有漏跑就补一次，包括首次运行。待核对的时间跨度超过 366 天时，漏跑次数未知，不追记也不补跑。旧版没有记录上次开启时间，升级后首次启动会保留已有记录，跳过升级前的漏跑。
+
 已有管家私聊连接可在「配置 → 飞书集成」核对并准备受管身份，见[准备管家](docs/prepare-steward.md)。
+
+人工任务需要稍后处理时，可在卡片或详情中选择恢复日期和时间，见[延后任务](docs/task-deferral.md)。
 
 已有 Goal 战报的每日／每周排程，可在「战报审阅」中预览并确认调整，见[排程使用说明](docs/report-schedule.md)。
 
@@ -223,7 +227,7 @@ loopx workbench stop
 `status` 只读检查实际服务及 Core 连通性，不创建配置、不签发登录链接。
 `stop` 保留配置和会话数据，存在运行中的 Agent 时拒绝停止；明确要中断时使用
 `loopx workbench stop --force`。Core 仍独立管理，以上命令不会启动、替换或停止 Core。
-已有本机 Core 时，`status` 应显示 `http://127.0.0.1:8767`、可达且 `managed: false`。Core 不可达时，仍可使用普通 Agent 会话。
+已有本机 Core 时，`status` 应显示 `http://127.0.0.1:8767`、可达且 `managed: false`。Core 不可达时，仍可使用普通 Agent 会话。注意：对尚未启动的自定义 `--state-dir` 执行 `status` 时，也会按默认规则探测 `LOOPX_WORKBENCH_LOOPX_CORE_URL`（默认 `http://127.0.0.1:8767`，显示 `managed: false`）以支持无感复用已有 Core；如需隔离 Core，请在启动时传入 `--with-core --core-port <port>` 或在该目录 `.env` 中显式设置 `LOOPX_WORKBENCH_LOOPX_CORE_URL`。另外，macOS / Linux 下 Unix socket 路径受 103 字节上限约束（含 `data/<role>/calli.sock`），自定义 `--state-dir` 或 `LOOPX_WORKBENCH_DATA_DIR` 请使用较短路径。
 
 首次启动会生成登录 token，并使用当前 LoopX 运行时的全局注册表。已登记的 Goal 可以在 Goal 列表里查看。要让普通 Agent 自动使用相应目录，还需要匹配本机 Core 的项目写授权。若要自己指定目录，可在启动时使用 `--workdir ./project`。目录选择、注册表覆盖和停止后切换的用法见[安装指南](docs/install-agent.md#用-loopx-cli-管理-workbench)。
 
@@ -364,6 +368,8 @@ docs/             安装与 Core 连接指南
 ## 研究捕获
 
 [设置 Goal 的 PR 评审策略](docs/goal-review-policy.md)：读取 Core 的有效规则，预览并明确确认同一机器上的 Goal 覆盖。
+
+[修改已有任务的描述和优先级](docs/task-editing.md)：预览并确认修改，保留任务身份、依赖和归属，冲突或丢响应后从原机器重新读取。
 
 [查看单个 Goal 的逐 Turn 用量](docs/research-turn-usage.md)：按输入或观测耗时找到 Turn，再读取其限域计数证据。
 

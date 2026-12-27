@@ -1132,7 +1132,10 @@ def test_compacted_monitor_quiet_vision_waits_trigger_bounded_replan() -> None:
     assert compact_target["frontier_identity"] == polls[0]["monitor_target"][
         "frontier_identity"
     ]
-    assert "monitor_event" not in compacted_polls[0]
+    compact_event = compacted_polls[0]["monitor_event"]
+    assert set(compact_event) <= {"todo_id", "monitor_mode", "material_change"}
+    assert compact_event["monitor_mode"] == "blocked_successor_wait_without_material_transition"
+    assert compact_event["material_change"] is False
 
     replanned = _quota_with_replan_runs([*compacted_polls, _vision_run()])
 

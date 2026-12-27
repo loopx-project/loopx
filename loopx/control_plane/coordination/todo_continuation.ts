@@ -133,6 +133,26 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
   return context;
 }
 
+type InspectionAction = "inspect_with_proof" | "resolve_execution" | "review_transfer" |
+  "restore_inputs" | "inspect_from_receiver" | "prepare_if_agreed" | "request_note" | "review_adoption";
+
+// Only the full local inspection can suggest a lookup. A durable question
+// link says nothing about graph availability or which trial a finding covers.
+function evidenceReview(todo: JsonObject, step: InspectionAction): JsonObject {
+  if (!Array.isArray(todo.explore_result_node_refs) || !todo.explore_result_node_refs.length) return {};
+  if (step === "prepare_if_agreed") {
+    return {evidence_review: "For an agreed handoff, confirm new questions in the Todo's explore_result_node_refs before preparing. " +
+      "Save the question, finding, trial basis and result references in source_refs. At settlement cite recorded findings without resubmitting them."};
+  }
+  if (step === "review_adoption") {
+    return {evidence_review: "A current note can predate later findings. If Explore is available, use loopx explore turn-context " +
+      "--goal-id <goal> --agent-id <agent> --todo-id <todo> --result-node <linked-question>. " +
+      "Find the original finding_id. Check later evidence_refs against both the trial basis and result across pages. " +
+      "The first result may cover another trial. Leave missing evidence unverified."};
+  }
+  return {};
+}
+
 function failedAttempts(context?: ContinuationNoteContext) {
   return context?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null;
 }
@@ -410,6 +430,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       if (!inspect && input.draft_id !== id) return reject("continuation_not_ready", "Review the changed draft before preparing");
       const scope = {goal_id: goalId, todo_id: todoId, agent_id: agentId};
       const preview = {ok: true, action: "inspect", ...scope, provider_revision: revision,
+        ...(inspect ? evidenceReview(todo, "prepare_if_agreed") : {}),
         draft: {id, context: draft, failed_attempt_count: failedAttempts(draft), recorded_outputs: outputs}};
       if (registry !== null && observeWorkspace) {
         const sourceCurrent = registryAuthoritySourceCheck(input, true, registry);
@@ -513,8 +534,6 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     (!leased || (execution.allowed && !otherTarget));
   // Keep localized displays independent of both recovery prose and task text.
   // These are inspection hints only. Writes still validate the current head.
-  type InspectionAction = "inspect_with_proof" | "resolve_execution" | "review_transfer" |
-    "restore_inputs" | "inspect_from_receiver" | "prepare_if_agreed" | "request_note" | "review_adoption";
   const inspectionStep = (): [InspectionAction, unknown] => {
     if (canAdopt && environment.workspace_matches === false) {
       return ["resolve_execution", `You can adopt the context here. ${LEASE_WORKSPACE_DIVERGENCE.reason}`];
@@ -570,7 +589,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       next_action: nextAction};
     if (claims || targetAgentId !== null) return {ok: true, goal_id: goalId, agent_id: agentId,
       provider_revision: head.provider_revision, ...(claims ? {claimed_count: 1} : {target_agent_id: targetAgentId}), preview};
-    return {...packet, preview};
+    return {...packet, preview, ...(owner ? evidenceReview(todo, nextAction) : {})};
   }
   if (leased && (!owner || otherTarget)) {
     return {...packet, ...reject("continuation_transfer_required",

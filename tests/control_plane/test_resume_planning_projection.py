@@ -8,7 +8,6 @@ import pytest
 
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     run_json_cli_inprocess,
 )
 from loopx.control_plane.testing.canary_harness import write_fixture_registry, run_json_cli_result
@@ -23,11 +22,7 @@ from loopx.control_plane.todos.resume_planning import (
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from loopx.control_plane.todos.quota_summary import select_quota_todo_summary
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="resume-planning-projection-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _quota_goal(tmp_path, todos, provider, *, retain_display=False):

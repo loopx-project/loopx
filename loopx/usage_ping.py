@@ -15,12 +15,36 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .control_plane.runtime.node_probe import (
-    NODE_BIN_ENV_VAR,
-    node_typescript_flags,
-    resolve_node_executable,
-)
-from .paths import select_default_runtime_root
+
+
+def select_default_runtime_root(*args: Any, **kwargs: Any) -> Any:
+    from .paths import select_default_runtime_root as _select_default_runtime_root
+
+    return _select_default_runtime_root(*args, **kwargs)
+
+
+def resolve_node_executable(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.runtime.node_probe import (
+        resolve_node_executable as _resolve_node_executable,
+    )
+
+    return _resolve_node_executable(*args, **kwargs)
+
+
+def node_typescript_flags(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.runtime.node_probe import (
+        node_typescript_flags as _node_typescript_flags,
+    )
+
+    return _node_typescript_flags(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "NODE_BIN_ENV_VAR":
+        from .control_plane.runtime.node_probe import NODE_BIN_ENV_VAR
+
+        return NODE_BIN_ENV_VAR
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 STATE_FILENAME = "usage-ping.json"
 # Scheduling hint only; keep aligned with the TypeScript notice revision.
@@ -122,7 +146,7 @@ def _request(action: str, path: Path, **fields: Any) -> dict[str, Any]:
 def _command() -> list[str]:
     node = (
         resolve_node_executable()
-        if os.environ.get(NODE_BIN_ENV_VAR, "").strip(" \t")
+        if os.environ.get("LOOPX_NODE_BIN", "").strip(" \t")
         else shutil.which("node")
     )
     if node is None:

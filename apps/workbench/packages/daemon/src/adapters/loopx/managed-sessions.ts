@@ -1,9 +1,15 @@
 import { localCore } from './proxy.js';
 import { HttpError } from '../../errors.js';
-import { knownPermission, permissionRequest, permissions, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
+import { knownPermission, permissionRequest, permissions, preparedContinuationState, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
 import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
+
+export function managedDirectoryPath(goalId: string, agentId: string, sessionId?: string) {
+  const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
+  if (sessionId) query.set('session_id', sessionId);
+  return '/api/chat/sessions?' + query;
+}
 
 export interface ManagedInitialAttachment {
   name?: string;
@@ -108,10 +114,8 @@ export class ManagedSessions {
   }
 
   protected async sessions(goalId: string, agentId: string, sessionId?: string) {
-    const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
-    if (sessionId) query.set('session_id', sessionId);
     const sessions = await this.request<{ schema_version: string; goal_id: string; managed_agent_id: string; goal_instance_id: string | null; sessions: ManagedSession[] }>(
-      '/api/chat/sessions?' + query, undefined, sessionId ? 5_000 : undefined);
+      managedDirectoryPath(goalId, agentId, sessionId), undefined, sessionId ? 5_000 : undefined);
     this.require(sessions.schema_version === 'loopx_chat_session_list_v1' && sessions.goal_id === goalId
       && sessions.managed_agent_id === agentId && (sessions.goal_instance_id === null || typeof sessions.goal_instance_id === 'string')
       && Array.isArray(sessions.sessions), 'incomplete');
@@ -119,8 +123,72 @@ export class ManagedSessions {
   }
 
   /** Reads the authoritative goal_instance_id from Core without mutating anything. */
+  async listSessions(goalId: string, agentId: string) {
+    return this.sessions(goalId, agentId);
+  }
+
   async goalInstanceId(goalId: string, agentId: string): Promise<string | null> {
     return (await this.sessions(goalId, agentId)).goal_instance_id;
+  }
+
+  /** Reads whether a registered member already has an open Core managed_runtime session. */
+  async memberDirectory(goalId: string, agentId: string): Promise<{ goalInstanceId: string | null; hasSessions: boolean }> {
+    const list = await this.sessions(goalId, agentId);
+    return { goalInstanceId: list.goal_instance_id, hasSessions: list.sessions.length > 0 };
+  }
+
+  /** Register a new named member on an existing Goal via Core's canonical registry owner. */
+  async registerMember(goalId: string, agentId: string): Promise<{
+    registered: boolean;
+    conflict?: boolean;
+    registeredAgents?: string[];
+  }> {
+    this.require(localCore(this.core), 'local_only');
+    try {
+      const result = await coreJson<{
+        ok?: boolean;
+        agent_id?: string;
+        registered_agents?: string[];
+      }>('/api/chat/goals/agents', {
+        body: { goal_id: goalId, agent_id: agentId, require_new: true },
+        redirect: 'error',
+        timeoutMs: 30_000,
+      }, this.core);
+      this.require(result?.ok === true, 'incomplete');
+      return {
+        registered: true,
+        registeredAgents: Array.isArray(result.registered_agents) ? result.registered_agents : undefined,
+      };
+    } catch (error) {
+      if (error instanceof CoreError && error.status === 409) {
+        const body = error.body as { error_kind?: unknown; registered_agents?: unknown } | undefined;
+        if (body?.error_kind === 'agent_identity_already_registered') {
+          return {
+            registered: false,
+            conflict: true,
+            registeredAgents: Array.isArray(body.registered_agents)
+              ? body.registered_agents.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+              : undefined,
+          };
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Submit the user's opening message directly to an idle managed session when auto-continue is off. */
+  async submitInitialTurn(sessionId: string, input: ManagedInitialInput, clientTurnId: string): Promise<string> {
+    const sent = await this.request<{ session_id: string; turn_id: string }>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`,
+      {
+        message: input.text ?? '',
+        client_turn_id: clientTurnId,
+        ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+      },
+      30_000,
+    );
+    this.require(sent.session_id === sessionId && typeof sent.turn_id === 'string' && sent.turn_id.trim().length > 0, 'receiver');
+    return sent.turn_id;
   }
 
   /** Refresh a pointer with outline metadata only. A replacement session never inherits the row. */
@@ -208,7 +276,7 @@ export class ManagedSessions {
       const result = await this.request<{ session_id: string; managed_agent_id: string; continuation?: { state?: string }; can_guard_launch?: boolean }>(
         `/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, prepare_continuation: true }, 120_000);
       this.require(result.session_id === sessionId && result.managed_agent_id === source.agentId
-        && ['eligible', 'waiting', 'scheduled'].includes(result.continuation?.state ?? ''), 'prepare');
+        && preparedContinuationState(result.continuation?.state), 'prepare');
       this.require(result.can_guard_launch === undefined || result.can_guard_launch === true, 'prepare');
       return result.can_guard_launch;
     } catch {

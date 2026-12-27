@@ -127,7 +127,7 @@ def test_common_context_and_human_display_are_independent(monkeypatch):
 
 
 @pytest.mark.parametrize("placement", ["item", "asset", "item_todos", "asset_todos"])
-@pytest.mark.parametrize("wire", ["v2", "legacy_enabled", "legacy_disabled", "removed"])
+@pytest.mark.parametrize("wire", ["v2", "legacy_enabled", "legacy_disabled", "removed", "tree"])
 def test_handoff_retains_configured_checks_from_each_readback_source(placement, wire):
     source = status_fixture()
     item = source["attention_queue"]["items"][0]
@@ -146,6 +146,9 @@ def test_handoff_retains_configured_checks_from_each_readback_source(placement, 
     document = copy.deepcopy(checks)
     if wire.startswith("legacy_"):
         document["enabled"] = wire == "legacy_enabled"
+    elif wire == "tree":
+        document = {"acceptance_tree": {"schema_version": "loopx_goal_acceptance_tree_v0",
+            "goal_id": "handoff-contract", "revision": 1, "objective": "Check the export"}}
     elif wire == "removed":
         document = {"revision": 4}
     targets = {
@@ -162,7 +165,7 @@ def test_handoff_retains_configured_checks_from_each_readback_source(placement, 
     assert handoff["ok"], handoff
     core = handoff["replan_context"]["core_goal"]
     assert core["acceptance_contract"] == (
-        document if wire in {"v2", "legacy_enabled"} else None
+        document if wire in {"v2", "legacy_enabled", "tree"} else None
     )
     assert core["objective"] is None, "A selected check objective is not the whole Goal"
     assert source == before
@@ -348,3 +351,20 @@ def test_ownership_actions_still_require_identity_before_opening_registry(
     assert payload["reason_code"] == "invalid_continuation_request"
     assert "require --goal-id" in payload["reason"]
     assert not list(tmp_path.iterdir())
+
+
+def test_handoff_respects_structured_priority_over_stale_display_labels():
+    status = status_fixture()
+    asset = status["attention_queue"]["items"][0]["project_asset"]
+    asset["agent_todos"]["items"] = [
+        {"text": "[P0] Superseded", "priority": "P4"},
+        {"text": "Verify ownership", "priority": "P1"},
+        {"text": "[P2] Legacy"},
+        {"text": "Poll", "priority": "P0", "task_class": "monitor"},
+    ]
+    handoff = build_project_agent_handoff(status, goal_id="handoff-contract")
+    assert handoff["agent_todo_items"] == [
+        "Verify ownership", "[P2] Legacy", "[P0] Superseded",
+    ]
+    review = build_review_packet(status, goal_id="handoff-contract")
+    assert review["project_agent_handoff"] == handoff["project_agent_handoff"]

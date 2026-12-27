@@ -299,6 +299,7 @@ def _smoke_only_verified_evidence(head_oid: str) -> dict[str, Any]:
             "consolidation_or_thinning_recommendation": "None needed.",
             "real_product_or_repo_value_verdict": "high_value",
             "repeat_offender_escalation": "not_applicable",
+            "verdict": "durable_value",
         },
     }
 

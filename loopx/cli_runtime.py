@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "preset",
         "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
@@ -70,7 +71,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
     "authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
     "manager-inbox", "lark-inbox",
     "agent-context", "agent-directory", "agent-capabilities",
-    "handoff", "handoff-mode",
+    "handoff", "handoff-mode", "automation-cadence",
     "performance-diagnosis",
     "heartbeat-prompt",
     "heartbeat-prequota",
@@ -113,6 +114,13 @@ _INLINE_CHOICE_LIMIT = 12
 # A usage line longer than this (24 of 470 parsers; `todo` and `quota` exceed
 # 4 KB) is replaced in error output by a pointer to the command's --help.
 _ERROR_USAGE_LIMIT = 1000
+_ARGUMENT_VALIDATOR_FORMATTER = argparse.HelpFormatter(prog="", width=80)
+_STDLIB_VALIDATOR_FORMATTER_CLASSES = (
+    argparse.HelpFormatter,
+    argparse.RawDescriptionHelpFormatter,
+    argparse.RawTextHelpFormatter,
+    argparse.ArgumentDefaultsHelpFormatter,
+)
 
 
 class LoopXArgumentParser(argparse.ArgumentParser):
@@ -121,6 +129,21 @@ class LoopXArgumentParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs) -> None:
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
+
+    def add_argument(self, *args: Any, **kwargs: Any) -> argparse.Action:
+        if self.formatter_class not in _STDLIB_VALIDATOR_FORMATTER_CLASSES:
+            return super().add_argument(*args, **kwargs)
+        previous = self.__dict__.get("_validating_argument_metavar", False)
+        self._validating_argument_metavar = True
+        try:
+            return super().add_argument(*args, **kwargs)
+        finally:
+            self._validating_argument_metavar = previous
+
+    def _get_formatter(self, *args: Any, **kwargs: Any) -> argparse.HelpFormatter:
+        if self.__dict__.get("_validating_argument_metavar"):
+            return _ARGUMENT_VALIDATOR_FORMATTER
+        return super()._get_formatter(*args, **kwargs)
 
     def _hint_prog(self) -> str:
         """Keep short PATH launches, but never redirect a hint to another install."""
@@ -329,6 +352,10 @@ def resolve_cli_registry(
     if _static_plan_batch_schema_request(args):
         # Static plan-batch schema reads no Goal or runtime-root state;
         # option validation still runs in handle_todo_command.
+        return registry_path, registry_was_configured
+    if args.command == "preset":
+        # Beginner preset catalog/rendering is static and reads no registry or
+        # runtime-root state; dual-registry conflicts must not break it.
         return registry_path, registry_was_configured
     if str(args.registry) == HOST_GLOBAL_REGISTRY_SELECTOR:
         try:
@@ -627,6 +654,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .cli_commands.quota_registration import register_quota_command
 
         register_quota_command(subparsers)
+    elif command == "automation-cadence":
+        from .cli_commands.automation_cadence import register_automation_cadence_command
+
+        register_automation_cadence_command(subparsers, add_subcommand_format)
     elif command == "task-lease":
         from .cli_commands.task_lease import register_task_lease_command
 
@@ -834,7 +865,10 @@ def _dispatch_common_command(
         from .cli_commands.registry_admin import handle_registry_admin_command
 
         return handle_registry_admin_command(
-            args, registry_path=registry_path, print_payload=print_payload,
+            args,
+            registry_path=registry_path,
+            print_payload=print_payload,
+            registry_was_supplied=bool(registry_was_configured),
         )
     if args.command == "host-mode-plan":
         from .cli_commands.host_mode_plan import handle_host_mode_plan_command
@@ -1284,6 +1318,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             output_format=output_format, print_payload=print_payload,
             standalone_core=True,
         )
+    elif args.command == "automation-cadence":
+        from .cli_commands.automation_cadence import handle_automation_cadence_command
+
+        result = handle_automation_cadence_command(
+            args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+            output_format=output_format, print_payload=print_payload,
+        )
     elif args.command == "heartbeat-prequota":
         from .cli_commands.support_control_heartbeat import handle_heartbeat_prequota_command
 
@@ -1340,12 +1381,14 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             output_format=output_format, print_payload=print_payload,
         )
     elif args.command == "pr-review":
-        from .cli_commands.pr_review import handle_pr_review_command
-        from .paths import effective_runtime_root
+        from .cli_commands.pr_review import (
+            handle_pr_review_command,
+            resolve_pr_review_runtime_root,
+        )
 
         result = handle_pr_review_command(
             args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
-            runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
+            runtime_root=resolve_pr_review_runtime_root(args, registry_path),
         )
     elif args.command == "preset":
         from .cli_commands.preset import handle_preset_command

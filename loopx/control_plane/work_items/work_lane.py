@@ -349,6 +349,13 @@ def work_lane_contract_is_receipt_bound_monitor_settled(
     )
 
 
+def operator_inbox_capability(goal_boundary: object) -> dict[str, Any] | None:
+    """The configured inbox supplies both reply and material review lanes."""
+    capabilities = goal_boundary.get("capabilities") if isinstance(goal_boundary, dict) else None
+    inbox = capabilities.get("lark_event_inbox") if isinstance(capabilities, dict) else None
+    return inbox if isinstance(inbox, dict) else None
+
+
 def lark_inbox_reply_due_work_lane_contract(
     goal_boundary: dict[str, Any] | None,
     *,
@@ -356,12 +363,7 @@ def lark_inbox_reply_due_work_lane_contract(
 ) -> dict[str, Any] | None:
     """Preempt ordinary work when a configured inbox has a direct reply due."""
 
-    if not isinstance(goal_boundary, dict):
-        return current_contract
-    capabilities = goal_boundary.get("capabilities")
-    capabilities = capabilities if isinstance(capabilities, dict) else {}
-    inbox = capabilities.get("lark_event_inbox")
-    inbox = inbox if isinstance(inbox, dict) else {}
+    inbox = operator_inbox_capability(goal_boundary) or {}
     urgency = inbox.get("urgency")
     urgency = urgency if isinstance(urgency, dict) else {}
     if urgency.get("reply_due") is not True:
@@ -418,12 +420,7 @@ def operator_inbox_material_review_due_work_lane_contract(
 ) -> dict[str, Any] | None:
     """Schedule bounded review of captured material that does not require a reply."""
 
-    if not isinstance(goal_boundary, dict):
-        return current_contract
-    capabilities = goal_boundary.get("capabilities")
-    capabilities = capabilities if isinstance(capabilities, dict) else {}
-    inbox = capabilities.get("lark_event_inbox")
-    inbox = inbox if isinstance(inbox, dict) else {}
+    inbox = operator_inbox_capability(goal_boundary) or {}
     urgency = inbox.get("urgency")
     urgency = urgency if isinstance(urgency, dict) else {}
     if urgency.get("material_review_due") is not True:

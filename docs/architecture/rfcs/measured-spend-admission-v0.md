@@ -31,10 +31,16 @@ Decisions:
 2. A ceiling is only claimed as *hard* when the launch presents an
    executable, same-unit upper bound for that specific launch: a
    provider-enforced token budget, or an equivalent host-managed stop that the
-   launcher applies and reads back. A configured number is not a bound. A hard
-   ceiling with no executable bound denies with `spend_launch_bound_unavailable`;
-   the scope may instead be declared soft, where the ceiling stops the next
-   launch but cannot stop the current one.
+   launcher applies and reads back. The bound belongs to the Host launcher of
+   this exact Turn: the launcher writes it into the Turn's Host request and the
+   Host result must echo the readback id LoopX derived for that Turn, or the
+   result is rejected. The selected Host must also ship, beside its launcher,
+   a capability declaration bound to this exact command; that declaration is
+   checked before any reservation or Host launch, and an operator command line
+   cannot supply it or raise the amount above its declared unit ceiling. An
+   operator estimate is not a bound; soft mode keeps it as an advisory figure,
+   while a hard ceiling admits no launch without the launcher's executable
+   bound and denies with `spend_launch_bound_unavailable`.
 3. Unmeasured or corrupt spend is not zero. If a ceiling is configured and
    observed spend cannot be proven, admission denies with
    `spend_measurement_unreadable` (partial token history denies with
@@ -206,7 +212,22 @@ the interval-policy reduction rule.
    release requires an explicit cannot-spend attestation and is recorded in the
    decision log; an ambiguous launch keeps its reservation indefinitely.
 6. **Replay** — the same `request_id` returns the original decision without
-   writing or double-counting.
+   writing or double-counting. A replay must repeat the first admission's
+   launch binding: the same unit, amount and readback id. A larger or otherwise
+   different binding is denied before the Host starts, and the original
+   reservation stays as it was. Only a replay whose reservation is still
+   reserved may launch again; a settled, released or breached reservation is
+   returned as history and refuses another launch. One reservation authorizes
+   one Host launch: the quota owner hands out that permit atomically before the
+   launch, and a replay whose permit was already issued is refused with
+   `spend_launch_already_issued` while the hold stays reserved until settlement
+   or release evidence. Before handing out the permit, the quota owner re-reads
+   the current applicable rules under the same lock and compares their scope
+   set, revisions, windows, units, amounts and modes with the snapshot saved by
+   the original admission. Any change refuses the launch with
+   `spend_launch_policy_changed` while replay still returns the original
+   admission receipt; a historical pending hold with no policy snapshot is
+   refused the same way.
 
 Window rollover ages out settled spend only. A reservation attached to an
 in-flight or unknown launch continues to consume headroom across windows until
@@ -219,9 +240,16 @@ Hard mode also requires complete evidence of prior spend. An unknown or partial
 measurement is not a zero, and an `admit_with_warning` policy cannot turn it into
 one. At settlement, actual usage above the
 recorded `launch_bound` records `spend_reservation_breach`, recomputes headroom
-from the actual amount, and marks that host profile unqualified for hard mode in
-that unit until requalified. A bound that cannot be checked after the launch is
-not executable and is rejected at admission.
+from the actual amount, and disqualifies the launcher profile that applied the
+bound for hard mode in that unit until an owner requalifies it. The profile is an
+opaque digest of the resolved launcher path, so the record keeps the affected
+executable's identity without storing a local path. It keeps the breached
+reservation id, run id, bound, actual amount and timestamp, and is re-checked
+under the state lock before a pending permit dispatches, so a permit admitted
+before the breach cannot start a Host afterward. A hard bound that carries no
+launcher profile is rejected while any requalification-pending breach exists in
+its unit, so an older client cannot bypass the disqualification. A bound that
+cannot be checked after the launch is not executable and is rejected at admission.
 
 ### Provider or extension contract
 
@@ -234,6 +262,18 @@ ceilings. Historical cost is not a dollar bound for the next launch: a USD hard
 ceiling requires a host-enforced dollar or token-price bound, otherwise it
 denies. The declaration is data, not a policy exception: a host cannot relax a
 ceiling by claiming inability.
+
+The M1 declaration is a `loopx_host_bound_capability_v0` JSON file that ships
+beside the launcher as `<launcher>.loopx-host-bound.json`. It names the resolved
+launcher path, the digest of the exact argv it covers, one bounded
+`{unit, max_amount}` entry per unit it can enforce, and the
+`spend_launch_bound_readback` field it echoes. LoopX derives the path from the
+launcher it is about to spawn and never accepts an operator-supplied path. A
+missing, unreadable, mistyped, differently-bound or unit-exceeding declaration
+denies the hard launch before admission, with no reservation and no Host start;
+an ordinary adapter that merely accepts the request protocol therefore cannot
+claim hard mode. The admitted bound carries an opaque `launcher_profile:
+{id, unit}` so settlement and the next admission attribute the same executable.
 
 ## 6. Alternatives and design choices
 
@@ -288,8 +328,8 @@ represent spend.
 | CONCURRENCY | Reservation prevents concurrent overshoot | Two concurrent admissions against one remaining bound | Exactly one admits; the other denies or replays | Single host |
 | UNREADABLE | Unknown measurement fails closed | A corrupt `run_usage_v0` row inside the window | `deny` with `spend_measurement_unreadable`; no state write beyond the decision record | Does not cover provider-side loss |
 | HARD-WARNING | Hard mode ignores the warning override | A hard scope with `admit_with_warning`, unreadable history and a valid launch bound | `deny` with `spend_measurement_unreadable`; partial token history denies with `spend_measurement_incomplete` | Uses synthetic usage rows |
-| HARD-BOUND | Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate | `deny` with `spend_launch_bound_unavailable`; soft mode with the same number previews as advisory | Uses a stub launcher |
-| BREACH | Bound breach is detected | Admit with a 60-token bound, settle 75 tokens of usage | `spend_reservation_breach` recorded; headroom recomputed from 75; host profile unqualified for hard tokens | Synthetic usage row |
+| HARD-BOUND | Hard mode requires an executable bound | Hard scope whose launcher presents only a configured estimate; the same scope with an ordinary adapter that ships no capability declaration; a declared launcher that applies a per-Turn bound without echoing its readback id | Operator estimate alone denies with `spend_launch_bound_unavailable` and the Host never starts; an ordinary adapter without the declaration denies before admission with zero reservation and no Host start, while a declaration for another command, another unit or a smaller ceiling denies the same way; an applied bound is admitted only when the exact Host request carries it and the Host result reads it back; a rejected echo, a crashed result, a truncated result or no result keeps the hold reserved even when a usage row already landed; soft mode with the same estimate previews as advisory | Uses a synthetic declared launcher and Host on File and SQLite |
+| BREACH | Bound breach is detected | Admit with a 60-token bound, settle 75 tokens of usage, then admit a new Turn with the same launcher | `spend_reservation_breach` recorded; headroom recomputed from 75; the launcher profile is disqualified for hard tokens until owner requalification; the new Turn denies with `spend_launch_launcher_unqualified`; a pending permit cannot dispatch after the breach | Synthetic usage row and declared launcher on File and SQLite |
 | IN-FLIGHT | In-flight reservation survives window rollover | Reserve 60 of 100, advance the window, request a second launch | Second launch denies; the reservation still occupies headroom | Clock is trusted |
 | ROLLBACK | Rollback preserves in-flight headroom | Reserve 60 of 100, disable and re-enable after the window rolls, then request another 60 | Second launch still denies until terminal evidence releases the first reservation | Clock and policy revision are trusted |
 | LATE-SETTLE | Late settlement is not double counted | Settle the in-flight launch after the rollover | Usage booked once under the run timestamp; reservation becomes `settled` | — |
@@ -306,12 +346,19 @@ All rows must pass on File and SQLite with real CLI entrypoints, not mocks.
   observed spend, headroom, window, coverage and the last denial reason.
 - Typed reason codes: `spend_ceiling_exceeded`,
   `spend_measurement_unreadable`, `spend_price_unknown`,
-  `spend_launch_bound_unavailable`, `spend_reservation_breach`,
-  `spend_ceiling_conflict`.
-- Operator actions: configure, preview, read, and release a reservation with a
-  recorded cannot-spend attestation. No action releases a reservation by age.
+  `spend_launch_bound_unit_mismatch`, `spend_launch_bound_unavailable`,
+  `spend_launch_already_issued`, `spend_launch_policy_changed`,
+  `spend_launch_launcher_unqualified`, `spend_reservation_terminal`,
+  `spend_reservation_breach`, `spend_ceiling_conflict`.
+- Operator actions: configure, preview, read, release a reservation with a
+  recorded cannot-spend attestation, and requalify a launcher after an owner
+  revalidates it with a reference and evidence. No action releases a reservation
+  by age.
 - Denials are idempotent and visible in the existing decision projection so
   the next wake does not retry blindly into the same wall.
+- A measured breach removes the launcher from hard eligibility; the read
+  projection's `unqualified_launchers` lists the profile, unit and breach until
+  an owner requalifies it.
 
 ## 11. Normative delivery plan
 

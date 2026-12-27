@@ -50,21 +50,12 @@ from .todo_item_semantics import (
     todo_projection_sort_key as todo_projection_sort_key,
 )
 from .todo_summary_semantics import (
-    _summary_monitor_items as _summary_monitor_items,
+    TodoSummaryRead as TodoSummaryRead,
+    read_todo_summary as read_todo_summary,
     todo_summary_claim_scope_agent_id as todo_summary_claim_scope_agent_id,
-    todo_summary_first_executable_item as todo_summary_first_executable_item,
-    todo_summary_has_only_future_scoped_monitor_work as todo_summary_has_only_future_scoped_monitor_work,
-    todo_summary_monitor_due_count as todo_summary_monitor_due_count,
-    todo_summary_monitor_due_items as todo_summary_monitor_due_items,
-    todo_summary_monitor_items as todo_summary_monitor_items,
-    todo_summary_monitor_schedule_gap_count as todo_summary_monitor_schedule_gap_count,
-    todo_summary_monitor_schedule_gap_items as todo_summary_monitor_schedule_gap_items,
     todo_summary_monitor_writeback_contract as todo_summary_monitor_writeback_contract,
     todo_summary_monitor_writeback_supported as todo_summary_monitor_writeback_supported,
-    todo_summary_non_watch_only_monitor_due_items as todo_summary_non_watch_only_monitor_due_items,
     todo_summary_open_count as todo_summary_open_count,
-    todo_summary_open_task_counts as todo_summary_open_task_counts,
-    todo_summary_watch_only_monitor_due_items as todo_summary_watch_only_monitor_due_items,
 )
 
 _FRONTIER_GROUP_KEYS = (
@@ -211,7 +202,7 @@ def advancement_snapshot_digest(rows: Sequence[TodoMapping] | None, agent_id: st
     revisions = {}
     for row in rows:
         if (row.get("status") != "open" or row.get("task_class") != TODO_TASK_CLASS_ADVANCEMENT
-                or row.get("claimed_by") not in (None, agent_id)):
+                or not todo_item_claimed_by_agent_or_unclaimed(row, agent_id=agent_id)):
             continue
         tid, content = normalize_todo_id(row.get("todo_id")), row.get("content_revision")
         if not tid or tid in revisions or not isinstance(content, str) or not content:

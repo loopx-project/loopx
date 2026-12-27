@@ -71,6 +71,7 @@ def test_restarted_queue_delivers_original_material_to_native_turn(tmp_path, mon
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **kw: CodexAppServerAdapter(native))
     runtime.resume_session_queue(session_id=sid, work_dir=tmp_path, objective="Explain source")
     result = runtime.wait_for_turn(session_id=sid, turn_id=original["turn_id"], timeout_sec=10)
+    runtime.close()
     assert result["status"] == "completed"
     assert len(sent) == 1 and sent[0]["threadId"] == "public-thread"
     assert sent[0]["input"][0]["text"].endswith(material + CHAT_RESPONSE_EXAMPLE_SUFFIX)
@@ -103,7 +104,7 @@ def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkey
             "type": "agentMessage", "phase": "final_answer", "text": text}}})
         native.messages.put({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
 
-    publish = store.append_completed_response_events
+    publish = store.finalize_managed_turn_completion
     failures = []
 
     def fail_first_publication(session_id, turn_id, **kwargs):
@@ -114,7 +115,7 @@ def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkey
 
     monkeypatch.setattr(native, "_write", write)
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *a, **kw: CodexAppServerAdapter(native))
-    monkeypatch.setattr(store, "append_completed_response_events", fail_first_publication)
+    monkeypatch.setattr(store, "finalize_managed_turn_completion", fail_first_publication)
     runtime.resume_session_queue(session_id=sid, work_dir=tmp_path, objective="Answer requests")
     try:
         assert runtime.wait_for_turn(session_id=sid, turn_id=followup["turn_id"], timeout_sec=10)["status"] == "completed"
@@ -131,29 +132,45 @@ def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkey
         runtime.close()
 
 
-@pytest.mark.parametrize("failure", ["before_message", "after_message", "before_event"])
+def _prepared_acceptance(store, sid, display, boundary):
+    """Reopen a persisted prefix of the TS acceptance transaction.
+
+    The Python message/event writers no longer participate in this transaction.
+    Use the real accepted ids, frame and planner digest at each write boundary.
+    """
+    from loopx.control_plane.chat_turn_acceptance import (
+        CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA, plan_managed_turn_acceptance,
+    )
+
+    session_path = store._session_path(sid)
+    original = session_path.read_bytes()
+    turn, _ = store.create_turn(sid, client_turn_id="original", message="Execution request",
+                                display_message=display, origin="web")
+    tid = turn["turn_id"]
+    plan = plan_managed_turn_acceptance(
+        session_id=sid, client_turn_id="original", message=turn["message"], display_message=display,
+        attachments=[], origin="web", loopx_execution=False, loopx_request=None,
+        candidate_turn_id=tid, candidate_message_id=store.messages(sid)[0]["message_id"],
+        accepted_at=turn["created_at"], session=json.loads(original), active_turn=None,
+        matching_turn=None, turns=[], messages=[], queued_events=[])
+    turn["_acceptance"] = dict(schema_version=CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA, phase="prepared",
+                               request_sha256=plan.request_sha256, message_id=plan.message_id,
+                               display_message=display, attachments=[])
+    store._turn_path(sid, tid).write_text(json.dumps(turn))
+    if boundary != "before_clear":
+        store._event_path(sid, tid).unlink()
+    if boundary in {"before_message", "before_activation"}:
+        (session_path.parent / "messages.jsonl").unlink()
+    if boundary == "before_activation":
+        session_path.write_bytes(original)
+
+
+@pytest.mark.parametrize("failure", ["before_message", "before_event", "before_clear"])
 @pytest.mark.parametrize("display", ["Execution request", "Original visible request 原文"])
-def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, monkeypatch, failure, display):
+def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, failure, display):
     """A queue-mode retry cannot replace the managed owner's display or identity."""
     store, sid, _ = session_runtime(tmp_path)
-    with monkeypatch.context() as fault:
-        append_message = store.append_message
-
-        def interrupted_message(*args, **kwargs):
-            if failure == "before_message":
-                raise OSError("managed acceptance interrupted")
-            row = append_message(*args, **kwargs)
-            if failure == "after_message":
-                raise OSError("managed acceptance interrupted")
-            return row
-
-        fault.setattr(store, "append_message", interrupted_message)
-        if failure == "before_event":
-            fault.setattr(store, "append_event", lambda *_, **__: (_ for _ in ()).throw(OSError("managed acceptance interrupted")))
-        with pytest.raises(OSError, match="managed acceptance interrupted"):
-            store.create_turn(sid, client_turn_id="original", message="Execution request",
-                              display_message=display, origin="web")
-
+    _prepared_acceptance(store, sid, display, failure)
     prepared = store.turn_for_client(sid, "original")
     assert prepared and "_acceptance" in prepared
     # Reopen after the crash; the durable capsule belongs to managed acceptance.
@@ -174,23 +191,10 @@ def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, mon
     assert inputs[0]["message_id"] == prepared["_acceptance"]["message_id"]
 
 
-def test_queue_claim_cannot_dispatch_prepared_managed_acceptance(tmp_path, monkeypatch):
+def test_queue_claim_cannot_dispatch_prepared_managed_acceptance(tmp_path):
     """A crash before activation still requires the original acceptance owner."""
-    import loopx.chat.store as chat_store
-
     store, sid, _ = session_runtime(tmp_path)
-    write = chat_store._atomic_write_json
-
-    def interrupted(path, value, **kwargs):
-        if path == store._session_path(sid):
-            raise OSError("activation interrupted")
-        return write(path, value, **kwargs)
-
-    with monkeypatch.context() as fault:
-        fault.setattr(chat_store, "_atomic_write_json", interrupted)
-        with pytest.raises(OSError, match="activation interrupted"):
-            store.create_turn(sid, client_turn_id="original", message="Execution request",
-                              display_message="Original visible request", origin="web")
+    _prepared_acceptance(store, sid, "Original visible request", "before_activation")
     prepared = store.turn_for_client(sid, "original")
     restarted = ChatSessionStore(tmp_path)
     assert restarted.load_session(sid)["active_turn_id"] is None
@@ -208,36 +212,32 @@ def test_queue_claim_cannot_dispatch_prepared_managed_acceptance(tmp_path, monke
 
 @pytest.mark.parametrize("failure", ["before_message", "after_message", "before_event", "after_event"])
 @pytest.mark.parametrize("recovery", ["retry", "claim"])
-def test_queued_input_publication_recovers_after_restart(tmp_path, monkeypatch, failure, recovery):
+def test_queued_input_publication_recovers_after_restart(tmp_path, failure, recovery):
     """A durable queue entry must supply its original input exactly once."""
     store, sid, _ = session_runtime(tmp_path)
     message = "Keep the complete request: 原文\nsecond line"
     attachments = [{"id": "fixture", "name": "pixel.png", "data_url":
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1ioAAAAASUVORK5CYII="}]
-    append_message, append_event = store.append_message, store.append_event
-
-    def interrupted_message(*args, **kwargs):
-        if failure == "before_message":
-            raise OSError("input publication interrupted")
-        value = append_message(*args, **kwargs)
-        if failure == "after_message":
-            raise OSError("input publication interrupted")
-        return value
-
-    def interrupted_event(*args, **kwargs):
-        if failure == "before_event":
-            raise OSError("input publication interrupted")
-        value = append_event(*args, **kwargs)
-        if failure == "after_event":
-            raise OSError("input publication interrupted")
-        return value
-
-    monkeypatch.setattr(store, "append_message", interrupted_message)
-    monkeypatch.setattr(store, "append_event", interrupted_event)
-    with pytest.raises(OSError, match="input publication interrupted"):
-        store.create_queued_turn(sid, client_turn_id="original", message=message, origin="external", attachments=attachments)
-    original = store.turn_for_client(sid, "original")
-    assert original and original["status"] == "queued"
+    original, _ = store.create_queued_turn(
+        sid, client_turn_id="original", message=message, origin="external", attachments=attachments
+    )
+    assert original["status"] == "queued"
+    assert store.messages(sid) == []
+    # Reconstruct each durable post-crash disk boundary directly (since queue
+    # persistence runs in TypeScript): missing turn.queued event, pre-landed
+    # queue.<tid> row before claim, or clean deferred queued state.
+    if failure == "before_event":
+        store._event_path(sid, original["turn_id"]).unlink()
+    elif failure == "after_message":
+        store.append_message(
+            sid,
+            message_id=f"queue.{original['turn_id']}",
+            role="user",
+            turn_id=original["turn_id"],
+            text=message,
+            origin="external",
+            attachments=original["attachments"],
+        )
 
     # Reopen the real store, discarding any process-local event buffer/locks.
     restarted = ChatSessionStore(tmp_path)
@@ -262,13 +262,12 @@ def test_queued_input_publication_recovers_after_restart(tmp_path, monkeypatch, 
     assert restarted.claim_next_queued_turn(sid, host_claim_id="original-host") == claimed
 
 
-def test_queued_input_recovery_refuses_changed_retry_before_repair(tmp_path, monkeypatch):
+def test_queued_input_recovery_refuses_changed_retry_before_repair(tmp_path):
     store, sid, _ = session_runtime(tmp_path)
-    monkeypatch.setattr(store, "append_message", lambda *_, **__: (_ for _ in ()).throw(OSError("interrupted")))
-    with pytest.raises(OSError):
-        store.create_queued_turn(sid, client_turn_id="original", message="Original", origin="external")
+    original, _ = store.create_queued_turn(sid, client_turn_id="original", message="Original", origin="external")
+    # Simulate crash after writing turn.json before turn.queued landed.
+    store._event_path(sid, original["turn_id"]).unlink()
     restarted = ChatSessionStore(tmp_path)
-    original = restarted.turn_for_client(sid, "original")
     for change in [{"message": "Changed"}, {"origin": "web"}]:
         with pytest.raises(ValueError, match="different request"):
             restarted.create_queued_turn(sid, **{"client_turn_id": "original", "message": "Original",
@@ -278,16 +277,13 @@ def test_queued_input_recovery_refuses_changed_retry_before_repair(tmp_path, mon
         assert restarted.load_session(sid)["active_turn_id"] is None
 
 
-def test_queued_input_recovery_rejects_conflicting_transcript_before_claim(tmp_path, monkeypatch):
+def test_queued_input_recovery_rejects_conflicting_transcript_before_claim(tmp_path):
     from loopx.chat import ChatMessagePayloadConflictError
 
     store, sid, _ = session_runtime(tmp_path)
-    append = store.append_message
-    monkeypatch.setattr(store, "append_message", lambda *_, **__: (_ for _ in ()).throw(OSError("interrupted")))
-    with pytest.raises(OSError):
-        store.create_queued_turn(sid, client_turn_id="original", message="Original", origin="external")
-    original = store.turn_for_client(sid, "original")
-    append(sid, role="user", text="Conflicting input", turn_id=original["turn_id"], origin="external")
+    original, _ = store.create_queued_turn(sid, client_turn_id="original", message="Original", origin="external")
+    store._event_path(sid, original["turn_id"]).unlink()
+    store.append_message(sid, role="user", text="Conflicting input", turn_id=original["turn_id"], origin="external")
     restarted = ChatSessionStore(tmp_path)
     before = restarted.messages(sid)
     with pytest.raises(ChatMessagePayloadConflictError):
@@ -298,12 +294,11 @@ def test_queued_input_recovery_rejects_conflicting_transcript_before_claim(tmp_p
 
 
 @pytest.mark.parametrize("lane", ["message", "event"])
-def test_queued_input_recovery_keeps_unreadable_publication_unresolved(tmp_path, monkeypatch, lane):
+def test_queued_input_recovery_keeps_unreadable_publication_unresolved(tmp_path, lane):
     store, sid, _ = session_runtime(tmp_path)
-    monkeypatch.setattr(store, "append_message", lambda *_, **__: (_ for _ in ()).throw(OSError("interrupted")))
-    with pytest.raises(OSError):
-        store.create_queued_turn(sid, client_turn_id="original", message="Original", origin="external")
-    original = store.turn_for_client(sid, "original")
+    original, _ = store.create_queued_turn(sid, client_turn_id="original", message="Original", origin="external")
+    if lane == "message":
+        store._event_path(sid, original["turn_id"]).unlink()
     path = (store.root / "sessions" / sid / "messages.jsonl" if lane == "message"
             else store._event_path(sid, original["turn_id"]))
     path.write_text('{"incomplete":')
@@ -330,27 +325,20 @@ def test_queued_input_replay_does_not_reinterpret_later_execution_events(tmp_pat
     assert store.messages(sid) == inputs and path.read_bytes() == events
 
 
-def test_queue_claim_cannot_overtake_input_publication(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
+def test_queue_claim_cannot_overtake_input_publication(tmp_path):
     import subprocess
 
     store, sid, _ = session_runtime(tmp_path)
-    entered, release = threading.Event(), threading.Event()
-    append = store.append_message
-
-    def delayed(*args, **kwargs):
-        entered.set()
-        assert release.wait(10)
-        return append(*args, **kwargs)
-
-    monkeypatch.setattr(store, "append_message", delayed)
+    turn, was_created = store.create_queued_turn(
+        sid, client_turn_id="original", message="Original", origin="external"
+    )
+    assert was_created
+    turn_id = turn["turn_id"]
+    # Hold the exact cross-runtime Turn lock file that claimNextQueuedTurn takes
+    # before appending to messages.jsonl; a second process must block until release.
     child = None
-    with ThreadPoolExecutor(max_workers=1) as workers:
-        created = workers.submit(store.create_queued_turn, sid, client_turn_id="original", message="Original", origin="external")
-        try:
-            assert entered.wait(5)
-            # A second process has no shared Python locks or event cache.
-            script = '''import json,sys
+    with store._locked_turn_path(sid, turn_id, "hold_publication"):
+        script = '''import json,sys
 from pathlib import Path
 from loopx.chat.store import ChatSessionStore
 store=ChatSessionStore(Path(sys.argv[1])); sid=sys.argv[2]
@@ -360,21 +348,21 @@ inputs=[row for row in store.messages(sid) if row["turn_id"]==turn["turn_id"] an
 assert len(inputs)==1 and inputs[0]["text"]=="Original", inputs
 print(json.dumps({"turn_id":turn["turn_id"]}),flush=True)
 '''
-            child = subprocess.Popen([sys.executable, "-c", script, str(tmp_path), sid], cwd=tmp_path,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        child = subprocess.Popen([sys.executable, "-c", script, str(tmp_path), sid], cwd=tmp_path,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
             assert child.stdout.readline().strip() == "claiming"
             with pytest.raises(subprocess.TimeoutExpired):
                 child.wait(timeout=.2)
-            release.set()
-            turn, was_created = created.result(timeout=5)
-            output, errors = child.communicate(timeout=5)
-            assert child.returncode == 0, errors
-            assert was_created and json.loads(output)["turn_id"] == turn["turn_id"]
-        finally:
-            release.set()
-            if child is not None and child.poll() is None:
-                child.kill()
-                child.communicate(timeout=5)
+        except BaseException:
+            child.kill()
+            child.communicate(timeout=5)
+            raise
+    assert child is not None
+    output, errors = child.communicate(timeout=10)
+    assert child.returncode == 0, errors
+    assert json.loads(output)["turn_id"] == turn_id
+    assert [row["text"] for row in store.messages(sid) if row["role"] == "user"] == ["Original"]
 
 
 def drain(runtime, session_id, tmp_path):
@@ -410,7 +398,7 @@ def codex_startup(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", start_process)
 
-    def start(mode, *, stage="thread/resume"):
+    def start(mode, *, stage="thread/resume", timeout=STARTUP_TIMEOUT_SECONDS):
         script = source.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
         script = script.replace("import time", f'''import time
 import os
@@ -444,7 +432,7 @@ attempts.write_text(json.dumps([*previous, os.getpid()]))''')
         store, sid, _ = session_runtime(tmp_path)
         store.update_session(sid, upstream_thread_id="durable-thread",
                              coordination_context_version=PROJECT_CONTEXT_VERSION)
-        runtime = ChatRuntimeController(store=store, codex_bin=str(fake), startup_timeout_sec=STARTUP_TIMEOUT_SECONDS)
+        runtime = ChatRuntimeController(store=store, codex_bin=str(fake), startup_timeout_sec=timeout)
         runtimes.append(runtime)
         return store, sid, runtime
 
@@ -506,6 +494,22 @@ def test_startup_recovery_does_not_replay_gate_fresh_or_started_requests(
     assert len(json.loads(attempts.read_text())) == launches
     requests = [json.loads(line) for line in capture.read_text().splitlines()]
     assert len([row for row in requests if row["method"] == "turn/start"]) == (1 if mode == "turn_timeout" else 0)
+
+
+def test_stop_during_silent_resume_without_startup_limit(codex_startup, tmp_path):
+    start, capture, attempts, _, _ = codex_startup
+    store, sid, runtime = start("always", timeout=None)
+    turn, _ = runtime.enqueue_turn(session_id=sid, client_turn_id="stop", message="Research",
+                                   work_dir=tmp_path, objective="Research")
+    limit = time.monotonic() + 15
+    while not capture.exists() or "thread/resume" not in capture.read_text():
+        assert time.monotonic() < limit
+        time.sleep(0.02)
+    assert runtime.interrupt_turn(session_id=sid, turn_id=turn["turn_id"])["status"] == "interrupted"
+    drain(runtime, sid, tmp_path)
+    assert store.load_turn(sid, turn["turn_id"])["status"] == "interrupted"
+    assert len(json.loads(attempts.read_text())) == 1
+    assert "turn/start" not in capture.read_text()
 
 
 def test_persisted_stop_wins_after_resumed_startup_retry(codex_startup, tmp_path):
@@ -881,8 +885,15 @@ def test_reconcile_steering_delivery_shares_single_effect_runtime_request_scope(
     controller.adapters[sid] = adapter
 
     seen_revisions: list[str | None] = []
+    seen_effects: list[str] = []
+    real_result = effect_runtime.effect_runtime_result
 
     def spy_result(effect, request, **kwargs):
+        if effect == "chat.store.transact":
+            return real_result(effect, request, **kwargs)
+        seen_effects.append(effect)
+        if effect == "chat.queue.steer_transcript":
+            return {"append_message": True, "include_message_id": True}
         assert effect == "chat.queue.steering_readback"
         seen_revisions.append(effect_runtime._REQUEST_RUNTIME_REVISION.get())
         if request.get("inventory_complete"):
@@ -898,6 +909,11 @@ def test_reconcile_steering_delivery_shares_single_effect_runtime_request_scope(
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
     matched = reconcile_steering_delivery(controller, store.load_session(sid), receipt)
     assert matched is not None and matched["turn_id"] == turn["turn_id"]
+    assert seen_effects == [
+        "chat.queue.steering_readback",
+        "chat.queue.steering_readback",
+        "chat.queue.steer_transcript",
+    ]
     assert len(seen_revisions) == 2
     assert all(revision is not None for revision in seen_revisions)
     assert len(set(seen_revisions)) == 1

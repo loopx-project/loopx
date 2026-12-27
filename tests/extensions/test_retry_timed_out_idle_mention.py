@@ -193,6 +193,12 @@ def test_timed_out_idle_mention_without_reply_retries_exactly_once_then_stops(
     "status_interrupted",
     "live_steer_receipt",
     "corrupt_binding",
+    "corrupt_binding_foreign_session",
+    "corrupt_binding_wrong_ingress",
+    "corrupt_binding_unknown_status",
+    "corrupt_binding_acknowledged",
+    "replaced_capture",
+    "untyped_receipt",
     "corrupt_binding_entries_dict",
     "corrupt_binding_malformed_entry",
 ])
@@ -289,6 +295,38 @@ def test_timed_out_idle_mention_retry_fails_closed_when_safety_guards_disallow(
             ),
             encoding="utf-8",
         )
+    elif reason == "replaced_capture":
+        reconcile = steering_mod._reconcile_existing_ingress_if_settled
+
+        def replace_after_scan(*args, **kwargs):
+            reconcile(*args, **kwargs)
+            path = cfg["inbox_path"] / f"{mid}.json"
+            capture = json.loads(path.read_text())
+            capture["event_id"] = "evt_replacement"
+            path.write_text(json.dumps(capture))
+
+        monkeypatch.setattr(steering_mod, "_reconcile_existing_ingress_if_settled", replace_after_scan)
+    elif reason == "untyped_receipt":
+        ingress = steering_mod._mention_ingress_id("group_a", mid)
+        monkeypatch.setattr(store, "steering_receipt", lambda sid, key: [] if key == ingress else None)
+    elif reason in {
+        "corrupt_binding_foreign_session", "corrupt_binding_wrong_ingress",
+        "corrupt_binding_unknown_status", "corrupt_binding_acknowledged",
+    }:
+        bpath = steering_mod._delivery_binding_path(runtime, actor["session_id"], turn1["turn_id"])
+        existing = json.loads(bpath.read_text())
+        entry = existing["entries"][0]
+        entry["status"] = "failed_cleaned"
+        if reason == "corrupt_binding_foreign_session":
+            existing["session_id"] = "different"
+        elif reason == "corrupt_binding_wrong_ingress":
+            entry["client_ingress_id"] = "different"
+        elif reason == "corrupt_binding_acknowledged":
+            entry["source_acknowledged"] = True
+        else:
+            entry["status"] = "unknown"
+        corrupt_raw = json.dumps(existing)
+        bpath.write_text(corrupt_raw)
     elif reason == "corrupt_binding":
         bpath = steering_mod._delivery_binding_path(runtime, actor["session_id"], turn1["turn_id"])
         corrupt_raw = "{not-valid-json"
@@ -314,3 +352,75 @@ def test_timed_out_idle_mention_retry_fails_closed_when_safety_guards_disallow(
         assert bpath.read_text(encoding="utf-8") == corrupt_raw
     if reason == "final_answer_receipt":
         assert is_lark_event_inbox_processed(project=project, config_path=inbox_a, message_id=mid) is True
+
+
+@pytest.mark.parametrize("race", ["receipt", "steer", "malformed_selection"])
+def test_retry_rechecks_evidence_after_selection(tmp_path, monkeypatch, race):
+    mid = "om_retry_race"
+    project, _, inbox, store, service, actor, enqueued = _setup_env(tmp_path, monkeypatch, message_id=mid)
+    runner = _FakeLarkRunner()
+    first = steering_mod.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    sid = actor["session_id"]
+    store.update_turn(sid, first["turn_id"], expected_statuses={"queued"}, status="timed_out")
+    store.release_active_turn(sid, first["turn_id"])
+    invoke = steering_mod.invoke_ts_module_export
+    calls = []
+
+    def race_selection(module, export, payload):
+        answer = invoke(module, export, payload)
+        if export == "selectIdleMentionRetries":
+            calls.append(answer)
+            assert mid not in json.dumps(payload)
+            if race == "steer":
+                monkeypatch.setattr(store, "steering_receipt", lambda *_: {"status": "delivered"})
+            elif race == "receipt":
+                cfg = load_lark_event_inbox_config(project=project, config_path=inbox)
+                assert record_verified_reply_receipt(
+                    cfg, mid, event_id=f"evt_{mid}", provider_receipt="sha256:" + "a" * 64,
+                    reply_message_id="om_late_reply",
+                )
+            else:
+                return [1]
+        return answer
+
+    monkeypatch.setattr(steering_mod, "invoke_ts_module_export", race_selection)
+    if race == "steer":
+        assert steering_mod.deliver_idle_mention(service, actor, "group_a", runner=runner) is None
+    else:
+        with pytest.raises(ValueError, match="receipt state changed|invalid managed mention"):
+            steering_mod.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert len(enqueued) == 1 and calls == [[True]]
+
+
+def test_idle_retry_uses_one_batch_before_fresh_input(tmp_path, monkeypatch):
+    first = "om_batch_0"
+    project, _, inbox, store, service, actor, enqueued = _setup_env(tmp_path, monkeypatch, message_id=first)
+    sid = actor["session_id"]
+    mids = [first, "om_batch_1", "om_batch_2", "om_batch_3"]
+    cfg = load_lark_event_inbox_config(project=project, config_path=inbox)
+    source = json.loads((cfg["inbox_path"] / f"{first}.json").read_text())
+    for index, mid in enumerate(mids):
+        event = dict(source, message_id=mid, event_id=f"evt_{mid}", create_time=str(1700000000000 + index))
+        (cfg["inbox_path"] / f"{mid}.json").write_text(json.dumps(event))
+        if index == 3:
+            break
+        turn, _ = store.create_turn(
+            sid, client_turn_id=steering_mod._mention_ingress_id("group_a", mid), message="work", origin="lark",
+        )
+        store.update_turn(sid, turn["turn_id"], expected_statuses={"queued"},
+                          status="timed_out" if index == 2 else "failed")
+        store.release_active_turn(sid, turn["turn_id"])
+
+    invoke = steering_mod.invoke_ts_module_export
+    batches = []
+
+    def observe(module, export, payload):
+        answer = invoke(module, export, payload)
+        if export == "selectIdleMentionRetries":
+            batches.append(answer)
+        return answer
+
+    monkeypatch.setattr(steering_mod, "invoke_ts_module_export", observe)
+    retry = steering_mod.deliver_idle_mention(service, actor, "group_a", runner=_FakeLarkRunner())
+    assert batches == [[False, False, True]]
+    assert len(enqueued) == 1 and retry["client_turn_id"] == steering_mod._mention_retry_ingress_id("group_a", mids[2])

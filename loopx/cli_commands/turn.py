@@ -160,6 +160,8 @@ def _handle_turn_command_scoped(
             or native_session_binding_resolver is None
         ):
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
+        # An external command can validate its own output without a Todo declaration.
+        args.native_validation_scope = args.validation_command_scope if native_host_runner is not None else None
         cli_oar_runtime = args.oar_runtime if args.host == "oar" and native_host_runner is None else None
         if native_spend_confirmation_only and (native_host_runner is None or not args.execute
                                                or not getattr(args, "resume_turn_key", None)):
@@ -540,55 +542,60 @@ def _handle_turn_command_scoped(
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
                     operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
+                    automatic_todo_ids=native_task_selector.automatic_ids if native_task_selector else (),
                 )
 
             from .turn_action_selection import resolve_fresh_turn
-            decision_owner, fresh = resolve_fresh_turn(
-                args, read_owner=read_decision_owner, registry_path=registry_path,
-                runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
-            )
-            if (args.turn_command == "run-once" and args.execute
-                    and fresh.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value):
-                # A fresh repair is an instruction to the controller. No
-                # transaction exists yet, so never advertise a journal replay.
-                from .turn_decision import TurnQuotaDecisionError
+            from .turn_decision import resolve_turn_read
+            from ..control_plane.runtime.run_index_source import turn_history_scope
 
-                raise TurnQuotaDecisionError({"error_code": fresh["effective_action"],
-                    "reason": "Select a matching independent workspace and recheck admission before execution."})
-            operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
-            scheduler_context = decision_owner.scheduler_execution_context
-            decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
-            resume_requested, session_binding = resolve_turn_resume_session_binding(args)
-            if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
-                prepared_todo = execution_preparer(decision)
-                if preparation_admission is not None and preparation_admission.get("admitted") is not True:
-                    from ..control_plane.turn_driver.execution_readback import execution_payload
-                    waiting_plan = build_loopx_turn_plan(
-                        decision, host=args.host, execution_mode=args.execution_mode,
-                        scheduler_owner=args.scheduler_owner, session_binding=session_binding,
-                        turn_instance_id=args.turn_instance_id, iteration_context_policy=args.iteration_context,
-                        session_scope=args.session_scope, goal_ref=goal_ref,
-                    )
-                    waiting = execution_payload(
-                        waiting_plan, {"status": "interval_wait", "host": waiting_plan["host"],
-                            "completed_phases": [], "reason": preparation_admission.get("reason"),
-                            "admission": preparation_admission},
-                        execute=True, replayed=False, effects=waiting_plan["effects"],
-                    )
-                    print_payload(waiting, output_format(args), _render_loopx_turn_execution_markdown)
-                    return 1
-                if prepared_todo is not None:
-                    # Host preparation changes canonical lease state. Plan and
-                    # settle against a fresh read of the same Turn and Todo.
-                    decision_owner = read_decision_owner()
-                    operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
-                    scheduler_context = decision_owner.scheduler_execution_context
-                    decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
-                    preparation = decision.get("execution_preparation") or {}
-                    if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
-                            or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
-                            or decision.get("normal_delivery_allowed") is not True):
-                        raise ValueError(preparation_error)
+            with turn_history_scope():
+                decision_owner, fresh = resolve_fresh_turn(
+                    args, read_owner=read_decision_owner, registry_path=registry_path,
+                    runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
+                )
+                if (args.turn_command == "run-once" and args.execute
+                        and fresh.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value):
+                    # A fresh repair is an instruction to the controller. No
+                    # transaction exists yet, so never advertise a journal replay.
+                    from .turn_decision import TurnQuotaDecisionError
+
+                    raise TurnQuotaDecisionError({"error_code": fresh["effective_action"],
+                        "reason": "Select a matching independent workspace and recheck admission before execution."})
+                operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
+                scheduler_context = decision_owner.scheduler_execution_context
+                decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
+                resume_requested, session_binding = resolve_turn_resume_session_binding(args)
+                if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
+                    prepared_todo = execution_preparer(decision)
+                    if preparation_admission is not None and preparation_admission.get("admitted") is not True:
+                        from ..control_plane.turn_driver.execution_readback import execution_payload
+                        waiting_plan = build_loopx_turn_plan(
+                            decision, host=args.host, execution_mode=args.execution_mode,
+                            scheduler_owner=args.scheduler_owner, session_binding=session_binding,
+                            turn_instance_id=args.turn_instance_id, iteration_context_policy=args.iteration_context,
+                            session_scope=args.session_scope, goal_ref=goal_ref,
+                        )
+                        waiting = execution_payload(
+                            waiting_plan, {"status": "interval_wait", "host": waiting_plan["host"],
+                                "completed_phases": [], "reason": preparation_admission.get("reason"),
+                                "admission": preparation_admission},
+                            execute=True, replayed=False, effects=waiting_plan["effects"],
+                        )
+                        print_payload(waiting, output_format(args), _render_loopx_turn_execution_markdown)
+                        return 1
+                    if prepared_todo is not None:
+                        # Host preparation changes canonical lease state. Plan and
+                        # settle against a fresh read of the same Turn and Todo.
+                        decision_owner, fresh = resolve_turn_read(read_decision_owner)
+                        operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
+                        scheduler_context = decision_owner.scheduler_execution_context
+                        decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
+                        preparation = decision.get("execution_preparation") or {}
+                        if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
+                                or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
+                                or decision.get("normal_delivery_allowed") is not True):
+                            raise ValueError(preparation_error)
             if (
                 args.turn_command == "run-once"
                 and args.execute
@@ -875,6 +882,35 @@ def _handle_turn_command_scoped(
                 print_payload(payload, output_format(args), _render_loopx_turn_plan_markdown)
                 return 0
 
+            spend_admission: dict[str, Any] | None = None
+            spend_turn_instance_id = ""
+            launch_bound: dict[str, Any] | None = None
+            if (
+                getattr(args, "host_hard_token_budget", None) is not None
+                or getattr(args, "spend_ceiling_guard", False)
+            ):
+                from .spend_ceiling_turn import prepare_turn_spend_ceiling_admission
+
+                (
+                    spend_admission,
+                    spend_turn_instance_id,
+                    launch_bound,
+                    spend_refusal,
+                ) = prepare_turn_spend_ceiling_admission(
+                    args, payload=payload, runtime_root=runtime_root,
+                )
+                if spend_refusal is not None:
+                    payload.update(spend_refusal)
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+
             from .turn_run_once import execute_turn_run_once
 
             payload = execute_turn_run_once(
@@ -903,6 +939,17 @@ def _handle_turn_command_scoped(
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint
+            if spend_admission is not None and spend_admission.get("admitted") is True:
+                from .spend_ceiling_turn import finish_turn_spend_ceiling_settlement
+
+                finish_turn_spend_ceiling_settlement(
+                    args,
+                    payload=payload,
+                    runtime_root=runtime_root,
+                    spend_admission=spend_admission,
+                    spend_turn_instance_id=spend_turn_instance_id,
+                    launch_bound=launch_bound,
+                )
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

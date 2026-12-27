@@ -8,11 +8,11 @@ from urllib.error import HTTPError
 import pytest
 
 from loopx.chat.completed_todos import (
-    CompletedTodoPages,
     _verify_goal_result_page,
     completed_todo_rows,
 )
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.control_plane.status.history_pages import CompletedTodoPages
 from loopx.control_plane.todos.contract import encode_metadata_value
 from tests.control_plane.canonical_authority_fixture import (
     advance_canonical_fixture_authority,
@@ -161,7 +161,7 @@ def test_snapshot_expiry_starts_when_loading_finishes(monkeypatch):
     pages = CompletedTodoPages()
     pages.ttl_seconds = 1
     clock = [0]
-    monkeypatch.setattr("loopx.chat.completed_todos.monotonic", lambda: clock[0])
+    monkeypatch.setattr("loopx.control_plane.status.history_pages.monotonic", lambda: clock[0])
     rows = [{"todo_id": f"todo_{index}"} for index in range(41)]
 
     def load():

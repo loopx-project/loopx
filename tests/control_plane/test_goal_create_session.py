@@ -340,7 +340,7 @@ def test_created_session_adopts_original_task_only_with_independent_owner_check(
     _, _, controller, capture, project, runtime = host
     _, ids, _ = create(host)
     sid, todo = ids["session_id"], ids["todo_ids"][0]
-    # Missing validation prevents adoption under either session permission.
+    # Missing validation prevents adoption under read-only sessions; writable sessions may complete ordinary claimed Todos with work evidence.
     if read_only:
         controller.store.handoff_managed_session(
             controller.store.load_session(sid), {"managed_permission_mode": "read_only"},
@@ -379,11 +379,13 @@ def test_created_session_adopts_original_task_only_with_independent_owner_check(
     assert created
     completed = controller.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=15)
     result = completed["response"]["native_loopx"]
-    assert result["status"] == {"valid": "committed", "missing": "stopped", "failed": "failed"}[checks], result
-    assert result["effects"]["quota_spent"] is (checks == "valid")
-    assert result["effects"]["state_written"] is (checks == "valid")
+    commits = checks == "valid" or (checks == "missing" and not read_only)
+    expected_status = "committed" if commits else ("stopped" if checks == "missing" else "failed")
+    assert result["status"] == expected_status, result
+    assert result["effects"]["quota_spent"] is commits
+    assert result["effects"]["state_written"] is commits
     authority = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="report", include_leases=True)
-    assert next(row for row in authority["todos"] if row["todo_id"] == todo)["status"] == ("done" if checks == "valid" else "open")
+    assert next(row for row in authority["todos"] if row["todo_id"] == todo)["status"] == ("done" if commits else "open")
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
     native_calls = [row["params"] for row in calls if row["method"] == "turn/start"]
     assert len(native_calls) == 1 and result["effects"]["host_invoked"] is True
@@ -393,7 +395,8 @@ def test_created_session_adopts_original_task_only_with_independent_owner_check(
     else:
         assert native_calls[0]["sandboxPolicy"]["type"] == "workspaceWrite"
     if checks == "missing":
-        assert result["result_kind"] == "wait" and not artifact.exists()
+        assert not artifact.exists()
+        assert result["result_kind"] == ("wait" if read_only else "validated_completion")
     assert not [row for row in calls if row["method"] == "thread/start"]
     assert controller.store.messages(sid)[:len(history)] == history
     assert controller.store.load_session(sid)["upstream_thread_id"] == original["upstream_thread_id"]

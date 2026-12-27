@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { attachedHandoff, corePath, coreUrl, requiresLocalOwner, isStewardUploads, proxyToCore } from './adapters/loopx/proxy.js';
+import { attachedHandoff, corePath, coreUrl, isStewardUploads, ownerSessionRestriction, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -601,7 +601,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     const route = () => dispatch(req, res, url, { isPermanentToken, isLinkToken: activeLink !== null, linkScope: activeLink?.scope ?? null }, signedReportPreviewRoute);
     // Signed previews validate their own scope before touching files or Core.
-    // Downloads acquire current project roots at the point their signature has been checked.
+    // Downloads acquire current project roots after bearer or file-grant validation.
     const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
     if (signedFileRoute || signedReportPreviewRoute || download ||
         ((method === 'GET' || method === 'HEAD') && corePath(path) !== null)) return route();
@@ -644,7 +644,21 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method !== 'POST') throw new HttpError(405, 'method not allowed');
       const goalDraft = deps.loopGoalDraft ?? manager.loopGoalDraft;
       if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
-      return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
+      const body = await readJson(req);
+      // A browser cancel / dropped connection aborts the in-flight model call; a finished response does not.
+      const abort = new AbortController();
+      res.on('close', () => { if (!res.writableFinished) abort.abort(); });
+      // The connection can already be gone between readJson resolving and attaching the listener.
+      // Note: `req.destroyed` is NOT usable here — Node auto-destroys the IncomingMessage once the
+      // body stream is fully consumed, even while the keep-alive socket and `res` stay healthy.
+      // Check the response and the underlying socket for the real client-gone condition.
+      if (res.destroyed || req.socket?.destroyed) abort.abort();
+      try {
+        return sendJson(res, 200, await goalDraft.draft(body, abort.signal));
+      } catch (error) {
+        if (abort.signal.aborted || res.destroyed) return; // the caller is gone; nothing to answer
+        throw error;
+      }
     }
 
     // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work
@@ -982,6 +996,19 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (method === 'GET') return sendJson(res, 200, hosts.list());
         if (method === 'POST') return sendJson(res, 201, await hosts.add(await readJson(req)));
       }
+      // GET /api/hosts/ssh/aliases: explicit aliases from local ~/.ssh/config
+      if (path === '/api/hosts/ssh/aliases' && method === 'GET') {
+        return sendJson(res, 200, { aliases: hosts.sshAliases() });
+      }
+      // POST /api/hosts/ssh/probe { alias }: read-only remote prerequisite check
+      if (path === '/api/hosts/ssh/probe' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, await hosts.probeSsh(body?.alias));
+      }
+      // POST /api/hosts/ssh { alias, label? }: connect an SSH host via supervised reverse-tunnel relay
+      if (path === '/api/hosts/ssh' && method === 'POST') {
+        return sendJson(res, 201, await hosts.addSsh(await readJson(req)));
+      }
       // Operator-only execution for maintenance scripts; node tokens cannot access this route.
       if (method === 'POST' && parts[2] && parts[3] === 'exec' && !parts[4]) {
         const body = await readJson(req);
@@ -1006,7 +1033,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
         const target = `/api/${rest}`;
         const targetCorePath = corePath(target);
-        if (requiresLocalOwner(targetCorePath) || isStewardUploads(targetCorePath) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
+        if (ownerSessionRestriction(targetCorePath) || isStewardUploads(targetCorePath) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
         return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }
@@ -1488,12 +1515,25 @@ export function createHttpServer(deps: HttpDeps): Server {
       }));
     }
 
+    const approvalDetail = /^\/api\/steward\/plans\/([^/]+)$/.exec(path);
+    if (method === 'GET' && approvalDetail) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
+      return sendJson(res, 200, deps.stewardLedger.inbox.readApprovalPlan(decodeURIComponent(approvalDetail[1]!), {
+        goalId: url.searchParams.get('goalId'), parentThreadId: url.searchParams.get('parentThreadId'),
+      }));
+    }
+
     const stewardPlanMatch = /^\/api\/steward\/plans\/([^/]+)\/(approve|reject)$/.exec(path);
     if (method === 'POST' && stewardPlanMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
       const planId = decodeURIComponent(stewardPlanMatch[1]!);
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid_plan_decision');
+      const detailVersion = body.detailVersion;
+      if (detailVersion !== undefined && (typeof detailVersion !== 'string' || !detailVersion.trim())) {
+        throw new HttpError(400, 'invalid_detail_version');
+      }
       if (stewardPlanMatch[2] === 'approve') {
-        const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
         const overrides = Array.isArray(body.overrides) ? body.overrides : undefined;
         const rememberScope = body.rememberScope !== undefined
           ? (body.rememberScope as 'none' | 'thread' | 'global')
@@ -1504,14 +1544,15 @@ export function createHttpServer(deps: HttpDeps): Server {
           res,
           200,
           await deps.stewardLedger.dispatch.approvePlan(planId, overrides, {
+            detailVersion,
             rememberScope,
             rememberPresetId,
             rememberPresetName,
           }),
         );
       }
-      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
-      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, typeof body.reason === 'string' ? body.reason : undefined));
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      return sendJson(res, 200, deps.stewardLedger.dispatch.rejectPlan(planId, reason, detailVersion));
     }
 
     if (method === 'POST' && path === '/api/steward/handoff') {
@@ -1547,7 +1588,16 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward agent control unavailable');
       const threadId = decodeURIComponent(stewardAgentMatch[1]!);
       if (stewardAgentMatch[2] === 'interrupt') {
-        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId));
+        const body = await readJson(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body) ||
+            (body.expectedAlertId !== undefined && typeof body.expectedAlertId !== 'string')) {
+          throw new HttpError(400, 'invalid_alert_action');
+        }
+        const expectedAlertId = body.expectedAlertId as string | undefined;
+        const authorize = expectedAlertId !== undefined
+          ? () => deps.stewardLedger!.supervision.assertInterruptAlert(threadId, expectedAlertId)
+          : undefined;
+        return sendJson(res, 200, await deps.stewardLedger.dispatch.agentInterrupt(threadId, authorize));
       }
       const body = await readJson(req);
       return sendJson(res, 200, await deps.stewardLedger.dispatch.agentSend({
@@ -1567,6 +1617,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         res,
         200,
         await deps.stewardLedger.inbox.surface({
+          ...(url.searchParams.get('planDetails') === 'summary' ? { planDetails: 'summary' } : {}),
           ...(core !== undefined ? { coreUrl: core } : {}),
           ...(goalId ? { goalId } : {}),
           ...(parentThreadId ? { parentThreadId } : {}),
@@ -1765,11 +1816,17 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (method === 'POST' && stewardAlertMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward supervision unavailable');
       const threadId = decodeURIComponent(stewardAlertMatch[1]!);
-      const body = await readJson(req).catch(() => ({} as Record<string, unknown>));
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          (body.expectedAlertId !== undefined && typeof body.expectedAlertId !== 'string') ||
+          (body.resumeAuthFence !== undefined && typeof body.resumeAuthFence !== 'boolean')) {
+        throw new HttpError(400, 'invalid_alert_action');
+      }
       return sendJson(
         res,
         200,
         deps.stewardLedger.supervision.dismissAlert(threadId, {
+          expectedAlertId: body.expectedAlertId,
           resumeAuthFence: body.resumeAuthFence === true,
         }),
       );
@@ -2418,6 +2475,17 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.removeQueued(threadId, parts[4]));
       }
 
+      // POST /api/threads/:id/queue/reorder: reorder messages waiting behind the running turn
+      if (method === 'POST' && sub === 'queue' && parts[4] === 'reorder' && !parts[5]) {
+        const body = await readJson(req);
+        const ids = body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as Record<string, unknown>).ids
+          : undefined;
+        manager.reorderQueued(threadId, ids);
+        res.writeHead(204).end();
+        return;
+      }
+
       // POST /api/threads/:id/queue/:queuedId/now: interrupt the running turn and send this one next
       if (method === 'POST' && sub === 'queue' && parts[4] && parts[5] === 'now') {
         await manager.sendQueuedNow(threadId, parts[4]);
@@ -2448,9 +2516,9 @@ export function createHttpServer(deps: HttpDeps): Server {
       // otherwise a type the browser knows (video, PDF) opens inline.
       if (method === 'GET' && sub === 'download') {
         const path = url.searchParams.get('path');
-        // Without the permanent Bearer token (a <video> tag, a save link, or a link token) the
-        // request must carry its own signed grant.
-        if (!authCtx.isPermanentToken) {
+        // Bearerless clients (video tags and save links) need a path-scoped grant.
+        // Link credentials keep the same restricted roots as download-link below.
+        if (!authCtx.isPermanentToken && !authCtx.isLinkToken) {
           checkDownloadGrant(token, threadId, typeof path === 'string' ? path : '', url.searchParams.get('exp'), url.searchParams.get('sig'));
         }
         const file = await withCurrentRoots(async () => manager.getThreadDownload(threadId, path, browseOptions));
@@ -2470,14 +2538,22 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, { url: `/api/threads/${threadId}/download?${query}`, name: file.name, size: file.size, mimeType: file.mimeType });
       }
 
-      // Git is scoped to the authenticated thread's current checkout. Heavy details are separate reads.
+      // Git is scoped to the authenticated thread's current checkout (or an authorized sibling worktree).
       if (sub === 'git' && !parts[5]) {
         const action = parts[4];
-        if (method === 'GET' && action === 'status') return sendJson(res, 200, await manager.git.status(threadId));
-        if (method === 'GET' && action === 'log') return sendJson(res, 200, await manager.git.log(threadId, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0)));
-        if (method === 'GET' && action === 'commit') return sendJson(res, 200, await manager.git.commitFiles(threadId, url.searchParams.get('commit') ?? ''));
-        if (method === 'GET' && action === 'diff') return sendJson(res, 200, await manager.git.diff(threadId, url.searchParams.get('path'), url.searchParams.get('staged') === '1', url.searchParams.get('commit')));
-        if (method === 'POST' && (action === 'fetch' || action === 'pull')) return sendJson(res, 200, await manager.git.operate(threadId, action));
+        const worktree = url.searchParams.get('worktree');
+        if (method === 'GET' && action === 'worktrees') return sendJson(res, 200, { worktrees: await manager.git.worktrees(threadId) });
+        if (method === 'GET' && action === 'status') return sendJson(res, 200, await manager.git.status(threadId, worktree));
+        if (method === 'GET' && action === 'branch-diff') return sendJson(res, 200, await manager.git.branchDiff(threadId, worktree, url.searchParams.get('base')));
+        if (method === 'GET' && action === 'log') return sendJson(res, 200, await manager.git.log(threadId, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0), worktree));
+        if (method === 'GET' && action === 'commit') return sendJson(res, 200, await manager.git.commitFiles(threadId, url.searchParams.get('commit') ?? '', worktree));
+        if (method === 'GET' && action === 'diff') return sendJson(res, 200, await manager.git.diff(threadId, url.searchParams.get('path'), url.searchParams.get('staged') === '1', url.searchParams.get('commit'), {
+          worktree,
+          base: url.searchParams.get('base'),
+          fromRef: url.searchParams.get('from'),
+          toRef: url.searchParams.get('to'),
+        }));
+        if (method === 'POST' && (action === 'fetch' || action === 'pull')) return sendJson(res, 200, await manager.git.operate(threadId, action, worktree));
       }
 
       // GET /api/threads/:id/roots: the folders the file browser can stand on, for the root switcher

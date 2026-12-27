@@ -11,7 +11,7 @@ import threading
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import promoted_create_fixture
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat.runtime import ChatRuntimeController
@@ -21,10 +21,11 @@ from loopx.control_plane.collaboration import conversation_scope
 from loopx.control_plane.collaboration.source_grant_observation import external_source_policy
 from loopx.control_plane.collaboration.source_grant_observation import source_context_target_authority
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(params=["file", "sqlite"])
-def bound_chat(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def bound_chat(tmp_path, request):
     registry, canonical, state = promoted_create_fixture(tmp_path, provider=request.param)
     workspace = state.parents[3]
     contexts = ChatProjectContexts([workspace], workspace_grant="workspace_read")

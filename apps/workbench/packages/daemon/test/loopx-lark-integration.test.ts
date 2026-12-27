@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   LarkInteractiveCardTracker,
+  LarkEventConsumeSupervisor,
+  workbenchBotConsumer,
+  type LarkBotEventConflict,
   cardActionOf,
   classifyLarkEventConsumeDiagnostic,
   probeLarkAuthStatus,
@@ -23,7 +26,7 @@ import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
 
-test('Workbench PushService, FeishuChat, and LarkChannel/LarkEvents consume @loopx/lark with explicit profile and bot-bus preflight', async () => {
+function setupCli() {
   const dir = mkdtempSync(join(tmpdir(), 'loopx-lark-wb-e2e-'));
   const logFile = join(dir, 'cli.ndjson');
   const binFile = join(dir, 'fake-lark.mjs');
@@ -74,7 +77,57 @@ if (stripped[0] === 'event' && stripped[1] === 'consume') {
 `,
   );
   chmodSync(binFile, 0o755);
+  return { dir, binFile, logFile };
+}
 
+test('racing aliases share one App listener and the standby resumes after shutdown', async () => {
+  const { dir, binFile, logFile } = setupCli();
+
+  // Both profiles finish discovery together. Neither sees a peer, so only
+  // the cross-process lease can prevent a second dry-run or live listener.
+  const key = 'im.message.receive_v1';
+  const retries: Array<() => void> = [];
+  const conflicts = new Map<string, LarkBotEventConflict | null>();
+  const consumers = (['workbench-feishu-chat', 'workbench-lark-channel'] as const).map((owner, i) =>
+    new LarkEventConsumeSupervisor({
+      executable: binFile,
+      ...workbenchBotConsumer({
+        owner, eventKey: key, leaseDir: dir, profile: i ? 'shared-with-core' : 'loopx-workbench',
+        env: { ...process.env, FAKE_LOG: logFile },
+        prepare: async () => ({ ready: true, appId: 'cli_core_shared' }),
+        onConflict: conflict => conflicts.set(owner, conflict),
+      }),
+      schedule: callback => { retries.push(callback); return () => {}; },
+      onEvent: () => {},
+    }));
+  const live = async () => {
+    for (let i = 0; i < 150; i++) {
+      const winner = consumers.find(c => c.currentStatus() === 'live');
+      if (winner) return winner;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error('no live listener');
+  };
+  try {
+    consumers.forEach(c => c.start());
+    const winner = await live();
+    const standby = consumers.find(c => c !== winner)!;
+    assert.equal(standby.currentStatus(), 'busy-elsewhere');
+    assert.equal(retries.length, 1);
+    assert.equal([...conflicts.values()].filter(Boolean).length, 1);
+    assert.equal(readFileSync(logFile, 'utf8').trim().split('\n').length, 2);
+    await winner.stop();
+    retries[0]();
+    assert.equal(await live(), standby);
+    assert.deepEqual([...conflicts.values()], [null, null]);
+  } finally {
+    await Promise.all(consumers.map(c => c.stop()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Workbench PushService, FeishuChat, and LarkChannel/LarkEvents consume @loopx/lark with explicit profile and bot-bus preflight', async () => {
+  const { dir, binFile, logFile } = setupCli();
   const store = new Store(dir);
   const adapters = new Map([['claude', new ClaudeAcpAdapter([process.execPath, '-e', 'process.exit(0)'])]]);
   const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs')), new AttachmentStore(dir));
@@ -271,4 +324,91 @@ test('@loopx/lark boundary purity, Core peer adapter fallback, and durable card 
   assert.equal(afterRestart.hasHandledAction(`${click.messageId}:${click.actionId}`), true);
   assert.equal(await afterRestart.settleInteractiveCardAction(click), true);
   assert.deepEqual(resolvedApprovals, ['ap_persist_1']);
+});
+
+test('bound interactive cards refuse mismatched callbacks before live approval recovery', async () => {
+  const effects: string[] = [];
+  const tracker = new LarkInteractiveCardTracker({
+    findLiveApproval: id => ({
+      approvalId: id, threadId: 'th', threadTitle: 'Thread', title: 'Request',
+      options: ['allow', 'b', 'c', 'd', 'e', 'f', 'hidden'].map(optionId => ({ optionId, name: optionId, kind: 'allow_once' })),
+    }),
+    resolveApproval: id => { effects.push(id); return true; },
+    answerInput: () => assert.fail('unexpected input'),
+    updateCard: async id => { effects.push(id); },
+    handledActionStore: { save: () => effects.push('saved') },
+  });
+  tracker.bindCardMessage('om_input', 'input', 'a');
+  tracker.bindCardMessage('om_other', 'approval', 'b');
+  tracker.recordRecentlyClosed('om_done', 'approval', 'th', 'done');
+  const submit = (message_id: string, opt = 'allow') => tracker.settleInteractiveCardAction(cardActionOf({
+    type: 'card.action.trigger', operator_id: 'ou_owner', message_id,
+    action_value: { a: 'approval', id: 'a', opt },
+  })!);
+  for (const message of ['om_input', 'om_other', 'om_done']) assert.equal(await submit(message), true);
+  await submit('om_recovered', 'removed-option');
+  await submit('om_recovered', 'hidden');
+  await submit('om_recovered', '__cancel__');
+  assert.deepEqual(effects, []);
+  await submit('om_recovered');
+  await submit('om_recovered');
+  assert.deepEqual(effects, ['saved', 'a', 'om_recovered']);
+});
+
+test('unrelated input callbacks cannot consume a question or redirect its custom field', async () => {
+  const answers: unknown[] = [];
+  const tracker = new LarkInteractiveCardTracker({
+    resolveApproval: () => assert.fail('unexpected approval'),
+    answerInput: (_, answer) => { answers.push(answer); return true; },
+    updateCard: async () => {},
+  });
+  tracker.inputs.set('i', {
+    inputId: 'i', threadId: 'th', threadTitle: 'Thread', turnId: 'turn', title: 'Request', kind: 'question',
+    questions: [{ id: 'q', question: 'Which?', options: [{ label: 'One', value: '1' }], customFieldId: 'other' }],
+    cardMessageId: 'om_question', sending: Promise.resolve(), resolvedLocally: false, closed: false, at: 0,
+  });
+  tracker.bindCardMessage('om_question', 'input', 'i');
+  const submit = (action_value: object, message_id = 'om_question') => tracker.settleInteractiveCardAction(cardActionOf({
+    type: 'card.action.trigger', operator_id: 'ou_owner', message_id, action_value, form_value: { custom_text: 'Two' },
+  })!);
+  await submit({ id: 'other-input' });
+  await submit({ a: 'input_cancel', id: 'i' }, 'om_other');
+  await submit({ a: 'input_opt', id: 'i', q: 'gone', v: '1' });
+  await submit({ a: 'input_opt', id: 'i', q: 'q', v: 'gone' });
+  await submit({ a: 'input_custom', id: 'i', q: 'q', cf: 'gone' });
+  assert.deepEqual(answers, []);
+  await submit({});
+  assert.deepEqual(answers, [{ answers: { other: ['Two'] } }]);
+});
+
+test('a click racing the send acknowledgement waits for both the binding and current permission', async () => {
+  for (const outcome of ['sent', 'wrong-message', 'revoked', 'failed']) {
+    const effects: string[] = [];
+    const tracker = new LarkInteractiveCardTracker({
+      resolveApproval: id => { effects.push(id); return true; },
+      answerInput: () => assert.fail('unexpected input'),
+      updateCard: async id => { effects.push(id); },
+    });
+    const delivery = Promise.withResolvers<void>();
+    tracker.approvals.set('a', {
+      approvalId: 'a', threadId: 'th', threadTitle: 'Thread', turnId: 'turn', title: 'Request',
+      options: [], cardMessageId: null, sending: delivery.promise, closed: false, resolvedLocally: false, at: 0,
+    });
+    const action = cardActionOf({
+      type: 'card.action.trigger', operator_id: 'ou_owner', message_id: 'om_pending',
+      action_value: { a: 'approval', id: 'a', opt: '__cancel__' },
+    })!;
+    let allowed = true;
+    const result = tracker.settleInteractiveCardAction(action, () => allowed);
+    assert.deepEqual(effects, []);
+    allowed = outcome !== 'revoked';
+    if (outcome !== 'failed') {
+      const id = outcome === 'wrong-message' ? 'om_elsewhere' : 'om_pending';
+      tracker.approvals.get('a')!.cardMessageId = id;
+      tracker.bindCardMessage(id, 'approval', 'a');
+    }
+    delivery.resolve();
+    assert.equal(await result, true);
+    assert.deepEqual(effects, outcome === 'sent' ? ['a', 'om_pending'] : [], outcome);
+  }
 });

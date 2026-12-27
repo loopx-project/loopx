@@ -4,6 +4,8 @@
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
+import {capturedOutcomeSelection, isRoutineNormalRun} from "./turn_envelope_scoping.ts";
+import {isReusablePeerDigest} from "../goals/peer_coordination_digest.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
@@ -52,6 +54,45 @@ export function compactTodoContextSource(content: JsonObject): JsonObject {
     result = {...result, authority_read: {...authority, todo_read_model: metadata}};
   }
   return result;
+}
+
+const CANDIDATE_LANES = ["runnable_candidates", "blocked_candidates"];
+const CANDIDATE_PROSE = ["text", "title", "note"];
+
+function indexedCandidateGate(value: unknown): JsonObject | null {
+  const gate = jsonObject(value), ids = new Set<string>();
+  if (gate?.schema_version !== "capability_gate_v0") return null;
+  for (const lane of CANDIDATE_LANES) {
+    const rows = gate[lane];
+    if (!Array.isArray(rows)) return null;
+    for (const row of rows) {
+      const id = jsonObject(row)?.todo_id;
+      if (typeof id !== "string" || !id || ids.has(id)) return null;
+      ids.add(id);
+    }
+  }
+  return gate;
+}
+
+function hasCandidateProseSchema(row: JsonObject): boolean {
+  return row.schema_version === COORDINATION_STATE_CONTRACT.todo_read_record.item_schema_version
+    && CANDIDATE_PROSE.every(key => !Object.hasOwn(row, key) || typeof row[key] === "string");
+}
+
+// Only authoring strings may move behind the capture reader. Keep every
+// candidate in order with current ownership, capabilities and unknown controls.
+export function compactRunnableCandidates(value: unknown, selectedId: string): JsonObject[] | null {
+  const gate = indexedCandidateGate(value);
+  if (gate?.action !== "run") return null;
+  const rows = gate.runnable_candidates as JsonObject[];
+  if (rows.length < 2 || rows.length !== gate.runnable_count || !rows.some(row => row.todo_id === selectedId)
+      || !rows.every(row => hasCandidateProseSchema(row) && typeof row.todo_id === "string" && row.todo_id.trim() === row.todo_id)) return null;
+  return rows.map(row => {
+    if (row.todo_id === selectedId) return row;
+    const copy = {...row};
+    for (const key of CANDIDATE_PROSE) delete copy[key];
+    return copy;
+  });
 }
 
 function parentAt(root: JsonObject, path: Path): Record<string | number, unknown> {
@@ -215,10 +256,54 @@ const MANAGED_REUSABLE_TASK_KEYS = new Set([
   "task_orchestration_contract", "execution_policy", "todo_backlog_hygiene",
 ]);
 
+/** Keep intent readable without the baseline. Only verified task navigation
+ * can select an outcome. Its evidence and peer history stay reusable. */
+function intentPaths(context: JsonObject, surface: Surface): Path[] {
+  if (surface === "managed_inbox") return [];
+  const prefix = surface === "managed_model_input" ? ["request", "task_context"] : [];
+  const descend = (root: JsonObject, path: string[]) =>
+    path.reduce<JsonObject | null>((row, key) => jsonObject(row?.[key]), root);
+  const task = descend(context, prefix);
+  if (!task) return [];
+  const paths: Path[] = [];
+  const pin = (path: Path, row: unknown, fields: string[]) => {
+    const value = jsonObject(row);
+    if (value) for (const key of fields) if (Object.hasOwn(value, key)) paths.push([...path, key]);
+  };
+  const horizon = surface === "turn_envelope" ? ["action", "planning_horizon"] : ["planning_horizon"];
+  for (const carrier of [horizon, ["autonomous_replan_obligation", "replan_context"]]) {
+    pin([...prefix, ...carrier, "core_goal"], descend(task, carrier)?.core_goal,
+      ["objective", "objective_missing", "objective_source", "objective_revision", "objective_digest"]);
+  }
+  const work = surface === "work_context" ? [] : surface === "turn_envelope" ? ["work_context"]
+    : ["interaction_contract", "agent_channel", "work_context"];
+  const sources = descend(task, work)?.sources;
+  if (Array.isArray(sources)) sources.forEach((entry, index) => {
+    const source = jsonObject(entry);
+    if (source?.source !== "goal_acceptance") return;
+    const content = jsonObject(source.content);
+    if (content?.ok === false || content?.read_complete === false
+        || (content?.status != null && content.status !== "loaded")) return;
+    const contract = jsonObject(content?.goal_acceptance_contract);
+    const base = [...prefix, ...work, "sources", index, "content", "goal_acceptance_contract"];
+    pin([...base, "goal_objective"], contract?.goal_objective, ["objective", "revision", "digest"]);
+    const rows = jsonObject(contract?.outcome_requirements)?.outcomes;
+    const selected = capturedOutcomeSelection(task, source);
+    if (!Array.isArray(rows) || !selected?.expanded) return;
+    const {ids, expanded} = selected;
+    ids.forEach((id, i) => {
+      if (expanded.has(id)) pin([...base, "outcome_requirements", "outcomes", i], rows[i],
+        ["id", "objective", "revision"]);
+    });
+  });
+  return paths;
+}
+
 /** Current controls are forced into the change tree even when equal. This avoids
  * duplicating them in both a fresh frame and a patch. Static authoring guidance
  * remains binding via exact reuse; commands, conditions and identity stay fresh. */
-function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: readonly string[], binding: JsonObject): {paths: Path[]; valid: boolean} {
+function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: readonly string[], binding: JsonObject,
+    verifiedFileBase?: JsonObject): {paths: Path[]; valid: boolean} {
   const paths: Path[] = [];
   let valid = true;
   const leaves = (value: unknown, original: unknown, path: Path) => {
@@ -272,28 +357,21 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     }
   };
   const candidates = (value: unknown, path: Path) => {
-    const gate = jsonObject(value), ids = new Set<string>();
-    const lanes = ["runnable_candidates", "blocked_candidates"];
-    if (gate?.schema_version !== "capability_gate_v0"
-        || lanes.some(lane => !Array.isArray(gate[lane]) || (gate[lane] as unknown[]).some(value => {
-          const row = jsonObject(value), id = row?.todo_id;
-          if (typeof id !== "string" || !id || ids.has(id)) return true;
-          ids.add(id); return false;
-        }))) { paths.push(path); return; }
+    const gate = indexedCandidateGate(value);
+    if (!gate) { paths.push(path); return; }
     for (const [field, item] of Object.entries(gate)) {
-      if (!lanes.includes(field)) { paths.push([...path, field]); continue; }
+      if (!CANDIDATE_LANES.includes(field)) { paths.push([...path, field]); continue; }
       if (!(item as unknown[]).length) { paths.push([...path, field]); continue; }
       (item as JsonObject[]).forEach((row, i) => {
         const prefix = [...path, field, i];
-        if (row.schema_version !== COORDINATION_STATE_CONTRACT.todo_read_record.item_schema_version
-            || ["text", "title", "note"].some(key => Object.hasOwn(row, key) && typeof row[key] !== "string")) {
+        if (!hasCandidateProseSchema(row)) {
           paths.push(prefix); return;
         }
         // Reuse only registered authoring strings through the exact codec.
         // Selection, order, revisions, ownership, capability facts, handoffs and
         // all unknown controls remain current literals, even when unchanged.
         for (const key of Object.keys(row))
-          if (!["text", "title", "note"].includes(key)) paths.push([...prefix, key]);
+          if (!CANDIDATE_PROSE.includes(key)) paths.push([...prefix, key]);
       });
     }
   };
@@ -323,9 +401,15 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     // Every review must use this capture's reader pair, even when its
     // commands compare equal to those of an earlier review.
     if (detailRef) pushOwn(detailRef, ["request", "detail_ref"], ["context_read", "replan_action_packet"]);
-    for (const key of Object.keys(taskContext))
+    // A new opportunity needs the whole advisory, even when only its Todo changed.
+    // Reuse is local to this verified file pair and never acknowledges delivery.
+    const previous = jsonObject(jsonObject(verifiedFileBase?.request)?.task_context);
+    for (const key of Object.keys(taskContext)) {
+      if (key === "peer_coordination_digest" && previous && isReusablePeerDigest(taskContext[key])
+          && equal(previous[key], taskContext[key])) continue;
       if (!MANAGED_REUSABLE_TASK_KEYS.has(key) && !legacyQuotaFields.includes(key))
         paths.push(["request", "task_context", key]);
+    }
     const selectedTodo = jsonObject(taskContext.selected_todo);
     if (selectedTodo) pushOwn(selectedTodo, ["request", "task_context", "selected_todo"], ["todo_id", "status"]);
     else if (Object.hasOwn(taskContext, "selected_todo")) paths.push(["request", "task_context", "selected_todo"]);
@@ -673,24 +757,118 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
   return contextProjectionChanges(source, result, values);
 }
 
-/** Budget the whole requirement block, including open gaps. Keep small lists
- * inline. Larger lists can move to a pinned read, always before work. */
-function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
-  const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
-  const sources = jsonObject(channel?.work_context)?.sources;
-  if (!Array.isArray(sources)) return [];
-  return sources.flatMap((value, index) => {
-    const source = jsonObject(value), content = jsonObject(source?.content);
-    const requirements = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements);
-    if (source?.source !== "goal_acceptance" || source.ordering !== "before_work"
-        || content?.status !== "loaded" || content.ok === false || content.read_complete === false
-        || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
-        || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
-        || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES || bytes(requirements) <= 64_000) return [];
-    const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/"
-      + index + "/content/goal_acceptance_contract/outcome_requirements/outcomes";
-    return [{index, selector}];
+/** A managed request and its original Turn use the same selection, but
+ * different roots. Never address projected rows on the original reader. */
+export function outcomeReadPlan(task: JsonObject, source: JsonObject,
+    location: {pointer: string} | {index: number}): JsonObject | undefined {
+  if (source.source !== "goal_acceptance" || source.ordering !== "before_work") return;
+  const content = jsonObject(source.content);
+  const requirements = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements);
+  if (content?.status !== "loaded" || content.ok === false || content.read_complete === false
+      || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
+      || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
+      || bytes(requirements) <= 64_000 || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES) return;
+  const channel = jsonObject(jsonObject(task.interaction_contract)?.agent_channel);
+  const selection = channel?.delivery_allowed === true && isRoutineNormalRun(task, true)
+    && !Object.hasOwn(requirements, "read_command") && !Object.hasOwn(requirements, "opening_outcomes")
+    && capturedOutcomeSelection(task, source);
+  const recovery = "Follow next_command through EOF. Missing evidence blocks dependent work.";
+  const fields = ["content", "goal_acceptance_contract", "outcome_requirements", "outcomes"];
+  const path = "pointer" in location ? location.pointer
+    : "/request/task_context/interaction_contract/agent_channel/work_context/sources/" + location.index;
+  const selector = path + "/" + fields.join("/");
+  if (!selection && "pointer" in location) return; // Preserve the original whole-source reader.
+  if (!selection) return {selector, instruction:
+    "Before work, read all outcomes. Recover missing or uncertain rows (--select " + selector + "). " + recovery};
+  const {ids, expanded} = selection;
+  const selected = ids.flatMap((id, i) => expanded?.has(id) ? [i] : []);
+  if ("pointer" in location && selected.length === ids.length) return; // The source already is the selection.
+  const reads = selected.map(i => "--select " + selector + "/" + i);
+  const guidance = "Outcome ids in capture order (zero-based) " + JSON.stringify(ids) + ". "
+    + "Check shared constraints and gaps. Read applicable requirements, links and checks before dependent work. "
+    + "When unsure, expand via --select " + selector + "/<index>. " + recovery;
+  if ("pointer" in location) {
+    // The entire source lives in the original capture. Include every sibling
+    // along the path, including future controls. Never interpolate opaque keys.
+    const selectors: string[] = [];
+    let parent = source, prefix = path;
+    for (const child of fields) {
+      for (const key of Object.keys(parent)) {
+        if (!/^[a-zA-Z0-9_]+$/u.test(key)) return;
+        if (key !== child) selectors.push("--select " + prefix + "/" + key);
+      }
+      parent = jsonObject(parent[child]) ?? {};
+      prefix += "/" + child;
+    }
+    const plan = {before_work_select: [...selectors, ...reads].join(" "), read_instruction:
+      "Before work, append before_work_select to detail_ref.context_read for the full basis and linked rows. " + guidance};
+    return bytes(plan) <= TURN_ENVELOPE_BUDGET_BYTES ? plan : undefined;
+  }
+  // Copy original values in the host, preserving numeric precision.
+  const rows = requirements.outcomes;
+  const linked = selected.map(i => rows[i]);
+  const inline = linked.every(value => {
+    const row = jsonObject(value);
+    return row?.summary_only !== true && Array.isArray(row?.requirements);
+  }) && bytes(linked) <= TURN_ENVELOPE_BUDGET_BYTES ? selected : [];
+  return {inline, instruction: (reads.length
+    ? "Before work, read linked rows. Recover any missing or uncertain rows with " + reads.join(" ") + ". " : "") + guidance};
+}
+
+/** Leave space for the Inbox and host wrapper. This is a delivery target,
+ * never a reason to truncate an instruction or to skip a required read. */
+function managedOpeningSections(context: JsonObject, task: JsonObject, sources: unknown[],
+    reads: JsonObject[], pointers: unknown): JsonObject[] {
+  const target = 110_000;
+  let remaining = bytes(context) - (Array.isArray(pointers) ? bytes(pointers) : 0);
+  if (remaining <= target) return [];
+  const planned = new Set(reads.map(read => read.index));
+  for (const read of reads) {
+    const content = jsonObject(jsonObject(sources[Number(read.index)])?.content);
+    const outcomes = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements)?.outcomes;
+    if (Array.isArray(outcomes)) {
+      remaining -= bytes(outcomes) - bytes(read) - (Array.isArray(read.inline)
+        ? bytes(read.inline.map(i => outcomes[i])) : 0);
+    }
+  }
+  if (remaining <= target) return [];
+
+  // Keep controls, ordering and unfamiliar carriers inline. Only issue
+  // selectors for fixed field names and numeric positions in this capture.
+  if (Object.hasOwn(task, "read_before_work_command") || Object.hasOwn(task, "read_instruction")) return [];
+  const candidates: {size: number; path: Path}[] = [];
+  function offer(value: unknown, path: Path, keys: string[]): void {
+    const parent = jsonObject(value);
+    if (!parent || ["read_instruction", "read_before_work_command", "offloaded_fields"]
+      .some(key => Object.hasOwn(parent, key))) return;
+    for (const key of keys) {
+      if (parent[key] == null || typeof parent[key] !== "object") continue;
+      const size = bytes(parent[key]);
+      if (size > TURN_ENVELOPE_BUDGET_BYTES) candidates.push({size, path: [...path, key]});
+    }
+  }
+  offer(jsonObject(task.autonomous_replan_obligation)?.replan_context,
+    ["autonomous_replan_obligation", "replan_context"],
+    ["evidence", "coverage_ledger", "decision_followthrough", "todo_backlog_hygiene", "backlog_hygiene"]);
+  offer(task.capability_gate, ["capability_gate"], CANDIDATE_LANES);
+  offer(task.blocked_priority_fallback, ["blocked_priority_fallback"], ["blocked_items"]);
+  sources.forEach((value, index) => {
+    const row = jsonObject(value);
+    if (planned.has(index) || row?.ordering !== "before_work" || typeof row.source !== "string"
+        || !["goal_acceptance", "goal_state", "turn_start_capability_hook"].includes(row.source)) return;
+    const content = jsonObject(row.content);
+    if (!content || content.ok === false || content.read_complete === false
+        || (content.status != null && content.status !== "ok" && content.status !== "loaded")) return;
+    offer(row, ["interaction_contract", "agent_channel", "work_context", "sources", index], ["content"]);
   });
+  const result: JsonObject[] = [];
+  for (const {size, path} of candidates.sort((a, b) => b.size - a.size)) {
+    const selector = "/request/task_context/" + path.join("/");
+    result.push({path, selector});
+    remaining -= size - selector.length;
+    if (remaining + 1024 <= target) break; // One pinned command for the batch.
+  }
+  return result;
 }
 
 /** Hosts may confirm final-input retention, or explicitly select the native
@@ -701,9 +879,16 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
   if (request.surface === "managed_model_input" && request.include_initial_read_plan === true) {
     // The saved request wraps an already projected Quota view. Keep the same
     // source and obligations as its initial reader. Never edit the baseline.
-    const packet = jsonObject(jsonObject(request.context)?.request);
+    const context = jsonObject(request.context);
+    const packet = jsonObject(context?.request);
     const task = jsonObject(packet?.task_context);
-    const reads = requiredOutcomeReads(task);
+    const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
+    const sources = jsonObject(channel?.work_context)?.sources;
+    const reads = task && Array.isArray(sources) ? sources.flatMap((value, index) => {
+      const source = jsonObject(value);
+      const read = source && outcomeReadPlan(task, source, {index});
+      return read ? [{index, ...read}] : [];
+    }) : [];
     const plan: JsonObject = {};
     if (reads.length) plan.required_outcomes = reads;
     const details = jsonObject(task?.context_details);
@@ -712,7 +897,13 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
         && typeof source.sha256 === "string" && BARE_SHA256_PATTERN.test(source.sha256)) {
       plan.supporting_pointer_list = "/" + ["request", "task_context", ...UNREAD_INDEX_PATH, "pointers"].join("/");
     }
-    if (reads.length || (delivery.mode === "full" && plan.supporting_pointer_list)) delivery.initial_read_plan = plan;
+    if (context && task) {
+      const sections = managedOpeningSections(context, task, Array.isArray(sources) ? sources : [], reads,
+        plan.supporting_pointer_list ? jsonObject(details?.unread_context_index)?.pointers : null);
+      if (sections.length) plan.required_sections = sections;
+    }
+    if (plan.required_sections || reads.length || (delivery.mode === "full" && plan.supporting_pointer_list))
+      delivery.initial_read_plan = plan;
   }
   return publish(request, delivery, values);
 }
@@ -767,11 +958,13 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
       || binding.context_digest !== digest(prior)) return fullResult("baseline_unavailable");
   const depth = baseline?.ancestry;
   if (!Number.isSafeInteger(depth) || Number(depth) < 0 || Number(depth) >= MAX_ANCESTRY) return fullResult("full_refresh_due");
-  const before = freshPaths(prior, surface, legacyQuotaFields, binding), after = freshPaths(context, surface, legacyQuotaFields, target);
+  const before = freshPaths(prior, surface, legacyQuotaFields, binding);
+  const after = freshPaths(context, surface, legacyQuotaFields, target, fileBacked ? prior : undefined);
   if ((!fileBacked || surface === "managed_model_input") && (!before.valid || !after.valid)) return fullResult("source_not_reusable");
   // The presentation owner may require navigation without opening the base.
   // This does not turn file continuity into confirmed model delivery.
-  const changes = changeTree(prior, context, fileBacked && surface !== "managed_model_input" ? fileNavigation : after.paths, fileBacked,
+  const controls = fileBacked && surface !== "managed_model_input" ? fileNavigation : after.paths;
+  const changes = changeTree(prior, context, [...controls, ...intentPaths(context, surface)], fileBacked,
     {identity, before: ["baseline", "context"], after: ["context"], immutableSource,
       ...(request.source_edits === true ? {values} : {})});
   const delta: JsonObject = {schema_version: VERSION, mode: "delta", target, base: binding,
@@ -834,7 +1027,8 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
         || (fileBacked && base.capture_id === target.capture_id)
         || !Number.isSafeInteger(baseline.ancestry) || Number(baseline.ancestry) < 0
         || delivery.ancestry !== Number(baseline.ancestry) + 1 || Number(delivery.ancestry) > MAX_ANCESTRY) return fallback();
-    const before = freshPaths(context, surface, legacyQuotaFields, base), after = freshPaths(currentContext, surface, legacyQuotaFields, target);
+    const before = freshPaths(context, surface, legacyQuotaFields, base);
+    const after = freshPaths(currentContext, surface, legacyQuotaFields, target, fileBacked ? context : undefined);
     if ((!fileBacked || surface === "managed_model_input") && (!before.valid || !after.valid)) return fallback();
     const currentChanges = (paths: Path[]) => changeTree(context, currentContext, paths, fileBacked,
       {identity, before: ["baseline", "context"], after: ["current", "context"], immutableSource: request,
@@ -846,9 +1040,10 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
     const encodings = [fileBacked && surface !== "managed_model_input" ? navigation : after.paths];
     if (navigation.length > 1) encodings.push([UNREAD_INDEX_PATH]); // Earlier progressive captures.
     if (navigation.length) encodings.push([]); // Ordinary file codec without progressive navigation.
+    const intent = intentPaths(currentContext, surface);
     let expected: ReturnType<typeof currentChanges> | undefined;
     for (const paths of encodings) {
-      const changes = currentChanges(paths);
+      const changes = currentChanges([...paths, ...intent]);
       if (matches(changes)) { expected = changes; break; }
     }
     if (expected === undefined) return fallback();

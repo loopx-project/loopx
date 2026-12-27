@@ -47,7 +47,7 @@ from .codex_sessions import (
     codex_cli_session_binding,
 )
 from .execution_profile import OAR_TURN_RUNTIME_CHOICES as OAR_TURN_RUNTIME_CHOICES
-from .host_failure import BuiltInHostError, bind_recovery_native_session
+from .host_failure import BuiltInHostError, bind_recovery_native_session, failure_quota_reset_seconds
 
 _OAR_RUNTIME_ALIASES: dict[str, str] = {
     "codex-cli": "codex",
@@ -134,6 +134,11 @@ def _require_oar_turn_completed(
         raise BuiltInHostError(
             str(outcome.get("reason") or f"OAR runtime '{runtime_id}' turn failed"),
             failure_kind=failure_kind, native_session_id=resume_id,
+            quota_reset_seconds=failure_quota_reset_seconds(
+                raw_failure if isinstance(raw_failure, Mapping) else {},
+                reason=outcome.get("reason"),
+                failure_kind=failure_kind,
+            ),
         )
     if run_kind != "ended" or outcome_kind != "completed":
         raise BuiltInHostError(
@@ -288,7 +293,7 @@ def run_oar_turn_host(
 
     try:
         with launch_ctx():
-            opened = deadline.open(client, open_params, startup_timeout=120.0)
+            opened = deadline.open(client, open_params)
     except FirstPartyHostRuntimeRejected:
         raise
     except OarHostError as exc:
@@ -487,7 +492,7 @@ def choose_oar_todo(
     with launch_ctx():
         if on_dispatch is not None:
             on_dispatch()
-        session_key = str(deadline.open(client, open_params, startup_timeout=120.0)["session_key"])
+        session_key = str(deadline.open(client, open_params)["session_key"])
     try:
         prompt_result = run_guarded_oar_turn(
             client, session_key, {"sessionKey": session_key, "input": input_text}, deadline=deadline, on_event=lambda _: None,

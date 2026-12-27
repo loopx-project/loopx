@@ -503,7 +503,17 @@ def _entry(root: Path, goal_id: str | None, agent_id: str | None, request_id: st
     target = {"recipient": recipient} if recipient is not None else _target(goal_id, agent_id, scope)
     identity = {"recipient": recipient} if recipient is not None else _record_identity(goal_id, agent_id, scope)
     read = _read if include_peer else _read_file
-    row = read(_root(root) / "entries" / _hash(target) / (request_id + ".json"))
+    path = _root(root) / "entries" / _hash(target) / (request_id + ".json")
+    try:
+        row = read(path)
+    except FileNotFoundError as exc:
+        if exc.filename != str(path):
+            raise
+        # Missing and differently addressed requests are indistinguishable here.
+        raise FileNotFoundError(
+            "Request unavailable here. Check your inbox for the request ID. "
+            "A task handoff does not transfer the original request."
+        ) from None
     if any(
         row.get(k) != v
         for k, v in {**identity, "request_id": request_id}.items()

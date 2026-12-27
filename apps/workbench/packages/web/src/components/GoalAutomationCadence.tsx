@@ -3,6 +3,15 @@ import type { Api, Thread } from '../api';
 import { t } from '../i18n';
 import { getLoopxHostId } from '../loopx/host-url';
 import { cadenceWriteScope, cadenceWritePending, observeCadenceWrite, runCadenceWrite, isWritableCadenceThread, applyGoalCadence, previewGoalCadence, readGoalCadence, type CadencePreview, type GoalCadence } from '../loopx/automation-cadence';
+import { IconChevron } from './icons';
+
+const CADENCE_PRESETS = [15, 30, 60, 360, 0] as const;
+function presetLabel(minutes: number): string {
+  if (minutes === 0) return t('loopx.cadence.unlimited');
+  return minutes % 60 === 0
+    ? t('loopx.cadence.presetHours', minutes / 60)
+    : t('loopx.cadence.presetMinutes', minutes);
+}
 
 export type CadenceContext = {
   api?: Api; threadId?: string | null; threads?: Thread[]; onOpenThread?: (thread: Thread) => void;
@@ -56,6 +65,7 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
     setBusy(false);
   };
   const accept = (next: GoalCadence) => { setRead(next); setValue(String(next.minutes ?? 0)); setReduction(false); setPlan(null); };
+  const editValue = (next: string) => { setValue(next); setReduction(false); setSaved(false); setPlan(null); };
   const verifyContext = async (id: string) => {
     if (!api || api.host !== hostId) throw new Error(t('loopx.cadence.contextUnavailable'));
     const thread = await api.thread(id);
@@ -117,14 +127,15 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
     } finally { release(id); }
   };
   return <details data-context-thread={threadId ?? ''} className="goal-cadence report-schedule" open={open} onToggle={event => {
+    // Toggle events from the nested help disclosure bubble through React; only the editor's own details may reload.
+    if (event.target !== event.currentTarget) return;
     if (event.currentTarget.open === open) return;
     setOpen(event.currentTarget.open);
     if (event.currentTarget.open) void load();
     else { generation.current++; setPlan(null); setRead(null); setSaved(false); setBusy(false); }
   }}>
-    <summary>{t('loopx.cadence.title')}</summary>
+    <summary><span>{t('loopx.cadence.title')}</span><IconChevron size={14} /></summary>
     {open ? <div className="goal-report-schedule-body">
-      <p className="goal-acceptance-note">{t('loopx.cadence.boundary')}</p>
       {busy ? <p role="status">{t('loopx.reportSchedule.loading')}</p> : null}
       {!busy && !read && !error ? <p role="status">{t('loopx.cadence.reloadRequired')}</p> : null}
       {error ? <p className="goal-failure" role="alert">{error} {uncertain ? t('loopx.cadence.writeUnknown') : ''} {t('loopx.cadence.reloadRequired')}</p> : null}
@@ -132,8 +143,13 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
       {read ? <>
         <p>{read.minutes === null ? t('loopx.cadence.absent') : read.minutes === 0 ? t('loopx.cadence.zero') : t('loopx.cadence.current', read.minutes)}</p>
         {writable ? <>
-          <label className="goal-task-field"><span>{t('loopx.cadence.minutes')}</span><input ref={field} type="text" inputMode="numeric" value={value} readOnly={busy || !!plan} onChange={e => { setValue(e.target.value); setReduction(false); setSaved(false); }} /></label>
-          <p className="goal-acceptance-note">{t('loopx.cadence.range')}</p>
+          <div className="goal-cadence-presets" role="group" aria-label={t('loopx.cadence.presets')}>
+            {CADENCE_PRESETS.map(preset => <button type="button" key={preset} data-cadence-preset={preset}
+              className={'goal-task-btn goal-cadence-preset' + (minutes === preset ? ' is-active' : '')}
+              aria-pressed={minutes === preset} disabled={busy || !!plan}
+              onClick={() => editValue(String(preset))}>{presetLabel(preset)}</button>)}
+          </div>
+          <label className="goal-task-field"><span>{t('loopx.cadence.minutes')}</span><input ref={field} type="text" inputMode="numeric" value={value} readOnly={busy || !!plan} onChange={e => editValue(e.target.value)} /></label>
           {reducing ? <label><input type="checkbox" checked={reduction} disabled={busy || !!plan} onChange={e => setReduction(e.target.checked)} /> {t('loopx.cadence.reduction')}</label> : null}
           <div className="goal-task-action-row">
             {/* Keep the preview trigger mounted/focusable: natural Tab reaches confirm, no late focus grab. */}
@@ -149,6 +165,11 @@ function Editor({ token, goalId, api, threadId, threads = [], onOpenThread, host
           </div> : null}
         </>}
       </> : null}
+      <details className="goal-cadence-about">
+        <summary>{t('loopx.cadence.about')}</summary>
+        <p>{t('loopx.cadence.boundary')}</p>
+        <p>{t('loopx.cadence.range')}</p>
+      </details>
       <button className="ghost" disabled={busy} onClick={() => void load()}>{t('loopx.reportSchedule.reload')}</button>
     </div> : null}
   </details>;

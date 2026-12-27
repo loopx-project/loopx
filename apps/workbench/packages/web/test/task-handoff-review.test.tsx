@@ -326,6 +326,56 @@ test('request history is private, lazy and scoped to the exact result, even afte
   act(() => ui.unmount());
 });
 
+test('each result keeps its own cited check and disposition across refresh, failure and retry', async ctx => {
+  const check = { state: 'current', ref: 'draft/chapter.txt', checked_at: '2026-01-02T02:03:04Z',
+    criterion_id: 'citations', sha256: 'a'.repeat(64) };
+  const changed = { ...check, state: 'stale', ref: 'proof/page.txt', sha256: 'b'.repeat(64) };
+  const page = (...replies: object[]) => Response.json({ ...history,
+    rows: [{ ...linked, return_count: replies.length, return_replies: replies }] });
+  const reads = [
+    page({ ...first, checked_output: changed }, { ...second, checked_output: check }),
+    Response.json({}, { status: 503 }),
+    page(first, { ...second, checked_output: { ...check, state: 'unavailable' } }),
+    page({ ...first, phase: 'decision', checked_output: check }, second),
+    ...[{ state: 'new' }, { ref: '../private' }, { checked_at: '' }, { criterion_id: null }, { sha256: 'x' }]
+      .map(fields => page({ ...second, checked_output: { ...check, ...fields } })),
+  ];
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.equal(init.method ?? 'GET', 'GET');
+    return path.includes('/detail?') ? Response.json(completed) : reads.shift()!;
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view()); });
+  const { click, has } = controls(ui);
+  const reload = t('loopx.returns.reload');
+  const matches = t('loopx.returns.matches');
+  const unavailable = t('loopx.returns.unavailable');
+  await click(t('loopx.returns.title'));
+  const [old, latest] = ui.root.findAllByProps({ className: 'task-return' });
+  assert.ok(old.findByType('button').children.includes(t('loopx.returns.changedOutput')));
+  assert.ok(latest.findByType('button').children.includes(matches) && latest.findByType('strong'));
+  assert.ok(has('chapter.txt') && !has(check.sha256));
+  await click(matches);
+  assert.equal(latest.findByType('button').props['aria-expanded'], true);
+  assert.ok([check.ref, check.sha256, check.criterion_id, formatDateTime(check.checked_at)].every(has));
+  assert.ok(!has(changed.sha256));
+  await click(reload);
+  assert.ok(has(t('loopx.returns.error')) && !has('chapter.txt') && !has(check.sha256));
+  await click(t('common.retry'));
+  assert.ok(has(unavailable) && !has(matches) && !has(check.sha256));
+  await click(unavailable);
+  assert.ok(has(check.sha256) && has(t('loopx.returns.rejected')));
+  await click(reload);
+  assert.ok(!has(matches) && !has(unavailable) && !has('chapter.txt'));
+  while (reads.length) {
+    await click(reload);
+    assert.ok(has(unavailable) && has(t('loopx.returns.rejected')));
+    assert.ok(!has(matches) && !has('private') && !has('chapter.txt'));
+    assert.equal(ui.root.findByProps({ className: 'task-return' }).findAllByType('button').length, 0);
+  }
+  act(() => ui.unmount());
+});
+
 test('failed, partial, stale and empty request reads have different recovery paths', async ctx => {
   let details = 0;
   const pages = [{ goal_id: 'other' }, { review_basis: { ...basis, provider_revision: 'r2' } },

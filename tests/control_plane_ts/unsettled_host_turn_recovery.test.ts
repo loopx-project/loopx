@@ -16,15 +16,61 @@ import {
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import {
   ACCEPTED_CLOSEOUTS,
-  RECOVERY_ADMISSION_LIMIT,
   PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
   UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
   preflightPriorHostTurnCloseout,
   reduceUnsettledHostTurnRecovery,
+  readUnsettledHostTurnRecovery,
+  UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA,
 } from "../../loopx/control_plane/quota/unsettled_host_turn_recovery.ts";
+import {openLocalAuthorityStore, selectLocalSqliteAuthority} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
+import {engageLegacyCoordinationWriterFence} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
+import {canonicalAuthoritySha256} from "../../loopx/control_plane/coordination/authority_store_codec.ts";
+import {authorityProjectionFixture} from "./authority_projection_fixture.ts";
 
 const GOAL = "goal-a";
 const AGENT = "agent-a";
+
+for (const provider of ["file", "sqlite"] as const) {
+  for (const status of ["open", "done", "blocked", "deferred"] as const) {
+    test(`native recovery sees hidden ${status} lifecycle from ${provider}`, async () => {
+      const runtime = await runtimeWith([receipt("owed", closeoutRequired("owed", "todo_hidden"))]);
+      try {
+        if (provider === "sqlite") await selectLocalSqliteAuthority(runtime.root, GOAL, true);
+        const store = await openLocalAuthorityStore(runtime.root, GOAL);
+        const rows = Array.from({length: 36}, (_, i) => ({schema_version: "todo_item_v0",
+          todo_id: i === 35 ? "todo_hidden" : `todo_ready_${i}`, role: "agent", index: i + 1,
+          text: "Verify the result", task_class: "advancement_task", archive_state: "active",
+          status: i === 35 ? status : "open", done: i === 35 && (status === "done" || status === "deferred")}));
+        const projection = authorityProjectionFixture(GOAL, rows, [], "native");
+        const commit = await store.commitAuthority({expected_provider_revision: null, operation_id: "fixture",
+          events: [], next_projection: projection, receipts: []});
+        assert.equal(commit.status, "applied");
+        if (commit.status !== "applied") return;
+        const state = join(runtime.root, "GOAL.md");
+        await writeFile(state, "# Goal\n\n## Agent Todo\n");
+        const fence = await engageLegacyCoordinationWriterFence({
+          schema_version: "loopx_legacy_coordination_writer_fence_engage_request_v0",
+          runtime_root: runtime.root, goal_id: GOAL, state_path: state,
+          fence: {schema_version: "loopx_legacy_coordination_writer_fence_v0", state: "engaged",
+            goal_id: GOAL, fence_id: "fixture", source_version: "fixture",
+            source_projection_sha256: canonicalAuthoritySha256(projection),
+            expected_shadow_provider_revision: commit.provider_revision}});
+        assert.equal(fence.status, "applied");
+        const before = await store.loadAuthority();
+        const selected = await preflight(runtime.root);
+        const request = {...selected, schema_version: UNSETTLED_HOST_TURN_RECOVERY_READ_REQUEST_SCHEMA,
+          goal_id: GOAL, agent_id: AGENT, todo_source: {runtime_root: runtime.root, state_file: state}};
+        const result = await readUnsettledHostTurnRecovery(request);
+        assert.equal(result.status, status === "open" ? "recovery_required" : "none");
+        // A caller cannot smuggle a display-derived lifecycle verdict into this read.
+        await assert.rejects(readUnsettledHostTurnRecovery({...request,
+          binding_facts: {status: "read", todo: {status: "done"}}}), /schema mismatch/);
+        assert.deepEqual(await store.loadAuthority(), before);
+      } finally {await runtime.close();}
+    });
+  }
+}
 
 interface Runtime {
   root: string;
@@ -249,7 +295,7 @@ const ADVANCEMENT_OPEN = {
   cadence: null,
 };
 
-test("the admission bound keeps debt identity, deduplicates replays, and accepts owner resume and legal closeout", async () => {
+test("repeated recovery keeps debt identity, deduplicates replays, and accepts owner resume and legal closeout", async () => {
   const original = receipt("owed", closeoutRequired("owed", "todo_alpha"));
   const runtime = await runtimeWith([original]);
   try {
@@ -266,27 +312,29 @@ test("the admission bound keeps debt identity, deduplicates replays, and accepts
     await writeFile(log, history.map(event => JSON.stringify(event)).join("\n") + "\n");
     const observed = await preflight(runtime.root);
     assert.deepEqual(observed.recovery_admissions,
-      {count: RECOVERY_ADMISSION_LIMIT, owner_action_id: null, checkpoint});
+      {count: 3, owner_action_id: null, checkpoint});
     const observedNull = await preflight(runtime.root, null);
     assert.deepEqual(observedNull.recovery_admissions,
-      {count: RECOVERY_ADMISSION_LIMIT, owner_action_id: null, checkpoint});
+      {count: 3, owner_action_id: null, checkpoint});
     const decide = (facts: JsonObject, missing = observed.missing_receipts) => reduceUnsettledHostTurnRecovery({
       schema_version: UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
       goal_id: GOAL, agent_id: AGENT, candidate, missing_receipts: missing,
       recovery_admissions: observed.recovery_admissions, binding_facts: facts,
     });
-    const attention = decide(READ_TODO(ADVANCEMENT_OPEN));
-    assert.equal(attention.status, "attention_required");
-    assert.equal((attention.obligation as JsonObject).must_attempt_work, false);
-    const attentionNull = reduceUnsettledHostTurnRecovery({
-      schema_version: UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
-      goal_id: GOAL, agent_id: AGENT, candidate: candidateFrom(observedNull),
-      missing_receipts: observedNull.missing_receipts,
-      recovery_admissions: observedNull.recovery_admissions, binding_facts: READ_TODO(ADVANCEMENT_OPEN),
-    });
-    assert.equal(attentionNull.status, "attention_required");
-    assert.equal((attentionNull.obligation as JsonObject).must_attempt_work, false);
-    assert.equal((attention.recovery as JsonObject).settlement_effect_id, candidate.settlement_effect_id);
+    for (const count of [3, 4, 1000, Number.MAX_SAFE_INTEGER]) {
+      const result = reduceUnsettledHostTurnRecovery({
+        schema_version: UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
+        goal_id: GOAL, agent_id: AGENT, candidate: candidateFrom(observedNull),
+        missing_receipts: observedNull.missing_receipts,
+        recovery_admissions: {count}, binding_facts: READ_TODO(ADVANCEMENT_OPEN),
+      });
+      assert.equal(result.status, "recovery_required");
+      assert.equal((result.obligation as JsonObject).must_attempt_work, true);
+      const debt = result.recovery as JsonObject;
+      assert.equal(debt.settlement_effect_id, candidate.settlement_effect_id);
+      assert.equal(debt.admissions_without_progress, count);
+      assert.equal(Object.hasOwn(debt, "admission_limit"), false);
+    }
     assert.equal(decide(READ_TODO({...ADVANCEMENT_OPEN, status: "blocked"})).status, "none");
     const owner = await preflightPriorHostTurnCloseout({
       schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
@@ -304,7 +352,7 @@ test("the admission bound keeps debt identity, deduplicates replays, and accepts
   }
 });
 
-test("losing an owner activation projection cannot renew its exhausted allowance", async () => {
+test("losing an owner activation projection keeps the observed admission count", async () => {
   const original = receipt("owed", closeoutRequired("owed", "todo_alpha"));
   const runtime = await runtimeWith([original]);
   try {
@@ -1037,7 +1085,6 @@ test("an unsettled Turn keeps the exact public recovery payload", async () => {
       binding_cadence: "1h",
       repair: "resume_prior_turn",
       admissions_without_progress: 0,
-      admission_limit: 3,
       admission_checkpoint: {
         recovery_checkpoint_schema: "unsettled_recovery_admission_v0",
         recovery_owed_turn_id: "turn-a",
@@ -1247,6 +1294,37 @@ test("same-address dispatch blocks archival only within the admitted Goal instan
         }));
       assert.equal(candidateFrom(result).prior_turn_instance_id, "shared-turn");
       assert.equal((result.archival_eligibility as JsonObject).side_effect_free, instance === retired);
+    } finally {
+      await runtime.close();
+    }
+  }
+});
+
+test("progress follows only its Todo, without hiding dispatch or permitting archival on journal loss", async () => {
+  const prior = "original-progress";
+  const todo = "todo_original";
+  const binding = {...closeoutRequired(prior, todo), closeout_required: false};
+  const dispatch = {...binding, host_dispatch_turn_key: "sha256:" + "a".repeat(64)};
+  const scoped = receipt(prior, {...dispatch, progress_writeback_only: true});
+  const full = receipt(prior, dispatch, {event_id: "full-dispatch"});
+  for (const events of [[scoped], [full, scoped], [scoped, full]]) {
+    const runtime = await runtimeWith(events);
+    try {
+      const read = (id?: string) => preflightPriorHostTurnCloseout({
+        schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+        runtime_root: runtime.root, goal_id: GOAL, agent_id: AGENT,
+        exclude_turn_instance_id: "next", progress_todo_id: id,
+      });
+      for (const id of [undefined, "todo_sibling", todo]) {
+        const result = await read(id);
+        if (events.length === 1 && id !== todo) {
+          assert.equal(result.reason, "no_prior_turn_requires_closeout");
+        } else {
+          assert.equal(candidateFrom(result).prior_turn_instance_id, prior);
+          assert.equal(candidateFrom(result).resume_turn_instance_id, undefined);
+          assert.equal((result.archival_eligibility as JsonObject).side_effect_free, false);
+        }
+      }
     } finally {
       await runtime.close();
     }

@@ -13,6 +13,7 @@ from loopx.agent_registry import load_goal_from_registry
 from loopx.capabilities.periodic_report.goal_configuration import configuration_summary
 from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import effect_runtime_result
+from loopx.extensions.lark.cli_resolution import LarkCliResolution
 
 ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -70,6 +71,9 @@ def test_packaged_goal_cadence(steward, tmp_path, monkeypatch, remote, script):
     server.chat_store, server.runtime_controller = store, runtime
     server.runtime_root, server.registry_path = runtime.coordination_runtime_root, runtime.registry_path
     server.runtime_root_override = store.root.parent
+    server.lark_cli_resolution = LarkCliResolution(
+        command=None, available=False, source="missing", version=None, error_code="lark_cli_not_installed",
+    )
     server.action_service = transport.core.actions
     server.lark_goal_topic_runtime = SimpleNamespace(health_snapshot=lambda: {}, close=lambda: None)
     server.lark_private_conversations = transport

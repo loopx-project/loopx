@@ -194,11 +194,18 @@ capabilities. External observation remains the caller's effect; `--result-hash`
 does not perform a network poll. Add `--material-change --next-agent-todo ...
 --next-action-kind ...` only for changed evidence that needs independent work.
 
-With `--material-change-scope`, the default Agent successor target identifies the
-admitted poll. Separate changes can create separate Todos with the same text.
-An explicit `--next-target-key` selects its declared target. Replaying a poll
-keeps its committed successor ID and target, including historical receipts
-written before scoped defaults were introduced.
+Agent follow-ups use the target to find an active Todo. By default, the
+Monitor ID and result hash identify an unscoped target. With
+`--material-change-scope`, the admitted poll identifies the default target.
+Different targets may have the same task text. Replaying a committed poll
+keeps its original ID and target, including receipts from older writers.
+
+Use `--next-target-key` to share one active follow-up across results. Its
+text and route must still match. For example, if another Agent has since
+claimed that Todo, a new poll requesting an unclaimed follow-up fails
+before the observation commits. Keep the peer's claim intact. Choose a
+different target only for independent work after confirming no effect.
+A peer can claim an open handoff under the existing Todo rules.
 
 - The registered actor, claim, binding, exclusions and current lease are checked
   against the same canonical revision as observation/generation/successor writes.
@@ -455,9 +462,15 @@ version。调用方须已有合法 Monitor Turn 和所需 host capabilities；�
 执行，`--result-hash` 不会自行发起网络轮询。只有新证据需要独立工作时才增加
 `--material-change --next-agent-todo ... --next-action-kind ...`。
 
-传入 `--material-change-scope` 后，默认 Agent 后续任务目标标识本次已准入的轮询。
-不同变化可以分别创建文案相同的 Todo。显式 `--next-target-key` 沿用指定目标。
-重放沿用原来提交的后续 Todo ID 和目标，早于本规则的历史收据也适用。
+Agent 后续任务按目标匹配活跃 Todo。未指定范围时，默认目标由 Monitor ID 和
+结果哈希确定。指定 `--material-change-scope` 时，默认目标由本次获准的轮询确定。
+不同目标可使用相同任务文案。重放已提交的轮询时，沿用原后续任务 ID 和目标，
+包括旧版写入的回执。
+
+多个结果需要共用一个活跃后续任务时，可指定 `--next-target-key`。任务文案和路由
+仍须匹配。例如，其他 Agent 已认领该任务后，新轮询若仍请求未认领的任务，会在
+观察提交前被拒绝。保留原认领关系，确认未产生效果且确有独立工作时才另选目标。
+接收方可按现有 Todo 规则认领开放的交接任务。
 
 - 注册 actor、claim、binding、exclusion 和当前租约在同一 canonical revision 上校验；
   观察、generation 与 successor 原子提交。过期、错 key/version、soft-claim 下携带租约

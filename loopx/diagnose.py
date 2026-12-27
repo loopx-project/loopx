@@ -3,62 +3,81 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from importlib import import_module
 from pathlib import Path
 import shlex
 
-from .control_plane.goals.orphaned_goal_state import (
-    ORPHANED_GOAL_STATE_CONNECTION as ORPHANED_GOAL_STATE_CONNECTION,
-    ORPHANED_GOAL_STATE_REASON,
-    orphaned_goal_state_gate,
-    orphaned_goal_state_projection,
-)
-from .control_plane.quota.effective_action import EffectiveAction
-from .control_plane.scheduler.execution_context import (
-    GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT,
-    render_scheduler_execution_args,
-)
-from .control_plane.status.contract_projection import (
-    STATUS_CONTRACT_SIGNAL_LIMIT as STATUS_CONTRACT_SIGNAL_LIMIT,
-)
 from .control_plane.status.diagnose_projection import (
     SYNTHETIC_CONTRACT_GOAL_ID as SYNTHETIC_CONTRACT_GOAL_ID,
     _as_items as _as_items,
     _as_mapping as _as_mapping,
-    _attention_items as _attention_items,
-    _attention_packet_key as _attention_packet_key,
-    _compact_interaction_contract as _compact_interaction_contract,
-    _compact_quota_signals as _compact_quota_signals,
-    _compact_scheduler_hint as _compact_scheduler_hint,
-    _compact_text_signals as _compact_text_signals,
-    _first_agent_todo_text as _first_agent_todo_text,
-    _first_text as _first_text,
-    _first_user_question as _first_user_question,
-    _goal_ids_for_packet as _goal_ids_for_packet,
-    _goal_ids_from_items as _goal_ids_from_items,
-    _goal_list_view as _goal_list_view,
-    _interaction_user_required as _interaction_user_required,
-    _is_synthetic_contract_item as _is_synthetic_contract_item,
-    _machine_signal as _machine_signal,
-    _open_count as _open_count,
-    _quota_user_action_required as _quota_user_action_required,
-    _quota_user_open_count as _quota_user_open_count,
-    _registered_goal_ids as _registered_goal_ids,
-    _scoped_contract_failed_goal_ids as _scoped_contract_failed_goal_ids,
-    _select_attention_item as _select_attention_item,
-    _todo_summary as _todo_summary,
-    _unregistered_goal_ids as _unregistered_goal_ids,
+    plan_diagnosis,
+    project_goals,
 )
-from .control_plane.todos.contract import normalize_required_capabilities
-from .paths import registry_project_root
-from .presentation.renderers.diagnose_markdown import (
-    USER_DIAGNOSE_PROMPT as USER_DIAGNOSE_PROMPT,
-    _goal_frontier_projection_line as _goal_frontier_projection_line,
-    _scheduler_hint_line as _scheduler_hint_line,
-    render_diagnosis_markdown as render_diagnosis_markdown,
-)
-from .project_prompt import render_available_capability_args
-from .quota import build_quota_should_run
-from .status import collect_status
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "ORPHANED_GOAL_STATE_CONNECTION": (
+        ".control_plane.goals.orphaned_goal_state",
+        "ORPHANED_GOAL_STATE_CONNECTION",
+    ),
+    "ORPHANED_GOAL_STATE_REASON": (
+        ".control_plane.goals.orphaned_goal_state",
+        "ORPHANED_GOAL_STATE_REASON",
+    ),
+    "orphaned_goal_state_gate": (
+        ".control_plane.goals.orphaned_goal_state",
+        "orphaned_goal_state_gate",
+    ),
+    "orphaned_goal_state_projection": (
+        ".control_plane.goals.orphaned_goal_state",
+        "orphaned_goal_state_projection",
+    ),
+    "EffectiveAction": (".control_plane.quota.effective_action", "EffectiveAction"),
+    "GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT": (
+        ".control_plane.scheduler.execution_context",
+        "GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT",
+    ),
+    "render_scheduler_execution_args": (
+        ".control_plane.scheduler.execution_context",
+        "render_scheduler_execution_args",
+    ),
+    "STATUS_CONTRACT_SIGNAL_LIMIT": (
+        ".control_plane.status.contract_projection",
+        "STATUS_CONTRACT_SIGNAL_LIMIT",
+    ),
+    "normalize_required_capabilities": (
+        ".control_plane.todos.contract",
+        "normalize_required_capabilities",
+    ),
+    "registry_project_root": (".paths", "registry_project_root"),
+    "USER_DIAGNOSE_PROMPT": (
+        ".presentation.renderers.diagnose_markdown",
+        "USER_DIAGNOSE_PROMPT",
+    ),
+    "render_diagnosis_markdown": (
+        ".presentation.renderers.diagnose_markdown",
+        "render_diagnosis_markdown",
+    ),
+    "render_available_capability_args": (
+        ".project_prompt",
+        "render_available_capability_args",
+    ),
+    "build_quota_should_run": (".quota", "build_quota_should_run"),
+    "collect_status": (".status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> object:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> object:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DIAGNOSIS_SCHEMA_VERSION = "loopx_agent_diagnosis_packet_v0"
 PACKET_KIND = "agent_reasoning_evidence_packet"
@@ -76,19 +95,6 @@ AGENT_REASONING_CHECKLIST = [
 ]
 
 
-def _orphaned_goal_state_for_diagnosis(
-    status_payload: Mapping[str, object],
-    *,
-    registry_path: Path,
-    goal_id: str,
-) -> dict[str, object] | None:
-    """Detect an orphan only when the status snapshot says the Goal is unregistered."""
-    if goal_id not in _unregistered_goal_ids(status_payload):
-        return None
-    projection = orphaned_goal_state_projection(registry_project_root(registry_path), goal_id)
-    return dict(projection) if projection is not None else None
-
-
 def _quota_for_goal(
     status_payload: dict[str, object],
     goal_id: str,
@@ -97,12 +103,14 @@ def _quota_for_goal(
     available_capabilities: object = None,
 ) -> dict[str, object]:
     try:
-        result = build_quota_should_run(
+        result = _resolve("build_quota_should_run")(
             status_payload,
             goal_id=goal_id,
             agent_id=agent_id,
             available_capabilities=available_capabilities,
-            scheduler_execution_context=GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT,
+            scheduler_execution_context=_resolve(
+                "GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT"
+            ),
         )
         return dict(result)
     except Exception as exc:  # diagnosis packets should preserve compact failure context.
@@ -133,10 +141,12 @@ def _agent_commands(
     caps_arg = (
         capability_args
         if capability_args is not None
-        else render_available_capability_args(available_capabilities)
+        else _resolve("render_available_capability_args")(available_capabilities)
     )
-    scheduler_args = render_scheduler_execution_args(
-        scheduler_execution_context=GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT,
+    scheduler_args = _resolve("render_scheduler_execution_args")(
+        scheduler_execution_context=_resolve(
+            "GENERIC_CLI_OUTER_CONTROLLER_SCHEDULER_CONTEXT"
+        ),
     )
     goal_arg = f" --goal-id {shlex.quote(goal_id)}" if goal_id else ""
     bounded_limit = max(1, limit)
@@ -177,29 +187,26 @@ def _synthetic_contract_quota(
     }
 
 
-def _build_goal_packet(
+def _prepare_goal(
     *,
-    status_payload: Mapping[str, object],
     item: Mapping[str, object] | None,
+    synthetic_contract_item: bool,
     quota: Mapping[str, object],
     registry_path: Path,
     limit: int,
     agent_id: str | None,
-    runtime_root_override: str | None = None,
-    available_capabilities: object = None,
-    normalized_capabilities: Sequence[str] | None = None,
-    capability_args: str | None = None,
-) -> dict[str, object]:
+    runtime_root_override: str | None,
+    capability_args: str,
+) -> tuple[dict[str, object], list[str]]:
     goal_id = str((item or {}).get("goal_id") or quota.get("goal_id") or "")
-    item_map = item or {}
-    synthetic_contract_item = _is_synthetic_contract_item(item)
     # An unscoped observation alone cannot establish that a host heartbeat is stale.
     upgrade = _as_mapping(quota.get("automation_prompt_upgrade"))
     retry_agents: list[str] = []
     if (
         agent_id is None
         and not synthetic_contract_item
-        and quota.get("effective_action") == EffectiveAction.AUTOMATION_PROMPT_UPGRADE_REQUIRED
+        and quota.get("effective_action")
+        == _resolve("EffectiveAction").AUTOMATION_PROMPT_UPGRADE_REQUIRED
         and upgrade.get("registry_migration_required") is False
     ):
         retry_agents = [
@@ -212,10 +219,8 @@ def _build_goal_packet(
         limit=limit,
         agent_ids=retry_agents[:limit] or [agent_id],
         runtime_root_override=runtime_root_override,
-        available_capabilities=available_capabilities,
         capability_args=capability_args,
     )
-    contract = _compact_interaction_contract(_as_mapping(quota.get("interaction_contract")))
     if retry_agents:
         guidance = "Choose the intended registered agent and rerun diagnose with its --agent-id."
         if len(retry_agents) > limit:
@@ -225,53 +230,7 @@ def _build_goal_packet(
             "reason": "This diagnosis omitted --agent-id. Heartbeat freshness is unknown.",
             "recommended_action": guidance,
         }
-        contract["agent_channel"] = {
-            **_as_mapping(contract.get("agent_channel")), "primary_action": guidance,
-        }
-        contract["cli_channel"] = {
-            **_as_mapping(contract.get("cli_channel")),
-            "next_cli_actions": commands,
-            "spend_policy": "No spend. Check quota with the intended registered agent first.",
-        }
-    user_summary = _todo_summary(quota, item_map, role="user")
-    agent_summary = _todo_summary(quota, item_map, role="agent")
-    capabilities = (
-        list(normalized_capabilities)
-        if normalized_capabilities is not None
-        else normalize_required_capabilities(available_capabilities)
-    )
-    return {
-        "goal_id": goal_id or None,
-        "source": item_map.get("source"),
-        "packet_role": "evidence_for_agent_reasoning",
-        "machine_signal": _machine_signal(status_payload=status_payload, item=item or None, quota=quota),
-        "machine_signals_are_not_final_verdict": True,
-        "status": item_map.get("status"),
-        "waiting_on": item_map.get("waiting_on"),
-        "severity": item_map.get("severity"),
-        "recommended_action": quota.get("recommended_action") or item_map.get("recommended_action"),
-        "user_question": _first_user_question(quota, item_map),
-        "todo_evidence": {
-            "user_open_count": _open_count(user_summary),
-            "agent_open_count": _open_count(agent_summary),
-            "first_user_todo": _first_text(user_summary),
-            "first_agent_todo": _first_agent_todo_text(quota, agent_summary),
-        },
-        "quota_signals": _compact_quota_signals(quota),
-        "agent_id": agent_id,
-        "available_capabilities": capabilities,
-        "interaction_contract": contract,
-        "work_lane_contract": dict(_as_mapping(quota.get("work_lane_contract"))),
-        "goal_boundary": dict(_as_mapping(quota.get("goal_boundary"))),
-        "projection_warnings": {
-            "state_projection_gap": dict(_as_mapping(quota.get("state_projection_gap"))),
-            "state_action_projection_warning": dict(_as_mapping(quota.get("state_action_projection_warning"))),
-            "backlog_hygiene_warning": dict(_as_mapping(quota.get("backlog_hygiene_warning"))),
-            "autonomous_replan_obligation": dict(_as_mapping(quota.get("autonomous_replan_obligation"))),
-        },
-        "agent_reasoning_checklist": AGENT_REASONING_CHECKLIST,
-        "agent_commands": commands,
-    }
+    return {"item": item, "quota": quota, "retry_commands": commands if retry_agents else None}, commands
 
 
 def _apply_orphaned_goal_state_diagnosis(
@@ -283,15 +242,16 @@ def _apply_orphaned_goal_state_diagnosis(
 ) -> None:
     commands = _as_items(packet.get("agent_commands"))
     status_command = str(commands[1]) if len(commands) > 1 else "loopx status"
-    gate = orphaned_goal_state_gate(
+    orphaned_connection = _resolve("ORPHANED_GOAL_STATE_CONNECTION")
+    gate = _resolve("orphaned_goal_state_gate")(
         dict(projection),
-        project=str(project_root or registry_project_root(registry_path)),
+        project=str(project_root or _resolve("registry_project_root")(registry_path)),
         command_prefix="loopx",
         status_command=status_command,
     )
     packet.update(
         {
-            "machine_signal": ORPHANED_GOAL_STATE_CONNECTION,
+            "machine_signal": orphaned_connection,
             "status": "blocked",
             "waiting_on": "operator",
             "severity": "high",
@@ -302,11 +262,11 @@ def _apply_orphaned_goal_state_diagnosis(
                 "ok": False,
                 "decision": "skip",
                 "should_run": False,
-                "state": ORPHANED_GOAL_STATE_CONNECTION,
+                "state": orphaned_connection,
                 "action_required": True,
                 "requires_user_action": True,
                 "open_count": 0,
-                "reason": ORPHANED_GOAL_STATE_REASON,
+                "reason": _resolve("ORPHANED_GOAL_STATE_REASON"),
                 "recommended_action": ORPHANED_GOAL_STATE_RECOMMENDED_ACTION,
             },
             "agent_commands": [
@@ -331,7 +291,7 @@ def collect_diagnosis(
     limit = max(1, limit)
     registry_path = registry_path.expanduser()
     status_payload = dict(
-        collect_status(
+        _resolve("collect_status")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_override,
             limit=limit,
@@ -339,97 +299,60 @@ def collect_diagnosis(
             available_capabilities=available_capabilities,
         )
     )
-    normalized_capabilities = normalize_required_capabilities(available_capabilities)
-    capability_args = render_available_capability_args(available_capabilities)
-    attention_items = _attention_items(status_payload)
-    item_by_key: dict[tuple[bool, str], Mapping[str, object]] = {}
-    ordered_keys: list[tuple[bool, str]] = []
-    for item in attention_items:
-        key = _attention_packet_key(item)
-        if key is None:
-            continue
-        item_by_key[key] = item
-        if key not in ordered_keys and len(ordered_keys) < limit:
-            ordered_keys.append(key)
-
-    registered_goals = _registered_goal_ids(status_payload)
-    unregistered_goals = _unregistered_goal_ids(status_payload)
-    if goal_id:
-        if (
-            (False, goal_id) in item_by_key
-            or goal_id in registered_goals
-            or goal_id in unregistered_goals
-        ):
-            packet_keys = [(False, goal_id)]
-        elif (True, goal_id) in item_by_key:
-            packet_keys = [(True, goal_id)]
+    normalized_capabilities = _resolve("normalize_required_capabilities")(
+        available_capabilities
+    )
+    capability_args = _resolve("render_available_capability_args")(
+        available_capabilities
+    )
+    plan = plan_diagnosis(status_payload, goal_id, limit, _resolve("STATUS_CONTRACT_SIGNAL_LIMIT"))
+    targets = plan["targets"]
+    rows = []
+    commands = []
+    # Even an empty page needs a selected, unscoped connection diagnostic.
+    for target in targets or [None]:
+        item = target["item"] if target else None
+        synthetic = bool(target and target["synthetic"])
+        if not target:
+            quota = {"ok": True, "goal_id": "", "agent_id": agent_id, "should_run": False}
+        elif synthetic:
+            quota = _synthetic_contract_quota(item, agent_id=agent_id)
         else:
-            packet_keys = [(False, goal_id)]
-    else:
-        packet_keys = ordered_keys
-
-    project_root = registry_project_root(registry_path) if unregistered_goals else None
-
-    goal_packets: list[dict[str, object]] = []
-    packets_by_key: dict[tuple[bool, str], dict[str, object]] = {}
-    for packet_key in packet_keys:
-        is_synthetic, current_goal_id = packet_key
-        current_item = item_by_key.get(packet_key)
-        quota = (
-            _synthetic_contract_quota(current_item, agent_id=agent_id)
-            if is_synthetic
-            else _quota_for_goal(
-                status_payload,
-                current_goal_id,
-                agent_id=agent_id,
+            quota = _quota_for_goal(
+                status_payload, target["goal_id"], agent_id=agent_id,
                 available_capabilities=available_capabilities,
             )
-        )
-        packet = _build_goal_packet(
-            status_payload=status_payload,
-            item=current_item,
-            quota=quota,
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_override,
-            limit=limit,
-            agent_id=agent_id,
-            normalized_capabilities=normalized_capabilities,
+        row, actions = _prepare_goal(
+            item=item, synthetic_contract_item=synthetic, quota=quota, registry_path=registry_path,
+            runtime_root_override=runtime_root_override, limit=limit, agent_id=agent_id,
             capability_args=capability_args,
         )
-        if not is_synthetic and current_goal_id in unregistered_goals and project_root is not None:
-            orphaned_state = orphaned_goal_state_projection(project_root, current_goal_id)
-            if orphaned_state is not None:
-                _apply_orphaned_goal_state_diagnosis(
-                    packet,
-                    orphaned_state,
-                    registry_path=registry_path,
-                    project_root=project_root,
-                )
-        goal_packets.append(packet)
-        packets_by_key[packet_key] = packet
+        rows.append(row)
+        commands.append(actions)
 
-    selected_key = packet_keys[0] if packet_keys else None
-    selected = packets_by_key.get(selected_key) if selected_key is not None else None
-    if selected is None:
-        selected_item = item_by_key.get(selected_key) if selected_key is not None else None
-        selected_goal_id = selected_key[1] if selected_key is not None else ""
-        selected = _build_goal_packet(
-            status_payload=status_payload,
-            item=selected_item,
-            quota={"ok": True, "goal_id": selected_goal_id, "agent_id": agent_id, "should_run": False},
-            registry_path=registry_path,
-            runtime_root_override=runtime_root_override,
-            limit=limit,
-            agent_id=agent_id,
-            normalized_capabilities=normalized_capabilities,
-            capability_args=capability_args,
-        )
+    packets, overview_contract = project_goals(status_payload.get("ok"), plan["failed_goals"], rows)
+    for packet, actions in zip(packets, commands, strict=True):
+        packet.update(agent_id=agent_id, available_capabilities=list(normalized_capabilities),
+                      agent_reasoning_checklist=AGENT_REASONING_CHECKLIST, agent_commands=actions)
+    selected = packets[0]
+    goal_packets = packets if targets else []
+    project_root = None
+    for packet, target in zip(goal_packets, targets, strict=True):
+        if target["unregistered"]:
+            project_root = project_root or _resolve("registry_project_root")(registry_path)
+            state = _resolve("orphaned_goal_state_projection")(project_root, target["goal_id"])
+            if state is not None:
+                _apply_orphaned_goal_state_diagnosis(
+                    packet, state, registry_path=registry_path, project_root=project_root,
+                )
 
     contract = _as_mapping(status_payload.get("contract"))
-    contract_errors = _compact_text_signals(contract.get("errors"), limit=STATUS_CONTRACT_SIGNAL_LIMIT)
-    contract_warnings = _compact_text_signals(contract.get("warnings"), limit=STATUS_CONTRACT_SIGNAL_LIMIT)
-    diagnosis_blocked = any(p.get("machine_signal") == ORPHANED_GOAL_STATE_CONNECTION for p in goal_packets)
-    goal_overviews = [_goal_list_view(p, selected=p is selected) for p in goal_packets]
+    orphaned_connection = _resolve("ORPHANED_GOAL_STATE_CONNECTION")
+    contract_errors, contract_warnings = plan["errors"], plan["warnings"]
+    diagnosis_blocked = any(p.get("machine_signal") == orphaned_connection for p in goal_packets)
+    goal_overviews = list(goal_packets)
+    if goal_overviews:
+        goal_overviews[0] = {**selected, "interaction_contract": overview_contract}
     payload: dict[str, object] = {
         "ok": bool(status_payload.get("ok")) and not diagnosis_blocked,
         "schema_version": DIAGNOSIS_SCHEMA_VERSION,
@@ -458,8 +381,8 @@ def collect_diagnosis(
             "contract_warnings_truncated": contract_warnings["truncated"],
             "global_registry": dict(_as_mapping(_as_mapping(status_payload.get("global_registry")).get("summary"))),
         },
-        "user_prompt": USER_DIAGNOSE_PROMPT,
+        "user_prompt": _resolve("USER_DIAGNOSE_PROMPT"),
     }
     if diagnosis_blocked:
-        payload["diagnosis_blocked_by"] = ORPHANED_GOAL_STATE_CONNECTION
+        payload["diagnosis_blocked_by"] = orphaned_connection
     return payload

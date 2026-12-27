@@ -19,6 +19,22 @@ manager's conversation return adapter.
 | Source context authorization | `source_grants.ts`, `source_grant_observation.py`, `peer_context.ts` | Typed sender/Goal/recipient rules, provider observations and peer admission; no execution authority |
 | Owner conversation and external audience | `capabilities/manager_context` | Intent extraction, Chat/Lark routing and display; no peer scheduling |
 
+### Goal session execution acceptance
+
+A local owner can configure a coordinator and inspect its bound members before
+starting a run. The Workbench proxy must reject remote session controls before
+forwarding them to Core. If collaboration guidance exceeds the native objective
+limit, deliver it once to the first bound Turn. Keep the operator’s objective
+in the native Goal. A returning member whose exact Todo completion is already
+committed must pass the original journal, binding and artifact checks without a
+second writeback. A mismatched receipt cannot establish completion.
+
+Verify the session controls with the [local delegation tests](../../../tests/test_local_delegation.py)
+and [proxy checks](../../../apps/workbench/packages/daemon/test/managed-handoff.test.ts).
+In Workbench, requesting evidence must preserve the ordinary draft and its
+attachments. Cancelling or confirming the request restores that draft. A
+changed recipient or stale delivery prevents submission.
+
 The existing `manager-context` capability lifecycle, `manager-inbox` CLI and
 `.local/manager-context` record address are retained for compatibility. They do
 not make the manager an execution authority. Old Python entrypoints re-export
@@ -88,8 +104,20 @@ assess an undecided request, review accepted linked work, return an answer, or
 recover unavailable evidence. This is advisory context, not scheduler admission
 or a second task lifecycle. `links.py` adapts existing receipts and Core reads;
 `inbox_receipts.ts` owns the shared rule. One page reads each linked Goal once.
-The sender's inspection uses that same link reader. Missing work, changed
-ownership and damaged links remain unknown; they never become inferred progress.
+The sender's inspection uses that same link reader. Missing work and damaged
+links remain unknown. When a linked peer task changes hands, the original
+receiver still owes the reply. Report the confirmed handoff on that request.
+If other work remains, include `remaining_work` and continue it. A child
+request returns only to its immediate requester. To receive a checked output
+from the new producer, use a request addressed to that producer. The original
+receiver can summarize verified work without claiming the producer's check.
+
+A committed Goal amendment records the task it created. The request becomes
+searchable by task through a separate work link. For an adopted request,
+`receiver_followthrough.work_link_guidance` may identify an unlinked task
+from the current revision. Verify current ownership and permission before
+linking. Managed `inbox_actions` can return the result for that revision.
+Omit link fields there because a versioned request rejects the combined action.
 
 A scoped MCP worker can use `link_work(request_id, todo_ids, evidence_ids)` to
 associate its existing work, just as the trusted CLI uses `manager-inbox link`.

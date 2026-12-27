@@ -28,15 +28,15 @@ export function useWorkDuration(live: boolean, startedAt?: string | null, endedA
  * A choice applies only to this phase of the turn. A late frame from attaching
  * to live work must never reopen a finished record or override a manual toggle.
  */
-export function useWorkDisclosure(live: boolean, stopped = false, deferred = false) {
+export function useWorkDisclosure(live: boolean, stopped = false, deferred = false, defaultOpenLive = true) {
   const [choice, setChoice] = useState<{ live: boolean; open: boolean }>();
   const [ready, setReady] = useState(!deferred);
   useEffect(() => {
-    if (ready || !live) return;
+    if (ready || !live || !defaultOpenLive) return;
     const frame = requestAnimationFrame(() => setReady(true));
     return () => cancelAnimationFrame(frame);
-  }, [live, ready]);
-  const open = choice?.live === live ? choice.open : stopped || (live && ready);
+  }, [live, ready, defaultOpenLive]);
+  const open = choice?.live === live ? choice.open : stopped || (live && defaultOpenLive && ready);
   return { open, toggle: () => setChoice({ live, open: !open }) };
 }
 

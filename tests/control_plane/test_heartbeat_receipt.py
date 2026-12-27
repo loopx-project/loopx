@@ -2028,3 +2028,50 @@ def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
             assert failed_cli["state"] == "blocked_health"
             assert log_path.read_bytes() == before
             assert len(load_rollout_events(log_path)) == 2
+
+
+def test_progress_locator_is_idempotent_and_cannot_narrow_a_full_dispatch(tmp_path: Path) -> None:
+    from loopx.control_plane.quota.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt
+
+    identity = SettlementIdentity(GOAL_ID, AGENT_ID, TODO_ID, TURN_ID)
+
+    def bind(scoped: bool, key: str = "a"):
+        return ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, identity, semantic_replan_guard_scoped=True, semantic_replan_obligation_id=None,
+            host_dispatch_turn_key="sha256:" + key * 64, progress_writeback_only=scoped,
+        )
+
+    first = bind(True)
+    assert first["details"]["progress_writeback_only"] is True
+    assert bind(True)["event_id"] == first["event_id"]
+    with pytest.raises(HeartbeatReceiptIdentityConflictError):
+        bind(False, "b")
+    full = bind(False)
+    assert not full["details"]["progress_writeback_only"]
+    assert bind(True)["event_id"] == full["event_id"]
+
+
+def test_repair_rejects_ambiguous_parent_identity(tmp_path: Path) -> None:
+    from loopx.control_plane.quota.heartbeat_receipt import (
+        repair_orphaned_identity_upgrade_heartbeat_receipt,
+    )
+
+    turn = "conflicting-parent"
+    _append_legacy_main_orphaned_identity_upgrade_receipt(
+        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
+        turn_instance_id=turn,
+        companion_details=_digest_review_details("replan-1111111111111111"),
+    )
+    log = rollout_event_log_path(tmp_path, GOAL_ID)
+    # Corrupt synthetic history: same id, different stop evidence.
+    parent, child = log.read_bytes().splitlines(keepends=True)
+    other = parent.replace(b"replan-1111111111111111", b"replan-2222222222222222")
+    assert parent != other
+    before = other + parent + child
+    log.write_bytes(before)
+    _, repaired = repair_orphaned_identity_upgrade_heartbeat_receipt(
+        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=turn,
+    )
+    assert repaired is False
+    assert log.read_bytes() == before

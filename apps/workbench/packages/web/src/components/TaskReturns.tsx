@@ -31,6 +31,26 @@ function decision(row: Request) {
   }
 }
 
+function CheckedOutput({ check }: { check: Request['results'][number]['check'] }) {
+  const [open, setOpen] = useState(false);
+  if (check === undefined) return null;
+  if (!check) return <p className="task-return-check goal-failure">{t('loopx.returns.unavailable')}</p>;
+  const label = check.state === 'current' ? t('loopx.returns.matches')
+    : check.state === 'stale' ? t('loopx.returns.changedOutput') : t('loopx.returns.unavailable');
+  return <div className="task-return-check">
+    <button type="button" className={check.state === 'current' ? 'goal-discuss' : 'goal-discuss goal-failure'}
+      aria-expanded={open} onClick={() => setOpen(!open)}>
+      <bdi>{check.ref.split('/').pop()}</bdi>{label}<IconChevron size={14} open={open} />
+    </button>
+    {open && <dl>
+      <dt>{t('loopx.returns.file')}</dt><dd><bdi>{check.ref}</bdi></dd>
+      <dt>{t('loopx.returns.criterion')}</dt><dd>{check.criterion}</dd>
+      <dt>{t('diag.checkedAt')}</dt><dd><time dateTime={check.checkedAt}>{formatDateTime(check.checkedAt)}</time></dd>
+      <dt>{t('loopx.returns.sha256')}</dt><dd><code>{check.sha256}</code></dd>
+    </dl>}
+  </div>;
+}
+
 function ReturnRow({ reply }: { reply: Request['results'][number] }) {
   const label = reply.decision ? t('loopx.returns.decision') : t('loopx.returns.result');
   const sequence = reply.key.split('-')[1];
@@ -43,6 +63,7 @@ function ReturnRow({ reply }: { reply: Request['results'][number] }) {
     <span>{delivery(reply.status)}{!reply.decision && <> · {disposition === 'accepted'
       ? t('loopx.returns.accepted') : disposition === 'rejected'
         ? <strong>{t('loopx.returns.rejected')}</strong> : t('loopx.returns.unknown')}</>}</span>
+    <CheckedOutput check={reply.check} />
   </div>;
 }
 

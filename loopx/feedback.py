@@ -3,35 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack
 from importlib import import_module as _import_module
 from pathlib import Path
 import re
-
-from .control_plane.actor_identity import normalize_owner_controller_actor
-from .control_plane.runtime.reward_rendering import (
-    LESSON_KINDS as LESSON_KINDS,
-    REWARD_VALUES as REWARD_VALUES,
-    _compact_reward_lesson_scope_value as _compact_reward_lesson_scope_value,
-    build_active_state_entry as build_active_state_entry,
-    build_reward_coordination as build_reward_coordination,
-    compact_reward as compact_reward,
-    compact_reward_lesson as compact_reward_lesson,
-    describe_active_state_effect as describe_active_state_effect,
-    describe_run_overlay_effect as describe_run_overlay_effect,
-    insert_progress_ledger_entry as insert_progress_ledger_entry,
-    now_local as now_local,
-    now_utc as now_utc,
-    public_safe_text_guidance as public_safe_text_guidance,
-    render_reward_markdown as render_reward_markdown,
-    update_frontmatter_timestamp as update_frontmatter_timestamp,
-    validate_public_safe_text as validate_public_safe_text,
-)
-from .control_plane.runtime.time import chronology_key
-from .file_lock import exclusive_cross_runtime_file_lock
-from .paths import resolve_runtime_root
-from .registry import registry_goals, resolve_state_file
-
 
 _MUTATION_ADAPTERS = {
     "require_prose_state_write_allowed": "loopx.control_plane.coordination.legacy_writer_fence",
@@ -43,6 +18,21 @@ _LAZY_IMPORTS = {
     "append_run_index_record": "loopx.history",
     "load_index": "loopx.history",
     "load_registry": "loopx.history",
+    "normalize_owner_controller_actor": "loopx.control_plane.actor_identity",
+    "LESSON_KINDS": "loopx.control_plane.runtime.reward_rendering",
+    "REWARD_VALUES": "loopx.control_plane.runtime.reward_rendering",
+    "plan_reward": "loopx.control_plane.runtime.reward_rendering",
+    "compact_reward": "loopx.control_plane.runtime.reward_rendering",
+    "now_local": "loopx.control_plane.runtime.reward_rendering",
+    "now_utc": "loopx.control_plane.runtime.reward_rendering",
+    "public_safe_text_guidance": "loopx.control_plane.runtime.reward_rendering",
+    "render_reward_markdown": "loopx.control_plane.runtime.reward_rendering",
+    "validate_public_safe_text": "loopx.control_plane.runtime.reward_rendering",
+    "chronology_key": "loopx.control_plane.runtime.time",
+    "exclusive_cross_runtime_file_lock": "loopx.file_lock",
+    "resolve_runtime_root": "loopx.paths",
+    "registry_goals": "loopx.registry",
+    "resolve_state_file": "loopx.registry",
 }
 
 
@@ -161,7 +151,7 @@ def select_run(
     selected = max(
         enumerate(runs),
         key=lambda item: (
-            *chronology_key(item[1].get("generated_at")),
+            *_callable_adapter("chronology_key")(item[1].get("generated_at")),
             item[0],
         ),
     )[1]
@@ -174,7 +164,7 @@ def find_registry_goal(
 ) -> dict[str, object] | None:
     """Return the matching goal entry from a registry mapping when registered."""
     normalized = registry if isinstance(registry, dict) else dict(registry)
-    for goal in registry_goals(normalized):
+    for goal in _callable_adapter("registry_goals")(normalized):
         if str(goal.get("id") or "") == goal_id:
             return dict(goal)
     return None
@@ -198,65 +188,10 @@ def resolve_reward_state_file(
     if not goal or not repo:
         return None
     raw_state_file = goal.get("state_file")
-    return resolve_state_file(
+    return _callable_adapter("resolve_state_file")(
         repo,
         raw_state_file if isinstance(raw_state_file, str) else None,
     )
-
-
-def plan_active_state_update(
-    *,
-    registry: Mapping[str, object],
-    goal_id: str,
-    state_file_override: Path | None,
-    active_state_summary: str,
-    project_agent_visibility: Mapping[str, object],
-    reward: Mapping[str, object],
-    requested: bool,
-    dry_run: bool,
-) -> tuple[dict[str, object], Path | None, str | None]:
-    """Plan optional Progress Ledger writeback without bypassing prose-write guards."""
-    update: dict[str, object] = {
-        "requested": requested,
-        "written": False,
-        "would_write": False,
-    }
-    if not requested:
-        return update, None, None
-
-    state_file = resolve_reward_state_file(
-        registry=registry,
-        goal_id=goal_id,
-        state_file_override=state_file_override,
-    )
-    if state_file is None:
-        raise ValueError(
-            "active state summary write requested, but the registry goal has no state_file"
-        )
-    if not state_file.exists():
-        raise FileNotFoundError(f"active state file does not exist: {state_file}")
-
-    entry = build_active_state_entry(
-        reward=reward,
-        active_state_summary=active_state_summary,
-        project_agent_visibility=project_agent_visibility,
-    )
-    current_text = state_file.read_text(encoding="utf-8")
-    updated_text, changed = insert_progress_ledger_entry(
-        current_text,
-        entry,
-        updated_at=str(reward.get("recorded_at") or now_local()),
-    )
-    update.update(
-        {
-            "state_file": str(state_file),
-            "section": "Progress Ledger",
-            "entry": entry,
-            "already_present": not changed,
-            "would_write": bool(dry_run and changed),
-        }
-    )
-    return update, state_file, updated_text if changed and not dry_run else None
 
 
 class HumanRewardSummaryWriteError(RuntimeError):
@@ -342,13 +277,13 @@ def append_human_reward(
     # fail before the reward index can commit; TS still owns the write check.
     _callable_adapter("require_prose_state_write_allowed")
     _callable_adapter("atomic_write_state_text")
-    actor = normalize_owner_controller_actor(actor_kind, required=not dry_run)
+    actor = _callable_adapter("normalize_owner_controller_actor")(actor_kind, required=not dry_run)
     validate_goal_id(goal_id)
     raw_registry = _callable_adapter("load_registry")(registry_path)
     if not isinstance(raw_registry, Mapping):
         raise ValueError("registry payload must be an object")
     registry = raw_registry if isinstance(raw_registry, dict) else dict(raw_registry)
-    runtime_root = resolve_runtime_root(
+    runtime_root = _callable_adapter("resolve_runtime_root")(
         registry, runtime_root_override, registry_path=registry_path
     )
     index_path = runtime_root / "goals" / goal_id / "runs" / "index.jsonl"
@@ -372,68 +307,54 @@ def append_human_reward(
         "json_exists": selected.get("json_exists"),
         "markdown_exists": selected.get("markdown_exists"),
     }
-    coordination = build_reward_coordination(
-        goal_id=goal_id,
-        selected_run=selected_run,
-        reward=human_reward,
-        dry_run=dry_run,
-    )
-    raw_visibility = coordination.get("project_agent_visibility")
-    project_agent_visibility: Mapping[str, object] = (
-        raw_visibility if isinstance(raw_visibility, Mapping) else {}
-    )
-    active_state_update, state_file_to_write, state_text_to_write = (
-        plan_active_state_update(
-            registry=registry,
-            goal_id=goal_id,
-            state_file_override=state_file_override,
-            active_state_summary=str(coordination.get("active_state_summary") or ""),
-            project_agent_visibility=project_agent_visibility,
-            reward=human_reward,
-            requested=write_active_state_summary,
-            dry_run=dry_run,
+    state_file = None
+    if write_active_state_summary:
+        state_file = resolve_reward_state_file(
+            registry=registry, goal_id=goal_id, state_file_override=state_file_override,
         )
-    )
+        if state_file is None:
+            raise ValueError("active state summary write requested, but the registry goal has no state_file")
+        if not state_file.exists():
+            raise FileNotFoundError(f"active state file does not exist: {state_file}")
 
-    if not dry_run:
-        state_lock = (
-            exclusive_cross_runtime_file_lock(
-                state_file_to_write, operation="reward_summary"
+    from .file_lock import exclusive_run_index_lock
+
+    # Keep the history lock order. Read exactly once after acquiring both locks
+    # so the reported presence and the guarded edit describe the same document.
+    active_state_update: dict[str, object] = {"requested": write_active_state_summary, "written": False, "would_write": False}
+    with ExitStack() as locks:
+        if not dry_run and state_file is not None:
+            locks.enter_context(exclusive_run_index_lock(index_path, operation="reward_append"))
+            locks.enter_context(_callable_adapter("exclusive_cross_runtime_file_lock")(
+                state_file, operation="reward_summary",
+            ))
+        original = state_file.read_text(encoding="utf-8") if state_file is not None else None
+        coordination, planned, entry, changed = _callable_adapter("plan_reward")(
+            goal_id=goal_id, selected_run=selected_run, reward=human_reward,
+            dry_run=dry_run, state_text=original,
+        )
+        if state_file is not None:
+            active_state_update.update(
+                state_file=str(state_file), section="Progress Ledger", entry=entry,
+                already_present=not changed, would_write=dry_run and changed,
             )
-            if state_file_to_write is not None
-            else nullcontext()
-        )
-        # Match refresh/history: index first, then the source state lock.
-        from .file_lock import exclusive_run_index_lock
-
-        with exclusive_run_index_lock(index_path, operation="reward_append"), state_lock:
-            if state_file_to_write is not None:
-                original = state_file_to_write.read_text(encoding="utf-8")
-                planned, changed = insert_progress_ledger_entry(
-                    original,
-                    str(active_state_update["entry"]),
-                    updated_at=str(human_reward.get("recorded_at") or now_local()),
-                )
+        if not dry_run:
+            if state_file is None:
+                # A run-only reward does not need to hold the index lock during projection.
+                locks.enter_context(exclusive_run_index_lock(index_path, operation="reward_append"))
+            else:
                 _callable_adapter("require_prose_state_write_allowed")(
-                    registry_path=registry_path,
-                    runtime_root=runtime_root,
-                    goal_id=goal_id,
-                    state_path=state_file_to_write,
-                    original_text=original,
-                    planned_text=planned,
+                    registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id,
+                    state_path=state_file, original_text=original, planned_text=planned,
                 )
-                state_text_to_write = planned if changed else None
             index_path.parent.mkdir(parents=True, exist_ok=True)
             _callable_adapter("append_run_index_record")(index_path, index_record)
-            if state_file_to_write and state_text_to_write is not None:
+            if state_file is not None and changed:
                 try:
-                    _callable_adapter("atomic_write_state_text")(
-                        state_file_to_write, state_text_to_write
-                    )
+                    _callable_adapter("atomic_write_state_text")(state_file, planned)
                 except OSError as error:
                     raise HumanRewardSummaryWriteError(str(error)) from error
                 active_state_update["written"] = True
-                active_state_update["would_write"] = False
 
     return {
         "ok": True,
@@ -453,5 +374,5 @@ def append_human_reward(
     }
 
 
-# Keep the historical star-import surface, including the deferred adapters.
+# Include deferred adapters without loading them at import time.
 __all__ = [name for name in globals() if not name.startswith("_")] + list(_LAZY_IMPORTS)

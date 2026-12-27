@@ -771,7 +771,7 @@ def test_receiver_keeps_unavailable_work_unknown_without_replaying_or_hiding_oth
     link(root, registry, "research", "worker", rid, ["todo_current"], [])
     path = _root(root) / "links" / (rid + ".json")
     original = path.read_bytes()
-    core["todos"][0].update(claimed_by="peer", text="Other owner's private work")
+    core["todos"][0].update(claimed_by=None, text="Other owner's private work")
     reads.clear()
     page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
     unavailable = page[rid]["receiver_followthrough"]
@@ -783,6 +783,13 @@ def test_receiver_keeps_unavailable_work_unknown_without_replaying_or_hiding_oth
     assert path.read_bytes() == original
     row = query(root, registry, goal_ids=["research"], owner_scope=True, request_id=rid)["rows"][0]
     assert row["linked_todos"][0]["status"] == "unknown"
+    core["todos"][0]["claimed_by"] = "peer"
+    page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
+    transferred = page[rid]["receiver_followthrough"]
+    assert transferred["step"] == "review_request_work" and transferred["answer_owed"]
+    assert transferred["linked_todos"] == [{"todo_id": "todo_current", "status": "unknown", "handoff_confirmed": True}]
+    assert "Other owner's private work" not in json.dumps(page)
+    assert path.read_bytes() == original
     core["todos"][0].update(claimed_by="worker", text="api_key=synthetic-secret")
     page = {item["request_id"]: item for item in read_inbox(root, registry, "research", "worker")["items"]}
     assert page[rid]["receiver_followthrough"]["linked_todos"][0]["title"] is None
@@ -1534,3 +1541,72 @@ def test_reconciliation_cli_counts_effects_before_paging_and_keeps_legacy_age_un
     assert cli("--request-id", foreign)["rows"] == []
     assert cli("--escalate-after-seconds", "-1", ok=False)["ok"] is False
     assert snapshot() == before
+
+
+def test_steward_support_is_bound_to_original_handoff_and_return(tmp_path, monkeypatch):
+    from loopx.capabilities.manager_context import workbench_ledger
+    from loopx.capabilities.manager_context.roundtrip import drain, report
+    from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
+
+    _, root, _ = promoted_create_fixture(tmp_path, provider="sqlite", registered_agents=["worker"])
+    registry = tmp_path / "source.json"
+    _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)
+    store, session, turn, receipt, revised = _revise_handoff(root, registry)
+    rid, ref = receipt["request_id"], receipt["goal_ref"]
+    sid = session["session_id"]
+    transition_goal_acceptance_lifecycle(
+        runtime_root=root, goal_id="goal-a", operation_id="bind-support",
+        transition={"kind": "bind_existing", "goal_ref": ref},
+    )
+    tool = ManagerInspection(
+        context={"scope": "owner_portfolio", "goals": [{"goal_id": "goal-a"}]},
+        registry_path=registry, runtime_root=root, owner_scope=True,
+        session_id=sid, source_store=store, channel_id="manager", scope_valid=lambda: True, record=lambda _: None,
+    )
+    calls = []
+
+    def offline(method, params, **kwargs):
+        calls.append((method, params))
+        if kwargs.get("is_action"):
+            return {"ok": False, "available": False, "error": "workbench_steward_transport_error"}
+        return {"available": False, "ok": True}
+
+    monkeypatch.setattr(workbench_ledger, "call_workbench_steward_rpc", offline)
+    link = dict(delegation_goal_id="goal-a", delegation_request_id=rid, delegation_revision=2)
+    spawn = dict(link, mode="spawn", objective="Check supporting evidence", readonly=True)
+    send = "steward_session_handoff"
+    read = "steward_task_list"
+    for extra in ({"delegation_revision": 1}, {"delegation_revision": True}, {"delegation_goal_id": "other"},
+                  {"return_route": {"channel": "other"}}, {"mode": "continue"}, {"delegation_request_id": None}):
+        assert not tool.read(send, {**spawn, **extra})["ok"]
+    tool.session_id = "another"
+    assert not tool.read(read, link)["ok"]
+    tool.session_id = sid
+    assert not calls
+    acknowledge(root, "goal-a", "worker", rid, "adopt", "Check revised task", registry=registry,
+                caller_goal_ref=ref, request_revision=2, request_revision_digest=revised["revision_digest"])
+    result = tool.read(send, spawn)
+    assert result.get("available") is False, result
+    assert calls[0][0] == "steward_delegation"
+    assert calls[0][1]["delegation"] == {"requestId": rid, "revision": 2, "goalId": "goal-a", "agentId": "worker"}
+    assert not result["ok"] and not result["reconciliation"]["available"]
+    assert calls[1] == ("steward_delegation", {"operation": read, "delegation": calls[0][1]["delegation"]})
+    assert not result["delegation"]["return_replies"]
+    store.update_turn(sid, turn["turn_id"], status="completing",
+                      response={"message": "Delivered.", "context_handoff_receipt": receipt})
+    store.finalize_managed_turn_completion(sid, turn["turn_id"])
+    report(root, "goal-a", "worker", rid, "conclusion", "Evidence ready.", registry=registry,
+           caller_goal_ref=ref, request_revision=2)
+    queued = tool.read(read, link)
+    assert not queued["available"]
+    assert queued["delegation"]["return_replies"][0]["status"] == "queued"
+    assert not tool.read(send, spawn)["ok"]
+    assert len(calls) == 3
+    assert drain(root, registry, store, lambda *_: pytest.fail("Unexpected external delivery")) == 1
+    assert drain(root, registry, store, lambda *_: pytest.fail("Duplicate delivery")) == 0
+    returned = tool.read(read, link)["delegation"]["return_replies"]
+    assert len(returned) == 1 and returned[0]["request_revision"] == 2
+    assert returned[0]["status"] == "delivered"
+    assert not tool.read(send, spawn)["ok"]
+    assert len(calls) == 4

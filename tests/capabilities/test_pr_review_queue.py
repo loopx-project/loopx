@@ -1295,3 +1295,170 @@ def test_model_review_is_due_even_when_approval_readiness_was_observed():
     item = _model_queue_row(pr, readiness_observations=observations)
     assert item["review_action_kind"] == "rereview_pull_request_exact_head"
     assert item["review_conclusion"] == before["review_conclusion"]
+
+
+def test_transient_unknown_merge_state_defers_without_declaring_merge_ready() -> None:
+    from copy import deepcopy
+    from loopx.capabilities.pr_review_queue.readiness_observation import (
+        transient_unknown_merge_fields,
+    )
+
+    repository = "example/project"
+    threads = {"complete": True, "total_count": 1, "unresolved_count": 0}
+    stable = _concluded_item(
+        conclusion={
+            "valid": True,
+            "status": "valid",
+            "state": "APPROVED",
+            "verdict": "APPROVE",
+            "review_commit": "1" * 40,
+            "invalid_reasons": [],
+        },
+        decision="APPROVED",
+    ) | {
+        "repository": repository,
+        "base_oid": "a" * 40,
+        "merge_state": "CLEAN",
+        "mergeability": "MERGEABLE",
+        "checks": {
+            "total": 1,
+            "counts": {"success": 1, "failure": 0, "pending": 0, "unknown": 0},
+            "failures": [],
+            "pending": [],
+        },
+        "wait_for_ci": True,
+    }
+    material = readiness_material_state(
+        repository=repository,
+        item=stable,
+        review_threads=threads,
+        wait_for_ci=True,
+    )
+    exact_head = f"1@{stable['head_oid']}"
+    observed_record = {
+        "schema_version": MERGE_READINESS_OBSERVATION_SCHEMA_VERSION,
+        "material_fingerprint": readiness_material_fingerprint(material),
+        "material_state": material,
+        "ready": True,
+    }
+    observations = {observation_key(repository, exact_head): observed_record}
+
+    # 1. Baseline stable state -> observed_unchanged
+    stable_exec = materialize_review_execution(
+        stable,
+        fresh_audit_exact_heads=set(),
+        readiness_observations=observations,
+        repository=repository,
+        review_threads=threads,
+    )
+    assert stable_exec["review_action_kind"] is None
+    assert stable_exec["merge_readiness_observation"]["observation_state"] == "observed_unchanged"
+    baseline_queue = build_pull_request_review_queue_observation(
+        repository=repository,
+        pull_requests=[stable | stable_exec],
+        result_completeness={"complete": True},
+    )
+
+    # 2. Transient UNKNOWN on merge_state, mergeability, or both -> deferred & queue stays quiet
+    for patch, expected_fields in [
+        ({"merge_state": "UNKNOWN"}, ["merge_state"]),
+        ({"mergeability": "UNKNOWN"}, ["mergeability"]),
+        ({"merge_state": "UNKNOWN", "mergeability": "UNKNOWN"}, ["merge_state", "mergeability"]),
+    ]:
+        transient = deepcopy(stable) | patch
+        transient_exec = materialize_review_execution(
+            transient,
+            fresh_audit_exact_heads=set(),
+            readiness_observations=observations,
+            repository=repository,
+            review_threads=threads,
+        )
+        assert transient_exec["review_action_kind"] is None
+        obs = transient_exec["merge_readiness_observation"]
+        assert obs["observation_state"] == "transient_unknown_deferred"
+        assert obs["transient_unknown_fields"] == expected_fields
+        assert obs["merge_readiness_confirmed"] is False
+        assert "--check-merge-readiness" in transient_exec["review_goal"]
+        queue_obs = build_pull_request_review_queue_observation(
+            repository=repository,
+            pull_requests=[transient | transient_exec],
+            result_completeness={"complete": True},
+            previous_observation=baseline_queue,
+        )
+        assert queue_obs["observation_state"] == "observed_unchanged"
+        assert queue_obs["candidate"] is None
+        assert queue_obs["items"][0]["review_action_kind"] is None
+
+    # 3. Recovery back to known state -> observed_unchanged again
+    recovered = materialize_review_execution(
+        stable,
+        fresh_audit_exact_heads=set(),
+        readiness_observations=observations,
+        repository=repository,
+        review_threads=threads,
+    )
+    assert recovered["review_action_kind"] is None
+    assert recovered["merge_readiness_observation"]["observation_state"] == "observed_unchanged"
+
+    # 4. Real transitions alongside UNKNOWN MUST NOT defer
+    real_changes = [
+        (deepcopy(stable) | {"merge_state": "UNKNOWN", "mergeability": "CONFLICTING"}, threads),
+        (deepcopy(stable) | {"merge_state": "DIRTY", "mergeability": "UNKNOWN"}, threads),
+        (deepcopy(stable) | {"merge_state": "UNKNOWN", "base_oid": "b" * 40}, threads),
+        (deepcopy(stable) | {"merge_state": "UNKNOWN"}, dict(threads, unresolved_count=1)),
+        (
+            deepcopy(stable) | {
+                "merge_state": "UNKNOWN",
+                "checks": {
+                    "total": 1,
+                    "counts": {"success": 0, "failure": 1, "pending": 0, "unknown": 0},
+                    "failures": ["ci"],
+                    "pending": [],
+                },
+            },
+            threads,
+        ),
+    ]
+    for mutated, mutated_threads in real_changes:
+        mat = readiness_material_state(
+            repository=repository,
+            item=mutated,
+            review_threads=mutated_threads,
+            wait_for_ci=True,
+        )
+        assert transient_unknown_merge_fields(observed_record, mat) == ()
+        res = materialize_review_execution(
+            mutated,
+            fresh_audit_exact_heads=set(),
+            readiness_observations=observations,
+            repository=repository,
+            review_threads=mutated_threads,
+        )
+        assert res["review_action_kind"] == "qualify_pull_request_merge_readiness"
+        assert res["merge_readiness_observation"]["observation_state"] == "material_transition"
+
+    # 5. Missing material_state in observation or unobserved PR MUST NOT defer
+    legacy_obs = {
+        observation_key(repository, exact_head): {
+            "schema_version": MERGE_READINESS_OBSERVATION_SCHEMA_VERSION,
+            "material_fingerprint": observed_record["material_fingerprint"],
+        }
+    }
+    legacy_res = materialize_review_execution(
+        deepcopy(stable) | {"merge_state": "UNKNOWN", "mergeability": "UNKNOWN"},
+        fresh_audit_exact_heads=set(),
+        readiness_observations=legacy_obs,
+        repository=repository,
+        review_threads=threads,
+    )
+    assert legacy_res["review_action_kind"] == "qualify_pull_request_merge_readiness"
+    assert legacy_res["merge_readiness_observation"]["observation_state"] == "material_transition"
+
+    unobserved_res = materialize_review_execution(
+        deepcopy(stable) | {"merge_state": "UNKNOWN", "mergeability": "UNKNOWN"},
+        fresh_audit_exact_heads=set(),
+        readiness_observations={},
+        repository=repository,
+        review_threads=threads,
+    )
+    assert unobserved_res["review_action_kind"] == "qualify_pull_request_merge_readiness"

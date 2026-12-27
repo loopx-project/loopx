@@ -24,8 +24,13 @@ from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
     private_capture_supported,
 )
-from ..hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE, UNSUPPORTED_MODEL_NEXT_ACTION, UNSUPPORTED_MODEL_SUMMARY
 from ..hosts.errors import CodexChatAgentError as CodexChatAgentError
+from ..hosts.errors import (
+    UNSUPPORTED_MODEL_ERROR_CODE as UNSUPPORTED_MODEL_ERROR_CODE,
+    UNSUPPORTED_MODEL_NEXT_ACTION as UNSUPPORTED_MODEL_NEXT_ACTION,
+    UNSUPPORTED_MODEL_SUMMARY as UNSUPPORTED_MODEL_SUMMARY,
+)
+from ..extensions.process_runtime import check_executor_wait
 from ..presentation.codex_activity import CodexActivitySteps
 from . import (
     CHAT_REVIEW_CLOSE_TAG,
@@ -33,83 +38,25 @@ from . import (
     VisibleResponseStreamFilter,
     _turn_prompt,
 )
-
-
-class CodexChatTimeoutError(CodexChatAgentError):
-    pass
-
-
-class _LegacyModelCatalogSchemaError(RuntimeError):
-    pass
-
-
-def _host_tool_gate(summary: str, next_action: str) -> dict[str, str]:
-    return {
-        "kind": "host_tool_gate",
-        "summary": summary,
-        "next_action": next_action,
-    }
-
-
-# One typed endpoint-unavailability error plus the next step for each reason the
-# executor readback can publish. A surface that cannot serve a request names the
-# blocking fact and what clears it, so an operator never has to infer why an
-# endpoint that is listed as a capability refused the session.
-AGENT_ENDPOINT_UNAVAILABLE = "agent_endpoint_unavailable"
-AGENT_ENDPOINT_NEXT_ACTIONS = {
-    "oar_read_only_unavailable": "Select a Core Chat endpoint that supports read-only sessions.",
-    "antigravity_unavailable": (
-        "Open Antigravity and sign in to its local Language Server, then retry this session."
-    ),
-    "oar_dsh_runtime_unavailable": (
-        "Run `loopx doctor` in the LoopX Chat service environment. Check the OAR host and the supported "
-        "DeepSeek Harness executable selected by OAR_DSH_BIN or dsh on PATH."
-    ),
-    "dsh_runtime_unavailable": (
-        "The LoopX Chat service interpreter cannot import deepseek_harness. "
-        "Run `loopx doctor` in that service environment and check python.executable; "
-        "install `loopx[deepseek-harness]` in the same environment, then restart LoopX Chat."
-    ),
-    "operator_credential_unconfigured": (
-        "Set the managed executor credential (DEEPSEEK_API_KEY, with "
-        "DEEPSEEK_BASE_URL when the endpoint is not the provider default) in the "
-        "LoopX Chat service environment, then restart it."
-    ),
-    "invalid_reasoning_effort": (
-        "Fix the configured reasoning effort (LOOPX_MANAGER_REASONING_EFFORT or "
-        "LOOPX_TURN_REASONING_EFFORT) and restart LoopX Chat."
-    ),
-}
-
-
-def agent_endpoint_error(agent_id: str, *, reason: str = "") -> ValueError:
-    """Return the typed error for an Agent id this runtime cannot serve.
-
-    A known blocking reason becomes a typed host-tool gate with an actionable
-    next step; an unrestricted id keeps the existing untyped fallback.
-    """
-
-    if reason:
-        return CodexChatAgentError(
-            f"The Agent endpoint '{agent_id}' cannot serve this request: {reason}.",
-            error_code=AGENT_ENDPOINT_UNAVAILABLE,
-            gate=_host_tool_gate(
-                f"'{agent_id}' is unavailable: {reason}.",
-                AGENT_ENDPOINT_NEXT_ACTIONS.get(
-                    reason,
-                    "Select another Agent endpoint for this session.",
-                ),
-            ),
-        )
-    return ValueError(f"unknown Agent endpoint: {agent_id}")
-
-
-def _approval_gate(summary: str) -> dict[str, str]:
-    return {
-        "kind": "approval_gate",
-        "summary": summary,
-        "next_action": "Review the request in the active host before continuing.",
-    }
+from .agent_protocol import (
+    AGENT_ENDPOINT_NEXT_ACTIONS as AGENT_ENDPOINT_NEXT_ACTIONS,
+    AGENT_ENDPOINT_UNAVAILABLE as AGENT_ENDPOINT_UNAVAILABLE,
+    CodexChatTimeoutError as CodexChatTimeoutError,
+    _LegacyModelCatalogSchemaError as _LegacyModelCatalogSchemaError,
+    _agent_item_text as _agent_item_text,
+    _approval_gate as _approval_gate,
+    _event_thread_id as _event_thread_id,
+    _event_turn_id as _event_turn_id,
+    _extract_id as _extract_id,
+    _host_tool_gate as _host_tool_gate,
+    _is_legacy_model_catalog_error as _is_legacy_model_catalog_error,
+    _model_catalog_compatibility_error as _model_catalog_compatibility_error,
+    _reader as _reader,
+    _retry_error_details as _retry_error_details,
+    _routing_discovery_timeout as _routing_discovery_timeout,
+    _terminal_turn_error as _terminal_turn_error,
+    agent_endpoint_error as agent_endpoint_error,
+)
 
 
 def _workspace_system_tools(config: dict[str, Any], profile_id: str) -> dict[str, Any]:
@@ -165,180 +112,6 @@ def _workspace_system_tools(config: dict[str, Any], profile_id: str) -> dict[str
     }
 
 
-def _retry_error_details(error: Any) -> dict[str, Any]:
-    """Keep the app-server v2 discriminator, not its private error prose.
-
-    These are provider protocol values, not Core failure classifications. An
-    unknown shape keeps the existing generic retry phase and retry behavior.
-    """
-    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
-    if isinstance(info, str):
-        if info not in {
-            "contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded",
-            "rateLimitExceeded", "flexUnavailable", "serverOverloaded", "cyberPolicy",
-            "misalignmentPolicyViolation", "tooManyDenials", "internalServerError",
-            "unauthorized", "badRequest", "threadRollbackFailed", "sandboxError", "other",
-        }:
-            return {}
-        safe_info: Any = info
-    elif isinstance(info, dict) and len(info) == 1:
-        variant, detail = next(iter(info.items()))
-        if not isinstance(detail, dict):
-            return {}
-        if variant in {
-            "httpConnectionFailed", "responseStreamConnectionFailed",
-            "responseStreamDisconnected", "responseTooManyFailedAttempts",
-        }:
-            safe_detail: dict[str, Any] = {}
-            status = detail.get("httpStatusCode")
-            if "httpStatusCode" in detail and (
-                status is None or (type(status) is int and 0 <= status <= 65535)
-            ):
-                safe_detail["httpStatusCode"] = status
-        elif (
-            variant == "activeTurnNotSteerable"
-            and isinstance(detail.get("turnKind"), str)
-            and detail["turnKind"] in {"review", "compact"}
-        ):
-            safe_detail = {"turnKind": detail["turnKind"]}
-        else:
-            return {}
-        safe_info = {variant: safe_detail}
-    else:
-        return {}
-    return {"retry": {"codex_error_info": safe_info}}
-
-
-def _routing_discovery_timeout(error: Any) -> bool:
-    # A fixed native provider diagnostic, never a substring/prose retry grant.
-    return (isinstance(error, dict) and error.get("codexErrorInfo") == "other"
-            and error.get("message") in (
-                "workspace routing discovery timed out",
-                "Error running remote compact task: workspace routing discovery timed out",
-                "workspace routing discovery failed",
-                "Error running remote compact task: workspace routing discovery failed",
-            ))
-
-
-def _terminal_turn_error(error: Any, fallback: str) -> CodexChatAgentError:
-    """Project only the app-server's typed error, never its arbitrary prose."""
-    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
-    if _routing_discovery_timeout(error):
-        failure = CodexChatAgentError(
-            "Codex 上游工作区路由暂时不可用，本轮未完成。",
-            error_code="upstream_transport_failure",
-            gate=_host_tool_gate(
-                "Codex 上游工作区路由暂时不可用，本轮未完成。",
-                "保留原请求；仅在独立核验原生执行项、原消息和授权后允许有界接续。",
-            ),
-        )
-        failure.native_routing_timeout = True
-        return failure
-    # Some Responses providers return a structured error without an HTTP
-    # status. The typed error still identifies a rejected request; arbitrary
-    # nested prose may contain private request details and is never projected.
-    if info == "other" and isinstance(error.get("message"), str):
-        try:
-            upstream = json.loads(error["message"])
-        except (TypeError, ValueError):
-            upstream = None
-        if (
-            isinstance(upstream, dict)
-            and ("status" not in upstream or (
-                type(upstream["status"]) is int and upstream["status"] == 400
-            ))
-            and isinstance(upstream.get("error"), dict)
-            and upstream["error"].get("type") == "invalid_request_error"
-        ):
-            summary = "Codex 上游拒绝了本轮请求参数。"
-            return CodexChatAgentError(
-                summary,
-                error_code="upstream_invalid_request",
-                gate=_host_tool_gate(
-                    summary,
-                    "在设置中核对所选模型与 Codex 账户、服务商配置是否匹配，再重试；本次请求不会自动重放。",
-                ),
-            )
-    # App-server v2 exposes camel-case discriminators. Unknown/new variants
-    # retain the generic failure; message/additionalDetails may contain private
-    # upstream content.
-    known = {
-        "cyberPolicy": ("cyber_policy", "Codex 上游返回了安全策略拦截，本轮未完成。"),
-        "misalignmentPolicyViolation": (
-            "misalignment_policy_violation",
-            "Codex 上游返回了策略违规拦截，本轮未完成。",
-        ),
-        "usageLimitExceeded": ("usage_limit_exceeded", "Codex 上游用量已达限制，本轮未完成。"),
-        "rateLimitExceeded": ("rate_limit_exceeded", "Codex 上游请求频率受限，本轮未完成。"),
-        "serverOverloaded": ("server_overloaded", "当前模型繁忙，本轮未完成。"),
-        "contextWindowExceeded": ("context_window_exceeded", "Codex 上下文超过限制，本轮未完成。"),
-        "unauthorized": ("unauthorized", "Codex 上游身份验证失败，本轮未完成。"),
-        "badRequest": ("upstream_invalid_request", "Codex 上游拒绝了本轮请求参数。"),
-        "modelNotFound": (UNSUPPORTED_MODEL_ERROR_CODE, UNSUPPORTED_MODEL_SUMMARY),
-    }
-    selected = known.get(info) if isinstance(info, str) else None
-    # Reuse the v2 envelope validator. A prior retry is not the terminal
-    # classification; only an explicit terminal transport variant selects this.
-    safe_info = _retry_error_details(error).get("retry", {}).get("codex_error_info")
-    if isinstance(safe_info, dict) and "activeTurnNotSteerable" not in safe_info:
-        selected = ("upstream_transport_failure", "Codex 上游响应连接失败，本轮未完成。")
-    if selected is None:
-        failure = CodexChatAgentError(
-            fallback,
-            gate=_host_tool_gate(
-                fallback, "Inspect the Codex host error before continuing."
-            ),
-        )
-        failure.native_routing_timeout = _routing_discovery_timeout(error)
-        return failure
-    code, summary = selected
-    policy = isinstance(info, str) and info in {"cyberPolicy", "misalignmentPolicyViolation"}
-    return CodexChatAgentError(
-        summary,
-        error_code=code,
-        gate={
-            "kind": "policy_gate" if policy else "host_tool_gate",
-            "summary": summary,
-            "next_action": (
-                "本轮已终止，不会自动重放；请查看上游说明。"
-                if policy
-                else "请先核对已有结果，再决定是否稍后重试；本次请求不会自动重放。"
-                if code == "server_overloaded"
-                else "保留原会话并核对已有结果；连接错误不证明本轮没有产生副作用，不自动重放。"
-                if code == "upstream_transport_failure"
-                else UNSUPPORTED_MODEL_NEXT_ACTION if code == UNSUPPORTED_MODEL_ERROR_CODE
-                else "在设置中核对所选模型与 Codex 账户、服务商配置是否匹配，再重试；本次请求不会自动重放。"
-                if code == "upstream_invalid_request"
-                else "请处理对应的上游限制后再继续。"
-            ),
-        },
-    )
-
-
-def _is_legacy_model_catalog_error(value: Any) -> bool:
-    # App-server currently reports catalog schema failures only as JSON-RPC
-    # prose. Keep this compatibility classifier bound to its three stable
-    # schema tokens until the host exposes a typed configuration error code.
-    if not isinstance(value, dict):
-        return False
-    message = str(value.get("message") or "").lower()
-    return (
-        "model_catalog_json" in message
-        and "missing field" in message
-        and "base_instructions" in message
-    )
-
-
-def _model_catalog_compatibility_error() -> CodexChatAgentError:
-    return CodexChatAgentError(
-        "Codex app-server model catalog compatibility retry failed",
-        gate=_host_tool_gate(
-            "Codex app-server could not load a compatible model catalog for LoopX Chat.",
-            "Update the Codex CLI model catalog or remove its legacy override, then retry the session.",
-        ),
-    )
-
-
 @contextmanager
 def _current_builtin_model_catalog(codex_bin: str, *, environment: dict[str, str] | None = None) -> Iterator[Path]:
     """Materialize the selected Codex binary's current built-in catalog only."""
@@ -385,67 +158,6 @@ def _current_builtin_model_catalog(codex_bin: str, *, environment: dict[str, str
             catalog_path.unlink(missing_ok=True)
 
 
-def _reader(
-    stream: Any,
-    messages: "queue.Queue[dict[str, Any] | Exception]",
-    *,
-    eof_message: str = "Codex app-server stream closed",
-) -> None:
-    try:
-        for line in stream:
-            if not line.strip():
-                continue
-            try:
-                payload = json.loads(line)
-            except Exception as exc:  # pragma: no cover - defensive transport path.
-                messages.put(exc)
-                continue
-            if isinstance(payload, dict):
-                messages.put(payload)
-    finally:
-        messages.put(EOFError(eof_message))
-
-
-def _extract_id(result: dict[str, Any], container: str, fallback: str) -> str:
-    nested = result.get(container)
-    if isinstance(nested, dict):
-        value = nested.get("id") or nested.get(fallback)
-        return str(value or "")
-    return str(result.get(fallback) or "")
-
-
-def _event_turn_id(message: dict[str, Any]) -> str:
-    params = message.get("params")
-    if not isinstance(params, dict):
-        return ""
-    turn = params.get("turn")
-    if isinstance(turn, dict):
-        return str(turn.get("id") or turn.get("turnId") or "")
-    return str(params.get("turnId") or "")
-
-
-def _event_thread_id(message: dict[str, Any]) -> str:
-    params = message.get("params")
-    return str(params.get("threadId") or "") if isinstance(params, dict) else ""
-
-
-def _agent_item_text(message: dict[str, Any]) -> str:
-    params = message.get("params")
-    if not isinstance(params, dict):
-        return ""
-    item = params.get("item")
-    if not isinstance(item, dict) or item.get("type") != "agentMessage":
-        return ""
-    content = item.get("content")
-    if isinstance(content, list):
-        return "".join(
-            str(part.get("text") or "")
-            for part in content
-            if isinstance(part, dict) and part.get("type") in {"text", "outputText"}
-        )
-    return str(item.get("text") or "")
-
-
 def materialize_codex_thread(
     session: CodexChatAgentSession,
     *,
@@ -483,7 +195,7 @@ class CodexChatAgentSession:
     reasoning_effort: str | None = None
     resolved_reasoning_effort: str | None = None
     service_tier: str | None = None
-    response_timeout_sec: float = 30.0
+    response_timeout_sec: float | None = None
     idle_timeout_sec: float | None = None
     hard_timeout_sec: float | None = None
     next_request_id: int = 5
@@ -512,6 +224,7 @@ class CodexChatAgentSession:
         default_factory=threading.Lock, repr=False
     )
     _command_items: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    _exited_commands: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
     _command_items_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _host_model_auth: Any = field(default=None, repr=False)
     _public_source_read_context: str = field(default="", repr=False)
@@ -559,7 +272,7 @@ class CodexChatAgentSession:
         work_dir: Path,
         goal_id: str | None,
         objective: str,
-        response_timeout_sec: float = 30.0,
+        response_timeout_sec: float | None = None,
         idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None,
         resume_thread_id: str | None = None,
@@ -988,7 +701,7 @@ class CodexChatAgentSession:
             )
             if permissions_profile:
                 session._public_source_read_context = codex_context.public_source_read_context(host_config or {})
-            if read_only_review and session._background_terminals(time.monotonic() + response_timeout_sec):
+            if read_only_review and session._background_terminals(None if response_timeout_sec is None else time.monotonic() + response_timeout_sec):
                 raise session._runtime_error("The interrupted conversation still has background work; result review stopped.")
             # Chat keeps its Goal binding in LoopX's local Session state and supplies
             # that public-safe context in each Turn prompt. Codex Goal mode is reserved
@@ -1089,14 +802,17 @@ class CodexChatAgentSession:
 
         # Serialization, delivery and response share the original RPC/Turn
         # deadline. No shorter send budget may reject an otherwise valid frame.
-        dispatch_deadline = deadline if deadline is not None else time.monotonic() + self.response_timeout_sec
-        if not self._write_lock.acquire(timeout=max(0, dispatch_deadline - time.monotonic())):
+        if deadline is None:
+            while not self._write_lock.acquire(timeout=0.5):
+                check_executor_wait()
+        elif not self._write_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             raise self._timeout_error("response_timeout", "Codex input dispatch timed out.")
         try:
             with write_guard():
                 process = self.process
+                check_executor_wait()
                 try:
-                    if time.monotonic() >= dispatch_deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         # Canonical admission itself can consume the remaining
                         # budget. No writer started, but this Session still
                         # retires its peer before releasing the launch fence.
@@ -1110,7 +826,7 @@ class CodexChatAgentSession:
                     if turn_start:
                         self._first_rollout = None
                     write_process_stdin_before_deadline(
-                        process, frame, deadline=dispatch_deadline,
+                        process, frame, deadline=deadline,
                         cancel_and_reap=lambda: force_terminate_process(
                             process, process_tree_owned=self.process_tree_owned,
                         ),
@@ -1119,6 +835,8 @@ class CodexChatAgentSession:
                     raise self._timeout_error(
                         "response_timeout", "Codex input dispatch timed out."
                     ) from exc
+                except CodexChatAgentError:
+                    raise
                 except RuntimeError as exc:
                     raise self._runtime_error("Codex native input cleanup could not be confirmed.") from exc
         finally:
@@ -1129,6 +847,8 @@ class CodexChatAgentSession:
 
     def _unwrap_stream_message(self, raw: dict[str, Any] | Exception) -> dict[str, Any]:
         if isinstance(raw, EOFError):
+            # Other RPCs share this reader. Every waiter must see terminal EOF.
+            self.messages.put(raw)
             raise self._runtime_error(
                 "Codex app-server closed before completing the request."
             )
@@ -1182,9 +902,8 @@ class CodexChatAgentSession:
                 return message
 
     def _observe_command_item(self, message: dict[str, Any]) -> None:
-        # Native history can omit an aborted command. Keep its wire identity,
-        # including completed items, until the next Turn binds. This is not an
-        # OS PID or an inference from a command string.
+        # History can omit running and aborted commands. A completed item
+        # without a recorded process exit can still own a live terminal.
         if _event_thread_id(message) != self.thread_id:
             return
         turn_id = _event_turn_id(message)
@@ -1201,6 +920,10 @@ class CodexChatAgentSession:
         if isinstance(item_id, str) and item_id:
             with self._command_items_lock:
                 self._command_items.setdefault(turn_id, set()).add(item_id)
+                if (method == "item/completed" and isinstance(item, dict)
+                        and item.get("status") in ("completed", "failed") and type(item.get("exitCode")) is int
+                        and type(ended := item.get("completedAtMs")) is int and ended > 0):
+                    self._exited_commands.add((turn_id, item_id))
 
     def _check_server_gate(self, message: dict[str, Any]) -> bool:
         if message.get("id") is not None and message.get("method") == "account/chatgptAuthTokens/refresh" and self._host_model_auth is not None:
@@ -1299,18 +1022,25 @@ class CodexChatAgentSession:
         with self._response_waiters_lock:
             self._response_waiters[request_id] = waiter
         try:
-            response_deadline = time.monotonic() + self.response_timeout_sec
-            deadline = min(deadline, response_deadline) if deadline is not None else response_deadline
+            if self.response_timeout_sec is not None:
+                response_deadline = time.monotonic() + self.response_timeout_sec
+                deadline = min(deadline, response_deadline) if deadline is not None else response_deadline
             # A per-Turn guard replaces the session default. Acquire it only
             # inside the actual write, after waiting for the native write lock.
             if write_guard is None and method == "turn/start":
                 write_guard = self._launch_guard
-            self._write(
-                {"id": request_id, "method": method, "params": params},
-                **({"write_guard": write_guard, "deadline": deadline} if write_guard is not None else {}),
-            )
+            packet = {"id": request_id, "method": method, "params": params}
+            if write_guard is None:
+                self._write(packet)
+            else:
+                self._write(packet, write_guard=write_guard, deadline=deadline)
+            next_check = time.monotonic() + 0.5
             while True:
-                if time.monotonic() >= deadline:
+                if deadline is None and time.monotonic() >= next_check:
+                    check_executor_wait()
+                    next_check = time.monotonic() + 0.5
+                remaining = 0.1 if deadline is None else min(0.1, deadline - time.monotonic())
+                if remaining <= 0:
                     raise self._timeout_error("response_timeout", "Codex app-server timed out.")
                 try:
                     message = waiter.get_nowait()
@@ -1319,11 +1049,8 @@ class CodexChatAgentSession:
                     # dispatch fence for its next event. Wait on the response,
                     # which wakes immediately, rather than on that reader's lock.
                     if not self._message_dispatch_lock.acquire(blocking=False):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            continue
                         try:
-                            message = waiter.get(timeout=min(0.1, remaining))
+                            message = waiter.get(timeout=remaining)
                         except queue.Empty:
                             continue
                         break
@@ -1331,13 +1058,8 @@ class CodexChatAgentSession:
                         try:
                             message = waiter.get_nowait()
                         except queue.Empty:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise self._timeout_error(
-                                    "response_timeout", "Codex app-server timed out."
-                                )
                             try:
-                                raw = self.messages.get(timeout=min(0.1, remaining))
+                                raw = self.messages.get(timeout=remaining)
                             except queue.Empty:
                                 continue
                             message = self._unwrap_stream_message(raw)
@@ -1424,7 +1146,7 @@ class CodexChatAgentSession:
         selected_turn_id = str(turn_id or self.current_turn_id or "").strip()
         if not selected_turn_id:
             return
-        deadline = time.monotonic() + self.response_timeout_sec
+        deadline = time.monotonic() + (self.response_timeout_sec or 30.0)
         interrupted = False
         while True:
             native_turn = next((turn for turn in self._control_items(
@@ -1445,13 +1167,13 @@ class CodexChatAgentSession:
             # an acknowledged interrupt alone still allows late command items.
             self._control_wait(deadline)
 
-        owned_items = self._command_item_ids(selected_turn_id, deadline)
+        terminals = self._background_terminals(deadline)
+        owners = self._command_owners(deadline, selected_turn_id)
 
-        def owned_terminals() -> list[dict[str, Any]]:
-            return [terminal for terminal in self._background_terminals(deadline)
-                    if terminal["itemId"] in owned_items]
+        def owned(terminal: dict[str, Any]) -> bool:
+            return owners.get(terminal["itemId"]) == selected_turn_id
 
-        for terminal in owned_terminals():
+        for terminal in filter(owned, terminals):
             result = self._request("thread/backgroundTerminals/terminate", {
                 "threadId": self.thread_id, "processId": terminal["processId"],
             }, deadline=deadline)
@@ -1459,7 +1181,7 @@ class CodexChatAgentSession:
                 raise self._runtime_error("Codex did not acknowledge terminal cancellation.")
         # A false receipt can mean the process exited concurrently. Only the
         # native inventory readback, never transport closure, confirms stop.
-        while owned_terminals():
+        while any(map(owned, self._background_terminals(deadline))):
             self._control_wait(deadline)
 
     def _validated_command_item_id(self, item: dict[str, Any]) -> str | None:
@@ -1475,50 +1197,41 @@ class CodexChatAgentSession:
         candidates = list(dict.fromkeys(turn_ids))
         if not candidates:
             return []
-        deadline = time.monotonic() + self.response_timeout_sec
+        deadline = time.monotonic() + (self.response_timeout_sec or 30.0)
         live_items = {terminal["itemId"] for terminal in self._background_terminals(deadline)}
         if not live_items:
             return []
-        # The native endpoint can return all items in this exact thread. Scan
-        # its complete pagination once instead of one round trip per historical
-        # Turn; newer/foreign Turns never enter the frozen candidate set.
+        owners = self._command_owners(deadline)
+        live_turns = {owners[item] for item in live_items if item in owners}
+        return [turn_id for turn_id in candidates if turn_id in live_turns]
+
+    def _command_owners(self, deadline: float, selected: str | None = None) -> dict[str, str]:
+        """One thread scan for discovery, only the selected Turn for cancellation."""
         owners: dict[str, str] = {}
-        commands: dict[str, set[str]] = {turn_id: set() for turn_id in candidates}
 
-        def record_command(turn_id: str, item_id: str, *, filter_candidates: bool) -> None:
-            if item_id in owners and owners[item_id] != turn_id:
+        def record(turn_id: str, item_id: str) -> None:
+            previous = owners.setdefault(item_id, turn_id)
+            if previous != turn_id and selected in (None, previous, turn_id):
                 raise self._runtime_error("Codex returned conflicting command ownership.")
-            owners[item_id] = turn_id
-            if not filter_candidates or turn_id in commands:
-                commands[turn_id].add(item_id)
 
-        for entry in self._control_items("thread/items/list", {}, deadline):
+        params = {"turnId": selected} if selected is not None else {}
+        for entry in self._control_items("thread/items/list", params, deadline):
             turn_id, item = entry.get("turnId"), entry.get("item")
+            if selected is not None and turn_id != selected:
+                raise self._runtime_error("Codex returned items outside the selected Turn.")
             if not isinstance(turn_id, str) or not turn_id or not isinstance(item, dict):
                 raise self._runtime_error("Codex returned an unbound thread item.")
             if (item_id := self._validated_command_item_id(item)) is not None:
-                record_command(turn_id, item_id, filter_candidates=True)
-        # RPC dispatch can observe command events omitted by native history.
-        # Keep their existing exact thread/Turn proof, within this observation.
+                record(turn_id, item_id)
+        # RPC dispatch can itself deliver command events omitted by history.
+        # Later Turns can contradict ownership but never expand the target set.
         with self._command_items_lock:
-            for turn_id in commands:
-                for item_id in self._command_items.get(turn_id, set()):
-                    record_command(turn_id, item_id, filter_candidates=False)
-        return [turn_id for turn_id in candidates if live_items & commands[turn_id]]
+            for turn_id, items in self._command_items.items():
+                for item_id in items:
+                    record(turn_id, item_id)
+        return owners
 
-    def _command_item_ids(self, turn_id: str, deadline: float) -> set[str]:
-        with self._command_items_lock:
-            owned_items = set(self._command_items.get(turn_id, set()))
-        for entry in self._control_items("thread/items/list", {"turnId": turn_id}, deadline):
-            item = entry.get("item")
-            if entry.get("turnId") != turn_id or not isinstance(item, dict):
-                raise self._runtime_error("Codex returned items outside the selected Turn.")
-            if (item_id := self._validated_command_item_id(item)) is not None:
-                # Completed command items can still own a background terminal.
-                owned_items.add(item_id)
-        return owned_items
-
-    def _background_terminals(self, deadline: float) -> list[dict[str, Any]]:
+    def _background_terminals(self, deadline: float | None) -> list[dict[str, Any]]:
         terminals = list(self._control_items("thread/backgroundTerminals/list", {}, deadline))
         for terminal in terminals:
             if any(not isinstance(terminal.get(key), str) or not terminal[key]
@@ -1526,7 +1239,7 @@ class CodexChatAgentSession:
                 raise self._runtime_error("Codex returned an unbound background terminal.")
         return terminals
 
-    def _control_items(self, method: str, params: dict[str, Any], deadline: float) -> Iterator[dict[str, Any]]:
+    def _control_items(self, method: str, params: dict[str, Any], deadline: float | None) -> Iterator[dict[str, Any]]:
         cursor = None
         seen_cursors: set[str] = set()
         while True:
@@ -1553,7 +1266,7 @@ class CodexChatAgentSession:
         delivery, additional user input and unreadable inventories stop recovery.
         This is adapter IO evidence, never permission to reopen a Core Turn.
         """
-        deadline = time.monotonic() + min(self.response_timeout_sec, 5.0)
+        deadline = time.monotonic() + min(self.response_timeout_sec or 5.0, 5.0)
 
         def failed_turn(*, await_terminal: bool = False) -> dict[str, Any] | None:
             while True:
@@ -1757,7 +1470,14 @@ class CodexChatAgentSession:
         task_usage: Mapping[str, object] | None = None
         self.current_turn_id = turn_id
         with self._command_items_lock:
-            self._command_items = {turn_id: self._command_items.get(turn_id, set())}
+            # Keep even exited items through retry checks on the producing Turn.
+            # A later Turn retires exits only, including late events from older Turns.
+            for owner, command in self._exited_commands:
+                if owner != turn_id:
+                    self._command_items[owner].discard(command)
+                    if not self._command_items[owner]:
+                        del self._command_items[owner]
+            self._exited_commands = {pair for pair in self._exited_commands if pair[0] == turn_id}
         if on_event:
             on_event("turn.started", {"upstream_turn_id": turn_id})
         parts: list[str] = []
@@ -1802,6 +1522,9 @@ class CodexChatAgentSession:
             if message.get("method") == "turn/started" and event_turn_id:
                 turn_id = event_turn_id
                 self.current_turn_id = turn_id
+            elif message.get("method") == "turn/completed":
+                # Native input closes before usage, callbacks and Chat publication.
+                self.current_turn_id = ""
             method = str(message.get("method") or "")
             params = message.get("params")
             if method == "thread/tokenUsage/updated":
@@ -1913,9 +1636,13 @@ class CodexChatAgentSession:
                             "Send a new message to continue in the same session.",
                         ),
                     )
+                # A usable answer alone cannot attest to a completed invocation after restart.
+                completed = (
+                    turn_status == "completed" and bool(event_thread_id) and event_thread_id == self.thread_id
+                    and bool(event_turn_id) and event_turn_id == turn_id
+                )
                 if usage is not None:
-                    usage.finish(prompt=text, turn_id=turn_id,
-                        completed=turn_status == "completed" and event_thread_id == self.thread_id and event_turn_id == turn_id)
+                    usage.finish(prompt=text, turn_id=turn_id, completed=completed)
                 break
             elif method == "error":
                 if isinstance(params, dict) and params.get("willRetry") is True:
@@ -1949,9 +1676,8 @@ class CodexChatAgentSession:
             on_event("answer.final", {"response": response})
         if not saw_context_compaction and output_schema is None and not _native_task and not self.read_only_review:
             self._primed_turn_prompt_mode = prompt_mode
-        if _native_task and on_task_completed is not None and not saw_context_compaction:
+        if _native_task and on_task_completed is not None and completed and not saw_context_compaction:
             on_task_completed(turn_id, task_usage)
-        self.current_turn_id = ""
         return response
 
     def _turn_deadline(self, started_at: float, last_activity_at: float) -> float | None:

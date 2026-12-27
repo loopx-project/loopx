@@ -5,7 +5,7 @@ import {mkdtemp, readFile, stat} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {createInterface} from "node:readline";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonScript} from "../../scripts/test-python.mjs";
 import {waitForHttp} from "../dashboard-browser-smoke-support.mjs";
 import {outputDir, repoRoot} from "./fixture.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
@@ -19,10 +19,10 @@ export const goalDraftLiveScenario = {
     const coverageEntries = [];
     for (const available of [true, false]) {
       const root = await mkdtemp(join(tmpdir(), "loopx-goal-draft-live-"));
-      const child = spawn(resolveTestPython({repoRoot}), ["-u",
-        resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"),
-        root, ...(available ? [] : ["--no-agent"])], {cwd: repoRoot,
-        env: {...process.env, PYTHONPATH: repoRoot, LOOPX_USAGE_PING: "0"}, stdio: ["ignore", "pipe", "pipe"]});
+      const plan = testPythonScript(resolve(repoRoot, "examples/personal-workspace-browser/fresh-install-backend.py"),
+        [root, ...(available ? [] : ["--no-agent"])], {repoRoot});
+      const child = spawn(plan.command, plan.args, {cwd: repoRoot,
+        env: {...process.env, LOOPX_USAGE_PING: "0"}, stdio: ["ignore", "pipe", "pipe"]});
       const closed = once(child, "close"), lines = createInterface({input: child.stdout});
       let session, diagnostics = "", loseApplyResponse = available;
       const previews = [], applies = [];

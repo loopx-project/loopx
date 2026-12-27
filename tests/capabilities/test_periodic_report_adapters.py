@@ -26,7 +26,7 @@ from loopx.presentation.renderers.periodic_report_markdown import (
 from loopx.extensions.lark.presentation.periodic_report import (
     periodic_report_lark_sink_adapter,
 )
-from loopx.presentation.sinks.openviking_periodic_report import (
+from loopx.extensions.openviking_periodic_report.sink import (
     periodic_report_openviking_sink_adapter,
 )
 

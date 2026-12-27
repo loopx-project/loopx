@@ -4,7 +4,7 @@ import { usageSummary, type Usage, type UsageSample } from '../timeline';
 import { usageSampleParts, type UsagePart } from '../loopx/context-usage';
 import { compactTokens, ContextTotals, percentLabel } from './SessionStats';
 import { EFFORT_LABELS, PERMISSION_LABELS, PERMISSION_ORDER, permissionHint } from '../permissions';
-import { AgentMark, ContextRing, IconBolt, IconEffortGauge, IconCompress, IconList, IconChevronRight, IconRefresh, IconCheck, IconChevron, IconFolder, IconHand, IconPlus, IconShield, IconShieldAlert, IconSparkle, IconWorktree } from './icons';
+import { AgentMark, ContextRing, IconBolt, IconEffortGauge, IconCompress, IconList, IconChevronRight, IconRefresh, IconCheck, IconChevron, IconFolder, IconHand, IconPlus, IconSearch, IconShield, IconShieldAlert, IconSparkle, IconWorktree } from './icons';
 import { Popover } from './Popover';
 import { EffortSlider } from './EffortSlider';
 import { AgentQuota } from './AgentQuota';
@@ -372,27 +372,40 @@ function ModelControl({ models, model, efforts, effort, onModel, onEffort, speed
   const canAccelerate = Boolean(fastSpeed && standardSpeed);
   const accelerated = speeds.some(s => s.id === speed && isFastSpeed(s));
   const [showModels, setShowModels] = useState(levels.length === 0 && !canAccelerate);
+  const [query, setQuery] = useState('');
   const [preview, setPreview] = useState<string | null | undefined>(undefined);
   const impliedEffort = !effort && model && selectedModel && selectedModel.id !== model && model.startsWith(selectedModel.id + '-') ? model.slice(selectedModel.id.length + 1) : null;
   const effectiveEffort = effort ?? impliedEffort;
   const selected = effectiveEffort && levels.includes(effectiveEffort) ? effectiveEffort : null;
   const shown = preview === undefined ? selected : preview;
   const checkedModel = model === AGENT_DEFAULT ? null : (selectedModel && model !== null ? selectedModel.id : model);
+  const normalizedQuery = models.length > 10 ? query.trim().toLowerCase() : '';
+  const rows = showModels ? modelRows(models, now) : [];
+  const filteredRows = normalizedQuery
+    ? rows.filter((row) => `${row.label} ${row.value ?? ''} ${row.hint ?? ''}`.toLowerCase().includes(normalizedQuery))
+    : rows;
   return showModels ? (
     <>
       <div className="model-list-head">
-        {(levels.length > 0 || canAccelerate) && <button type="button" className="icon-btn model-back" aria-label={t('pickers.backToEffort')} onClick={() => setShowModels(false)}><IconChevron size={16} /></button>}
+        {(levels.length > 0 || canAccelerate) && <button type="button" className="icon-btn model-back" aria-label={t('pickers.backToEffort')} onClick={() => { setQuery(''); setShowModels(false); }}><IconChevron size={16} /></button>}
         <span>{t('pickers.chooseModel')}</span>
         {onOpen && <button type="button" className="icon-btn model-refresh" aria-label={t('pickers.refreshModels')} title={t('pickers.refreshModels')} onClick={onOpen}><IconRefresh size={15} /></button>}
       </div>
+      {models.length > 10 && (
+        <label className="pop-search">
+          <IconSearch size={15} />
+          <input aria-label={t('personal.searchModels')} placeholder={t('personal.searchModels')} value={query} onChange={(e) => setQuery(e.target.value)} />
+        </label>
+      )}
       <div className="pop-scroll">
-        {modelRows(models, now).map((row) => (
+        {filteredRows.map((row) => (
           <button key={row.value ?? 'default'} type="button" role="menuitemradio" aria-checked={row.value === checkedModel} className="pop-item compact"
-            onClick={() => { onModel(row.value); setPreview(undefined); setShowModels(false); }}>
+            onClick={() => { onModel(row.value); setPreview(undefined); setQuery(''); setShowModels(false); }}>
             <span className="pop-item-text"><span className="pop-item-label">{row.label}</span><span className="pop-item-hint">{row.hint}</span></span>
             {row.value === checkedModel && <span className="pop-item-check"><IconCheck size={16} /></span>}
           </button>
         ))}
+        {normalizedQuery && filteredRows.length === 0 && <p className="pop-note">{t('common.noMatch')}</p>}
       </div>
     </>
   ) : (

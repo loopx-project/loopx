@@ -683,6 +683,10 @@ def _input_readiness_for_goal(
     workspace=None,
     configured_workspace: bool = False,
 ):
+    inputs = brief.get("inputs", [])
+    if inputs == []:
+        return []
+
     goal_workspace = Path(goal["repo"]).resolve()
     selected = goal_workspace
     if workspace is not None:
@@ -696,7 +700,7 @@ def _input_readiness_for_goal(
     # deep Windows junctions that cross the workspace boundary.
     workspace = windows_extended_path(selected).resolve()
     result = []
-    for item in brief.get("inputs", []):
+    for item in inputs:
         path = (workspace / item["ref"]).resolve()
         status, digest = "unavailable", None
         if not path.is_relative_to(workspace):

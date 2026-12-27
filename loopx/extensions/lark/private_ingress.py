@@ -20,6 +20,7 @@ from typing import Any, cast
 from ...capabilities.native_chat.file_discovery import FileChatDiscovery
 from ...file_lock import try_exclusive_file_lock
 from ...chat.store import _read_json
+from . import private_steward_triage as triage
 from .conversation_identity import identity_ref
 from .private_topic_lanes import expected_private_source
 from .goal_channel_transport import call, json_payload, lark_args
@@ -41,6 +42,33 @@ def private_source_text(message: Mapping[str, Any]) -> str | None:
     except (KeyError, TypeError, ValueError):
         return None
     return text if isinstance(text, str) else None
+
+
+def history_post_text(message: Mapping[str, Any]) -> str | None:
+    """Recognize only complete text posts, without downloading or stripping resources."""
+    body = message.get("body")
+    raw = body.get("content") if isinstance(body, Mapping) else None
+    if not isinstance(raw, str) or message.get("mentions"):
+        return None
+    try:
+        post = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(post, dict) or post.get("title") or post.keys() - {"title", "content", "content_v2"}:
+        return None
+    rows = post.get("content")
+    if not isinstance(rows, list) or post.get("content_v2", rows) != rows:
+        return None
+    lines = []
+    for row in rows:
+        if not isinstance(row, list) or any(
+            not isinstance(node, dict) or node.get("tag") != "text" or not isinstance(node.get("text"), str)
+            or node.keys() - {"tag", "text", "style"} or not isinstance(node.get("style", []), list)
+            or not all(isinstance(style, str) for style in node.get("style", [])) for node in row
+        ):
+            return None
+        lines.append("".join(node["text"] for node in row))
+    return "\n".join(lines).strip() or None
 
 
 def _private_source_input(message: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -505,6 +533,31 @@ class PrivateIngressObserver:
                     write_private_json_atomic(path, state)
         return reconnect
 
+    def _answered_retry(self, original: Mapping[str, Any], text: str, carriers: list[dict[str, Any]]) -> bool:
+        """Only a later verified answer in this exact thread covers a missed copy."""
+        from .private_delivery_discovery import pending_terminal
+
+        if not original.get("thread_id") or not original.get("root_id"):
+            return False
+        kind = original.get("msg_type", original.get("message_type"))
+        for row in carriers:
+            if (row.get("capture_origin") != "provider_history" or row.get("status") != "delivered"
+                    or row.get("context_recovery", {}).get("history_review") is not True):
+                continue
+            retry = row["event"]
+            if (retry.get("message_type") != kind or retry.get("content") != text
+                    or retry.get("sender_id") != original["sender"]["id"]
+                    or retry.get("message_id") == original["message_id"]
+                    or any(retry.get(k) != original.get(k) for k in ("chat_id", "thread_id", "root_id", "parent_id"))
+                    or not str(retry.get("create_time", "")).isdigit()
+                    or int(retry["create_time"]) <= int(original["create_time"])
+                    or pending_terminal(row).get("verified") is not True):
+                continue
+            turn = self.transport.core.controller.store.load_turn(row["session_id"], row["turn_id"])
+            if turn and turn.get("status") == "completed":
+                return True
+        return False
+
     def answer_candidates(self, *, cancelled: Callable[[], bool] = lambda: False) -> Iterator[tuple[str, dict[str, Any]]]:
         """Yield bounded verified source observations; never admit or execute them."""
         transport = self.transport
@@ -526,7 +579,10 @@ class PrivateIngressObserver:
                     and row.get("profile") == binding["transport_ref"] and row["event"].get("chat_type") == "p2p"]
                 if not carriers:
                     continue
+                # Retired read-only cards retain a captured journal without a
+                # Core request. Use the same pending check as live delivery.
                 if any(row.get("status") != "delivered" and row.get("capture_origin") != "provider_history"
+                       and (not isinstance(row.get("triage", {}), dict) or triage.pending(row))
                        and not (transport.core.root / f"{row['request_ref']}.json").exists() for row in carriers):
                     continue  # Original live captures, including Stop/New, go first.
                 carrier = carriers[-1]
@@ -576,48 +632,61 @@ class PrivateIngressObserver:
                     continue  # An unread gap could itself be a later source control.
                 from .private_conversations import CHAT_CONTROL_COMMANDS
                 controls = []
+                posts = set()
                 for item in items:
                     sender = item.get("sender")
                     if (not isinstance(sender, Mapping) or sender.get("id") != event["sender_id"]
                             or sender.get("sender_type") != "user" or item.get("chat_id") != event["chat_id"]
                             or not str(item.get("create_time", "")).isdigit()):
                         raise ValueError("historical source inventory changed")
-                    if item.get("msg_type", item.get("message_type")) == "text":
+                    kind = item.get("msg_type", item.get("message_type"))
+                    if kind == "post":
+                        text = history_post_text(item)
+                        if not text:
+                            continue
+                        if not text.startswith("/"):
+                            posts.add(item["message_id"])
+                    elif kind == "text":
                         body = item.get("body")
                         text = json.loads(body["content"])["text"] if isinstance(body, Mapping) else None
                         if not isinstance(text, str):
                             raise ValueError("historical source body is unavailable")
-                        command = CHAT_CONTROL_COMMANDS.get(text.strip())
-                        if command in {"stop", "new"}:
-                            controls.append(int(item["create_time"]))
+                    else:
+                        continue
+                    if CHAT_CONTROL_COMMANDS.get(text.strip()) in {"stop", "new"}:
+                        controls.append(int(item["create_time"]))
                 eligible = [row for row in sources if isinstance(row, dict)
                     and (row["message_id"] in legacy or not state["gaps"][row["message_id"]]["reply_observed"])
                     and row.get("deleted") is not True
                     and row.get("chat_id") == event["chat_id"] and isinstance(row.get("sender"), Mapping)
                     and row["sender"].get("id") == event["sender_id"]
                     and row.get("sender", {}).get("sender_type") == "user"
-                    and row.get("msg_type", row.get("message_type")) == "text"
+                    and (row.get("msg_type", row.get("message_type")) == "text"
+                         or row["message_id"] in posts and row.get("msg_type", row.get("message_type")) == "post")
                     and isinstance(row.get("content"), str) and row["content"].strip()
                     and not row["content"].strip().startswith("/")
                     and str(originals.get(row["message_id"], {}).get("create_time", "")).isdigit()
-                    and int(originals[row["message_id"]]["create_time"]) > max(controls, default=0)]
+                    and int(originals[row["message_id"]]["create_time"]) > max(controls, default=0)
+                    and (row["message_id"] in legacy or not self._answered_retry(
+                        originals[row["message_id"]], row["content"], carriers))]
                 if not eligible or cancelled():
                     continue
                 original = max(eligible, key=lambda row: int(originals[row["message_id"]]["create_time"]))
                 canonical = originals[original["message_id"]]
+                kind = original.get("msg_type", original.get("message_type"))
                 if (not canonical or canonical.get("chat_id") != event["chat_id"]
                         or not isinstance(canonical.get("sender"), Mapping)
                         or canonical["sender"].get("id") != event["sender_id"]
                         or canonical.get("sender", {}).get("sender_type") != "user"
                         or canonical.get("deleted") is True
-                        or canonical.get("msg_type", canonical.get("message_type")) != "text"):
+                        or canonical.get("msg_type", canonical.get("message_type")) != kind):
                     continue
                 # This normalized source explicitly identifies provider history;
                 # it never claims to be a received WS event.
                 history = {"schema_version": "lark_event_inbox_event_v0",
                     "event_id": "history_" + identity_ref(binding["provider_ref"], original["message_id"]),
                     "message_id": original["message_id"], "chat_id": event["chat_id"], "chat_type": "p2p",
-                    "sender_id": event["sender_id"], "sender_type": "user", "message_type": "text",
+                    "sender_id": event["sender_id"], "sender_type": "user", "message_type": kind,
                     "content": original["content"], "create_time": canonical["create_time"],
                     **{key: canonical.get(key) for key in ("root_id", "parent_id", "thread_id")}}
                 yield binding["transport_ref"], history

@@ -4,17 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from .acceptance_readback import configured_checks
+from .acceptance_readback import attached_acceptance_contract
 
 from ..todos.user_gate import open_user_gate_todo_items
 from ..todos.contract import normalize_todo_decision_scope
 from ..runtime.public_safety import public_safe_compact_text, validate_public_safe_value
 from .goal_vision_read_model import acceptance_gaps_from_agent_vision
 from .goal_frontier.semantic_history import latest_agent_vision_from_status_payload
-from .goal_frontier.outcome_continuity import (
-    acceptance_gaps_from_outcome_checkpoint,
-    latest_outcome_vision_checkpoint_from_status_payload,
-)
+from .goal_frontier.replan_rules import project_goal_outcomes
 
 GOAL_ACCEPTANCE_OBSERVATION_SCHEMA_VERSION = "goal_acceptance_observation_projection_v0"
 OBSERVATION_LIMIT = 12
@@ -64,101 +61,35 @@ def _text(value: Any) -> str | None:
     return public_safe_compact_text(value, limit=420)
 
 
-def _resolve_attached_contract(item: dict[str, Any], asset: dict[str, Any]) -> dict[str, Any] | None:
-    keys = {"outcome_requirements", "goal_objective", "acceptance_tree"}
-    for candidate in (
-        item.get("goal_acceptance_contract"), asset.get("goal_acceptance_contract"),
-        _dict(item.get("agent_todos")).get("goal_acceptance_contract"),
-        _dict(asset.get("agent_todos")).get("goal_acceptance_contract"),
-    ):
-        if isinstance(candidate, dict) and (configured_checks(candidate) is not None or any(candidate.get(k) for k in keys)):
-            return candidate
-    return None
-
-
 _INFEASIBLE_BUDGET_STATUSES = frozenset(
     {"deadline_infeasible", "token_infeasible", "eval_slot_infeasible"}
 )
-_VIABLE_ROUTE_DISPOSITIONS = frozenset(
-    {"probe_then_decide", "viable_direct_continuation", "upside_tail_only"}
-)
 
 
-def _resolve_metric_budget_action(
-    budget_feasibility: dict[str, Any], fallback_action: str | None = None
-) -> str:
-    rec = _text(budget_feasibility.get("recommended_action"))
-    if rec in {
+def _stalled_selection(guidance: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """Bind the tree's decision to its evidence without ranking or inferring a budget."""
+    rows = _rows(guidance.get("stalled_metrics"))
+    action = guidance.get("recommended_action")
+    if "selected_metric_id" in guidance:
+        selected = guidance["selected_metric_id"]
+        if not isinstance(selected, str) or not selected.strip():
+            return None
+        rows = [row for row in rows if row.get("id") == selected]
+    elif len(rows) > 1:
+        # Older projections omit the ID. Only an unambiguous row can supply evidence.
+        rows = [row for row in rows if _dict(row.get("budget_feasibility")).get("recommended_action") == action]
+    elif rows:
+        # A legacy singleton can carry a stale top-level branch instruction.
+        action = _dict(rows[0].get("budget_feasibility")).get("recommended_action")
+    if len(rows) != 1 or _dict(rows[0].get("budget_feasibility")).get("recommended_action") != action:
+        return None
+    if action not in (
+        "retain_verified_checkpoint_budget_exhausted",
+        "probe_counterfactual_mechanism_before_switching",
         "branch_counterfactual_architecture_from_best_checkpoint",
-        "probe_counterfactual_mechanism_before_switching",
-        "retain_verified_checkpoint_budget_exhausted",
-    }:
-        return rec
-    status = _text(budget_feasibility.get("status"))
-    sw_disp = _text(budget_feasibility.get("switch_mechanism_disposition"))
-    probe_disp = _text(budget_feasibility.get("bounded_probe_disposition"))
-    if sw_disp == "probe_then_decide":
-        return "probe_counterfactual_mechanism_before_switching"
-    if sw_disp in {"reject_infeasible", "dominated_by_baseline"} or (
-        status in _INFEASIBLE_BUDGET_STATUSES
     ):
-        if (
-            probe_disp in _VIABLE_ROUTE_DISPOSITIONS
-            or budget_feasibility.get("reversible_probe_feasible") is True
-        ):
-            return "probe_counterfactual_mechanism_before_switching"
-        return "retain_verified_checkpoint_budget_exhausted"
-    if fallback_action in {
-        "probe_counterfactual_mechanism_before_switching",
-        "retain_verified_checkpoint_budget_exhausted",
-    }:
-        return fallback_action
-    return "branch_counterfactual_architecture_from_best_checkpoint"
-
-
-def _select_stalled_metric_and_action(
-    guidance: dict[str, Any], stalled_rows: list[dict[str, Any]]
-) -> tuple[dict[str, Any], str]:
-    top_rec = _text(guidance.get("recommended_action"))
-    if not stalled_rows:
-        return {}, _resolve_metric_budget_action({}, top_rec)
-    action_rank = {
-        "branch_counterfactual_architecture_from_best_checkpoint": 0,
-        "probe_counterfactual_mechanism_before_switching": 1,
-        "retain_verified_checkpoint_budget_exhausted": 2,
-    }
-    status_rank = {
-        "feasible": 0,
-        "feasible_with_unknown_bounds": 1,
-        "unknown_budget_bounds": 2,
-    }
-    scored: list[tuple[tuple[int, int, int, str], dict[str, Any], str]] = []
-    for idx, row in enumerate(stalled_rows):
-        bf = _dict(row.get("budget_feasibility"))
-        act = _resolve_metric_budget_action(
-            bf, top_rec if len(stalled_rows) == 1 else None
-        )
-        st = _text(bf.get("status")) or ""
-        pst = _text(bf.get("bounded_probe_status")) or ""
-        feas_r = status_rank.get(
-            st,
-            3 if pst == "feasible" else 4 if pst == "feasible_with_unknown_bounds" else 5,
-        )
-        key = (
-            action_rank.get(act, 2),
-            0 if row.get("primary") is True else 1,
-            feas_r,
-            _text(row.get("id")) or f"~{idx:04d}",
-        )
-        scored.append((key, row, act))
-    scored.sort(key=lambda item: item[0])
-    best_action = scored[0][2]
-    selected_id = _text(guidance.get("selected_metric_id"))
-    if selected_id:
-        for _key, row, act in scored:
-            if _text(row.get("id")) == selected_id and act == best_action:
-                return row, act
-    return scored[0][1], best_action
+        return None
+    return rows[0], action
 
 
 def _append_tree_guidance_observations(
@@ -187,8 +118,17 @@ def _append_tree_guidance_observations(
             "evidence_required": None,
         })
     elif g_kind == "stalled_l4_branching":
-        sm = _rows(guidance.get("stalled_metrics"))
-        selected_sm, l4_action = _select_stalled_metric_and_action(guidance, sm)
+        selection = _stalled_selection(guidance)
+        if selection is None:
+            gaps.append({
+                "kind": "acceptance_tree_l4_stall", "owner": None, "observed_at": None,
+                "source": "acceptance_tree", "reason_code": "stalled_metric_selection_unavailable",
+                "reason": "The budget action cannot be bound to one stalled metric.",
+                "resolution_hint": "Refresh with `loopx goal-acceptance inspect` before choosing a route.",
+                "evidence_required": None,
+            })
+            return
+        selected_sm, l4_action = selection
         best_ref = _text(selected_sm.get("best_candidate_ref")) or "best_checkpoint"
         plateau_reason = _text(selected_sm.get("plateau_reason"))
         dead_ends = [d for d in (_text(x) for x in _strings(selected_sm.get("dead_end_exclusions"))) if d]
@@ -317,6 +257,7 @@ def build_goal_acceptance_observation(
         )
     )
     gaps: list[dict[str, Any]] = []
+    lanes = []
     for agent in agents:
         # Unknown agent identity is kept unknown, never assigned to another lane.
         agent_runs = [
@@ -333,13 +274,16 @@ def build_goal_acceptance_observation(
             {"run_history": {"goals": [{**goal, "latest_runs": agent_runs}]}},
             goal_id=goal_id, agent_id=agent or None,
         )
+        lanes.append({"agent_id": agent or None, "agent_vision": vision})
+    projections = project_goal_outcomes(
+        goal_id=goal_id, lanes=lanes, status_payload={"run_history": {"goals": [goal]}},
+    )
+    for lane, continuity in zip(lanes, projections, strict=True):
+        vision = lane["agent_vision"]
         patch = _dict(_dict(vision).get("vision_patch"))
-        checkpoint = latest_outcome_vision_checkpoint_from_status_payload(
-            {"run_history": {"goals": [goal]}}, goal_id=goal_id, agent_id=agent or None,
-        )
         agent_gaps = acceptance_gaps_from_agent_vision(
             vision, goal_status=goal.get("status")
-        ) + acceptance_gaps_from_outcome_checkpoint(vision, checkpoint)
+        ) + continuity["outcome_gaps"]
         for gap in agent_gaps:
             gaps.append(
                 {
@@ -402,7 +346,7 @@ def build_goal_acceptance_observation(
             (bool(item.get("stale_latest_run_warning")), "current_run"),
         ) if cond
     ]
-    acceptance_contract = _resolve_attached_contract(item, asset)
+    acceptance_contract = attached_acceptance_contract(item, asset)
     _append_tree_guidance_observations(acceptance_contract, gaps, guards)
     return {
         "schema_version": GOAL_ACCEPTANCE_OBSERVATION_SCHEMA_VERSION,

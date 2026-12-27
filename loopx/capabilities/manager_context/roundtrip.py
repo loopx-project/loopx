@@ -35,6 +35,7 @@ from ...control_plane.collaboration.goal_instance_scope import (
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
 )
+from ...control_plane.collaboration.source_grant_observation import registered_context_recipients
 from ...control_plane.collaboration.source_policy_fence import source_policy_fence
 from ...control_plane.projects.registry_codec import (
     SOURCE_SESSION_PROFILE_ID,
@@ -533,7 +534,12 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         snapshot["report_message_id"] = report_message_id
         snapshot["active_turn"] = None
     elif turn is not None:
-        from ...chat.store import TERMINAL_TURN_STATES
+        from ...chat.ingress_common import (
+            QueuedTurnAttachmentRecoveryError,
+            validate_recoverable_attachments,
+        )
+        from ...chat.steward_uploads import UploadValidationError, normalize_turn_uploads
+        from ...chat.store import CHAT_MESSAGE_SCHEMA_VERSION, TERMINAL_TURN_STATES
 
         status = turn["status"]
         snapshot["selected_turn"] = {"turn_id": turn_id, "status": status, "terminal": status in TERMINAL_TURN_STATES}
@@ -541,9 +547,66 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         if include_turn_error and status in {"failed", "timed_out"} and isinstance(error, str) and error.strip():
             snapshot["selected_turn"]["error"] = error
         snapshot["active_turn"] = None
-        snapshot["messages"] = [row for row in snapshot["messages"] if row.get("turn_id") == turn_id]
-    elif project_history_messages is not None:
-        snapshot["messages"] = project_history_messages(snapshot["messages"])
+        turn_messages = [row for row in snapshot["messages"] if row.get("turn_id") == turn_id]
+        raw_attachments = turn.get("attachments")
+        try:
+            validated_attachments = validate_recoverable_attachments(raw_attachments)
+            attachments_valid = True
+        except QueuedTurnAttachmentRecoveryError:
+            validated_attachments = None
+            attachments_valid = False
+        raw_uploads = turn.get("uploads")
+        try:
+            validated_uploads = normalize_turn_uploads(raw_uploads, session_id)
+        except UploadValidationError:
+            validated_uploads = None
+        pending_mutation = turn.get("_queue_mutation")
+        pending_result = effect_runtime_result(
+            "chat.history.pending_queued_user",
+            {
+                "turn_id": turn_id,
+                "status": status,
+                "has_acceptance": "_acceptance" in turn,
+                "queue_mutation_action": (
+                    pending_mutation.get("action") if isinstance(pending_mutation, dict) else None
+                ),
+                "has_user_row": any(
+                    row.get("role") == "user" and row.get("turn_id") == turn_id
+                    for row in turn_messages
+                ),
+                "origin": turn.get("origin"),
+                "attachments_valid": attachments_valid,
+                "attachments_valid_nonempty": bool(validated_attachments),
+                "uploads_valid_nonempty": bool(validated_uploads),
+                "input_revision": turn.get("input_revision"),
+            },
+        )
+        if isinstance(pending_result, dict) and pending_result.get("emit") is True:
+            pending_user: dict[str, object] = {
+                "schema_version": CHAT_MESSAGE_SCHEMA_VERSION,
+                "message_id": str(pending_result["message_id"]),
+                "turn_id": turn_id,
+                "role": "user",
+                "text": str(turn.get("message") or ""),
+                "created_at": turn.get("created_at"),
+            }
+            if pending_result.get("include_origin") is True:
+                pending_user["origin"] = turn["origin"]
+            if pending_result.get("include_attachments") is True:
+                pending_user["attachments"] = validated_attachments
+            if pending_result.get("include_uploads") is True:
+                pending_user["uploads"] = validated_uploads
+            raw_revision = pending_result.get("queue_input_revision")
+            if type(raw_revision) is int:
+                pending_user["queue_input_revision"] = raw_revision
+            turn_messages.insert(0, pending_user)
+        snapshot["messages"] = turn_messages
+    else:
+        from .chat_history import order_legacy_queued_messages
+
+        snapshot["messages"] = order_legacy_queued_messages(snapshot["messages"])
+        if project_history_messages is not None:
+            snapshot["messages"] = project_history_messages(snapshot["messages"])
     if resume_from is not None and not 0 <= len(snapshot["messages"]) - resume_from <= 200:
         return None  # Bound the complete visible stream, including provider-only notices.
     from .chat_history import page_chat_messages
@@ -750,6 +813,12 @@ def _return_source(host, path, frozen_route, original_grant=None, *, original_tu
             route = _route(root, row, scope=scope)
             if route != frozen_route:
                 raise ValueError("context return route changed during admission")
+            # Legacy routes may require an exhaustive archive search. A missing
+            # recipient already precludes delivery under the current Goal fence.
+            # Presence alone never authorizes a send.
+            target = scope.target(reply["agent_id"])
+            if not exact and target not in registered_context_recipients({"goals": [scope.goal]})["available"]:
+                raise ReturnResolutionBlocked("return_authorization_unavailable", "return recipient unavailable")
             session = store.load_session(route["session_id"])
             turn = original_return_turn(store, route, turn_id=original_turn_id) if session else None
             grant = original_grant
@@ -757,7 +826,6 @@ def _return_source(host, path, frozen_route, original_grant=None, *, original_tu
                 grant = (target_authority(root, session=session, turn=turn,
                     target={key: row[key] for key in ("goal_id", "agent_id")})
                     if exact else authority(root, registry, session, turn))
-            target = scope.target(reply["agent_id"])
             facts = {
                 "entry": row,
                 "entry_path": str(_root(root) / "entries" / _hash(target) / (reply["request_id"] + ".json")),

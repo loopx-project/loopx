@@ -537,6 +537,7 @@ def _planning_projections(
     *,
     include_detail: bool,
     turn_instance_id: str | None,
+    automatic_todo_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     selection_available = route.normal_delivery_allowed or bool(
         route.workspace_repair_allowed
@@ -553,6 +554,7 @@ def _planning_projections(
     )
     return build_quota_planning_packet(
         projection_enabled=projection_enabled,
+        automatic_todo_ids=automatic_todo_ids,
         advancement_choice=(
             (prepared.agent_todo_summary or {}).get("advancement_choice")
             if projection_enabled and route.effective_action == EffectiveAction.NORMAL_RUN

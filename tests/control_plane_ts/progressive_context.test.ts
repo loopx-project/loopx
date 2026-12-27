@@ -719,7 +719,7 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
         content: {
           status: "loaded", ok: true, read_complete: true, decision_read_from_provider: true,
           legacy_fallback_used: false, provider_revision: "rev-1",
-          goal_acceptance_contract: {outcome_requirements: {
+          goal_acceptance_contract: {goal_objective: {objective: "Keep the revised goal", revision: 3}, outcome_requirements: {
             schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 3,
             outcomes: [
               makeOutcome("first", "Retain complete requirement A. ".repeat(260)),
@@ -768,6 +768,7 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
       else parent[key] = structuredClone(edit.from ? get(request, edit.from) : edit.value);
     }
     return applied.initial_read_plan as {
+      opening: {selections: {pointer: string}[]};
       plan: {selections: {pointer: string}[]};
       deferred_suggested_outcomes?: string[];
       opening_context_instruction?: string;
@@ -775,6 +776,9 @@ test("bounded ready opening discloses omitted suggested outcome parents before d
   };
   const initialPlan = readInitialPlan(12000, "cap-1");
   const pointers = initialPlan.plan.selections.map(row => row.pointer);
+  const opening = initialPlan.opening.selections.map(row => row.pointer);
+  assert.ok(opening.some(path => path.endsWith("/goal_objective") || path.endsWith("/goal_objective/objective")));
+  assert.ok(!opening.some(path => path.includes("/outcome_requirements")));
   assert.ok(!pointers.includes(prefix + "/0") && !pointers.includes(prefix + "/1"));
   assert.ok(pointers.includes(prefix + "/0/id") && pointers.includes(prefix + "/0/objective") && pointers.includes(prefix + "/0/revision"));
   assert.ok(pointers.includes(prefix + "/1/id") && pointers.includes(prefix + "/1/objective") && pointers.includes(prefix + "/1/revision"));
@@ -912,9 +916,12 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
           reason: "Adopt goal objective. " + FULL_OUTCOME_READ_GUIDANCE,
           content: {
             status: "loaded", ok: true, read_complete: true,
-            outcome_context: {coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
+            provider_revision: "current", decision_read_from_provider: true, legacy_fallback_used: false,
+            outcome_context: {schema_version: "outcome_context_navigation_v1", goal_id: "goal-unscoped",
+              agent_id: "a1", todo_id: "todo-cur", outcome_revision: 1, provider_revision: "current",
+              coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
             goal_acceptance_contract: {outcome_requirements: {
-              schema_version: "loopx_goal_outcomes_v0", outcomes: structuredClone(outcomes),
+              schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 1, outcomes: structuredClone(outcomes),
             }},
           },
         }]},
@@ -941,6 +948,11 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
   assert.ok(!wcDeferredPaths.includes("2/requirements"), "suggested outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("8/requirements"), "unlinked work can still carry current constraints");
   assert.ok(wcDeferredPaths.includes("8/sources"), "unlinked evidence remains selectable");
+  const stale = structuredClone(payload);
+  stale.interaction_contract.agent_channel.work_context.sources[0].content.provider_revision = "newer";
+  const stalePlan = progressiveContextPlan({payload: stale, surface: "quota_packet"}) as typeof plan;
+  assert.ok(!stalePlan.deferred.some(item => item.path[0] === "interaction_contract" && item.path.at(-1) === "requirements"),
+    "a stale relationship cannot hide required criteria in the captured source");
   const phDeferredPaths = plan.deferred
     .filter(item => item.path[0] === "planning_horizon")
     .map(item => item.path.slice(-2).join("/"));

@@ -92,10 +92,6 @@ def default_registry_path() -> Path:
     return runtime_root / "connector-registry.json"
 
 
-def _catalog_index() -> dict[str, dict[str, Any]]:
-    return {c["id"]: dict(c) for c in BUILTIN_CONNECTOR_CATALOG}
-
-
 def _fresh_usage(connector: Mapping[str, Any]) -> dict[str, Any]:
     tier = str(connector.get("value_tier") or "P2")
     return {"count": 0, "ok": 0, "fail": 0, "total_ms": 0, "last_used_at": None,

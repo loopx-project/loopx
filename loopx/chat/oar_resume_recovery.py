@@ -64,6 +64,8 @@ def _events_prove_pre_delivery(path: Path, *, required: bool) -> bool:
             # Accept the normalized top-level phase used by readback fixtures,
             # but real durable events carry it inside ``payload``.
             phase = payload.get("phase", event.get("phase"))
+            if payload == {"phase": "native_loopx_preparation"}:
+                continue
             if phase not in _CORE_PRE_DELIVERY_PHASES:
                 return False
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -108,7 +110,8 @@ def _turn_has_prior_activity(turn: Mapping[str, Any], events_path: Path, *, curr
 
 def has_prior_upstream_activity(
     store: Any, session_id: str, *, excluded_turn_id: str | None = None,
-    handoff_at: datetime | None = None,
+    handoff_at: datetime | None = None, controller: Any = None,
+    session: Mapping[str, Any] | None = None,
 ) -> bool:
     """Return True for any prior delivery/output or unclassifiable evidence.
 
@@ -125,6 +128,7 @@ def has_prior_upstream_activity(
     # Only an identified Turn predating the last executor handoff can
     # account for output on a different native thread. A missing id never can.
     previous: set[str] = set()
+    refusals: dict[str, dict[str, Any]] = {}
 
     def has_output(message: Mapping[str, Any]) -> bool:
         if message.get("role") not in _UPSTREAM_OUTPUT_MESSAGE_ROLES:
@@ -145,6 +149,10 @@ def has_prior_upstream_activity(
                 return True
             if created < handoff_at:
                 previous.add(turn_id)
+                return False
+            if (turn.get("status") == "completed" and path.parent == turns_dir
+                    and controller is not None and session is not None):
+                refusals[f"managed.{turn_id}.completed"] = turn
                 return False
         return _turn_has_prior_activity(
             turn, path.with_suffix(".events.jsonl"), current=current,
@@ -168,6 +176,10 @@ def has_prior_upstream_activity(
     )
 
     for directory, manifest in _committed_archives(session_dir, token):
+        # A split or duplicate completion across an archive boundary is not
+        # covered by the live traces. Never prefer the live copy.
+        if refusals:
+            return True
         archived_ids = manifest.get("archived_turn_ids")
         if not isinstance(archived_ids, list):
             raise ValueError("archived Turn inventory is unavailable")
@@ -185,9 +197,34 @@ def has_prior_upstream_activity(
                 if has_output(message):
                     return True
 
-    if (session_dir / "messages.jsonl").is_symlink() or any(
-        has_output(message) for message in store.messages(token, strict=True)
-    ):
+    if (session_dir / "messages.jsonl").is_symlink():
+        return True
+    if refusals:
+        from ..capabilities.native_chat.managed_retry import unstarted_handoff_review
+
+        if session is None or not unstarted_handoff_review(controller, session, list(refusals.values())):
+            return True
+    seen: set[str] = set()
+    for message in store.messages(token, strict=True):
+        message_id = message.get("message_id")
+        if isinstance(message_id, str) and (refusal := refusals.get(message_id)) is not None:
+            from . import require_matching_message_replay
+            from .store import CHAT_MESSAGE_SCHEMA_VERSION
+
+            created = parse_timestamp(message.get("created_at"))
+            completed = parse_timestamp(refusal["completed_at"])
+            text = refusal["response"].get("message")
+            if (message_id in seen or message.get("schema_version") != CHAT_MESSAGE_SCHEMA_VERSION
+                    or message.get("session_id", token) != token or not created or not completed or created < completed
+                    or not isinstance(text, str) or not text):
+                return True
+            require_matching_message_replay(message, {
+                "message_id": message["message_id"], "role": "agent", "turn_id": refusal["turn_id"], "text": text,
+            })
+            seen.add(message_id)
+        elif has_output(message):
+            return True
+    if seen != refusals.keys():
         return True
     results = session_dir / "native-results"
     return results.is_symlink() or (results.exists() and any(

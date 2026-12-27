@@ -290,6 +290,8 @@ def test_oar_session_host_survives_wheel_install_and_offline_sdist_rebuild(check
         Path("loopx/hosts/oar_client.py"),
         Path("loopx/hosts/oar_deadline.py"),
         Path("loopx/hosts/oar_distribution.py"),
+        Path("loopx/hosts/oar_error_details.py"),
+        Path("loopx/hosts/oar_guarded_turn.py"),
         plane / "__init__.py",
         plane / "runtime/__init__.py",
         plane / "runtime/file_paths.py",

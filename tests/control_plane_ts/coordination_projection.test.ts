@@ -561,8 +561,10 @@ for (const native of [false, true]) {
       "material_change_scope", "material_change_scope_generations",
       ...fields.slice(fields.indexOf("material_change_generation") + 1),
     ];
-    const currentFields = [...scopedFields];
-    currentFields.splice(currentFields.indexOf("completed_at"), 0, "created_at");
+    const timestampFields = [...scopedFields];
+    timestampFields.splice(timestampFields.indexOf("completed_at"), 0, "created_at");
+    const currentFields = [...timestampFields];
+    currentFields.splice(currentFields.indexOf("claimed_by"), 0, "supervise_recommendation");
     assert.deepEqual(model.contract_fields, currentFields);
     const cleared = reduceCoordinationProjection(observed, head.goal_id, [{
       kind: "todo_upsert", todo: noteEdit,
@@ -578,6 +580,24 @@ for (const native of [false, true]) {
     ]);
     assert.deepEqual(validateCoordinationTodoReadModel(withCreationTime, head.goal_id).contract_fields, currentFields);
     assert.deepEqual(withCreationTime.todos, [timestamped]);
+
+    const previous = {...withCreationTime, todo_read_model: {
+      ...(withCreationTime.todo_read_model as JsonObject), contract_fields: timestampFields,
+    }};
+    const ordinary = reduceCoordinationProjection(previous, head.goal_id, [
+      {kind: "todo_upsert", todo: {...timestamped, note: "Still watching"}},
+    ]);
+    assert.deepEqual(validateCoordinationTodoReadModel(ordinary, head.goal_id).contract_fields, timestampFields);
+    const recommended = {...timestamped, supervise_recommendation: {
+      action: "complete", reversible: false, summary: "Review the evidence",
+    }};
+    assert.throws(() => validateCoordinationTodoReadModel({...previous, todos: [recommended],
+      todo_read_model: {...previous.todo_read_model, records_sha256: canonicalAuthoritySha256([recommended])}},
+      head.goal_id), /exceeds its historical field contract/);
+    const upgraded = reduceCoordinationProjection(previous, head.goal_id, [
+      {kind: "todo_upsert", todo: recommended},
+    ]);
+    assert.deepEqual(validateCoordinationTodoReadModel(upgraded, head.goal_id).contract_fields, currentFields);
   });
 }
 

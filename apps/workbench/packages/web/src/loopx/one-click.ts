@@ -48,8 +48,16 @@ const usable = (value: unknown): value is GoalDraftResult => {
 
 // Keep the proposal (and its upload cache) across continuation changes. The daemon
 // can reconcile an applied proposal or reject a change to an unconfirmed preview.
-export function needsLaunchReview(permission: GoalPermission, reviewed: { executorId: string } | undefined, selected?: GoalPermission) {
-  return permission === 'read_only' || Boolean(reviewed && (permission !== 'full_access' || selected !== permission));
+export function needsLaunchReview(
+  permission: GoalPermission,
+  reviewed: { executorId: string } | undefined,
+  selected?: GoalPermission,
+  confirmedDefault = false,
+) {
+  if (permission === 'read_only') return true;
+  if (!reviewed) return false;
+  if (permission !== 'full_access') return true;
+  return selected !== permission && !(selected === undefined && confirmedDefault);
 }
 
 function retryFor(attempt: OneClickAttempt | undefined,
@@ -90,8 +98,14 @@ export async function createLoopOneClick(input: {
   if (retry) {
     reviewed = { generatedBy: retry.generatedBy, launch: { ...retry.launch, continueGoal: input.continueGoal } };
   } else {
-    const draft = goalDraftInput(row, cwd, input.source.template);
-    let generated: GoalDraftResult = { ...draft.draft, generatedBy: 'rules' };
+    const draft = goalDraftInput(row, cwd, input.source.template, { agent: input.agent, model: input.model });
+    let generated: GoalDraftResult = {
+      title: draft.draft.title ?? row.title,
+      objective: draft.draft.objective,
+      completion: draft.draft.completion ?? '',
+      boundary: draft.draft.boundary ?? '',
+      generatedBy: 'rules',
+    };
     input.onPhase?.('drafting');
     try {
       const result = await input.api.goalDraft(draft, input.signal);

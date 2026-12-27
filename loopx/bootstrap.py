@@ -1,66 +1,129 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from importlib import import_module
 from uuid import uuid4
 from pathlib import Path
-
-from .capabilities.machine_configuration.goal_storage import new_goal_storage_target
-from .control_plane.coordination.new_goal_storage_transport import initialize_goal_storage_target
-from .control_plane.projects.identity import (
-    GoalCreationConflictError as GoalCreationConflictError,
-    slugify_goal_id as slugify_goal_id,
-    default_goal_id as default_goal_id,
-    derive_goal_display_name as derive_goal_display_name,
-)
-from .registry import find_registry_goal, resolve_state_file
-from .control_plane.coordination.local_authority import (
-    read_canonical_todos_if_promoted,
-    require_canonical_authority,
-)
-from .control_plane.coordination.legacy_writer_fence import require_legacy_state_replacement_allowed
-from .control_plane.coordination.legacy_writer_fence import require_registry_source_write_allowed
-from .control_plane.projects.registry_codec import (
-    load_project_registry,
-    project_registry_transaction,
-    require_runtime_compatible_project_registry,
-)
 from typing import Any
 
-from .control_plane.runtime.time import now_local_iso
-from .control_plane.runtime.document_io import atomic_write_state_text, fsync_state_directory
-from .control_plane.todos.active_state_editing import (
-    TODO_SECTION_HEADINGS,
-    insertion_anchor,
-    section_bounds,
-)
-from .control_plane.todos.handoff_mode import (
-    HANDOFF_MODE_LEGACY,
-    goal_handoff_mode,
-)
-from .execution_profile import (
-    build_execution_profile,
-    compact_execution_profile,
-    execution_profile_summary,
-)
-from .file_lock import exclusive_cross_runtime_file_lock
-from .global_registry import sync_project_registry_to_global
-from .install_contract import (
-    archive_fallback_install_command,
-    install_repair_command,
-)
-from .orchestration import (
-    DEFAULT_ORCHESTRATION_MODE,
-    MULTI_SUBAGENT_ORCHESTRATION_MODE,
-)
-from .paths import (
-    registered_goal_state_file,
-    rel_or_abs,
-    require_single_goal_state_route,
-    resolve_runtime_root,
-    validate_goal_id_path_segment,
-)
-from .control_plane.goals.active_state_metadata import markdown_blockquote, markdown_frontmatter_string
-from .registry_writability import probe_registry_write_path
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "new_goal_storage_target": (
+        ".capabilities.machine_configuration.goal_storage",
+        "new_goal_storage_target",
+    ),
+    "initialize_goal_storage_target": (
+        ".control_plane.coordination.new_goal_storage_transport",
+        "initialize_goal_storage_target",
+    ),
+    "GoalCreationConflictError": (
+        ".control_plane.projects.identity",
+        "GoalCreationConflictError",
+    ),
+    "slugify_goal_id": (".control_plane.projects.identity", "slugify_goal_id"),
+    "default_goal_id": (".control_plane.projects.identity", "default_goal_id"),
+    "derive_goal_display_name": (
+        ".control_plane.projects.identity",
+        "derive_goal_display_name",
+    ),
+    "find_registry_goal": (".registry", "find_registry_goal"),
+    "resolve_state_file": (".registry", "resolve_state_file"),
+    "read_canonical_todos_if_promoted": (
+        ".control_plane.coordination.local_authority",
+        "read_canonical_todos_if_promoted",
+    ),
+    "require_canonical_authority": (
+        ".control_plane.coordination.local_authority",
+        "require_canonical_authority",
+    ),
+    "require_legacy_state_replacement_allowed": (
+        ".control_plane.coordination.legacy_writer_fence",
+        "require_legacy_state_replacement_allowed",
+    ),
+    "require_registry_source_write_allowed": (
+        ".control_plane.coordination.legacy_writer_fence",
+        "require_registry_source_write_allowed",
+    ),
+    "load_project_registry": (
+        ".control_plane.projects.registry_codec",
+        "load_project_registry",
+    ),
+    "project_registry_transaction": (
+        ".control_plane.projects.registry_codec",
+        "project_registry_transaction",
+    ),
+    "require_runtime_compatible_project_registry": (
+        ".control_plane.projects.registry_codec",
+        "require_runtime_compatible_project_registry",
+    ),
+    "now_local_iso": (".control_plane.runtime.time", "now_local_iso"),
+    "atomic_write_state_text": (
+        ".control_plane.runtime.document_io",
+        "atomic_write_state_text",
+    ),
+    "fsync_state_directory": (
+        ".control_plane.runtime.document_io",
+        "fsync_state_directory",
+    ),
+    "TODO_SECTION_HEADINGS": (
+        ".control_plane.todos.active_state_editing",
+        "TODO_SECTION_HEADINGS",
+    ),
+    "insertion_anchor": (
+        ".control_plane.todos.active_state_editing",
+        "insertion_anchor",
+    ),
+    "section_bounds": (".control_plane.todos.active_state_editing", "section_bounds"),
+    "HANDOFF_MODE_LEGACY": (".control_plane.todos.handoff_mode", "HANDOFF_MODE_LEGACY"),
+    "goal_handoff_mode": (".control_plane.todos.handoff_mode", "goal_handoff_mode"),
+    "build_execution_profile": (".execution_profile", "build_execution_profile"),
+    "compact_execution_profile": (".execution_profile", "compact_execution_profile"),
+    "execution_profile_summary": (".execution_profile", "execution_profile_summary"),
+    "exclusive_cross_runtime_file_lock": (
+        ".file_lock",
+        "exclusive_cross_runtime_file_lock",
+    ),
+    "sync_project_registry_to_global": (
+        ".global_registry",
+        "sync_project_registry_to_global",
+    ),
+    "archive_fallback_install_command": (
+        ".install_contract",
+        "archive_fallback_install_command",
+    ),
+    "install_repair_command": (".install_contract", "install_repair_command"),
+    "DEFAULT_ORCHESTRATION_MODE": (".orchestration", "DEFAULT_ORCHESTRATION_MODE"),
+    "MULTI_SUBAGENT_ORCHESTRATION_MODE": (
+        ".orchestration",
+        "MULTI_SUBAGENT_ORCHESTRATION_MODE",
+    ),
+    "registered_goal_state_file": (".paths", "registered_goal_state_file"),
+    "rel_or_abs": (".paths", "rel_or_abs"),
+    "require_single_goal_state_route": (".paths", "require_single_goal_state_route"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "validate_goal_id_path_segment": (".paths", "validate_goal_id_path_segment"),
+    "markdown_blockquote": (
+        ".control_plane.goals.active_state_metadata",
+        "markdown_blockquote",
+    ),
+    "markdown_frontmatter_string": (
+        ".control_plane.goals.active_state_metadata",
+        "markdown_frontmatter_string",
+    ),
+    "probe_registry_write_path": (".registry_writability", "probe_registry_write_path"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DEFAULT_OBJECTIVE = "Improve this project through bounded, verified goal segments."
@@ -69,14 +132,14 @@ DEFAULT_NEXT_ACTION = "Initial routing is owned by the connected domain adapter.
 
 
 def now_iso() -> str:
-    return now_local_iso()
+    return _resolve("now_local_iso")()
 
 
 def read_json_if_exists(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    payload = load_project_registry(path)
-    require_runtime_compatible_project_registry(
+    payload = _resolve("load_project_registry")(path)
+    _resolve("require_runtime_compatible_project_registry")(
         payload,
         operation="bootstrap",
     )
@@ -101,7 +164,7 @@ def resolve_project_path(project: Path, path: Path | None) -> Path | None:
 def render_authority_sources(project: Path, goal_doc: Path | None) -> str:
     if not goal_doc:
         return "- No explicit goal document was provided during bootstrap."
-    return f"- Primary goal document: `{rel_or_abs(goal_doc, project)}`"
+    return f"- Primary goal document: `{_resolve('rel_or_abs')(goal_doc, project)}`"
 
 
 def repair_missing_todo_source_sections(state_text: str) -> tuple[str, list[str]]:
@@ -109,11 +172,14 @@ def repair_missing_todo_source_sections(state_text: str) -> tuple[str, list[str]
 
     lines = state_text.splitlines()
     added_roles: list[str] = []
+    section_bounds = _resolve("section_bounds")
+    insertion_anchor = _resolve("insertion_anchor")
+    todo_section_headings = _resolve("TODO_SECTION_HEADINGS")
     for role in ("user", "agent"):
         if section_bounds(lines, role) is not None:
             continue
         anchor = insertion_anchor(lines, role)
-        section = [f"## {TODO_SECTION_HEADINGS[role]}", ""]
+        section = [f"## {todo_section_headings[role]}", ""]
         if anchor > 0 and lines[anchor - 1].strip():
             section.insert(0, "")
         lines[anchor:anchor] = section
@@ -133,16 +199,17 @@ def render_state_markdown(
     updated_at: str,
     goal_doc: Path | None,
     execution_profile: dict[str, Any] | None,
-    handoff_mode: str = HANDOFF_MODE_LEGACY,
+    handoff_mode: str = "legacy",
 ) -> str:
-    safe_objective = markdown_frontmatter_string(objective)
-    profile_summary = execution_profile_summary(execution_profile)
+    safe_objective = _resolve("markdown_frontmatter_string")(objective)
+    profile_summary = _resolve("execution_profile_summary")(execution_profile)
     next_action = DEFAULT_NEXT_ACTION
     # ``handoff_mode`` travels in the state front matter (RFC shared-goal
     # authority, Appendix B). Legacy is the absent default and is never
     # materialized, so an untouched goal keeps its byte-for-byte shape.
+    handoff_mode_legacy = _resolve("HANDOFF_MODE_LEGACY")
     handoff_mode_line = (
-        f"handoff_mode: {handoff_mode}\n" if handoff_mode != HANDOFF_MODE_LEGACY else ""
+        f"handoff_mode: {handoff_mode}\n" if handoff_mode != handoff_mode_legacy else ""
     )
     state_text = f"""---
 status: active
@@ -156,7 +223,7 @@ adapter_id: {goal_id}
 
 ## Objective
 
-{markdown_blockquote(objective)}
+{_resolve("markdown_blockquote")(objective)}
 
 ## Authority Sources
 
@@ -202,7 +269,7 @@ adapter_id: {goal_id}
 
 
 def relative_state_file(project: Path, state_file: Path) -> str:
-    return rel_or_abs(state_file, project)
+    return _resolve("rel_or_abs")(state_file, project)
 
 
 def initialize_first_goal_storage(
@@ -212,7 +279,7 @@ def initialize_first_goal_storage(
     """Prepare the registered initial source only when the authority owner needs it."""
     project = Path(goal["repo"])
     goal_id = str(goal["id"])
-    state_file = resolve_state_file(project, goal.get("state_file"))
+    state_file = _resolve("resolve_state_file")(project, goal.get("state_file"))
     if state_file is None or not state_file.resolve().is_relative_to(project):
         raise ValueError("The first goal requires a state file inside its project")
 
@@ -220,32 +287,42 @@ def initialize_first_goal_storage(
         from .control_plane.goals.activation import goal_is_stopped
 
         with (
-            project_registry_transaction(registry_path, operation="bootstrap_registry") as transaction,
-            exclusive_cross_runtime_file_lock(state_file, operation="bootstrap_state"),
+            _resolve("project_registry_transaction")(
+                registry_path, operation="bootstrap_registry"
+            ) as transaction,
+            _resolve("exclusive_cross_runtime_file_lock")(
+                state_file, operation="bootstrap_state"
+            ),
         ):
             registry = transaction.payload_copy()
-            if find_registry_goal(registry, goal_id) != goal or resolve_runtime_root(
+            if _resolve("find_registry_goal")(registry, goal_id) != goal or _resolve(
+                "resolve_runtime_root"
+            )(
                 registry, None, registry_path=registry_path,
             ).resolve() != runtime_root:
-                raise GoalCreationConflictError("The first goal registration changed; retry the original start request")
+                raise _resolve("GoalCreationConflictError")(
+                    "The first goal registration changed; retry the original start request"
+                )
             if state_file.exists():
                 return
             if goal_is_stopped(goal):
                 raise ValueError("The goal is stopped. Resume it before retrying the original start request.")
-            require_single_goal_state_route(project, goal_id, state_file)
-            require_legacy_state_replacement_allowed(runtime_root=runtime_root, goal_id=goal_id, goal=goal)
-            require_registry_source_write_allowed(
+            _resolve("require_single_goal_state_route")(project, goal_id, state_file)
+            _resolve("require_legacy_state_replacement_allowed")(
+                runtime_root=runtime_root, goal_id=goal_id, goal=goal
+            )
+            _resolve("require_registry_source_write_allowed")(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, state_file=state_file,
             )
-            fsync_state_directory(registry_path)
-            atomic_write_state_text(state_file, render_state_markdown(
+            _resolve("fsync_state_directory")(registry_path)
+            _resolve("atomic_write_state_text")(state_file, render_state_markdown(
                 project=project, goal_id=goal_id, adapter_kind=goal["adapter"]["kind"],
                 objective=objective, updated_at=now_iso(), goal_doc=goal_doc,
                 execution_profile=goal.get("execution_profile"),
                 handoff_mode=goal["coordination"]["storage_target"]["handoff_mode"],
             ), create_only=True)
 
-    result = initialize_goal_storage_target(
+    result = _resolve("initialize_goal_storage_target")(
         runtime_root, goal, registry_path=registry_path, prepare_source=prepare_source,
     )
     if result is None or result.get("authority_initialized") is not True:
@@ -277,7 +354,7 @@ def build_goal_entry(
         authority_sources.append(
             {
                 "kind": "goal_doc",
-                "path": rel_or_abs(goal_doc, project),
+                "path": _resolve("rel_or_abs")(goal_doc, project),
                 "role": "primary_goal_document",
             }
         )
@@ -298,16 +375,16 @@ def build_goal_entry(
         "adapter": adapter,
         "spawn_policy": {
             "mode": (
-                MULTI_SUBAGENT_ORCHESTRATION_MODE
+                _resolve("MULTI_SUBAGENT_ORCHESTRATION_MODE")
                 if spawn_allowed and max(0, max_children) > 0
-                else DEFAULT_ORCHESTRATION_MODE
+                else _resolve("DEFAULT_ORCHESTRATION_MODE")
             ),
             "allowed": spawn_allowed,
             "max_children": max(0, max_children),
             "allowed_domains": allowed_domains,
         },
         "coordination": {"write_scope": write_scope},
-        "execution_profile": compact_execution_profile(execution_profile),
+        "execution_profile": _resolve("compact_execution_profile")(execution_profile),
         "next_probe": next_probe
         or f"loopx --registry .loopx/registry.json check --scan-root {project}",
         "guards": [
@@ -379,7 +456,18 @@ def bootstrap_project(
     initial_agent_id: str | None = None,
 ) -> dict[str, Any]:
     project = project.expanduser().resolve()
-    goal_id = validate_goal_id_path_segment(goal_id or default_goal_id(project))
+    find_registry_goal = _resolve("find_registry_goal")
+    resolve_runtime_root = _resolve("resolve_runtime_root")
+    GoalCreationConflictError = _resolve("GoalCreationConflictError")
+    HANDOFF_MODE_LEGACY = _resolve("HANDOFF_MODE_LEGACY")
+    goal_handoff_mode = _resolve("goal_handoff_mode")
+    initialize_goal_storage_target = _resolve("initialize_goal_storage_target")
+    require_legacy_state_replacement_allowed = _resolve(
+        "require_legacy_state_replacement_allowed"
+    )
+    goal_id = _resolve("validate_goal_id_path_segment")(
+        goal_id or _resolve("default_goal_id")(project)
+    )
     registry_path = registry_path.expanduser()
     project_registry = None if registry_path.is_absolute() else registry_path
     if project_registry is not None:
@@ -393,16 +481,18 @@ def bootstrap_project(
         if project_registry is not None:
             registry_path = project / project_registry
     explicit_state_file = state_file is not None
-    state_file = state_file or registered_goal_state_file(project, goal_id, registry)
+    state_file = state_file or _resolve("registered_goal_state_file")(
+        project, goal_id, registry
+    )
     if not explicit_state_file:
-        require_single_goal_state_route(project, goal_id, state_file)
+        _resolve("require_single_goal_state_route")(project, goal_id, state_file)
     state_file = state_file.expanduser()
     if not state_file.is_absolute():
         state_file = project / state_file
     goal_doc = resolve_project_path(project, goal_doc)
     runtime_root = resolve_runtime_root(registry, str(runtime_root) if runtime_root else None, registry_path=registry_path).resolve()
     updated_at = now_iso()
-    execution_profile = build_execution_profile(
+    execution_profile = _resolve("build_execution_profile")(
         minimum_scale=execution_minimum_scale,
         must_include=execution_must_include,
         small_scale_streak_threshold=execution_small_streak_threshold,
@@ -444,7 +534,7 @@ def bootstrap_project(
         raise GoalCreationConflictError("Goal id was registered by another operation")
     storage_target = ((previous_goal or {}).get("coordination") or {}).get("storage_target")
     if previous_goal is None and not state_file.exists():
-        storage_target = new_goal_storage_target(runtime_root)
+        storage_target = _resolve("new_goal_storage_target")(runtime_root)
     if storage_target is not None:
         goal_entry.setdefault("coordination", {})["storage_target"] = storage_target
     canonical_creation = (storage_target or {}).get("schema_version") == "loopx_new_goal_storage_target_v1"
@@ -460,17 +550,19 @@ def bootstrap_project(
     # Imported/promoted Goals have no canonical *creation* receipt. Resolve
     # their current authority through the existing typed reader, never by
     # manufacturing a creation target or reviving their old Markdown source.
-    existing_authority = (read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id)
+    existing_authority = (_resolve("read_canonical_todos_if_promoted")(runtime_root=runtime_root, goal_id=goal_id)
         if previous_goal is not None and not canonical_creation else None)
     canonical_existing = existing_authority is not None
     if not canonical_creation and not canonical_existing:
-        require_canonical_authority(goal_id=goal_id, operation="goal_create")
+        _resolve("require_canonical_authority")(goal_id=goal_id, operation="goal_create")
     if canonical_creation and previous_goal is not None and force:
         raise ValueError("Canonical creation cannot rebuild existing state; restore or migrate through its owning operation")
     if canonical_existing and force:
         raise ValueError("Canonical authority cannot rebuild existing state; restore or migrate through its owning operation")
     if canonical_existing:
-        registered_state = resolve_state_file(Path(previous_goal["repo"]), previous_goal["state_file"])
+        registered_state = _resolve("resolve_state_file")(
+            Path(previous_goal["repo"]), previous_goal["state_file"]
+        )
         if (registered_state is None or registered_state.resolve(strict=False) != state_file.resolve(strict=False)
             or Path(previous_goal["repo"]).expanduser().resolve() != project.resolve()):
             raise ValueError("Canonical reconnect must use its registered project and state route")
@@ -552,7 +644,9 @@ def bootstrap_project(
     global_sync: dict[str, Any] | None = None
     global_writability: dict[str, Any] | None = None
     if sync_global and not dry_run:
-        global_writability = probe_registry_write_path(runtime_root / "registry.global.json", create_parent=True)
+        global_writability = _resolve("probe_registry_write_path")(
+            runtime_root / "registry.global.json", create_parent=True
+        )
         if not global_writability.get("ok"):
             for action in actions:
                 if action.get("path") == str(runtime_root / "registry.global.json"):
@@ -592,8 +686,10 @@ def bootstrap_project(
                     "Fix global registry write access, then rerun this command.",
                     "Use --no-global-sync only for an explicit local-only setup.",
                 ],
-                "install_repair_command": install_repair_command(),
-                "archive_fallback_install_command": archive_fallback_install_command(),
+                "install_repair_command": _resolve("install_repair_command")(),
+                "archive_fallback_install_command": _resolve(
+                    "archive_fallback_install_command"
+                )(),
                 "install_repair_note": (
                     "If this local LoopX install is missing or stale, repair the PyPI distribution "
                     "and packaged workflow skills, then confirm with loopx doctor before continuing."
@@ -612,7 +708,7 @@ def bootstrap_project(
                 {**previous_goal, "state_file": str(state_file)}, registry_path=registry_path)
         canonical_reconnect = canonical_existing or (storage_selection is not None and storage_selection.get("authority_initialized") is True)
         canonical_bootstrap_transport = canonical_creation
-        with project_registry_transaction(
+        with _resolve("project_registry_transaction")(
             registry_path,
             operation="bootstrap_registry",
             create=dict,
@@ -677,9 +773,10 @@ def bootstrap_project(
                 planned, repaired_todo_source_roles = repair_missing_todo_source_sections(original)
             if planned != original:
                 if canonical_bootstrap_transport:
-                    require_registry_source_write_allowed(registry_path=registry_path, runtime_root=runtime_root,
+                    _resolve("require_registry_source_write_allowed")(
+                        registry_path=registry_path, runtime_root=runtime_root,
                         goal_id=goal_id, state_file=state_file)
-                atomic_write_state_text(state_file, planned)
+                _resolve("atomic_write_state_text")(state_file, planned)
                 if todo_source_migration is not None:
                     todo_source_migration["applied"] = True
             current_registry.setdefault("schema_version", "0.1")
@@ -699,7 +796,7 @@ def bootstrap_project(
         elif not canonical_existing:
             storage_selection = initialize_goal_storage_target(runtime_root, find_registry_goal(registry, goal_id) or {}, registry_path=registry_path)
         if sync_global:
-            global_sync = sync_project_registry_to_global(
+            global_sync = _resolve("sync_project_registry_to_global")(
                 registry_path=registry_path,
                 runtime_root_override=str(runtime_root),
                 goal_id=goal_id,
@@ -747,8 +844,10 @@ def bootstrap_project(
             f"loopx --registry {runtime_root / 'registry.global.json'} status",
             f"loopx --registry {relative_state_file(project, registry_path)} history --goal-id {goal_id}",
         ],
-        "install_repair_command": install_repair_command(),
-        "archive_fallback_install_command": archive_fallback_install_command(),
+        "install_repair_command": _resolve("install_repair_command")(),
+        "archive_fallback_install_command": _resolve(
+            "archive_fallback_install_command"
+        )(),
         "install_repair_note": (
             "If this local LoopX install is missing or stale, repair the PyPI distribution "
             "and packaged workflow skills, then confirm with loopx doctor before continuing."
@@ -763,7 +862,7 @@ def render_bootstrap_markdown(payload: dict[str, Any]) -> str:
         if isinstance(payload.get("execution_profile"), dict)
         else None
     )
-    execution_profile_text = execution_profile_summary(execution_profile)
+    execution_profile_text = _resolve("execution_profile_summary")(execution_profile)
     lines = [
         "# LoopX Bootstrap",
         "",

@@ -15,6 +15,7 @@ import type { Store } from './store.js';
 import { StewardEscalationService } from './steward-escalation.js';
 import {
   StewardDispatchService,
+  type CoreDelegation,
   type StewardOwnerStep,
   type StewardReturnRoute,
   type StewardTaskPermissionMode,
@@ -137,6 +138,63 @@ export interface StewardLedgerItem {
     | null;
 }
 
+// Sort/count lightweight entries with other sources; the wire format still contains full items.
+type LedgerTaskRef = {
+  kind: 'task_ref'; id: string; taskId: string; phase: 'needs_user' | 'blocked'; governanceTier: 'supervised'; updatedAt: string;
+};
+type LedgerEntry = StewardLedgerItem | LedgerTaskRef;
+
+function ledgerTaskRef({ id, updatedAt }: Pick<StewardTaskRecord, 'id' | 'updatedAt'>, phase: LedgerTaskRef['phase']): LedgerTaskRef {
+  return { kind: 'task_ref', id: `task:${id}`, taskId: id, phase, governanceTier: 'supervised', updatedAt };
+}
+
+function standaloneLedgerTask(task: StewardTaskRecord): StewardLedgerItem {
+  const phase: StewardLedgerPhase =
+    task.status === 'awaiting_approval'
+      ? 'needs_user'
+      : task.status === 'running' || task.status === 'queued_workspace'
+        ? 'running'
+        : task.status === 'failed' || task.status === 'dispatch_unconfirmed'
+          ? 'blocked'
+          : 'idle_open';
+  return {
+    id: `task:${task.id}`,
+    kind: 'workbench_thread',
+    governanceTier: task.promotedGoalId ? 'goal' : 'supervised',
+    phase,
+    title: task.title,
+    agent: task.agent,
+    cwd: task.resolvedCwd || task.sourceCwd || '',
+    updatedAt: task.updatedAt,
+    goalId: task.promotedGoalId,
+    goalTitle: null,
+    linkedGoalId: task.promotedGoalId,
+    taskId: task.id,
+    taskStatus: task.status,
+    promotedGoalId: task.promotedGoalId,
+    supervisionFenced: task.supervisionFenced,
+    summary: task.objective.slice(0, 120) || null,
+    chainIds: task.threadId ? [task.threadId] : [],
+    task: {
+      taskId: task.id,
+      planId: task.planId,
+      status: task.status,
+      doneWhen: task.doneWhen,
+      ownerStep: task.ownerStep,
+      workspacePolicy: task.workspacePolicy,
+      queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
+      promotedGoalId: task.promotedGoalId,
+      promotedAt: task.promotedAt,
+      supervisionFenced: task.supervisionFenced,
+    },
+    jumpTarget: task.threadId
+      ? { kind: 'thread', threadId: task.threadId }
+      : task.promotedGoalId
+        ? { kind: 'goal', goalId: task.promotedGoalId, threadId: null }
+        : null,
+  };
+}
+
 export interface StewardLedgerSnapshot {
   revision: string;
   generatedAt: string;
@@ -218,7 +276,7 @@ export interface StewardLedgerDeps {
   coreUrl?: URL | null;
   dataDir: string;
   feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
-  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now' | 'independentReviewer'>>;
+  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'noProgressThreshold' | 'now'>>;
 }
 
 export interface StewardLedgerReadOptions {
@@ -441,7 +499,7 @@ export class StewardLedgerService {
   private readonly supervisorToken: string;
   private cachedLedger: {
     revision: string;
-    items: StewardLedgerItem[];
+    items: LedgerEntry[];
     counts: Record<StewardLedgerPhase, number>;
     tierCounts: Record<StewardGovernanceTier, number>;
     sourceHealth: StewardLedgerSnapshot['sourceHealth'];
@@ -713,11 +771,15 @@ export class StewardLedgerService {
     rmSync(this.credentialPath, { force: true });
   }
 
-  private isInternalThread(thread: ThreadView): boolean {
-    const routerId = this.deps.manager.personal.router.status().threadId;
+  private isInternalThread(
+    thread: ThreadView,
+    precomputed?: { routerId: string | null; summaryIds: ReadonlySet<string> },
+  ): boolean {
+    const routerId = precomputed ? precomputed.routerId : this.deps.manager.personal.router.status().threadId;
     if (routerId && thread.id === routerId) return true;
+    const summaryIds = precomputed ? precomputed.summaryIds : this.deps.store.summaryThreadIds();
+    if (summaryIds.has(thread.id)) return true;
     if (this.deps.store.isRouterThread(thread.id) || this.deps.store.isReviewThread(thread.id)) return true;
-    if (this.deps.store.summaryThreadIds().has(thread.id)) return true;
     return false;
   }
 
@@ -873,6 +935,7 @@ export class StewardLedgerService {
     tasks: StewardTaskRecord[] = [],
     coreGoals: CoreGoalEntry[] = [],
     coreHealth?: StewardSourceHealthEntry,
+    taskRefs: LedgerTaskRef[] = [],
   ): string {
     const h = createHash('sha256');
     h.update(
@@ -890,6 +953,7 @@ export class StewardLedgerService {
     for (const s of externalSessions) {
       h.update(`e:${s.agent}:${s.sessionId}:${s.updatedAt ?? ''}:${s.title}:${s.loopx?.goalId ?? ''}\n`);
     }
+    for (const ref of taskRefs) h.update(`r:${ref.taskId}:${ref.phase}:${ref.updatedAt}\n`);
     for (const task of tasks) {
       h.update(
         `k:${task.id}:${task.threadId ?? ''}:${task.status}:${task.updatedAt}:${task.promotedGoalId ?? ''}:${task.supervisionFenced ? 1 : 0}\n`,
@@ -942,13 +1006,26 @@ export class StewardLedgerService {
     const doneBucket = includeDoneSince ? 0 : Math.floor(nowMs / 60_000);
 
     // Open work is NEVER dropped by age (>30d, >90d all stay visible until explicitly marked done/archived).
-    const activeThreads = this.deps.manager.listThreads({ archived: false }).filter((t) => !this.isInternalThread(t));
+    const internalCtx = {
+      routerId: this.deps.manager.personal.router.status().threadId,
+      summaryIds: this.deps.store.summaryThreadIds(),
+    };
+    const activeThreads = this.deps.manager
+      .listThreads({ archived: false })
+      .filter((t) => !this.isInternalThread(t, internalCtx));
     const recentArchived = this.deps.manager
       .listThreads({ archived: true })
-      .filter((t) => !this.isInternalThread(t) && (t.archivedAt ?? t.updatedAt) >= doneCutoffIso);
+      .filter((t) => (t.archivedAt ?? t.updatedAt) >= doneCutoffIso && !this.isInternalThread(t, internalCtx));
     const allCandidateThreads = [...activeThreads, ...recentArchived];
     const { health: lsHealth, coverage: lsCoverage, externalSessions } = this.computeLocalSessionsHealth(true);
-    const stewardTasks = this.dispatch.listTasks({ limit: 200 });
+    const stewardTasks = this.dispatch.recentProjectionTasks();
+    const taskRefs = this.dispatch.approvalHeads().map(head => ledgerTaskRef(head, 'needs_user'));
+    // Recent receipts already include interrupted launches. Keep older ones
+    // discoverable without displacing history or decoding every task on each page.
+    const recentIds = new Set(stewardTasks.map(task => task.id));
+    for (const head of this.dispatch.unconfirmedDispatchHeads()) {
+      if (!recentIds.has(head.id)) taskRefs.push(ledgerTaskRef(head, 'blocked'));
+    }
     const revision = this.buildRevisionKey(
       true,
       allCandidateThreads,
@@ -958,9 +1035,10 @@ export class StewardLedgerService {
       stewardTasks,
       coreSource.goals,
       coreSource.health,
+      taskRefs,
     );
 
-    let allItems: StewardLedgerItem[];
+    let allItems: LedgerEntry[];
     let counts: Record<StewardLedgerPhase, number>;
     let tierCounts: Record<StewardGovernanceTier, number>;
     let sourceHealth: StewardLedgerSnapshot['sourceHealth'];
@@ -1072,50 +1150,7 @@ export class StewardLedgerService {
           boundToCoreGoal.set(task.promotedGoalId, bucket);
           continue;
         }
-        const phase: StewardLedgerPhase =
-          task.status === 'awaiting_approval'
-            ? 'needs_user'
-            : task.status === 'running' || task.status === 'queued_workspace'
-              ? 'running'
-              : task.status === 'failed'
-                ? 'blocked'
-                : 'idle_open';
-        allItems.push({
-          id: `task:${task.id}`,
-          kind: 'workbench_thread',
-          governanceTier: task.promotedGoalId ? 'goal' : 'supervised',
-          phase,
-          title: task.title,
-          agent: task.agent,
-          cwd: task.resolvedCwd || task.sourceCwd || '',
-          updatedAt: task.updatedAt,
-          goalId: task.promotedGoalId,
-          goalTitle: null,
-          linkedGoalId: task.promotedGoalId,
-          taskId: task.id,
-          taskStatus: task.status,
-          promotedGoalId: task.promotedGoalId,
-          supervisionFenced: task.supervisionFenced,
-          summary: task.objective.slice(0, 120) || null,
-          chainIds: task.threadId ? [task.threadId] : [],
-          task: {
-            taskId: task.id,
-            planId: task.planId,
-            status: task.status,
-            doneWhen: task.doneWhen,
-            ownerStep: task.ownerStep,
-            workspacePolicy: task.workspacePolicy,
-            queuedBehindTaskId: task.workspaceResolved.queuedBehindTaskId,
-            promotedGoalId: task.promotedGoalId,
-            promotedAt: task.promotedAt,
-            supervisionFenced: task.supervisionFenced,
-          },
-          jumpTarget: task.threadId
-            ? { kind: 'thread', threadId: task.threadId }
-            : task.promotedGoalId
-              ? { kind: 'goal', goalId: task.promotedGoalId, threadId: null }
-              : null,
-        });
+        allItems.push(standaloneLedgerTask(task));
       }
 
       // Emit Core Goals (merged ONLY with explicitly bound Workbench threads/tasks).
@@ -1222,6 +1257,7 @@ export class StewardLedgerService {
         });
       }
 
+      for (const ref of taskRefs) allItems.push(ref);
       allItems.sort((a, b) => {
         const pa = PHASE_PRIORITY[a.phase] ?? 99;
         const pb = PHASE_PRIORITY[b.phase] ?? 99;
@@ -1280,9 +1316,17 @@ export class StewardLedgerService {
       start = idx + 1;
     }
 
-    const pageItems = allItems.slice(start, start + limit);
+    const page = allItems.slice(start, start + limit);
+    const refs = page.filter(item => item.kind === 'task_ref');
+    const approvals = this.dispatch.approvalDetails(refs.filter(ref => ref.phase === 'needs_user').map(ref => ref.taskId));
+    const unconfirmed = this.dispatch.unconfirmedDispatchDetails(refs.filter(ref => ref.phase === 'blocked').map(ref => ref.taskId));
+    const pageItems = page.flatMap((item): StewardLedgerItem[] => {
+      if (item.kind !== 'task_ref') return [item];
+      const task = (item.phase === 'needs_user' ? approvals : unconfirmed).get(item.taskId);
+      return task ? [standaloneLedgerTask(task)] : [];
+    });
     const nextCursor =
-      start + limit < allItems.length && pageItems.length > 0 ? pageItems.at(-1)!.id : null;
+      start + limit < allItems.length && page.length > 0 ? page.at(-1)!.id : null;
 
     return {
       revision,
@@ -1824,7 +1868,7 @@ export function stewardServer(service: StewardLedgerService): Server {
         throw new HttpError(400, 'payload_must_be_object');
       }
 
-      const method = String(payload.method ?? '');
+      let method = String(payload.method ?? '');
       const params = (payload.params && typeof payload.params === 'object' ? payload.params : {}) as Record<string, unknown>;
       let mainBinding: LoopxBinding | null = null;
       if (caller.role === 'main_conversation') {
@@ -1837,6 +1881,22 @@ export function stewardServer(service: StewardLedgerService): Server {
         }
       }
 
+      // A separate wire method makes older daemons reject the call instead of
+      // silently starting an unlinked worker or returning the entire task list.
+      let delegation: CoreDelegation | undefined;
+      if (method === 'steward_delegation') {
+        const link = params.delegation as CoreDelegation | undefined;
+        if (!link || typeof link.requestId !== 'string' || !/^[a-f0-9]{64}$/.test(link.requestId) ||
+            !Number.isSafeInteger(link.revision) || link.revision < 1 ||
+            typeof link.goalId !== 'string' || !link.goalId.trim() ||
+            typeof link.agentId !== 'string' || !link.agentId.trim() ||
+            (params.operation !== 'steward_session_handoff' && params.operation !== 'steward_task_list')) {
+          throw new HttpError(400, 'invalid_delegation');
+        }
+        const { requestId, revision, goalId, agentId } = link;
+        delegation = { requestId, revision, goalId, agentId };
+        method = params.operation;
+      }
       let result: unknown;
       if (method === 'steward_ledger_read') {
         const rawSince = params.includeDoneSince ?? params.include_done_since;
@@ -1925,7 +1985,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           queue: params.queue === true,
           returnRoute: (params.returnRoute ?? params.return_route) as StewardReturnRoute | null | undefined,
           clientRequestId: typeof rawClientRequestId === 'string' ? rawClientRequestId : undefined,
-        });
+        }, undefined, delegation);
       } else if (method === 'steward_agent_send') {
         const targetThreadId = String(params.threadId ?? params.thread_id ?? '');
         const rawExpected = params.expectedLastTurnId !== undefined ? params.expectedLastTurnId : params.expected_last_turn_id;
@@ -1941,7 +2001,8 @@ export function stewardServer(service: StewardLedgerService): Server {
       } else if (method === 'steward_task_list') {
         const rawStatus = params.status;
         result = {
-          tasks: service.dispatch.listTasks({
+          tasks: (delegation ? service.dispatch.delegationTasks(delegation) : service.dispatch.listTasks({
+            excludeDelegations: true,
             status: typeof rawStatus === 'string' && rawStatus ? (rawStatus as StewardTaskStatus) : null,
             planId: typeof (params.planId ?? params.plan_id) === 'string' ? String(params.planId ?? params.plan_id) : null,
             ...(caller.role === 'main_conversation'
@@ -1954,14 +2015,14 @@ export function stewardServer(service: StewardLedgerService): Server {
                       : null,
                 }),
             limit: typeof params.limit === 'number' ? params.limit : undefined,
-          }).map(task => {
-            const evidence = service.supervision.currentTaskEvidence(task);
+          })).map(task => {
+            const evidence = service.supervision.currentTaskEvidence(task, true);
             if (!evidence) return task;
             const { closeout, review, nextRetryAt } = evidence;
             // Only transport typed, turn-bound facts. A worker report is never acceptance.
             return {
               ...task,
-              ...(closeout ? { workerReport: { status: closeout.status, verification: closeout.verification } } : {}),
+              ...(closeout ? { workerReport: closeout } : {}),
               ...(review ? { reviewStatus: review.reviewStatus } : {}),
               ...(nextRetryAt ? { nextRetryAt } : {}),
             };

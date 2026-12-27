@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from copy import deepcopy
+from functools import cached_property
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -217,6 +218,12 @@ STEWARD_TASK_PLAN_TOOL: dict[str, Any] = {
     },
 }
 
+_DELEGATION_FIELDS = {
+    "delegation_goal_id": {"type": "string", "minLength": 1},
+    "delegation_request_id": {"type": "string", "minLength": 64, "maxLength": 64},
+    "delegation_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+}
+
 STEWARD_SESSION_HANDOFF_TOOL: dict[str, Any] = {
     "type": "function",
     "name": STEWARD_SESSION_HANDOFF_TOOL_NAME,
@@ -224,11 +231,13 @@ STEWARD_SESSION_HANDOFF_TOOL: dict[str, Any] = {
         "Spawn a new non-Goal Workbench task (mode=spawn) or continue an existing Workbench thread / "
         "allowed local CLI session (mode=continue) with workdir validation, optional expected_last_turn_id "
         "optimistic concurrency fence (409 user_intervened), and per-directory FIFO write serialization."
+        " For separate local support on an existing Core handoff, spawn with all three delegation fields from its original conversation. Never redispatch the registered receiver."
     ),
     "inputSchema": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
+            **_DELEGATION_FIELDS,
             "mode": {"type": "string", "enum": ["spawn", "continue"]},
             "title": {"type": "string", "minLength": 1, "maxLength": 200},
             "objective": {"type": "string", "minLength": 1},
@@ -295,12 +304,14 @@ STEWARD_TASK_LIST_TOOL: dict[str, Any] = {
     "name": STEWARD_TASK_LIST_TOOL_NAME,
     "description": (
         "Read local dispatch results, approvals and queue state. Compare each task with its own done_when. "
-        "Current workerReport, reviewStatus and nextRetryAt are optional. An idle reply or agent report does not establish acceptance."
+        "Current workerReport (including missing and next), reviewStatus and nextRetryAt are optional. An idle reply or agent report does not establish acceptance."
+        " Use all three delegation fields in the original conversation to reconcile a lost response with Core delivery, returns and the same local task before retrying."
     ),
     "inputSchema": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
+            **_DELEGATION_FIELDS,
             "status": {
                 "type": "string",
                 "enum": [
@@ -459,7 +470,7 @@ STEWARD_SUPERVISION_STATUS_TOOL: dict[str, Any] = {
 STEWARD_SUPERVISION_TICK_TOOL: dict[str, Any] = {
     "type": "function",
     "name": STEWARD_SUPERVISION_TICK_TOOL_NAME,
-    "description": "Run authorized local recovery now. This can send retries and rework. Use steward_task_list for a read-only progress check.",
+    "description": "Run authorized local recovery now. This can retry transient failures. It never decides acceptance or sends rework. Use steward_task_list for a read-only progress check.",
     "inputSchema": {
         "type": "object",
         "additionalProperties": False,
@@ -953,7 +964,7 @@ class ManagerInspection:
     def __init__(
         self,
         *,
-        context: dict[str, Any],
+        context: dict[str, Any] | Callable[[], dict[str, Any]],
         registry_path: Path,
         runtime_root: Path,
         owner_scope: bool,
@@ -967,7 +978,7 @@ class ManagerInspection:
         discovery_scope: Callable[[], list[str] | None] | None = None,
         delegation_authority: Callable[[], dict] | None = None,
     ) -> None:
-        self.context = context
+        self._context = context
         self.registry_path = registry_path
         self.runtime_root = runtime_root
         self.owner_scope = owner_scope
@@ -983,6 +994,11 @@ class ManagerInspection:
         # An explicit report read freezes one bounded source in this original
         # Turn's reader. No durable shadow history or cross-session cache.
         self._report_snapshot = None
+
+    @cached_property
+    def context(self) -> dict[str, Any]:
+        """Resolve deferred directories only inside the authorized Turn reader."""
+        return self._context() if callable(self._context) else self._context
 
     def sources(self) -> list[dict[str, Any]]:
         if self.context.get("scope") == "owner_goal":
@@ -1124,6 +1140,31 @@ class ManagerInspection:
                 "initial_snapshot_id": self.context.get("snapshot_id"),
                 "source_id": "local", "source_host": "local"}
 
+    def _original_delegation(self, arguments):
+        from .tracking import followthrough_page, query
+
+        goal = arguments["delegation_goal_id"]
+        ids = self._goal_scope()
+        if not self.session_id or not self.channel_id or (ids is not None and goal not in ids):
+            return None
+        page = query(
+            self.runtime_root, self.registry_path, goal_ids=[goal], owner_scope=True,
+            source_session_id=self.session_id, channel_id=self.channel_id, source_store=self.source_store,
+            request_id=arguments["delegation_request_id"], limit=1,
+        )
+        if page["matched"] != 1 or page["coverage"]["unreadable"]:
+            return None
+        row, = followthrough_page(
+            self.runtime_root, page, goals=self.context.get("goals", []),
+            session_id=self.session_id, channel_id=self.channel_id, source_store=self.source_store,
+        )
+        if row.get("request_revision") != arguments["delegation_revision"]:
+            return None
+        return {key: row[key] for key in (
+            "goal_id", "agent_id", "request_id", "request_revision", "delivery", "inbox_state",
+            "followthrough", "remaining_work", "return_replies", "warnings",
+        ) if key in row}
+
     def _read_steward_ledger(self, tool: str, arguments: Any) -> dict[str, Any]:
         if not isinstance(arguments, dict):
             return {"ok": False, "error": "unsupported_read_tool"}
@@ -1146,125 +1187,47 @@ class ManagerInspection:
             return {"ok": False, "error": "workbench_sessions_require_private_owner_scope"}
         from .workbench_ledger import call_workbench_steward_rpc
 
-        is_action = False
-        if tool == STEWARD_LEDGER_READ_TOOL_NAME:
-            params: dict[str, Any] = {}
-            if "cursor" in arguments:
-                params["cursor"] = arguments["cursor"]
-            if "limit" in arguments:
-                params["limit"] = arguments["limit"]
-            if "include_done_since" in arguments:
-                params["includeDoneSince"] = arguments["include_done_since"]
-            view_name = "workbench_ledger"
-        elif tool == STEWARD_SESSIONS_FIND_TOOL_NAME:
-            params = {"query": arguments["query"]}
-            for key in ("repo", "agent", "limit"):
-                if key in arguments:
-                    params[key] = arguments[key]
-            view_name = "sessions_find"
-        elif tool == STEWARD_SESSION_READ_TOOL_NAME:
-            params = {"kind": arguments["kind"], "id": arguments["id"]}
-            if "agent" in arguments:
-                params["agent"] = arguments["agent"]
-            if "mode" in arguments:
-                params["mode"] = arguments["mode"]
-            if "cursor" in arguments:
-                params["cursor"] = arguments["cursor"]
-            if "max_chars" in arguments:
-                params["maxChars"] = arguments["max_chars"]
-            view_name = "session_read"
-        elif tool == STEWARD_TASK_LIST_TOOL_NAME:
-            params = {}
-            if "status" in arguments:
-                params["status"] = arguments["status"]
-            if "plan_id" in arguments:
-                params["planId"] = arguments["plan_id"]
-            if "limit" in arguments:
-                params["limit"] = arguments["limit"]
-            view_name = "task_list"
-        elif tool == STEWARD_TASK_PLAN_TOOL_NAME:
-            is_action = True
-            params = {"tasks": arguments["tasks"]}
-            if "require_approval" in arguments:
-                params["requireApproval"] = arguments["require_approval"]
-            if "return_route" in arguments:
-                params["returnRoute"] = arguments["return_route"]
-            view_name = "task_plan"
-        elif tool == STEWARD_SESSION_HANDOFF_TOOL_NAME:
-            is_action = True
-            params = dict(arguments)
-            view_name = "session_handoff"
-        elif tool == STEWARD_AGENT_SEND_TOOL_NAME:
-            is_action = True
-            params = {
-                "threadId": arguments["thread_id"],
-                "message": arguments["message"],
-            }
-            if "expected_last_turn_id" in arguments:
-                params["expectedLastTurnId"] = arguments["expected_last_turn_id"]
-            if "queue" in arguments:
-                params["queue"] = arguments["queue"]
-            view_name = "agent_send"
-        elif tool == STEWARD_AGENT_INTERRUPT_TOOL_NAME:
-            is_action = True
-            params = {"threadId": arguments["thread_id"]}
-            view_name = "agent_interrupt"
-        elif tool == STEWARD_PLAN_APPROVE_TOOL_NAME:
-            is_action = True
-            params = {"id": arguments["id"]}
-            view_name = "plan_approve"
-        elif tool == STEWARD_PLAN_REJECT_TOOL_NAME:
-            is_action = True
-            params = {"id": arguments["id"]}
-            if "reason" in arguments:
-                params["reason"] = arguments["reason"]
-            view_name = "plan_reject"
-        elif tool == STEWARD_CONCERN_CREATE_TOOL_NAME:
-            is_action = True
-            params = dict(arguments)
-            view_name = "concern_create"
-        elif tool == STEWARD_CONCERN_REPORT_TOOL_NAME:
-            is_action = True
-            params = dict(arguments)
-            view_name = "concern_report"
-        elif tool == STEWARD_CONCERN_LIST_TOOL_NAME:
-            params = dict(arguments)
-            view_name = "concern_list"
-        elif tool == STEWARD_FOLLOWUP_SCHEDULE_TOOL_NAME:
-            is_action = True
-            params = dict(arguments)
-            view_name = "followup_schedule"
-        elif tool == STEWARD_FOLLOWUP_LIST_TOOL_NAME:
-            params = dict(arguments)
-            view_name = "followup_list"
-        elif tool == STEWARD_FOLLOWUP_CANCEL_TOOL_NAME:
-            is_action = True
-            params = {"id": arguments["id"]}
-            view_name = "followup_cancel"
-        elif tool == STEWARD_SUPERVISION_STATUS_TOOL_NAME:
-            params = {}
-            view_name = "supervision_status"
-        elif tool == STEWARD_SUPERVISION_TICK_TOOL_NAME:
-            is_action = True
-            params = {}
-            view_name = "supervision_tick"
-        elif tool == STEWARD_TASK_REVIEW_TOOL_NAME:
-            is_action = True
-            params = dict(arguments)
-            view_name = "task_review"
-        elif tool == STEWARD_TASK_REVIEWS_LIST_TOOL_NAME:
-            params = dict(arguments)
-            view_name = "task_reviews_list"
-        elif tool == STEWARD_MEMORY_RECORD_TOOL_NAME:
-            is_action = True
-            params = dict(arguments)
-            view_name = "memory_record"
-        else:
-            params = dict(arguments)
-            view_name = "memory_list"
-
+        # Schema validation above already rejects unknown arguments. Preserve
+        # existing wire aliases and pass through all other typed arguments.
+        aliases = {
+            STEWARD_LEDGER_READ_TOOL_NAME: {"include_done_since": "includeDoneSince"},
+            STEWARD_SESSION_READ_TOOL_NAME: {"max_chars": "maxChars"},
+            STEWARD_TASK_LIST_TOOL_NAME: {"plan_id": "planId"},
+            STEWARD_TASK_PLAN_TOOL_NAME: {"require_approval": "requireApproval", "return_route": "returnRoute"},
+            STEWARD_AGENT_SEND_TOOL_NAME: {"thread_id": "threadId", "expected_last_turn_id": "expectedLastTurnId"},
+            STEWARD_AGENT_INTERRUPT_TOOL_NAME: {"thread_id": "threadId"},
+        }.get(tool, {})
+        params = {aliases.get(k, k): v for k, v in arguments.items() if k not in _DELEGATION_FIELDS}
+        view_name = "workbench_ledger" if tool == STEWARD_LEDGER_READ_TOOL_NAME else tool.removeprefix("steward_")
+        is_action = tool in STEWARD_ACTION_TOOL_NAMES and tool not in {
+            STEWARD_TASK_LIST_TOOL_NAME, STEWARD_CONCERN_LIST_TOOL_NAME, STEWARD_FOLLOWUP_LIST_TOOL_NAME,
+            STEWARD_SUPERVISION_STATUS_TOOL_NAME, STEWARD_TASK_REVIEWS_LIST_TOOL_NAME, STEWARD_MEMORY_LIST_TOOL_NAME,
+        }
+        method = tool
+        receipt = None
+        if _DELEGATION_FIELDS.keys() & arguments.keys():
+            if (not all(arguments.get(k) for k in _DELEGATION_FIELDS)
+                    or (is_action and (params.get("mode") != "spawn" or "return_route" in params))
+                    or (not is_action and params)):
+                return {"ok": False, "error": "invalid_delegation_arguments"}
+            try:
+                receipt = self._original_delegation(arguments)
+            except (OSError, ValueError, TypeError, KeyError):
+                return {"ok": False, "error": "handoff_query_unavailable_or_invalid"}
+            if not receipt or not self.scope_valid():
+                return {"ok": False, "error": "original_delegation_unavailable"}
+            advice = receipt.get("followthrough", {})
+            if is_action and (advice.get("bucket") not in {
+                "active_healthy", "stalled_unacknowledged", "stalled_in_flight",
+            } or advice.get("waiting_on_owner_user_gate") or advice.get("skip_reason") == "await_return_delivery"):
+                return {"ok": False, "error": "delegation_not_active", "delegation": receipt}
+            method = "steward_delegation"
+            params.update(operation=tool, delegation={
+                "requestId": receipt["request_id"], "revision": receipt["request_revision"],
+                "agentId": receipt["agent_id"], "goalId": receipt["goal_id"],
+            })
         result = call_workbench_steward_rpc(
-            tool,
+            method,
             params,
             view_name=view_name,
             is_action=is_action,
@@ -1272,6 +1235,17 @@ class ManagerInspection:
         )
         if not self.scope_valid():
             return {"ok": False, "error": "authorization_changed"}
+        if receipt:
+            # A transport failure can follow a durable launch. Read the exact
+            # task once without replaying the action or declaring it successful.
+            if is_action and result.get("error") == "workbench_steward_transport_error":
+                result["reconciliation"] = call_workbench_steward_rpc(
+                    method, {"operation": STEWARD_TASK_LIST_TOOL_NAME, "delegation": params["delegation"]},
+                    view_name="task_list", runtime_root=self.runtime_root,
+                )
+                if not self.scope_valid():
+                    return {"ok": False, "error": "authorization_changed"}
+            result["delegation"] = receipt
         self.record(result)
         return result
 

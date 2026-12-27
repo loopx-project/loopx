@@ -59,7 +59,8 @@ def test_peer_checked_output_tracks_only_the_selected_reply(acceptance_goal):
     inbox("report", "agent-a", *update, *claim, expected=1)  # no request link
     inbox("link", "agent-a", *address, "--related-todo-id", "todo_export")
     inbox("report", "agent-a", *message, *claim, expected=1)  # cannot retrofit
-    inbox("report", "agent-a", *update, *claim[:-1], "a" * 64, expected=1)
+    mismatch = inbox("report", "agent-a", *update, *claim[:-1], "a" * 64, expected=1)
+    assert "producer" in mismatch["error"] and digest not in mismatch["error"]
     inbox("report", "agent-a", *update, *claim)
     inbox("report", "agent-a", *update, expected=1)
 

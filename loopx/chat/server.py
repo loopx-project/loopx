@@ -29,14 +29,13 @@ if TYPE_CHECKING:
     from ..capabilities.native_chat.transports import ChatConversationTransports
 from ..attached_session_api import AttachedSessionRequestMixin
 from ..hosts.zcode_goal_mode.api import ZCodeGoalRequestMixin
-from . import TodoReviewPreviewConflict, redact_local_paths
+from . import TodoReviewPreviewConflict
 from ..hosts.errors import CodexChatAgentError
 from ..capabilities.native_chat.project_context import ChatProjectContexts
-from .action_normalization import WorkspaceNotGranted
+from .action_api import ChatActionRequestMixin
 from .attachments import CHAT_JSON_MAX_BYTES, CHAT_TURN_MAX_BODY_BYTES, local_image_capabilities
-from .actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
-from ..control_plane.collaboration.action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
-from ..control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
+from .actions import ChatActionService, goal_workspace_labels, goal_workspace_ref
+from ..control_plane.collaboration.action_store import ACTION_KINDS, ChatActionStore
 from .goal_subagent_api import (
     GoalSubagentConfigurationRequestMixin,
     add_goal_subagent_capability,
@@ -45,7 +44,7 @@ from .goal_subagent_api import (
 from .result_files_api import ChatResultFilesRequestMixin
 from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
-from .status_api import ChatStatusRequestMixin
+from .status_api import ChatStatusRequestMixin, WorkspaceStatusReader
 from .todo_source import review_todo_create
 from .runtime import (
     STEERING_NOT_DELIVERED_CODES,
@@ -70,7 +69,6 @@ from ..capabilities.manager_context.roundtrip import (ReturnService, parse_chat_
     prepare_chat_history_session, read_chat_history_selection)
 from ..control_plane.goals.active_state_metadata import active_state_section_text
 from ..control_plane.effect_runtime import effect_runtime_request_scope
-from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
 from ..control_plane.status.ssh_host_catalog import SSH_HOST_CATALOG_PATH, ssh_host_catalog_payload
 from .lark_api import (
     LarkChatRequestMixin,
@@ -101,7 +99,8 @@ from ..extensions.runtime import (
     default_extension_state_file,
     resolve_extension_activation,
 )
-from .completed_todos import CompletedTodoPages, CompletedTodoRequestMixin
+from ..control_plane.status.history_pages import CompletedTodoPages
+from .completed_todos import CompletedTodoRequestMixin
 from .goal_agent_api import CHAT_GOAL_AGENTS_PATH, handle_list_goal_agent_sessions, handle_register_goal_agent, managed_history_query
 from ..presentation.explore_results_api import ExploreResultsRequestMixin
 from ..presentation.research_analysis_api import RESEARCH_ANALYSIS_PATH, ResearchAnalysisRequestMixin
@@ -269,6 +268,7 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
     scan_roots: list[Path]
     limit: int
     selected_goal_id: str | None
+    workspace_status_reader: WorkspaceStatusReader | None = None
     codex_bin: str
     assets_dir: Path
     verbose: bool
@@ -298,6 +298,8 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
         self.private_media_history = PrivateUnsupportedMediaHistory()
 
     def server_close(self) -> None:
+        if self.workspace_status_reader is not None:
+            self.workspace_status_reader.close()
         background_api.close_chat_background_services(self)
         if hasattr(self, "lark_app_setup_manager"):
             self.lark_app_setup_manager.close()
@@ -314,6 +316,7 @@ class ChatRequestHandler(
     steward_uploads.StewardUploadRequestMixin,
     ChatResultFilesRequestMixin,
     background_api.BackgroundServicesRequestMixin,
+    ChatActionRequestMixin,
     ChatModelSettingsRequestMixin,
     ChatQueueRequestMixin,
     GoalSourceRequestMixin,
@@ -648,6 +651,7 @@ class ChatRequestHandler(
                     **({"uploads": uploads} if uploads else {}),
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
                     if_session_updated_at=version,
+                    **({"resume_queued_turn_id": body["resume_queued_turn_id"]} if "resume_queued_turn_id" in body else {}),
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])
@@ -742,7 +746,7 @@ class ChatRequestHandler(
     def _project_queue_reply_history(self, store: object, session: dict[str, object], rows: list[dict[str, object]]) -> list[dict[str, object]]:
         return project_private_reply_history(store, session, rows)
 
-    def _render_history(self, session_id, session, selection, bindings):
+    def _render_history(self, session_id, session, selection, bindings, *, managed_open=False):
         store = self.server.chat_store
         media = self.server.private_media_history
         scoped = selection["turn_id"] is not None or selection["report_message_id"] is not None
@@ -752,7 +756,8 @@ class ChatRequestHandler(
             registry=self.server.registry_path, selection=selection,
             project_history_messages=(lambda messages: media.insert(messages, markers)) if markers else None,
             project_page=lambda rows, source: project_native_turn_feedback(
-                rows, session_id, store=store, controller=self.server.runtime_controller, source=source),
+                rows, session_id, store=store, controller=self.server.runtime_controller, source=source,
+                session=session if managed_open else None),
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
         if "session" in payload:
@@ -766,13 +771,26 @@ class ChatRequestHandler(
         return payload
 
     @effect_runtime_request_scope()
-    def _session_snapshot(self, session_id: str, *, directory: ManagedSessionDirectory | None = None) -> None:
+    def _session_snapshot(self, session_id: str, *,
+                          managed_open: tuple[ManagedSessionDirectory, dict[str, Any]] | None = None) -> None:
+        directory, admitted = managed_open or (None, None)
         try:
             store = self.server.chat_store
             query = managed_history_query(self) if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            receipts = query.pop("turn_receipts", None)
+            if receipts is not None and (receipts != ["1"] or "message_limit" not in query
+                                         or set(query) - {"message_limit", "message_order", "turn_id"}):
+                raise ValueError("turn receipts require a bounded history page")
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
-            session = prepare_chat_history_session(store, session_id, selection,
-                recover_turn=self.server.runtime_controller.recover_exited_turn)
+            # An exact managed open already read the receiver in this request.
+            # Only idle receivers have no Turn to reconcile. Always read the
+            # journal and recheck live membership and binding before returning.
+            if (admitted is not None and admitted.get("session_id") == session_id
+                    and admitted.get("status") == "ready" and admitted.get("active_turn_id") is None):
+                session = admitted
+            else:
+                session = prepare_chat_history_session(store, session_id, selection,
+                    recover_turn=self.server.runtime_controller.recover_exited_turn)
             bindings = getattr(getattr(self.server.runtime_controller, "project_contexts", None), "conversation_bindings", None)
             known = self.headers.get("X-LoopX-If-Manager-Tail")
             marker = manager_tail_marker(store, session_id, session, selection,
@@ -781,13 +799,26 @@ class ChatRequestHandler(
                 return self._send_json({"ok": True, "session_id": session_id, "unchanged_manager_tail": marker.digest})
             if known and not marker and directory is None and session.get("steward_context"):
                 return self._send_error("Manager conversation changed.", status=409)
-            payload = self._render_history(session_id, session, selection, bindings)
-            if directory is not None:
+            payload = self._render_history(session_id, session, selection, bindings, managed_open=managed_open is not None)
+            if receipts:
+                if (session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
+                        or any(session.get(k) != payload["session"].get(k) for k in
+                               ("session_id", "goal_id", "goal_instance_id", "managed_agent_id", "session_mode"))):
+                    raise ValueError("turn receipts require a managed conversation")
+                try:
+                    payload["terminal_turns"] = store.history_turns(
+                        session_id, payload["messages"], payload["session"].get("active_turn_id"))
+                except RuntimeError:
+                    return self._send_error("Chat history is temporarily unavailable", status=503)
+            if managed_open is not None:
+                directory, admitted = managed_open
                 # Recovery and projection may race with a new Goal lifetime or revocation.
                 from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
                 current = store.load_session(session_id)
                 expected = directory["sessions"][0]
                 if (not current or current.get("session_id") != session_id
+                        or any(current.get(key) != admitted.get(key) for key in
+                               ("agent_id", "executor_endpoint_id", "managed_subscription"))
                         or any(payload["session"].get(key) != expected.get(key) for key in
                                ("session_id", "goal_id", "managed_agent_id", "goal_instance_id", "channel_id",
                                 "session_mode", "agent_id", "executor_endpoint_id", "subscription_slot"))
@@ -882,11 +913,15 @@ class ChatRequestHandler(
             }
         )
 
+    @effect_runtime_request_scope()
     def _turn_events(self, session_id: str, turn_id: str) -> None:
         from ..presentation.codex_activity import public_activity_event
 
         self.server.runtime_controller.recover_exited_turn(session_id, turn_id)
-        initial_turn = self.server.chat_store.load_turn(session_id, turn_id)
+        store = self.server.chat_store
+        path = store._turn_path(session_id, turn_id)
+        revision = store._event_revision(path)
+        initial_turn = store.load_turn(session_id, turn_id)
         if initial_turn is None:
             self._send_error("chat turn was not found", status=404)
             return
@@ -911,7 +946,7 @@ class ChatRequestHandler(
         if not send_http_response(self):
             return
         cursor = str(last_event_id or "0")
-        heartbeat_at = time.monotonic()
+        heartbeat_at = checked_at = time.monotonic()
         turn = initial_turn
         recovered_terminal = initial_turn.get("status") in TERMINAL_EVENT_BY_TURN_STATE
         try:
@@ -943,10 +978,16 @@ class ChatRequestHandler(
                 if terminal_kind and not events:
                     self.close_connection = True
                     break
-                turn = self.server.chat_store.load_turn(session_id, turn_id)
-                if turn is None:
-                    self.close_connection = True
-                    break
+                # Tail events every tick. A quiet stream need not fetch the whole
+                # Turn 20 times per second. Bound reuse even on coarse filesystems.
+                current = store._event_revision(path)
+                if (current is None or current != revision or time.monotonic() - checked_at >= 1
+                        or any(event["kind"] in TERMINAL_EVENT_KINDS for event in events)):
+                    revision, checked_at = current, time.monotonic()
+                    turn = store.load_turn(session_id, turn_id)
+                    if turn is None:
+                        self.close_connection = True
+                        break
                 if time.monotonic() - heartbeat_at >= 15.0:
                     heartbeat = json.dumps({"kind": "heartbeat", "created_at": time.time()})
                     self.wfile.write(f"event: heartbeat\ndata: {heartbeat}\n\n".encode("utf-8"))
@@ -1091,6 +1132,55 @@ class ChatRequestHandler(
             return
         self._send_json(payload)
 
+    def _goal_todo_supervise(self, goal_id: str, *, execute: bool) -> None:
+        from urllib.parse import unquote
+        from ..control_plane.todos.supervise import execute_goal_todo_supervise, plan_goal_todo_supervise
+
+        resolved_goal_id = unquote(goal_id).strip()
+        if not resolved_goal_id:
+            return self._send_error("goal_id is required", status=400)
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        if execute:
+            if not is_loopback_host(str(self.server.server_address[0])):
+                return self._send_error("Todo supervise execution requires a loopback server.", status=403, error_code="loopback_required")
+            owner = self.headers.get_all("X-LoopX-Local-Owner", []) == ["1"]
+            if not owner:
+                return self._send_error("Owner access required for todo supervise execution.", status=403, error_code="owner_required")
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                return self._send_error(str(exc), status=400)
+            if body.get("read_only") is True or query.get("read_only") == ["true"]:
+                return self._send_error("Read-only callers cannot execute todo supervise.", status=403, error_code="read_only")
+            actor_agent_id = _compact_text(body.get("agent_id"), limit=120) or None
+        else:
+            actor_agent_id = None
+        runtime_root_arg = (
+            str(self.server.runtime_root_override)
+            if self.server.runtime_root_override is not None
+            else None
+        )
+        try:
+            self._registry_and_goal(resolved_goal_id)
+            if execute:
+                payload = execute_goal_todo_supervise(
+                    registry_path=self.server.registry_path,
+                    goal_id=resolved_goal_id,
+                    runtime_root_arg=runtime_root_arg,
+                    actor_agent_id=actor_agent_id,
+                )
+            else:
+                payload = plan_goal_todo_supervise(
+                    registry_path=self.server.registry_path,
+                    goal_id=resolved_goal_id,
+                    runtime_root_arg=runtime_root_arg,
+                )
+        except ValueError as exc:
+            return self._send_error(str(exc), status=400)
+        except Exception as exc:  # noqa: BLE001
+            return self._send_error(str(exc) or "Todo supervise failed.", status=500)
+        self._send_json(payload, status=200 if payload.get("ok") else 409)
+
     def _goal_channel_extension_ready(self) -> str | None:
         try:
             registry = load_registry(self.server.registry_path)
@@ -1202,236 +1292,6 @@ class ChatRequestHandler(
             return
         self._send_goal_channel_packet(packet, "Goal Channel configure failed")
 
-    def _action_preview(self) -> None:
-        try:
-            proposal = self.server.action_service.preview(self._read_json())
-        except ProtectedActionGate as exc:
-            self._send_json(
-                {
-                    "ok": False,
-                    "schema_version": "loopx_chat_action_preview_gate_v1",
-                    "error": "This preview needs an explicit public-safe selection.",
-                    "error_code": "action_preview_gate",
-                    "gate": exc.gate,
-                    "write_attempted": False,
-                },
-                status=409,
-            )
-            return
-        except OperationDeliveryJournalRouteConflict as exc:
-            self._send_error(str(exc), status=409, error_code=exc.blocker)
-            return
-        except ActionConflictError as exc:
-            self._send_error(str(exc), status=409, error_code="action_conflict")
-            return
-        except LocalCoordinationAuthorityUnavailable as exc:
-            # The canonical owner already decided this refusal. Adapt its
-            # diagnostic without publishing the source snapshot or granting
-            # an actor/lease on the caller's behalf.
-            self._send_error(
-                redact_local_paths(str(exc)) + ". Resolve the canonical authority requirement and retry.",
-                status=400,
-                error_code=exc.code,
-            )
-            return
-        except WorkspaceNotGranted as exc:
-            self._send_error(str(exc), status=400, error_code="workspace_not_granted")
-            return
-        except (KeyError, ValueError) as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_action_preview")
-            return
-        except Exception:
-            self._send_error(
-                "Typed action preview could not be created.",
-                status=400,
-                error_code="action_preview_failed",
-            )
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_preview_v1",
-                "proposal": proposal,
-            },
-            status=201,
-        )
-
-    def _action_not_found(self) -> None:
-        self._send_error(
-            "typed Chat action proposal was not found",
-            status=404,
-            error_code="action_not_found",
-        )
-
-    def _action_snapshot(self, proposal_id: str) -> None:
-        try:
-            proposal = self.server.action_service.load(proposal_id)
-        except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_proposal_id")
-            return
-        if proposal is None:
-            self._action_not_found()
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_v1",
-                "proposal": self.server.action_service.project_task_dispatch(proposal),
-            }
-        )
-
-    def _action_list(self) -> None:
-        query = parse_qs(urlparse(self.path).query)
-        try:
-            proposals = self.server.action_service.list_proposals(
-                goal_id=_query_text(query, "goal_id", limit=200),
-                context_kind=_query_text(query, "context_kind", limit=200),
-                status=_query_text(query, "status", limit=80),
-            )
-        except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code="invalid_action_query")
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_list_v1",
-                "proposals": [self.server.action_service.project_task_dispatch(item) for item in proposals],
-            }
-        )
-
-    def _read_empty_action_body(self, action_name: str) -> None:
-        if self._read_json():
-            raise ValueError(f"action {action_name} request must be empty")
-
-    def _mark_action_failed(self, proposal_id: str, error_code: str, message: str) -> dict[str, object] | None:
-        try:
-            return self.server.action_store.mark_failed(proposal_id, error_code=error_code, message=message)
-        except (ActionConflictError, KeyError, ValueError, OSError):
-            return None
-
-    def _run_action_mutation(
-        self,
-        *,
-        action_name: str,
-        invalid_code: str,
-        schema_version: str,
-        mutate: Callable[[], tuple[dict[str, object], int]],
-    ) -> None:
-        try:
-            self._read_empty_action_body(action_name)
-            proposal, status = mutate()
-        except KeyError:
-            self._action_not_found()
-            return
-        except ActionConflictError as exc:
-            self._send_error(str(exc), status=409, error_code="action_conflict")
-            return
-        except ValueError as exc:
-            self._send_error(str(exc), status=400, error_code=invalid_code)
-            return
-        self._send_json({"ok": True, "schema_version": schema_version, "proposal": proposal}, status=status)
-
-    def _action_cancel(self, proposal_id: str) -> None:
-        self._run_action_mutation(
-            action_name="cancel",
-            invalid_code="invalid_action_cancel",
-            schema_version="loopx_chat_action_cancel_v1",
-            mutate=lambda: (self.server.action_service.cancel(proposal_id), 200),
-        )
-
-    def _action_transition(self, proposal_id: str, transition: str) -> None:
-        transitions: dict[str, tuple[Callable[[str], dict[str, object]], int]] = {
-            "regenerate": (self.server.action_service.regenerate, 201),
-            "reject": (self.server.action_service.reject, 200),
-            "defer": (self.server.action_service.defer, 200),
-        }
-
-        def mutate() -> tuple[dict[str, object], int]:
-            handler = transitions.get(transition)
-            if handler is None:
-                raise ValueError("unsupported action transition")
-            fn, status = handler
-            return fn(proposal_id), status
-
-        self._run_action_mutation(
-            action_name="transition",
-            invalid_code="invalid_action_transition",
-            schema_version="loopx_chat_action_transition_v1",
-            mutate=mutate,
-        )
-
-    def _action_apply(self, proposal_id: str) -> None:
-        proposal: dict[str, object] | None
-        try:
-            self._read_empty_action_body("apply")
-            result = self.server.action_service.apply(proposal_id)
-        except ProtectedActionGate as exc:
-            try:
-                proposal = self.server.action_store.mark_gated(proposal_id, gate=exc.gate)
-            except (ActionConflictError, KeyError, ValueError):
-                proposal = self.server.action_store.load(proposal_id)
-            self._send_json(
-                {
-                    "ok": False,
-                    "schema_version": "loopx_chat_action_gate_v1",
-                    "error": "This action requires a protected canonical LoopX transition.",
-                    "error_code": "protected_action",
-                    "gate": exc.gate,
-                    "proposal": proposal,
-                    "write_attempted": False,
-                },
-                status=409,
-            )
-            return
-        except KeyError:
-            self._action_not_found()
-            return
-        except ActionConflictError as exc:
-            self._send_error(str(exc), status=409, error_code="action_conflict")
-            return
-        except ValueError as exc:
-            self._mark_action_failed(proposal_id, "invalid_canonical_transition", str(exc))
-            self._send_error(str(exc), status=400, error_code="invalid_action_apply")
-            return
-        except Exception:
-            proposal = self._mark_action_failed(proposal_id, "canonical_action_failed",
-                "Canonical LoopX service did not complete the transition.")
-            payload: dict[str, object] = {
-                "ok": False,
-                "error": "Typed action could not be applied through its canonical LoopX service.",
-                "error_code": "canonical_action_failed",
-            }
-            if proposal and proposal.get("action_kind") in {"todo.create", "monitor.create"}:
-                # Present the original confirmation's durable facts, including
-                # when the first write succeeded and this acknowledgement failed.
-                payload["proposal"] = proposal
-            self._send_json(payload, status=424)
-            return
-        proposal = result["proposal"]
-        if proposal.get("status") == "stale":
-            self._send_json(
-                {
-                    "ok": False,
-                    "schema_version": "loopx_chat_action_stale_v1",
-                    "error": "The source state changed; regenerate the action preview.",
-                    "error_code": "action_stale",
-                    "proposal": proposal,
-                    "write_attempted": False,
-                },
-                status=409,
-            )
-            return
-        self._send_json(
-            {
-                "ok": True,
-                "schema_version": "loopx_chat_action_apply_v1",
-                "proposal": proposal,
-                "turn": result.get("turn"),
-                "gate": result.get("gate"),
-            },
-            status=202 if result.get("turn") else 200,
-        )
-
     def _project_collaboration(self, session_id=None, *, apply=False):
         from ..capabilities.native_chat.conversation_bindings import OriginalConversationRequests
         try:
@@ -1481,6 +1341,9 @@ class ChatRequestHandler(
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
             return self._project_collaboration(parts[3])
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "todo-supervise":
+            with effect_runtime_request_scope():
+                return self._goal_todo_supervise(parts[3], execute=False)
         if path == DEFAULT_EXTENSION_PRESENTATION_SURFACES_PATH:
             return self._handle_extension_presentation_surfaces()
         if path == DEFAULT_EXTENSION_PROJECTION_PATH:
@@ -1549,6 +1412,7 @@ class ChatRequestHandler(
                             "core_session_id": str(row.get("session_id") or ""),
                             "goal_id": str(row.get("goal_id") or "") or None,
                             "managed_agent_id": str(row.get("managed_agent_id") or "") or None,
+                            "executor_endpoint_id": str(row.get("executor_endpoint_id") or row.get("agent_id") or "") or None,
                             "adapter_kind": str(row.get("adapter_kind") or "") or None,
                         }
                     )
@@ -1698,6 +1562,8 @@ class ChatRequestHandler(
             return
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "collaboration":
             return self._project_collaboration(parts[3], apply=True)
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "goals"] and parts[4] == "todo-supervise":
+            return self._goal_todo_supervise(parts[3], execute=True)
         if self._dispatch_zcode_goal(path, apply=True):
             return
         post_dispatch: dict[str, Callable[[], None]] = {
@@ -1866,6 +1732,8 @@ def serve_chat(
     server.scan_roots = resolved_scan_roots
     server.limit = limit
     server.selected_goal_id = goal_id
+    if goal_id is None:
+        server.workspace_status_reader = WorkspaceStatusReader()
     server.codex_bin = codex_bin
     server.assets_dir = resolved_assets
     server.verbose = verbose
@@ -1964,6 +1832,7 @@ def serve_chat(
         return _goal_public_context(*_load_registry_and_goal(server.registry_path, str(session["goal_id"])))
 
     def start_services() -> None:
+        server.runtime_controller.recover_dead_execution_turns()
         server.delegation_wake_service = DelegationWakeService(
             server.runtime_controller, goal_context=_wake_goal_context
         ).start()

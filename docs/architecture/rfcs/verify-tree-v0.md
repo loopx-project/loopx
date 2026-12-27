@@ -5,7 +5,7 @@
 - **Delivery maturity:** Partial implementation; bounded Turn settlement recovery is implemented, while full M2 cross-domain composition and Verify Tree runtime gating remain staged proposals
 - **Authors / owners:** Control-plane domain maintainers and testing maintainers
 - **Created:** 2026-10-01
-- **Last normative revision:** 2026-12-10
+- **Last normative revision:** 2026-12-23
 - **Implementation baseline:** `82edec25e82fbf50781721f9334918117e578a99`
 - **Related contracts:** [Effect Interpreter](agent-loop-effect-interpreter-v0.md), [Verifier Hook](verifier-hook-co-design-v0.md), [History Working Set](history-working-set-context-policy-v0.md), [Mechanism Convergence](mechanism-convergence-and-learning-loop-v0.md), [Target/Yardstick/Stride](target-yardstick-stride-decisions-v0.md), [Long-Horizon Benchmark Program](long-horizon-harness-benchmark-research-program-v0.md), [TS migration](typescript-control-plane-migration-v0.md), [shared authority](shared-goal-authority-state-provider-v0.md), [quality layers](../../development/testing-and-quality.md), [overall roadmap](loopx-overall-roadmap-v0.md)
 - **Language mirror:** [中文版](verify-tree-v0.zh-CN.md)
@@ -314,12 +314,9 @@ standalone `@loopx/verify-tree` workspace package as `planned_gap`):
 
 ### Goal-scoped AcceptanceTree fusion, asymmetric autonomous evolution, and three-tier progressive activation
 
-To prevent Goal acceptance criteria (`GoalAcceptance`), repository-static
-verification trees (`DomainVerifyTreePack`), and metric-climbing research views
-(`GoalResearch`) from diverging into three separate silos—and to let a brand-new
-session bootstrap verification from zero without pre-authored TypeScript pack
-boilerplate—LoopX specifies a unified Goal-scoped **`AcceptanceTree`** target
-architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
+A Goal records gates and metrics in one **`AcceptanceTree`**. Stage 1 provides
+`bootstrap-tree` and `run-tree`. The negative control below is a Stage 2
+qualification requirement. Automatic enforcement remains a `planned_gap`.
 
 - **Single Goal-scoped object (`AcceptanceTree = GateNode + MetricNode`):**
   Every Goal owns one live `AcceptanceTree` built from two orthogonal node
@@ -335,6 +332,23 @@ architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
      `MetricNode` declares its prerequisite `GateNode` set; if any prerequisite
      `GateNode` fails, the turn's quantitative reading automatically degrades to
      `diagnostic_only` and cannot advance the ratchet.
+- **Qualitative goals and composite measures.** Keep a broad objective in
+  natural language and start with evidence gates alone. Add metrics when a
+  reproducible rule exists. One primary metric guides optimization. It can
+  reference several independently measured children through `composition`.
+  For example, `{"kind":"weighted_mean","metric_ids":["quality","coverage"],"weights":[3,1]}`
+  assigns three quarters of the score to quality. For `sum` omit weights.
+  Both require matching units and directions. Request an arithmetic parent
+  reading without a value. For `external`, supply a bounded `rule` and the
+  verifier's value, e.g. the fraction of cases passing both checks. The
+  operator verifies the underlying case alignment. LoopX never executes rule
+  text or estimates an intersection from marginal rates.
+  Each parent needs exactly one reading per child in the same batch for the
+  same candidate and turn (or all indices omitted). A diagnostic child
+  makes its ancestors diagnostic. Keep non-negotiable requirements as gates.
+  Changing a measured composition follows the metric redefinition rules.
+  Existing trees without composition keep their digests. Read and write
+  composed trees only with clients that support this contract.
 - **Asymmetric autonomous evolution law (preventing exam self-relaxation):**
   When an agent evolves its Goal `AcceptanceTree` autonomously from a clean
   session:
@@ -366,6 +380,65 @@ architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
   2. **Productized three-tier verification funnel & Workbench high-exposure warning:** Gate held-out queries behind a progressive **"second-scale zero-call controlled replay → minute-scale localized paired probe → hour-scale frozen Tier-2 holdout"** funnel—routine branch iteration executes only the first two tiers (Tier-0 deterministic replay against recorded baseline outputs/traces to isolate changed cases, followed by Tier-1 `paired_abba` probes on impacted cases and boundary counterexamples), and only candidates clearing a statistically significant uplift threshold may consume one Tier-2 frozen-holdout exposure budget. Once `exposure_count` exceeds the configured exposure ceiling, Workbench directly surfaces a **"Holdout High-Exposure Warning"** (`留出集高暴露预警`) so over-queried yardsticks never silently certify overfitted gains.
 - **Progressive Verification Ladder for semi-open general engineering and research tasks:**
   Unlike closed finite-domain tasks whose complete state coordinates can be enumerated into an upfront ground-truth state machine, general software engineering and open-ended systems research (such as `<15ms` composable CLI retrieval over large trajectory corpora, inference kernel/scheduler tuning, or architectural refactoring) lack a closed global truth table—demanding a heavy formal specification at `Turn-0` would create a prohibitive cold-start barrier. LoopX resolves this boundary through a **Progressive Verification Ladder**: tasks start at `Turn-0` with zero-toggle lightweight executable `GateNode`s plus out-of-tree physical sealing (`out_of_tree_seal`); whenever an agent hits a concrete failure mode in flight (for example, adding a preflight input-bound guard after an oversized-input OOM, or adding a single-worker vs. multi-worker zero-differential check after reduction denominator drift) or enters an `L4` plateau, the newly discovered invariant is hardened via monotonic rightward tightening (`Append-Only Tightening`) into the Goal's `AcceptanceTree / VerifyTree`—allowing open tasks to organically grow their own compact, verifiable iron yardsticks supervising high-throughput generative exploration.
+
+### Learning from successful repairs
+
+A local fix can pass every check and leave the next failure predictable.
+For example, an importer learns a separate spelling for each ambiguous unit.
+Each ticket closes. The missing abstraction may be an explicit unit on the
+input, while the suite tests only known spellings. Waiting for an existing
+metric to fall misses this failure mode.
+
+**One Goal owns the outcome and its AcceptanceTree.** A Loop owns work under
+its current claim. A session supplies execution context. Reviewing the
+mechanism is a choice at the existing replan point, including after successful
+delivery. It needs no permanent reviewer session, extra quota lane or timer.
+A second Loop is useful for independent verification or different permissions.
+It receives a scoped request and returns evidence to the same Goal. A worker
+cannot inspect a peer's private history by virtue of sharing the Goal.
+
+| Question | Evidence and decision |
+| --- | --- |
+| What broke? | Fix the case, record a reproducer and close the met Todo. Do not keep it open to fund research. |
+| What keeps producing these cases? | Compare recent repairs, including successes. Reconstruct the decision each patch made. Contrast a missing invariant with independent local defects. Find a new case on which the explanations disagree and a control the proposed change could hurt. Keep the local approach if the cases are unrelated or the experiment has little value. |
+| Would acceptance detect the difference? | Replay both implementations on the original suite and a separate challenge set. Check that the intended path ran. Split discovery examples from unseen variants before tuning. Record route coverage, failures, cost and uncertainty separately. Missing access or a path never exercised leaves transfer unknown. |
+| What changes next? | Use the existing stride decision for the predicted difference, minimum evidence and cost bound. If warranted, add a counterexample to the shared tree under the rules above. Reusable verification belongs in the domain Verify Tree. Read back the new basis and compare the next intervention against a remeasured incumbent. Keep the original suite as a regression control. |
+
+**Periodic review.** A managed Turn already records what the agent changed
+and tested. Keep its journal key with the work record. Do not ask for another
+summary or interpret the next action as a description of the repair.
+
+Compare up to six distinct work Turns from the acting agent's bounded evidence
+view. Start with the current window, including intermediate work even when
+several actions say “await review”. A short window can draw on another Todo
+and earlier work on the same Todo. The newest example must be in this window.
+Resolve only those keys against committed journals with matching Goal lifetime,
+agent, Todo and settlement. Show whole work and validation items with omission
+counts. The same evidence reference opens the longer report and original
+summary. Missing locators or mismatched records leave references alone.
+Never scan all journals or rewrite old receipts to infer a match.
+
+Reports are leads. They cannot prove recurrence, independent validation or
+delivery on another Todo. Test a plausible common rule on an unseen variant
+and a negative control. The agent can decline, wait, retain or change course.
+Review cadence, completion, evaluator authority and tree writes are unchanged.
+
+**Review example.** After a decision to continue A, a repair on B may expose a
+shared blind spot in the test suite. Use it to propose a discriminating case.
+To claim progress on A, cite A's own subsequent work record. A reused artifact
+name or a note beside the plan cannot establish that link. If a decision
+explicitly redirected work to B, review B against that decision. Test any
+claim of broader improvement on unseen variants that reach the target path.
+
+**Qualification and next slice.** Replay matched histories of repeated patches
+and unrelated successes with identical green results. Include duplicates,
+accounting, missing attribution and blocked reads. First verify which evidence
+the Agent receives. Then compare decisions with and without the review under
+the same budget. Measure discovery before a human prompt, false regrouping,
+held-out outcomes, regressions and human interventions. A larger test set or
+more proposals alone earns no credit. Before automating any further step,
+show that a subsequent Loop reads the changed criterion and improves on an
+unseen variant. Roll back the advice independently of recorded decisions.
 
 ### Ownership and authority
 
@@ -401,6 +474,24 @@ actor/resource bounds, trace depth, injected faults and omitted details. Bind
 model actions to public commands or production transaction entrypoints and read
 back durable state independently after each transition. This RFC requires no new
 persisted production fields.
+
+### Qualifying a gate
+
+At Turn 0 record the promise and its exclusions. For each new or changed
+critical `GateNode`, hold inputs fixed except for a violation of that promise.
+Require a valid sample to pass and a known violation to fail consistently for
+the expected reason. For example, compare one charge after Turn recovery with
+a duplicate charge for that Turn. Only the duplicate must trip the duplicate
+charge assertion. Timeouts, missing dependencies and two passes are inconclusive.
+Reuse the pair while the check and input basis stay fixed. This example makes
+no concurrency claim across storage backends.
+
+For stateful cutovers, enumerate bounded interleavings, inject a fault between
+commit and acknowledgement, then replay through the production entrypoint with
+independent readback. Bind all three layers to the same trace. Keep one production
+decision owner and remove the superseded implementation and bridge tests in
+the cutover. A handwritten model or pure proof alone cannot establish runtime
+equivalence.
 
 ### Where formalization fits
 
@@ -446,7 +537,7 @@ Weigh acquisition, maintenance and recurring execution cost before promoting a
 new verifier. Runtime invocation continues to require existing capability and
 acceptance authority.
 
-**"Who verifies the verifier": Mutation-Score qualification across LoopX's five sovereign state machines (`planned_gap`, complementing `GateNode` non-vacuity in [PR #10865](https://github.com/loopx-project/loopx/pull/10865)).** While per-gate non-vacuity negative controls ([PR #10865](https://github.com/loopx-project/loopx/pull/10865)) stop an individual newly minted `GateNode` from vacuously exiting `0` on broken candidates, auditing the substantive rigor of a system-level `VerifyTree` requires **automated single-point semantic/logic mutation injection and Mutation Score accounting** (`planned_gap`). Across LoopX's **five sovereign control-plane state machines**—(1) **`Todo / Lease`** exclusive claiming and `lease_epoch` generation fencing, (2) **`Turn`** admission and once-only idempotent settlement/recovery, (3) **`Steward`** cross-Goal observation and scoped handoff delivery, (4) **`Context Folding`** receipt-gated `VerifiedClose` (`KeepRaw` fallback) and prefix preservation, and (5) **External Channel** idempotency and default-deny public/private boundary isolation—systematic single-point logic mutants (such as dropping an epoch comparison, admitting a stale-basis fold receipt, bypassing `CommitUnknown` authoritative readback, or relaxing audience redaction) are injected into the pure decision owners: every non-equivalent mutant must be deterministically caught by the owning `VerifyTree` leaves, and any surviving mutant must either be proven mathematically/semantically equivalent or closed as an exposed verification gap via a new counterexample `GateNode` (never equating green test counts or line coverage with verifier quality).
+**System mutation testing (`planned_gap`).** In addition to individual gate controls, assess fault detection across the **five sovereign control-plane state machines**—(1) **`Todo / Lease`** exclusive claiming and `lease_epoch` generation fencing, (2) **`Turn`** admission and once-only idempotent settlement/recovery, (3) **`Steward`** cross-Goal observation and scoped handoff delivery, (4) **`Context Folding`** receipt-gated `VerifiedClose` (`KeepRaw` fallback) and prefix preservation, and (5) **External Channel** idempotency and default-deny public/private boundary isolation—systematic single-point logic mutants (such as dropping an epoch comparison, admitting a stale-basis fold receipt, bypassing `CommitUnknown` authoritative readback, or relaxing audience redaction) are injected into the pure decision owners: every non-equivalent mutant must be deterministically caught by the owning `VerifyTree` leaves, and any surviving mutant must either be proven mathematically/semantically equivalent or closed as an exposed verification gap via a new counterexample `GateNode` (never equating green test counts or line coverage with verifier quality).
 
 ### Command and recovery lifecycle
 

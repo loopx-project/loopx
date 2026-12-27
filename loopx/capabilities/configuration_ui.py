@@ -473,6 +473,16 @@ def capability_configuration_editor(
                         "Reverse inverts the whole actionable queue before the batch limit."
                     ),
                 ),
+                _field(
+                    "anti_entropy_review",
+                    "Slow-lane anti-entropy review",
+                    "boolean",
+                    description=(
+                        "When enabled, attach the 4 advisory anti-entropy semantic review "
+                        "checklist items to slow_lane PRs. Default off; fast_lane and merge "
+                        "authority stay unchanged."
+                    ),
+                ),
             ],
         },
         "local_authority_shadow": {

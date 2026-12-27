@@ -120,7 +120,6 @@ from .settlement_precedence import (
     _execution_obligation as _execution_obligation,
     _resolve_external_evidence_observation,
     deferred_receipt_bound_skip_fields,
-    reference_duplicate_fallback_guidance as reference_duplicate_fallback_guidance,
     settled_replay_fields,
     apply_settled_monitor_precedence,
     HEARTBEAT_SETTLED_REPLAY_REASON,
@@ -1194,6 +1193,7 @@ def _build_active_quota_payload(
     route: _QuotaDecisionRoute,
     *,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     turn_instance_id: str | None = None,
 ) -> dict[str, Any]:
     if route.normal_delivery_allowed and route.agent_lane_next_action and prepared.blocked_priority_fallback:
@@ -1338,6 +1338,7 @@ def _build_active_quota_payload(
             prepared,
             route,
             include_detail=include_agent_todo_detail,
+            automatic_todo_ids=automatic_todo_ids,
             turn_instance_id=turn_instance_id,
         )
     )
@@ -1496,6 +1497,7 @@ def _build_quota_should_run_payload(
     execution_turn_instance_id: str | None = None,
     quota_preview: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     runtime_root: str | Path | None = None,
     workspace_path: Path | None = None,
     goal_ref: Mapping[str, object] | None = None,
@@ -1508,6 +1510,7 @@ def _build_quota_should_run_payload(
     else:
         payload = _build_active_quota_payload(
             prepared, route, include_agent_todo_detail=include_agent_todo_detail,
+            automatic_todo_ids=automatic_todo_ids,
             turn_instance_id=turn_instance_id,
         )
     if goal_ref is not None:

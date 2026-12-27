@@ -11,10 +11,8 @@ from loopx.cli import main as cli_main
 from loopx.control_plane.goals.acceptance_observation import (
     build_goal_acceptance_observation,
 )
-from loopx.control_plane.goals.goal_frontier.outcome_continuity import (
-    acceptance_gaps_from_outcome_checkpoint,
-    latest_outcome_vision_checkpoint_from_status_payload,
-)
+from tests.control_plane.outcome_fixture import checkpoint_sample
+from loopx.control_plane.goals.goal_frontier.replan_rules import project_outcome_continuity
 from loopx.control_plane.runtime.run_context_retention import (
     compact_goal_semantic_history,
     goal_semantic_history_from_runs,
@@ -133,11 +131,11 @@ def test_administrative_replan_preserves_prior_real_outcome_checkpoint(semantic,
         assert context["latest_autonomous_replan_ack_run"] is admin
         goal["semantic_history"] = compact_goal_semantic_history(history, compact_run=compact_run)
         goal["latest_runs"] = [compact_run(admin)]
-    checkpoint = latest_outcome_vision_checkpoint_from_status_payload(
-        {"run_history": {"goals": [goal]}}, goal_id=GOAL, agent_id=AGENT
-    )
+    checkpoint = project_outcome_continuity(
+        agent_vision=None, status_payload={"run_history": {"goals": [goal]}}, goal_id=GOAL, agent_id=AGENT
+    )["checkpoint"]
     assert checkpoint["generated_at"] == STAMP
-    gaps = acceptance_gaps_from_outcome_checkpoint(prior["agent_vision"], checkpoint)
+    gaps = checkpoint_sample(prior["agent_vision"], checkpoint)["outcome_gaps"]
     assert bool(gaps) is prior_gap
 
 
@@ -164,24 +162,37 @@ def test_unqualified_blocked_replan_cannot_hide_a_real_outcome_gap(invalid):
 
 
 def test_administrative_history_qualification_is_batched_and_ordinary_reads_are_local(monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as retention
     from loopx.control_plane.work_items import autonomous_replan_ack as codec
 
-    calls = []
-    real = codec.effect_runtime_result
+    settlement_calls = []
+    retention_calls = []
+    real_settlement = codec.effect_runtime_result
+    real_retention = retention.effect_runtime_projection_result
 
-    def observe(method, params, **kwargs):
-        calls.append((method, len(params["runs"])))
-        return real(method, params, **kwargs)
+    def observe_settlement(method, params, **kwargs):
+        settlement_calls.append((method, len(params["runs"])))
+        return real_settlement(method, params, **kwargs)
 
-    monkeypatch.setattr(codec, "effect_runtime_result", observe)
+    def observe_retention(method, params, **kwargs):
+        result = real_retention(method, params, **kwargs)
+        retention_calls.append((method, result.get("qualified_candidate_count")))
+        return result
+
+    monkeypatch.setattr(codec, "effect_runtime_result", observe_settlement)
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe_retention)
     goal_semantic_history_from_runs([material_run()] * 100)
-    assert calls == []
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 0)]
+    retention_calls.clear()
     history = goal_semantic_history_from_runs([blocked_replan_run()] * 100 + [material_run()])
-    assert calls == [("quota.settlement.read", 100)]
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 100)]
     assert history["agents"][0]["latest_outcome_vision_checkpoint_run"]["generated_at"] == STAMP
 
 
 def test_retry_history_uses_one_batch_and_never_retimes_the_source(monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as retention
     from loopx.control_plane.work_items import autonomous_replan_ack as codec
 
     waiting = {
@@ -195,24 +206,33 @@ def test_retry_history_uses_one_batch_and_never_retimes_the_source(monkeypatch):
         },
     }
     original = deepcopy(waiting)
-    calls = []
-    real = codec.effect_runtime_result
+    settlement_calls = []
+    retention_calls = []
+    real_settlement = codec.effect_runtime_result
+    real_retention = retention.effect_runtime_projection_result
 
-    def observe(method, params, **kwargs):
-        calls.append((method, len(params["runs"])))
-        return real(method, params, **kwargs)
+    def observe_settlement(method, params, **kwargs):
+        settlement_calls.append((method, len(params["runs"])))
+        return real_settlement(method, params, **kwargs)
 
-    monkeypatch.setattr(codec, "effect_runtime_result", observe)
+    def observe_retention(method, params, **kwargs):
+        result = real_retention(method, params, **kwargs)
+        retention_calls.append((method, result.get("qualified_candidate_count")))
+        return result
+
+    monkeypatch.setattr(codec, "effect_runtime_result", observe_settlement)
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe_retention)
     monkeypatch.setattr("loopx.control_plane.runtime.run_context_retention.now_utc_iso",
                         lambda: "2026-01-01T00:05:00Z")
     history = goal_semantic_history_from_runs([waiting] * 100 + [material_run()])
     # Older retries for the same (agent_id, todo_id) are shadowed by the newest
-    # non-quota row and do not need settlement qualification transport.
-    assert calls == [("quota.settlement.read", 1)]
+    # non-quota row and do not enter settlement qualification.
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 1)]
     assert history["active_blocked_retry_runs"] == [waiting]
     assert waiting == original
     # Distinct (agent_id, todo_id) waiting rows still qualify in one batch.
-    calls.clear()
+    retention_calls.clear()
     distinct_waiting = [
         {
             **waiting,
@@ -222,7 +242,8 @@ def test_retry_history_uses_one_batch_and_never_retimes_the_source(monkeypatch):
         for i in range(5)
     ]
     distinct_history = goal_semantic_history_from_runs(distinct_waiting + [material_run()])
-    assert calls == [("quota.settlement.read", 5)]
+    assert settlement_calls == []
+    assert retention_calls == [("runtime.run_context_retention.project", 5)]
     assert distinct_history["active_blocked_retry_runs"] == distinct_waiting
     # One microsecond later the original clock expires; it is not renewed.
     monkeypatch.setattr("loopx.control_plane.runtime.run_context_retention.now_utc_iso",
@@ -285,7 +306,7 @@ def test_other_failed_components_are_not_misdiagnosed_as_claim_only(failure):
         vision["path_delta"]["evidence_refs"] = []
     else:
         checkpoint["triggers"][0]["delivery_outcome"] = "outcome_gap"
-    gap = acceptance_gaps_from_outcome_checkpoint(vision, checkpoint)[0]
+    gap = checkpoint_sample(vision, checkpoint)["outcome_gaps"][0]
     assert gap["reason_code"] == "final_outcome_checkpoint_incomplete"
     assert sum(not passed for passed in gap["component_checks"].values()) == 2
 
@@ -296,13 +317,13 @@ def test_blank_claims_are_missing_and_restoring_claim_clears_only_this_guard(cla
     vision, checkpoint = run["agent_vision"], run["vision_checkpoint"]
     vision["vision_patch"]["acceptance_summary"] = claim
     assert (
-        acceptance_gaps_from_outcome_checkpoint(vision, checkpoint)[0]["reason_code"]
+        checkpoint_sample(vision, checkpoint)["outcome_gaps"][0]["reason_code"]
         == "final_outcome_claim_missing"
     )
     vision["vision_patch"]["acceptance_summary"] = (
         "Final outcome verified by result:verified-milestone."
     )
-    assert acceptance_gaps_from_outcome_checkpoint(vision, checkpoint) == []
+    assert checkpoint_sample(vision, checkpoint)["outcome_gaps"] == []
 
 
 def test_same_diagnosis_reaches_cli_managed_turn_frontend_and_lark():
@@ -487,3 +508,77 @@ def test_public_cli_diagnostic_reentry_preserves_guard_identity_without_spending
     assert written["agent_vision"]["path_delta"]["evidence_refs"] == [
         "result:verified-milestone"
     ]
+
+
+def test_foreign_goal_checkpoint_cannot_clear_missing_outcome_claim():
+    foreign = material_run()
+    foreign["goal_id"] = "other-goal"
+    foreign["agent_vision"]["vision_patch"]["acceptance_summary"] = "Evidence for another Goal."
+    result = build_goal_acceptance_observation(
+        {"id": GOAL, "latest_runs": [foreign, material_run()]}, {},
+    )
+    assert any(gap.get("reason_code") == "final_outcome_claim_missing" for gap in result["acceptance_gaps"])
+
+
+def test_peer_observations_share_one_history_and_keep_separate_gaps(monkeypatch):
+    from loopx.control_plane.goals.goal_frontier import replan_rules
+
+    count = []
+    evaluate = replan_rules._evaluate
+
+    def observe(operation, **payload):
+        if operation == "outcome_continuity":
+            count.append(len(payload["lanes"]))
+        return evaluate(operation, **payload)
+
+    monkeypatch.setattr(replan_rules, "_evaluate", observe)
+    peer = material_run()
+    for section in (peer, peer["agent_vision"], peer["vision_checkpoint"]):
+        section["agent_id"] = "peer"
+    peer["agent_vision"]["vision_patch"]["acceptance_summary"] = "Verified peer evidence."
+    result = build_goal_acceptance_observation(
+        {"id": GOAL, "latest_runs": [peer, material_run()]}, {},
+    )
+    assert [gap["owner"] for gap in result["acceptance_gaps"] if gap.get("reason_code")] == [AGENT]
+    assert count == [2]
+
+
+def test_outcome_transport_does_not_ship_unrelated_history(monkeypatch):
+    from loopx.control_plane.goals.goal_frontier import replan_rules
+
+    original = material_run()
+    irrelevant = "x" * (9 * 1024 * 1024)
+    run = {**original, "host_output": irrelevant}
+    goal = {"id": GOAL, "latest_runs": [run], "semantic_history": {"agents": [
+        {"agent_id": AGENT, "latest_vision_run": run, "latest_outcome_vision_checkpoint_run": run},
+    ]}}
+    expected = project_outcome_continuity(goal_id=GOAL, agent_id=AGENT, agent_vision=None, run=original)
+    evaluate = replan_rules._evaluate
+    sizes = []
+
+    def observe(operation, **payload):
+        sizes.append(len(json.dumps(payload)))
+        return evaluate(operation, **payload)
+
+    monkeypatch.setattr(replan_rules, "_evaluate", observe)
+
+    def project(*agents):
+        return replan_rules.project_goal_outcomes(
+            goal_id=GOAL, status_payload={"run_history": {"goals": [goal]}},
+            lanes=[{"agent_id": agent} for agent in agents],
+        )
+
+    assert expected["checkpoint"] is not None
+    assert project(AGENT) == [expected]
+    # Even an empty semantic index is authoritative for named lanes.
+    goal["semantic_history"] = {"agents": []}
+    assert project(AGENT)[0]["checkpoint"] is None
+    anonymous = deepcopy(original)
+    for section in (anonymous, anonymous["agent_vision"], anonymous["vision_checkpoint"]):
+        section.pop("agent_id")
+    goal["latest_runs"].append(anonymous)
+    named, unscoped = project(AGENT, None)
+    assert named["checkpoint"] is None and unscoped["checkpoint"] is not None
+    del goal["semantic_history"]
+    assert project(AGENT) == [expected]
+    assert max(sizes) < 16_384

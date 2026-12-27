@@ -10,7 +10,7 @@ import { LarkChannel } from './channels/lark.js';
 import { PersonalService } from './personal.js';
 import { LoopDiscovery } from './loop-discovery.js';
 import { LoopGoalDraft } from './loop-goal-draft.js';
-import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
+import { AutoHandover, type AutoHandoverView, type HandoverTarget } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
 import {
@@ -119,7 +119,7 @@ export interface GeneralSettings {
   autoImportLocal: boolean;
   /** Include non-Goal Workbench threads and local sessions in the Steward read-only open-work ledger. */
   ledgerCapture: boolean;
-  /** Enable automatic Steward supervision (transient retries and automatic review/rework). Defaults to false. */
+  /** Allow scoped transient retries for ordinary delegated tasks. Defaults to false. */
   supervisionEnabled: boolean;
 }
 
@@ -196,7 +196,7 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   waiting: boolean;
   waitingReason: 'approval' | 'question' | 'plan' | null;
   /** Messages sent while a turn was running. They go out, in order, as turns finish. */
-  queued: Array<{ id: string; text: string; prioritize?: boolean; images: number; videos: number; files?: number; targets?: string[]; error?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport }>;
+  queued: Array<{ id: string; text: string; prioritize?: boolean; images: number; videos: number; files?: number; targets?: string[]; error?: string; recovered?: boolean; channel?: TurnChannel; childTaskReport?: ChildTaskReport }>;
   /** The upstream model-provider queue reported by the native runtime, if this turn is waiting there. */
   modelQueue?: ModelQueueView | null;
   /** Turns the terminal added to this session since the hub last wrote to it. */
@@ -220,6 +220,9 @@ interface HandoffAdmission {
 }
 
 interface QueuedTurn {
+  /** Only ordinary human text has a durable copy. Restored text requires an explicit retry. */
+  durable?: boolean;
+  recovery?: 'pending' | 'retry';
   [subscribedSignal]?: SubscribedWorkerInput;
   routerSignalKeys?: string[];
   assistantSay?: string;
@@ -466,6 +469,7 @@ export class ThreadManager {
     submission => this.acceptInput(submission),
   );
   private readonly dispatchingQueues = new Set<string>();
+  private readonly admittingUserText = new Map<string, { item: QueuedTurn; withdrawn: boolean }>();
   // Between dequeue and commit, neither the waiting list nor the live turn owns the draft.
   private readonly admittingHandoffs = new Map<HandoffAdmission, string>();
   private readonly startingTurns = new Map<string, Promise<unknown>>();
@@ -481,6 +485,8 @@ export class ThreadManager {
   /** Whether an enabled extension holds `progress.report`. Wired by the daemon's entry point. */
   progressWanted: () => boolean = () => false;
   private readonly approvals = new Map<string, PendingApproval>();
+  private approvalChanges = 0;
+  get pendingApprovalRevision(): number { return this.approvalChanges; }
   /** Approval hooks are retired before terminal events or cancellation can reenter listeners. */
   private readonly approvalTurns = new Map<string, string>();
   private readonly listeners = new Set<Listener>();
@@ -555,9 +561,10 @@ export class ThreadManager {
   /** Read-only goal drafts for starters and candidates; nothing to close at shutdown. */
   readonly loopGoalDraft: LoopGoalDraft;
 
-  /** Marks the timeline: the quota came back and the daemon resent the failed turn by itself. */
-  recordQuotaResume(id: string, resetsAt: string | null): void {
-    this.emitThreadEvent(id, null, 'handover.resume', { ...(resetsAt ? { resetsAt } : {}) });
+  /** The quota is healthy but the ask could not start. Release independently queued messages. */
+  releaseQuotaQueue(id: string): void {
+    this.autoHandover.clearNotice(id);
+    this.startNextQueued(id);
   }
 
   /** The person's 「额度恢复后自动继续」 on an exhausted turn, or its cancel. */
@@ -1309,7 +1316,9 @@ export class ThreadManager {
       try { cwdReal = realpathSync(thread.cwd); } catch { /* The directory may have been removed. */ }
       const changes = changedFiles(diffs, thread.cwd, cwdReal);
       return checkMissingFiles({
-        ...mentionedFiles(answers, thread.cwd, changes.files, cwdReal), seq,
+        ...mentionedFiles(answers, thread.cwd, changes.files, {
+          cwdReal, inputs: this.attachments.outputInputs(threadId),
+        }), seq,
         changes: { ...changes, files: changes.files.slice(0, MAX_OUTPUT_ITEMS).map(({ seq: _seq, ...file }) => file) },
       });
     };
@@ -1625,7 +1634,7 @@ export class ThreadManager {
   /** Who set the thread's title; see Store.titleBy. */
   titleBy(id: string) { return this.store.titleBy(id); }
 
-  listThreads(opts: { archived?: boolean } = {}): ThreadView[] {
+  listThreads(opts: { archived?: boolean; ids?: readonly string[] } = {}): ThreadView[] {
     return this.store.listThreads(opts).map((t) => this.view(t));
   }
 
@@ -1718,6 +1727,7 @@ export class ThreadManager {
     const history = await adapter.readSubagentHistory(conversationId, thread.cwd, {
       threadId: id,
       running: subagent.status === 'running',
+      ...(thread.agentSessionId ? { parentSessionId: thread.agentSessionId } : {}),
     });
     return {
       threadId: id,
@@ -2104,7 +2114,8 @@ export class ThreadManager {
         ...(this.nonInterruptingQueue(thread, q) ? { prioritize: true } : {}),
         ...(q.channel ? { channel: q.channel } : {}),
         ...(q.childTaskReport ? { childTaskReport: q.childTaskReport } : {}),
-        ...(targets.length ? { targets } : {}), ...(q.error ? { error: q.error } : {}) };
+        ...(targets.length ? { targets } : {}), ...(q.error ? { error: q.error } : {}),
+        ...(q.recovery === 'pending' ? { recovered: true } : {}) };
     });
     // The terminal wrote to this session after the hub last did: the UI asks before sending more.
     const terminalActivity = thread.externalAt !== null && (thread.hubTurnAt === null || thread.externalAt > thread.hubTurnAt);
@@ -2968,7 +2979,7 @@ export class ThreadManager {
    * exists nowhere else (files not committed, commits no other branch has) stops this unless
    * `force` says the user has seen the count and means it.
    */
-  async deleteThread(id: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean; ifEmpty?: boolean } = {}): Promise<void> {
+  async deleteThread(id: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean; ifEmpty?: boolean | 'unbound' } = {}): Promise<void> {
     const thread = this.getThread(id);
     if (this.loopx?.handoffLocked?.(id)) throw new HttpError(409, 'Keep the original session for its managed Agent', { code: 'handoff_locked' });
     if (this.running.has(id)) throw new HttpError(409, 'cancel the running turn before deleting this thread');
@@ -2976,6 +2987,10 @@ export class ThreadManager {
     const assertEmpty = () => {
       const current = this.store.getThread(id);
       if (!current) throw new HttpError(404, `no such thread: ${id}`);
+      // A user can bind an empty setup thread while the scheduler awaits admission or cleanup.
+      if (opts.ifEmpty === 'unbound' && this.store.hasBoundSchedule(id)) {
+        throw new HttpError(409, 'thread is bound to a schedule');
+      }
       const hasQueued = (this.queues.get(id)?.length ?? 0) > 0 || this.modelQueues.has(id);
       const hasTurns = this.store.listEventsOfType(id, 'turn.started').length > 0 || this.store.listEventsOfType(id, 'turn.done').length > 0;
       if (this.running.has(id) || current.status === 'running' || hasQueued || hasTurns || Boolean(current.agentSessionId)) {
@@ -3231,7 +3246,8 @@ export class ThreadManager {
     const interrupted: Array<{ threadId: string; turnId: string }> = [];
     for (const thread of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
       if (thread.status !== 'running') continue;
-      const turnId = this.store.openTurn(thread.id);
+      // A concurrent goal control has its own transcript entry but never owns the running turn.
+      const turnId = this.store.openTurn(thread.id, { skipControls: true });
       if (turnId) {
         this.emitThreadEvent(thread.id, turnId, 'turn.error', {
           message: 'The hub restarted while this turn was running.',
@@ -3241,7 +3257,33 @@ export class ThreadManager {
       }
       this.store.updateThread(thread.id, { status: turnId ? 'error' : 'idle' });
     }
+    this.restoreQueuedUserText();
     return interrupted;
+  }
+
+  /** Restore accepted ordinary text as an owner-actionable draft. It never starts a turn. */
+  private restoreQueuedUserText(): void {
+    const rows = this.store.listQueuedUserText();
+    this.store.transaction(() => {
+      for (const row of rows) {
+        // A crash after the acceptance receipt but before cleanup must not
+        // create a second manual retry on the next boot.
+        if (this.store.hasSteeredQueuedUserText(row.threadId, row.id)) {
+          this.store.removeQueuedUserText(row.threadId, row.id);
+          continue;
+        }
+        const items = this.queues.get(row.threadId) ?? [];
+        if (items.some(q => q.id === row.id)) continue;
+        const queued: QueuedTurn = {
+          id: row.id, text: row.text, displayText: row.text, images: [], videos: [],
+          workMode: row.workMode, fromUser: true, durable: true, recovery: 'pending',
+          error: 'The hub restarted before delivery was confirmed. Review before retrying.',
+        };
+        // Startup precedes subscribers. Avoid appending a thread.updated event on every boot.
+        items.push(queued);
+        this.queues.set(row.threadId, items);
+      }
+    });
   }
 
   /** How many hub-only turns may be skipped while matching the agent's history. See syncThread. */
@@ -3733,7 +3775,8 @@ export class ThreadManager {
   private async startTurnReady(
     threadId: string,
     input: { [routerSignalKeys]?: string[]; [subscribedSignal]?: SubscribedWorkerInput; voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; childTaskReport?: ChildTaskReport; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; expectedLastTurnId?: string | null },
-    delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
+    delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void;
+      onCommit?: { events: StoredEvent[]; notify: () => void } },
     fromQueue = false,
     reservedTurnId?: string,
     admission?: QueuedTurn['beforeStart'] | HandoffAdmission,
@@ -3784,7 +3827,8 @@ export class ThreadManager {
       const goalAction = originalText === '/goal' ? 'show' : originalText === '/goal pause' ? 'pause' : originalText === '/goal clear' ? 'clear' : null;
       const adapter = this.adapters.get(thread.agent);
       const session = this.sessions.get(threadId);
-      if (this.running.has(threadId) && !delivery && goalAction && !rawImages.length && !mentions && adapter?.capabilities.goal?.controls.includes(goalAction)) {
+      // Scheduled turns need transactional admission. They must take the busy path below.
+      if (this.running.has(threadId) && !delivery && input.scheduled !== true && goalAction && !rawImages.length && !mentions && adapter?.capabilities.goal?.controls.includes(goalAction)) {
         if (!session?.controlGoal) throw new HttpError(409, '智能体正在启动，请稍后重试目标操作。');
         // A control must not wait behind the work it is supposed to stop. It has its own
         // transcript entry, but does not claim or release the running turn's lock/hooks.
@@ -3835,6 +3879,10 @@ export class ThreadManager {
         queued.routerSignalKeys = signalKeys;
       }
       claimHandoff();
+      if (humanAttachments && queued.fromUser && !queued.images.length && isDirectGuidance(queued) && this.ordinaryQueueTarget(thread)) {
+        this.persistQueuedText(threadId, queued);
+        queued.durable = true;
+      }
       this.setQueue(threadId, [...queue, queued]);
       return { queued: true, id: queued.id };
     }
@@ -3853,7 +3901,8 @@ export class ThreadManager {
     const fromUser = Boolean(input.fromUser && !delivery && this.coordination?.isMember(threadId));
     // A resent prompt (a retry, a handover) carries its blocks already: they are not attached twice.
     const gate: InjectionGate = (kind, block) => !rawText.includes(`<loopx-context kind="${kind}">`) && !rawText.includes(`<loochat-${kind}>`) && this.injections.needed(threadId, kind, block);
-    const coordinated = slashCommand ? rawText : rawText ? (this.coordination?.instructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) ?? rawText) : '';
+    const prepared = !slashCommand && rawText ? this.coordination?.prepareInstructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) : undefined;
+    const coordinated = prepared?.text ?? rawText;
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
     const interruptedContext = !bare && !slashCommand && Boolean(rawText) && !input.voiceSummary && !input.handover
@@ -3935,7 +3984,7 @@ export class ThreadManager {
     if (askProgress) this.reportTurns.add(turnId);
     const restoreSeat = input.handoverFrom ? this.coordination?.handoverCheckpoint(input.handoverFrom) : undefined;
     try {
-      this.store.transaction(() => {
+      const publishDirectNotice = this.store.transaction(() => {
         if (input[routerSignalKeys]?.length) {
           this.lark.checkRouterAdmission(threadId, input[routerSignalKeys]);
           this.store.routerSignals.record(input[routerSignalKeys], threadId, turnId, 'started', thread.cwd);
@@ -3963,7 +4012,7 @@ export class ThreadManager {
           this.store.updateThread(threadId, { title });
           this.store.setTitleBy(threadId, 'default');
         }
-        this.emitThreadEvent(threadId, turnId, 'turn.started', {
+        const started = this.emitThreadEvent(threadId, turnId, 'turn.started', {
           text: promptText,
           ...(input.channel ? { channel: input.channel } : {}),
           ...(input.childTaskReport ? { childTaskReport: input.childTaskReport } : {}),
@@ -3986,9 +4035,22 @@ export class ThreadManager {
           ...(input.scheduled === true ? { scheduled: true } : {}),
           ...(input.review === true ? { review: true } : {}),
           ...(input.proactive === true ? { proactive: true } : {}),
-        });
+        }, delivery?.onCommit?.events);
+        if (prepared?.direct) return this.coordination?.recordDirectNotice(started, prepared.direct);
       });
+      publishDirectNotice?.();
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
+    if (delivery?.onCommit) {
+      // The turn is already durable. A disconnected observer cannot undo admission, silence
+      // another observer, or stop the runner for the turn SQLite says has started.
+      const notify = (observer: () => void) => {
+        try { observer(); } catch (error) { console.warn('Could not publish a committed quota retry', error); }
+      };
+      for (const event of delivery.onCommit.events) {
+        for (const listener of this.listeners) notify(() => listener(event));
+      }
+      notify(delivery.onCommit.notify);
+    }
     void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
   }
@@ -4078,7 +4140,8 @@ export class ThreadManager {
       });
     }
   }
-  async retryAutoHandoverTurn(id: string, failedTurn: string): Promise<void> {
+  async retryAutoHandoverTurn(id: string, failedTurn: string,
+    resume?: { resetsAt: string | null; claim: () => void; committed: () => void }): Promise<void> {
     await this.stopBackgroundTurn(id);
     const failed = this.store.listTurnEvents(id, failedTurn).find(e => e.type === 'turn.started');
     if (!failed) throw new HttpError(409, 'failed turn not found');
@@ -4089,9 +4152,16 @@ export class ThreadManager {
     });
     const text = String(failed.data.displayText ?? failed.data.text ?? '');
     const turnId = randomUUID();
+    const onCommit = resume ? { events: [] as StoredEvent[], notify: resume.committed } : undefined;
     await this.startTurn(id, { text: failed.data.hiddenPrompt ? failed.data.text : text, ...(failed.data.hiddenPrompt ? { displayText: text } : {}), channel: failed.data.channel as TurnChannel | undefined, ...(failed.data.childTaskReport ? { childTaskReport: failed.data.childTaskReport as ChildTaskReport } : {}), images, videos: ((failed.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), autoContinuation: true }, {
       turnId, source: { retry: failedTurn }, displayText: text,
-      claim: () => this.coordination?.retryHandoverTurn(id, failedTurn, turnId),
+      onCommit,
+      claim: () => {
+        resume?.claim();
+        this.coordination?.retryHandoverTurn(id, failedTurn, turnId);
+        if (resume && onCommit) this.emitThreadEvent(id, null, 'handover.resume',
+          { ...(resume.resetsAt ? { resetsAt: resume.resetsAt } : {}) }, onCommit.events);
+      },
     }, true);
   }
 
@@ -4157,6 +4227,11 @@ export class ThreadManager {
       // A subscription is bound to the original matter and Worker. Its durable receipt owns replay.
       const held: QueuedTurn[] = [];
       const transferable = queue.filter(item => {
+        // A draft awaiting confirmation stays where the person left it.
+        if (item.recovery && item.error) {
+          held.push(item);
+          return false;
+        }
         // A handoff authorized for one thread cannot claim a turn in a fork.
         if (item.handoff) {
           const conflict = new HttpError(409, 'user_intervened');
@@ -4167,6 +4242,10 @@ export class ThreadManager {
         if (!item[subscribedSignal]) return true;
         this.store.stopQueuedWorkerSignal(item[subscribedSignal], 'unconfirmed');
         return false;
+      });
+      const durable = transferable.filter(item => item.durable);
+      if (durable.length) this.store.transaction(() => {
+        for (const item of durable) this.store.moveQueuedUserText(id, fork.id, item.id);
       });
       this.setQueue(id, held);
       this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...transferable]);
@@ -4184,10 +4263,38 @@ export class ThreadManager {
     const videos = this.attachments.videos(threadId, taken.videos);
     if (taken[subscribedSignal]) this.store.stopQueuedWorkerSignal(taken[subscribedSignal], 'withdrawn');
     this.withdrawRouterSignals(threadId, [taken]);
+    if (taken.durable) this.store.removeQueuedUserText(threadId, queuedId);
     taken.handoff?.onDiscard();
     this.setQueue(threadId, queue.filter((q) => q.id !== queuedId));
     this.startNextQueued(threadId);
     return { text: taken.displayText ?? taken.text, images: taken.images, ...(videos.length ? { videos } : {}), ...(taken.mentions ? { mentions: taken.mentions } : {}) };
+  }
+
+  /** Changes the order of waiting messages in this thread without starting or interrupting turns. */
+  reorderQueued(threadId: string, ids: unknown): void {
+    this.getThread(threadId);
+    if (!Array.isArray(ids) || ids.length === 0) throw new HttpError(400, 'ids must be a non-empty array');
+    const seen = new Set<string>();
+    const requested: string[] = [];
+    for (const raw of ids) {
+      if (typeof raw !== 'string' || !raw.trim() || raw !== raw.trim() || seen.has(raw)) {
+        throw new HttpError(400, 'ids must contain unique non-empty strings');
+      }
+      seen.add(raw);
+      requested.push(raw);
+    }
+    const queue = this.queues.get(threadId) ?? [];
+    const byId = new Map(queue.map((q) => [q.id, q]));
+    for (const id of requested) {
+      if (!byId.has(id)) throw new HttpError(409, 'waiting message is no longer queued');
+    }
+    const next = [
+      ...requested.map((id) => byId.get(id)!),
+      ...queue.filter((q) => !seen.has(q.id)),
+    ];
+    const durableIds = next.filter((q) => q.durable).map((q) => q.id);
+    if (durableIds.length > 1) this.store.reorderQueuedUserText(threadId, durableIds);
+    this.setQueue(threadId, next);
   }
 
   private nonInterruptingQueue(thread: ThreadRecord, q: QueuedTurn): boolean {
@@ -4243,9 +4350,15 @@ export class ThreadManager {
     if (!chosen) throw new HttpError(404, 'no such waiting message');
     this.assertExpectedLastTurn(threadId, chosen.expectedLastTurnId);
     const rest = queue.filter(q => q !== chosen);
-    const priority = this.nonInterruptingQueue(thread, chosen);
+    // A restored prompt belongs to its own turn. It must neither interrupt nor
+    // steer a different turn that the user started after the restart.
+    if (chosen.recovery) {
+      this.assertRecoveryTarget(thread);
+      chosen.recovery = 'retry';
+    }
+    const priority = !!chosen.recovery || this.nonInterruptingQueue(thread, chosen);
     const run = this.running.get(threadId);
-    const session = priority && !this.dispatchingQueues.has(threadId) ? this.steeringSession(thread, chosen) : undefined;
+    const session = priority && !chosen.recovery && !this.dispatchingQueues.has(threadId) ? this.steeringSession(thread, chosen) : undefined;
     if (session?.steer && run) {
       // Claim before awaiting the RPC. A turn finish, repeated click or queue
       // drain must not send the same guidance as a second prompt.
@@ -4260,9 +4373,19 @@ export class ThreadManager {
             else this.prioritizeQueued(threadId, chosen, this.queues.get(threadId) ?? []);
             return;
           }
-          this.emitThreadEvent(threadId, run.turnId, 'turn.steered', {
-            text: chosen.text, ...(images.length ? { images } : {}),
-          });
+          try {
+            this.store.transaction(() => {
+              this.emitThreadEvent(threadId, run.turnId, 'turn.steered', {
+                text: chosen.text, queuedId: chosen.id, ...(images.length ? { images } : {}),
+              });
+              if (chosen.durable) this.store.removeQueuedUserText(threadId, chosen.id);
+            });
+          } catch (error) {
+            // Keep a visible manual retry when the acceptance receipt could not
+            // be committed. The durable row remains because the transaction rolled back.
+            this.restoreQueueError(threadId, chosen, error);
+            throw error;
+          }
         }, error => {
           // Stop may have already returned the remaining queue. This item
           // was claimed separately, so keep one manual retry even then.
@@ -4313,6 +4436,21 @@ export class ThreadManager {
     this.setQueue(threadId, [{ ...q, error: message || 'Message delivery failed' }, ...(this.queues.get(threadId) ?? [])]);
   }
 
+  private ordinaryQueueTarget(thread: ThreadRecord): boolean {
+    const { id } = thread;
+    return !this.isLoopxThread(id) && !this.coordination?.metadata(id) && !this.voiceThreads.has(id)
+      && !thread.archivedAt && !thread.writing
+      && this.personal.router.status().threadId !== id;
+  }
+
+  private assertRecoveryTarget(thread: ThreadRecord): void {
+    if (!this.ordinaryQueueTarget(thread)) throw new HttpError(409, 'This conversation changed. Edit the recovered message before sending.');
+  }
+
+  private persistQueuedText(threadId: string, q: QueuedTurn): void {
+    this.store.saveQueuedUserText(threadId, q.id, q.text, q.workMode ?? 'execute');
+  }
+
   private syncQueuedInput(threadId: string): void {
     // Dequeue transfers ownership through async admission to the foreground
     // turn. Do not signal an empty queue in either handoff window.
@@ -4339,8 +4477,18 @@ export class ThreadManager {
     else this.queues.delete(threadId);
     const input = { [subscribedSignal]: next[subscribedSignal], [routerSignalKeys]: next.routerSignalKeys, workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, ...(next.childTaskReport ? { childTaskReport: next.childTaskReport } : {}), voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.expectedLastTurnId !== undefined ? { expectedLastTurnId: next.expectedLastTurnId } : {}) };
     if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
-    this.startTurn(threadId, input, undefined, true, undefined, next.handoff ?? next.beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
-      if (next.handoff?.withdrawn) return;
+    // Dequeue can await discovery and coordination. Stop still owns the draft
+    // until this hook runs inside the transaction that records turn.started.
+    const admission = next.durable ? { item: next, withdrawn: false } : undefined;
+    if (admission) this.admittingUserText.set(threadId, admission);
+    const beforeStart = admission ? () => {
+      if (admission.withdrawn) throw new HttpError(409, 'queued message withdrawn');
+      if (next.recovery) this.assertRecoveryTarget(this.getThread(threadId));
+      this.admittingUserText.delete(threadId);
+      this.store.removeQueuedUserText(threadId, next.id);
+    } : next.handoff ?? next.beforeStart;
+    this.startTurn(threadId, input, undefined, true, undefined, beforeStart, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+      if (next.handoff?.withdrawn || admission?.withdrawn) return;
       if (err instanceof NativeTurnPreemptedQueue) {
         if (this.store.getThread(threadId)) this.setQueue(threadId, [next, ...(this.queues.get(threadId) ?? [])]);
         else next.handoff?.onDiscard();
@@ -4360,6 +4508,7 @@ export class ThreadManager {
       else if (err instanceof HttpError && err.status === 409 && err.message === 'user_intervened') next.handoff?.onDiscard(err);
       this.restoreQueueError(threadId, next, err);
     }).finally(() => {
+      if (admission) this.admittingUserText.delete(threadId);
       this.finishQueueDispatch(threadId);
     });
   }
@@ -4383,7 +4532,7 @@ export class ThreadManager {
     this.getThread(threadId);
     if (!opts.keepQueue) await this.coordination?.beforeStop(threadId);
     opts.authorize?.();
-    const waiting = opts.keepQueue ? [] : this.queues.get(threadId) ?? [];
+    const waiting = opts.keepQueue ? [] : [...(this.queues.get(threadId) ?? [])];
     if (!opts.keepQueue) {
       const keys = this.store.routerSignals.waiting(threadId);
       if (keys.length) this.store.transaction(() => this.store.routerSignals.withdraw(keys, threadId, this.getThread(threadId).cwd));
@@ -4393,6 +4542,12 @@ export class ThreadManager {
     }
     let droppedHandoffs = 0;
     if (!opts.keepQueue) {
+      const admission = this.admittingUserText.get(threadId);
+      if (admission) {
+        admission.withdrawn = true;
+        this.admittingUserText.delete(threadId);
+        waiting.unshift(admission.item);
+      }
       droppedHandoffs = this.withdrawQueuedHandoffs?.(threadId) ?? 0;
       for (const [handoff, owner] of this.admittingHandoffs) {
         if (owner !== threadId) continue;
@@ -4421,6 +4576,10 @@ export class ThreadManager {
       }
       throw error;
     }
+    const durable = drafts.filter(item => item.durable);
+    if (durable.length) this.store.transaction(() => {
+      for (const item of durable) this.store.removeQueuedUserText(threadId, item.id);
+    });
     const mentions = drafts.flatMap(q => q.mentions ?? []);
     const dropped = drafts.map(q => q.displayText ?? q.text).filter(Boolean);
     return { dropped, ...(mentions.length ? { mentions } : {}), ...(droppedHandoffs ? { droppedHandoffs } : {}) };
@@ -4457,6 +4616,7 @@ export class ThreadManager {
     if (!p) return false;
     if (!('cancelled' in decision) && !this.approvalTurnIsCurrent(p.threadId, p.turnId)) {
       this.approvals.delete(approvalId);
+      this.approvalChanges++;
       p.resolve({ cancelled: true });
       return false;
     }
@@ -4464,6 +4624,7 @@ export class ThreadManager {
       throw new HttpError(400, `not one of the offered options: ${decision.optionId}`);
     }
     this.approvals.delete(approvalId);
+    this.approvalChanges++;
     p.resolve(decision);
     return true;
   }
@@ -4531,6 +4692,7 @@ export class ThreadManager {
     const isChildTaskReport = Boolean(start?.data.childTaskReport);
     if (!start?.data.handover && !start?.data.control) this.autoHandover.reserve(thread.id, turnId);
     let finalStatus: ThreadRecord['status'] = 'idle';
+    let finishPark: ((parked: boolean) => void) | undefined;
     // A finished turn is something new to look at. A turn the user stopped is not.
     let unread = true;
     let silentDigest = false;
@@ -4611,6 +4773,7 @@ export class ThreadManager {
         finalStatus = 'error';
         const message = result.error ?? 'agent error';
         const code = result.errorCode ?? (this.adapters.get(thread.agent)?.planExhausted?.(message) ? 'plan_exhausted' : undefined);
+        if (code === 'plan_exhausted') finishPark = this.quotaResume.afterExhaustion(thread.id);
         this.emitThreadEvent(thread.id, turnId, 'turn.error', {
           message,
           ...(code ? { code, ...(code === 'permission_refused' ? { refused: result.refused ?? [] } : {}) } : {}),
@@ -4647,6 +4810,7 @@ export class ThreadManager {
       finalStatus = 'error';
       const message = err instanceof Error ? err.message : String(err);
       const exhausted = this.adapters.get(thread.agent)?.planExhausted?.(message);
+      if (exhausted) finishPark = this.quotaResume.afterExhaustion(thread.id);
       this.emitThreadEvent(thread.id, turnId, 'turn.error', { message, ...(exhausted ? { code: 'plan_exhausted' } : {}) });
       await this.dropSession(thread.id);
     } finally {
@@ -4682,16 +4846,14 @@ export class ThreadManager {
         void this.refreshGoal(thread.id);
         const settling = this.autoHandover.settled(thread.id, turnId);
         this.settlingHandovers.add(settling);
-        let settled: SettledOutcome = 'none';
-        try { settled = await settling; } finally { this.settlingHandovers.delete(settling); }
-        // The turn died of plan exhaustion and the handover did not move the work away: a spot
-        // where the resume watch belongs (armed here when the global setting is on, by the
-        // exhausted turn's card otherwise).
-        const failed = this.store.listTurnEvents(thread.id, turnId).find(e => e.type === 'turn.error');
-        if (failed?.data.code === 'plan_exhausted' && settled !== 'moved') {
-          if (!this.running.has(thread.id) && !this.threadView(thread.id).waiting) this.quotaResume.parked(thread.id);
-        } else {
-          this.startNextQueued(thread.id);
+        let parked = false;
+        try {
+          const settled = await settling;
+          if (finishPark && settled !== 'moved') parked = !this.running.has(thread.id) && !this.threadView(thread.id).waiting;
+          else this.startNextQueued(thread.id);
+        } finally {
+          this.settlingHandovers.delete(settling);
+          finishPark?.(parked);
         }
       }
     }
@@ -5196,7 +5358,19 @@ export class ThreadManager {
         if (req.signal?.aborted || !this.approvalTurnIsCurrent(threadId, turnId)) return Promise.resolve({ cancelled: true });
         // A Goal conversation never asks the person: what its sandbox does not allow is simply refused.
         const refused = this.loopx?.refuse(threadId, req);
-        if (refused) return Promise.resolve(refused);
+        if (refused) {
+          // A refusal nobody can see reads as a stuck chat. Leave one compact line saying
+          // what the Goal permission blocked, so the turn settles with visible feedback.
+          const permission = this.loopx?.binding(threadId)?.permission;
+          this.emitThreadEvent(threadId, turnId, 'agent.notice', {
+            text: req.title,
+            readonlyRefusal: true,
+            ...(permission ? { permission } : {}),
+            // The person watching the chat needs the line on the desk, not on the phone.
+            proactive: true,
+          });
+          return Promise.resolve(refused);
+        }
         const approvalId = randomUUID();
         return new Promise<ApprovalDecision>((resolve) => {
           const cancel = () => this.resolveApproval(approvalId, { cancelled: true });
@@ -5213,6 +5387,7 @@ export class ThreadManager {
               resolve(decision);
             },
           });
+          this.approvalChanges++;
           req.signal?.addEventListener('abort', cancel, { once: true });
           this.emitThreadEvent(threadId, turnId, 'approval.request', {
             approvalId,
@@ -5225,7 +5400,8 @@ export class ThreadManager {
     };
   }
 
-  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>): void {
+  private emitThreadEvent(threadId: string, turnId: string | null, type: EventType, data: Record<string, unknown>,
+    publishOnCommit?: StoredEvent[]): StoredEvent {
     if (turnId && (type === 'turn.done' || type === 'turn.error')) this.approvalTurns.delete(turnId);
     if (type === 'turn.done' && turnId && this.quietTurns.has(turnId) && data.stopReason !== 'cancelled') data = { ...data, quiet: true };
     if (type === 'turn.started') {
@@ -5242,7 +5418,9 @@ export class ThreadManager {
     const stored = this.store.appendEvent(threadId, turnId, type, data);
     // Turn timing is computed once, when the turn ends; a deferred task keeps it off the turn's tail.
     if (turnId && (type === 'turn.done' || type === 'turn.error') && !data.imported && !data.fromTerminal) this.recordTurnStats(threadId, turnId);
-    for (const l of this.listeners) l(stored);
+    if (publishOnCommit) publishOnCommit.push(stored);
+    else for (const listener of this.listeners) listener(stored);
+    return stored;
   }
 
   /** Store a finished turn's timing in the background; a failed run is recomputed on the next read. */

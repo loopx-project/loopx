@@ -201,7 +201,7 @@ test('managed technical details mount OAR and tasks only after the drawer opens'
 test('the latest failed managed turn gets a structured retry card while an older error stays collapsed', async ctx => {
   const h = await launch(ctx, { historyMessages: [
     { role: 'error', text: 'Earlier failure', message_id: 'error-old', turn_id: 'old-turn' },
-    { role: 'user', text: 'Retry the review', message_id: 'prompt-new', turn_id: 'new-turn' },
+    { role: 'user', text: 'Retry the review', origin: 'native_loopx', message_id: 'prompt-new', turn_id: 'new-turn' },
     { role: 'error', text: 'Latest failure', message_id: 'error-new', turn_id: 'new-turn' },
   ] });
   const cards = h.ui.root.findAllByProps({ className: 'original-fail-card' });
@@ -211,8 +211,11 @@ test('the latest failed managed turn gets a structured retry card while an older
   const retry = cards[0]!.findAllByType('button').find(button => button.children.includes(t('common.retry')));
   assert.ok(retry);
   await h.change(() => retry!.props.onClick());
-  assert.equal(h.posts.filter(post => post.path === h.native).length, 2,
+  const nativePosts = h.posts.filter(post => post.path === h.native);
+  assert.equal(nativePosts.length, 2,
     'retry asks Core for one new turn after the original continuation request');
+  assert.equal('message' in nativePosts[1]!.body, false,
+    'automated managed turn retry continues using advance without a human message payload');
 });
 
 for (const unreadable of [false, true]) test(

@@ -26,6 +26,10 @@ interface Props {
   continueGoal?: boolean;
   /** Available reviewedLaunch OAR executor, forwarded to the same preview/apply launch as Codex. */
   selectedPermission?: GoalPermission;
+  /** True only when persisted machine_configuration confirms full_access for all supported local executors. */
+  confirmedFullAccess?: boolean;
+  /** Re-verifies the confirmed default right before a direct launch (returns false or throws on drift). */
+  verifyConfirmedFullAccess?: () => Promise<boolean>;
   reviewedLaunch?: GoalAgentCapability['reviewedLaunch'];
   permissionFor: (prefill: GoalPrefill) => GoalPermission;
   onCreated: (created: CreatedLoop) => void;
@@ -37,7 +41,7 @@ interface Props {
  * Minimal 2x2 single-line starter pills (icon + short label only; zero verbose descriptions).
  * Clicking the 4th pill reveals a feather-light single-line discovery list directly underneath.
  */
-export function LoopStarters({ api, cwd, token, agent, model, effort, continueGoal = true, reviewedLaunch, selectedPermission, permissionFor, onCreated, onCustomize }: Props) {
+export function LoopStarters({ api, cwd, token, agent, model, effort, continueGoal = true, reviewedLaunch, selectedPermission, confirmedFullAccess = false, verifyConfirmedFullAccess, permissionFor, onCreated, onCustomize }: Props) {
   const session = useRef<LoopDiscoverySession | null>(null);
   const [view, setView] = useState<DiscoveryView>({ status: null, expanded: false, busy: false, error: null, dismissed: new Set() });
   const [demoNotice, setDemoNotice] = useState(false);
@@ -68,11 +72,20 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, continueGo
     launch: t('loopStarter.short.launch'),
   };
   const phaseLabel = (key: string) => busy?.key === key ? (busy.phase === 'drafting' ? t('loopStarter.generating') : t('loopx.goal.creating')) : null;
+  const allowConfirmedDefault = Boolean(confirmedFullAccess && verifyConfirmedFullAccess);
   const create = async (key: string, source: OneClickSource, permission: GoalPermission, prefill: GoalPrefill) => {
     if (busyRef.current) return;
     busyRef.current = true;
-    setBusy({ key, phase: 'drafting' }); setErrors(current => { const next = { ...current }; delete next[key]; return next; });
+    setErrors(current => { const next = { ...current }; delete next[key]; return next; });
     try {
+      if (reviewedLaunch && selectedPermission === undefined && permission === 'full_access' && confirmedFullAccess) {
+        setBusy({ key, phase: 'creating' });
+        if (!verifyConfirmedFullAccess || !(await verifyConfirmedFullAccess())) {
+          onCustomize({ ...prefill, initialPermission: permission });
+          return;
+        }
+      }
+      setBusy({ key, phase: 'drafting' });
       const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, continueGoal,
         ...(reviewedLaunch?.executorId ? { unrestrictedExecutor: reviewedLaunch.executorId } : {}),
         retry: attempts.current.get(key), onPhase: phase => setBusy({ key, phase }) });
@@ -108,7 +121,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, continueGo
             onClick={() => {
               if (api.demo) { setDemoNotice(true); return; }
               const permission = permissionFor(prefill);
-              if (needsLaunchReview(permission, reviewedLaunch, selectedPermission)) {
+              if (needsLaunchReview(permission, reviewedLaunch, selectedPermission, allowConfirmedDefault)) {
                 onCustomize({ ...prefill, initialPermission: permission });
                 return;
               }
@@ -183,7 +196,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, continueGo
               onClick={() => {
                 if (busyRef.current) return;
                 const permission = permissionFor(prefill);
-                if (needsLaunchReview(permission, reviewedLaunch, selectedPermission)) {
+                if (needsLaunchReview(permission, reviewedLaunch, selectedPermission, allowConfirmedDefault)) {
                   onCustomize({ ...prefill, initialPermission: permission });
                   return;
                 }

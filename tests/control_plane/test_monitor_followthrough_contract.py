@@ -753,7 +753,8 @@ def test_todo_help_distinguishes_assignment_from_lifecycle_actor() -> None:
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_overdue_lower_priority_poll_returns_to_original_work(tmp_path, provider):
+@pytest.mark.parametrize("restricted_priority", [None, "P2", "P0"], ids=["ordinary", "restricted-p2", "restricted-p0"])
+def test_overdue_lower_priority_poll_returns_to_original_work(tmp_path, provider, restricted_priority):
     from test_replan_context_evidence import _settled_pair
     from test_replan_context_order import _append_runs
 
@@ -762,6 +763,14 @@ def test_overdue_lower_priority_poll_returns_to_original_work(tmp_path, provider
         registry_path=registry, goal_id=GOAL_ID, role="agent", claimed_by=AGENT_ID,
         text="[P1] Validate the original result.", task_class="advancement_task",
     )
+    if restricted_priority is not None:
+        add_goal_todo(
+            registry_path=registry, goal_id=GOAL_ID, role="agent", claimed_by=AGENT_ID,
+            text=f"[{restricted_priority}] Check restricted material.", task_class="continuous_monitor",
+            action_kind="private_material",
+            monitor_metadata={"target_key": "restricted", "cadence": "1h",
+                              "next_due_at": "1999-01-01T00:00:00Z", "expires_at": "2099-01-01T00:00:00Z"},
+        )
     monitor = add_goal_todo(
         registry_path=registry, goal_id=GOAL_ID, role="agent", claimed_by=AGENT_ID,
         text="[P2] Inspect the dependency.", task_class="continuous_monitor",
@@ -772,9 +781,24 @@ def test_overdue_lower_priority_poll_returns_to_original_work(tmp_path, provider
     index.parent.mkdir(parents=True, exist_ok=True)
     row, _ = _settled_pair(goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=work["todo_id"])
     _append_runs(index, dict(row, delivery_outcome="outcome_progress"))
+    if restricted_priority == "P0":
+        planned = run_json_cli(
+            "turn", "plan", "--goal-id", GOAL_ID, "--agent-id", AGENT_ID,
+            "--turn-instance-id", "managed-catchup-preview",
+            "--host", "generic-cli", "--execution-mode", "isolated-headless",
+            registry_path=registry, runtime_root=runtime,
+        )
+        assert planned["work_contract"]["selected_todo"]["todo_id"] == monitor["todo_id"]
+        assert "overdue_monitor_turn" in planned["work_contract"]["work_lane_contract"]["reason_codes"]
     args, guard = _check_monitor_turn("2026-08-21T10:48:02.405Z", registry, runtime)
     assert guard["selected_todo"]["todo_id"] == monitor["todo_id"]
+    summary = guard["agent_todo_summary"]
+    assert summary["monitor_due_count"] == (2 if restricted_priority else 1)
+    assert summary["overdue_monitor_turn"] == {"todo_id": monitor["todo_id"], "after_todo_id": work["todo_id"]}
     assert "overdue_monitor_turn" in guard["work_lane_contract"]["reason_codes"]
+    repeated = run_json_cli(*args, registry_path=registry, runtime_root=runtime)
+    assert repeated["selected_todo"]["todo_id"] == monitor["todo_id"]
+    assert repeated["heartbeat_receipt"]["settlement_identity"] == guard["heartbeat_receipt"]["settlement_identity"]
     poll = run_json_cli(
         "quota", "monitor-poll", *args[2:], "--todo-id", monitor["todo_id"],
         "--target-key", "public:release", "--result-hash", "unchanged", "--execute",
@@ -802,10 +826,10 @@ def test_age_only_changes_an_unbound_repeat_offer_and_peer_watch_is_diagnostic()
     delivery = dict(agent_id=AGENT_ID, classification="validated_progress", todo_id="todo_verify",
                     delivery_outcome="outcome_progress", generated_at="2026-01-01T00:00:00Z")
 
-    def decide(history, *, advance=work, monitor=poll, other=watch, **options):
+    def decide(history, *, advance=work, monitor=poll, other=watch, extra=(), **options):
         status = quota_status_payload(
             goal_id=GOAL_ID, status="active", recommended_action="Verify result.",
-            agent_todo_items=[advance, monitor, other], latest_runs=history,
+            agent_todo_items=[advance, monitor, other, *extra], latest_runs=history,
             coordination={"registered_agents": [AGENT_ID, peer]},
         )
         return build_quota_should_run(status, goal_id=GOAL_ID, agent_id=AGENT_ID, **options)
@@ -816,6 +840,34 @@ def test_age_only_changes_an_unbound_repeat_offer_and_peer_watch_is_diagnostic()
     alert = initial["agent_todo_summary"]["stale_peer_watches"]
     assert alert["count"] == 1 and alert["items"][0]["todo_id"] == "todo_watch"
     assert decide([delivery])["selected_todo"]["todo_id"] == "todo_poll"
+    for boundary in (
+        {"action_kind": "private_material"},
+        {"action_kind": "local_department_doc"},
+        {"result_hash": "private_boundary_no_authorized_read"},
+    ):
+        sole_restricted = decide([delivery], monitor=dict(poll, **boundary))
+        assert sole_restricted["selected_todo"]["todo_id"] == "todo_verify"
+        assert "overdue_monitor_turn" not in sole_restricted["agent_todo_summary"]
+        for prio in ("P2", "P0"):
+            restricted = dict(poll, **boundary, todo_id="todo_restricted", priority=prio,
+                              text=f"[{prio}] Restricted poll.", next_due_at="1999-01-01T00:00:00Z")
+            fresh_mixed = decide([], other=restricted)
+            assert fresh_mixed["selected_todo"]["todo_id"] == "todo_verify"
+            assert fresh_mixed["work_lane_contract"]["auxiliary_monitor_poll"]["selected_todo_id"] == "todo_poll"
+            mixed = decide([delivery], other=restricted)
+            assert mixed["selected_todo"]["todo_id"] == "todo_poll"
+            assert mixed["agent_todo_summary"]["monitor_due_count"] == 2
+            assert mixed["agent_todo_summary"]["overdue_monitor_turn"] == {
+                "todo_id": "todo_poll", "after_todo_id": "todo_verify",
+            }
+            urgent = dict(poll, todo_id="todo_urgent", priority="P0", text="[P0] Urgent poll.",
+                          next_due_at="1999-06-01T00:00:00Z")
+            with_urgent = decide([delivery], other=restricted, extra=(urgent,))
+            assert with_urgent["selected_todo"]["todo_id"] == "todo_urgent"
+            assert "overdue_monitor_turn" not in with_urgent["agent_todo_summary"]
+            unclaimed = decide([delivery], monitor=dict(poll, claimed_by=None), other=restricted)
+            assert unclaimed["selected_todo"]["todo_id"] == "todo_verify"
+            assert "overdue_monitor_turn" not in unclaimed["agent_todo_summary"]
     checked = {"agent_id": AGENT_ID, "classification": "quota_monitor_poll",
                "generated_at": "2026-01-01T01:00:00Z", "monitor_event": {"todo_id": "todo_poll"}}
     for guard in (
@@ -828,7 +880,6 @@ def test_age_only_changes_an_unbound_repeat_offer_and_peer_watch_is_diagnostic()
         decide([delivery], monitor=dict(poll, required_capabilities=["network"]), available_capabilities=[]),
         decide([delivery], monitor=dict(poll, expires_at="2001-01-01T00:00:00Z")),
         decide([delivery], monitor=dict(poll, last_checked_at="2026-01-01T00:00:00Z")),
-        decide([delivery], monitor=dict(poll, action_kind="private_material")),
     ):
         assert guard["selected_todo"]["todo_id"] == "todo_verify"
     for other in (dict(watch, last_checked_at="2026-01-01T00:00:00Z"),

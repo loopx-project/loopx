@@ -29,10 +29,17 @@ from loopx.domain_packs.issue_fix import (
 )
 from loopx.todos import list_goal_todos, update_goal_todo
 from loopx.control_plane.todos.resume_condition import evaluate_todo_resume_conditions
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 GOAL_ID = "issue-fix-monitor-goal"
 AGENT_ID = "issue-fix-worker"
 PEER_AGENT_ID = "issue-fix-peer"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "issue-fix-mon-mat-rt-"):
+        yield
 
 
 def _fixture(
@@ -77,8 +84,7 @@ def _fixture(
 def _use_provider(state, registry, provider, monkeypatch, *, handoff_mode="soft_claim"):
     if handoff_mode == "hard_lease":
         state.write_text("---\nhandoff_mode: hard_lease\n---\n" + state.read_text())
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
-    isolate_sqlite_runtime(registry.parent, monkeypatch)
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
     initialize_canonical_source_fixture(registry.parent, GOAL_ID,
         state_path=state, provider=provider, handoff_mode=handoff_mode)
     state.unlink()

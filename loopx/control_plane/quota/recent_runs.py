@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from itertools import islice
 from typing import Any, cast
 
 
 from ..todos.contract import normalize_todo_claimed_by, normalize_todo_id
+from ..work_items.autonomous_replan_obligation import run_history_agent_id
 from ..work_items.delivery_outcome import MATERIAL_DELIVERY_OUTCOMES, PROGRESS_DELIVERY_OUTCOMES
 from ..work_items.progress_observation import _progress_turn_instance_id
 from .monitor_poll import QUOTA_MONITOR_POLL_CLASSIFICATION
@@ -35,14 +38,12 @@ def _run_is_unchanged_monitor_observation(run: dict[str, Any]) -> bool:
     if monitor_event.get("material_change") is True or run.get("material_change") is True:
         return False
     monitor_mode = str(monitor_event.get("monitor_mode") or "").strip()
+    if monitor_mode:
+        return (monitor_mode.endswith("_observed_without_material_transition")
+                or monitor_mode == "monitor_quiet_until_material_transition")
+    # Older poll rows without typed mode still carry the original health text.
     health_check = str(run.get("health_check") or "").strip().lower()
-    return bool(
-        monitor_mode.endswith("_observed_without_material_transition")
-        or "monitor observation unchanged" in health_check
-        or "due monitor observation unchanged" in health_check
-        or "external monitor observation unchanged" in health_check
-        or "monitor-only poll unchanged" in health_check
-    )
+    return "monitor observation unchanged" in health_check or "monitor-only poll unchanged" in health_check
 
 
 def _run_is_controller_bookkeeping(run: dict[str, Any]) -> bool:
@@ -52,6 +53,18 @@ def _run_is_controller_bookkeeping(run: dict[str, Any]) -> bool:
         or classification.startswith("quota_scheduler_")
         or classification in NON_WORK_RUN_CLASSIFICATIONS
     )
+
+
+def _lane_work(
+    runs: list[dict[str, Any]], agent_id: str | None, *, require_owner: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Peer and accounting traffic cannot use up a work window."""
+    for run in runs:
+        owner = normalize_todo_claimed_by(run.get("agent_id") if require_owner else run_history_agent_id(run))
+        if agent_id and owner != agent_id and (owner or require_owner):
+            continue
+        if not _run_is_controller_bookkeeping(run):
+            yield run
 
 
 def consecutive_unchanged_monitor_observations(
@@ -70,30 +83,17 @@ def consecutive_unchanged_monitor_observations(
 
     safe_agent_id = normalize_todo_claimed_by(agent_id)
     observations: list[dict[str, Any]] = []
-    for run in goal_latest_runs(status_payload, goal_id=goal_id)[: max(1, scan_limit)]:
-        run_agent_id = normalize_todo_claimed_by(run.get("agent_id"))
-        if safe_agent_id and run_agent_id and run_agent_id != safe_agent_id:
-            continue
-        if _run_is_controller_bookkeeping(run):
-            continue
+    work = _lane_work(goal_latest_runs(status_payload, goal_id=goal_id), safe_agent_id)
+    for run in islice(work, max(1, scan_limit)):
         if not _run_is_unchanged_monitor_observation(run):
             break
-        monitor_event = (
-            cast(dict[str, Any], run.get("monitor_event"))
-            if isinstance(run.get("monitor_event"), dict)
-            else {}
-        )
-        observations.append(
-            {
-                "classification": QUOTA_MONITOR_POLL_CLASSIFICATION,
-                "generated_at": run.get("generated_at"),
-                "agent_id": run_agent_id or None,
-                "todo_id": monitor_event.get("todo_id") or run.get("todo_id"),
-                "target_key": monitor_event.get("target_key") or run.get("target_key"),
-                "monitor_mode": str(monitor_event.get("monitor_mode") or "").strip()
-                or "monitor_observed_without_material_transition",
-            }
-        )
+        event = run.get("monitor_event")
+        event = event if isinstance(event, dict) else {}
+        observations.append({
+            **_observation(run),
+            "todo_id": event.get("todo_id") or run.get("todo_id"),
+            "target_key": event.get("target_key") or run.get("target_key"),
+        })
     return observations
 
 
@@ -176,16 +176,10 @@ def agent_delivery_history(
     """
     anchor = None
     seen: dict[str, str] = {}
-    first = True
-    for index, run in enumerate(runs):
-        if _run_is_controller_bookkeeping(run) or normalize_todo_claimed_by(run.get("agent_id")) != agent_id:
-            continue
-        if first:
-            # Preserve the existing raw continuity window. The lane-specific
-            # projection can contain additional work behind peer/ACK traffic.
-            if index < scan_limit:
-                anchor = _delivery_anchor(run, agent_id)
-            first = False
+    lane = _lane_work(runs, agent_id, require_owner=True)
+    for index, run in enumerate(lane):
+        if index == 0 and scan_limit > 0:
+            anchor = _delivery_anchor(run, agent_id)
         if run.get("classification") == QUOTA_MONITOR_POLL_CLASSIFICATION or isinstance(run.get("monitor_event"), dict):
             continue
         turn = _progress_turn_instance_id(run)
@@ -206,26 +200,27 @@ def recent_external_monitor_observation_unchanged(
     agent_id: str | None = None,
     scan_limit: int = 8,
 ) -> dict[str, Any] | None:
-    safe_agent_id = normalize_todo_claimed_by(agent_id)
-    for run in goal_latest_runs(status_payload, goal_id=goal_id)[: max(1, scan_limit)]:
-        run_agent_id = normalize_todo_claimed_by(run.get("agent_id"))
-        if safe_agent_id and run_agent_id and run_agent_id != safe_agent_id:
+    work = _lane_work(goal_latest_runs(status_payload, goal_id=goal_id), normalize_todo_claimed_by(agent_id))
+    for run in islice(work, max(1, scan_limit)):
+        if run.get("classification") != QUOTA_MONITOR_POLL_CLASSIFICATION:
             continue
-        if str(run.get("classification") or "") != QUOTA_MONITOR_POLL_CLASSIFICATION:
-            continue
-        monitor_event = cast(dict[str, Any], run.get("monitor_event")) if isinstance(run.get("monitor_event"), dict) else {}
-        monitor_mode = str(monitor_event.get("monitor_mode") or "").strip()
-        if monitor_event.get("material_change") is True:
+        event = run.get("monitor_event")
+        if run.get("material_change") is True or (isinstance(event, dict) and event.get("material_change") is True):
             return None
         if _run_is_unchanged_monitor_observation(run):
-            return {
-                "classification": QUOTA_MONITOR_POLL_CLASSIFICATION,
-                "generated_at": run.get("generated_at"),
-                "agent_id": run_agent_id or None,
-                "monitor_mode": monitor_mode or "monitor_observed_without_material_transition",
-                "reason": "recent monitor observation was unchanged",
-            }
+            return {**_observation(run), "reason": "recent monitor observation was unchanged"}
     return None
+
+
+def _observation(run: dict[str, Any]) -> dict[str, Any]:
+    event = run.get("monitor_event")
+    mode = event.get("monitor_mode") if isinstance(event, dict) else None
+    return {
+        "classification": QUOTA_MONITOR_POLL_CLASSIFICATION,
+        "generated_at": run.get("generated_at"),
+        "agent_id": normalize_todo_claimed_by(run_history_agent_id(run)) or None,
+        "monitor_mode": str(mode or "").strip() or "monitor_observed_without_material_transition",
+    }
 
 
 def latest_unchanged_monitor_observation(
@@ -233,7 +228,6 @@ def latest_unchanged_monitor_observation(
     *,
     goal_id: str,
     agent_id: str | None = None,
-    scan_limit: int = 8,
 ) -> dict[str, Any] | None:
     """Return an unchanged monitor poll only when it is the latest work event.
 
@@ -243,25 +237,8 @@ def latest_unchanged_monitor_observation(
     delivery.
     """
 
-    safe_agent_id = normalize_todo_claimed_by(agent_id)
-    for run in goal_latest_runs(status_payload, goal_id=goal_id)[: max(1, scan_limit)]:
-        run_agent_id = normalize_todo_claimed_by(run.get("agent_id"))
-        if safe_agent_id and run_agent_id and run_agent_id != safe_agent_id:
-            continue
-        classification = str(run.get("classification") or "").strip()
-        if _run_is_controller_bookkeeping(run):
-            continue
-        if classification != QUOTA_MONITOR_POLL_CLASSIFICATION:
-            return None
-        monitor_event = cast(dict[str, Any], run.get("monitor_event")) if isinstance(run.get("monitor_event"), dict) else {}
-        if not _run_is_unchanged_monitor_observation(run):
-            return None
-        monitor_mode = str(monitor_event.get("monitor_mode") or "").strip()
-        return {
-            "classification": QUOTA_MONITOR_POLL_CLASSIFICATION,
-            "generated_at": run.get("generated_at"),
-            "agent_id": run_agent_id or None,
-            "monitor_mode": monitor_mode or "monitor_observed_without_material_transition",
-            "reason": "latest work event was an unchanged monitor observation",
-        }
-    return None
+    work = _lane_work(goal_latest_runs(status_payload, goal_id=goal_id), normalize_todo_claimed_by(agent_id))
+    latest = next(work, None)
+    if latest is None or not _run_is_unchanged_monitor_observation(latest):
+        return None
+    return {**_observation(latest), "reason": "latest work event was an unchanged monitor observation"}

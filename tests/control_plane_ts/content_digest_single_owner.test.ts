@@ -58,6 +58,10 @@ const RECORDED_EXCEPTIONS: Record<string, string> = {
  * and a digest restatement cannot hide in this bucket (the last assertion below proves it).
  */
 const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
+  "control_plane/chat/chat_activity.ts": {
+    count: 8,
+    reason: "secret-masking and path-redaction patterns built from shell/header/provider fragments, not digest matchers",
+  },
   "control_plane/coordination/authority_format_inspection.ts": {
     count: 1,
     reason: "store identity binds a provider name at runtime; 32 hex, not a 64 digest",
@@ -82,7 +86,7 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
     count: 2,
     reason: "legacy patterns are carried by the contract record, not by this module",
   },
-  "control_plane/todos/quota_selection.ts": {
+  "control_plane/todos/profile_ranking.ts": {
     count: 1,
     reason: "anchored wildcard matcher from a validated quota action pattern, not a digest matcher",
   },
@@ -120,7 +124,10 @@ const CANONICAL_CONSUMERS = [
   "control_plane/capabilities/trajectory_input_usage.ts",
   "control_plane/capabilities/trajectory_tool_context.ts",
   "control_plane/capabilities/turn_memory.ts",
+  "control_plane/chat/chat_session_store.ts",
+  "control_plane/collaboration/chat_action_normalization.ts",
   "control_plane/collaboration/chat_mode.ts",
+  "control_plane/collaboration/checked_output.ts",
   "control_plane/collaboration/conversation_binding.ts",
   "control_plane/collaboration/delegation.ts",
   "control_plane/collaboration/delegation_result_use.ts",
@@ -128,13 +135,16 @@ const CANONICAL_CONSUMERS = [
   "control_plane/collaboration/inbox_attention.ts",
   "control_plane/collaboration/inbox_read.ts",
   "control_plane/collaboration/inbox_receipts.ts",
+  "control_plane/collaboration/managed_attempt_ledger.ts",
   "control_plane/collaboration/managed_progress.ts",
+  "control_plane/collaboration/managed_session_admission.ts",
   "control_plane/collaboration/request_control.ts",
   "control_plane/collaboration/result_publication.ts",
   "control_plane/collaboration/return_delivery.ts",
   "control_plane/collaboration/return_recovery.ts",
   "control_plane/collaboration/semantic_request.ts",
   "control_plane/collaboration/steward_managed_mode.ts",
+  "control_plane/collaboration/steward_report_recovery.ts",
   "control_plane/collaboration/turn_context.ts",
   "control_plane/coordination/authority_archive_read.ts",
   "control_plane/coordination/authority_source.ts",
@@ -1075,6 +1085,14 @@ test("collaboration brief input digests must be bare", () => {
   assert.throws(
     () => normalizeCollaborationBrief(brief(`sha256:${hex}`)),
     /input\.sha256 must be a SHA256 digest/,
+  );
+  assert.throws(
+    () =>
+      normalizeCollaborationBrief({
+        ...brief(hex),
+        inputs: ["notes/a.md"],
+      }),
+    /brief\.inputs\[0\] must be an object/,
   );
 });
 

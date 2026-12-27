@@ -339,14 +339,27 @@ def test_codex_execution_preparation_runner_passes_no_console_creationflags(
 def test_turn_command_validator_passes_no_console_creationflags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured = Captured()
-    monkeypatch.setattr(command_validation_module.subprocess, "run", captured.record)
+    captured_kwargs: dict[str, object] = {}
+
+    class FakePopen:
+        returncode = 0
+        pid = 12345
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            captured_kwargs.update(kwargs)
+
+        def communicate(self, input: object = None, timeout: object = None) -> tuple[str, str]:
+            return "", ""
+
+        def poll(self) -> int:
+            return 0
+
+    monkeypatch.setattr(command_validation_module.subprocess, "Popen", FakePopen)
     validate = command_validation_module.build_loopx_turn_command_validator(
         [sys.executable, "-c", "pass"], project=tmp_path, timeout_seconds=1.0,
     )
     assert validate({}, {})["status"] == "passed"
-    assert captured.kwargs is not None
-    assert captured.kwargs["creationflags"] == no_console_creationflags()
+    assert captured_kwargs["creationflags"] == no_console_creationflags()
 
 
 def test_planning_batch_cli_call_passes_no_console_creationflags(

@@ -1,9 +1,11 @@
 import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
+import { GoalTodoDock, type GoalTodoDockMergeSlot } from './GoalTodoDock';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Api } from '../api';
 import { formatDateTime, t } from '../i18n';
 import {
   OriginalConversationReadError,
@@ -24,6 +26,8 @@ import {
   readOriginalHistory,
   registerGoalAgent,
   runManagedTurn,
+  canSendManagedInstruction,
+  sendManagedInstruction,
   selectPreferredManagedExecutor,
   startManagedSession,
   verifyManagedLaunch,
@@ -36,34 +40,47 @@ import {
 import {
   applyManagerEvent,
   applyOlderManagerHistoryPage,
+  matchesTurnSteerMarker,
   reconcileManagerSnapshot,
   type ManagerHistoryReconcileResult,
   parseManagerActiveTurn,
   interruptManagerTurn,
   streamManagerEvents,
+  isOarResumeCwdErrorCode,
   type ManagerActiveTurn,
   type ManagerMessage,
   type ManagerTurn,
+  type ChatImage,
+  type ManagerTurnSteerMarker,
 } from '../loopx/manager';
 import { getLoopxHostId } from '../loopx/host-url';
+import { formatWakeLabel } from '../loopx/next-wake';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
-import { ConversationImages, OriginalConversationComposer } from './OriginalConversationComposer';
+import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { useOriginalQueue } from './OriginalQueueTray';
 import type { DraftNote } from './Composer';
 import { Popover } from './Popover';
 import { permissionLabel } from './HandoffPicker';
 import { ManagedPermissionShield, useManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
+import { IconAlertTriangle, IconClock, IconChevron, IconCheck, IconCheckCircle, IconClipboard, IconCopy, IconHandover, IconInfo, IconPlay, IconQuote, IconRead, IconRefresh, IconSparkle, IconStop } from './icons';
+import { copyText, quoteMarkdown } from '../clipboard';
+import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { SentNotes } from './NoteMarks';
+import { Lightbox } from './Lightbox';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
 import { cadenceLabel } from './AgentHandoffDialog';
-import { clockLabel } from '../timeline';
+import { clockLabel, splitNotes, splitUserQuote } from '../timeline';
 import { ChatMessagePreview, TurnResultMessage } from './ChatMessagePreview';
 import { EntityMarkdown } from './EntityMarkdown';
-import { StewardWorkSteps } from './StewardWorkSteps';
+import { ManagedSubagentsNotice, StewardWorkSteps, type ManagedSubagentStepContext } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
+import { TurnGitChangesCard, type OpenGitRequest } from './TurnGitChangesCard';
+import type { DispatchedAgentEntry } from '../loopx/goal-dispatch-activity';
+import { isAsyncSubagentManagedSession, isSubagentSpawnStep } from '../loopx/managed-subagents';
+import { useManagedSubagentRead } from '../loopx/use-goal-subagents';
 
 export const ORIGINAL_POLL_BASE_MS = 10_000;
 export const ORIGINAL_POLL_MAX_MS = 60_000;
@@ -116,12 +133,20 @@ export function newestTurnsFirst(messages: ManagerMessage[]): ManagerMessage[] {
 }
 
 type View =
-  | { kind: 'loading' }
-  | { kind: 'error'; status?: number }
+  | { kind: 'loading'; slow?: boolean }
+  | { kind: 'error'; status?: number; timedOut?: boolean }
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
   | ({ kind: 'history'; imagesEnabled: boolean; steering?: { images: boolean } } & ManagerHistoryReconcileResult);
 
-type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'>;
+type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'segmentStartedAt' | 'priorSegments' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'>;
+
+function matchesSteerUpdate(item: SteeringUpdate, steer: ManagerTurnSteerMarker): boolean {
+  return Boolean(
+    (steer.messageId && item.messageId === steer.messageId)
+    || (steer.clientIngressId && (item.clientIngressId === steer.clientIngressId || item.id === steer.clientIngressId))
+    || (steer.queuedTurnId && item.queuedTurnId === steer.queuedTurnId),
+  );
+}
 
 export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff, compact, menu = false, hint }: {
   checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
@@ -174,19 +199,89 @@ function formatExternalThreadTime(row: HostTurnThread): string | null {
   return row.lastEventAt && Number.isFinite(Date.parse(row.lastEventAt)) ? formatDateTime(row.lastEventAt) : null;
 }
 
-function turnError(message: ManagerMessage, prior: boolean, onRetry?: () => void) {
+export type LatestErrorRetryAction =
+  | { kind: 'advance' }
+  | { kind: 'instruct'; text: string }
+  | { kind: 'blocked'; reason: 'attachments' | 'empty' | 'steered' };
+
+/** Match the failed turn to all preceding user inputs so Retry never drops attachments, prompts, or steers. */
+export function resolveLatestErrorRetryAction(
+  history: readonly ManagerMessage[],
+  errorMessage: ManagerMessage,
+): LatestErrorRetryAction {
+  const errorIndex = history.findIndex(item => item === errorMessage || (Boolean(errorMessage.id) && item.id === errorMessage.id));
+  const searchEnd = errorIndex >= 0 ? errorIndex : history.length;
+  const errorTurnId = typeof errorMessage.turnId === 'string' ? errorMessage.turnId.trim() : '';
+
+  const userMessages: ManagerMessage[] = [];
+  if (errorTurnId) {
+    for (let i = 0; i < searchEnd; i += 1) {
+      const item = history[i];
+      if (item && item.role === 'user' && !item.queueInputCancelled && item.turnId?.trim() === errorTurnId) {
+        userMessages.push(item);
+      }
+    }
+  }
+
+  if (userMessages.length === 0) {
+    return { kind: 'advance' };
+  }
+  const firstUserMsg = userMessages[0]!;
+  if (firstUserMsg.origin === 'native_loopx') {
+    return { kind: 'advance' };
+  }
+  if (userMessages.some(item => Boolean(item.images?.length || item.uploads?.length || item.hasAttachments))) {
+    return { kind: 'blocked', reason: 'attachments' };
+  }
+  if (userMessages.length > 1 || firstUserMsg.id.startsWith('steer-') || Boolean(firstUserMsg.clientIngressId)) {
+    return { kind: 'blocked', reason: 'steered' };
+  }
+  if (!firstUserMsg.text.trim()) {
+    return { kind: 'blocked', reason: 'empty' };
+  }
+  return { kind: 'instruct', text: firstUserMsg.text };
+}
+
+function localizedErrorMessage(message: ManagerMessage): string {
+  const code = isOarResumeCwdErrorCode(message.errorCode) ? message.errorCode : null;
+  if (code === 'oar_resume_cwd_mismatch') return t('loopx.original.resumeCwdMismatch');
+  if (code === 'oar_resume_cwd_unlisted') return t('loopx.original.resumeCwdUnlisted');
+  if (code === 'oar_resume_cwd_unverified') return t('loopx.original.resumeCwdUnverified');
+  return message.text;
+}
+
+type TurnErrorControls = {
+  onRetry?: () => void;
+  hint?: string;
+  handoff?: { label: string; onClick: () => void; disabled?: boolean; reload?: boolean };
+};
+
+function turnError(message: ManagerMessage, prior: boolean, controls?: TurnErrorControls) {
+  const body = localizedErrorMessage(message);
   if (prior) {
     return <details className="original-prior-error">
       <summary>{t('loopx.handoff.priorError')}</summary>
-      <p className="goal-failure">{message.text}</p>
+      <p className="goal-failure">{body}</p>
     </details>;
   }
-  return <div className="original-fail-card">
+  const hasActions = Boolean(controls?.handoff || controls?.onRetry);
+  return <div className="original-fail-card" data-error-code={message.errorCode || undefined}>
     <div className="original-fail-head">
       <strong>{t('status.error')}</strong>
-      {onRetry && <button type="button" className="ghost" onClick={onRetry}>{t('common.retry')}</button>}
+      {hasActions && <span className="original-fail-actions">
+        {controls?.handoff && <button
+          type="button"
+          className={controls.handoff.reload ? 'ghost original-fail-handoff' : 'primary original-fail-handoff'}
+          data-resume-handoff="true"
+          disabled={controls.handoff.disabled}
+          onClick={controls.handoff.onClick}>
+          <IconHandover size={14} />{controls.handoff.label}
+        </button>}
+        {controls?.onRetry && <button type="button" className="ghost" onClick={controls.onRetry}>{t('common.retry')}</button>}
+      </span>}
     </div>
-    <p className="goal-failure">{message.text}</p>
+    <p className="goal-failure">{body}</p>
+    {controls?.hint && <p className="original-fail-hint" role="note">{controls.hint}</p>}
   </div>;
 }
 
@@ -198,7 +293,7 @@ export function continuationNotice(
   if (!check) return null;
   const note = (text: string, retry = false) => ({ text, retry });
   if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
-    return note(t('loopx.handoff.earliest', formatDateTime(new Date(check.nextAt).toISOString())));
+    return note(t('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(check.nextAt, now));
   }
   const age = check.checkedAt ? now - check.checkedAt : 0;
   if (check.state === 'workspace_required') return age < 120_000
@@ -413,7 +508,7 @@ async function launchEmployee(
     }
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, randomUuid(), stamp);
+    const ack = await runManagedTurn(session, token, signal, randomUuid(), { initialStamp: stamp });
     // A recovered receipt may already be terminal. Let history render it without opening a live stream.
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
@@ -437,11 +532,57 @@ type ReceiverAccess = NoteAccess & {
   operatorLinkId?: string;
   onOpenAccess?: () => void;
   replySlot?: HTMLDivElement | null;
+  recent?: { replies: RecentReplies; thread: string };
+  todoDockMerge?: GoalTodoDockMergeSlot;
 };
+
+// A reading aid only. No credentials, controls, media, live events or optimistic inputs.
+type Reply = { question?: string; answer: string };
+export class RecentReplies {
+  private entries = new Map<string, { rows: Reply[]; expires: number; timer: ReturnType<typeof setTimeout> }>();
+
+  get(key: string) {
+    const entry = this.entries.get(key);
+    return entry && entry.expires > Date.now() ? entry : undefined;
+  }
+
+  forget(key: string) {
+    clearTimeout(this.entries.get(key)?.timer);
+    this.entries.delete(key);
+  }
+
+  clear() {
+    for (const key of this.entries.keys()) this.forget(key);
+  }
+
+  remember(key: string, messages: readonly ManagerMessage[], preparation: Set<string>) {
+    this.forget(key);
+    const rows: Reply[] = [];
+    let remaining = 32_768;
+    for (let i = messages.length - 1; i >= 0 && rows.length < 6; --i) {
+      const m = messages[i];
+      if (m.role !== 'agent' || m.waitReason || !m.text.trim() || (m.turnId && preparation.has(m.turnId))) continue;
+      if (m.text.length > remaining && rows.length) break;
+      const answer = m.text.length <= remaining ? m.text : '…' + m.text.slice(1 - remaining);
+      remaining -= answer.length;
+      const input = messages[i - 1];
+      const question = input?.role === 'user' && input.turnId && input.turnId === m.turnId
+        && input.origin !== 'native_loopx' && !input.queueInputCancelled && !input.clientIngressId
+        && input.text.length <= remaining ? splitUserQuote(splitNotes(input.text).body).body : undefined;
+      remaining -= question?.length ?? 0;
+      rows.unshift({ answer, question });
+    }
+    if (!rows.length) return;
+    if (this.entries.size >= 12) this.forget(this.entries.keys().next().value!);
+    const ttl = 300_000;
+    this.entries.set(key, { rows, expires: Date.now() + ttl, timer: setTimeout(() => this.forget(key), ttl) });
+  }
+}
 
 type ManagedHeaderAccess = {
   headerSlot?: HTMLElement | null;
-
+  api?: Api;
+  onOpenGit?: (opts?: OpenGitRequest) => void;
 };
 
 const isLinked = (access?: ReceiverAccess) => Boolean(access?.readOnly || access?.operatorLinkId);
@@ -467,8 +608,75 @@ function HeaderAutoContinue({ checked, running, busy, onToggle }: {
   </button>;
 }
 
+function OriginalCopyButton({ text, label }: { text: string; label: string }) {
+  const [copyState, setCopyState] = useState<'idle' | 'done' | 'failed'>('idle');
+  useEffect(() => {
+    if (copyState === 'idle') return;
+    const timer = setTimeout(() => setCopyState('idle'), 1600);
+    return () => clearTimeout(timer);
+  }, [copyState]);
+  return (
+    <button
+      type="button"
+      className="quiet-btn"
+      aria-label={label}
+      title={copyState === 'failed' ? t('view.copyFailed') : copyState === 'done' ? t('common.copied') : label}
+      onClick={async () => setCopyState((await copyText(text)) ? 'done' : 'failed')}
+    >
+      {copyState === 'done' ? <IconCheck size={15} /> : <IconCopy size={15} />}
+    </button>
+  );
+}
+
+function OriginalMessageActions({
+  text,
+  createdAt,
+  onQuote,
+  onAskGoalSteward,
+  moreActions,
+}: {
+  text: string;
+  createdAt?: string | null;
+  onQuote?: (text: string) => void;
+  onAskGoalSteward?: (text: string) => void;
+  moreActions: MessageAction[];
+}) {
+  const validTime = createdAt && Number.isFinite(Date.parse(createdAt)) ? createdAt : null;
+  return (
+    <div className="row message-actions original-message-actions">
+      <OriginalCopyButton text={text} label={t('view.copyAnswer')} />
+      {onQuote && (
+        <button
+          type="button"
+          className="quiet-btn"
+          aria-label={t('references.quote')}
+          title={t('references.quote')}
+          onClick={() => onQuote(text)}
+        >
+          <IconQuote size={15} />
+        </button>
+      )}
+      {onAskGoalSteward && (
+        <button
+          type="button"
+          className="quiet-btn"
+          aria-label={t('loopx.goalSteward.withMessage')}
+          title={t('loopx.goalSteward.withMessage')}
+          onClick={() => onAskGoalSteward(text)}
+        >
+          <IconSparkle size={15} />
+        </button>
+      )}
+      <MessageMore actions={moreActions} />
+      {validTime && (
+        <time className="message-time" dateTime={validTime} title={formatDateTime(validTime)}>{clockLabel(validTime)}</time>
+      )}
+    </div>
+  );
+}
+
 function AgentConversations({
-  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, roots, onOpenFile,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, goalTodoCount, onOpenGoalTasks, onGoalChanged,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -487,6 +695,12 @@ function AgentConversations({
   initialLaunch?: InitialAgentLaunch | null;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  api?: Api;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
+  onAskGoalSteward?: (text: string) => void;
+  goalTodoCount?: number;
+  onOpenGoalTasks?: () => void;
+  onGoalChanged?: () => void;
 } & ManagedHeaderAccess) {
   const effectiveRoots = useMemo(
     () => (roots?.length ? roots : binding?.workspace?.trim() ? [binding.workspace.trim()] : undefined),
@@ -494,8 +708,11 @@ function AgentConversations({
   );
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
+  const selectedRef = useRef<OriginalConversation | null>(selected);
+  selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
+  const [composerLocked, setSendLocked] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
   useEffect(() => {
     if (!receipt) return;
@@ -534,6 +751,17 @@ function AgentConversations({
   const [autoContinueOnStart, setAutoContinueOnStart] = useState(matchedLaunch?.retry?.continueGoal ?? true);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(() => matchedLaunch?.launchError ?? null);
+  const [localNote, setLocalNote] = useState<(DraftNote & { nonce: number }) | null>(null);
+  const localNoteSeqRef = useRef(0);
+  const [selectionSheetText, setSelectionSheetText] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ text: string; x: number; y: number; nonce: number } | null>(null);
+  const [noteGallery, setNoteGallery] = useState<{ images: ChatImage[]; index: number } | null>(null);
+  useEffect(() => {
+    setLocalNote(null);
+    setSelectionSheetText(null);
+    setContextMenu(null);
+    setNoteGallery(null);
+  }, [selected?.sessionId]);
 
   const preservedRoutesRef = useRef<string[]>([]);
   const preservedRoutesSessionRef = useRef<string | null>(null);
@@ -544,7 +772,7 @@ function AgentConversations({
   );
   const actionControllerRef = useRef<AbortController | null>(null);
   const actionGenRef = useRef(0);
-  const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
+  const controlBusy = handoffPending || Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
   // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
   const suspendObservation = handoffPending || (controlBusy && !!(initial || control?.canPrepare || control?.continuation));
   // Core admits a new enrollment only when idle. Pausing does not interrupt a live turn.
@@ -560,6 +788,53 @@ function AgentConversations({
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
   activeTurnRef.current = activeTurn;
   const activeTurnId = activeTurn?.turnId;
+  const subagentSessionId = selected?.sessionId ?? null;
+  const hostKey = getLoopxHostId();
+  const subagentApi = useMemo(
+    () => api ?? (token ? new Api(token, '', hostKey || null) : null),
+    [api, token, hostKey],
+  );
+  const isAsyncManaged = isAsyncSubagentManagedSession(observed) || isAsyncSubagentManagedSession(selected);
+  const hasLiveSubagentStep = Boolean(
+    liveTurn?.workSteps?.some(isSubagentSpawnStep)
+    || liveTurn?.priorSegments?.some(segment => segment.workSteps.some(isSubagentSpawnStep)),
+  );
+  const [storedSubagentSession, setStoredSubagentSession] = useState<string | null>(null);
+  const storedSubagentDetected = Boolean(subagentSessionId && storedSubagentSession === subagentSessionId);
+  const onSubagentStepDetected = useCallback(() => {
+    if (subagentSessionId) setStoredSubagentSession(subagentSessionId);
+  }, [subagentSessionId]);
+  const shouldObserveSubagents = Boolean(
+    active
+    && subagentApi
+    && !subagentApi.demo
+    && subagentSessionId
+    && isAsyncManaged
+    && (Boolean(activeTurnId) || hasLiveSubagentStep || storedSubagentDetected),
+  );
+  const subagentIds = useMemo(
+    () => (subagentSessionId ? [subagentSessionId] : []),
+    [subagentSessionId],
+  );
+  const managedSubagentsState = useManagedSubagentRead(
+    subagentApi,
+    subagentIds,
+    Boolean(activeTurnId),
+    shouldObserveSubagents,
+    4_000,
+  );
+  const managedSubagentRows = subagentSessionId
+    ? managedSubagentsState.data?.bySession[subagentSessionId]
+    : undefined;
+  const subagentContext = useMemo<ManagedSubagentStepContext | undefined>(() => {
+    if (!subagentSessionId || !isAsyncManaged) return undefined;
+    return {
+      goalId,
+      sessionId: subagentSessionId,
+      observed: managedSubagentRows,
+      onOpenSubagent,
+    };
+  }, [goalId, subagentSessionId, isAsyncManaged, managedSubagentRows, onOpenSubagent]);
   // A failed manual advance can race Core's own wake-up. A newly observed live turn makes that
   // old 409 historical; errors from an interrupt on the same turn do not re-run this transition.
   const clearTransientControlErrors = (sessionId: string) => {
@@ -572,7 +847,7 @@ function AgentConversations({
   const earlierRef = useRef<((cursor: string) => void) | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [earlierError, setEarlierError] = useState(false);
-  const manualRefreshRef = useRef<(() => void) | null>(null);
+  const manualRefreshRef = useRef<((clearQueueError?: boolean) => void) | null>(null);
   const pausePollingRef = useRef<(() => void) | null>(null);
   const resumePollingRef = useRef<(() => void) | null>(null);
   const wasActiveRef = useRef(active);
@@ -587,7 +862,17 @@ function AgentConversations({
   const canManage = !goalStopped && !linked && Boolean(directReader || isWritableBinding);
   const canReply = canManage || Boolean(access?.operatorLinkId && !access.readOnly && !goalStopped
     && initial && selected?.sessionId === initial.sessionId);
+  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
+  function onInput(input: ManagerMessage, turn?: ManagerActiveTurn) {
+    setRefreshError(false);
+    setControlError(null);
+    setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === input.turnId || item.id === input.id)
+      ? prev : { ...prev, messages: [...prev.messages, input] });
+    if (turn) attachTurn(turn);
+  }
   const queue = useOriginalQueue({
+    target: currentRoute ?? selected, operatorLinkId: access?.operatorLinkId,
+    onInput,
     selected, token, active, canReply, activeTurn,
     messages: view.kind === 'history' ? view.messages : [],
     steering: view.kind === 'history' ? view.steering : undefined,
@@ -595,8 +880,10 @@ function AgentConversations({
       ...prev, messages: prev.messages.map(row => row.role === 'user' && row.turnId === turnId ? { ...row, text } : row),
     }),
   });
+  const sendLocked = composerLocked || queue.sending;
   const stoppedDirectory = goalStopped && !selected;
-  const canInspect = canManage || Boolean(linked && initial && view.kind === 'history');
+  // On a bound switch give the history request the first connection.
+  const canInspect = initial ? view.kind === 'history' && (canManage || linked) : canManage;
   const observe = useContext(ObserveManagedActivity);
   useEffect(() => {
     if (!observe || !active || !canManage || !selected || view.kind !== 'history') return;
@@ -617,6 +904,20 @@ function AgentConversations({
     && h.source.agentId === agentId && h.source.goalInstanceId === selected.instance);
   const preparationIds = new Set(handoff?.priorPreparationTurnIds);
   if (handoff?.turnId) preparationIds.add(handoff.turnId);
+
+  const replies = !linked && !hostKey && !goalStopped && !binding?.goalMissing ? access?.recent?.replies : undefined;
+  const replyKey = replies && initial && selected && selected.instance !== undefined && selected.sessionId === initial.sessionId
+    ? JSON.stringify([access?.recent?.thread, goalId, selected.instance, agentId, selected.sessionId, handoff?.turnId]) : null;
+  const preview = active && view.kind === 'loading' && replyKey ? replies?.get(replyKey) : undefined;
+  const [, expirePreview] = useState(0);
+  useEffect(() => {
+    if (!preview) return;
+    const timer = setTimeout(() => expirePreview(n => n + 1), Math.max(0, preview.expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [preview]);
+  useLayoutEffect(() => {
+    if (replyKey && (handoffPending || view.kind === 'error')) replies?.forget(replyKey);
+  }, [replies, replyKey, handoffPending, view.kind]);
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
@@ -662,25 +963,18 @@ function AgentConversations({
       timer = setTimeout(checkVisible, delayMs);
     }
 
-    // A single deadline covers registration and the body. Reissuing a slow opening
-    // after five seconds used to start another full projection on the same Core.
+    // Slow reads stay live until the owner retries or leaves the conversation.
     async function readHistory(target: OriginalConversation, revision: string | null, cursor?: string) {
-      if (!initial) return readOriginalHistory(target, token, controller.signal, revision, setObserved);
-      const deadline = new AbortController();
-      const signal = AbortSignal.any([controller.signal, deadline.signal]);
-      const timeout = setTimeout(() => deadline.abort(), 15_000);
-      let aborted!: () => void;
-      const cancelled = new Promise<never>((_, reject) => {
-        aborted = () => reject(signal.reason);
-        signal.addEventListener('abort', aborted, { once: true });
-      });
+      const { signal } = controller;
+      if (!initial) return readOriginalHistory(target, token, signal, revision, setObserved);
+      const slow = !loadedHistory && !cursor ? setTimeout(() => {
+        if (!signal.aborted) setView(prev => prev.kind === 'loading' ? { ...prev, slow: true } : prev);
+      }, 8_000) : undefined;
       try {
         const page = !loadedHistory || paged ? { limit: 20, cursor } : undefined;
-        return await Promise.race([cancelled, readOriginalHistory(target, token, signal, revision,
-          cursor ? undefined : setObserved, page)]);
+        return await readOriginalHistory(target, token, signal, revision, cursor ? undefined : setObserved, page);
       } finally {
-        clearTimeout(timeout);
-        signal.removeEventListener('abort', aborted);
+        clearTimeout(slow);
       }
     }
 
@@ -709,6 +1003,7 @@ function AgentConversations({
           setRefreshError(false);
           loadedHistory = true;
           if (result) {
+            if (replyKey) replies?.remember(replyKey, result.messages, preparationIds);
             paged = !!result.historyPage;
             lastRevision = result.transcriptRevision;
             setView(prev => {
@@ -748,6 +1043,7 @@ function AgentConversations({
         }
       } catch (err) {
         if (controller.signal.aborted) return;
+        if (replyKey) replies?.forget(replyKey);
         const unavailable = err instanceof OriginalSessionUnavailableError
           || ((linked || initial) && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
         if (cursor && !unavailable) {
@@ -767,7 +1063,10 @@ function AgentConversations({
           } else {
             consecutiveFailures += 1;
           }
-          setView({ kind: 'error', status: err instanceof OriginalConversationReadError ? err.status : undefined });
+          setView({
+            kind: 'error', status: err instanceof OriginalConversationReadError ? err.status : undefined,
+            timedOut: err instanceof DOMException && err.name === 'TimeoutError',
+          });
         }
       } finally {
         inFlight = false;
@@ -797,11 +1096,12 @@ function AgentConversations({
       setEarlierError(false);
       void read(false, cursor);
     };
-    manualRefreshRef.current = () => {
+    manualRefreshRef.current = (clearQueueError = true) => {
       if (controller.signal.aborted || stopped) return;
       clearTimeout(timer);
       consecutiveFailures = 0;
-      queue.refresh();
+      if (clearQueueError) queue.refresh();
+      else queue.reload();
       void read(true);
     };
     pausePollingRef.current = () => {
@@ -812,7 +1112,9 @@ function AgentConversations({
       clearTimeout(timer);
       void read();
     };
-    if (!initial || activeRef.current) void read();
+    // Skip network fan-out for rows passed over in a rapid sequence of warm switches.
+    if (preview && !attempt) timer = setTimeout(() => void read(), 140);
+    else if (!initial || activeRef.current) void read();
     return () => {
       earlierRef.current = null;
       manualRefreshRef.current = null;
@@ -821,7 +1123,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey, handoffPending]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey, handoffPending, replies, replyKey]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
@@ -839,10 +1141,10 @@ function AgentConversations({
             if (streamController.signal.aborted) return;
             if (event.kind === 'turn.steered') queue.observeSteer(activeTurn.turnId, event.payload);
             fold = applyManagerEvent(fold, event);
-            const { answer, steps, workSteps, earlierSteps, startedAt, error } = fold;
+            const { answer, steps, workSteps, earlierSteps, startedAt, segmentStartedAt, priorSegments, error } = fold;
             setLiveTurn(prev => {
               if (prev?.turnId !== activeTurn.turnId) return prev;
-              return { ...prev, answer, steps, workSteps, earlierSteps, startedAt, error };
+              return { ...prev, answer, steps, workSteps, earlierSteps, startedAt, segmentStartedAt, priorSegments, error };
             });
           },
         });
@@ -850,15 +1152,14 @@ function AgentConversations({
         activeTurnRef.current = null;
         setActiveTurn(null);
         setLiveTurn(null);
-        queue.refresh();
-        manualRefreshRef.current?.();
+        manualRefreshRef.current?.(false);
       } catch {
         if (streamController.signal.aborted) return;
         activeTurnRef.current = null;
         setActiveTurn(null);
         setLiveTurn(null);
         setRefreshError(true);
-        queue.refresh();
+        queue.reload();
         resumePollingRef.current?.();
       }
     })();
@@ -929,6 +1230,7 @@ function AgentConversations({
   const executor = choice.launcher;
 
   function choose(row: OriginalConversation | null) {
+    selectedRef.current = row;
     actionGenRef.current += 1;
     actionControllerRef.current?.abort();
     actionControllerRef.current = null;
@@ -1008,7 +1310,7 @@ function AgentConversations({
     }
   }
 
-  async function handleAdvanceTurn() {
+  async function handleAdvanceTurn(recheck = false) {
     if (!canManage || !selected || controlBusy || activeTurn) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
@@ -1016,7 +1318,7 @@ function AgentConversations({
     setControlError(null);
     // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
-      const ack = await runManagedTurn(selected, token, signal, randomUuid());
+      const ack = await runManagedTurn(selected, token, signal, randomUuid(), recheck ? { ownerWake: true } : undefined);
       if (signal.aborted || actionGenRef.current !== gen) return;
       attachTurn({
         turnId: ack.turnId,
@@ -1026,6 +1328,7 @@ function AgentConversations({
       });
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
+        if (recheck) retryInspection(n => n + 1);
         setControlError({
           sessionId,
           message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
@@ -1036,13 +1339,53 @@ function AgentConversations({
     }
   }
 
-  async function handleToggleContinue(recheck = false) {
+  async function handleRetryInstruction(text: string) {
+    const target = observed && observed.sessionId === selected?.sessionId ? observed : selected;
+    if (!canManage || !target || controlBusy || activeTurn || !canSendManagedInstruction(target)) return;
+    const sessionId = target.sessionId;
+    const { signal, gen } = nextActionSignal();
+    const operationId = randomUuid();
+    setControlBusyOp({ sessionId, gen });
+    setControlError(null);
+    try {
+      const ack = await sendManagedInstruction(target, token, text, operationId, signal, []);
+      if (signal.aborted || actionGenRef.current !== gen) return;
+      const createdAt = new Date().toISOString();
+      const input: ManagerMessage = {
+        id: operationId,
+        turnId: ack.turnId,
+        role: 'user',
+        text,
+        createdAt,
+      };
+      setRefreshError(false);
+      setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === ack.turnId || item.id === input.id)
+        ? prev : { ...prev, messages: [...prev.messages, input] });
+      attachTurn({
+        turnId: ack.turnId,
+        status: ack.status,
+        eventsPath: ack.eventsPath,
+        startedAt: createdAt,
+      });
+    } catch (cause) {
+      if (!signal.aborted && actionGenRef.current === gen) {
+        setControlError({
+          sessionId,
+          message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.sendError'),
+        });
+      }
+    } finally {
+      setControlBusyOp(curr => (curr && curr.gen === gen ? null : curr));
+    }
+  }
+
+  async function handleToggleContinue() {
     if (!canManage || !selected || !control || controlBusy || enableAfterTurn) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    const nextContinue = recheck || !control.continueGoal;
+    const nextContinue = !control.continueGoal;
     const routesToPreserve = control.replyRoutes.length > 0 ? control.replyRoutes : preservedRoutesRef.current;
     try {
       const updated = await configureManagedContinuation(selected, token, signal, {
@@ -1094,49 +1437,250 @@ function AgentConversations({
     }
   }
 
-  const { visibleMessages, liveSteered } = queue;
-  const steeredBubbles = liveSteered.length ? <div className="original-steered-list" data-steered-list="true">
-    {liveSteered.map((item, index) => <div
-      key={item.messageId || item.clientIngressId || item.id || index}
-      className="row user original-steered-message original-steered-live"
-      data-original-steered="true" data-steer-id={item.clientIngressId || item.id || undefined}>
-      <span className="original-steered-badge" data-original-steered-badge="true">
-        {t('loopx.original.steeredBadge')}
-      </span>
-      <div className="bubble">
-        <ConversationImages images={item.images} />
-        <ChatMessagePreview text={item.message}>{item.message}</ChatMessagePreview>
+  const addLocalNote = useCallback((quote: string, comment = '') => {
+    const trimmed = quote.trim();
+    if (!trimmed) return;
+    const nonce = Date.now() * 1000 + (++localNoteSeqRef.current % 1000);
+    setLocalNote({ id: `loop-note-${nonce}`, quote: trimmed, comment, nonce });
+  }, []);
+
+  const composerNote = localNote ?? access?.note ?? null;
+  const handleNoteConsumed = useCallback((id: string) => {
+    setLocalNote(curr => (curr?.id === id ? null : curr));
+    access?.onNoteConsumed?.(id);
+  }, [access]);
+
+  const messageActionsFor = (text: string): MessageAction[] => [
+    {
+      key: 'copy',
+      label: t('view.copyAnswer'),
+      icon: IconCopy,
+      run: async () => {
+        if (!(await copyText(text))) throw new Error(t('view.copyFailed'));
+      },
+    },
+    {
+      key: 'copyQuote',
+      label: t('view.copyQuote'),
+      icon: IconClipboard,
+      run: async () => {
+        if (!(await copyText(quoteMarkdown(text)))) throw new Error(t('view.copyFailed'));
+      },
+    },
+    ...(canReply ? [{
+      key: 'quote',
+      label: t('references.quote'),
+      icon: IconQuote,
+      run: () => addLocalNote(text),
+    }] : []),
+    ...(onAskGoalSteward ? [{
+      key: 'goal-steward',
+      label: t('loopx.goalSteward.withMessage'),
+      icon: IconSparkle,
+      run: () => onAskGoalSteward(text),
+    }] : []),
+    {
+      key: 'select',
+      label: t('messageActions.select'),
+      icon: IconRead,
+      run: () => setSelectionSheetText(text),
+    },
+  ];
+
+  const { visibleMessages, liveSteered, insertions } = queue;
+  const history = view.kind === 'history' ? view.messages : [];
+  const gestures = useMessageGestures((element, x, y) => {
+    const key = element.dataset.messageKey;
+    const match = visibleMessages.find(m => m.id === key);
+    if (!match || !match.text.trim()) return;
+    const isNativeSystem = match.role === 'user' && match.origin === 'native_loopx';
+    const isHandoffPrep = Boolean(handoff && match.turnId && preparationIds.has(match.turnId));
+    if (isNativeSystem || match.role === 'error' || Boolean(match.waitReason)) return;
+    if (isHandoffPrep && (linked || !(handoff?.phase === 'completed' && match.role === 'agent'))) return;
+    const text = isHandoffPrep && handoff?.phase === 'completed' && match.role === 'agent'
+      ? match.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')
+      : match.text;
+    setContextMenu({ text, x, y, nonce: Date.now() });
+  });
+  const showLiveTurn = view.kind === 'history' && Boolean(liveTurn) && !preparationIds.has(liveTurn!.turnId);
+  const priorSegments = showLiveTurn ? liveTurn?.priorSegments ?? [] : [];
+  const pendingSteers = showLiveTurn && priorSegments.length
+    ? liveSteered.filter(item => !priorSegments.some(segment => matchesSteerUpdate(item, segment.steer)))
+    : liveSteered;
+  const renderedMessages = showLiveTurn && priorSegments.length
+    ? visibleMessages.filter(message => !priorSegments.some(segment =>
+      matchesTurnSteerMarker(message, liveTurn!.turnId, segment.steer)))
+    : visibleMessages;
+  const activeTurnInitialPrompts = directReader && !initial && showLiveTurn && priorSegments.length && liveTurn
+    ? renderedMessages.filter(message =>
+      message.role === 'user' && message.origin !== 'native_loopx' && message.turnId === liveTurn.turnId)
+    : [];
+  const historyMessages = activeTurnInitialPrompts.length
+    ? renderedMessages.filter(message => !activeTurnInitialPrompts.includes(message))
+    : renderedMessages;
+
+  const renderSteeredBubble = (
+    key: string,
+    steerId: string | undefined,
+    text: string,
+    images?: ManagerMessage['images'],
+    hasAttachments?: boolean,
+    optimistic?: boolean,
+  ) => {
+    const noted = splitNotes(text);
+    const sentNoteImages = images?.map(img => ({ name: img.name, url: img.data_url }));
+    return (
+      <div
+        key={key}
+        className="row user original-steered-message original-steered-live"
+        data-original-steered="true" data-steer-id={steerId}>
+        {!optimistic && <span className="original-steered-badge" data-original-steered-badge="true">
+          {t('loopx.original.steeredBadge')}
+        </span>}
+        {noted.notes.length > 0 && (
+          <SentNotes
+            notes={noted.notes}
+            images={sentNoteImages}
+            onOpenImage={images?.length ? (imgIdx) => setNoteGallery({ images, index: imgIdx }) : undefined}
+          />
+        )}
+        <ConversationImages images={images} />
+        {(noted.body.trim() || (!noted.notes.length && text.trim()))
+          ? <div className="bubble"><ChatMessagePreview text={noted.body}>{noted.body}</ChatMessagePreview></div>
+          : !images?.length && hasAttachments
+            ? <div className="bubble"><span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span></div>
+            : null}
       </div>
-    </div>)}
+    );
+  };
+
+  const renderPendingSteers = pendingSteers.length ? <div className="original-steered-list" data-steered-list="true">
+    {pendingSteers.map((item, index) => renderSteeredBubble(
+      item.messageId || item.clientIngressId || item.id || String(index),
+      item.clientIngressId || item.id || undefined,
+      item.message,
+      item.images, undefined, item.optimistic,
+    ))}
   </div> : null;
 
-  const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
-    <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
-      <div className="original-live-surface">
-        <StewardWorkSteps
-          key={liveTurn.turnId}
-          live
-          turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
-          startedAt={liveTurn.startedAt}
-          statusSteps={liveTurn.steps}
-          steps={liveTurn.workSteps ?? []}
-          earlierSteps={liveTurn.earlierSteps}
-          roots={effectiveRoots}
-          onOpenFile={onOpenFile}
-        />
-        {liveTurn.answer && <div className="original-live-answer">
-          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
-        </div>}
-        {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
+  const steeredBubbles = showLiveTurn ? null : renderPendingSteers;
+
+  const liveBubble = showLiveTurn && liveTurn ? (
+    <>
+      {activeTurnInitialPrompts.map(message => {
+        const noted = splitNotes(message.text);
+        const split = noted.notes.length > 0 ? { quote: null, body: noted.body } : splitUserQuote(noted.body);
+        const sentNoteImages = message.images?.map(img => ({ name: img.name, url: img.data_url }));
+        return (
+          <div
+            key={`live-initial:${message.id}`}
+            data-message-key={message.id}
+            data-live-turn-initial={liveTurn.turnId}
+            className="row user original-live-initial"
+          >
+            {noted.notes.length > 0 && (
+              <SentNotes
+                notes={noted.notes}
+                images={sentNoteImages}
+                onOpenImage={message.images?.length ? (imgIdx) => setNoteGallery({ images: message.images!, index: imgIdx }) : undefined}
+              />
+            )}
+            {split.quote !== null && (
+              <div className="bubble-quote" title={split.quote}>{split.quote}</div>
+            )}
+            <ConversationImages images={message.images} />
+            {split.body.trim()
+              ? <div className="bubble"><ChatMessagePreview text={split.body}>{split.body}</ChatMessagePreview></div>
+              : (!noted.notes.length && split.quote === null && !message.images?.length && message.hasAttachments)
+                ? <div className="bubble"><span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span></div>
+                : null}
+            {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
+              <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
+          </div>
+        );
+      })}
+      {priorSegments.map((segment, index) => {
+        const { steer } = segment;
+        const matchedInsert = insertions.find(item => item.turnId === liveTurn.turnId && matchesSteerUpdate(item, steer));
+        const matchedMsg = history.find(message => matchesTurnSteerMarker(message, liveTurn.turnId, steer));
+        const steerImages = matchedMsg?.images?.length ? matchedMsg.images : matchedInsert?.images;
+        const steerText = matchedMsg?.text?.trim()
+          ? matchedMsg.text
+          : matchedInsert?.message?.trim()
+            ? matchedInsert.message
+            : steer.message?.trim()
+              ? steer.message
+              : (steerImages?.length || matchedMsg?.hasAttachments) ? '' : t('loopx.original.steerSent');
+        const hasAssistantContent = segment.workSteps.length > 0 || Boolean(segment.answer);
+        return <Fragment key={`${liveTurn.turnId}:seg:${index}:${steer.id}`}>
+          {hasAssistantContent && (
+            <div className="row assistant original-live-turn original-live-segment" data-live-turn-segment={index}>
+              <div className="original-live-surface">
+                <StewardWorkSteps
+                  live={false}
+                  compactLive={false}
+                  turnState="idle"
+                  startedAt={segment.startedAt}
+                  endedAt={segment.endedAt}
+                  statusSteps={segment.steps}
+                  steps={segment.workSteps}
+                  earlierSteps={segment.earlierSteps}
+                  roots={effectiveRoots}
+                  onOpenFile={onOpenFile}
+                  subagentContext={subagentContext ? {
+                    ...subagentContext,
+                    turnWindow: { startedAt: segment.startedAt, endedAt: segment.endedAt ?? null },
+                  } : undefined}
+                />
+                {segment.answer && <div className="original-live-answer">
+                  <TurnResultMessage text={segment.answer}><EntityMarkdown className="markdown original-answer" text={segment.answer} done /></TurnResultMessage>
+                </div>}
+              </div>
+            </div>
+          )}
+          {renderSteeredBubble(
+            `steer:${steer.messageId || steer.clientIngressId || steer.id || index}`,
+            steer.clientIngressId || steer.id || undefined,
+            steerText,
+            steerImages,
+            matchedMsg?.hasAttachments,
+          )}
+        </Fragment>;
+      })}
+      <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
+        <div className="original-live-surface">
+          <StewardWorkSteps
+            key={`${liveTurn.turnId}:seg:${priorSegments.length}`}
+            live
+            compactLive
+            turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
+            startedAt={liveTurn.segmentStartedAt ?? liveTurn.startedAt}
+            statusSteps={liveTurn.steps}
+            steps={liveTurn.workSteps ?? []}
+            earlierSteps={liveTurn.earlierSteps}
+            roots={effectiveRoots}
+            onOpenFile={onOpenFile}
+            subagentContext={subagentContext ? {
+              ...subagentContext,
+              turnWindow: { startedAt: liveTurn.startedAt, endedAt: null },
+            } : undefined}
+          />
+          {liveTurn.answer && <div className="original-live-answer">
+            <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
+          </div>}
+          {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
+        </div>
       </div>
-    </div>
+      {renderPendingSteers}
+    </>
   ) : null;
 
   const earlier = initial && view.kind === 'history' ? view.historyPage?.prevCursor : null;
-  const history = view.kind === 'history' ? view.messages : [];
   const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId, undefined, {
     roots: effectiveRoots,
     onOpenFile,
+    subagentContext,
+    onSubagentStepDetected: isAsyncManaged ? onSubagentStepDetected : undefined,
   });
   const notice = !activeTurn && control?.continueGoal
     ? continuationNotice(control.continuation, Date.now(), history) : null;
@@ -1150,7 +1694,27 @@ function AgentConversations({
       (latest, item) => item.role === 'agent' ? item : latest, undefined) : undefined;
     return Boolean(message.turnId && laterAnswer?.turnId && message.turnId !== laterAnswer.turnId);
   };
-  const canRetryLatestError = Boolean(canManage && control?.available && !activeTurn && !controlBusy);
+  const retryTarget = observed && observed.sessionId === selected?.sessionId ? observed : selected;
+  const currentError = latestError && !isPriorError(latestError) ? latestError : null;
+  const latestErrorAction = currentError ? resolveLatestErrorRetryAction(history, currentError) : null;
+  // A handoff preserves the transcript but clears the session failure. Older
+  // hosts may omit last_error_code, which does not establish recovery.
+  const recovered = retryTarget?.status === 'ready' && retryTarget.lastErrorCode === null;
+  const cwdFailure = !recovered && isOarResumeCwdErrorCode(currentError?.errorCode) ? currentError.errorCode : null;
+  const needsHandoff = cwdFailure === 'oar_resume_cwd_mismatch' || cwdFailure === 'oar_resume_cwd_unlisted';
+  const latestErrorRetry = !canManage || activeTurn || controlBusy || !latestErrorAction || needsHandoff
+    ? undefined
+    : latestErrorAction.kind === 'instruct'
+      ? canSendManagedInstruction(retryTarget)
+        ? { onRetry: () => void handleRetryInstruction(latestErrorAction.text) }
+        : undefined
+      : latestErrorAction.kind === 'advance'
+        ? control?.available
+          ? { onRetry: () => void handleAdvanceTurn() }
+          : undefined
+        : latestErrorAction.reason === 'attachments'
+          ? { hint: t('loopx.original.retryNeedsAttachments') }
+          : undefined;
   const interrupt = () => void handleInterrupt();
   // The single quick action beside the composer is a stop while a turn owns the session.
   // It targets the verified live turn even when continuation inspection failed or is loading.
@@ -1200,10 +1764,9 @@ function AgentConversations({
   const statusNote = notice && <div className="original-continuation-note" role="status">
     <span>{notice.text}</span>
     {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
-      onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
+      onClick={() => void handleAdvanceTurn(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
   // The attachment records the original transfer. Core owns subsequent executor changes.
-  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
   const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.destination ? undefined : handoff?.subscriptionSlot;
   const sourceTools = handoff && source && (
     <>
@@ -1221,7 +1784,7 @@ function AgentConversations({
   const executorHandoff = useManagedExecutorHandoff({
     source: !activeTurn && active && token && currentRoute ? currentRoute : null,
     token: token ?? '',
-    blocked: controlBusy || refreshError,
+    blocked: sendLocked || controlBusy || refreshError,
     onPending: setHandoffPending,
     continuation: <>
       <span>{t(control?.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
@@ -1237,6 +1800,25 @@ function AgentConversations({
       setControl(undefined);
     },
   });
+  const errorControls: TurnErrorControls = { ...latestErrorRetry };
+  if (canManage && !activeTurn && currentError && (cwdFailure || retryTarget?.status === 'resume_failed'
+      || retryTarget?.lastErrorCode === 'resume_failed')) {
+    if (executorHandoff.failed) {
+      errorControls.handoff = {
+        label: t('loopx.switch.retry'), onClick: executorHandoff.retry,
+        disabled: controlBusy || refreshError, reload: true,
+      };
+    } else if (executorHandoff.permissionChanged) {
+      errorControls.hint = t('loopx.switch.permissionChanged');
+    } else if (executorHandoff.eligible && executorHandoff.destinations.length) {
+      const preferred = executorHandoff.destinations.find(option => option.inPlace && option.available);
+      errorControls.handoff = {
+        label: t('actions.handoffContinue'), onClick: () => executorHandoff.openReview(preferred?.id),
+        disabled: controlBusy || refreshError || !executorHandoff.available,
+      };
+      if (executorHandoff.unavailableReason) errorControls.hint = executorHandoff.unavailableReason;
+    }
+  }
   const permissionBadge = selected && view.kind === 'history'
     && observed?.sessionId === selected.sessionId && observed.unrestricted ? (
       <span role="status" className="original-permission-badge" data-managed-permission="true"
@@ -1368,11 +1950,88 @@ function AgentConversations({
       </Popover>
     </div>
   ) : null;
+  const superviseGenRef = useRef(0);
+  const superviseAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    superviseGenRef.current += 1;
+    superviseAbortRef.current?.abort();
+    superviseAbortRef.current = null;
+  }, [selected?.sessionId]);
+
+  // A mixed task plan may await earlier edits before calling its captured sender.
+  const superviseTarget = currentRoute ?? selected;
+  const superviseEnabled = canReply && !handoffPending && canSendManagedInstruction(superviseTarget);
+  const liveSupervise = useRef<OriginalConversation | null>(null);
+  liveSupervise.current = superviseEnabled ? superviseTarget : null;
+  async function handleAutoSuperviseInstruction(text: string): Promise<void> {
+    const target = liveSupervise.current;
+    if (!target || target.sessionId !== superviseTarget?.sessionId || target.instance !== superviseTarget.instance
+        || target.executorId !== superviseTarget.executorId || target.requiredMode !== superviseTarget.requiredMode
+        || selectedRef.current?.sessionId !== target.sessionId) {
+      throw new Error(t('loopx.original.sendError'));
+    }
+    const sessionId = target.sessionId;
+    const operationId = randomUuid();
+    const gen = ++superviseGenRef.current;
+    superviseAbortRef.current?.abort();
+    const controller = new AbortController();
+    superviseAbortRef.current = controller;
+    try {
+      const ack = await sendManagedInstruction(target, token, text, operationId, controller.signal, []);
+      if (controller.signal.aborted || superviseGenRef.current !== gen || selectedRef.current?.sessionId !== sessionId) {
+        throw new DOMException('Auto-supervise request superseded', 'AbortError');
+      }
+      const createdAt = new Date().toISOString();
+      const input: ManagerMessage = {
+        id: operationId,
+        turnId: ack.turnId,
+        role: 'user',
+        text,
+        createdAt,
+      };
+      setRefreshError(false);
+      setControlError(null);
+      setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === ack.turnId || item.id === input.id)
+        ? prev : { ...prev, messages: [...prev.messages, input] });
+      if (ack.status === 'queued' && activeTurnRef.current && activeTurnRef.current.turnId !== ack.turnId) {
+        queue.enqueue(ack.turnId, input);
+      } else {
+        attachTurn({
+          turnId: ack.turnId,
+          status: ack.status,
+          eventsPath: ack.eventsPath,
+          startedAt: createdAt,
+        });
+      }
+      onGoalChanged?.();
+    } finally {
+      if (superviseAbortRef.current === controller) {
+        superviseAbortRef.current = null;
+      }
+    }
+  }
+
   const reply = <>
     {access?.readOnly && initial && view.kind === 'history' && <div className="original-reply-access">
       <span>{t('loopx.handoff.linkReadOnly')}</span>
       {access.onOpenAccess && <button type="button" className="ghost" onClick={access.onOpenAccess}>{t('loopx.handoff.replyAccess')}</button>}
     </div>}
+    {view.kind === 'history' && selected && goalTodoCount !== undefined && onOpenGoalTasks && (
+      <GoalTodoDock
+        goalId={goalId}
+        token={token}
+        hostId={getLoopxHostId()}
+        attentionOpenCount={goalTodoCount}
+        canReply={superviseEnabled}
+        writable={Boolean(canManage && !goalStopped)}
+        activeTurn={Boolean(activeTurn)}
+        queuedCount={queue.count}
+        mergeSlot={access?.todoDockMerge}
+        onOpenTasks={onOpenGoalTasks}
+        onAutoSupervise={handleAutoSuperviseInstruction}
+        onChanged={onGoalChanged}
+      />
+    )}
     {view.kind === 'history' && selected && queue.tray}
     {view.kind === 'history' && selected && canReply &&
       <OriginalConversationComposer
@@ -1384,28 +2043,31 @@ function AgentConversations({
         toolsMenu={managedTools}
         stopSlot={stopAction}
         active={active}
-        note={access?.note ?? null}
-        onNoteConsumed={access?.onNoteConsumed}
+        note={composerNote}
+        onNoteConsumed={handleNoteConsumed}
         onNotesChange={access?.onNotesChange}
         imagesEnabled={view.imagesEnabled}
         steering={view.steering}
-        modelHandoff={{
+        modelHandoff={canManage && active && token && currentRoute?.executorId ? {
           running: Boolean(activeTurn),
-          blocked: controlBusy || refreshError,
+          blocked: sendLocked || controlBusy || refreshError,
           onPending: setHandoffPending,
+          onConflict: () => manualRefreshRef.current?.(),
           onRead: row => {
+            if (selectedRef.current?.sessionId !== row.sessionId) return;
+            // Same-executor model/effort updates retain the live composer and capabilities
+            // without flashing the loading state or raising a cross-executor handoff receipt.
             handedOff.current = row;
-            setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steering: undefined } : prev);
-            select(row);
             setObserved(row);
-            setControl(undefined);
+            select(row);
           },
-        }}
+        } : undefined}
+        handoffPending={handoffPending}
+        onSendLocked={setSendLocked}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}
-            blocked={controlBusy || refreshError || handoffPending}
+            blocked={sendLocked || controlBusy || refreshError}
             onRead={row => {
               // Mark this route retained so the polling effect keeps the mounted composer
               // (unsent draft, images and selection notes) instead of reloading to a blank canvas.
@@ -1416,20 +2078,11 @@ function AgentConversations({
           setRefreshError(false);
           setView({ ...view, messages, historyPage: null, gap: null, expandedOlder: false });
         }}
-        onTurnStarted={(turn, input) => {
-          setRefreshError(false);
-          setControlError(null);
-          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turn.turnId)
-            ? prev : { ...prev, messages: [...prev.messages, input] });
-          attachTurn(turn);
-        }}
-        onTurnQueued={(turnId, input) => {
-          setRefreshError(false);
-          setControlError(null);
-          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turnId || item.id === input.id)
-            ? prev : { ...prev, messages: [...prev.messages, input] });
-          queue.enqueue(turnId, input);
-        }}
+        onTurnStarted={(turn, input) => onInput(input, turn)}
+        onTurnQueued={(turnId, input) => { onInput(input); queue.enqueue(turnId, input); }}
+        submitActive={queue.submit}
+        steerEvents={insertions}
+        history={history}
         onSteered={queue.inserted}
       />
     }
@@ -1438,7 +2091,7 @@ function AgentConversations({
     <HeaderAutoContinue checked={control.continueGoal} running={Boolean(activeTurn)} busy={controlBusy}
       onToggle={() => void handleToggleContinue()} />
   ) : null;
-  return <div className="goal-files-reader">
+  return <div className="goal-files-reader" data-note-images={view.kind === 'history' && canReply && view.imagesEnabled ? 'true' : 'false'}>
     {headerSlot && headerAutoContinue ? createPortal(headerAutoContinue, headerSlot) : headerAutoContinue}
     {executorHandoff.reviewDialog && (typeof document !== 'undefined' && document.body
       ? createPortal(executorHandoff.reviewDialog, document.body)
@@ -1478,11 +2131,30 @@ function AgentConversations({
     {view.kind === 'history' && selected && canManage && activeControlError && activeControlError !== activeStartContinueError && (
       <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
-    {view.kind === 'loading' && (initial ? <ConversationSkeleton /> : <p role="status" className="goal-empty">{t('common.loading')}</p>)}
+    {view.kind === 'loading' && preview && <>
+      <ol className="original-messages original-preview">{preview.rows.map(({ answer, question }, i) =>
+        <Fragment key={i}>
+          {question && <li className="row user"><div className="bubble">{question}</div></li>}
+          <li className="row assistant"><div className="original-answer">{answer}</div></li>
+        </Fragment>)}</ol>
+      <div role="status" className="original-sync">{t('loopx.original.syncing')}
+        {view.slow && <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button>}
+      </div>
+    </>}
+    {view.kind === 'loading' && !preview && (initial && !view.slow ? <ConversationSkeleton />
+      : <p role="status" className="goal-empty">{t(view.slow ? 'loopx.original.loadingHistory' : 'common.loading')}
+        {view.slow && <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button>}</p>)}
     {view.kind === 'error' && (stoppedDirectory && view.status === 409
       ? <p role="status" className="goal-empty">{t('loopx.original.stoppedDirectory')}</p>
-      : <p role="alert" className="goal-failure">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
+      : <p role="alert" className="goal-failure">{t(view.timedOut || view.status === 504 ? 'loopx.original.historyTimeout' : 'loopx.original.error')} <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>)}
     {view.kind === 'history' && refreshError && <p role="alert" className="goal-failure" data-original-refresh-error="true">{t('loopx.original.error')} <button type="button" className="ghost" onClick={() => manualRefreshRef.current?.()}>{t('common.retry')}</button></p>}
+    {shouldObserveSubagents && (managedSubagentsState.status === 'error' || managedSubagentsState.status === 'incomplete') && (
+      <ManagedSubagentsNotice
+        status={managedSubagentsState.status}
+        exhausted={managedSubagentsState.exhausted}
+        onRetry={managedSubagentsState.retry}
+      />
+    )}
     {launchError && view.kind !== 'history' && <p role="alert" className="goal-failure">{launchError}</p>}
     {view.kind === 'list' && (view.rows.length ? <ul className="goal-files-list">{view.rows.map(row =>
       <li key={row.sessionId}><button type="button" className="goal-files-row" onClick={() => choose(row)}>
@@ -1513,76 +2185,167 @@ function AgentConversations({
       {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
     </div>}
     {directReader && !initial && <>{liveBubble}{steeredBubbles}</>}
-    {view.kind === 'history' && (visibleMessages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(visibleMessages) : visibleMessages).map(message => {
+    {view.kind === 'history' && (historyMessages.length ? <ol className="original-messages" {...gestures}>{(directReader && !initial ? newestTurnsFirst(historyMessages) : historyMessages).map(message => {
       const steered = message.role === 'user' && message.origin !== 'native_loopx'
         && Boolean(message.clientIngressId || message.id.startsWith('steer-') || (message.turnId && queue.promoted.has(message.turnId)));
+      const isHandoffPrep = Boolean(handoff && message.turnId && preparationIds.has(message.turnId));
+      const isNativeSystem = message.role === 'user' && message.origin === 'native_loopx';
+      const userNoted = message.role === 'user' && !isNativeSystem && !isHandoffPrep ? splitNotes(message.text) : null;
+      const userSplit = userNoted
+        ? (userNoted.notes.length > 0 ? { quote: null, body: userNoted.body } : splitUserQuote(userNoted.body))
+        : null;
+      const sentNoteImages = message.images?.map(img => ({ name: img.name, url: img.data_url }));
+      const assistantText = message.role === 'agent' && !message.waitReason
+        ? (handoff?.phase === 'completed' && isHandoffPrep
+            ? message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')
+            : message.text)
+        : '';
+      const hasAssistantActions = message.role === 'agent' && !message.waitReason && Boolean(assistantText.trim());
       return <li key={message.id} data-message-key={message.id}
-        data-original-system-turn={message.role === 'user' && message.origin === 'native_loopx' ? 'native_loopx' : undefined}
+        data-original-system-turn={isNativeSystem ? 'native_loopx' : undefined}
         data-original-steered-message={steered ? 'true' : undefined}
-        className={`${message.role === 'user' ? 'row user' : 'row assistant'}${message.role === 'user' && message.origin === 'native_loopx' ? ' original-loopx-system-turn' : ''}${steered ? ' original-steered-message' : ''}`}>
+        className={`${message.role === 'user' ? 'row user' : 'row assistant'}${isNativeSystem ? ' original-loopx-system-turn' : ''}${steered ? ' original-steered-message' : ''}`}>
         {active && message.turnId && !preparationIds.has(message.turnId) && processFor(message)}
         {steered && <span className="original-steered-badge" data-original-steered-badge="true">
           {t('loopx.original.steeredBadge')}
         </span>}
-        {message.role === 'user' ? (message.origin === 'native_loopx' ? (
+        {message.role === 'user' ? (isNativeSystem ? (
           <div className="original-loopx-system">
             <span className="term-chip original-loopx-system-badge">
               <span aria-hidden="true">∞</span>LoopX
             </span>
             <span className="original-loopx-system-text">
-              {handoff && message.turnId && preparationIds.has(message.turnId)
-                ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
+              {isHandoffPrep
+                ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
                     <pre>{message.text}</pre></details>
                 : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
             </span>
           </div>
-        ) : <div className="bubble">
-          <ConversationImages images={message.images} />
-          {handoff && message.turnId && preparationIds.has(message.turnId)
-            ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
-                <pre>{message.text}</pre></details>
-            : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
-        </div>) : message.role === 'error'
+        ) : isHandoffPrep ? (
+          <>
+            <ConversationImages images={message.images} />
+            <div className="bubble">
+              {linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff!.model} · {handoff!.effort}</>}</summary>
+                  <pre>{message.text}</pre></details>}
+            </div>
+          </>
+        ) : (
+          <>
+            {userNoted && userNoted.notes.length > 0 && (
+              <SentNotes
+                notes={userNoted.notes}
+                images={sentNoteImages}
+                onOpenImage={message.images?.length ? (imgIdx) => setNoteGallery({ images: message.images!, index: imgIdx }) : undefined}
+              />
+            )}
+            {userSplit && userSplit.quote !== null && (
+              <div className="bubble-quote" title={userSplit.quote}>{userSplit.quote}</div>
+            )}
+            <ConversationImages images={message.images} />
+            {userSplit && userSplit.body.trim() ? (
+              <div className="bubble">
+                <ChatMessagePreview text={userSplit.body}>{userSplit.body}</ChatMessagePreview>
+              </div>
+            ) : (!userNoted?.notes.length && userSplit?.quote === null && !message.images?.length && message.hasAttachments) ? (
+              <div className="bubble">
+                <span className="original-attachment-placeholder">{t('loopx.original.attachmentPlaceholder')}</span>
+              </div>
+            ) : null}
+          </>
+        )) : message.role === 'error'
           ? turnError(message, isPriorError(message),
-            canRetryLatestError && message === latestError && !isPriorError(message)
-              ? () => void handleAdvanceTurn() : undefined)
-          : handoff?.phase === 'completed' && message.turnId && preparationIds.has(message.turnId)
-            ? <EntityMarkdown className="markdown original-answer" text={message.text.replace(/\nHANDOFF_READ [0-9a-f]{64}\s*$/, '')} />
+            message === currentError ? errorControls : undefined)
+          : isHandoffPrep && handoff?.phase === 'completed'
+            ? <EntityMarkdown className="markdown original-answer" text={assistantText} />
+          : message.waitReason ? <TurnPause reason={message.waitReason} />
           : <TurnResultMessage text={message.text}><EntityMarkdown className="markdown original-answer" text={message.text} /></TurnResultMessage>}
-        {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
-          <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
+        {message.role === 'agent' && message.gitChanges && (
+          <TurnGitChangesCard api={api} goalId={goalId} changes={message.gitChanges} onOpenGit={onOpenGit} />
+        )}
+        {hasAssistantActions ? (
+          <OriginalMessageActions
+            text={assistantText}
+            createdAt={message.createdAt}
+            onQuote={canReply ? addLocalNote : undefined}
+            onAskGoalSteward={onAskGoalSteward}
+            moreActions={messageActionsFor(assistantText)}
+          />
+        ) : message.role === 'user' && !isNativeSystem && !isHandoffPrep && message.text.trim() ? (
+          <div className="user-message-actions">
+            {message.createdAt && Number.isFinite(Date.parse(message.createdAt)) &&
+              <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>}
+            <OriginalCopyButton text={message.text} label={t('view.copyAnswer')} />
+            <MessageMore actions={messageActionsFor(message.text)} />
+          </div>
+        ) : message.createdAt && Number.isFinite(Date.parse(message.createdAt)) && (
+          <time className="message-time" dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{clockLabel(message.createdAt)}</time>
+        )}
       </li>;
     })}</ol>
       : !liveBubble && !steeredBubbles && !queue.tray && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {(!directReader || initial) && <>{liveBubble}{steeredBubbles}</>}
     {access?.replySlot ? createPortal(reply, access.replySlot) : reply}
+    {contextMenu && (
+      <PointMessageMenu
+        key={contextMenu.nonce}
+        point={{ x: contextMenu.x, y: contextMenu.y }}
+        actions={messageActionsFor(contextMenu.text)}
+      />
+    )}
+    {selectionSheetText !== null && (
+      <SelectMessage
+        text={selectionSheetText}
+        onQuote={canReply ? (picked) => addLocalNote(picked) : undefined}
+        onClose={() => setSelectionSheetText(null)}
+      />
+    )}
+    {noteGallery && (
+      <Lightbox
+        images={noteGallery.images.map(img => ({ name: img.name, url: img.data_url }))}
+        initialIndex={noteGallery.index}
+        onClose={() => setNoteGallery(null)}
+      />
+    )}
   </div>;
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, roots, onOpenFile, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, goalTodoCount, onOpenGoalTasks, onGoalChanged, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  api?: Api;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
+  onAskGoalSteward?: (text: string) => void;
+  goalTodoCount?: number;
+  onOpenGoalTasks?: () => void;
+  onGoalChanged?: () => void;
 }) {
   const { goalId, goalInstanceId: instance, managedAgentId: agentId, managedLaunch } = binding;
   const sessionId = managedLaunch?.sessionId;
   if (!agentId || isLinked(access) && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      goalTodoCount={goalTodoCount} onOpenGoalTasks={onOpenGoalTasks} onGoalChanged={onGoalChanged}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, roots, onOpenFile, ...access }: ReceiverAccess & ManagedHeaderAccess & {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward, goalTodoCount, onOpenGoalTasks, onGoalChanged, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   threadId?: string;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  api?: Api;
+  onOpenSubagent?: (entry: DispatchedAgentEntry) => void;
+  onAskGoalSteward?: (text: string) => void;
+  goalTodoCount?: number;
+  onOpenGoalTasks?: () => void;
+  onGoalChanged?: () => void;
 }) {
   const { goalId, agentId, goalInstanceId } = handoff.source;
   const linked = isLinked(access);
@@ -1605,12 +2368,13 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
+      goalTodoCount={goalTodoCount} onOpenGoalTasks={onOpenGoalTasks} onGoalChanged={onGoalChanged}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, roots, onOpenFile }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void> } & ManagedHeaderAccess) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, api, onOpenGit, onOpenSubagent, roots, onOpenFile, onAskGoalSteward }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void; roots?: readonly string[]; onOpenFile?: (path: string) => Promise<void>; api?: Api; onOpenSubagent?: (entry: DispatchedAgentEntry) => void; onAskGoalSteward?: (text: string) => void } & ManagedHeaderAccess) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
   const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
@@ -1902,7 +2666,22 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
-      headerSlot={headerSlot} roots={roots} onOpenFile={onOpenFile}
+      headerSlot={headerSlot} api={api} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent} roots={roots} onOpenFile={onOpenFile} onAskGoalSteward={onAskGoalSteward}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
+}
+
+export function TurnPause({ reason }: { reason: NonNullable<ManagerMessage['waitReason']> }) {
+  const pending = reason === 'wait';
+  const Icon = pending ? IconClock : IconAlertTriangle;
+  return <div className={`original-pause${pending ? ' is-pending' : ''}`} role="note">
+    <span aria-hidden="true"><Icon size={17} /></span>
+    <div>
+      <div className="original-pause-title">
+        <strong>{t(`loopx.original.pause.${reason}`)}</strong>
+        <small>{t('loopx.original.pause.uncharged')}</small>
+      </div>
+      <p>{t(`loopx.original.pause.${reason}.next`)}</p>
+    </div>
+  </div>;
 }

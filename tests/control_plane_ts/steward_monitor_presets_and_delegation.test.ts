@@ -2,11 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   bindStewardManagedActor,
+  planStewardMonitor,
+} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+import {
   normalizeStewardSignalMonitorScope,
   observeStewardSignalMonitor,
-  planStewardMonitor,
+} from "../../loopx/control_plane/collaboration/steward_signal_monitor.ts";
+import {
   projectStewardMonitorPresets,
-} from "../../loopx/control_plane/collaboration/steward_managed_mode.ts";
+} from "../../loopx/control_plane/collaboration/steward_monitor_presets.ts";
 
 function stewardFixture() {
   const id = "a".repeat(24);

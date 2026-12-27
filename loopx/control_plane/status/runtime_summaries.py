@@ -51,6 +51,7 @@ class StatusRuntimeSummaryContext:
     decision_freshness_window_days: int = DECISION_FRESHNESS_WINDOW_DAYS
     decision_freshness_item_limit: int = DECISION_FRESHNESS_ITEM_LIMIT
     decision_freshness_proxy_note: str = DECISION_FRESHNESS_PROXY_NOTE
+    compact_runs: StatusCallback | None = None
 
 
 def event_ledger_event_class(
@@ -93,6 +94,7 @@ def build_status_runtime_summaries(
     include_goal_subagent_configuration: bool = False,
     global_readiness: dict[str, Any] | None = None,
     legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
+    agent_lane_id: str | None = None,
 ) -> dict[str, Any]:
     def event_class_for_run(run: dict[str, Any]) -> str:
         return event_ledger_event_class(run, context=context)
@@ -114,12 +116,14 @@ def build_status_runtime_summaries(
             goal_lifecycle_fields=context.goal_lifecycle_fields,
             subagent_activity_for_goal=context.subagent_activity_for_goal,
             compact_run=context.compact_run,
+            compact_runs=context.compact_runs,
             quota_status=context.quota_status,
             display_limit=display_limit,
             recent_run_limit=recent_run_limit,
             include_goal_subagent_configuration=(
                 include_goal_subagent_configuration
             ),
+            agent_lane_id=agent_lane_id,
         ),
         "event_ledger_summary": build_event_ledger_summary(
             history,

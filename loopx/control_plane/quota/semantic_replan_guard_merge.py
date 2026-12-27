@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 
 from ...file_lock import exclusive_cross_runtime_file_lock
@@ -16,8 +14,8 @@ from ...rollout_event_log import (
     load_rollout_events,
     rollout_event_log_path,
 )
-from ..effect_runtime import effect_runtime_result
-from ..todos.contract import normalize_todo_id, normalize_todo_replan_obligation_id
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
+from ..todos.contract import normalize_todo_id
 from ..work_items.autonomous_replan_obligation import (
     AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION,
     AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID,
@@ -27,28 +25,6 @@ from .error_codes import (
     HeartbeatReceiptIdentityConflictError,
     MalformedSettlementStateError,
 )
-
-SEMANTIC_REPLAN_REVIEW_FIELDS = (
-    "semantic_replan_review_kind",
-    "semantic_replan_review_stop_condition",
-    "semantic_replan_review_stop_condition_sha256",
-    "semantic_replan_review_stop_contract_id",
-    "semantic_replan_review_frontier_revision",
-    "semantic_replan_review_trigger_checkpoints",
-)
-SEMANTIC_REPLAN_CAPABILITY_FIELDS = (
-    "semantic_replan_capability_id",
-    "semantic_replan_gap_id",
-    "semantic_replan_frontier_revision",
-)
-SEMANTIC_REPLAN_COMPANION_FIELDS = (
-    SEMANTIC_REPLAN_REVIEW_FIELDS + SEMANTIC_REPLAN_CAPABILITY_FIELDS
-)
-_SEMANTIC_REPLAN_GUARD_FIELDS = (
-    "semantic_replan_obligation_id",
-    *SEMANTIC_REPLAN_COMPANION_FIELDS,
-)
-
 
 def replan_capability_receipt_details(guard: Mapping[str, object]) -> dict[str, object]:
     """Use the same receipt fields for Quota, Turn and reentry checks."""
@@ -128,306 +104,76 @@ def replan_review_receipt_details(
     return stop_details
 
 
-def _non_empty_str(value: object) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
-
-
-@lru_cache(maxsize=512)
-def _ts_semantic_replan_guard_valid(guard_json: str) -> bool:
-    """Validate guard fields through the single authoritative TypeScript owner."""
-
-    result = effect_runtime_result(
-        "quota.semantic_replan_guard.validate",
-        {"details": json.loads(guard_json)},
-    )
-    valid = result.get("valid") if isinstance(result, Mapping) else None
-    if not isinstance(valid, bool):
-        raise TypeError("TypeScript semantic replan guard validation shape mismatch")
-    return valid
-
-
-def is_valid_semantic_replan_guard_details(
-    details: Mapping[str, object],
-) -> bool:
-    """Delegate semantic replan guard validation to TS ``projectSemanticReplanGuard``."""
-
-    guard_fields = {
-        field: details[field]
-        for field in _SEMANTIC_REPLAN_GUARD_FIELDS
-        if field in details
-    }
-    if not guard_fields or (
-        len(guard_fields) == 1
-        and guard_fields.get("semantic_replan_obligation_id") in ("", None)
-    ):
-        return True
+def _call_receipt_policy(operation: str, params: dict[str, object]) -> dict[str, object]:
     try:
-        guard_json = json.dumps(guard_fields, sort_keys=True, allow_nan=False)
-    except (TypeError, ValueError):
-        return False
-    return _ts_semantic_replan_guard_valid(guard_json)
+        result = effect_runtime_projection_result("quota.heartbeat_receipt.plan", {"operation": operation, **params})
+    except EffectRuntimeRejected as exc:
+        if exc.diagnostic_code == "heartbeat_receipt_identity_conflict":
+            raise HeartbeatReceiptIdentityConflictError(str(exc)) from None
+        raise ValueError(str(exc)) from None
+    if not isinstance(result, dict):
+        raise TypeError(f"TypeScript {operation} shape mismatch")
+    return result
 
 
-def strip_semantic_replan_companions(
-    details: Mapping[str, object],
+def _apply_receipt_details_patch(
+    base_details: Mapping[str, object],
+    plan: Mapping[str, object],
+    *,
+    incoming_details: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    """Return a copy of receipt details with all semantic replan companions removed."""
-
-    stripped = dict(details)
-    for field in SEMANTIC_REPLAN_COMPANION_FIELDS:
-        stripped.pop(field, None)
-    return stripped
-
-
-def merge_semantic_replan_guard_details(
-    effective_details: Mapping[str, object],
-    incoming_details: Mapping[str, object],
-) -> dict[str, object]:
-    """Merge receipt details without leaving orphaned replan companion fields."""
-
-    corrected_details = dict(effective_details)
-    touches_semantic_guard = "semantic_replan_obligation_id" in incoming_details or any(
-        field in incoming_details for field in SEMANTIC_REPLAN_COMPANION_FIELDS
-    )
-    if not touches_semantic_guard:
-        corrected_details.update(incoming_details)
-        return corrected_details
-
-    existing_obligation = normalize_todo_replan_obligation_id(
-        effective_details.get("semantic_replan_obligation_id")
-    )
-    if "semantic_replan_obligation_id" in incoming_details:
-        raw_incoming = incoming_details.get("semantic_replan_obligation_id")
-        incoming_obligation = normalize_todo_replan_obligation_id(raw_incoming)
-        if raw_incoming not in (None, "") and incoming_obligation is None:
-            raise HeartbeatReceiptIdentityConflictError(
-                "heartbeat receipt semantic replan guard is malformed"
-            )
-    else:
-        incoming_obligation = existing_obligation
-
-    incoming_has_review = any(
-        field in incoming_details for field in SEMANTIC_REPLAN_REVIEW_FIELDS
-    )
-    incoming_has_capability = any(
-        field in incoming_details for field in SEMANTIC_REPLAN_CAPABILITY_FIELDS
-    )
-    if incoming_has_review and incoming_has_capability:
-        raise HeartbeatReceiptIdentityConflictError(
-            "a review source cannot replace a capability guard"
-        )
-    if (incoming_has_review or incoming_has_capability) and incoming_obligation is None:
-        raise HeartbeatReceiptIdentityConflictError(
-            "heartbeat receipt semantic replan guard requires a selected obligation"
-        )
-
-    if (
-        incoming_obligation is None
-        or incoming_obligation != existing_obligation
-        or incoming_has_review
-        or incoming_has_capability
-    ):
-        corrected_details = strip_semantic_replan_companions(corrected_details)
-
-    corrected_details.update(incoming_details)
-    return corrected_details
+    """Apply TS field-level updates/deletes onto Python's lossless scalar metadata."""
+    patch = plan.get("details_patch")
+    if not isinstance(patch, Mapping):
+        raise TypeError("missing receipt changes")
+    removed, updates = patch.get("delete"), patch.get("set")
+    if not isinstance(removed, list) or not all(isinstance(k, str) for k in removed) or not isinstance(updates, Mapping):
+        raise TypeError("invalid receipt changes")
+    merged = dict(base_details)
+    if incoming_details is not None:
+        merged.update(incoming_details)
+    for key in removed:
+        merged.pop(key, None)
+    merged.update(updates)
+    return merged
 
 
-def has_orphaned_identity_upgrade_replan_guard(
-    event: Mapping[str, object] | None,
-) -> bool:
-    """Fast check for an identity_upgrade receipt failing semantic replan validation."""
-
-    if not isinstance(event, Mapping):
-        return False
+def _guard_snapshot(event: Mapping[str, object]) -> dict[str, object]:
     details = event.get("details")
-    if not isinstance(details, Mapping):
+    return {
+        "event_id": event.get("event_id"),
+        "causality": event.get("causality"),
+        "details": {
+            k: v for k, v in details.items()
+            if k.startswith("semantic_replan_") or k in ("settlement_receipt_revision", "settlement_effect_id")
+        } if isinstance(details, Mapping) else {},
+    }
+
+
+def has_orphaned_identity_upgrade_replan_guard(event: Mapping[str, object] | None) -> bool:
+    details = event.get("details") if event else None
+    if not event or not isinstance(details, Mapping) or details.get("settlement_receipt_revision") != "identity_upgrade":
         return False
-    if details.get("settlement_receipt_revision") != "identity_upgrade":
-        return False
-    if not str(details.get("settlement_effect_id") or "").strip():
-        return False
-    return not is_valid_semantic_replan_guard_details(details)
+    return _call_receipt_policy("repair", {"effective": _guard_snapshot(event)})["orphaned"] is True
 
 
-def _causal_parent_receipt(
-    effective: Mapping[str, object],
-    matching: Sequence[Mapping[str, object]],
-) -> tuple[Mapping[str, object], Mapping[str, object]] | None:
-    causality = effective.get("causality")
-    if not isinstance(causality, Mapping):
-        return None
-    source_event_id = str(causality.get("source_event_id") or "").strip()
-    caused_by = str(causality.get("caused_by") or "").strip()
-    if source_event_id and caused_by and source_event_id != caused_by:
-        return None
-    parent_id = source_event_id or caused_by
-    if not parent_id:
-        return None
-    effective_id = str(effective.get("event_id") or "").strip()
-    prior_events: Sequence[Mapping[str, object]] = matching
-    for index, event in enumerate(matching):
-        if event is effective or (
-            effective_id and str(event.get("event_id") or "").strip() == effective_id
-        ):
-            prior_events = matching[:index]
-            break
-    parent = next(
-        (
-            event
-            for event in reversed(prior_events)
-            if str(event.get("event_id") or "").strip() == parent_id
-        ),
-        None,
-    )
-    if parent is None:
-        return None
-    parent_details = parent.get("details")
-    if not isinstance(parent_details, Mapping):
-        return None
-    if str(parent_details.get("settlement_effect_id") or "").strip():
-        return None
-    if (
-        normalize_todo_replan_obligation_id(
-            parent_details.get("semantic_replan_obligation_id")
-        )
-        is None
-    ):
-        return None
-    if not is_valid_semantic_replan_guard_details(parent_details):
-        return None
-    return parent, parent_details
+def _repair_facts(effective: Mapping[str, object], matching: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    return {
+        "matching": [_guard_snapshot(row) for row in matching],
+        "effective_index": next(i for i, row in enumerate(matching) if row is effective),
+    }
 
 
-def _stale_fields_from_parent_overlay(
-    details: Mapping[str, object],
-    parent_details: Mapping[str, object],
-) -> tuple[list[str], bool] | None:
-    """Identify parent-attributable stale guard fields left by legacy dict overlay."""
-
-    present_review = [f for f in SEMANTIC_REPLAN_REVIEW_FIELDS if f in details]
-    present_cap = [f for f in SEMANTIC_REPLAN_CAPABILITY_FIELDS if f in details]
-    parent_has_review = any(f in parent_details for f in SEMANTIC_REPLAN_REVIEW_FIELDS)
-    parent_has_cap = any(f in parent_details for f in SEMANTIC_REPLAN_CAPABILITY_FIELDS)
-    if parent_has_review == parent_has_cap:
-        return None
-
-    raw_obligation = details.get("semantic_replan_obligation_id")
-    if "semantic_replan_obligation_id" in details and raw_obligation in (None, ""):
-        if present_review and present_cap:
-            return None
-        present = present_review + present_cap
-        if not present or not all(
-            f in parent_details and parent_details[f] == details[f] for f in present
-        ):
-            return None
-        return present, True
-
-    if normalize_todo_replan_obligation_id(raw_obligation) is None:
-        return None
-
-    # Mode B: review <-> capability kind rotation while parent was identity-less.
-    if present_review and present_cap:
-        stale = present_review if parent_has_review else present_cap
-        if not all(
-            f in parent_details and parent_details[f] == details[f] for f in stale
-        ):
-            return None
-        return stale, False
-
-    if not present_review or not parent_has_review:
-        return None
-
-    eff_stop = (
-        _non_empty_str(details.get("semantic_replan_review_stop_condition"))
-        if "semantic_replan_review_stop_condition" in details
-        else None
-    )
-    if "semantic_replan_review_stop_condition" in details and eff_stop is None:
-        return None
-
-    # Mode C: digest-bound review rotated/shortened to an inline stop condition.
-    if (
-        eff_stop is not None
-        and eff_stop != AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION
-        and parent_details.get("semantic_replan_review_stop_condition")
-        in (None, AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION)
-        and "semantic_replan_review_stop_condition_sha256" in parent_details
-    ):
-        stale_review: list[str] = []
-        if "semantic_replan_review_stop_condition_sha256" in details:
-            if (
-                details["semantic_replan_review_stop_condition_sha256"]
-                != parent_details["semantic_replan_review_stop_condition_sha256"]
-            ):
-                return None
-            stale_review.append("semantic_replan_review_stop_condition_sha256")
-        if "semantic_replan_review_stop_contract_id" in details:
-            if (
-                "semantic_replan_review_stop_contract_id" not in parent_details
-                or details["semantic_replan_review_stop_contract_id"]
-                != parent_details["semantic_replan_review_stop_contract_id"]
-            ):
-                return None
-            stale_review.append("semantic_replan_review_stop_contract_id")
-        return (stale_review, False) if stale_review else None
-
-    # Mode D: default-contract digest review rotated to a non-default digest review.
-    if (
-        eff_stop in (None, AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION)
-        and "semantic_replan_review_stop_condition_sha256" in details
-        and details["semantic_replan_review_stop_condition_sha256"]
-        != parent_details.get("semantic_replan_review_stop_condition_sha256")
-        and "semantic_replan_review_stop_contract_id" in details
-        and "semantic_replan_review_stop_contract_id" in parent_details
-        and details["semantic_replan_review_stop_contract_id"]
-        == parent_details["semantic_replan_review_stop_contract_id"]
-    ):
-        return ["semantic_replan_review_stop_contract_id"], False
-
-    return None
-
-
-def compute_repaired_identity_upgrade_replan_guard_details(
-    effective: Mapping[str, object],
-    matching: Sequence[Mapping[str, object]],
-) -> dict[str, object] | None:
-    """Derive cleaned details for a broken identity_upgrade if parent proof holds."""
-
-    if not has_orphaned_identity_upgrade_replan_guard(effective):
-        return None
+def _repair_details(effective: Mapping[str, object], matching: Sequence[Mapping[str, object]]) -> dict[str, object] | None:
     details = effective.get("details")
-    if not isinstance(details, Mapping):
+    if not isinstance(details, Mapping) or details.get("settlement_receipt_revision") != "identity_upgrade":
         return None
-    causal = _causal_parent_receipt(effective, matching)
-    if causal is None:
+    plan = _call_receipt_policy("repair", {
+        "effective": _guard_snapshot(effective), **_repair_facts(effective, matching),
+    })
+    if plan.get("details_patch") is None:
         return None
-    _, parent_details = causal
-    resolution = _stale_fields_from_parent_overlay(details, parent_details)
-    if resolution is None:
-        return None
-    stale_fields, clear_obligation = resolution
-    repaired_details = dict(details)
-    for field in stale_fields:
-        repaired_details.pop(field, None)
-    if clear_obligation:
-        repaired_details["semantic_replan_obligation_id"] = ""
-    repaired_details["settlement_receipt_revision"] = "identity_upgrade"
-    if not is_valid_semantic_replan_guard_details(repaired_details):
-        return None
-    return repaired_details
-
-
-def is_repairable_orphaned_identity_upgrade_receipt(
-    effective: Mapping[str, object],
-    matching: Sequence[Mapping[str, object]],
-) -> bool:
-    """Prove via causal parent lineage that identity_upgrade left stale guard fields."""
-
-    return (
-        compute_repaired_identity_upgrade_replan_guard_details(effective, matching)
-        is not None
-    )
+    return _apply_receipt_details_patch(details, plan)
 
 
 def is_malformed_settlement_state_error(error: BaseException) -> bool:
@@ -507,7 +253,7 @@ def repair_orphaned_identity_upgrade_heartbeat_receipt(
         effective, existing_identity = _effective_heartbeat_receipt(matching)
         if effective is None or existing_identity is None:
             return effective, False
-        repaired_details = compute_repaired_identity_upgrade_replan_guard_details(
+        repaired_details = _repair_details(
             effective, matching
         )
         if repaired_details is None:
@@ -558,7 +304,7 @@ def repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
             effective, existing_identity = _effective_heartbeat_receipt(turn_events)
             if effective is None or existing_identity is None:
                 continue
-            repaired_details = compute_repaired_identity_upgrade_replan_guard_details(
+            repaired_details = _repair_details(
                 effective, turn_events
             )
             if repaired_details is None:

@@ -21,6 +21,7 @@ import pytest
 
 from loopx import runtime_activation as activation
 from loopx.hosts import managed_service_runtime as managed_runtime
+from loopx.hosts.chat_rollout import receive, request_roll
 from loopx.hosts.managed_service_runtime import _retarget, _verify_services, align_managed_runtime
 from loopx.chat.store import ChatSessionStore
 
@@ -1412,6 +1413,71 @@ def test_full_update_keeps_busy_listener_and_verifies_status(managed, rolling_pa
     calls.clear()
     assert align_managed_runtime("second")["restarted_services"] == []
     assert not calls
+
+
+@pytest.mark.parametrize("reply", [
+    "lost", "timeout", "reset", "wrong_release", "changed_listener", "refused", "malformed",
+])
+def test_roll_reconciles_only_lost_replies_with_the_same_healthy_listener(
+    managed, rolling_pair, monkeypatch, tmp_path, reply,
+):
+    from loopx.hosts import chat_rollout
+    _, agents, _, loaded, calls, _ = managed
+    targets, _, _, binding, bootstrap = rolling_pair
+    target, identity = targets["second"]
+    status, chat = "com.loopx.status", "com.loopx.chat"
+    before = loaded[status]
+    sent, checked = [], []
+    monkeypatch.chdir(tmp_path)
+
+    def directory(key):
+        assert key == binding
+        return Path(".")
+
+    monkeypatch.setattr(chat_rollout, "directory", directory)
+    monkeypatch.setattr(chat_rollout, "request_roll", request_roll)
+
+    def receive_reply(client):
+        with server.accept()[0] as peer:
+            sent.append(receive(peer))
+            if reply == "refused":
+                chat_rollout.send(peer, {"ready": None})
+            if reply == "malformed":
+                chat_rollout.send(peer, {"ready": targets["first"][1]})
+            if reply == "timeout":
+                raise TimeoutError
+            if reply == "reset":
+                raise ConnectionResetError
+        return receive(client)
+
+    def serving(_, path, port):
+        checked.append(path.stem)
+        if path.stem == chat:
+            if reply == "wrong_release":
+                return targets["first"][1]
+            if reply == "changed_listener":
+                loaded[chat] = {**loaded[chat], "ProgramArguments": ["unrelated"]}
+        return identity
+
+    monkeypatch.setattr(chat_rollout, "receive", receive_reply)
+    monkeypatch.setattr(managed_runtime, "_serving_identity", serving)
+    monkeypatch.setattr(managed_runtime, "_verify_services",
+                        lambda *args: _verify_services(*args, timeout_seconds=.25))
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind("control")
+        server.listen(1)
+        server.settimeout(2)
+        if reply in {"lost", "timeout", "reset"}:
+            assert align_managed_runtime("second")["restarted_services"] == [status]
+            assert str(target) in loaded[status]["ProgramArguments"][2]
+            assert calls == [("bootout", status), ("bootstrap", status)]
+        else:
+            with pytest.raises(RuntimeError):
+                align_managed_runtime("second")
+            assert loaded[status] == before
+        assert sent == [{"pid": 900, "identity": identity}]
+        assert (chat in checked) == (reply not in {"refused", "malformed"})
+        assert (agents / f"{chat}.plist").read_bytes() == bootstrap
 
 
 @pytest.mark.parametrize("failure", ["status", "drain", "drift", "chat"])

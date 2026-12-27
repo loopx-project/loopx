@@ -52,6 +52,11 @@ def waiting_member(steward, tmp_path, monkeypatch, request):
 @pytest.mark.parametrize("waiting_member", ["file", "sqlite"], indirect=True)
 def test_new_intake_preserves_the_previous_automatic_wait(steward, waiting_member):
     _, actor, tick, incoming, launches = waiting_member
+    # An unclaimed task visible to the Goal but excluded from this member's
+    # work must not make the two views of the waiting task disagree.
+    cli(steward[1], "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+        "--text", "Verify independently.", "--action-kind", "validate",
+        "--excluded-agent", actor["agent_id"], "--execute")
     review = tick()
     assert review and review["client_turn_id"].startswith("managed.replan.")
     assert review["loopx_request"]["idle_delegation"]["frontier_revision"] == incoming + ":1"
@@ -110,7 +115,7 @@ def test_intake_cannot_take_over_changed_work(steward, waiting_member, monkeypat
 
 def test_retry_requires_positive_proof_of_no_dispatch(steward, waiting_member, tmp_path, monkeypatch):
     from loopx import codex_app_thread_activity as activity
-    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat import steward_monitor_turns
 
     store, runtime, *_ = steward
     _, actor, tick, incoming, launches = waiting_member
@@ -134,7 +139,7 @@ def test_retry_requires_positive_proof_of_no_dispatch(steward, waiting_member, t
 
     history = (event(-10, "session_meta", id=thread) + event(-8, "task_started", turn_id="prior")
                + event(-6, "task_complete", turn_id="prior"))
-    monkeypatch.setattr(managed_retry, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(activity, "indexed_active_codex_rollout", lambda *_: rollout)
     assert tick() is None
     rollout.write_text(history + "{")

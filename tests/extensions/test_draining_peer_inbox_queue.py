@@ -158,7 +158,7 @@ def _setup_enrolled_session(
         loopx_execution=True,
         loopx_request={
             "operation": "native_turn",
-            "host": "oar" if adapter_kind == "oar_runtime" else "codex",
+            "host": "oar" if adapter_kind == "oar_runtime" else "codex-app-server",
             "actor": {
                 "schema_version": "loopx_managed_session_actor_v0",
                 "goal_id": goal_id,
@@ -290,11 +290,20 @@ def test_successor_worker_queues_oar_mention_while_draining_peer_holds_session_o
         successor.close()
 
 
-def test_successor_worker_skips_cross_process_steer_for_codex_session_held_by_draining_peer(
+def test_only_retiring_worker_steers_live_codex_inbox(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Live-steerable Codex session owned by a draining peer must not trigger cross-process steering or reactions."""
+    """Only the owner writes the original Lark message, event and receipt."""
+    import socket
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from loopx.managed_runtime.session_poll import poll_retiring_inbox
+    from loopx.chat.runtime import CodexAppServerAdapter
+    from loopx.hosts import chat_generation
+
     project, runtime_root, registry_path, store, session, _turn, inbox_cfg = _setup_enrolled_session(
         tmp_path,
         monkeypatch,
@@ -355,6 +364,78 @@ def test_successor_worker_skips_cross_process_steer_for_codex_session_held_by_dr
             # Observations cache stays clean so release triggers immediate steering on the next tick.
             obs = getattr(successor, "_managed_inbox_live_observations", {})
             assert sid not in obs
+
+            owner = ChatRuntimeController(store=store, registry_path=registry_path, codex_bin="codex")
+            owner.queue_claims = retiring_gate
+            adapter = Mock(spec=CodexAppServerAdapter)
+            adapter.upstream_thread_id = session["upstream_thread_id"]
+            adapter.healthcheck.return_value = True
+            adapter.steer_turn.return_value = {"landed": "steered"}
+            owner.adapters[sid] = adapter
+            tid = _turn["turn_id"]
+            owner.turn_done_events[sid, tid] = threading.Event()
+            received = threading.Event()
+            finished = threading.Event()
+            release = threading.Event()
+
+            def reply(**kw):
+                feedback_calls.append(kw["message_id"])
+                received.set()
+                release.wait(5)
+                finished.set()
+
+            monkeypatch.setattr(steering_mod, "deliver_lark_markdown_reply", reply)
+            monkeypatch.setattr(chat_generation, "_stop_background", lambda _, stopped: stopped.set())
+            server = SimpleNamespace(runtime_controller=owner, runtime_identity={})
+            control, worker = socket.socketpair()
+            control.settimeout(2)
+            thread = threading.Thread(target=chat_generation.serve_generation,
+                                      args=(server, worker.detach(), lambda: None), daemon=True)
+            thread.start()
+
+            def command(op):
+                control.sendall(op)
+                return chat_generation.receive(control)
+
+            try:
+                assert chat_generation.receive(control)["protocol"] == 1
+                # A snapshot of a different turn must not consume the mention.
+                poll_retiring_inbox(owner, ((sid, "another"),), {})
+                adapter.upstream_thread_id = "another-thread"
+                poll_retiring_inbox(owner, ((sid, tid),), {})
+                assert not adapter.steer_turn.called and not feedback_calls
+                adapter.upstream_thread_id = session["upstream_thread_id"]
+                command(b"A")
+                state = command(b"D")
+                deadline = time.monotonic() + 3
+                while not state["background_stopped"]:
+                    assert time.monotonic() < deadline
+                    state = command(b"S")
+                assert command(b"R")["owned"] == [sid]
+                assert received.wait(3)
+                # A slow external reply cannot block the listener's control channel.
+                assert command(b"S")["busy"]
+                pump_managed_session_monitors(successor)
+                release.set()
+                assert finished.wait(3)
+                # Force a fresh scan, bypassing the transient observation cache.
+                poll_retiring_inbox(owner, ((sid, tid),), {})
+                adapter.steer_turn.assert_called_once()
+                message, upstream, _ = adapter.steer_turn.call_args.args
+                assert "om_drain_codex_001" in message and upstream == _turn["upstream_turn_id"]
+                assert not steer_calls and not store.queued_turns(sid)
+                assert feedback_calls == ["received", "processing", "om_drain_codex_001"]
+                event, = [e["payload"] for e in store.events_after(sid, tid, None) if e["kind"] == "turn.steered"]
+                user, = [m for m in store.messages(sid) if m.get("message_id") == event["message_id"]]
+                assert user["origin"] == event["origin"] == "lark"
+                receipt = store.steering_receipt(sid, event["client_ingress_id"])
+                assert receipt["status"] == "delivered" and receipt["active_turn_id"] == tid
+            finally:
+                release.set()
+                control.close()
+                thread.join(3)
+                owner.turn_done_events.clear()
+                owner.close()
     finally:
         successor.close()
 

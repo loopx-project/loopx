@@ -712,3 +712,55 @@ def test_choice_keeps_full_view_when_transport_is_unavailable_or_unnecessary(tmp
 
     monkeypatch.setattr(turn_envelope, "prepare_progressive_context", offline)
     assert _choice_payload(tmp_path, large) == inline
+
+
+def test_automatic_choice_indexes_only_unrelated_peer_history(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    decision = _choice_fixture(count=40)
+
+    def declaration(document):
+        return document["planning_horizon"]["core_goal"]["acceptance_contract"]["outcome_requirements"]
+
+    source = declaration(decision)
+    rows = source["outcomes"]
+    for row in rows:
+        row["owner_agent_id"] = "peer"
+        row["work"] = [{"todo_id": row["todo_ids"][0], "status": "completed"}]
+    rows[1]["owner_agent_id"] = "agent"
+    rows[2]["declaration_owner_agent_id"] = "agent"
+    rows[3]["work"][0]["todo_id"] = "todo_work"
+    rows[5]["work"][0]["extra"] = "Unknown context"
+    rows[6]["todo_ids"] = []
+    rows[7]["owner_registration_missing"] = True
+    rows[10]["id"] = rows[9]["id"]
+    gap = dict(kind="goal_outcome_uncovered", source="goal_acceptance_contract", agent_id="peer",
+               outcome_id=rows[4]["id"], requirement_ids=["last"], frontier_revision="r1",
+               replan_trigger_summary="Waiting.", acceptance_summary="Outcome remains open.",
+               vision_todo_ids=[], resolution_hint="Check conditions before resuming.")
+    source["acceptance_gaps"] = [gap, dict(gap, outcome_id=rows[8]["id"]),
+        dict(gap, vision_todo_ids=["todo_work"]), dict(gap, agent_id="agent"), dict(gap, extra="Unknown")]
+
+    view = _choice_payload(tmp_path, decision)
+    projected = declaration(view)
+    index = projected["outcomes"][4]
+    assert index["summary_only"] and index["todo_count"] == 1
+    assert index["id"] == rows[4]["id"] and index["owner_agent_id"] == "peer"
+    assert "work" not in index and "todo_ids" not in index
+    for i in (0, 8):  # Eligible, even outside the suggestions.
+        assert projected["outcomes"][i]["requirements"][0]["status"] == "unverified"
+    for i in (1, 2, 3, 5, 6, 7, 9, 10):
+        assert projected["outcomes"][i]["work"] == rows[i]["work"]
+    gap_index = projected["acceptance_gaps"][0]
+    assert gap_index["outcome_id"] == index["id"] and "resolution_hint" not in gap_index
+    assert projected["acceptance_gaps"][1:] == source["acceptance_gaps"][1:]
+    detail = view["context_details"]
+    pointers = [item["supporting_material_pointer"] for item in (index, gap_index)]
+    assert set(pointers) <= set(detail["unread_context_index"]["pointers"])
+    page = read_context_capture(argparse.Namespace(capture_file=detail["path"], capture_sha256=detail["sha256"],
+        select=pointers, offset=0, page_bytes=16000, max_page_output_bytes=20000, format="json"))
+    assert page["ok"] and page["eof"]
+    restored = {item["pointer"]: item["value"] for item in json.loads(page["content"])["selections"]}
+    assert restored == {pointers[0]: rows[4], pointers[1]: gap}
+    discovery = declaration(_choice_payload(tmp_path, decision, host="codex-cli"))
+    assert discovery["outcomes"][4]["work"] == rows[4]["work"]
+    assert discovery["acceptance_gaps"] == source["acceptance_gaps"]

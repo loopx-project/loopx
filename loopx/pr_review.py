@@ -50,11 +50,13 @@ from .capabilities.pr_review_queue.review_contract import (
 )
 from .capabilities.pr_review_queue.repository_profile import (
     REPOSITORY_REVIEW_PROFILE_PATH,
+    area_classification,
     is_behavior_bearing_areas,
     match_profile_file_area,
     pr_touches_review_profile,
     resolve_pr_base_review_profile,
 )
+from .capabilities.pr_review_queue.review_contract import is_test_or_example_path
 from .control_plane.runtime.time import now_utc_iso
 from .presentation.markdown import as_dict as _as_dict
 from .presentation.markdown import as_list as _as_list
@@ -153,7 +155,6 @@ def resolve_current_github_repository(*, cwd: Path | None = None) -> str | None:
     if not isinstance(payload, dict):
         return None
     return str(payload.get("nameWithOwner") or "") or None
-
 
 
 def resolve_current_github_login(*, cwd: Path | None = None) -> str | None:
@@ -490,12 +491,18 @@ def _files(
             continue
         if not path:
             continue
+        area_name = _file_area(path, repository_profile=repository_profile)
         entry: dict[str, object] = {
             "path": _redact_text(path, limit=180),
-            "area": _file_area(path, repository_profile=repository_profile),
+            "area": area_name,
             "additions": additions,
             "deletions": deletions,
         }
+        if (
+            area_classification(area_name, repository_profile) == "test_or_example"
+            or is_test_or_example_path(path)
+        ):
+            entry["is_test_or_example"] = True
         if change_type:
             entry["change_type"] = change_type
         if previous_path:
@@ -540,10 +547,6 @@ def _area_phrase(areas: dict[str, Any]) -> str:
         label = AREA_LABELS.get(str(area), str(area))
         parts.append(f"{label} {count}")
     return _join_short(parts, limit=4, fallback="未知区域")
-
-
-def _top_file_phrase(files: list[dict[str, Any]], *, limit: int = 3) -> str:
-    return _join_short([str(item.get("path") or "") for item in files if item.get("path")], limit=limit, fallback="未返回关键文件")
 
 
 def _int_or_zero(value: object) -> int:
@@ -830,6 +833,30 @@ def _risk_notes(pr: dict[str, Any], files: list[dict[str, Any]], *, wait_for_ci:
     return notes
 
 
+def _slow_lane_anti_entropy_notes(risk_lane_info: Mapping[str, object]) -> list[str]:
+    if risk_lane_info.get("risk_lane") != "slow_lane":
+        return []
+    checklist = risk_lane_info.get("anti_entropy_review_checklist")
+    if not isinstance(checklist, list):
+        return []
+    notes = [
+        "[Slow-Lane Anti-Entropy Review] Complete all four advisory checks against the diff and "
+        "existing repository owners outside the diff. Include an Anti-Entropy Verification section "
+        "listing each checklist id as PASS (with concrete path evidence) or FINDING (with file:line); "
+        "do not skip an item or mark PASS without searching existing owners."
+    ]
+    for raw in checklist:
+        if not isinstance(raw, Mapping):
+            continue
+        item_id = str(raw.get("id") or "").strip()
+        label = str(raw.get("label") or "").strip()
+        instruction = str(raw.get("instruction") or "").strip()
+        if not (item_id and label and instruction):
+            continue
+        notes.append(f"[Slow-Lane Anti-Entropy:{item_id}] {label}: {instruction}")
+    return notes
+
+
 def _review_depth(files: list[dict[str, Any]]) -> str:
     areas = {str(item.get("area") or "") for item in files}
     if "product_runtime" in areas:
@@ -1078,7 +1105,7 @@ def _compute_open_pr_module_overlaps(
         repo = str(pr.get("repository") or default_repository or "").strip().casefold()
         raw_files = _as_list(pr.get("files"))
         paths = [
-            str(entry.get("path") or entry)
+            str(entry["path"]) if isinstance(entry, Mapping) else entry
             for entry in raw_files
             if (isinstance(entry, Mapping) and entry.get("path")) or isinstance(entry, str)
         ]
@@ -1100,6 +1127,61 @@ def _compute_open_pr_module_overlaps(
     return overlaps
 
 
+_TRUSTED_ESCALATION_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})
+
+
+def _collect_verified_escalation_texts(
+    pr: Mapping[str, object],
+    *,
+    head_oid: str,
+    author_login: str,
+    reviewer_login: str | None,
+    owner_logins: Sequence[str] = (),
+) -> list[str]:
+    texts: list[str] = [str(pr.get("body") or "")]
+    trusted_logins = {
+        login.strip().casefold()
+        for login in (author_login, reviewer_login or "", *owner_logins)
+        if login and login.strip()
+    }
+    expected_head = head_oid.strip().casefold()
+
+    def _actor_authorized(entry: Mapping[str, object]) -> bool:
+        assoc = str(entry.get("authorAssociation") or entry.get("author_association") or "").strip().upper()
+        raw_author = entry.get("author") or entry.get("user")
+        actor_login = str(
+            raw_author.get("login") if isinstance(raw_author, Mapping) else raw_author or ""
+        ).strip().casefold()
+        if assoc in _TRUSTED_ESCALATION_ASSOCIATIONS:
+            return True
+        if actor_login and actor_login in trusted_logins:
+            return True
+        return not assoc and not actor_login
+
+    for rev in _as_list(pr.get("reviews")):
+        if not isinstance(rev, Mapping) or not isinstance(rev.get("body"), str):
+            continue
+        rev_state = str(rev.get("state") or "").strip().upper()
+        if rev_state in {"DISMISSED", "PENDING"}:
+            continue
+        rev_commit = str(
+            _as_dict(rev.get("commit")).get("oid") or rev.get("commit_id") or ""
+        ).strip().casefold()
+        if expected_head and rev_commit and rev_commit != expected_head:
+            continue
+        if not _actor_authorized(rev):
+            continue
+        texts.append(str(rev["body"]))
+
+    for cmt in _as_list(pr.get("comments")):
+        if not isinstance(cmt, Mapping) or not isinstance(cmt.get("body"), str):
+            continue
+        if not _actor_authorized(cmt):
+            continue
+        texts.append(str(cmt["body"]))
+    return texts
+
+
 def _normalize_pr(
     pr: dict[str, Any],
     *,
@@ -1112,10 +1194,13 @@ def _normalize_pr(
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     repository: str | None = None,
     owner_authored: bool | None = None,
+    owner_logins: Sequence[str] = (),
     reviewer_model_family: str | None = None,
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
     in_flight_overlaps: Sequence[Mapping[str, object]] = (),
+    overlap_observation_status: str = "observed",
+    anti_entropy_review: bool = False,
 ) -> dict[str, Any]:
     repository_profile = resolve_pr_base_review_profile(
         pr,
@@ -1169,21 +1254,30 @@ def _normalize_pr(
     selected_review_body = conclusion.pop("selected_review_body", None)
     risk_notes = _risk_notes(pr, files, wait_for_ci=wait_for_ci)
     from .capabilities.pr_review_queue.approval_closeout import classify_risk_lane
-    escalation_texts: list[str] = [str(pr.get("body") or "")]
-    for rev in _as_list(pr.get("reviews")):
-        if isinstance(rev, Mapping) and isinstance(rev.get("body"), str):
-            escalation_texts.append(str(rev["body"]))
-    for cmt in _as_list(pr.get("comments")):
-        if isinstance(cmt, Mapping) and isinstance(cmt.get("body"), str):
-            escalation_texts.append(str(cmt["body"]))
+    head_oid_raw = str(pr.get("headRefOid") or pr.get("head_oid") or "").strip()
+    escalation_texts = _collect_verified_escalation_texts(
+        pr,
+        head_oid=head_oid_raw,
+        author_login=author,
+        reviewer_login=reviewer_login,
+        owner_logins=owner_logins,
+    )
     overlap_rows = [dict(row) for row in in_flight_overlaps]
+    previous_paths = [
+        str(entry.get("previous_path") or entry.get("previous_filename") or "")
+        for entry in files
+        if entry.get("previous_path") or entry.get("previous_filename")
+    ]
     risk_lane_info = classify_risk_lane({
         "changed_files": int(pr.get("changedFiles") or len(files) or 0),
         "additions": int(pr.get("additions") or 0),
         "deletions": int(pr.get("deletions") or 0),
         "paths": [str(entry.get("path") or "") for entry in files],
+        "previous_paths": previous_paths,
         "in_flight_overlaps": overlap_rows,
+        "overlap_observation_status": overlap_observation_status,
         "escalation_texts": escalation_texts,
+        "anti_entropy_review": anti_entropy_review,
     })
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
@@ -1196,6 +1290,7 @@ def _normalize_pr(
             "[P1 Architecture Bloat] Exceeds +1,500 additions with del/add < 0.15; "
             "escalate to redline slow lane and veto parallel controllers or avoidable additive bloat."
         )
+    risk_notes.extend(_slow_lane_anti_entropy_notes(risk_lane_info))
     if governance_profile_change:
         risk_notes.append(
             f"Governance contract change: modifies {REPOSITORY_REVIEW_PROFILE_PATH}; "
@@ -1248,6 +1343,18 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        **(
+            {
+                "test_or_example_file_count": sum(
+                    1 for entry in files if entry.get("is_test_or_example") is True
+                ),
+                "non_test_file_count": sum(
+                    1 for entry in files if entry.get("is_test_or_example") is not True
+                ),
+            }
+            if files
+            else {}
+        ),
         **({"repository_review_profile": repository_profile} if repository_profile is not None else {}),
         **({"governance_profile_change": True} if governance_profile_change else {}),
         "pr_body_visual_evidence": assess_pr_body_visual_evidence(
@@ -1328,6 +1435,7 @@ def build_pr_review_packet(
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     reviewer_model_family: str | None = None,
     risk_lane_filter: str | None = None,
+    anti_entropy_review: bool = False,
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
@@ -1344,7 +1452,26 @@ def build_pr_review_packet(
         owner_identity = configuration({"action": "classify_owners", "reviewer_login": reviewer_login,
             "owner_logins": list(owner_logins), "authors": [
                 str(_as_dict(item.get("author")).get("login") or "") for item in pull_requests]})
-    overlaps_by_pr = _compute_open_pr_module_overlaps(pull_requests, default_repository=repository)
+    source_scan_complete = (
+        source_scan.get("complete") is True
+        if isinstance(source_scan, Mapping)
+        else True
+    )
+    overlap_observation_status = (
+        "unobserved_target_query"
+        if bool(requested_targets) or source == "github_cli_exact_targets"
+        else "incomplete_queue"
+        if not source_scan_complete
+        else "observed"
+    )
+    overlaps_by_pr = (
+        {}
+        if overlap_observation_status == "unobserved_target_query"
+        else _compute_open_pr_module_overlaps(pull_requests, default_repository=repository)
+    )
+    effective_owner_logins: Sequence[str] = (
+        owner_identity["owner_logins"] if owner_identity else owner_logins
+    )
     normalized_all = [
         _normalize_pr(
             item,
@@ -1357,13 +1484,16 @@ def build_pr_review_packet(
             readiness_observations=readiness_observations,
             repository=repository,
             owner_authored=owner_identity["owner_authored"][index] if owner_identity else None,
+            owner_logins=effective_owner_logins,
             reviewer_model_family=reviewer_model_family,
             private_verify_tree_mount=private_verify_tree_mount,
             repository_profiles=repository_profiles,
+            anti_entropy_review=anti_entropy_review,
+            overlap_observation_status=overlap_observation_status,
             in_flight_overlaps=overlaps_by_pr.get(
                 (
                     str(item.get("repository") or repository or "").strip().casefold(),
-                    item.get("number") if isinstance(item.get("number"), int) else -1,
+                    int(raw_num) if isinstance(raw_num := item.get("number"), int) else -1,
                 ),
                 (),
             ),
@@ -1422,11 +1552,6 @@ def build_pr_review_packet(
             "fresh audit exact head is absent from the current result window: "
             + ", ".join(sorted(missing_fresh_audits))
         )
-    source_scan_complete = (
-        source_scan.get("complete") is True
-        if isinstance(source_scan, Mapping)
-        else True
-    )
     group_observed_counts = {
         "unmerged": len(unmerged_all),
         "merged": len(merged_all),
@@ -1568,6 +1693,7 @@ def build_pr_review_packet(
             "source": source,
             "reviewer_login": reviewer_login,
             "review_priority": normalized_priority.value,
+            **({"anti_entropy_review": True} if anti_entropy_review else {}),
             "fresh_audit_exact_heads": sorted(requested_fresh_audits),
             "target_exact_heads": sorted(requested_targets),
             "include": [

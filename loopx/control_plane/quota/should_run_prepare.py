@@ -750,7 +750,7 @@ def _quota_work_history(
     checks = [
         {"agent_id": run.get("agent_id"), "todo_id": event.get("todo_id") or run.get("todo_id"),
          "generated_at": run.get("generated_at")}
-        for run in runs[:12] if isinstance(event := run.get("monitor_event"), dict)
+        for run in runs if isinstance(event := run.get("monitor_event"), dict)
     ]
     history: dict[str, object] = {}
     if fresh_offer and anchor:

@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ...file_lock import cross_runtime_lock_witness, exclusive_cross_runtime_file_lock
-from ...history import load_index, load_registry
+from ...history import load_index_snapshot, load_registry
 from ...paths import resolve_runtime_root
 from ...registry import atomic_write_json
 from ...runtime import validate_goal_id_path_segment
@@ -22,7 +22,7 @@ from ..quota.settlement import SettlementIdentity, read_heartbeat_settlement
 from ..todos.active_state_todo_parser import parse_todo_source
 from ..todos.machine_region import find_todo_source_regions
 from .active_state_metadata import split_state_frontmatter
-from .goal_frontier import latest_agent_vision_from_runs
+from .vision_checkpoint import vision_writeback_history
 
 
 class CheckpointReadContextRejected(ValueError):
@@ -119,30 +119,17 @@ def _local_source_facts(
     prose = "\n".join(line for i, line in enumerate(lines) if i not in owned).strip()
     active, archived, _ = parse_todo_source(text)
     todos = [*active["user"], *active["agent"], *archived]
-    runs, _ = load_index(root / "goals" / identity.goal_id / "runs" / "index.jsonl")
-    runs = [
-        run
-        for run in runs
-        if (
-            run.get("goal_ref") == dict(goal_ref)
-            if goal_ref is not None
-            else "goal_ref" not in run
-        )
-    ]
-    newest = [
-        run
-        for _, run in sorted(
-            enumerate(runs),
-            key=lambda pair: (str(pair[1].get("generated_at") or ""), pair[0]),
-            reverse=True,
-        )
-    ]
+    runs = load_index_snapshot(root / "goals" / identity.goal_id / "runs" / "index.jsonl",
+                               include_artifact_status=False).records
+    _, baseline = vision_writeback_history(
+        runs, goal_id=identity.goal_id, agent_id=identity.agent_id, goal_ref=goal_ref,
+    )
     return {
         "todos": todos,
         "frontmatter": metadata,
         "goal_prose": prose,
         "acceptance": None,
-        "agent_vision": latest_agent_vision_from_runs(newest, goal_id=identity.goal_id, agent_id=identity.agent_id),
+        "agent_vision": baseline,
         "source": {
             "state_file": str(state_file.resolve()),
             "runtime_root": str(root.resolve()),
@@ -223,7 +210,8 @@ def read_checkpoint_context(
         **result,
         "read_context_id": receipt["read_context_id"],
         "settlement_identity": identity.as_dict(),
-        "instructions": "Read this basis and judge the direction again. Echo read_context_id as "
+        "instructions": "Rejudge this basis. Use --vision-unchanged-reason only if the evidence still supports "
+        "the prior route. Echo read_context_id as "
         "--checkpoint-read-context in the checkpoint-only refresh for this exact Turn. "
         "A new checkpoint-context read replaces this receipt; do not run parallel confirmations "
         "for the same Turn. On stale/replaced context, reread and rejudge; do not repeat task mutations or spend.",

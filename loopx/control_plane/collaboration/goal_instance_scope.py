@@ -4,10 +4,11 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import sleep as _sleep
 from typing import Any, TypeVar
 
 from ...agent_registry import registered_agent_ids_for_goal
-from ...file_lock import exclusive_cross_runtime_file_lock
+from ...file_lock import LockAcquireTimeoutError, exclusive_cross_runtime_file_lock
 from ..effect_runtime import (
     EffectRuntimeRejected,
     effect_runtime_request_scope,
@@ -26,6 +27,11 @@ from .peer_mailbox import retry_busy
 # mailbox commits. Keep the lifetime fence and its deadline while retrying sooner.
 _GOAL_LIFETIME_POLL_SECONDS = 0.005
 _GOAL_LIFETIME_STALE_PROBE_SECONDS = 0.050
+# Concurrent quota_guard / turn-settlement holds on a busy multi-agent Goal can
+# exceed the default 5 s file-lock timeout; give mailbox operations a wider
+# acquisition budget plus bounded retries strictly before operation() starts.
+_MAILBOX_LOCK_TIMEOUT_SECONDS = 15.0
+_MAILBOX_LOCK_RETRY_DELAYS = (0.25, 0.75)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +133,7 @@ def collaboration_goal_scope(
     caller_goal_ref: dict[str, str] | None = None,
     require_active: bool = False,
     lock_registry: bool = False,
+    timeout_seconds: float | None = None,
 ) -> Iterator[CollaborationGoalScope]:
     """Hold the alias lifetime guard while one collaboration operation commits."""
 
@@ -137,6 +144,7 @@ def collaboration_goal_scope(
                 guard_path(registry_path, goal_id),
                 poll_interval_seconds=_GOAL_LIFETIME_POLL_SECONDS,
                 stale_probe_interval_seconds=_GOAL_LIFETIME_STALE_PROBE_SECONDS,
+                timeout_seconds=timeout_seconds,
                 operation="collaboration_goal_lifetime",
             )
         )
@@ -228,14 +236,32 @@ def retry_mailbox_operation(
 
     def attempt() -> _Result:
         nonlocal original_scope
-        with collaboration_goal_scope(
-            registry_path, goal_id=goal_id, agents=agents, caller_goal_ref=caller_goal_ref,
-        ) as scope:
-            identity = (scope.profile_id, scope.current_goal_ref)
-            if original_scope is not None and identity != original_scope:
-                raise ValueError("collaboration Goal changed before the mailbox operation could commit")
-            original_scope = identity
-            return operation(scope)
+        lock_delays = iter(_MAILBOX_LOCK_RETRY_DELAYS)
+        while True:
+            stack = ExitStack()
+            try:
+                scope = stack.enter_context(
+                    collaboration_goal_scope(
+                        registry_path,
+                        goal_id=goal_id,
+                        agents=agents,
+                        caller_goal_ref=caller_goal_ref,
+                        timeout_seconds=_MAILBOX_LOCK_TIMEOUT_SECONDS,
+                    )
+                )
+            except LockAcquireTimeoutError:
+                stack.close()
+                delay = next(lock_delays, None)
+                if delay is None:
+                    raise
+                _sleep(delay)
+                continue
+            with stack:
+                identity = (scope.profile_id, scope.current_goal_ref)
+                if original_scope is not None and identity != original_scope:
+                    raise ValueError("collaboration Goal changed before the mailbox operation could commit")
+                original_scope = identity
+                return operation(scope)
 
     return retry_busy(attempt)
 

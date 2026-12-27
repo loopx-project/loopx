@@ -6,6 +6,7 @@ from ..agents.runtime_model import normalized_peer_agent_ids
 from ..effect_runtime import effect_runtime_result
 from ..todos.contract import (
     normalize_required_capabilities,
+    normalize_todo_id,
     normalize_required_write_scopes,
     normalize_target_capabilities,
     normalize_todo_claimed_by,
@@ -16,7 +17,7 @@ from ..todos.contract import (
     normalize_todo_task_repository,
 )
 from ..work_items.primary_action import protocol_action_text
-from .selected_todo_projection import lookup_raw_todo
+from .selected_todo_projection import raw_todo_rows
 
 
 def _source_items(items: Any, summary: Any) -> list[dict[str, Any]]:
@@ -49,17 +50,16 @@ def build_adaptive_task_orchestration_contract(
     parent_goal_id: str | None,
     max_children: int,
 ) -> dict[str, Any] | None:
+    # Index once, keeping the first raw occurrence even when it omits scopes.
+    raw_scopes_by_id: dict[str, Any] = {}
+    for key, row in raw_todo_rows(raw_agent_todo_summary):
+        raw_scopes_by_id.setdefault(key, row.get("required_write_scopes"))
     items = []
     for item in _source_items(agent_todo_source_items, raw_agent_todo_summary):
-        raw_match = (
-            None
-            if "required_write_scopes" in item
-            else lookup_raw_todo(raw_agent_todo_summary, item.get("todo_id"))
-        )
         raw_scopes = (
-            item.get("required_write_scopes")
+            item["required_write_scopes"]
             if "required_write_scopes" in item
-            else (raw_match.get("required_write_scopes") if raw_match else None)
+            else raw_scopes_by_id.get(normalize_todo_id(item.get("todo_id")) or "")
         )
         items.append(
             {

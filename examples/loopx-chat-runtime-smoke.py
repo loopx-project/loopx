@@ -12,7 +12,8 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
+if __name__ == "__main__" and not sys.flags.isolated:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
 from loopx.chat.store import ChatSessionStore  # noqa: E402
@@ -66,7 +67,7 @@ for line in sys.stdin:
             "gate": None,
         }) + '</loopx-review-json>'
         print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": response}}), flush=True)
-        print(json.dumps({"method": "turn/completed", "params": {"threadId": "durable-thread", "turn": {"id": active_turn}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "durable-thread", "turn": {"id": active_turn, "status": "completed"}}}), flush=True)
         turn_status[active_turn] = "completed"
         continue
     elif method == "turn/steer":
@@ -79,7 +80,7 @@ for line in sys.stdin:
             "gate": None,
         }) + '</loopx-review-json>'
         print(json.dumps({"method": "item/agentMessage/delta", "params": {"threadId": "durable-thread", "turnId": active_turn, "delta": response}}), flush=True)
-        print(json.dumps({"method": "turn/completed", "params": {"threadId": "durable-thread", "turn": {"id": active_turn}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "durable-thread", "turn": {"id": active_turn, "status": "completed"}}}), flush=True)
         turn_status[active_turn] = "completed"
         continue
     elif method == "turn/interrupt":

@@ -1,13 +1,16 @@
 """Local POSIX Chat worker. The supervisor passes connected sockets, never HTTP payloads."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import queue
 import select
 import socket
+import sys
 import threading
+import time
 from typing import Any, Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -74,7 +77,13 @@ def _resume(server: ChatHTTPServer, sid: str) -> None:
         # its owner. Reconcile the original result without resubmitting it.
         server.runtime_controller.recover_exited_turn(sid, str(active))
     claim = server.chat_store.load_turn(sid, str(active)) if active else None
-    if (claim and queued_turn_unstarted(claim)) or server.chat_store.queued_turns(sid):
+    claim_work = getattr(server.chat_store, "has_queued_claim_work", None)
+    has_queued = (
+        bool(claim_work(sid))
+        if callable(claim_work)
+        else bool(server.chat_store.queued_turns(sid))
+    )
+    if (claim and queued_turn_unstarted(claim)) or has_queued:
         context = session_context(server.runtime_controller, session,
             lambda goal: _goal_public_context(*_load_registry_and_goal(server.registry_path, goal)))
         server.runtime_controller.resume_session_queue(
@@ -95,16 +104,33 @@ def _recover_queues(server: ChatHTTPServer) -> None:
                 continue
 
 
+@contextmanager
+def _interactive_scheduling():
+    # A history page makes several short socket and file reads. Under a busy
+    # Python background scan, each return to Python can cost a full GIL slice.
+    # Only the dedicated worker owns this interpreter, never the supervisor.
+    previous = sys.getswitchinterval()
+    try:
+        if previous > 0.0005:
+            sys.setswitchinterval(0.0005)
+        yield
+    finally:
+        if previous > 0.0005:
+            sys.setswitchinterval(previous)
+
+
 def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None]) -> None:
     """Prepare with no admissions, then follow the sole listener's ordered commands."""
     controller = server.runtime_controller
     stopped = threading.Event()
     hints: queue.SimpleQueue[str] | None = None
     started = stopping = False
+    inbox: threading.Thread | None = None
+    next_poll = 0.0
     # A handler can enqueue after the last adapter exits. Census and dispatch
     # share this single ordered command stream, including accepted SSE streams.
     handlers: set[threading.Thread] = set()
-    with socket.socket(fileno=fd) as channel:
+    with socket.socket(fileno=fd) as channel, _interactive_scheduling():
         send(channel, {"protocol": 1, "identity": server.runtime_identity})
         while True:
             if not select.select([channel], [], [], 0.5)[0]:
@@ -141,6 +167,7 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
                 threading.Thread(target=_stop_background, args=(server, stopped), daemon=True).start()
             elif command == b"R" and stopped.is_set():
                 hints = controller.retire_session_queues()
+                observations = getattr(controller, "_managed_inbox_live_observations", {})
             elif command == b"W" and started and hints is None:
                 failed = []
                 for sid in receive(channel)["sessions"]:
@@ -156,10 +183,21 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
             if controller.queue_claims is not None and controller.queue_claims.draining:
                 busy = True
             with controller.lock:
-                owned = sorted(set(controller.session_queue_threads) |
-                               {sid for sid, _ in controller.turn_done_events})
+                turns = tuple(controller.turn_done_events)
+                owned = sorted(set(controller.session_queue_threads) | {sid for sid, _ in turns})
             wake: set[str] = set()
             if hints is not None:
+                # Piggyback on the existing census. Never block control traffic on
+                # external delivery, or start another scheduler on a retired worker.
+                if turns and (inbox is None or not inbox.is_alive()) and time.monotonic() >= next_poll:
+                    from ..managed_runtime.session_poll import poll_retiring_inbox
+
+                    inbox = threading.Thread(
+                        target=poll_retiring_inbox, args=(controller, turns, observations), daemon=True,
+                    )
+                    inbox.start()
+                    next_poll = time.monotonic() + 5
+                busy = busy or (inbox is not None and inbox.is_alive())
                 while len(wake) < 128:
                     try:
                         wake.add(hints.get_nowait())

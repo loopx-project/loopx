@@ -12,7 +12,7 @@ import subprocess
 from ...agent_registry import registered_agent_ids_for_goal
 from ...repository_identity import (
     normalize_repository_identity,
-    resolve_project_identity,
+    has_git_marker,
     workspace_git_environment,
 )
 from ..todos.contract import normalize_todo_claimed_by, normalize_todo_task_repository
@@ -143,32 +143,13 @@ def _capture_local_goal_workspace(
         path, local_project_root
     ):
         return None
-    try:
-        workspace_identity = resolve_project_identity(
-            path,
-            loopx_project_id=local_goal_id,
-        )
-    except ValueError:
-        return None
-    if not workspace_identity.startswith("loopx:"):
-        return None
     return build_delivery_workspace_snapshot(
-        workspace_identity=workspace_identity,
+        workspace_identity=f"loopx:{local_goal_id.strip()}",
         identity_kind="local_goal",
         repository_source=repository_source or "goal_id_fallback",
         workspace_kind="local_goal_workspace",
         peer_independent_worktree_required=False,
     )
-
-
-def _has_git_marker(path: Path, project: Path | None) -> bool:
-    """Check the registered subtree without inheriting a containing checkout."""
-    try:
-        current = path.resolve()
-        root = project.expanduser().resolve() if project else current
-    except (OSError, RuntimeError, ValueError):
-        return True
-    return any(os.path.lexists(base / ".git") for base in (current, *current.parents) if base.is_relative_to(root))
 
 
 def capture_delivery_workspace(
@@ -178,6 +159,7 @@ def capture_delivery_workspace(
     local_goal_id: str | None = None,
     local_project_root: Path | None = None,
     repository_source: str | None = None,
+    _layout_out: dict[Path, _GitWorktree] | None = None,
 ) -> dict[str, Any] | None:
     """Capture a compact, credential-free delivery workspace identity.
 
@@ -188,9 +170,7 @@ def capture_delivery_workspace(
     """
 
     path = current_path or Path.cwd()
-    # Keep plain directories on the root-only probe. A Git marker or a discovered
-    # parent checkout requires a valid layout before any local fallback.
-    if local_goal_id and not _has_git_marker(path, local_project_root) and _git_worktree_root(path) is None:
+    if not has_git_marker(path):
         return _capture_local_goal_workspace(
             path, local_goal_id=local_goal_id, local_project_root=local_project_root,
             peer_independent_worktree_required=peer_independent_worktree_required,
@@ -199,6 +179,8 @@ def capture_delivery_workspace(
     facts = _git_worktree_facts(path, include_head=True)
     if facts is None:
         return None
+    if _layout_out is not None:
+        _layout_out[path] = facts
     task_repository, origin_absent = _git_origin(path)
     if (
         origin_absent
@@ -467,6 +449,7 @@ def observe_goal_local_workspace(
     allowed_write_scopes: list[str] | None = None,
     *,
     captured_out: dict[str, Any] | None = None,
+    _layout_out: dict[Path, _GitWorktree] | None = None,
 ) -> dict[str, Any]:
     """Reuse the registered workspace identity and project its existing grants."""
     empty: dict[str, Any] = {}
@@ -480,7 +463,7 @@ def observe_goal_local_workspace(
     if not root.is_absolute():
         return empty
     snapshot = capture_delivery_workspace(
-        root, local_goal_id=str(goal_id), local_project_root=root
+        root, local_goal_id=str(goal_id), local_project_root=root, _layout_out=_layout_out,
     )
     if captured_out is not None:
         captured_out.clear()
@@ -533,9 +516,18 @@ def build_agent_workspace_guard(
     selected_todo: dict[str, Any] | None = None,
     current_path: Path | None = None,
     local_workspace: dict[str, Any] | None = None,
+    captured_out: dict[str, Any] | None = None,
+    allowed_write_scopes: list[str] | None = None,
     project_asset: Mapping[str, Any] | None = None,
     raw_agent_todo_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    # Only this admission may use the layout observed for its registered target.
+    # Keep raw Git facts out of the packet and recheck on the next call.
+    layouts: dict[Path, _GitWorktree] = {}
+    if captured_out is not None:
+        local_workspace = observe_goal_local_workspace(
+            goal, selected_todo, allowed_write_scopes, captured_out=captured_out, _layout_out=layouts,
+        )
     if not isinstance(agent_identity, dict):
         return None
     workspace_guard_policy = (
@@ -565,7 +557,7 @@ def build_agent_workspace_guard(
     local = (
         local_workspace
         if local_workspace is not None
-        else observe_goal_local_workspace(goal, candidate)
+        else observe_goal_local_workspace(goal, candidate, _layout_out=layouts)
     )
     # Local declarations are relative to the registered Goal target, not the
     # caller cwd. Causal accounting still names the actual delivery workspace.
@@ -593,14 +585,16 @@ def build_agent_workspace_guard(
         repo_path = Path(str(repo_value)).expanduser()
         if not repo_path.is_absolute():
             return None
-        current = _git_worktree_facts(current_path)
+        current = layouts.get(current_path) or _git_worktree_facts(current_path)
         if current is None:
             current_workspace = (
                 "canonical_checkout" if _is_same_or_child_path(current_path, repo_path)
                 else "not_git_worktree"
             )
         else:
-            canonical = current if current_path == repo_path else _git_worktree_facts(repo_path)
+            canonical = current if current_path == repo_path else (
+                layouts.get(repo_path) or _git_worktree_facts(repo_path)
+            )
             # An independent linked worktree can live below the Goal checkout.
             if canonical and current.root == canonical.root:
                 current_workspace = "canonical_checkout"

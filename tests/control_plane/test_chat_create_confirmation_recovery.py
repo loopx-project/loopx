@@ -10,7 +10,7 @@ from threading import Event, Thread
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import promoted_create_fixture
 from loopx.capabilities.native_chat import steward_monitor, steward_monitor_scope
 from loopx.chat import apply_todo_review_preview, build_todo_review_preview, todo_action_create, todo_creation
 from loopx.chat.todo_source import ChatTodoSourceChanged
@@ -20,10 +20,11 @@ from loopx.control_plane.coordination.local_authority import read_canonical_todo
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 @pytest.fixture(params=["file", "sqlite"])
 def confirmation(tmp_path, monkeypatch, request):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(
         tmp_path, provider=request.param, registered_agents=["agent-a", "agent-b"],
     )
@@ -579,7 +580,6 @@ def test_monitor_edit_requires_the_live_claim_and_preserves_the_poll_window(tmp_
     from loopx.control_plane.todos.list_readback import list_goal_todos
     from loopx.control_plane.work_items.task_lease import inspect_task_lease, release_task_lease
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(
         tmp_path, provider=provider, registered_agents=["agent-a", "agent-b"], handoff_mode="hard_lease",
     )

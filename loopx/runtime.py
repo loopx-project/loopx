@@ -6,15 +6,29 @@ import os
 import shutil
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 
-from .history import load_registry
-from .paths import (
-    goal_state_file_from_record,
-    resolve_runtime_root,
-    validate_goal_id_path_segment as validate_goal_id_path_segment,
-)
-from .registry import registry_goals
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "load_registry": (".history", "load_registry"),
+    "goal_state_file_from_record": (".paths", "goal_state_file_from_record"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "validate_goal_id_path_segment": (".paths", "validate_goal_id_path_segment"),
+    "registry_goals": (".registry", "registry_goals"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def unique_archive_path(archive_root: Path, goal_id: str, timestamp: str) -> Path:
@@ -50,7 +64,7 @@ def _archive_source_registry_paths(
     resolved_registry_path = registry_path.expanduser().resolve()
     if registry.get("profile_id") == SOURCE_SESSION_PROFILE_ID:
         paths.add(resolved_registry_path)
-    for goal in registry_goals(registry):
+    for goal in _resolve("registry_goals")(registry):
         if str(goal.get("id")) != goal_id:
             continue
         raw_path = goal.get("source_registry")
@@ -81,7 +95,7 @@ def _archive_source_goal_refs(
             continue
         if not any(
             str(goal.get("id")) == goal_id
-            for goal in registry_goals(source_registry)
+            for goal in _resolve("registry_goals")(source_registry)
         ):
             continue
         goal_ref, _goal = current_goal_ref(
@@ -140,7 +154,7 @@ def _archive_closeout_payload(
                 # the committed move put it.
                 state_file = str(archived_state_file)
             else:
-                declared = goal_state_file_from_record(
+                declared = _resolve("goal_state_file_from_record")(
                     goal_record,
                     registry_path=registry_path,
                 )
@@ -174,13 +188,14 @@ def archive_runtime_goal(
     allow_registered: bool,
     execute: bool,
 ) -> dict[str, Any]:
-    registry = load_registry(registry_path)
-    runtime_root = resolve_runtime_root(
+    registry_goals = _resolve("registry_goals")
+    registry = _resolve("load_registry")(registry_path)
+    runtime_root = _resolve("resolve_runtime_root")(
         registry,
         runtime_root_override,
         registry_path=registry_path,
     )
-    safe_goal_id = validate_goal_id_path_segment(goal_id)
+    safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
     registered_ids = {str(goal.get("id")) for goal in registry_goals(registry)}
     registry_member = safe_goal_id in registered_ids
     if registry_member and not allow_registered:
@@ -264,7 +279,7 @@ def archive_runtime_goal(
                     operation="archive_runtime_goal_registry",
                 )
             )
-            locked_registry = load_registry(registry_path)
+            locked_registry = _resolve("load_registry")(registry_path)
             locked_source_registry_paths = _archive_source_registry_paths(
                 locked_registry,
                 registry_path=registry_path,

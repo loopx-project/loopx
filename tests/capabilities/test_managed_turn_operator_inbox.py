@@ -584,3 +584,132 @@ def test_private_capture_reads_the_complete_snapshot_without_reopening_inbox(ste
     assert "original Inbox command" not in opening["instruction"]
     assert _read_pages(opening) == {"pages": [first, second]}
     assert calls == [None, "next"]
+
+
+def test_deferred_inbox_read_retries_transient_goal_lock_timeout_and_distinguishes_exhaustion(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat import steward_turn_execution as execution
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, session, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    sid, agent = session["session_id"], actor["agent_id"]
+    _deliver(runtime, actor, allow_workspace=True)
+    waits: list[float] = []
+    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
+    monkeypatch.setattr(execution.time, "sleep", waits.append)
+
+    real_read = inbox.managed_inbox_read
+    attempts = 0
+
+    def flaky_read(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        receiver = kwargs.get("receiver")
+        if receiver is not None:
+            receiver.deferred_supply = True
+        if attempts < 3:
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="none")
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(inbox, "managed_inbox_read", flaky_read)
+    turn, _ = service.submit(sid, agent_id=agent, operation_id="inbox-lock-retry-ok", todo_id=todo)
+    result = finish(runtime, turn)
+    assert result["status"] == "completed", result.get("error")
+    assert result["response"]["native_loopx"]["status"] == "committed"
+    assert attempts == 3 and waits == [0.01, 0.02]
+
+
+def test_deferred_inbox_read_exhausted_lock_timeout_reports_goal_lock_wait(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat import steward_turn_execution as execution
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, session, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    sid, agent = session["session_id"], actor["agent_id"]
+    _deliver(runtime, actor, allow_workspace=True)
+    waits: list[float] = []
+    monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
+    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    attempts = 0
+
+    def always_timeout(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        receiver = kwargs.get("receiver")
+        if receiver is not None:
+            receiver.deferred_supply = True
+        raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="none")
+
+    monkeypatch.setattr(inbox, "managed_inbox_read", always_timeout)
+    turn2, _ = service.submit(sid, agent_id=agent, operation_id="inbox-lock-timeout-exhausted", todo_id=todo)
+    result2 = finish(runtime, turn2)
+    response2 = result2["response"]
+    assert response2["native_loopx"]["status"] == "stopped"
+    assert response2["native_loopx"]["result_kind"] == "wait"
+    assert "Goal lock" in response2["message"]
+    assert "original receipts" not in response2["message"]
+    assert attempts == 3 and waits == [0.01, 0.02]
+
+
+def test_overlong_reply_text_surfaces_static_unconfirmed_reason_without_leaking_private_text(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.manager_context.tracking import query
+
+    service, session, actor, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch)
+    _, runtime, *_ = steward
+    rid = _deliver(runtime, actor, allow_workspace=True)["request_id"]
+    private_marker = "PRIVATE_OVERLONG_SECRET_DO_NOT_ECHO"
+    _with_actions(runtime, [{
+        "request_id": rid,
+        "decision": "adopt",
+        "reason": "Adopt first.",
+        "phase": "conclusion",
+        "reply_text": private_marker + ("x" * 2005),
+    }])
+    turn, _ = service.submit(
+        session["session_id"], agent_id=actor["agent_id"], operation_id="overlong-reply", todo_id=todo,
+    )
+    done = finish(runtime, turn)
+    assert done["status"] == "completed", done.get("error")
+    native = done["response"]["native_loopx"]
+    assert native["status"] == "committed"
+    assert native["receiver_followthrough"] == {
+        "decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 1, "reason": "reply_text_exceeds_max_chars",
+    }
+    assert private_marker not in json.dumps(done["response"])
+    assert private_marker not in json.dumps(
+        runtime.store.events_after(session["session_id"], turn["turn_id"], None)
+    )
+    row, = query(
+        runtime.coordination_runtime_root, runtime.registry_path,
+        goal_ids=[actor["goal_id"]], owner_scope=True, request_id=rid,
+    )["rows"]
+    assert row["return_replies"] == []
+
+
+def test_managed_inbox_propose_parses_trailing_turn_json_after_wait_commentary_and_rejects_mid_prose_quotes():
+    action = {"request_id": "a" * 64, "phase": "conclusion", "reply_text": "Verified."}
+    payload = json.dumps({
+        "result_kind": "validated_progress",
+        "inbox_read": "confirm-1",
+        "inbox_actions": [action],
+    })
+    receiver = inbox.ManagedInbox()
+    receiver.items = {"a" * 64: {"request_id": "a" * 64}}
+    receiver.read_confirmation = "confirm-1"
+
+    for reply in ("Working.\n" + payload, "Waiting." + payload, 'Earlier {"x": 1} done.\n' + payload,
+                  f"Working.\n```json\n{payload}\n```"):
+        receiver.propose(reply, "same")
+        assert receiver.turn_key == "same" and receiver.confirmed and receiver.actions == [action]
+    for reply in ("Example: " + payload, payload + " text", 'Working. {"broken": ' + payload,
+                  "Working. [" + payload, "Working. " + payload + payload, "Working. `" + payload,
+                  'Working. {"x":1e999,' + payload[1:], 'Working. {"inbox_actions":[],' + payload[1:]):
+        receiver.propose(payload, "old")
+        receiver.propose(reply, "new")
+        assert receiver.turn_key is None and not receiver.confirmed and receiver.actions is None

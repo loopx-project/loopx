@@ -30,7 +30,6 @@ from ...chat.agent import (
 from ...chat.codex_goal import CodexGoalDriver
 from .managed_subscription import ModelSubscription
 from ...control_plane.agents.capability_probe import host_network_sandbox_disabled
-from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...hosts.codex_capabilities import (
     CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
 )
@@ -162,6 +161,7 @@ class _HistoryStore(Protocol):
         expected_upstream_thread_id: str | None = None,
         metadata_review: bool = False,
         expected_updated_at: str | None = None,
+        expected_agent_id: str | None = None,
         quota_recovery: bool = False,
         preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False,
@@ -227,10 +227,6 @@ def _is_valid_provider(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and 1 <= len(value) <= 128
 
 
-def _is_bare_sha256(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(BARE_SHA256_PATTERN.fullmatch(value))
-
-
 def _single_dict_entry(value: object) -> tuple[str, JsonDict] | None:
     if not _is_dict(value) or len(value) != 1:
         return None
@@ -247,51 +243,6 @@ def _history_digest(value: object, *, compact: bool = False) -> str:
     encoded = (json.dumps(value, sort_keys=True, separators=(",", ":"))
                if compact else json.dumps(value, sort_keys=True, ensure_ascii=False))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def validate_native_working_update(payload: JsonMap, changes: JsonMap, *,
-                                   expected_thread: str | None, active: JsonMap | None) -> None:
-    """Check the adapter-specific checkpoint fields under the Session store lock."""
-    from ...chat.store import CHAT_SESSION_MODE_MANAGED
-
-    def valid_affinity(value: JsonMap) -> bool:
-        return _is_valid_provider(value.get("provider")) and _is_bare_sha256(value.get("affinity_sha256"))
-
-    if "native_working_checkpoint" in changes:
-        checkpoint = changes["native_working_checkpoint"]
-        if (not _is_dict(checkpoint) or set(checkpoint) != _CHECKPOINT_KEYS
-                or not _is_codex_steward_working(payload) or payload.get("session_mode") != CHAT_SESSION_MODE_MANAGED
-                or changes.get("agent_id", "codex") != "codex" or changes.get("upstream_mode", "chat") != "chat"
-                or expected_thread is None or checkpoint["thread_id"] != expected_thread
-                or changes.get("upstream_thread_id", expected_thread) != expected_thread
-                or changes.get("answer_review") is True or not valid_affinity(checkpoint)):
-            raise ValueError("working checkpoint requires the same bound native Codex thread")
-
-    if "parked_native_working" not in changes:
-        return
-    if (expected_thread is None or "answer_review" not in changes
-            or payload.get("steward_context") is None or payload.get("agent_id") != "codex"):
-        raise ValueError("working native history must be bound to a steward review transition")
-    parked = changes["parked_native_working"]
-    if parked is None:
-        return
-    if not _is_dict(parked) or set(parked) != _PARKED_WORKING_KEYS:
-        raise ValueError("invalid parked working history")
-    review_ids = parked["review_turn_ids"]
-    if (changes["answer_review"] is not True or not active or active.get("status") != "queued"
-            or active.get("upstream_turn_id") or changes.get("upstream_thread_id") in {None, expected_thread}
-            or not isinstance(review_ids, list) or not 1 <= len(review_ids) <= 32
-            or any(not isinstance(tid, str) for tid in review_ids) or len(set(review_ids)) != len(review_ids)
-            or review_ids[-1] != active["turn_id"] or not valid_affinity(parked)
-            or not _is_int(parked["prefix_count"]) or parked["prefix_count"] < 0
-            or not _is_bare_sha256(parked["prefix_sha256"])):
-        raise ValueError("invalid parked working history or review Turn")
-    if payload.get("answer_review") is True:
-        prior = payload.get("parked_native_working")
-        if not _is_dict(prior) or {**parked, "review_turn_ids": review_ids[:-1]} != prior:
-            raise ValueError("a later review cannot replace the original working history")
-    elif parked["thread_id"] != expected_thread or review_ids != [active["turn_id"]]:
-        raise ValueError("parked history must name the original working thread")
 
 
 @dataclass(frozen=True)
@@ -429,15 +380,30 @@ class NativeHistoryRestoration:
         turns: dict[str, JsonDict] = {tid: _as_dict(store.load_turn(sid, tid)) for tid in review_ids}
         if any(turn.get("status") not in TERMINAL_TURN_STATES for turn in turns.values()):
             return None
-        suffix, seen = list[dict[str, str]](), set[str]()
+        # A delegated answer may arrive while the working thread is parked.
+        # Only carry returns anchored to a request in the verified prefix.
+        sources, returns = set[str](), set[str]()
+        suffix, seen = list[JsonDict](), set[str]()
         for index, message in enumerate(stored):
             role, tid = message.get("role"), message.get("turn_id")
+            if index < count:
+                if role == "user" and isinstance(tid, str) and tid:
+                    sources.add(tid)
+                if isinstance(prior_id := message.get("message_id"), str):
+                    returns.add(prior_id)
             if role not in {"user", "agent"} or (self.accepted_turn_id is not None and tid == self.accepted_turn_id):
                 continue
             if not isinstance(tid, str) or tid not in review_ids:
                 if index < count or (role == "user" and isinstance(tid, str) and tid and _as_dict(store.load_turn(sid, tid)).get("status") == "queued"):
                     continue
-                return None  # An unrelated visible result cannot be skipped.
+                if (role != "agent" or message.get("origin") != "manager_followup"
+                        or not isinstance(tid, str) or tid not in sources
+                        or not isinstance(mid := message.get("message_id"), str) or not mid or mid in returns
+                        or not isinstance(message.get("text"), str) or message.get("attachments") or message.get("uploads")):
+                    return None  # An unrelated visible result cannot be skipped.
+                returns.add(mid)
+                suffix.append(message)
+                continue
             if turns[tid].get("status") != "completed" or role == "user":
                 continue  # Only a completed isolated recovery's new visible answer is a suffix.
             if (not isinstance(text := message.get("text"), str) or message.get("attachments")
@@ -445,10 +411,10 @@ class NativeHistoryRestoration:
                 return None
             seen.add(tid)
             if text.strip():
-                suffix.append({"role": "assistant", "content": text})
+                suffix.append(message)
         if any(tid not in seen for tid, turn in turns.items() if turn.get("status") == "completed" and _as_dict(turn.get("response")).get("message")):
             return None
-        return suffix
+        return self.messages(suffix)
 
     def restore_working_context(self, stored: list[JsonDict], *, affinity: str) -> NativeWorkingContinuation | None:
         parked = self.session.get("parked_native_working")
@@ -494,6 +460,17 @@ class NativeHistoryRestoration:
         return bool(self.session.get("agent_id") == "codex" and self.session.get("upstream_mode") not in {"chat", UPSTREAM_MODE}
                     or self.session.get("agent_id") == "claude-code"
                     and (self.session.get("last_error_code") == "provider_unavailable" or bool(stored and stored[-1].get("role") == "error")))
+
+    def check_stop(self) -> None:
+        # Waits can hold the adapter lock. Observe stop intent without taking
+        # the launch fence or recomputing admission and conversation history.
+        sid = str(self.session["session_id"])
+        closed = cast("_ClosedFlag | None", getattr(self.controller, "closed", None))
+        if (closed is not None and closed.is_set()) or (
+            self.accepted_turn_id is not None
+            and _as_dict(self.controller.store.load_turn(sid, self.accepted_turn_id)).get("status") != "queued"
+        ) or (self.accepted_turn_id is None and _as_dict(self.controller.store.load_session(sid)).get("status") == "closed"):
+            self._invalidate("Session preparation stopped", error_code="interrupted")
 
     def check(self) -> None:
         from ...chat.manager import steward_machine_defaults
@@ -767,7 +744,7 @@ def _classify_turn_items(items: Sequence[object], *, turn_id: str, allowed: set[
 def failed_request_readback(session: CodexChatAgentSession, turn_id: str, *, include_contradiction: bool = False,
                             contradiction_detail: bool = False) -> JsonDict | None:
     """Observe a historical pre-execution failure without resuming it."""
-    deadline = time.monotonic() + session.response_timeout_sec
+    deadline = time.monotonic() + (session.response_timeout_sec or 30.0)
 
     def contradicted(*, in_progress: bool = False, target_in_progress: bool = False, explicit_contradiction: bool = False) -> JsonDict | None:
         if not include_contradiction:
@@ -896,7 +873,7 @@ def _read_validated_turn(
 def completed_work_readback(session: CodexChatAgentSession, turn_id: str, *, known_turn_ids: set[str] | None = None) -> JsonDict | None:
     """Read stable settled work, including history correlated by its Core owner."""
     from ...chat import parse_agent_response
-    deadline = time.monotonic() + min(session.response_timeout_sec, 5.0)
+    deadline = time.monotonic() + min(session.response_timeout_sec or 5.0, 5.0)
     try:
         validated = _read_validated_turn(
             session, deadline, turn_id, required_status="completed", allowed_agent_phases=_AGENT_PHASES_COMPLETED,
@@ -929,7 +906,7 @@ def completed_work_readback(session: CodexChatAgentSession, turn_id: str, *, kno
 def completed_result_review_readback(session: CodexChatAgentSession, turn_id: str, *, known_turn_ids: set[str], allow_untyped: bool = False) -> JsonDict | None:
     """Read a closed partial result, never certify its effects for execution."""
     from ...chat import parse_agent_response
-    deadline = time.monotonic() + min(session.response_timeout_sec, 5.0)
+    deadline = time.monotonic() + min(session.response_timeout_sec or 5.0, 5.0)
     try:
         validated = _read_validated_turn(
             session, deadline, turn_id, required_status="completed", allowed_agent_phases=_AGENT_PHASES_COMPLETED,
@@ -952,7 +929,7 @@ def completed_result_review_readback(session: CodexChatAgentSession, turn_id: st
 
 def interrupted_result_readback(session: CodexChatAgentSession, turn_id: str) -> JsonDict | None:
     """Prove a stable interrupted inventory, not that its effects are safe to retry."""
-    deadline = time.monotonic() + session.response_timeout_sec
+    deadline = time.monotonic() + (session.response_timeout_sec or 30.0)
     try:
         validated = _read_validated_turn(
             session, deadline, turn_id, required_status="interrupted", allowed_agent_phases=_AGENT_PHASES_INTERRUPTED,
@@ -1130,7 +1107,7 @@ class CodexAppServerAdapter:
     def start(
         cls, *, codex_bin: str, work_dir: Path, goal_id: str | None, objective: str,
         history: Sequence[JsonMap] | None = None, resume_thread_id: str | None = None,
-        startup_timeout_sec: float = 30.0, idle_timeout_sec: float | None = None, hard_timeout_sec: float | None = None,
+        startup_timeout_sec: float | None = None, idle_timeout_sec: float | None = None, hard_timeout_sec: float | None = None,
         execution_mode: bool = False, runtime_profile: str = "restricted", sandbox: str | None = None,
         project_context: dict[str, str] | None = None, read_only_review: bool = False,
         metadata_review_context: JsonDict | None = None, answer_review_context: JsonDict | None = None,
@@ -1310,7 +1287,7 @@ class CodexAppServerAdapter:
                 error_code="unsupported_configuration",
                 gate=None,
             )
-        return _turn_items(self.session, turn_id, time.monotonic() + min(self.session.response_timeout_sec, 5.0))
+        return _turn_items(self.session, turn_id, time.monotonic() + min(self.session.response_timeout_sec or 5.0, 5.0))
 
     @staticmethod
     def persisted_steering_delivery_readback(*, codex_bin: str, codex_home: Path,

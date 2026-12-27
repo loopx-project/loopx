@@ -781,3 +781,34 @@ export function measureMarkdownRequest({ text, template }: PostRequest): number 
 export function splitMarkdownRequest({ text, template, maxBytes }: PostRequest & { maxBytes?: number }): string[] {
   return splitLarkMarkdownPosts(text, template, maxBytes);
 }
+
+// Only journal shape crosses this boundary. The host keeps provider locators,
+// checks their receipts and compares the snapshot again under the write lock.
+type Recovery = PostRequest & {
+  count: number; sent: number; positions: string[]; started?: number;
+  cursor: boolean; matches: boolean; completed: boolean; attempted: boolean;
+  direct: boolean; resume: boolean;
+};
+
+export function planMarkdownRecovery(input: Recovery): {
+  parts: string[]; verify: number; action: "resume" | "complete" | "pending" | "missing";
+} | null {
+  const { count, sent, positions, started, cursor, matches, completed, attempted, direct, resume } = input;
+  const parts = splitLarkMarkdownPosts(input.text, input.template);
+  const n = positions.length;
+  if (count !== parts.length || !Number.isSafeInteger(sent) || sent < 0 || n > count ||
+      sent > n || n > sent + 1 || (completed && sent !== count)) return null;
+  const keys = new Set(positions);
+  for (let i = 0; i < n; i++) if (!keys.has(String(i))) return null;
+  if (sent < n) {
+    if (started !== sent || !cursor || !matches) return null;
+  } else if (cursor || started !== undefined) {
+    if (cursor || started !== sent || sent === count) return null;
+    return { parts, verify: 0, action: "missing" };
+  }
+  if (n === 0 && (!direct || attempted)) return null;
+  // The in-flight part is reconciled once by the locked writer. Read-only
+  // callers instead verify every locator and can never initiate a send.
+  if (resume && sent < count) return { parts, verify: sent, action: "resume" };
+  return { parts, verify: n, action: n === count ? "complete" : "pending" };
+}

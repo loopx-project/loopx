@@ -580,6 +580,16 @@ def test_projected_claim_prepares_the_same_todo_for_a_fresh_guard(
     )
     assert claim_code == 0, json.dumps(claim, ensure_ascii=False, indent=2)
 
+    # A real preparatory claim is still transferable to a new wake.
+    code, observation = run_json_cli_result(
+        "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
+        "--runtime-profile", "generic_cli", "--scheduler-observation",
+        registry_path=tmp_path / "registry.json", runtime_root=tmp_path / "runtime",
+    )
+    assert code == 0 and observation["should_run"] is True
+    assert observation["interaction_contract"]["agent_channel"]["must_attempt"] is True
+    assert observation["selected_todo"] == {"todo_id": TODO}
+
     guard_code, after = run_json_cli_result(
         "quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,
         "--context-delivery", "off",
@@ -715,6 +725,19 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
         input=json.dumps(hook_event), env=hook_env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert disabled.returncode == 0 and json.loads(disabled.stdout) == {}
     assert log.read_bytes() == unchanged
+
+    # A benchmark hook can read this capture. It must leave the App's
+    # first claim available and never advertise an unstarted attempt.
+    benchmark = ["generic_cli" if item == scenario else item for item in hook]
+    benchmark_env = dict(hook_env, LOOPX_EXECUTION_MODE="heartbeat", LOOPX_CONTEXT_DELIVERY="on")
+    for name in ("PostToolUse", "PostToolUse", "SessionStart"):
+        result = subprocess.run(benchmark, input=json.dumps({**event, "hook_event_name": name}),
+            env=benchmark_env, cwd=tmp_path, capture_output=True, text=True, timeout=30, check=True)
+        assert "host_execution_preparation" not in json.loads((native / "session.json").read_text())
+        context = json.loads(result.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+        assert "host_execution_preparation_readback_required" not in context
+    assert log.read_bytes() == unchanged
+
     completed = subprocess.run(hook, input=json.dumps(hook_event), env=hook_env, cwd=tmp_path,
         capture_output=True, text=True, timeout=30)
     assert completed.returncode == 0, completed.stderr

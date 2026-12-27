@@ -34,6 +34,12 @@ def _module_sqlite_runtime(tmp_path_factory):
 def _fake_steward_codex_template() -> str:
     source = runpy.run_path(str(Path(__file__).parents[1] / "examples/loopx-chat-runtime-smoke.py"))["FAKE_CODEX"]
     source = source.replace('active_turn = None', 'active_turn = None\nnative_goal = None', 1)
+    # Report the applied policy for isolated, read-only history answers.
+    source = source.replace('        settings = (request.get',
+        '        if request["params"].get("permissions") == "loopx_steward_host_read":\n'
+        '            result["activePermissionProfile"] = {"id": "loopx_steward_host_read"}\n'
+        '            result["runtimeWorkspaceRoots"] = request["params"]["runtimeWorkspaceRoots"]\n'
+        '        settings = (request.get', 1)
     begin = source.index('    elif method in {"thread/goal/set", "thread/goal/get"}:')
     end = source.index('    elif method == "turn/start":', begin)
     source = source[:begin] + source[end:]

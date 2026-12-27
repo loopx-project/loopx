@@ -155,12 +155,15 @@ def request_report_review(*, registry_path: Path, runtime_root: Path, goal_id: s
     material = {"bundle": bundle, "source_session_id": session_id}
     review_title = bundle["document"]["title"]
     if cadence_window is not None:
-        if session_id is not None or cadence_window.get("goal_id") != goal_id or cadence_window.get("agent_id") != agent_id:
+        if cadence_window.get("goal_id") != goal_id or cadence_window.get("agent_id") != agent_id:
             raise ValueError("Scheduled Steward review requires the original Goal and reporter")
-        material["cadence_window"] = _review_window_ref(cadence_window)
+        if session_id is None:
+            material["cadence_window"] = _review_window_ref(cadence_window)
         due = datetime.fromisoformat(cadence_window["due_at"]).astimezone(ZoneInfo(cadence_window["schedule"]["timezone"]))
         # A recurring report may use the same title while earlier reviews are
-        # still open. The local deadline distinguishes their User Todos.
+        # still open. The local deadline distinguishes their User Todos. A
+        # session-bound review keeps its original material binding so an
+        # interrupted publication still reconciles with the same edition.
         review_title = f"{review_title} · {due:%Y-%m-%d %H:%M %z}"
     if len(_encoded(material)) > MAX_BUNDLE_BYTES:
         raise ValueError("Report material exceeds its reading bound")

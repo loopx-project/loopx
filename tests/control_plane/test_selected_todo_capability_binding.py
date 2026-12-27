@@ -118,3 +118,62 @@ def test_selected_todo_snapshot_hash_covers_unbounded_source_body() -> None:
         selected["_context_text_sha256"]
         == sha256(full_text.encode("utf-8")).hexdigest()
     )
+
+
+def test_empty_primary_id_uses_legacy_id_for_lane_and_monitor() -> None:
+    row = {"todo_id": "", "id": "TODO_LEGACY", "text": "Follow up"}
+    for lane in (row, None):
+        selected = selected_todo_projection(
+            agent_lane_next_action=lane,
+            work_lane_contract={"selected_todo_id": "todo_legacy", "monitor_due_items": [row]},
+        )
+        assert selected and selected["todo_id"] == "todo_legacy"
+        assert selected["text"] == "Follow up"
+
+
+def test_selected_write_contract_only_transports_matching_fields(monkeypatch) -> None:
+    from loopx.control_plane.quota import selected_todo_projection as projection
+
+    dispatch = projection.effect_runtime_result
+    calls = []
+
+    def observe(method, params):
+        calls.append(params)
+        return dispatch(method, params)
+
+    monkeypatch.setattr(projection, "effect_runtime_result", observe)
+    selected = {"todo_id": "todo_job", "task_repository": "explicit"}
+    raw = {
+        "items": [
+            {"todo_id": "todo_other", "text": "unrelated"},
+            {"todo_id": "TODO_JOB", "text": "raw body", "required_capabilities": ["network"]},
+            {"todo_id": "todo_job", "required_write_scopes": ["shadowed"]},
+        ],
+        "task_orchestration_authority": {"candidate_items": [
+            {"todo_id": "todo_job", "required_write_scopes": ["shadowed"]},
+        ]},
+    }
+    fallback = {"task_orchestration_authority": {"candidate_items": [
+        {"todo_id": "todo_job", "task_repository": "fallback", "required_write_scopes": []},
+    ]}}
+    result = projection.resolve_selected_todo_write_contract(selected, raw, fallback)
+    assert result == {**selected, "required_capabilities": ["network"], "required_write_scopes": []}
+    assert len(calls) == 1
+    assert "unrelated" not in str(calls) and "raw body" not in str(calls)
+    assert projection.resolve_selected_todo_write_contract(result, raw) == result
+    assert len(calls) == 1
+
+
+def test_monitor_projection_keeps_source_order_and_id_only_fallback() -> None:
+    lane = {"selected_todo_id": "todo_due", "monitor_due_items": [{"id": "todo_other"}]}
+    selected = selected_todo_projection(agent_lane_next_action=None, work_lane_contract=lane)
+    assert selected == {
+        "schema_version": "quota_selected_todo_v0",
+        "source": "work_lane_contract.selected_todo_id",
+        "todo_id": "todo_due",
+    }
+    lane["monitor_schedule_gap_items"] = [{"id": "todo_due", "text": "first"}]
+    lane["resume_blocked_by_monitor_items"] = [{"id": "todo_due", "text": "second"}]
+    selected = selected_todo_projection(agent_lane_next_action=None, work_lane_contract=lane)
+    assert selected and selected["source"] == "work_lane_contract.monitor_schedule_gap_items"
+    assert selected["text"] == "first"

@@ -30,7 +30,7 @@ export function currentOracleChecks(basis: JsonObject, effects: JsonObject[]): J
 
 function requireOutput(ok: unknown): asserts ok {
   if (!ok) throw new EffectRuntimeRequestError(
-    "checked output mismatch; verify the linked completion, operation, criterion and exact output version");
+    "checked output mismatch. Verify the linked completion, producer, operation, criterion and exact output version");
 }
 
 function selection(raw: unknown) {

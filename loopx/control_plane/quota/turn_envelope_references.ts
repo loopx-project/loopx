@@ -2,24 +2,25 @@ import { isDeepStrictEqual } from "node:util";
 
 import { AGENT_SCOPE_FRONTIER_ACTIONS } from "../agents/agent_scope_frontier.generated.ts";
 import {
-  exploreResultWritebackAffordance, omitUnboundExploreResultWriteback, referenceExploreResultWriteback,
+  exploreResultWritebackAffordance, omitUnboundExploreResultWriteback, referenceExploreResultDelivery, referenceExploreResultWriteback,
 } from "../capabilities/explore_context_delivery.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { assertSupportedQuotaPacket, SETTLEMENT_PLAN_SCHEMA_VERSION } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, requireJsonObject, requireStringLiteral, type JsonObject } from "../runtime_decode.ts";
 import { assertInteractionRequiredReads, decodeInteractionContract, selectedWorkTodoId } from "../work_items/interaction_contract.ts";
+import { onlyPeriodic } from "../work_items/replan_semantics.ts";
 import { REPLAN_SETTLEMENT_CONTRACT_SCHEMA } from "../work_items/replan_settlement.ts";
 import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../work_items/stride_policy.ts";
 import {
   contextProjectionChanges, contextProjectionIdentity, contextProjectionRetainFields,
-  contextSourceIdentity, resolveQuotaSummaryLanes, type ProjectionSourceValues,
+  contextSourceIdentity, projectQuotaDiagnostics, resolveQuotaSummaryLanes, type ProjectionSourceValues,
 } from "./diagnostic_projection.ts";
 import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated.ts";
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
-  capturedHostReader, capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
+  capturedHostReader, capturedOutcomeSelection, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
 } from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalJsonString,
@@ -70,6 +71,31 @@ export function replanAuthoringContract(payload: JsonObject, precision?: ReplanR
   const {vision_authoring_ref: _reference, ...fields} = contract;
   const resolved = {...fields, vision_authoring: step.vision_authoring};
   return precision?.retain(resolved, contract) ?? resolved;
+}
+
+export function referenceCliContext(
+  request: JsonObject, source: JsonObject, payload: JsonObject, identity: ReplanValueIdentity,
+): JsonObject {
+  if (request.vision_audit === true) payload = referenceVisionContinuation(payload, identity);
+  if (jsonObject(request.diagnostics)) payload = projectQuotaDiagnostics(payload, request.diagnostics as JsonObject);
+  if (request.goal_acceptance === true) payload = referenceGoalAcceptance(payload, identity);
+  if (request.replan_authoring === true) {
+    const shared = referenceReplanAuthoring(payload, identity);
+    if (shared !== payload) {
+      const packet = object(shared.replan_action_packet);
+      payload = {...shared, replan_action_packet: {...packet, payload_compaction: {
+        schema_version: "quota_cli_replan_action_compaction_v0", mode: "compact_hot_path",
+        compacted_fields: ["writeback_contract.vision_authoring"],
+        projection_ref: object(packet.writeback_contract).vision_authoring_ref,
+      }}};
+    }
+  }
+  if (request.task_title === true) payload = referenceCurrentTaskTitle(payload);
+  if (request.explore_guidance === true) payload = referenceExploreGuidance(payload);
+  if (request.refresh_result === true) payload = referenceExploreResultDelivery(payload, request.source_number_tokens);
+  // References and diagnostic caps share one edit transport. Untouched facts
+  // stay in the original caller, including numbers JSON.parse cannot retain.
+  return contextProjectionChanges(source, payload);
 }
 
 export function referenceReplanAuthoring(payload: JsonObject,
@@ -420,8 +446,7 @@ function replanReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<str
   if (!Array.isArray(triggers) || !triggers.length ||
       object(object(payload.interaction_contract).cli_channel).selection_required === true ||
       !Object.keys(identity).length) return null;
-  const periodicTodoReview = selectedTodoId !== null && identity.todo_id === selectedTodoId &&
-    triggers.length === 1 && object(triggers[0]).kind === "periodic_review_due";
+  const periodicTodoReview = selectedTodoId !== null && identity.todo_id === selectedTodoId && onlyPeriodic(obligation);
   const agentId = payload.agent_id ?? object(payload.agent_identity).agent_id;
   const replanId = object(payload.replan_action_packet).obligation_id;
   const agentGapReview = outcomes.size > SCOPED_OUTCOME_THRESHOLD &&
@@ -448,7 +473,7 @@ function replanReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<str
   const owner = owners[0]!;
   const content = object(owner.content), contract = object(content.goal_acceptance_contract);
   const requirements = object(contract.outcome_requirements);
-  const scope = capturedSuggestedOutcomeIds(payload, owner, requirements, agentGapReview);
+  const scope = capturedOutcomeSelection(payload, owner, agentGapReview)?.expanded;
   const limitations = object(content.outcome_context).limitations;
   const ownerOutcomes = requirements.outcomes;
   if (!scope?.size || !Array.isArray(limitations) || limitations.length !== 0 ||
@@ -1275,6 +1300,7 @@ function projectReplanView(
     ...(decisionValueReview ? {decision_value_review: decisionValueReview} : {}),
     ...(acceptanceIndex ? {acceptance_index: acceptanceIndex} : {}),
     triggers: obligation.triggers,
+    ...(context.work_comparison ? {work_comparison: context.work_comparison} : {}),
     ...(context.backlog_hygiene ? {backlog_hygiene: context.backlog_hygiene} : {}),
     decision_followthrough: Object.keys(follow).length ? follow : null,
     ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),

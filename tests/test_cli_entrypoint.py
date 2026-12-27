@@ -30,6 +30,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="cli-entrypoint-rt-"):
+        yield
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1004,8 +1012,10 @@ assert "loopx.cli" not in sys.modules
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("operation", ["list", "show"])
 def test_capability_discovery_does_not_activate_providers_and_keeps_disabled_default_off(
     tmp_path: Path,
+    operation: str,
 ) -> None:
     from loopx.extensions.runtime import default_extension_state_file, disable_extension, install_extension
     from tests.capabilities.test_capability_extension_registry import _write_manifest
@@ -1022,6 +1032,7 @@ def test_capability_discovery_does_not_activate_providers_and_keeps_disabled_def
         f"#!{sys.executable}\nraise AssertionError('discovery cannot run a provider')\n",
         encoding="utf-8",
     )
+    discovery_args = [operation, "sample-report"] if operation == "show" else [operation]
 
     script = f"""
 import json
@@ -1043,18 +1054,30 @@ from loopx.entrypoint import main
 assert main([
     "--registry", {str(tmp_path / "absent.json")!r},
     "--runtime-root", {str(runtime)!r},
-    "--format", "json", "capability", "show", "sample-report",
+    "--format", "json", "capability", *{discovery_args!r},
     "--extension-manifest", {str(manifest)!r},
 ]) == 0
 assert "loopx.cli" not in sys.modules
+assert "loopx.extensions.capability_admission" not in sys.modules
+assert "loopx.history" not in sys.modules
+assert "loopx.capabilities.repository_change_window.git_hook" not in sys.modules
+assert "loopx.capabilities.repository_change_window.interaction_hook" not in sys.modules
+assert "loopx.control_plane.capability_hooks" not in sys.modules
 """
     before = {str(p): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     result = run_isolated_script(script, environment={"PATH": str(tmp_path / "no-node")})
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
-    assert payload["schema_version"] == "loopx_capability_detail_v0"
-    assert payload["capability"]["origin"] == "extension"
-    assert payload["capability"]["provider_state"] == {
+    if operation == "show":
+        assert payload["schema_version"] == "loopx_capability_detail_v0"
+        capability = payload["capability"]
+    else:
+        assert payload["schema_version"] == "loopx_capability_catalog_v0"
+        capability = next(
+            item for item in payload["capabilities"] if item["id"] == "sample-report"
+        )
+    assert capability["origin"] == "extension"
+    assert capability["provider_state"] == {
         "declared": True,
         "installed": True,
         "enabled": False,
@@ -1304,10 +1327,8 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
 ) -> None:
     from tests.control_plane.canonical_authority_fixture import (
         initialize_canonical_source_fixture,
-        isolate_sqlite_runtime,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime = write_command_fixture(tmp_path)
     state = registry.parent.parent / ".codex/goals/perf-goal/ACTIVE_GOAL_STATE.md"
     initialize_canonical_source_fixture(runtime, "perf-goal", state_path=state, provider="sqlite")
@@ -1390,6 +1411,18 @@ def test_selected_subcommand_errors_keep_full_diagnostics_without_loading_the_fa
     assert selected == run_cli_batch("loopx.cli", cases, environment=env)
 
 
+def test_automation_cadence_uses_existing_cli_without_loading_full_facade(tmp_path: Path) -> None:
+    registry, runtime = write_command_fixture(tmp_path)
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    cases = [
+        ["automation-cadence", "--help"],
+        [*prefix, "automation-cadence", "--goal-id", "unregistered"],
+        [*prefix, "automation-cadence", "--goal-id", "perf-goal", "--execute"],
+    ]
+    selected = run_cli_batch("loopx.entrypoint", cases, forbidden_modules=("loopx.cli", "loopx.chat"))
+    assert selected == run_cli_batch("loopx.cli", cases)
+
+
 def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> None:
     invalid_manifest = tmp_path / "invalid.toml"
     invalid_manifest.write_text("not valid TOML [", encoding="utf-8")
@@ -1462,6 +1495,7 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         ["host-mode-plan", "--goal-id", "fixture-goal", "--host-identity", "unknown"],
         [*cap_prefix, "list", "--unknown"],
         [*cap_prefix, "show", "absent-capability"],
+        [*cap_prefix, "inspect", "--goal-id", ""],
         [*cap_prefix, "list", "--extension-manifest", str(invalid_manifest)],
         ["history", "unknown-action"],
         ["history", "--limit", "invalid"],
@@ -1717,11 +1751,9 @@ def test_prequota_real_authority_observation_and_zero_quota(
     from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
     from loopx.todos import add_goal_todo, list_goal_todos
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
         promoted_create_fixture,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = promoted_create_fixture(tmp_path, provider=provider)
     config = json.loads(registry.read_text(encoding="utf-8"))
     config["goals"][0]["quota"] = {"compute": 0}
