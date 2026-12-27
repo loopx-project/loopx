@@ -51,7 +51,7 @@ def test_source_reference_contract_reaches_native_project_turn_without_expanding
 
 
 def test_steward_and_collaboration_preserve_the_same_receiver_source_boundaries():
-    from loopx.chat_manager import MANAGER_AGENT_OBJECTIVE
+    from loopx.chat.manager import MANAGER_AGENT_OBJECTIVE
 
     steward = manager_answer_contract_instruction()
     collaboration = collaboration_answer_instruction()

@@ -238,12 +238,119 @@ export function isCanonicalParsedAuthorityJson(value: unknown, stack?: Set<objec
   }
 }
 
+function isJsArrayIndexKey(key: string): boolean {
+  const length = key.length;
+  if (length === 0 || length > 10) return false;
+  const first = key.charCodeAt(0);
+  if (first < 48 || first > 57) return false;
+  if (first === 48) return length === 1;
+  let numeric = first - 48;
+  for (let index = 1; index < length; index++) {
+    const code = key.charCodeAt(index);
+    if (code < 48 || code > 57) return false;
+    numeric = numeric * 10 + (code - 48);
+  }
+  return numeric < 4294967295;
+}
+
+function canonicalEmissionKeys(keys: readonly string[]): string[] {
+  const indexKeys: string[] = [];
+  const stringKeys: string[] = [];
+  for (const key of keys) {
+    if (isJsArrayIndexKey(key)) indexKeys.push(key);
+    else stringKeys.push(key);
+  }
+  indexKeys.sort((left, right) => Number(left) - Number(right));
+  stringKeys.sort(authorityUnicodeCompare);
+  return [...indexKeys, ...stringKeys];
+}
+
+const NEEDS_JSON_ESCAPE_RE = /["\\\x00-\x1f\ud800-\udfff]/;
+
+function quoteCanonicalJsonString(value: string): string {
+  return NEEDS_JSON_ESCAPE_RE.test(value) ? JSON.stringify(value) : `"${value}"`;
+}
+
+function stringifyCanonicalAuthorityJson(
+  value: unknown,
+  stack: Set<object>,
+): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return quoteCanonicalJsonString(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new AuthorityStoreProtocolError("JSON numbers must be finite");
+    }
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    if (stack.has(value)) throw new AuthorityStoreProtocolError("JSON value must be acyclic");
+    stack.add(value);
+    try {
+      const length = value.length;
+      let out = "[";
+      for (let index = 0; index < length; index++) {
+        if (index > 0) out += ",";
+        out += (index in value)
+          ? stringifyCanonicalAuthorityJson(value[index], stack)
+          : "null";
+      }
+      return out + "]";
+    } finally {
+      stack.delete(value);
+    }
+  }
+  if (!isAuthorityJsonObject(value)) {
+    throw new AuthorityStoreProtocolError("value must be strict JSON");
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new AuthorityStoreProtocolError("JSON objects must be plain objects");
+  }
+  if (stack.has(value)) throw new AuthorityStoreProtocolError("JSON value must be acyclic");
+  stack.add(value);
+  try {
+    const ownedKeys = Object.keys(value);
+    if (ownedKeys.length === 0) return "{}";
+    if (!ownedKeys.some(isJsArrayIndexKey)) {
+      const keys = ownedKeys.length > 1 ? ownedKeys.sort(authorityUnicodeCompare) : ownedKeys;
+      let out = "{";
+      for (let index = 0; index < keys.length; index++) {
+        const key = keys[index]!;
+        out += (index > 0 ? "," : "") +
+          quoteCanonicalJsonString(key) + ":" +
+          stringifyCanonicalAuthorityJson(value[key], stack);
+      }
+      return out + "}";
+    }
+    // Match canonicalAuthorityJson's legacy evaluation order: getters run in
+    // Unicode key order, while JSON.stringify emits array-index keys first.
+    const readKeys = [...ownedKeys].sort(authorityUnicodeCompare);
+    const values = new Map<string, unknown>();
+    for (const key of readKeys) values.set(key, value[key]);
+    const emissionKeys = canonicalEmissionKeys(readKeys);
+    let out = "{";
+    for (let index = 0; index < emissionKeys.length; index++) {
+      const key = emissionKeys[index]!;
+      out += (index > 0 ? "," : "") +
+        quoteCanonicalJsonString(key) + ":" +
+        stringifyCanonicalAuthorityJson(values.get(key), stack);
+    }
+    return out + "}";
+  } finally {
+    stack.delete(value);
+  }
+}
+
 export function canonicalAuthorityBytes(value: unknown): Buffer {
-  return Buffer.from(JSON.stringify(canonicalAuthorityJson(value)), "utf8");
+  return Buffer.from(stringifyCanonicalAuthorityJson(value, new Set<object>()), "utf8");
 }
 
 export function canonicalAuthoritySha256(value: unknown): string {
-  return createHash("sha256").update(canonicalAuthorityBytes(value)).digest("hex");
+  return createHash("sha256")
+    .update(stringifyCanonicalAuthorityJson(value, new Set<object>()), "utf8")
+    .digest("hex");
 }
 
 /**

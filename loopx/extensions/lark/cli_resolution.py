@@ -1,6 +1,6 @@
-"""Resolve the local lark-cli executable without loading a login shell.
+"""Resolve the local lark-cli executable via TypeScript `@loopx/lark` without a login shell.
 
-The resolved command is private runtime state.  Public surfaces must use
+The resolved command is private runtime state. Public surfaces must use
 ``LarkCliResolution.public_snapshot`` so local filesystem paths never leak into
 status payloads or diagnostics.
 """
@@ -8,20 +8,17 @@ status payloads or diagnostics.
 from __future__ import annotations
 
 import os
-import re
-import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from ..ts_runtime import invoke_ts_module_export
 from .cli_transport import CommandRunner
 
-
-_SEMVER_DIRECTORY = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
-_VERSION_TEXT = re.compile(r"(?:lark-cli\s+)?v?(\d+(?:\.\d+){1,3}(?:[-+][A-Za-z0-9._-]+)?)")
+_TS_CLI_RUNNER_MODULE = "packages/loopx-lark/src/cli-runner.ts"
 _DEFAULT_SYSTEM_DIRS = (
     Path("/opt/homebrew/bin"),
     Path("/usr/local/bin"),
@@ -40,7 +37,6 @@ class LarkCliResolution:
 
     def public_snapshot(self) -> dict[str, Any]:
         """Return the path-free subset allowed on public status surfaces."""
-
         return {
             "available": self.available,
             "source": self.source,
@@ -73,40 +69,7 @@ class LarkCliUnavailableError(ValueError):
         super().__init__(messages.get(error_code, "lark-cli is unavailable."))
 
 
-def _candidate_command(value: str, *, path: str) -> Path | None:
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    candidate = Path(raw).expanduser()
-    if candidate.parent != Path(".") or candidate.is_absolute():
-        return candidate
-    discovered = shutil.which(raw, path=path)
-    return Path(discovered) if discovered else candidate
-
-
-def _is_executable(path: Path) -> bool:
-    return path.is_file() and os.access(path, os.X_OK)
-
-
-def _semantic_version(path: Path) -> tuple[int, int, int] | None:
-    match = _SEMVER_DIRECTORY.fullmatch(path.name)
-    if not match:
-        return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-
-
-def _nvm_candidates(home: Path) -> list[Path]:
-    version_root = home / ".nvm" / "versions" / "node"
-    versions: list[tuple[tuple[int, int, int], Path]] = []
-    if version_root.is_dir():
-        for directory in version_root.iterdir():
-            semantic = _semantic_version(directory)
-            if semantic is not None:
-                versions.append((semantic, directory / "bin" / "lark-cli"))
-    return [path for _version, path in sorted(versions, key=lambda item: item[0], reverse=True)]
-
-
-def _version(
+def _probe_version_with_runner(
     command: Path,
     *,
     environ: Mapping[str, str],
@@ -134,24 +97,13 @@ def _version(
         return None
     if int(getattr(completed, "returncode", 1)) != 0:
         return None
-    rendered = " ".join(str(getattr(completed, "stdout", "") or "").split())
-    match = _VERSION_TEXT.search(rendered)
-    return match.group(1) if match else None
-
-
-def _available_resolution(
-    command: Path,
-    *,
-    source: str,
-    environ: Mapping[str, str],
-    subprocess_run: Callable[..., Any],
-) -> LarkCliResolution:
-    return LarkCliResolution(
-        command=str(command),
-        available=True,
-        source=source,
-        version=_version(command, environ=environ, subprocess_run=subprocess_run),
-        error_code=None,
+    return cast(
+        str | None,
+        invoke_ts_module_export(
+            _TS_CLI_RUNNER_MODULE,
+            "cliResolutionRpcDispatch",
+            {"op": "parse_version", "stdout": str(getattr(completed, "stdout", "") or "")},
+        ),
     )
 
 
@@ -164,89 +116,37 @@ def resolve_lark_cli(
     system_dirs: Sequence[Path] = _DEFAULT_SYSTEM_DIRS,
     subprocess_run: Callable[..., Any] = subprocess.run,
 ) -> LarkCliResolution:
-    """Resolve lark-cli from a bounded set of non-shell runtime locations."""
-
+    """Resolve lark-cli via canonical TypeScript `@loopx/lark` discovery."""
     env = dict(os.environ if environ is None else environ)
-    path_value = env.get("PATH", "")
-    resolved_home = (home or Path.home()).expanduser()
-
-    for value, source in ((explicit, "explicit"), (target_cli_bin, "target")):
-        if value is None:
-            continue
-        candidate = _candidate_command(value, path=path_value)
-        if candidate is not None and _is_executable(candidate):
-            return _available_resolution(
-                candidate,
-                source=source,
-                environ=env,
-                subprocess_run=subprocess_run,
-            )
-        return LarkCliResolution(
-            command=None,
-            available=False,
-            source=source,
-            version=None,
-            error_code="lark_cli_not_executable",
+    use_custom_probe = subprocess_run is not subprocess.run
+    raw = cast(
+        dict[str, Any],
+        invoke_ts_module_export(
+            _TS_CLI_RUNNER_MODULE,
+            "cliResolutionRpcDispatch",
+            {
+                "op": "resolve",
+                "explicit": explicit,
+                "targetCliBin": target_cli_bin,
+                "env": env,
+                "homeDir": str((home or Path.home()).expanduser()),
+                "systemDirs": [str(d) for d in system_dirs],
+                "probeVersion": not use_custom_probe,
+            },
+        ),
+    )
+    command = raw.get("command")
+    version = raw.get("version")
+    if use_custom_probe and raw.get("available") is True and isinstance(command, str):
+        version = _probe_version_with_runner(
+            Path(command), environ=env, subprocess_run=subprocess_run
         )
-
-    path_candidate = shutil.which("lark-cli", path=path_value)
-    if path_candidate and _is_executable(Path(path_candidate)):
-        return _available_resolution(
-            Path(path_candidate),
-            source="path",
-            environ=env,
-            subprocess_run=subprocess_run,
-        )
-
-    nvm_bin = str(env.get("NVM_BIN") or "").strip()
-    if nvm_bin:
-        candidate = Path(nvm_bin).expanduser() / "lark-cli"
-        if _is_executable(candidate):
-            return _available_resolution(
-                candidate,
-                source="nvm",
-                environ=env,
-                subprocess_run=subprocess_run,
-            )
-
-    for candidate in _nvm_candidates(resolved_home):
-        if _is_executable(candidate):
-            return _available_resolution(
-                candidate,
-                source="nvm",
-                environ=env,
-                subprocess_run=subprocess_run,
-            )
-
-    for candidate in (
-        resolved_home / ".local" / "bin" / "lark-cli",
-        resolved_home / ".npm-global" / "bin" / "lark-cli",
-    ):
-        if _is_executable(candidate):
-            return _available_resolution(
-                candidate,
-                source="user_local",
-                environ=env,
-                subprocess_run=subprocess_run,
-            )
-
-    for directory in system_dirs:
-        candidate = Path(directory) / "lark-cli"
-        if _is_executable(candidate):
-            source = "homebrew" if str(directory) in {"/opt/homebrew/bin", "/usr/local/bin"} else "system"
-            return _available_resolution(
-                candidate,
-                source=source,
-                environ=env,
-                subprocess_run=subprocess_run,
-            )
-
     return LarkCliResolution(
-        command=None,
-        available=False,
-        source="missing",
-        version=None,
-        error_code="lark_cli_not_installed",
+        command=str(command) if isinstance(command, str) else None,
+        available=raw.get("available") is True,
+        source=str(raw.get("source") or "missing"),
+        version=str(version) if isinstance(version, str) else None,
+        error_code=str(raw.get("error_code")) if isinstance(raw.get("error_code"), str) else None,
     )
 
 
@@ -272,9 +172,7 @@ def build_lark_command_runner(
         if invoked is not None and (invoked.is_absolute() or invoked.parent != Path(".")):
             parent = str(invoked.parent)
             current = [part for part in env.get("PATH", "").split(os.pathsep) if part]
-            env["PATH"] = os.pathsep.join(
-                [parent, *(part for part in current if part != parent)]
-            )
+            env["PATH"] = os.pathsep.join([parent, *(part for part in current if part != parent)])
         if dispatch_guard is not None:
             with dispatch_guard():
                 process = subprocess.Popen(
@@ -309,6 +207,5 @@ def run_lark_command_with_dispatch_guard(runner, args, cwd, timeout, guard):
     """Keep the native authority fence through CLI spawn, never response IO."""
     if getattr(runner, "dispatch_guard", False) is True:
         return runner(args, cwd, timeout, dispatch_guard=guard)
-    # Injected in-process runners execute synchronously and own no subprocess.
     with (guard() if guard is not None else nullcontext()):
         return runner(args, cwd, timeout)

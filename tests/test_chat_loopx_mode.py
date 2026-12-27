@@ -6,10 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-import loopx.chat_store as chat_store
+import loopx.chat.store as chat_store
 from loopx.chat.loopx_mode import TOOL
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
 from test_chat_project_coordination import project  # noqa: F401
 
@@ -455,7 +455,7 @@ def test_sender_cannot_drive_two_conversations_concurrently(mode):
 def test_real_runtime_upgrades_idle_tools_preserves_history_and_completes(
     mode, monkeypatch
 ):
-    from loopx.chat_runtime import CodexAppServerAdapter
+    from loopx.chat.runtime import CodexAppServerAdapter
     from test_chat_codex_goal import Host, begin, complete, end
 
     service, sid, repo, settings, _ = mode
@@ -516,7 +516,7 @@ def test_real_runtime_upgrades_idle_tools_preserves_history_and_completes(
 
 
 def test_tool_upgrade_never_replaces_unfinished_native_goal(mode, monkeypatch):
-    from loopx.chat_runtime import CodexAppServerAdapter
+    from loopx.chat.runtime import CodexAppServerAdapter
     from test_chat_codex_goal import Host, native_goal
 
     service, sid, repo, settings, _ = mode
@@ -556,7 +556,7 @@ def test_pause_cannot_enable_mode_and_ordinary_turn_is_not_execution(mode):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_preparation_is_advertised_only_in_explicit_loopx_toolset(mode, monkeypatch, enabled):
-    from loopx.chat_runtime import CodexAppServerAdapter
+    from loopx.chat.runtime import CodexAppServerAdapter
 
     service, sid, repo, _, _ = mode
     captured, adapter = [], object()

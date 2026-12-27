@@ -61,9 +61,22 @@ def test_goal_boundary_uses_registry_goal_for_scope_and_capability_projection() 
         "registry_coordination",
         "registry_project_asset",
     ]
-    assert boundary["requires_parent_approval"] == ["write", "publish"]
+    assert "requires_parent_approval" not in boundary
     assert boundary["guards"] == ["stay public"]
     assert "peer_task_coordination" not in boundary
+
+
+def test_legacy_parent_approval_never_changes_effective_authority() -> None:
+    for scope in ([], ["docs/**"]):
+        coordination = {"write_scope": scope}
+        goal = {"coordination": coordination, "guards": ["No external publication."]}
+        expected = goal_boundary(goal)
+        assert expected and expected["write_scope"] == scope
+        for legacy in (None, [], ["publish"], ["custom", "write"], "publish",
+                       ["write", "publish", "production-action"]):
+            assert goal_boundary({**goal, "coordination": {
+                **coordination, "requires_parent_approval": legacy,
+            }}) == expected
 
 
 def test_goal_boundary_projects_only_explicit_valid_peer_coordinator() -> None:

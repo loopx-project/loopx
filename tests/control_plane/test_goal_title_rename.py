@@ -9,9 +9,9 @@ from canonical_authority_fixture import initialize_canonical_authority
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 from loopx.chat.manager_context import manager_turn_context
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
-from loopx.chat_server import ChatRequestHandler
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
+from loopx.chat.server import ChatRequestHandler
 from loopx.control_plane.testing.canary_harness import write_fixture_registry
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
@@ -158,7 +158,7 @@ def test_repointed_projection_rejects_the_same_title_and_bytes(service, tmp_path
 
 
 def test_blank_name_falls_back_to_heading_then_id(service, tmp_path):
-    from loopx.chat_server import _goal_public_context
+    from loopx.chat.server import _goal_public_context
 
     registry = load_registry(service.registry_path)
     goal = registry["goals"][0]

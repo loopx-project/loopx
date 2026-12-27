@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import NoReturn, Protocol, runtime_checkable
 
-from ..chat_store import TERMINAL_TURN_STATES
+from .store import TERMINAL_TURN_STATES
 from ..control_plane.collaboration.action_store_common import is_str_dict, require_str_dict
 
 CANONICAL_UPDATE_BASIS_SCHEMA_VERSION = "loopx_chat_canonical_update_basis_v0"
@@ -223,7 +223,7 @@ def raise_protected_action_gate(
     cause: Exception | None = None,
 ) -> NoReturn:
     """Raise ProtectedActionGate via lazy import to avoid module cycles."""
-    from ..chat_actions import ProtectedActionGate
+    from .actions import ProtectedActionGate
 
     error = ProtectedActionGate(action_kind, gate=gate)
     if cause is not None:

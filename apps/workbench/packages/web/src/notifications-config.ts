@@ -109,7 +109,8 @@ export function buildPushSettingsSavePayload(
   draft: PushSettings,
   quietHoursTouched: boolean,
 ): PushSettings {
-  const { quietHours, ...core } = draft;
+  const { quietHours, profile, ...rest } = draft;
+  const core: PushSettings = profile !== undefined ? { ...rest, profile: profile.trim() } : rest;
   if (!quietHoursTouched || quietHours === undefined) return core;
   return { ...core, quietHours: normalizeQuietHours(quietHours) };
 }

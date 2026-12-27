@@ -104,8 +104,9 @@ class GateTests(unittest.TestCase):
         )
         self.assertIn("closed", workflow["on"]["pull_request"]["types"])
         self.assertNotIn("pull_request_target", workflow["on"])
-        self.assertEqual(set(maintenance["on"]), {"pull_request_target"})
-        self.assertEqual(set(maintenance["on"]["pull_request_target"]["types"]),
+        self.assertNotIn("pull_request_target", maintenance["on"])
+        self.assertEqual(set(maintenance["on"]), {"pull_request"})
+        self.assertEqual(set(maintenance["on"]["pull_request"]["types"]),
                          {"closed", "synchronize", "opened", "reopened", "edited"})
         self.assertNotEqual(workflow["name"], maintenance["name"])
         concurrency = workflow["concurrency"]
@@ -113,13 +114,37 @@ class GateTests(unittest.TestCase):
 
         # These workflow clauses use only string comparisons and Boolean logic.
         # Exercise the configured clauses against GitHub's documented ref change.
-        def expression(value, action, *, number=17, event="pull_request"):
+        def expression(
+            value,
+            action,
+            *,
+            number=17,
+            event="pull_request",
+            head_repo="owner/repo",
+            pr_active="true",
+        ):
             ref = "refs/heads/main" if action == "closed" or event != "pull_request" else f"refs/pull/{number}/merge"
-            github = SimpleNamespace(event_name=event, ref=ref, event=SimpleNamespace(
-                action=action, number=number, pull_request=SimpleNamespace(number=number)))
+            github = SimpleNamespace(
+                event_name=event,
+                repository="owner/repo",
+                ref=ref,
+                event=SimpleNamespace(
+                    action=action,
+                    number=number,
+                    pull_request=SimpleNamespace(
+                        number=number,
+                        head=SimpleNamespace(
+                            repo=SimpleNamespace(full_name=head_repo) if head_repo is not None else None,
+                        ),
+                    ),
+                ),
+            )
+            needs_ctx = SimpleNamespace(
+                changes=SimpleNamespace(outputs=SimpleNamespace(pr_active=pr_active)),
+            )
             return eval(value.strip().removeprefix("${{").removesuffix("}}").strip()
                         .replace("&&", "and").replace("||", "or").replace("!cancelled()", "not cancelled()"),
-                        {"__builtins__": {}}, {"github": github, "always": lambda: True,
+                        {"__builtins__": {}}, {"github": github, "needs": needs_ctx, "always": lambda: True,
                             "cancelled": lambda: False,
                             "format": lambda template, number: template.format(number)})
 
@@ -134,6 +159,15 @@ class GateTests(unittest.TestCase):
             self.assertTrue(expression(concurrency["cancel-in-progress"], action))
             for name in ("changes", "merge-gate"):
                 self.assertEqual(bool(expression(jobs[name]["if"], action)), action != "closed")
+        self.assertFalse(bool(expression(jobs["merge-gate"]["if"], "synchronize",
+                                         head_repo="contributor/repo", pr_active="false")))
+        self.assertTrue(bool(expression(jobs["merge-gate"]["if"], "synchronize",
+                                        head_repo="contributor/repo", pr_active="")))
+        self.assertEqual(jobs["changes"]["permissions"], {"contents": "read", "pull-requests": "read"})
+        self.assertEqual(jobs["changes"]["outputs"]["pr_active"], "${{ steps.pr_freshness.outputs.active }}")
+        self.assertEqual(jobs["changes"]["steps"][0]["id"], "pr_freshness")
+        for step in jobs["changes"]["steps"][1:]:
+            self.assertEqual(step.get("if"), "steps.pr_freshness.outputs.active == 'true'")
         for event in ("push", "schedule", "workflow_dispatch", "merge_group"):
             self.assertFalse(expression(concurrency["cancel-in-progress"], "", event=event))
             for name in ("changes", "merge-gate"):
@@ -147,14 +181,18 @@ class GateTests(unittest.TestCase):
         inspection = maintenance["jobs"]["inspect-pr-diff"]
         self.assertEqual(inspection["permissions"], {"contents": "read", "pull-requests": "read"})
         for action in ("opened", "reopened", "edited", "synchronize", "closed"):
-            self.assertEqual(bool(expression(inspection["if"], action, event="pull_request_target")),
-                             action != "closed")
-            self.assertFalse(expression(inspection["if"], action))
+            for head_repo in ("owner/repo", "contributor/repo", None):
+                self.assertEqual(bool(expression(inspection["if"], action, head_repo=head_repo)),
+                                 action != "closed")
+            self.assertFalse(bool(expression(inspection["if"], action, event="pull_request_target")))
         cleanup = maintenance["jobs"]["cancel-obsolete-pr"]
-        self.assertTrue(expression(cleanup["if"], "closed", event="pull_request_target"))
-        self.assertTrue(expression(cleanup["if"], "synchronize", event="pull_request_target"))
-        self.assertFalse(expression(cleanup["if"], "closed"))
-        self.assertFalse(expression(cleanup["if"], "reopened", event="pull_request_target"))
+        self.assertTrue(bool(expression(cleanup["if"], "closed")))
+        self.assertTrue(bool(expression(cleanup["if"], "synchronize")))
+        self.assertFalse(bool(expression(cleanup["if"], "closed", head_repo="contributor/repo")))
+        self.assertFalse(bool(expression(cleanup["if"], "synchronize", head_repo="contributor/repo")))
+        self.assertFalse(bool(expression(cleanup["if"], "closed", head_repo=None)))
+        self.assertFalse(bool(expression(cleanup["if"], "closed", event="pull_request_target")))
+        self.assertFalse(bool(expression(cleanup["if"], "reopened")))
         self.assertNotEqual(lane("closed", event="pull_request_target"),
                             lane("closed", number=18, event="pull_request_target"))
         self.assertEqual(workflow["permissions"], {"contents": "read"})

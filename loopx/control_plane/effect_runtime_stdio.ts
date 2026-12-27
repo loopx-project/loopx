@@ -4,6 +4,10 @@ import {
   MAX_REQUEST_BYTES,
   oversizedEffectRuntimeRequest,
 } from "./effect_runtime_exchange.ts";
+import {
+  closeAllSqliteAuthorityHandles,
+  configureRuntimeSqliteAuthorityPool,
+} from "./coordination/sqlite_authority_pool.ts";
 import { sqliteRuntimeIdentity } from "./coordination/sqlite_runtime.ts";
 import { requireNonEmptyString } from "./runtime_decode.ts";
 
@@ -49,4 +53,9 @@ async function serve(): Promise<void> {
   }
 }
 
-await serve();
+configureRuntimeSqliteAuthorityPool();
+try {
+  await serve();
+} finally {
+  closeAllSqliteAuthorityHandles();
+}

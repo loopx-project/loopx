@@ -128,6 +128,42 @@ an identity.
 }
 ```
 
+### Finding a peer before taking action
+
+When the peer digest first surfaces new work it may include
+`"optional":"agent-directory"`. This hint uses spare space in the 300-byte
+budget after packing facts. While a previously displayed opportunity remains
+active, follow-up pages carry only new facts. The existing digest opt-out
+also suppresses this hint. The hint adds no required read or acknowledgement.
+A display cursor deduplicates suggestions. Only the host context codec can
+establish whether a baseline is reusable.
+
+For overlap, a dependency or independent review, you can use
+`agent-directory --goal-id <goal> --agent-id <self>`. Adding `--routing-for`
+explains the caller's ranking and skips the roster. A page with another
+registered peer gives a registered caller `collaboration` guidance once.
+This read sends no messages and performs no repository checks.
+
+1. Start with `work.todo_id` and `work.claimed_by`. For a matching same-Goal
+   claim, `work.record_refs` can point to that Todo's own evidence or note.
+   Row references, last activity and the lease summary (`lease_scope=agent`)
+   can come from other tasks. Inspect the exact Todo and its task lease
+   before changing ownership. Missing records or stale activity leave
+   execution unknown.
+2. A blocked or deferred claim may expose `work.resume_dependency` with a
+   typed kind and target. A Todo or monitor identifies related work. A
+   qualified PR identifies a merge dependency only. Confirm authorship and
+   the current remote revision separately. For example, a local candidate
+   on a matching branch can differ from the published head during a rebase.
+   Reconcile with the author before duplicating work. A matching head
+   still needs independent validation.
+3. Where authorized, look up linked requests with `manager-inbox status`
+   and `--related-todo-id`. Reuse the existing request where possible.
+   For same-host assistance, use `manager-inbox request` or bound
+   `request_peer`. Check delivery, returned evidence and the requester's
+   disposition separately. Transferring execution additionally requires
+   receiver acceptance and the handoff and ownership checks.
+
 Rules:
 
 - a row exists per registered Agent of the Goal, whether or not it is running;
@@ -437,6 +473,51 @@ What it emits, and what it refuses to imply:
 
 It writes nothing. Reading it grants no claim, no lease, no priority and no work
 edit.
+
+### Check routing before changing responsibilities
+
+When a peer keeps getting a different kind of work than expected, check a
+concrete Todo action against its registered profile.
+
+```sh
+loopx --format json agent-directory --goal-id demo --agent-id author --routing-for check_docs
+```
+
+This registry-only view returns `agent_routing_guidance_v0`. It requires
+one registered ID and one action kind, and rejects `--cursor`. It skips
+live status, peer rows and task selection. The ordinary directory is unchanged.
+
+Compare `ranking.advancement_task` and `ranking.continuous_monitor` separately.
+Within the same claim bucket, rank 0 means preferred, 1 neutral and 2
+deprioritized. `matched_field` identifies the rule that won. Avoidance wins
+over a matching preference or default task class. `rank_without_action_preferences`
+uses the same rule with both action lists omitted and the class defaults intact.
+For example, if monitoring is already a default, preferring `check_*` may
+improve the advancement rank and leave the monitor rank unchanged. With
+`profile_considered=false`, quota has no usable profile for this lookup.
+No rank establishes eligibility, availability, ownership or an actual assignment.
+
+Choose the change that addresses the issue.
+
+- **Method** — Update your Vision and path within existing commitments.
+- **Future selection** — Propose a change to the preferred or avoided actions.
+  Only an authorized registry writer can apply it. A CLI ID selects a registered
+  profile. It cannot prove the caller's identity, and a Todo lease grants no
+  configuration authority. Preserve the [other profile fields](../../product/foundations/agent-profile-contract.md).
+- **Current ownership** — Agree on the result, evidence, return path and
+  independent checks. Follow [handoff inspection, transfer and adoption](../../architecture/rfcs/cross-session-memory-substrate-v0.md#leased-execution-continuation)
+  with current proof. Retain responsibility until the receiver accepts and
+  ownership is verified. For leased work, supply your own current proof to
+  `handoff inspect`. Read `execution_authority`, `note_state`, `availability`
+  and `can_adopt` together. An ordinary Todo note can exist without a prepared
+  handoff. Preserve any needed content before an authorized `handoff prepare`
+  replaces it. The current claimant may already be the receiver. Only a
+  different session can adopt the note. A successful inspection alone
+  neither transfers ownership nor confirms adoption.
+- **Acceptance or shared purpose** — Preserve cumulative requirements when
+  refining a correction. For a direct user change to shared purpose or lasting
+  duties, use `goal-acceptance prepare-objective`. Only the owner can apply
+  that proposal. Each peer reviews its own work and adopts the new revision.
 
 ## Reference Implementation: Herdr
 

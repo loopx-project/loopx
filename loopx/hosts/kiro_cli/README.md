@@ -191,7 +191,7 @@ Serving an Agent row is not the same as being reachable. Three surfaces resolve
 a host by identity, and each one needs Kiro CLI in its table:
 
 - **Endpoint to Goal agent.** A durable Goal agent id is operator-chosen, so
-  `chat_actions` collapses both onto a host family: Endpoint `kiro-cli`
+  `loopx.chat.actions` collapses both onto a host family: Endpoint `kiro-cli`
   resolves a registered `kiro-worker-1`, the same way `codex` resolves
   `codex-main-control`. Without the row, selecting Kiro CLI in the workspace
   raised `agent_binding_required` for an agent the user did register.

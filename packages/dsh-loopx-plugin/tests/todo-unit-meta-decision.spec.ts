@@ -1,12 +1,13 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-commands'
 import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { FileRunner } from '../src/cli.ts'
 import {
   buildCounterfactualActivationMessage,
@@ -17,11 +18,26 @@ import type {
   TodoUnitMetaDecisionOutcome,
 } from '../src/driver.ts'
 
+let isolatedDshHome: string | undefined
+
+beforeAll(async () => {
+  isolatedDshHome = await mkdtemp(join(tmpdir(), 'dsh-meta-spec-home-'))
+  vi.stubEnv('DSH_HOME', isolatedDshHome)
+})
+
+afterAll(async () => {
+  vi.unstubAllEnvs()
+  if (isolatedDshHome !== undefined) {
+    await rm(isolatedDshHome, { recursive: true, force: true })
+  }
+})
+
 async function createActivatedDriverHarness(cwd: string, sessionIdText = 'sess-h2-main') {
   const ctx = new Context()
-  const storeFiber = await ctx.plugin(SessionStore)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   const sessionId = sessionIdText as Agent['id']
-  const session = storeFiber.ctx.sessions.create(sessionId, { meta: { cwd } })
+  const session = await createLiveSession(ctx, { id: sessionId, meta: { cwd } })
   let status: AgentStatus = 'idle'
   const queued: UserMessage[] = []
   const nextStep: UserMessage[] = []
@@ -74,7 +90,6 @@ async function createActivatedDriverHarness(cwd: string, sessionIdText = 'sess-h
     queued,
     setStatus(next: AgentStatus) { status = next },
     async dispose() {
-      await storeFiber.dispose()
       await ctx.fiber.dispose()
     },
   }

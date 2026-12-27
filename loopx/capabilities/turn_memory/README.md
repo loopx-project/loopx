@@ -29,13 +29,13 @@ first. `loopx capability show turn-memory --format json` reports availability.
 If the companion is missing, enabled observations report `runtime_unavailable`
 and the base task continues. Installing the companion grants no external access.
 
-Install the [standalone extension](../../../packages/loopx-openviking-turn-memory/README.md)
+Install the [standalone extension](../../../packages/openviking-turn-memory/README.md)
 from a reviewed checkout in the active CLI environment. Keep its executable
 on `PATH` and use one isolated runtime directory as `ROOT` throughout.
 
 ```sh
-uv pip install ./packages/loopx-openviking-turn-memory
-loopx --runtime-root "$ROOT" extension install --manifest packages/loopx-openviking-turn-memory/extension.toml --execute
+uv pip install ./packages/openviking-turn-memory
+loopx --runtime-root "$ROOT" extension install --manifest packages/openviking-turn-memory/extension.toml --execute
 loopx --runtime-root "$ROOT" extension enable openviking-turn-memory --execute
 loopx --runtime-root "$ROOT" extension doctor openviking-turn-memory --execute --format json
 ```

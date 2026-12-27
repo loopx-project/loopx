@@ -43,10 +43,10 @@ export function makeImageNote(image: NoteImage): LocalDraftNote & { nonce: numbe
 }
 
 /** Coordinates image quotes between a `ThreadView` and its paired `Composer` in secondary panels. */
-export function useImageQuotes(
+export function useImageQuotes<T extends LocalDraftNote = LocalDraftNote>(
   externalNote?: (LocalDraftNote & { nonce: number }) | null,
   onExternalConsumed?: (id: string) => void,
-  onNotes?: (notes: LocalDraftNote[]) => void,
+  onNotes?: (notes: T[]) => void,
 ) {
   const [localNote, setLocalNote] = useState<(LocalDraftNote & { nonce: number }) | null>(null);
   const [dismissedExternal, setDismissedExternal] = useState<{ id: string; nonce: number } | null>(null);
@@ -58,7 +58,7 @@ export function useImageQuotes(
   // that supplies a fixed note of its own dismisses it here once the composer has taken it, so
   // falling back to it does not add the same passage again after an image quote.
   const externalDismissed = externalNote && dismissedExternal?.id === externalNote.id && dismissedExternal.nonce === externalNote.nonce;
-  const note = localNote ?? (externalDismissed ? null : externalNote ?? null);
+  const note = (localNote ?? (externalDismissed ? null : externalNote ?? null)) as (T & { nonce: number }) | null;
   const onNoteConsumed = useCallback((id: string) => {
     setLocalNote((cur) => (cur?.id === id ? null : cur));
     setDismissedExternal((cur) => {
@@ -67,7 +67,7 @@ export function useImageQuotes(
     });
     onExternalConsumed?.(id);
   }, [externalNote, onExternalConsumed]);
-  const onNotesChange = useCallback((notes: LocalDraftNote[]) => {
+  const onNotesChange = useCallback((notes: T[]) => {
     setQuotedImageNumbers(quotedImageNumbersOf(notes));
     onNotes?.(notes);
   }, [onNotes]);

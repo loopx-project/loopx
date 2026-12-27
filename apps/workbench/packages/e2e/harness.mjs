@@ -275,6 +275,12 @@ export async function openUi(page, daemon) {
   if (await page.locator('.demo-bar').count()) await connect(page, daemon.token);
 }
 
+/** Start conversation tests in Chat even on a fresh profile that defaults to Loops. */
+export async function openConversationUi(page, daemon) {
+  await page.addInitScript(() => localStorage.setItem('calli.sidebar.kindFilter', 'ordinary'));
+  await openUi(page, daemon);
+}
+
 /** Connects the demo page to the hub through the connect dialog, and waits for the demo to go. */
 export async function connect(page, token) {
   await page.locator('.demo-bar-btn:visible').first().click();

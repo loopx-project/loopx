@@ -174,3 +174,10 @@ use the existing Explore context and frontend result view. Disable capture by
 omitting `explore_result`; turn Explore off with the existing Goal configuration.
 Neither activation nor this reference grants claims, leases, spawning, external
 writes or access to evidence outside the caller's authority.
+
+With `--todo-id TODO`, the first result can be a refutation linked to the
+task even when newer findings occupy all three recent slots. In that case
+`graph.result_page.linked_refutation` identifies the finding and question.
+Read `graph.writeback_results[0]` for the tested conditions and evidence before
+changing course. An absent pointer says nothing about other results. Cite the
+page with its original Todo, revision, offset and limit only.

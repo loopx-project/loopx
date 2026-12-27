@@ -255,15 +255,19 @@ try {
         scopeMode = value;
         continue;
       }
-      if (input[key] !== undefined) throw new Error(`Invalid argument: ${flag}`);
+      if (key !== 'eventKinds' && input[key] !== undefined) throw new Error(`Invalid argument: ${flag}`);
       if (['exitCode', 'limit', 'offset', 'maxChars'].includes(key)) {
         const parsed = Number(value);
         if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid integer for ${flag}: ${value}`);
         if ((key === 'maxChars' || key === 'limit') && parsed <= 0) throw new Error(`${flag} must be positive`);
         if (key === 'offset' && parsed < 0) throw new Error('--offset must be non-negative');
         input[key] = parsed;
+      } else if (key === 'eventKinds') {
+        const kinds = value.split(',').map((s) => s.trim());
+        if (kinds.some((s) => !s)) throw new Error(`Invalid argument: ${flag}`);
+        input.eventKinds = [...(input.eventKinds ?? []), ...kinds];
       } else {
-        input[key] = key === 'eventKinds' ? [value] : value;
+        input[key] = value;
       }
     }
 
@@ -280,19 +284,48 @@ try {
     send(input, true);
   } else if (args[0] === 'remote') {
     const [, action, member, ...rest] = args;
-    if (!['ls', 'read', 'write'].includes(action) || !member) throw new Error('Use loopx-context remote ls|read|write MEMBER [PATH] [options].');
-    const input = { op: 'remote', action, target: member };
-    if (rest[0] && !rest[0].startsWith('--')) input.path = rest.shift();
-    if (action !== 'ls' && input.path === undefined) throw new Error('Give the path of the file.');
-    while (rest.length) {
-      const flag = rest.shift(); const value = rest.shift();
-      if (value === undefined) throw new Error(`Missing value: ${flag}`);
-      if (flag === '--offset') input.offset = Number(value);
-      else if (flag === '--limit') input.limit = Number(value);
-      else if (flag === '--expect-hash') input.expectHash = value;
-      else if (flag === '--file' && action === 'write') input.file = value;
-      else throw new Error(`Invalid argument: ${flag}`);
+    if (!['ls', 'read', 'write'].includes(action) || !member || member.startsWith('-')) {
+      throw new Error('Use loopx-context remote ls|read|write MEMBER [PATH] [options].');
     }
+    const input = { op: 'remote', action, target: member };
+    let literalPaths = false;
+    while (rest.length) {
+      const token = rest.shift();
+      if (!literalPaths && token === '--') {
+        literalPaths = true;
+        continue;
+      }
+      if (literalPaths || !token.startsWith('-')) {
+        if (input.path !== undefined) throw new Error(`Invalid argument: ${token}`);
+        if (!token) throw new Error('Give the path of the file.');
+        input.path = token;
+        continue;
+      }
+      const value = rest.shift();
+      if (value === undefined) throw new Error(`Missing value: ${token}`);
+      if (token === '--offset' && action === 'read') {
+        if (input.offset !== undefined) throw new Error(`Duplicate argument: ${token}`);
+        const parsed = /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+        if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(`Invalid integer for --offset: ${value}`);
+        input.offset = parsed;
+      } else if (token === '--limit' && action === 'read') {
+        if (input.limit !== undefined) throw new Error(`Duplicate argument: ${token}`);
+        const parsed = /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`Invalid integer for --limit: ${value}`);
+        input.limit = parsed;
+      } else if (token === '--expect-hash' && action === 'write') {
+        if (input.expectHash !== undefined) throw new Error(`Duplicate argument: ${token}`);
+        const normalized = value.trim().toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(normalized)) throw new Error('Invalid SHA-256 hash for --expect-hash.');
+        input.expectHash = normalized;
+      } else if (token === '--file' && action === 'write') {
+        if (input.file !== undefined) throw new Error(`Duplicate argument: ${token}`);
+        input.file = value;
+      } else {
+        throw new Error(`Invalid argument: ${token}`);
+      }
+    }
+    if (action !== 'ls' && input.path === undefined) throw new Error('Give the path of the file.');
     if (action === 'write') {
       if (!input.file) throw new Error('Give --file FILE or --file - for stdin.');
       input.text = readFileSync(input.file === '-' ? 0 : input.file, 'utf8');

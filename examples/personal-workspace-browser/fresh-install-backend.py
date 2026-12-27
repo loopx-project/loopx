@@ -21,7 +21,7 @@ home = root / "home"
 home.mkdir(parents=True, exist_ok=True)
 os.environ["HOME"] = str(home)
 
-from loopx.chat_server import default_chat_assets_dir, serve_chat  # noqa: E402
+from loopx.chat.server import default_chat_assets_dir, serve_chat  # noqa: E402
 
 (root / "project").mkdir(parents=True, exist_ok=True)
 bins = root / "bin"

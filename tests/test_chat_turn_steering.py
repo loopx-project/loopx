@@ -12,10 +12,10 @@ from pathlib import Path
 import pytest
 
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_agent import CodexChatAgentSession
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentSession
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_native_steward_private import steward  # noqa: F401
 
@@ -417,6 +417,43 @@ def test_steering_updates_the_existing_task_without_replaying_start_prompt(
     assert len([row for row in store.messages(session_id) if row["role"] == "agent"]) == 1
 
 
+def test_http_insert_waits_outside_ingress_until_native_start(conversation, monkeypatch, tmp_path):
+    store, runtime, sid, _, post = conversation
+    started, release = threading.Event(), threading.Event()
+    update = store.update_turn
+
+    def delay_binding(session_id, turn_id, **fields):
+        if fields.get("upstream_turn_id") and not started.is_set():
+            started.set()
+            assert release.wait(12)
+        return update(session_id, turn_id, **fields)
+
+    monkeypatch.setattr(store, "update_turn", delay_binding)
+    turn, _ = runtime.submit_turn(session_id=sid, client_turn_id="preparing", message="wait for steer",
+                                  work_dir=tmp_path, objective="Inspect a bounded task.")
+    tid = turn["turn_id"]
+    assert started.wait(5)
+    for timeout, disconnected in [(0, False), (10, True)]:
+        with pytest.raises(RuntimeError, match="live_steering_turn_not_started"):
+            runtime.wait_for_web_steering_start(sid, tid, "adjust-one", disconnected=lambda: disconnected,
+                                                timeout_sec=timeout)
+        assert store.steering_receipt(sid, "adjust-one") is None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(post, tid)
+        try:
+            # The old path durably failed after five seconds, before turn/started.
+            with pytest.raises(TimeoutError):
+                response.result(timeout=5.3)
+            assert store.steering_receipt(sid, "adjust-one") is None
+        finally:
+            release.set()
+        status, receipt = response.result(timeout=4)
+    assert status == 200 and receipt["turn_id"] == tid and receipt["created"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=5)["response"]["message"] == "Steered response."
+    assert post(tid)[1]["created"] is False
+    assert sum(row["text"] == "Check the dependency first." for row in store.messages(sid)) == 1
+
+
 def test_http_steering_deduplicates_and_never_retargets(conversation):
     store, runtime, session_id, start, post = conversation
     first = start("first")
@@ -432,6 +469,11 @@ def test_http_steering_deduplicates_and_never_retargets(conversation):
     status, receipt = post(first)
     assert status == 200 and receipt["created"] is False
     assert receipt["turn_id"] == first and receipt["status"] == "delivered"
+    message_id = receipt["message_id"]
+    assert all(row["message_id"] == message_id for status, row in replies if status == 200)
+    assert [row["turn_id"] for row in store.messages(session_id) if row.get("message_id") == message_id] == [first]
+    assert [event["payload"]["message_id"] for event in store.events_after(session_id, first, None)
+            if event["kind"] == "turn.steered"] == [message_id]
     assert post(second)[0] == 400, "an operation id cannot move to a different turn"
     assert post(first, identity="late-adjustment")[0] == 409
     assert post(first, text="Changed request")[0] == 400
@@ -502,6 +544,34 @@ def test_turn_closing_does_not_accept_steering(conversation, status):
     code, receipt = post(turn_id)
     assert code == 409 and receipt["error_code"] == "live_steering_turn_mismatch"
     assert len(store.messages(session_id)) == 1
+
+
+def test_native_completion_closes_steering_before_chat_finishes(conversation, monkeypatch):
+    from loopx.capabilities.native_chat import codex_adapter
+
+    store, runtime, sid, start, post = conversation
+    finished, publish = threading.Event(), threading.Event()
+    response = codex_adapter.native_turn_response
+
+    def delay_publication(*args, **kwargs):
+        finished.set()
+        assert publish.wait(10)
+        return response(*args, **kwargs)
+
+    monkeypatch.setattr(codex_adapter, "native_turn_response", delay_publication)
+    turn_id = start("closing")
+    try:
+        assert post(turn_id)[0] == 200
+        assert finished.wait(5)
+        assert store.load_turn(sid, turn_id)["status"] == "running"
+        for _ in range(2):
+            code, receipt = post(turn_id, identity="too-late", text="New direction")
+            assert code == 409 and receipt["delivery_state"] == "not_delivered"
+        assert not store.steering_receipt(sid, "too-late").get("native_steering")
+    finally:
+        publish.set()
+    assert runtime.wait_for_turn(session_id=sid, turn_id=turn_id, timeout_sec=5)["status"] == "completed"
+    assert not any(row["text"] == "New direction" for row in store.messages(sid))
 
 
 def test_legacy_unbound_ingress_stays_compatible(conversation):
@@ -597,11 +667,11 @@ def test_web_image_steering_reaches_one_exact_native_turn_and_replays(conversati
 def test_steering_rejects_invalid_images_before_reserving_or_sending(conversation):
     store, _, session_id, start, post = conversation
     turn = start("task")
-    for invalid in ([_IMAGE_ONE] * 5, [{**_IMAGE_ONE, "size": 5}], [{**_IMAGE_ONE, "name": "x" * 65000}],
+    for invalid in ([_IMAGE_ONE] * 21, [{**_IMAGE_ONE, "size": 5}], [{**_IMAGE_ONE, "name": "x" * 65000}],
                     [{"data_url": "data:text/plain;base64,AQID"}], [{"path": "local.png"}], "bad"):
         assert post(turn, attachments=invalid)[0] == 400
     assert store.steering_receipt(session_id, "adjust-one") is None
-    assert post(turn, attachments=[_IMAGE_ONE])[0] == 200
+    assert post(turn, attachments=[_IMAGE_ONE] * 20)[0] == 200
 
 
 def test_steering_recovers_only_matching_image_content_after_lost_ack(conversation, monkeypatch):

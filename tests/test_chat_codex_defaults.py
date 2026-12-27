@@ -18,8 +18,8 @@ from loopx.capabilities.native_chat.machine_defaults import (
     codex_profile_options,
     normalize_codex_chat_defaults,
 )
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.store import ChatSessionStore
 
 
 def configure(root, **fields):
@@ -225,7 +225,7 @@ def test_unavailable_new_profile_does_not_break_an_existing_execution_binding(tm
         if binding == "active":
             runtime.store.create_turn(session["session_id"], client_turn_id="working", message="Keep existing work")
         elif binding == "agent_loop":
-            from loopx.chat_runtime import CODEX_GOAL_CHAT_MODE
+            from loopx.chat.runtime import CODEX_GOAL_CHAT_MODE
             runtime.store.update_session(session["session_id"], upstream_mode=CODEX_GOAL_CHAT_MODE)
         configure(root, codex_profile="codex-no-longer-installed", model="gpt-6.1-sol")
         selected, reused = runtime.open_session(**args, mode="resume_latest")

@@ -13,6 +13,7 @@ from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
 from loopx.control_plane.work_items.work_lane import (
     operator_inbox_material_review_due_work_lane_contract,
 )
+from loopx.extensions.lark import event_inbox as event_inbox_module
 from loopx.extensions.lark import goal_topic_connections as goal_topic_connections_module
 from loopx.extensions.lark import turn_start_sync as turn_start_sync_module
 from loopx.extensions.lark import inbox_reactions as inbox_reactions_module
@@ -1523,7 +1524,7 @@ def test_turn_start_sync_bounds_ws_backlog_per_turn_and_resumes_with_get_recover
     decode_calls = 0
     ledger_writes = 0
     real_sync_decode = turn_start_sync_module._event_from_file
-    real_rx_decode = inbox_reactions_module._event_from_file
+    real_rx_decode = event_inbox_module._event_from_file
     real_rx_write = inbox_reactions_module.write_private_json_atomic
 
     def count_sync_decode(path: Path):
@@ -1543,7 +1544,7 @@ def test_turn_start_sync_bounds_ws_backlog_per_turn_and_resumes_with_get_recover
         real_rx_write(path, payload)
 
     monkeypatch.setattr(turn_start_sync_module, "_event_from_file", count_sync_decode)
-    monkeypatch.setattr(inbox_reactions_module, "_event_from_file", count_rx_decode)
+    monkeypatch.setattr(event_inbox_module, "_event_from_file", count_rx_decode)
     monkeypatch.setattr(inbox_reactions_module, "write_private_json_atomic", count_ledger_write)
 
     # Turns 1..3 drain 12 WS messages in bounded page_size=5 batches (5, 5, 2)
@@ -1648,7 +1649,7 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
 
     decode_calls = 0
     real_sync_decode = turn_start_sync_module._event_from_file
-    real_rx_decode = inbox_reactions_module._event_from_file
+    real_rx_decode = event_inbox_module._event_from_file
 
     def count_sync_decode(path: Path):
         nonlocal decode_calls
@@ -1661,7 +1662,7 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
         return real_rx_decode(path)
 
     monkeypatch.setattr(turn_start_sync_module, "_event_from_file", count_sync_decode)
-    monkeypatch.setattr(inbox_reactions_module, "_event_from_file", count_rx_decode)
+    monkeypatch.setattr(event_inbox_module, "_event_from_file", count_rx_decode)
 
     result = sync_lark_turn_start_inbox(
         project=project,
@@ -1675,3 +1676,49 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
     assert result["agent_read_required"] is True
     # Must stay strictly O(page_size) (<= 20 decodes), never scanning all 120 files.
     assert decode_calls <= 20
+
+
+def test_turn_start_inbox_hook_clamps_observation_count_to_contract_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.cli_commands import lark_inbox as lark_inbox_cli
+    from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+
+    monkeypatch.setattr(lark_inbox_cli, "_resolve_lark_activation", lambda *_a, **_kw: None)
+
+    def fake_export(name: str):
+        if name == "lark_inbox_config_kind":
+            return lambda **_kw: "collector"
+        if name == "sync_lark_turn_start_inbox":
+            return lambda **_kw: {
+                "status": "observed",
+                "observation_count": 25,
+                "agent_read_required": True,
+                "external_reads_performed": True,
+                "external_writes_performed": False,
+                "local_private_state_mutated": True,
+                "error_code": None,
+            }
+        if name == "project_routed_lark_event_inbox_urgency":
+            return lambda **_kw: {
+                "enabled": True,
+                "pending_count": 17_120,
+                "joined_pending_count": 17_120,
+            }
+        raise AssertionError(f"unexpected export: {name}")
+
+    monkeypatch.setattr(lark_inbox_cli, "_host_export", fake_export)
+    hook = lark_inbox_cli.build_lark_turn_start_inbox_hook(
+        project=tmp_path,
+        config_path=".loopx/config/collector.json",
+        required_read_command="loopx lark-inbox drain --goal-id g-cap --agent-id worker",
+        runtime_root_arg=None,
+    )
+    dispatched = dispatch_turn_start_hooks([hook])
+    assert dispatched["failures"] == []
+    assert not dispatched.get("uncertain_local_effects")
+    assert len(dispatched["results"]) == 1
+    assert dispatched["results"][0]["status"] == "observed"
+    assert dispatched["results"][0]["observation_count"] == 10_000
+    assert len(dispatched["required_reads"]) == 1
+    assert dispatched["required_reads"][0]["kind"] == "operator_inbox"

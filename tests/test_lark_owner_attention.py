@@ -12,7 +12,7 @@ import pytest
 
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_lark_private_conversations import connect
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from loopx.extensions.lark.goal_topic_runtime_service import LarkGoalTopicRuntimeService
 from tests.control_plane.canonical_authority_fixture import (

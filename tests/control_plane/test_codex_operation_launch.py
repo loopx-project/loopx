@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_agent import CodexChatAgentSession
+from loopx.chat.agent import CodexChatAgentSession
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import EffectRuntimeStartupError
 from loopx.control_plane.goals import activation_service, first_party_host_admission
@@ -466,7 +466,7 @@ def test_running_codex_turn_survives_non_authority_change(
 
 
 def test_native_process_is_reaped_if_launch_guard_exit_is_interrupted(tmp_path, monkeypatch):
-    import loopx.chat_agent as chat_agent
+    import loopx.chat.agent as chat_agent
 
     executable = tmp_path / "fake-native-waiter"
     executable.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n")

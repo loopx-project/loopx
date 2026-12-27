@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from loopx import chat_agent, chat_runtime
+from loopx.chat import runtime as chat_runtime
+from loopx.chat import agent as chat_agent
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 from test_chat_manager_model_adoption import conversation as conversation, configure
 from test_native_steward_private import steward as steward
@@ -502,8 +503,8 @@ def test_native_context_route_survives_startup_failure_and_store_reopen(
     conversation, monkeypatch, transition, startup_fails,
 ):  # noqa: F811
     import json
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_manager import MANAGER_CONTEXT_VERSION
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.manager import MANAGER_CONTEXT_VERSION
     from test_chat_manager_model_adoption import Adapter
 
     root, store, runtime, session, starts = conversation
@@ -665,7 +666,7 @@ def test_codex_adapter_zero_any_and_cross_file_caller_mypy_contract(tmp_path: Pa
                 "from pathlib import Path",
                 "from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter, NativeHistoryRestoration",
                 "from loopx.chat.session_open import ChatSessionLifecycleMixin",
-                "from loopx.chat_runtime import ChatRuntimeController",
+                "from loopx.chat.runtime import ChatRuntimeController",
                 "",
                 "def bind_mixin(ctrl: ChatSessionLifecycleMixin, session: dict[str, object]) -> NativeHistoryRestoration:",
                 "    def commit() -> AbstractContextManager[object]:",

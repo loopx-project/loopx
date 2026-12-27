@@ -8,10 +8,10 @@ from typing import Any
 import pytest
 
 from loopx.chat import providers
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.providers import DirectModelAdapter, direct_model_from_environment
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 
 
 PROVIDERS = (
@@ -268,7 +268,7 @@ def test_anthropic_output_limit_persists_failed_turn(
     content: list[dict[str, Any]],
     client_turn_id: str,
 ) -> None:
-    from loopx import chat_runtime
+    from loopx.chat import runtime as chat_runtime
     from loopx.chat import session_open
     from loopx.control_plane import chat_turn_acceptance
 

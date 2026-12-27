@@ -107,9 +107,24 @@ def test_app_images_reach_same_original_chat_in_order_once_and_survive_restart(o
         assert len([m for m in store.messages(sid) if m.get("origin") == "web"]) == 1
 
 
-def test_image_byte_readback_failure_recovers_same_receipt_without_send_or_upload(ordinary):  # noqa: F811
+@pytest.mark.parametrize("change", [None, {"deleted": True}, {"chat_id": "other"}, {"sender": {"sender_type": "user"}}])
+def test_image_byte_readback_failure_recovers_same_receipt_without_send_or_upload(ordinary, monkeypatch, change):  # noqa: F811
+    from loopx.extensions.lark import return_files
+
     _, runtime, provider, transport, io, _, before = _journey(ordinary)
-    io.corrupt_download = True
+    io.corrupt_download = change is None
+    read = return_files._call
+
+    def changed_after_send(args, *args_, **kwargs):
+        result = read(args, *args_, **kwargs)
+        if change and "+messages-mget" in args:
+            payload = json.loads(result["stdout"])
+            [message] = payload["data"]["items"]
+            message.update(change)
+            return {**result, "stdout": json.dumps(payload)}
+        return result
+
+    monkeypatch.setattr(return_files, "_call", changed_after_send)
     with closing(runtime):
         transport.reconcile()
         assert len(provider.writes) == before + 1
@@ -117,6 +132,9 @@ def test_image_byte_readback_failure_recovers_same_receipt_without_send_or_uploa
         sent = list(provider.writes)
         transport.reconcile()
         assert provider.writes == sent and io.uploads == 1
+        if change:
+            assert io.downloads == 0
+        monkeypatch.setattr(return_files, "_call", read)
         io.corrupt_download = False
         restarted = _restart(runtime, transport, io)
         _drain_app_projection(restarted, lambda: len(provider.writes) == before + 2)

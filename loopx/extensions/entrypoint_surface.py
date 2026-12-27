@@ -15,6 +15,7 @@ symbol exist, not that the symbol behaves correctly at runtime.
 from __future__ import annotations
 
 import ast
+import re
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -23,15 +24,21 @@ from pathlib import Path
 from typing import Any
 
 from .manifest import load_extension_manifest
+from .ts_runtime import (
+    is_typescript_callable_reference,
+    parse_typescript_callable_reference,
+    validate_typescript_module_specifier,
+)
 
 
 ENTRYPOINT_SURFACE_SCHEMA_VERSION = "loopx_extension_entrypoint_surface_v0"
 
 
 class EntrypointKind(str, Enum):
-    """The declaration shapes a manifest uses to name Python code."""
+    """The declaration shapes a manifest uses to name Python or TypeScript code."""
 
     PYTHON_MODULE = "python_module"
+    TS_MODULE = "ts_module"
     CONSOLE_SCRIPT = "console_script"
     HOOK_FACTORY = "hook_factory"
     VIEW_VALIDATOR = "view_validator"
@@ -190,7 +197,55 @@ def symbol_is_defined(source_path: Path, symbol: str) -> bool:
     return symbol in _defined_names(tree.body)
 
 
+def ts_module_source_path(
+    repo_root: Path,
+    manifest_path: Path,
+    module_specifier: str,
+) -> Path | None:
+    """Resolve a portable TypeScript module specifier inside ``repo_root``."""
+
+    try:
+        normalized = validate_typescript_module_specifier(
+            module_specifier,
+            context="TypeScript entrypoint module",
+        )
+    except ValueError:
+        return None
+    for root in (manifest_path.parent, repo_root):
+        try:
+            candidate = (root / normalized).resolve(strict=True)
+            candidate.relative_to(repo_root)
+        except (OSError, ValueError):
+            continue
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def ts_symbol_is_defined(source_path: Path, symbol: str) -> bool:
+    """Check whether a TypeScript module exports ``symbol`` at top level."""
+
+    source_text = source_path.read_text(encoding="utf-8")
+    escaped = re.escape(symbol)
+    direct_export = re.compile(
+        rf"^\s*export\s+(?:async\s+function|function|const|let|var|class)\s+{escaped}\b",
+        re.MULTILINE,
+    )
+    if direct_export.search(source_text):
+        return True
+    named_export = re.compile(
+        rf"\bexport\s*\{{[^}}]*\b(?:[A-Za-z_$][A-Za-z0-9_$]*\s+as\s+)?{escaped}\b[^}}]*\}}",
+        re.DOTALL,
+    )
+    return bool(named_export.search(source_text))
+
+
 def _split_reference(reference: str) -> tuple[str, str]:
+    if is_typescript_callable_reference(reference):
+        try:
+            return parse_typescript_callable_reference(reference)
+        except ValueError:
+            return "", ""
     module, _, symbol = reference.partition(":")
     return module.strip(), symbol.strip()
 
@@ -240,6 +295,9 @@ def _collect_from_manifest(manifest_path: Path, manifest: Mapping[str, Any]) -> 
         python_module = runtime.get("python_module")
         if isinstance(python_module, str) and python_module:
             yield _declare(EntrypointKind.PYTHON_MODULE, manifest_path, "runtime.python_module", python_module)
+        ts_module = runtime.get("ts_module")
+        if isinstance(ts_module, str) and ts_module:
+            yield _declare(EntrypointKind.TS_MODULE, manifest_path, "runtime.ts_module", ts_module)
         entrypoint = runtime.get("entrypoint")
         if isinstance(entrypoint, str) and entrypoint:
             yield _declare(EntrypointKind.CONSOLE_SCRIPT, manifest_path, "runtime.entrypoint", entrypoint)
@@ -278,10 +336,36 @@ def _resolve(entrypoint: DeclaredEntrypoint, repo_root: Path) -> DeclaredEntrypo
         module, symbol = _split_reference(target)
         entrypoint = replace(entrypoint, module=module or None, symbol=symbol or None)
 
-    if not entrypoint.module:
+    module_name = entrypoint.module
+    if not module_name:
         return _unresolved(entrypoint, f"`{entrypoint.reference}` names no module")
 
-    source_path = module_source_path(repo_root, entrypoint.module)
+    if entrypoint.kind is EntrypointKind.TS_MODULE or is_typescript_callable_reference(
+        entrypoint.reference
+    ):
+        ts_source = ts_module_source_path(
+            repo_root,
+            entrypoint.manifest_path,
+            module_name,
+        )
+        if ts_source is None:
+            return _unresolved(
+                entrypoint,
+                f"TypeScript module `{module_name}` has no source file in this repository",
+            )
+        entrypoint = replace(entrypoint, source_path=ts_source)
+        if entrypoint.kind is EntrypointKind.TS_MODULE:
+            return _resolved(entrypoint)
+        if not entrypoint.symbol:
+            return _unresolved(entrypoint, f"`{entrypoint.reference}` names no callable")
+        if not ts_symbol_is_defined(ts_source, entrypoint.symbol):
+            return _unresolved(
+                entrypoint,
+                f"`{module_name}` no longer defines `{entrypoint.symbol}`",
+            )
+        return _resolved(entrypoint)
+
+    source_path = module_source_path(repo_root, module_name)
     if source_path is None:
         return _unresolved(entrypoint, f"module `{entrypoint.module}` has no source file in this repository")
 

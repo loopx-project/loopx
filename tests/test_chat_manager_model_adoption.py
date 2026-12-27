@@ -17,16 +17,16 @@ from loopx.capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
 )
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_manager import (
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.manager import (
     MANAGER_CONTEXT_VERSION,
     manager_channel_binding,
     manager_executor_allocation,
     manager_session_model_allocation,
     open_manager_session,
 )
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark.conversation_identity import identity_ref
 
 
@@ -95,7 +95,7 @@ def test_api_primary_route_has_fresh_observation_without_reading_argon_quota(con
     import sys
     import time
     from types import ModuleType, SimpleNamespace
-    import loopx.chat_manager as manager
+    import loopx.chat.manager as manager
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
 
     root, _, runtime, _, _ = conversation
@@ -172,6 +172,11 @@ def test_legacy_model_adoption_preserves_unset_fields_and_endpoint(conversation)
     configure(root, model=None, effort="high")
     allocation = manager_session_model_allocation(runtime, legacy)
     assert allocation["model"] == "gpt-6-sol" and allocation["reasoning_effort"] == "high"
+    assert allocation["allocation_reason"] == "configured_preference"
+    assert allocation["executor_endpoint_source"] == "machine_configuration"
+    configure(root, model="gpt-6.1-sol", effort="high", endpoint="codex", policy="flexible")
+    flex_allocation = manager_session_model_allocation(runtime, legacy)
+    assert flex_allocation["allocation_reason"] != "user_explicit"
     configure(root, model="gemini-4-argon-high", effort="high", endpoint="antigravity")
     assert manager_session_model_allocation(runtime, legacy) is None
 
@@ -578,7 +583,7 @@ def test_same_effective_value_still_records_explicit_selection_before_clear(upst
     ("queued", "external-original-recovery-22-quota-1", None),
     ("queued", "new-input", "startup"), ("queued", "new-input", "configuration")])
 def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(monkeypatch, tmp_path, status, client, fault):
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     root = tmp_path / "runtime"
     configure(root, model="gemini-4-argon-high", effort="high", endpoint="antigravity", policy="flexible")
     store = ChatSessionStore(root)
@@ -670,7 +675,7 @@ def test_quota_fallback_keeps_original_session_and_only_routes_unstarted_input(m
 
 def test_proven_quota_recovery_opens_fresh_context_when_codex_already_owns_the_session(conversation, monkeypatch):
     from types import SimpleNamespace
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
     from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 
     root, store, runtime, session, starts = conversation
@@ -760,7 +765,7 @@ def test_codex_primary_flexible_quota_route_selects_carbon_and_restores_codex(co
     from datetime import datetime, timedelta, timezone
     from types import ModuleType
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     configure(root, model="gpt-6.2-sol", effort="xhigh", endpoint="codex", policy="flexible")
@@ -902,7 +907,7 @@ def test_codex_to_antigravity_failover_resolves_short_alias_endpoint_model(conve
     from datetime import datetime, timedelta, timezone
     from types import ModuleType
     from loopx.capabilities.native_chat import antigravity_adapter
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     store.update_session(
@@ -1008,7 +1013,7 @@ def test_antigravity_primary_switch_probes_configured_model_and_clears_stale_arg
     from datetime import datetime, timedelta, timezone
     from types import ModuleType
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     configure(
@@ -1162,7 +1167,7 @@ def test_live_carbon_alias_session_reads_configured_effort_quota(conversation, m
     from loopx.capabilities.native_chat.antigravity_discovery import (
         resolve_antigravity_model_placeholder,
     )
-    from loopx.chat_manager import manager_session_quota_route
+    from loopx.chat.manager import manager_session_quota_route
 
     root, store, runtime, session, _starts = conversation
     configure(
@@ -1244,3 +1249,23 @@ def test_live_carbon_alias_session_reads_configured_effort_quota(conversation, m
     assert routed["blocked_primary"] is None
     assert observed_calls[-1]["primary_capacity"]["model_id"] == "gemini-4-carbon-medium"
     assert observed_calls[-1]["primary_capacity"]["quota_exhausted"] is False
+
+    explicit_alloc = {
+        **routed["allocation"],
+        "allocation_reason": "user_explicit",
+        "executor_endpoint_source": "explicit_user_intent",
+        "executor_endpoint": "codex",
+        "configured_endpoint": "codex",
+    }
+    assert manager_session_quota_route(runtime, {
+        **live,
+        "steward_context": None,
+        "manager_executor_allocation": explicit_alloc,
+    }) is None
+    bound_routed = manager_session_quota_route(runtime, {
+        **live,
+        "steward_context": {"kind": "bound_steward", "binding_id": "e" * 24},
+        "manager_executor_allocation": explicit_alloc,
+    })
+    assert bound_routed is not None
+    assert bound_routed["allocation"]["executor_endpoint"] == "antigravity"

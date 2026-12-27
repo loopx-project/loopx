@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 
-from ..control_plane.quota.error_codes import QuotaCommandValidationError
-from ..control_plane.todos.contract import TODO_CONTINUATION_POLICY_VALUES
+TODO_CONTINUATION_POLICY_CHOICES = (
+    "independent_handoff",
+    "same_agent_non_delivery",
+)
 
 QUOTA_SHOULD_RUN_DETAIL_SECTIONS = (
     "scheduler",
@@ -82,7 +84,7 @@ def register_quota_monitor_poll_request_arguments(
     )
     quota_parser.add_argument(
         "--next-continuation-policy",
-        choices=sorted(TODO_CONTINUATION_POLICY_VALUES),
+        choices=TODO_CONTINUATION_POLICY_CHOICES,
         help=(
             "Continuation policy for a material monitor's --next-agent-todo successor. "
             "Defaults to independent_handoff."
@@ -125,6 +127,8 @@ def register_quota_monitor_poll_request_arguments(
 
 
 def validate_quota_command_request(args: argparse.Namespace) -> None:
+    from ..control_plane.quota.error_codes import QuotaCommandValidationError
+
     command = args.quota_command
     if getattr(args, "settled_replan_turn_id", None) is not None and not getattr(
         args, "scheduler_observation", False
@@ -218,6 +222,8 @@ def validate_quota_command_request(args: argparse.Namespace) -> None:
 
 
 def validate_scheduler_observation_request(args: argparse.Namespace) -> None:
+    from ..control_plane.quota.error_codes import QuotaCommandValidationError
+
     if args.quota_command != "should-run" or args.format != "json" or not args.agent_id:
         raise QuotaCommandValidationError(
             "--scheduler-observation requires quota should-run with JSON and --agent-id"

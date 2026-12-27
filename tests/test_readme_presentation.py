@@ -74,3 +74,33 @@ def test_readme_hero_embeds_standalone_user_attachment_video_outside_html_div(
     assert not USER_ATTACHMENT_RE.search(text[:hero_end]), (
         "Hero video attachment URL must not sit inside the HTML <div> block"
     )
+
+
+@pytest.mark.parametrize(
+    ("readme", "expected_marker"),
+    [
+        ("README.md", "experimental"),
+        ("README.zh-CN.md", "Experimental"),
+        ("README.ja.md", "Experimental"),
+        ("apps/workbench/README.md", "Experimental"),
+    ],
+)
+def test_workbench_readmes_disclose_experimental_stage(
+    readme: str,
+    expected_marker: str,
+) -> None:
+    text = (REPO_ROOT / readme).read_text(encoding="utf-8")
+    assert "Workbench" in text
+    assert expected_marker.lower() in text.lower(), (
+        f"{readme} must explicitly disclose that LoopX Workbench is currently experimental"
+    )
+    if readme in ("README.md", "README.zh-CN.md", "README.ja.md"):
+        hero = text.split("</div>", 1)[0]
+        assert "experimental" in hero.lower(), (
+            f"{readme} opening hero must surface Workbench's experimental status at first contact"
+        )
+    if readme == "apps/workbench/README.md":
+        opening = "\n".join(text.splitlines()[:20])
+        assert "experimental" in opening.lower() and "实验性" in opening, (
+            "apps/workbench/README.md must state the experimental stage in its opening banner"
+        )

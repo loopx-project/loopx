@@ -7,20 +7,47 @@ retains adapter timeout policy and server/transport lifecycle ownership.
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import math
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
-from ..hosts.kiro_cli import KIRO_CLI_BIN
-from ..paths import default_public_scan_root
-from .support_control_agent_runtime import (
-    ensure_agent_runtime_path,
-    register_agent_runtime_arguments,
-)
-from .support_control_chat_endpoint import register_chat_endpoint_command
-from .support_control_registry import explicit_global_registry
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_CHAT_HOST": ("..chat.server_defaults", "DEFAULT_CHAT_HOST"),
+    "DEFAULT_CHAT_PORT": ("..chat.server_defaults", "DEFAULT_CHAT_PORT"),
+    "KIRO_CLI_BIN": ("..hosts.kiro_cli", "KIRO_CLI_BIN"),
+    "default_public_scan_root": ("..paths", "default_public_scan_root"),
+    "ensure_agent_runtime_path": (
+        ".support_control_agent_runtime",
+        "ensure_agent_runtime_path",
+    ),
+    "register_agent_runtime_arguments": (
+        ".support_control_agent_runtime",
+        "register_agent_runtime_arguments",
+    ),
+    "register_chat_endpoint_command": (
+        ".support_control_chat_endpoint",
+        "register_chat_endpoint_command",
+    ),
+    "explicit_global_registry": (
+        ".support_control_registry",
+        "explicit_global_registry",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def chat_server_options(
@@ -34,7 +61,8 @@ def chat_server_options(
     """
     if args.command != "chat":
         raise ValueError("native Chat options require the chat command")
-    ensure_agent_runtime_path()
+    _resolve("ensure_agent_runtime_path")()
+    explicit_global_registry = _resolve("explicit_global_registry")
     chat_registry_path = (
         explicit_global_registry(args.runtime_root, registry_path=registry_path)
         if args.global_registry else registry_path
@@ -63,7 +91,7 @@ def chat_server_options(
         "goal_id": args.goal_id,
         "codex_bin": args.codex_bin,
         "claude_bin": args.claude_bin,
-        "kiro_cli_bin": getattr(args, "kiro_cli_bin", KIRO_CLI_BIN),
+        "kiro_cli_bin": getattr(args, "kiro_cli_bin", _resolve("KIRO_CLI_BIN")),
         "lark_cli_bin": args.lark_cli_bin,
         "startup_timeout_sec": (
             max(0.1, float(args.startup_timeout_seconds))
@@ -96,6 +124,12 @@ def register_chat_and_dashboard_commands(
     subparsers: argparse._SubParsersAction,
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
+    default_chat_host = _resolve("DEFAULT_CHAT_HOST")
+    default_chat_port = _resolve("DEFAULT_CHAT_PORT")
+    kiro_cli_bin = _resolve("KIRO_CLI_BIN")
+    default_public_scan_root = _resolve("default_public_scan_root")
+    register_agent_runtime_arguments = _resolve("register_agent_runtime_arguments")
+    register_chat_endpoint_command = _resolve("register_chat_endpoint_command")
     chat_parser = subparsers.add_parser(
         "chat",
         help="Open the local Goal Studio and review Agent-proposed LoopX Todos.",
@@ -104,10 +138,10 @@ def register_chat_and_dashboard_commands(
         "--goal-id", help="Restrict this workspace to one Goal. Omit to browse the registered Goal hierarchy."
     )
     chat_parser.add_argument(
-        "--host", default=DEFAULT_CHAT_HOST, help="Loopback bind host."
+        "--host", default=default_chat_host, help="Loopback bind host."
     )
-    chat_parser.add_argument("--port", type=int, default=DEFAULT_CHAT_PORT)
-    register_agent_runtime_arguments(chat_parser, kiro_cli_bin=KIRO_CLI_BIN)
+    chat_parser.add_argument("--port", type=int, default=default_chat_port)
+    register_agent_runtime_arguments(chat_parser, kiro_cli_bin=kiro_cli_bin)
     chat_parser.add_argument(
         "--startup-timeout-seconds",
         type=float,
@@ -206,10 +240,10 @@ def register_chat_and_dashboard_commands(
         "--goal-id", help="Restrict this workspace to one Goal. Omit to browse the registered Goal hierarchy."
     )
     dashboard_parser.add_argument(
-        "--host", default=DEFAULT_CHAT_HOST, help="Loopback bind host."
+        "--host", default=default_chat_host, help="Loopback bind host."
     )
-    dashboard_parser.add_argument("--port", type=int, default=DEFAULT_CHAT_PORT)
-    register_agent_runtime_arguments(dashboard_parser, kiro_cli_bin=KIRO_CLI_BIN)
+    dashboard_parser.add_argument("--port", type=int, default=default_chat_port)
+    register_agent_runtime_arguments(dashboard_parser, kiro_cli_bin=kiro_cli_bin)
     dashboard_parser.add_argument(
         "--assets-dir",
         help="Optional LoopX Chat web bundle directory. Defaults to packaged assets.",

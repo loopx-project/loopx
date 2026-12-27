@@ -6,23 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from ..extensions.bundled import BUNDLED_EXTENSION_IDS, bundled_extension_manifest
-from ..extensions.presentation import publish_extension_projection
-from ..extensions.runtime import (
-    MAX_EXTENSION_REQUEST_BYTES,
-    default_extension_state_file,
-    disable_extension,
-    doctor_enabled_extensions,
-    doctor_installed_extension,
-    enable_extension,
-    extension_status,
-    install_extension,
-    rollback_extension,
-    run_standalone_extension,
-    uninstall_extension,
-)
-from ..extensions.scaffold import scaffold_extension
-from ..paths import effective_runtime_root
+from ..extensions.bundled import BUNDLED_EXTENSION_IDS
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -31,13 +15,12 @@ PrintPayload = Callable[
 FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
-
-_REGISTRATION_COMMANDS = {
-    "enable": enable_extension,
-    "disable": disable_extension,
-    "rollback": rollback_extension,
-    "uninstall": uninstall_extension,
-}
+_REGISTRATION_COMMAND_NAMES = (
+    "enable",
+    "disable",
+    "rollback",
+    "uninstall",
+)
 
 
 def _render(payload: dict[str, object]) -> str:
@@ -75,6 +58,9 @@ def _render(payload: dict[str, object]) -> str:
 def _state_file(
     args: argparse.Namespace, runtime_root_arg: str | None, *, registry_path: Path,
 ) -> Path:
+    from ..extensions.runtime import default_extension_state_file
+    from ..paths import effective_runtime_root
+
     override = getattr(args, "extension_state_file", None)
     if override:
         return Path(override).expanduser()
@@ -140,7 +126,7 @@ def register_extension_commands(
         _add_manifest_source(operation)
         operation.add_argument("--execute", action="store_true")
 
-    for command in (*_REGISTRATION_COMMANDS, "doctor"):
+    for command in (*_REGISTRATION_COMMAND_NAMES, "doctor"):
         detail = (
             "Remove one disabled registration and its revision history. Keep the package and provider data."
             if command == "uninstall" else None
@@ -197,6 +183,8 @@ def register_extension_commands(
 
 
 def _load_json_object(path_text: str) -> dict[str, object]:
+    from ..extensions.runtime import MAX_EXTENSION_REQUEST_BYTES
+
     try:
         if path_text == "-":
             binary_stdin = getattr(sys.stdin, "buffer", None)
@@ -228,8 +216,28 @@ def handle_extension_command(
     if args.command != "extension":
         return None
     state_file = _state_file(args, runtime_root_arg, registry_path=registry_path)
+    from ..extensions.runtime import (
+        disable_extension,
+        doctor_enabled_extensions,
+        doctor_installed_extension,
+        enable_extension,
+        extension_status,
+        install_extension,
+        rollback_extension,
+        run_standalone_extension,
+        uninstall_extension,
+    )
+
+    registration_commands = {
+        "enable": enable_extension,
+        "disable": disable_extension,
+        "rollback": rollback_extension,
+        "uninstall": uninstall_extension,
+    }
     try:
         if args.extension_command == "init":
+            from ..extensions.scaffold import scaffold_extension
+
             payload = scaffold_extension(
                 args.extension_id,
                 destination=args.destination,
@@ -239,6 +247,8 @@ def handle_extension_command(
         elif args.extension_command == "list":
             payload = extension_status(state_file=state_file)
         elif args.extension_command in {"install", "upgrade"}:
+            from ..extensions.bundled import bundled_extension_manifest
+
             manifest_path = (
                 bundled_extension_manifest(args.bundled)
                 if args.bundled
@@ -250,8 +260,8 @@ def handle_extension_command(
                 operation=args.extension_command,
                 execute=args.execute,
             )
-        elif args.extension_command in _REGISTRATION_COMMANDS:
-            payload = _REGISTRATION_COMMANDS[args.extension_command](
+        elif args.extension_command in registration_commands:
+            payload = registration_commands[args.extension_command](
                 args.extension_id, state_file=state_file, execute=args.execute,
             )
         elif args.extension_command == "run":
@@ -262,6 +272,8 @@ def handle_extension_command(
                 execute=args.execute,
             )
         elif args.extension_command == "publish-projection":
+            from ..extensions.presentation import publish_extension_projection
+
             payload = publish_extension_projection(
                 args.extension_id,
                 args.surface_id,

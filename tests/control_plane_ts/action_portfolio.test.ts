@@ -119,6 +119,29 @@ test("planning packet composes every requested lens from one inventory", () => {
   });
 });
 
+test("automatic choices fill three slots from runnable work without relaxing binding", () => {
+  const rows = ["a", "b", "c", "d"].map(id => candidate("todo_segment00" + id, "Check " + id, "P1"));
+  const blocked = candidate("todo_blocked001", "Needs another capability.", "P0");
+  const request = planningPacketRequest(rows[0], rows.slice(1), [
+    {...blocked, availability_reason: "missing_capability"},
+  ]);
+  const inventory = projectQuotaActionPortfolio(request)?.agent_todo_planning_inventory;
+  // Try every retained subset, including a retained primary and no common work.
+  for (let mask = 0; mask < 16; mask++) {
+    const available = rows.filter((_, i) => mask & (1 << i)).map(row => row.todo_id);
+    const packet = projectQuotaActionPortfolio({
+      ...request, automatic_todo_ids: [blocked.todo_id, "todo_unknown001", ...available].reverse(),
+    })!;
+    const portfolio = packet.action_portfolio as Record<string, unknown>;
+    const policy = portfolio.selection_policy as Record<string, unknown>;
+    const offers = portfolio.suggested_actions as {todo_id: string}[];
+    assert.deepEqual(offers.map(item => item.todo_id), available.slice(0, 3));
+    assert.equal(policy.requires_explicit_turn_binding, true);
+    assert.equal(policy.direct_delivery_before_selection, false);
+    assert.deepEqual(packet.agent_todo_planning_inventory, inventory);
+  }
+});
+
 test("planning packet gates optional lenses without leaking its inventory", () => {
   const primary = candidate("todo_primary001", "Run the only slice.", "P0");
   const result = projectQuotaActionPortfolio(planningPacketRequest(

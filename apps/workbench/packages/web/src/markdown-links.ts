@@ -1,5 +1,5 @@
 import type { Root, Content, PhrasingContent } from 'mdast';
-import { findPathRefs, splitAtRefs } from './path-refs';
+import { findInlineFileRef, findPathRefs, splitAtRefs } from './path-refs';
 
 /**
  * Punctuation that closes a URL in prose but never belongs to one: full-width marks (this
@@ -206,7 +206,7 @@ function walkPaths(node: Content | Root, linkable: (path: string) => boolean): v
       if (replaced) { next.push(...(replaced as Content[])); changed = true; continue; }
     }
     if (child.type === 'inlineCode') {
-      const ref = findPathRefs(child.value)[0];
+      const ref = findPathRefs(child.value)[0] ?? findInlineFileRef(child.value);
       if (ref && ref.start === 0 && ref.end === child.value.length && linkable(ref.path)) {
         next.push({ type: 'link', url: `file://${ref.path}`, children: [child] } as Content);
         changed = true;

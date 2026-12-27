@@ -23,9 +23,9 @@ from loopx.capabilities.native_chat.project_context import (
     validate_project_executor_scope,
     validate_project_native_executor,
 )
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.cli_commands import lark_bridge
 
 
@@ -406,7 +406,7 @@ def test_lark_bridge_connect_cli_passes_and_verifies_executor_model(
 def test_private_conversation_http_api_persists_and_projects_executor_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark import goal_topic_runtime
 
     workspace = tmp_path / "workspace"

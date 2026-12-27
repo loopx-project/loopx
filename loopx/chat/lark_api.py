@@ -28,8 +28,8 @@ from ..extensions.lark.goal_topic_connections import (
 )
 from ..extensions.lark.goal_topic_batch import connect_lark_goal_topics
 from ..extensions.lark.cli_transport import CommandRunner, default_subprocess_runner
-from ..chat_agent import CodexChatAgentError
-from ..chat_manager import (
+from ..hosts.errors import CodexChatAgentError
+from .manager import (
     controller_runtime_root,
     manager_channel,
     manager_connection_executor_endpoint,
@@ -37,7 +37,7 @@ from ..chat_manager import (
     open_manager_session,
     steward_machine_defaults,
 )
-from ..chat_store import (
+from .store import (
     CHAT_SESSION_MODE_ATTACHED,
     RESUMABLE_SESSION_STATES,
     session_live_steering_supported,

@@ -5,23 +5,67 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from ..capabilities.catalog import (
-    build_capability_catalog_packet,
-    build_capability_detail_packet,
-    render_capability_catalog_markdown,
-    render_capability_detail_markdown,
-)
-from ..extensions.capability_admission import (
-    bind_external_capability_to_goal,
-    invoke_external_capability,
-)
-from ..extensions.runtime import (
-    MAX_EXTENSION_REQUEST_BYTES,
-    default_extension_state_file,
-)
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+_LAZY_CAPABILITY_EXPORTS = {
+    "build_capability_catalog_packet": (
+        "loopx.capabilities.catalog",
+        "build_capability_catalog_packet",
+    ),
+    "build_capability_detail_packet": (
+        "loopx.capabilities.catalog",
+        "build_capability_detail_packet",
+    ),
+    "render_capability_catalog_markdown": (
+        "loopx.capabilities.catalog",
+        "render_capability_catalog_markdown",
+    ),
+    "render_capability_detail_markdown": (
+        "loopx.capabilities.catalog",
+        "render_capability_detail_markdown",
+    ),
+    "bind_external_capability_to_goal": (
+        "loopx.extensions.capability_admission",
+        "bind_external_capability_to_goal",
+    ),
+    "invoke_external_capability": (
+        "loopx.extensions.capability_admission",
+        "invoke_external_capability",
+    ),
+    "MAX_EXTENSION_REQUEST_BYTES": (
+        "loopx.extensions.runtime",
+        "MAX_EXTENSION_REQUEST_BYTES",
+    ),
+    "default_extension_state_file": (
+        "loopx.extensions.runtime",
+        "default_extension_state_file",
+    ),
+    "load_registry": ("loopx.history", "load_registry"),
+    "resolve_runtime_root": ("loopx.paths", "resolve_runtime_root"),
+}
+
+
+def _lazy_export(name: str) -> Any:
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    target = _LAZY_CAPABILITY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module_name, attr_name = target
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy_export(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_CAPABILITY_EXPORTS))
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -45,17 +89,18 @@ def _add_extension_manifest_argument(parser: argparse.ArgumentParser) -> None:
 
 
 def _load_json_object(path_text: str, *, label: str) -> dict[str, object]:
+    max_request_bytes = int(_lazy_export("MAX_EXTENSION_REQUEST_BYTES"))
     try:
         if path_text == "-":
             binary_stdin = getattr(sys.stdin, "buffer", None)
             if binary_stdin is not None:
-                raw = binary_stdin.read(MAX_EXTENSION_REQUEST_BYTES + 1)
+                raw = binary_stdin.read(max_request_bytes + 1)
             else:
-                raw = sys.stdin.read(MAX_EXTENSION_REQUEST_BYTES + 1).encode("utf-8")
+                raw = sys.stdin.read(max_request_bytes + 1).encode("utf-8")
         else:
             with Path(path_text).expanduser().open("rb") as input_file:
-                raw = input_file.read(MAX_EXTENSION_REQUEST_BYTES + 1)
-        if len(raw) > MAX_EXTENSION_REQUEST_BYTES:
+                raw = input_file.read(max_request_bytes + 1)
+        if len(raw) > max_request_bytes:
             raise ValueError(f"{label} exceeds the 1000000-byte limit")
         payload = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -121,6 +166,10 @@ def register_capability_commands(
         help="List implemented product capability paths.",
     )
     add_subcommand_format(list_parser)
+    list_parser.add_argument(
+        "--outcomes", type=int, nargs="?", const=1, metavar="PAGE",
+        help="Browse public capabilities by user value, eight per page starting at 1. Read-only.",
+    )
     _add_extension_manifest_argument(list_parser)
     show_parser = capability_sub.add_parser(
         "show",
@@ -138,6 +187,10 @@ def register_capability_commands(
     )
     add_subcommand_format(inspect_parser)
     inspect_parser.add_argument("--goal-id", required=True)
+    inspect_parser.add_argument(
+        "--setting", nargs="?", const="", metavar="ID",
+        help="List setting IDs and sources or read one exact setting. Omit --agent-id and --phase.",
+    )
     inspect_parser.add_argument(
         "--agent-id", help="Registered coordinator; requires --phase."
     )
@@ -204,12 +257,15 @@ def handle_capability_command(
     args: argparse.Namespace,
     *,
     registry_path: Path,
+    registry_was_configured: bool,
     runtime_root_arg: str | None,
     output_format: FormatSelector,
     print_payload: PrintPayload,
 ) -> int | None:
     if args.command != "capability":
         return None
+    default_extension_state_file = _lazy_export("default_extension_state_file")
+    resolve_runtime_root = _lazy_export("resolve_runtime_root")
     if args.capability_command == "inspect":
         # Keep this explicit cold-path read out of ordinary CLI/Turn imports.
         from ..capabilities.goal_inspection import (
@@ -223,11 +279,20 @@ def handle_capability_command(
         uses_durable_goal = args.capability_command == "bind" or bool(
             getattr(args, "goal_id", None)
         )
+        scoped_catalog = registry_was_configured and args.capability_command in {"list", "show"}
+        load_registry = None
+        if (
+            args.capability_command == "inspect"
+            or ((uses_durable_goal or scoped_catalog) and registry_path.is_file())
+        ):
+            load_registry = _lazy_export("load_registry")
+
         if (
             explicit_state_file is None
-            and uses_durable_goal
+            and (uses_durable_goal or scoped_catalog)
             and registry_path.is_file()
         ):
+            assert load_registry is not None
             capability_runtime_root = str(
                 resolve_runtime_root(
                     load_registry(registry_path),
@@ -239,8 +304,10 @@ def handle_capability_command(
             explicit_state_file or default_extension_state_file(capability_runtime_root)
         ).expanduser()
         if args.capability_command == "inspect":
+            assert load_registry is not None
             payload = inspect_goal_capabilities(
                 registry_path=registry_path,
+                setting=args.setting,
                 runtime_root=resolve_runtime_root(
                     load_registry(registry_path),
                     runtime_root_arg,
@@ -253,12 +320,17 @@ def handle_capability_command(
             )
             renderer = render_goal_capabilities
         elif args.capability_command == "list":
+            build_capability_catalog_packet = _lazy_export("build_capability_catalog_packet")
+            render_capability_catalog_markdown = _lazy_export("render_capability_catalog_markdown")
             payload = build_capability_catalog_packet(
                 manifest_paths,
                 extension_state_file=state_file,
+                outcomes_page=args.outcomes,
             )
             renderer = render_capability_catalog_markdown
         elif args.capability_command == "show":
+            build_capability_detail_packet = _lazy_export("build_capability_detail_packet")
+            render_capability_detail_markdown = _lazy_export("render_capability_detail_markdown")
             payload = build_capability_detail_packet(
                 args.capability_id,
                 manifest_paths,
@@ -266,6 +338,8 @@ def handle_capability_command(
             )
             renderer = render_capability_detail_markdown
         elif args.capability_command == "bind":
+            bind_external_capability_to_goal = _lazy_export("bind_external_capability_to_goal")
+
             payload = bind_external_capability_to_goal(
                 registry_path=registry_path,
                 state_file=state_file,
@@ -276,6 +350,8 @@ def handle_capability_command(
             )
             renderer = _render_external_binding
         elif args.capability_command == "invoke":
+            invoke_external_capability = _lazy_export("invoke_external_capability")
+
             if args.goal_binding_json == "-" and args.input_json == "-":
                 raise ValueError(
                     "Goal binding and provider input cannot both read from stdin"

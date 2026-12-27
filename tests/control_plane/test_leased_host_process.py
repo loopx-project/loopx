@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 
 import pytest
 from canonical_authority_fixture import (
@@ -25,6 +25,7 @@ from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_s
 from loopx.control_plane.turn_driver.host_process_transport import (
     HOST_PROCESS_RECORD_ENV, execution_host_drain, host_process_supervisor_record, run_host_process,
 )
+from loopx.control_plane.work_items.task_lease import acquire_task_lease
 from tests.control_plane.host_process_fixture import COUNTER_PROCESS_SOURCE
 
 
@@ -45,15 +46,8 @@ def _build_canonical_execution(tmp_path, *, provider: str = "sqlite", ttl_second
         "id": "host-goal", "repo": str(tmp_path), "state_file": "state.md",
         "coordination": {"registered_agents": ["worker"]},
     }]}))
-    now = datetime.now(UTC).replace(microsecond=0)
-    def iso(value):
-        return value.isoformat().replace("+00:00", "Z")
-    lease = {"schema_version": "task_lease_v0", "goal_id": "host-goal", "todo_id": "todo_host",
-        "owner": "worker", "idempotency_key": "original-execution", "version": 1, "lease_epoch": 1,
-        "status": "active", "write_scopes": [], "acquire_ttl_seconds": ttl_seconds,
-        "acquired_at": iso(now), "updated_at": iso(now), "expires_at": iso(now + timedelta(seconds=ttl_seconds))}
     projection = build_todo_runtime_shadow_projection(goal_id="host-goal", handoff_mode="hard_lease",
-        leases=[lease], todos=[{"schema_version": "todo_item_v0", "todo_id": "todo_host", "role": "agent",
+        todos=[{"schema_version": "todo_item_v0", "todo_id": "todo_host", "role": "agent",
             "status": "open", "done": False, "archive_state": "active", "text": "Execute synthetic work",
             "claimed_by": "worker", "task_class": "advancement_task", "index": 1, "source_section": "Agent Todo"}])
     for todo in projection["todos"]:
@@ -64,6 +58,14 @@ def _build_canonical_execution(tmp_path, *, provider: str = "sqlite", ttl_second
         "contract_fields": list(TODO_DOMAIN_RECORD_FIELDS), "todo_count": 1,
         "records_sha256": hashlib.sha256(canonical_bytes(projection["todos"])).hexdigest()}
     initialize_canonical_authority(runtime, "host-goal", projection, state_path=state, provider=provider)
+    # Start the real lease after provider initialization. Cold setup must
+    # not spend the deadline intended for the Host and its proof commands.
+    acquired = acquire_task_lease(registry_path=registry, runtime_root=runtime, goal_id="host-goal",
+        todo_id="todo_host", owner="worker", idempotency_key="original-execution",
+        expected_version=0, ttl_seconds=ttl_seconds)
+    lease = acquired["lease"]
+    assert acquired["acquired"] and lease["version"] == lease["lease_epoch"] == 1
+    assert lease["acquire_ttl_seconds"] == ttl_seconds
     cli = [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json"]
     selected = ["--goal-id", "host-goal", "--todo-id", "todo_host"]
     context = {"lease": lease, "ttl_seconds": ttl_seconds,
@@ -77,7 +79,7 @@ def _build_canonical_execution(tmp_path, *, provider: str = "sqlite", ttl_second
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX owned process-group qualification")
 def test_long_ttl_checks_authority_without_rewriting_lease(tmp_path):
-    # Overlap the real 30-second proof intervals. Identical lease IDs in
+    # Overlap the periodic proof checks. Identical lease IDs in
     # separate stores must remain independent when only one is revoked.
     healthy, revoked = tmp_path / "healthy", tmp_path / "revoked"
     barrier = threading.Barrier(2)
@@ -114,9 +116,14 @@ os.execv(sys.argv[3], sys.argv[3:])
             released.append(command("task-lease", "release", *selected, "--owner", "worker",
                 "--idempotency-key", "original-execution", "--expected-version", str(version)))
 
+    # Only revocation may stop the revoked Host. A fixed sleep could let it
+    # exit during a slow release and exercise final proof instead of renewal.
+    host = "print('ready', flush=True)\n" + (
+        "import signal; signal.pause()" if revoke else
+        "import time; time.sleep(1.5); print('finished')"
+    )
     started = time.monotonic()
-    observed = run_host_process([sys.executable, "-c",
-        "import time;print('ready',flush=True);time.sleep(1.5);print('finished')"],
+    observed = run_host_process([sys.executable, "-c", host],
         project=tmp_path, input_text="", timeout_seconds=15, delegated_lease=context, on_stdout=ready)
     phases = trace.read_text().splitlines()
     current = command("task-lease", "inspect", *selected)["lease"]

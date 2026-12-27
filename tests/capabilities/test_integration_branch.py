@@ -678,6 +678,26 @@ def test_cli_configure_and_status_json(tmp_path: Path, capsys) -> None:
     assert refreshed["remote_refresh"] == {"requested": True, "remotes": []}
 
 
+@pytest.mark.parametrize(("ref", "field"), [("main", "base_ref"), ("fix-b", "source_refs[1]")])
+def test_sync_identifies_unresolved_input_and_preserves_last_sync(
+    tmp_path: Path, ref: str, field: str,
+) -> None:
+    repo = _repository(tmp_path)
+    _configure(repo)
+    synced = sync_integration_branch(repo_path=repo, execute=True)
+    plan = Path(synced["status_packet"]["plan_file"])
+    previous = plan.read_bytes()
+    _git(repo, "branch", "-m", ref, "moved")
+
+    with pytest.raises(IntegrationBranchError) as error:
+        sync_integration_branch(repo_path=repo, execute=True)
+    assert field in str(error.value)
+    assert plan.read_bytes() == previous
+    assert _git(repo, "rev-parse", "codex/local-integration") == synced["candidate_sha"]
+    _git(repo, "branch", "-m", "moved", ref)
+    assert integration_branch_status(repo_path=repo)["status"] == "in_sync"
+
+
 def test_cli_rejects_plan_file_outside_loopx_state_root(
     tmp_path: Path,
     capsys,

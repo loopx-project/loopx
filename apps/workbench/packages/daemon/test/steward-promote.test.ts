@@ -659,6 +659,7 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
       { title: '管家默认任务名', objective: '验证空白标题仍可自动取名', cwd: workdir, doneWhen: ['自动取名建议被调用'] },
       { title: '显式同名任务', objective: '验证用户显式输入同名标题时不自动取名', cwd: workdir, doneWhen: ['不调用自动取名'] },
       { title: '关闭授权任务', objective: '验证关闭 Goal 取名授权后不调用模型', cwd: workdir, doneWhen: ['不调用自动取名'] },
+      { title: '关闭授权显式同名任务', objective: '验证关闭授权且显式填写同名标题后不调用模型', cwd: workdir, doneWhen: ['不调用自动取名'] },
     ] });
     for (const task of titleTasks.tasks) await waitFor(() => ledger.dispatch.getTask(task.id)?.status === 'idle');
 
@@ -688,8 +689,9 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
 
     goalTitlesAllowed = false;
     await promoteWithTitle(titleTasks.tasks[2]!.id, '   ');
+    await promoteWithTitle(titleTasks.tasks[3]!.id, '关闭授权显式同名任务');
     await new Promise(resolve => setTimeout(resolve, 120));
-    assert.equal(suggestionCalls, 1, 'disabled Goal-title consent makes no suggestion call');
+    assert.equal(suggestionCalls, 1, 'disabled Goal-title consent makes no suggestion call for blank or explicit titles');
   } finally {
     await manager.shutdown();
     await new Promise<void>((r) => sockServer.close(() => r()));

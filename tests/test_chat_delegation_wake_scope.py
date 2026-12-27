@@ -6,8 +6,8 @@ from threading import Event
 import pytest
 from test_local_delegation import service as service, brief, _read
 from loopx.collaboration_mcp import Delegations
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 
 
 def chat_team(service, monkeypatch):

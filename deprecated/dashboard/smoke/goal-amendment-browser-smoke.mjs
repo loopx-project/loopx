@@ -24,7 +24,7 @@ const backend = testPythonCommand(String.raw`
 import contextlib, io, json, signal, sys, tempfile
 from pathlib import Path
 from loopx.cli import main
-from loopx.chat_server import serve_chat
+from loopx.chat.server import serve_chat
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 root = Path(sys.argv[1]); tempfile.tempdir = str(root)
 registry = root / 'project/.loopx/registry.json'; runtime = root / 'runtime'

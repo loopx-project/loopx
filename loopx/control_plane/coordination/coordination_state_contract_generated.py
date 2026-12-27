@@ -41,6 +41,7 @@ COORDINATION_STATE_CONTRACT: Final = _freeze({'schema_version': 'loopx_coordinat
                                  'required_decision_scopes',
                                  'decision_outcome',
                                  'decision_scope_outcomes',
+                                 'supervise_recommendation',
                                  'claimed_by',
                                  'created_by',
                                  'last_actor_agent_id',

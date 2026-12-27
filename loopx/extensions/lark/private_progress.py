@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
 
-from ...chat_store import TERMINAL_TURN_STATES, _atomic_write_json
+from ...chat.store import TERMINAL_TURN_STATES, _atomic_write_json
 from ...file_lock import exclusive_file_lock
 from .inbox_reply import update_lark_inbox_reply, verify_lark_inbox_reply
 from .outbound import present_lark_conversation_text as _presentation_text
@@ -224,7 +224,8 @@ class PrivateProgressMixin:
     def _edit_progress(self: LarkPrivateConversations, path: Path, record: dict[str, Any], text: str, *, inbox: Callable[[], Path], finalizing: bool = False) -> bool:
         from .private_delivery_discovery import private_answer_images
 
-        text = _presentation_text(private_answer_images(text)[0] if record["event"].get("chat_type") == "p2p" else text)
+        text = (private_answer_images(text, view="progress")[0]
+                if record["event"].get("chat_type") == "p2p" else _presentation_text(text))
         _, progress, stream = self._progress_proof(record)
         if not progress.get("verified"):
             return self._deliver(path, record, "progress", text, inbox=inbox)

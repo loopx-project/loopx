@@ -8,7 +8,6 @@ import stat
 import sys
 import tempfile
 import warnings
-from contextlib import suppress
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,8 +18,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import pytest  # noqa: E402
+from _pytest.junitxml import xml_key  # noqa: E402
+from _pytest.subtests import SubtestReport  # noqa: E402
 from managed_effect_runtime_fixture import (  # noqa: E402
     capture_disposable_effect_runtimes,
+    inherit_implicit_tokenizer_cache,
     stop_disposable_effect_runtimes,
 )
 
@@ -50,6 +52,69 @@ _TEMP_RETENTION = pytest.StashKey[str]()
 _CLEANUP_FAILURES = pytest.StashKey[list[str]]()
 _TEMP_RETENTION_INI = "tmp_path_retention_policy"
 _MIB = 1024 * 1024
+# Effect runtime entrypoints are imported by name across lazily-loaded `loopx.*`
+# modules. When a test monkeypatches `effect_runtime.<name>` and triggers a first
+# lazy import of another module, that module binds the temporary stub in its own
+# globals and retains it after `monkeypatch.undo()` restores `effect_runtime`.
+_EFFECT_RUNTIME_REBOUND_EXPORTS = (
+    "effect_runtime_request",
+    "effect_runtime_result",
+    "effect_runtime_projection_result",
+)
+
+
+def _snapshot_effect_runtime_exports() -> dict[str, object]:
+    effect_runtime = sys.modules.get("loopx.control_plane.effect_runtime")
+    if effect_runtime is None:
+        return {}
+    return {
+        name: value
+        for name in _EFFECT_RUNTIME_REBOUND_EXPORTS
+        if (value := getattr(effect_runtime, name, None)) is not None
+    }
+
+
+def _restore_leaked_effect_runtime_bindings(before_teardown: dict[str, object]) -> None:
+    """Repair lazy `from ...effect_runtime import ...` globals bound to a test stub."""
+    effect_runtime = sys.modules.get("loopx.control_plane.effect_runtime")
+    if effect_runtime is None:
+        return
+    restored = _snapshot_effect_runtime_exports()
+    if not restored:
+        return
+    stale_by_id = {
+        id(before_teardown[name]): (before_teardown[name], restored[name])
+        for name in _EFFECT_RUNTIME_REBOUND_EXPORTS
+        if name in before_teardown
+        and name in restored
+        and before_teardown[name] is not restored[name]
+    }
+    canonical_exports = {
+        name: fn
+        for name, fn in restored.items()
+        if getattr(fn, "__module__", "") == "loopx.control_plane.effect_runtime"
+    }
+    for mod_name, module in list(sys.modules.items()):
+        if module is None or module is effect_runtime:
+            continue
+        if not (mod_name == "loopx" or mod_name.startswith("loopx.")):
+            continue
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        if stale_by_id:
+            for attr, current in list(namespace.items()):
+                pair = stale_by_id.get(id(current))
+                if pair is not None and current is pair[0]:
+                    setattr(module, attr, pair[1])
+        for name, canonical_fn in canonical_exports.items():
+            current = namespace.get(name)
+            if (
+                current is not None
+                and current is not canonical_fn
+                and not str(getattr(current, "__module__", "") or "").startswith("loopx.")
+            ):
+                setattr(module, name, canonical_fn)
 
 
 def pytest_configure(config):
@@ -193,6 +258,7 @@ def pytest_runtest_setup(item):
 def pytest_runtest_teardown(item):
     temporary = item.funcargs.get("tmp_path")
     captured = capture_disposable_effect_runtimes(temporary) if isinstance(temporary, Path) else []
+    before_teardown = _snapshot_effect_runtime_exports()
     try:
         return (yield)
     finally:
@@ -201,6 +267,7 @@ def pytest_runtest_teardown(item):
         # processes alive for the runtime's normal five-minute reuse window.
         if isinstance(temporary, Path):
             stop_disposable_effect_runtimes(temporary, captured)
+        _restore_leaked_effect_runtime_bindings(before_teardown)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -210,12 +277,7 @@ def _isolated_worker_effect_runtime(tmp_path_factory, request):
     # must not retire another worker's real runtime.
     temporary = tmp_path_factory.mktemp("effect-runtime")
     request.config.stash[_WORKER_TEMP] = temporary
-    if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
-        # Preserve tiktoken's implicit, best-effort cache writes across temp roots.
-        caller_cache = Path(tempfile.gettempdir()) / "data-gym-cache"
-        with suppress(OSError):
-            if caller_cache.is_dir():
-                (temporary / caller_cache.name).symlink_to(caller_cache, target_is_directory=True)
+    inherit_implicit_tokenizer_cache(temporary)
     with pytest.MonkeyPatch.context() as patch:
         for variable in ("TMPDIR", "TEMP", "TMP"):
             patch.setenv(variable, str(temporary))
@@ -266,7 +328,42 @@ def _isolated_default_runtime_routes(case_mktemp, monkeypatch):
     yield
 
 
+class _JUnitParentCases:
+    """Pytest 9 counts each successful subtest but emits only its parent's case."""
+
+    def __init__(self, xml):
+        self.xml = xml
+        self.pending = set()
+        self.nested_passes = self.parent_passes = 0
+
+    def pytest_runtest_logreport(self, report):
+        if report.when != "call" or not report.passed:
+            return
+        if isinstance(report, SubtestReport):
+            self.nested_passes += 1
+            self.pending.add(report.nodeid)
+        else:
+            self.parent_passes += 1
+            self.pending.discard(report.nodeid)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, exitstatus):
+        # Only adjust the writer before serialization. Never edit an existing
+        # report, failed session, missing parent or unrelated count mismatch.
+        if exitstatus != pytest.ExitCode.OK or not self.nested_passes or self.pending:
+            return
+        stats = self.xml.stats
+        if stats["error"] or stats["failure"]:
+            return
+        if (stats["passed"] == self.parent_passes + self.nested_passes
+                and self.parent_passes + stats["skipped"] == len(self.xml.node_reporters_ordered)):
+            stats["passed"] = self.parent_passes
+
+
 def pytest_sessionstart(session) -> None:
+    xml = session.config.stash.get(xml_key, None)
+    if xml is not None:
+        session.config.pluginmanager.register(_JUnitParentCases(xml))
     # Only routes absent at start are guarded; existing developer state may be
     # changed by other local processes during the run.
     session.config._loopx_absent_routes = [

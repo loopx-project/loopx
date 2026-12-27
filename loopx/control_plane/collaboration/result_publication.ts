@@ -5,6 +5,7 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { requireJsonObject, requireStringLiteral } from "../runtime_decode.ts";
 import { isCanonicalTodoId } from "../todos/identity.ts";
 import { CONVERSATION_ENTRY_SCHEMA, receiverDecision, sameRequest, workspaceRef } from "./semantic_request.ts";
+import {bindCheckedOutput, storedCheckedOutput} from "./checked_output.ts";
 import {requestRevisionReceiptContext} from "./request_control.ts";
 
 // Local storage keys, not task status or authority. Updates keep the existing
@@ -132,7 +133,9 @@ export function collaborationResultObservations(request: JsonObject, observation
         && value.provider_delivery_id !== returnMessageId(String(request.request_id), record.key)) {
       throw new EffectRuntimeRequestError("result provider delivery identity conflict");
     }
-    return { key: record.key, value, textSha256: record.text_sha256,
+    const checkedOutput = value.checked_output === undefined ? undefined
+      : storedCheckedOutput(request, record.key, value, record.text_sha256);
+    return { key: record.key, value, textSha256: record.text_sha256, checkedOutput,
       attachments: resultAttachments(value.attachments), remainingWork };
   });
   if (new Set(results.map((r) => r.key)).size !== results.length) {
@@ -345,7 +348,13 @@ export function planCollaborationResult(params: JsonObject): JsonObject {
   if (!old || old.value.provider_delivery_id !== undefined) value.provider_delivery_id = returnMessageId(String(request.request_id), key);
   if (phase === "decision" && key !== phase) value.result_key = key;
   if (isUpdate) Object.assign(value, { result_key: key, update_id: updateId, previous_result_key: old?.value.previous_result_key ?? previous });
-  if (old && (old.textSha256 !== createHash("sha256").update(String(value.text)).digest("hex") || old.value.phase !== phase
+  const textDigest = old || params.checked_output != null
+    ? createHash("sha256").update(String(value.text)).digest("hex") : "";
+  if (params.checked_output != null || old?.checkedOutput) {
+    value.checked_output = bindCheckedOutput(request, key, value, textDigest,
+      params.checked_output, params.output_basis, old);
+  }
+  if (old && (old.textSha256 !== textDigest || old.value.phase !== phase
       || (old.value.request_revision ?? 1) !== revision
       || JSON.stringify(old.attachments) !== JSON.stringify(attachments)
       || JSON.stringify(old.remainingWork) !== JSON.stringify(remainingWork))) {

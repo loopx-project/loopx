@@ -277,3 +277,47 @@ def test_write_turn_journal_checkpoint_shares_single_effect_runtime_request_scop
     assert len(revisions) == 3
     assert revisions[0] is not None and len(set(revisions)) == 1
     assert effect_runtime._REQUEST_RUNTIME_REVISION.get() is None
+
+
+@pytest.mark.parametrize("outcome", ["committed", "absent", "older", "different_number", "unreachable"])
+def test_lost_checkpoint_reply_confirms_only_exact_durable_snapshot(tmp_path, monkeypatch, outcome):
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.turn_driver import turn_journal_runtime as bridge
+
+    path = tmp_path / "turn.json"
+    journal = _journal(None, TURN_A)
+    journal["plan"]["measurement"] = 1.0
+    initial = copy.deepcopy(journal)
+    if outcome == "different_number":
+        initial["plan"]["measurement"] = 1
+        initial["host_attempt_count"] = 1
+    if outcome != "absent":
+        write_turn_journal_checkpoint(path, initial)
+    journal["host_attempt_count"] = 1
+    calls = []
+    dispatch = bridge.effect_runtime_result
+    lost = EffectRuntimeResponseAmbiguous("turn_journal.write", timeout=10)
+
+    def drop_reply(method, params, **kwargs):
+        calls.append(method)
+        if method == "turn_journal.write":
+            if outcome in {"committed", "unreachable"}:
+                dispatch(method, params, **kwargs)
+            raise lost
+        if outcome == "unreachable":
+            raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+        return dispatch(method, params, **kwargs)
+
+    monkeypatch.setattr(bridge, "effect_runtime_result", drop_reply)
+    if outcome == "committed":
+        write_turn_journal_checkpoint(path, journal)
+    else:
+        with pytest.raises(EffectRuntimeResponseAmbiguous) as exc:
+            write_turn_journal_checkpoint(path, journal)
+        assert exc.value is lost
+    assert calls == ["turn_journal.write", "turn_journal.confirm"]
+    if outcome == "absent":
+        assert not path.exists()
+    else:
+        expected = journal if outcome in {"committed", "unreachable"} else initial
+        assert json.dumps(json.loads(path.read_text()), sort_keys=True) == json.dumps(expected, sort_keys=True)

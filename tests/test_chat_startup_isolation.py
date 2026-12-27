@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
 
-import loopx.chat_server as chat
+import loopx.chat.server as chat
 from loopx.extensions.lark.cli_resolution import LarkCliResolution
 from loopx.extensions.lark.goal_topic_runtime import LarkGoalTopicRuntimeService
 
@@ -150,8 +150,8 @@ def test_initial_discovery_failure_retries_without_an_app_restart(
 def test_close_does_not_wait_for_real_queue_file_read(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path)
     session = store.create_session(
@@ -234,8 +234,8 @@ def test_close_does_not_wait_for_real_queue_file_read(
 def test_queue_worker_admission_is_io_free_and_close_fences_late_session_read(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path)
     session = store.create_session(

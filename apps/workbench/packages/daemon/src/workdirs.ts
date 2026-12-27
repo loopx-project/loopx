@@ -37,6 +37,12 @@ export function tooWide(dir: string): boolean {
  */
 export class Workdirs {
   private extra: string[] = [];
+  private generation = Symbol();
+
+  /** An admission-local root set must never seed a shared idle snapshot. */
+  get rootsRevision(): symbol | undefined {
+    return this.admission.getStore() ? undefined : this.generation;
+  }
   private readonly admission = new AsyncLocalStorage<{ roots: string[] }>();
   /** The effective personal directory is allowed without becoming a listed project root. */
   personalDirectory: (() => string) | null = null;
@@ -50,6 +56,7 @@ export class Workdirs {
     readonly scratchRoot: string | null = null,
     private readonly loadCurrentRoots?: () => Promise<string[]>,
   ) {
+    this.base = [...base];
     if (file && existsSync(file)) {
       try {
         const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
@@ -118,6 +125,8 @@ export class Workdirs {
     if (this.base.includes(dir)) throw new Error('this directory comes from the hub settings and cannot be removed here');
     if (!this.extra.includes(dir)) throw new Error('not an added directory');
     this.extra = this.extra.filter((p) => p !== dir);
+    // Removal takes effect in memory even if persisting the reduced scope fails.
+    this.generation = Symbol();
     this.save();
   }
 
@@ -133,6 +142,7 @@ export class Workdirs {
     this.extra = next;
     try {
       this.save();
+      this.generation = Symbol();
     } catch (err) {
       this.extra = previous;
       throw err;

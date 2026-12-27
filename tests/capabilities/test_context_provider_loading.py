@@ -197,7 +197,22 @@ def test_turn_recall_catalog_discovery_does_not_load_execution() -> None:
     """)
 
 
-@pytest.mark.parametrize("package", ["context_providers", "anti_entropy", "agent_turn_recall"])
+def test_material_catalog_discovery_does_not_load_execution() -> None:
+    _run("""
+        import sys
+        from loopx.capabilities.catalog import build_capability_registry
+        material = build_capability_registry().get('material-lifecycle')
+        assert material['default_enabled'] is False
+        assert material['provider_state']['ready'] is True
+        from loopx.capabilities import material_lifecycle
+        assert set(material_lifecycle.__all__) <= set(dir(material_lifecycle))
+        for module in ('apply', 'explore_execution', 'settlement', 'cli'):
+            assert 'loopx.capabilities.material_lifecycle.' + module not in sys.modules, module
+        assert material_lifecycle.apply.apply_material_migration is material_lifecycle.apply_material_migration
+    """)
+
+
+@pytest.mark.parametrize("package", ["context_providers", "anti_entropy", "agent_turn_recall", "material_lifecycle"])
 @pytest.mark.parametrize("mode", ["attribute", "from", "star"])
 def test_explicit_exports_remain_original_owner_objects(
     package: str, mode: str
@@ -223,6 +238,9 @@ def test_explicit_exports_remain_original_owner_objects(
         elif {package!r} == 'anti_entropy':
             owner = importlib.import_module(name + '.agent_tool')
             assert namespace['anti_entropy_inspect'] is owner.anti_entropy_inspect
+        elif {package!r} == 'material_lifecycle':
+            owner = importlib.import_module(name + '.apply')
+            assert namespace['apply_material_migration'] is owner.apply_material_migration
         else:
             owner = importlib.import_module(name + '.runtime')
             assert namespace['run_configured_agent_turn_recall'] is owner.run_configured_agent_turn_recall

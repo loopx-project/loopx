@@ -21,7 +21,7 @@ def prepare(components, tmp_path, monkeypatch, *, goal_id=GOAL_ID):
         "proposals": [{"kind": "todo", "goal_id": goal_id, "text": "Add reader comments later",
                        "priority": "P2", "rationale": "Record the request without starting implementation."}],
         "protected_action": None, "gate": None}
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_args, **_kwargs: response)
+    monkeypatch.setattr("loopx.chat.runtime.CodexAppServerAdapter.start_turn", lambda *_args, **_kwargs: response)
     transport.admit("steward-app", provider.event("steward-app", "record", "Record reader comments for later."))
     original = transport.core.pending()[0]
     assert finish(runtime, original)["status"] == "completed"
@@ -39,7 +39,7 @@ def test_original_owner_can_confirm_todo_once_without_creating_a_goal_or_executi
     assert "Add reader comments later" not in _todos(project)
     assert any(profile == "steward-app" and f"/confirm {preview['proposal_id']}" in text
                for profile, text in provider.writes)
-    from loopx.chat_actions import ProtectedActionGate
+    from loopx.chat.actions import ProtectedActionGate
     with pytest.raises(ProtectedActionGate):
         transport.core.actions.apply(preview["proposal_id"])
     sessions_before = len(store.list_sessions())

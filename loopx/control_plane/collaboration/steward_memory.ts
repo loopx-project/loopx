@@ -266,3 +266,71 @@ export function planStewardMemoryTurn(input: Record<string, unknown>): Record<st
     memory_root_uri: memoryRootUri,
   };
 }
+
+function rejectFollowup(reason: string): Record<string, unknown> {
+  return {
+    schema_version: "steward_memory_followup_plan_v0",
+    eligible: false,
+    reason,
+  };
+}
+
+export function planStewardFollowupOwnerPreferences(input: Record<string, unknown>): Record<string, unknown> {
+  const setting = normalizeStewardMemorySettings(input.setting);
+  if (!setting.enabled) {
+    return rejectFollowup("disabled");
+  }
+  const actor = input.actor;
+  if (!actor || typeof actor !== "object" || Array.isArray(actor)) {
+    return rejectFollowup("actor_unavailable");
+  }
+  const actorRow = actor as Record<string, unknown>;
+  if (actorRow.schema_version !== "loopx_steward_managed_actor_v0") {
+    return rejectFollowup("non_steward_managed_actor");
+  }
+  const goalId = typeof actorRow.goal_id === "string" ? actorRow.goal_id.trim() : "";
+  if (!goalId.startsWith("steward-agent-")) {
+    return rejectFollowup("invalid_steward_goal");
+  }
+  const actorBindingId = goalId.slice("steward-agent-".length);
+  if (!actorBindingId) {
+    return rejectFollowup("invalid_steward_goal");
+  }
+  const session = input.session;
+  if (!session || typeof session !== "object" || Array.isArray(session)) {
+    return rejectFollowup("session_unavailable");
+  }
+  const sessionRow = session as Record<string, unknown>;
+  if (sessionRow.project_context != null || sessionRow.steward_context == null) {
+    return rejectFollowup("non_steward_session");
+  }
+  if (sessionRow.answer_review === true) {
+    return rejectFollowup("answer_review_turn");
+  }
+  let stewardContext: Record<string, unknown>;
+  try {
+    stewardContext = normalizeStewardContext(sessionRow.steward_context);
+  } catch {
+    return rejectFollowup("invalid_steward_context");
+  }
+  const bindingId = String(stewardContext.binding_id);
+  if (bindingId !== actorBindingId) {
+    return rejectFollowup("binding_mismatch");
+  }
+  const operatorRef = String(stewardContext.operator_ref ?? "").trim();
+  if (!operatorRef) {
+    return rejectFollowup("operator_ref_missing");
+  }
+  const actorPeerId = `steward-${bindingId}`;
+  const memoryRootUri = `viking://user/${setting.user_space}/peers/${actorPeerId}/memories`;
+  return {
+    schema_version: "steward_memory_followup_plan_v0",
+    eligible: true,
+    reason: "eligible",
+    actor_peer_id: actorPeerId,
+    binding_id: bindingId,
+    user_space: setting.user_space,
+    recall_timeout_seconds: setting.recall_timeout_seconds,
+    owner_preferences_uri: `${memoryRootUri}/preferences/owner`,
+  };
+}

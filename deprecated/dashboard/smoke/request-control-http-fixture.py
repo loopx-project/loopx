@@ -5,8 +5,8 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from loopx.chat_server import serve_chat
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.server import serve_chat
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.manager_context import deliver
 from loopx.capabilities.todo_replan_cadence.machine_defaults import resolve_todo_replan_cadence_goal
 from loopx.control_plane.goals.goal_amendment_runtime import execute_goal_amendment

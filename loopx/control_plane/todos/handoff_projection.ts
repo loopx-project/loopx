@@ -2,6 +2,7 @@
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
+import {CONTINUATION_NOTE_MARKER, parseContinuationNote} from "../coordination/continuation_note.ts";
 import {compactPythonWhitespace, stripPythonWhitespace} from "../coordination/todo_agents.ts";
 
 // This is the historical display credential exclusion, not a state classifier.
@@ -38,7 +39,14 @@ function first(source: JsonObject, keys: readonly string[], limit: number): stri
   for (const key of keys) {
     const value = Object.hasOwn(fields, key) ? fields[key] : texts[key] ?? "";
     const text = compact(value, limit);
-    if (text) return text;
+    if (!text) continue;
+    // A summary lacks the canonical Todo facts. Route even stale notes to the
+    // read-only inspection instead of truncating their JSON or trusting it.
+    if (key === "note" && parseContinuationNote(value)?.kind === CONTINUATION_NOTE_MARKER) {
+      return "loopx handoff inspect (--goal-id --todo-id --agent-id --session-id). " +
+        "If note_state=current, see digest.approaches_tried, digest.source_refs.";
+    }
+    return text;
   }
   return null;
 }

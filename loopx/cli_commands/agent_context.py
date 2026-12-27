@@ -1,15 +1,42 @@
 """Read-only lifecycle context for hosts whose native tools bypass LoopX Turn."""
 
 import argparse
+from importlib import import_module
 import json
+from typing import Any
 
-from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ..control_plane.agent_context import project_goal_agent_context
-from ..control_plane.goals.first_party_host_admission import (
-    capture_first_party_host_goal_ref,
-)
-from ..control_plane.goals.source_session_registry_state import exact_goal_ref
-from ..orchestration import compact_orchestration_policy
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "load_goal_from_registry": ("..agent_registry", "load_goal_from_registry"),
+    "registered_agent_ids_for_goal": ("..agent_registry", "registered_agent_ids_for_goal"),
+    "project_goal_agent_context": (
+        "..control_plane.agent_context",
+        "project_goal_agent_context",
+    ),
+    "EffectRuntimeRejected": ("..control_plane.effect_runtime", "EffectRuntimeRejected"),
+    "capture_first_party_host_goal_ref": (
+        "..control_plane.goals.first_party_host_admission",
+        "capture_first_party_host_goal_ref",
+    ),
+    "exact_goal_ref": (
+        "..control_plane.goals.source_session_registry_state",
+        "exact_goal_ref",
+    ),
+    "compact_orchestration_policy": ("..orchestration", "compact_orchestration_policy"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 def register_agent_context(subparsers, add_format):
@@ -19,6 +46,11 @@ def register_agent_context(subparsers, add_format):
     add_format(parser)
     parser.add_argument("--goal-id", required=True)
     parser.add_argument("--agent-id", required=True)
+    parser.add_argument(
+        "--todo-id",
+        help="Carry the selected Todo into before_plan advice and trial feedback. "
+             "Caller-supplied scope only. Does not verify ownership or claim work.",
+    )
     parser.add_argument(
         "--phase",
         required=True,
@@ -55,9 +87,9 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
     ).strip()
     try:
         goal_ref = (
-            exact_goal_ref(args.goal_id, goal_instance_id)
+            _lazy("exact_goal_ref")(args.goal_id, goal_instance_id)
             if goal_instance_id
-            else capture_first_party_host_goal_ref(
+            else _lazy("capture_first_party_host_goal_ref")(
                 registry_path=registry_path,
                 goal_id=args.goal_id,
             )
@@ -69,8 +101,8 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
             render_agent_context,
         )
         return 1
-    goal = load_goal_from_registry(registry_path, args.goal_id)
-    if goal is None or args.agent_id not in registered_agent_ids_for_goal(goal):
+    goal = _lazy("load_goal_from_registry")(registry_path, args.goal_id)
+    if goal is None or args.agent_id not in _lazy("registered_agent_ids_for_goal")(goal):
         print_payload(
             {"ok": False, "error": "coordinator is not registered for this Goal"},
             output_format(args),
@@ -122,6 +154,12 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
             output_format(args), render_agent_context,
         )
         return 1
+    if args.todo_id is not None and args.phase != "before_plan":
+        print_payload(
+            {"ok": False, "error": "--todo-id requires --phase before_plan"},
+            output_format(args), render_agent_context,
+        )
+        return 1
     observations = {}
     if args.capability_gap_ref or args.capability_candidate_json or args.capability_planning_trigger:
         if args.phase != "before_plan":
@@ -147,7 +185,7 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
         observations["native_host_capacity"] = native_capacity
     native_activity = None
     if args.turn_instance_id:
-        orchestration = compact_orchestration_policy(goal.get("spawn_policy"))
+        orchestration = _lazy("compact_orchestration_policy")(goal.get("spawn_policy"))
         if (orchestration.get("mode") != "multi_subagent"
                 or orchestration.get("spawn_allowed") is not True
                 or int(orchestration.get("max_children") or 0) < 1):
@@ -166,14 +204,18 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
             goal_ref=goal_ref,
         )
         observations["native_child_activity"] = native_activity
-    context = project_goal_agent_context(
-        phase=args.phase,
-        scope={"goal_id": args.goal_id, "agent_id": args.agent_id, "todo_id": None},
-        goal=goal,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        observations=observations,
-    )
+    try:
+        context = _lazy("project_goal_agent_context")(
+            phase=args.phase,
+            scope={"goal_id": args.goal_id, "agent_id": args.agent_id, "todo_id": args.todo_id},
+            goal=goal,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            observations=observations,
+        )
+    except _lazy("EffectRuntimeRejected") as exc:
+        print_payload({"ok": False, "error": str(exc)}, output_format(args), render_agent_context)
+        return 1
     if operation and context is None:
         print_payload(
             {

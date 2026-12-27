@@ -88,7 +88,7 @@ def test_remapped_message_resource_recovers_without_upload_or_send(file_return):
     assert reply_status(sender.root, route)[0]["status"] == "verification_required"
     state["download_available"] = True
     # Reload the real store; recovery must use the saved message's resource key.
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from datetime import datetime, timedelta, timezone
     recovered = ChatSessionStore(transport.core.controller.store.root.parent)
     drain(sender.root, sender.server.registry_path, recovered, sender,
@@ -96,6 +96,41 @@ def test_remapped_message_resource_recovers_without_upload_or_send(file_return):
     assert reply_status(sender.root, route)[0]["status"] == "delivered"
     assert len(replies) == len(uploads) == 1 and uploads == [raw]
     assert len(downloads) == 2
+
+
+@pytest.mark.parametrize("change", [{"deleted": True}, {"reply_to": "om_elsewhere"}, None])
+def test_resource_read_rechecks_the_saved_post_before_downloading(file_return, monkeypatch, change):
+    from datetime import datetime, timedelta, timezone
+    from loopx.extensions.lark import return_files
+
+    sender, _, _, route, _, provider, transport, replies, _, _, publish, uploads, downloads, _ = file_return
+    original = return_files._call
+    reads = []
+
+    def observe(args, *rest, **kwargs):
+        if "+messages-mget" not in args or (change is None and reads):
+            return original(args, *rest, **kwargs)
+        ref = args[args.index("--message-ids") + 1]
+        reads.append(ref)
+        # The first inbox read already passed. Change only the independent resource observation.
+        with monkeypatch.context() as patch:
+            patch.setitem(provider.messages, ref, {**provider.messages[ref], **(change or {})})
+            result = original(args, *rest, **kwargs)
+        if change is None:
+            result = {**result, "stdout": json.dumps({**json.loads(result["stdout"]), "ok": False})}
+        return result
+
+    monkeypatch.setattr(return_files, "_call", observe)
+    publish()
+    store = transport.core.controller.store
+    drain(sender.root, sender.server.registry_path, store, sender)
+    assert reads == ["om_out_worker_1"] and not downloads
+    assert reply_status(sender.root, route)[0]["status"] == "verification_required"
+    drain(sender.root, sender.server.registry_path, store, sender,
+          now=datetime.now(timezone.utc) + timedelta(minutes=10))
+    assert len(uploads) == len(replies) == 1
+    assert len(downloads) == (1 if change is None else 0)
+    assert reply_status(sender.root, route)[0]["status"] == ("delivered" if change is None else "explicit_unverified")
 
 
 def test_file_completion_feedback_waits_for_verified_bytes(file_return, monkeypatch):

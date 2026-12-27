@@ -340,7 +340,7 @@ def test_voice_supports_legacy_app_and_access_key_headers_and_rejects_partial_pa
 
 def test_steward_voice_diagnostics_projected_in_lark_bridge_status_without_secret_leak(steward, monkeypatch):  # noqa: F811
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.cli import build_parser
     from loopx.cli_commands.lark_bridge import run
     from loopx.extensions.lark.cli_resolution import LarkCliResolution

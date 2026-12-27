@@ -164,7 +164,7 @@ with contextlib.redirect_stdout(output):
 assert result == 1
 assert json.loads(output.getvalue()) == {{"ok": False,
     "error": "--agent-id requires --goal-id without a history action"}}
-for module in ("loopx.cli", "loopx.chat_server", "loopx.cli_commands.benchmark_dispatch"):
+for module in ("loopx.cli", "loopx.chat.server", "loopx.cli_commands.benchmark_dispatch"):
     assert module not in sys.modules, module
 """
         result = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT,

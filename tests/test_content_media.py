@@ -18,7 +18,7 @@ import pytest
 
 from loopx.capabilities.content_ops import media
 from loopx.capabilities.content_ops.item_lifecycle import apply_content_ops_item_event
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected
 
 

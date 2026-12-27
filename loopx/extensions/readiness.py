@@ -8,11 +8,21 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from .ts_runtime import (
+    TsExtensionRuntimeUnavailableError,
+    call_ts_extension_host,
+    host_script_path,
+    is_typescript_callable_reference,
+    parse_typescript_callable_reference,
+    resolve_node_typescript_runtime,
+    resolve_typescript_module_artifact,
+)
 
 EXTENSION_DOCTOR_SCHEMA_VERSION = "loopx_extension_doctor_v0"
 RUNTIME_ENTRYPOINT_IDENTITY_SCHEMA_VERSION = "loopx_runtime_entrypoint_identity_v1"
@@ -32,6 +42,9 @@ class ResolvedRuntimeEntrypoint:
     identity: str
     path_prefix: str | None = None
     python_executable: str | None = None
+    ts_module: str | None = None
+    ts_module_sha256: str | None = None
+    extension_root: str | None = None
 
 
 def _python_executable_for_script(path: Path) -> str | None:
@@ -179,6 +192,34 @@ def declared_view_validators(manifest: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(references))
 
 
+def declared_ts_hook_factories(manifest: Mapping[str, Any]) -> tuple[str, ...]:
+    """List TypeScript hook adapter factory references one manifest declares."""
+    return tuple(
+        sorted({
+            str(adapter["factory"])
+            for adapter in manifest.get("hook_adapters") or []
+            if isinstance(adapter, Mapping) and is_typescript_callable_reference(adapter.get("factory"))
+        })
+    )
+
+
+def _declared_ts_callable_artifacts(
+    references: tuple[str, ...],
+    *,
+    search_roots: Sequence[Path] = (),
+) -> dict[str, str | None]:
+    artifacts: dict[str, str | None] = {}
+    for reference in references:
+        try:
+            module_specifier, _ = parse_typescript_callable_reference(reference)
+        except ValueError:
+            artifacts[reference] = None
+            continue
+        resolved = resolve_typescript_module_artifact(module_specifier, search_roots=search_roots)
+        artifacts[f"ts:{module_specifier}"] = None if resolved is None else resolved.tree_sha256
+    return artifacts
+
+
 @lru_cache(maxsize=64)
 def _declared_module_origin(
     python_executable: str,
@@ -222,8 +263,10 @@ def _declared_module_origin(
 
 
 def _declared_validator_artifacts(
-    python_executable: str,
+    python_executable: str | None,
     view_validators: tuple[str, ...],
+    *,
+    search_roots: Sequence[Path] = (),
 ) -> dict[str, str | None]:
     """Bind every declared validator implementation the runtime can resolve.
 
@@ -240,7 +283,15 @@ def _declared_validator_artifacts(
 
     artifacts: dict[str, str | None] = {}
     for reference in view_validators:
+        if is_typescript_callable_reference(reference):
+            artifacts.update(
+                _declared_ts_callable_artifacts((reference,), search_roots=search_roots)
+            )
+            continue
         module_name = reference.split(":", 1)[0]
+        if python_executable is None:
+            artifacts[module_name] = None
+            continue
         origin = _declared_module_origin(python_executable, module_name)
         artifact = (
             None
@@ -256,6 +307,8 @@ def _runtime_executable_identity(
     python_executable: str | None,
     *,
     view_validators: tuple[str, ...] = (),
+    ts_hook_factories: tuple[str, ...] = (),
+    search_roots: Sequence[Path] = (),
 ) -> str | None:
     """Bind every executable artifact one runtime selects for its provider.
 
@@ -266,7 +319,7 @@ def _runtime_executable_identity(
     in the runtime interpreter and outside LoopX's own verified launcher.
     """
 
-    if python_executable is None and not view_validators:
+    if python_executable is None and not view_validators and not ts_hook_factories:
         return entrypoint_identity
     interpreter_identity: str | None = None
     if python_executable is not None:
@@ -281,12 +334,15 @@ def _runtime_executable_identity(
         "python_interpreter_identity": interpreter_identity,
     }
     if view_validators:
-        identity_payload["view_validator_artifacts"] = (
-            _declared_validator_artifacts(python_executable, view_validators)
-            if python_executable is not None
-            # No interpreter means no isolated validator can run; record the
-            # declared references so adding one later still changes the identity.
-            else {reference.split(":", 1)[0]: None for reference in view_validators}
+        identity_payload["view_validator_artifacts"] = _declared_validator_artifacts(
+            python_executable,
+            view_validators,
+            search_roots=search_roots,
+        )
+    if ts_hook_factories:
+        identity_payload["ts_hook_factory_artifacts"] = _declared_ts_callable_artifacts(
+            ts_hook_factories,
+            search_roots=search_roots,
         )
     serialized = json.dumps(
         identity_payload,
@@ -300,7 +356,47 @@ def resolve_runtime_entrypoint(
     runtime: Mapping[str, Any],
     *,
     view_validators: tuple[str, ...] = (),
+    ts_hook_factories: tuple[str, ...] = (),
+    search_roots: Sequence[Path] = (),
 ) -> ResolvedRuntimeEntrypoint | None:
+    ts_module = runtime.get("ts_module")
+    if ts_module is not None:
+        resolved_node = resolve_node_typescript_runtime()
+        host_script = _file_identity(host_script_path(), executable=False)
+        ts_artifact = resolve_typescript_module_artifact(str(ts_module), search_roots=search_roots)
+        if resolved_node is None or host_script is None or ts_artifact is None:
+            return None
+        node_bin, ts_flags = resolved_node
+        node_file = _file_identity(node_bin, executable=True)
+        if node_file is None:
+            return None
+        effective_roots = (*search_roots, ts_artifact.allowed_root)
+        identity_payload: dict[str, Any] = {
+            "schema_version": RUNTIME_EXECUTABLE_IDENTITY_SCHEMA_VERSION,
+            "kind": "ts_module",
+            "node_identity": node_file[1],
+            "host_identity": host_script[1],
+            "ts_module_identity": ts_artifact.tree_sha256,
+        }
+        if view_validators:
+            identity_payload["view_validator_artifacts"] = _declared_validator_artifacts(
+                None, view_validators, search_roots=effective_roots
+            )
+        if ts_hook_factories:
+            identity_payload["ts_hook_factory_artifacts"] = _declared_ts_callable_artifacts(
+                ts_hook_factories, search_roots=effective_roots
+            )
+        serialized = json.dumps(identity_payload, sort_keys=True, separators=(",", ":"))
+        return ResolvedRuntimeEntrypoint(
+            argv_prefix=(str(node_bin), *ts_flags, str(host_script[0]), "--cli", str(ts_artifact.module_path)),
+            identity=hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
+            path_prefix=str(node_bin.parent),
+            python_executable=None,
+            ts_module=str(ts_artifact.module_path),
+            ts_module_sha256=ts_artifact.tree_sha256,
+            extension_root=str(search_roots[0]) if search_roots else str(ts_artifact.allowed_root),
+        )
+
     python_module = runtime.get("python_module")
     if python_module is None:
         resolved = resolved_entrypoint_identity(str(runtime["entrypoint"]))
@@ -311,6 +407,8 @@ def resolve_runtime_entrypoint(
             resolved[1],
             python_executable,
             view_validators=view_validators,
+            ts_hook_factories=ts_hook_factories,
+            search_roots=search_roots,
         )
         if identity is None:
             return None
@@ -319,6 +417,7 @@ def resolve_runtime_entrypoint(
             identity=identity,
             path_prefix=str(resolved[0].parent),
             python_executable=python_executable,
+            extension_root=str(search_roots[0]) if search_roots else None,
         )
 
     interpreter_path = Path(sys.executable).expanduser()
@@ -332,7 +431,7 @@ def resolve_runtime_entrypoint(
     module = _file_identity(Path(spec.origin), executable=False)
     if module is None:
         return None
-    identity_payload: dict[str, Any] = {
+    identity_payload = {
         "kind": "python_module",
         "interpreter_identity": interpreter[1],
         "module": str(python_module),
@@ -342,6 +441,12 @@ def resolve_runtime_entrypoint(
         identity_payload["view_validator_artifacts"] = _declared_validator_artifacts(
             str(interpreter_path),
             view_validators,
+            search_roots=search_roots,
+        )
+    if ts_hook_factories:
+        identity_payload["ts_hook_factory_artifacts"] = _declared_ts_callable_artifacts(
+            ts_hook_factories,
+            search_roots=search_roots,
         )
     serialized = json.dumps(
         identity_payload,
@@ -352,6 +457,7 @@ def resolve_runtime_entrypoint(
         argv_prefix=(str(interpreter_path), "-m", str(python_module)),
         identity=hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
         python_executable=str(interpreter_path),
+        extension_root=str(search_roots[0]) if search_roots else None,
     )
 
 
@@ -359,12 +465,16 @@ def extension_doctor(
     manifest: Mapping[str, Any],
     *,
     execute: bool = False,
+    search_roots: Sequence[Path] = (),
 ) -> dict[str, Any]:
     runtime = extension_runtime(manifest)
     view_validators = declared_view_validators(manifest)
+    ts_hook_factories = declared_ts_hook_factories(manifest)
     identity_before = resolve_runtime_entrypoint(
         runtime,
         view_validators=view_validators,
+        ts_hook_factories=ts_hook_factories,
+        search_roots=search_roots,
     )
     available = identity_before is not None
     doctor_args = [str(value) for value in runtime.get("doctor_args") or []]
@@ -379,25 +489,40 @@ def extension_doctor(
         status = "probe_required"
     elif available:
         assert identity_before is not None
-        argv = [
-            *identity_before.argv_prefix,
-            *[str(value) for value in runtime.get("args") or []],
-            *doctor_args,
-        ]
-        try:
-            completed = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=int(runtime["timeout_seconds"]),
-                check=False,
-                env=runtime_process_environment(identity_before.path_prefix),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            completed = None
-            failure_kind = "probe_execution_failed"
-        if completed is None or completed.returncode != 0:
+        runtime_args = [str(value) for value in runtime.get("args") or []]
+        probe_succeeded = False
+        if identity_before.ts_module is not None:
+            try:
+                doctor_resp = call_ts_extension_host(
+                    "doctor",
+                    {
+                        "modulePath": identity_before.ts_module,
+                        "cacheKey": identity_before.ts_module_sha256 or "",
+                        "args": [*runtime_args, *doctor_args],
+                    },
+                    timeout_seconds=int(runtime["timeout_seconds"]),
+                )
+                probe_succeeded = doctor_resp.get("ok") is True
+                failure_kind = None if probe_succeeded else "probe_nonzero_exit"
+            except (OSError, TimeoutError, TsExtensionRuntimeUnavailableError):
+                failure_kind = "probe_execution_failed"
+        else:
+            try:
+                completed = subprocess.run(
+                    [*identity_before.argv_prefix, *runtime_args, *doctor_args],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=int(runtime["timeout_seconds"]),
+                    check=False,
+                    env=runtime_process_environment(identity_before.path_prefix),
+                )
+                probe_succeeded = completed.returncode == 0
+                failure_kind = None if probe_succeeded else "probe_nonzero_exit"
+            except (OSError, subprocess.TimeoutExpired):
+                failure_kind = "probe_execution_failed"
+
+        if not probe_succeeded:
             status = "provider_unavailable"
             available = False
             failure_kind = failure_kind or "probe_nonzero_exit"
@@ -405,6 +530,8 @@ def extension_doctor(
             identity_after = resolve_runtime_entrypoint(
                 runtime,
                 view_validators=view_validators,
+                ts_hook_factories=ts_hook_factories,
+                search_roots=search_roots,
             )
             if (
                 identity_after is None

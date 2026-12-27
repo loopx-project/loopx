@@ -1164,6 +1164,9 @@ def test_same_lark_app_aliases_share_one_machine_consumer(
 ) -> None:
     from loopx.extensions.lark import goal_topic_runtime as runtime
 
+    from loopx.extensions.ts_runtime import invoke_ts_module_export
+
+    monkeypatch.delenv("LOOPX_LARK_EVENT_BUS_LEASE_DIR", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     started = threading.Event()
     calls: list[str] = []
@@ -1211,8 +1214,17 @@ def test_same_lark_app_aliases_share_one_machine_consumer(
         runtime_root=tmp_path / "second",
         runtime_controller=object(),
     )
+    module = "packages/loopx-lark/src/event-bus-lease.ts"
+    app = {"leaseDir": str(tmp_path / ".loopx" / "lark-consumers"), "botAppId": app_id}
+
+    def acquire_workbench() -> dict[str, Any]:
+        return invoke_ts_module_export(module, "acquireBotEventBusLease", {
+            **app, "ownerStack": "workbench-daemon", "holderId": "workbench-feishu-chat",
+        })
+
     first.refresh()
     assert started.wait(1)
+    assert acquire_workbench()["status"] == "busy_elsewhere"
     second.refresh()
     for _ in range(100):
         if second.health_snapshot().get("alias-profile", {}).get("status") == "standby":
@@ -1224,6 +1236,29 @@ def test_same_lark_app_aliases_share_one_machine_consumer(
     )
     second.close()
     first.close()
+
+    # The Core process stays alive after its stream exits. Workbench must
+    # take over, and a new Core instance must respect that ownership.
+    workbench = acquire_workbench()
+    assert workbench["status"] == "acquired"
+    standby = runtime.LarkGoalTopicRuntimeService(
+        snapshot_provider=lambda: snapshot("alias-profile"),
+        runtime_root=tmp_path / "standby",
+        runtime_controller=object(),
+    )
+    try:
+        standby.refresh()
+        for _ in range(100):
+            if standby.health_snapshot().get("alias-profile", {}).get("status") == "standby":
+                break
+            threading.Event().wait(0.01)
+        assert standby.health_snapshot()["alias-profile"]["status"] == "standby"
+        assert calls == ["app-id-profile"]
+    finally:
+        standby.close()
+        assert invoke_ts_module_export(module, "releaseBotEventBusLease", {
+            **app, "leaseToken": workbench["lease"]["lease_token"],
+        })["status"] == "released"
 
     successor = runtime.LarkGoalTopicRuntimeService(
         snapshot_provider=lambda: snapshot("alias-profile"),
@@ -3374,8 +3409,8 @@ def test_quoted_reply_reaches_real_chat_store_and_protocol_turn(
     import runpy
     import stat
 
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from loopx.extensions.lark.event_collector_runtime import enrich_lark_event_reply_context
     from loopx.extensions.lark.goal_topic_runtime import answer_lark_goal_topic, process_lark_goal_topic_event
 
@@ -3516,9 +3551,9 @@ def test_native_mention_reaches_the_running_topic_before_its_ordinary_reply(
     import stat
     import time
 
-    from loopx.chat_manager import manager_channel
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.manager import manager_channel
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
     from loopx.extensions.lark.goal_topic_runtime import (
         answer_lark_goal_topic,

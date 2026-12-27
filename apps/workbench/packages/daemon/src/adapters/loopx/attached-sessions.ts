@@ -5,7 +5,7 @@ import type { ThreadManager } from '../../threads.js';
 import { isWithinWorkdirs } from '../../workdirs.js';
 import type { LoopxBinding, LoopxBindings } from './binding.js';
 import { handoffFailure, requireHandoff } from './handoff-core.js';
-import { nativeSource, querySession, sessionIndex, type SessionIndex, type SessionQuery } from './session-reader.js';
+import { cachedSessionIndex, nativeSource, querySession, type SessionQuery } from './session-reader.js';
 import type { LoopxDeps } from './service.js';
 
 export function nativeHost(binding: Pick<LoopxBinding, 'basis' | 'source'>) {
@@ -53,9 +53,6 @@ export async function locateSession(deps: LoopxDeps, manager: ThreadManager, bin
 }
 
 export class AttachedSessions {
-  // No text cache. Keep only a few open sessions' offsets, and share work across concurrent readers.
-  private indexes = new Map<string, Promise<SessionIndex>>();
-
   constructor(private readonly deps: LoopxDeps, private readonly bindings: LoopxBindings) {}
 
   async read(manager: ThreadManager, id: string, input: SessionQuery & { revision?: string }) {
@@ -69,15 +66,7 @@ export class AttachedSessions {
         agentId: binding.handoff?.source.agentId ?? binding.managedAgentId ?? '', host, sessionId,
       }, path);
       requireHandoff(!input.revision || input.revision === source.revision, 'changed');
-      let index = this.indexes.get(source.revision);
-      if (!index) {
-        const oldest = this.indexes.keys().next().value;
-        if (oldest && this.indexes.size >= 4) this.indexes.delete(oldest);
-        index = sessionIndex(source);
-        this.indexes.set(source.revision, index);
-        index.catch(() => this.indexes.delete(source.revision));
-      }
-      const result = await querySession(await index, input);
+      const result = await querySession(await cachedSessionIndex(source), input);
       requireHandoff(manager.getThread(id).agentSessionId === sessionId && (await nativeSource(source, path)).revision === source.revision, 'changed');
       return result;
     } catch (err) { throw handoffFailure(err); }

@@ -321,7 +321,11 @@ def test_canonical_periodic_successor_settles_original_open_validation_todo(
         "--agent-id", AGENT, "--turn-instance-id", "turn-next-vision-review")
     frontier = next_guard["goal_frontier_projection"]
     assert "vision_outcome_checkpoint_required" in [gap["kind"] for gap in frontier["acceptance_gaps"]]
-    assert frontier["vision_continuation_audit"]["decision"] == "acceptance_gap_open"
+    audit = next_guard["vision_continuation_audit"]
+    assert frontier["vision_continuation_audit"]["decision"] == audit["decision"]
+    assert audit["decision"] == "acceptance_gap_open"
+    assert audit["selected_todo_is_goal_completion"] is False
+    assert "A met Todo can close while the vision stays open" in audit["recommended_action"]
     call("quota", "should-run", "--codex-app", "--goal-id", GOAL,
         "--agent-id", AGENT, "--todo-id", original_todo,
         "--turn-instance-id", "turn-next-vision-review")

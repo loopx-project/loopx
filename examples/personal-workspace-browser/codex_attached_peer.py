@@ -16,7 +16,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.capabilities.native_chat import codex_attached as provider
 
 THREAD = "11111111-1111-4111-8111-111111111111"
@@ -289,7 +289,7 @@ def fixture(tmp_path, *, uncertain=False, goal_id="sample-goal"):
             server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
             server.registry_path = registry
             server.runtime_root = tmp_path / "runtime"
-            from loopx.chat_store import ChatSessionStore
+            from loopx.chat.store import ChatSessionStore
             from types import SimpleNamespace
             server.chat_store = ChatSessionStore(server.runtime_root)
             server.runtime_controller = SimpleNamespace(store=server.chat_store, registry_path=registry, close=lambda: None)

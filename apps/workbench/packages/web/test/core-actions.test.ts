@@ -629,7 +629,7 @@ test('CoreActionProposalCard aligns with real Core state machine for failed, gat
 test('real Python ChatHTTPServer contract matrix: every button rendered by CoreActionProposalCard succeeds (0 HTTP 409) across preview_ready, stale, failed, gated, and operation.execute', async (t) => {
   const testDir = dirname(fileURLToPath(import.meta.url));
   const repoRoot = resolve(testDir, '../../../../..');
-  if (!existsSync(resolve(repoRoot, 'loopx', 'chat_server.py'))) {
+  if (!existsSync(resolve(repoRoot, 'loopx', 'chat', 'server.py'))) {
     t.skip('loopx Python package not adjacent to workbench');
     return;
   }
@@ -644,7 +644,7 @@ test('real Python ChatHTTPServer contract matrix: every button rendered by CoreA
   const pyScript = `
 import json, sys, tempfile, threading
 from pathlib import Path
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from examples.operation_action_fixtures import service as make_service, request as make_op_request
 
 with tempfile.TemporaryDirectory() as td:
@@ -958,4 +958,17 @@ test('rename validates before transport, retries stale once with a fresh preview
     await assert.rejects(save(), /Conflict/);
     assert.equal(attempts, 2);
   } finally { globalThis.fetch = saved; }
+});
+
+test('todo.create action receipts expose task session and turn identity without losing turn readback', () => {
+  const proposal = parseCoreActionProposal(rawProposal('todo.create', {
+    status: 'applied',
+    receipt: {
+      outcome: 'task_execution_started',
+      resource_ids: { goal_id: 'goal-1', todo_id: 'todo-1', session_id: 'task-session-1', turn_id: 'turn-resource-1' },
+    },
+  }), { turn_id: 'turn-1', status: 'queued' });
+  assert.equal(proposal.receiptOutcome, 'task_execution_started');
+  assert.deepEqual(proposal.taskExecution, { todoId: 'todo-1', sessionId: 'task-session-1', turnId: 'turn-1' });
+  assert.equal(proposal.turnStatus, 'queued');
 });

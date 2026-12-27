@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CodexRealtime, CodexVoiceTransport, RealtimeError, classifyRealtimeError, peerTransport } from '../src/adapters/codex-realtime.js';
 import type { RealtimeFailure, RealtimeHandlers, RealtimeOptions, RealtimeSignal, RealtimeState, RealtimeTransport } from '../src/adapters/codex-realtime.js';
+import { diagnosticFailure } from '../src/adapters/diagnostics.js';
 import { JsonRpcPeer } from '../src/adapters/jsonrpc.js';
 
 const THREAD = 'rt-thread-1';
@@ -468,6 +469,9 @@ test('classification maps upstream text to tokens and drops the raw message', ()
     [new Error('method not found: thread/realtime/start'), 'unsupported'],
     ['401 unauthorized SECRET', 'authentication_failed'],
     ['403 not entitled', 'access_denied'],
+    ['timeout after 4010ms', 'timeout'], ['timeout after 403 ms', 'timeout'],
+    ['HTTP 403: timeout', 'access_denied'],
+    [{ status: 401, message: 'timeout' }, 'authentication_failed'],
     [new Error('request timed out'), 'timeout'],
     ['something broke at https://private.invalid/x', 'native_error'],
     [{ weird: true }, 'native_error'],
@@ -716,4 +720,9 @@ test('fixture: the voice transport adapter drives a session over a real peer', a
     assert.equal(vt.state.phase, 'closed');
     assert.deepEqual(signals.map(s => s.type), ['started', 'sdp', ...Array.from({ length: 10 }, () => 'transcript'), 'closed']);
   });
+});
+
+test('model diagnostics distinguish transport status from elapsed time', () => {
+  assert.equal(diagnosticFailure(new Error('timeout after 4010ms')).state, 'timeout');
+  assert.equal(diagnosticFailure(new Error('HTTP 401: timeout')).state, 'authentication');
 });

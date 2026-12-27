@@ -14,15 +14,35 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 
-from ..promotion_gate import (
-    build_promotion_gate,
-    record_promotion_readiness,
-    render_promotion_gate_markdown,
-    render_promotion_readiness_record_markdown,
-)
-from ..upgrade import build_upgrade_plan, render_upgrade_plan_markdown
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "build_promotion_gate": ("..promotion_gate", "build_promotion_gate"),
+    "record_promotion_readiness": ("..promotion_gate", "record_promotion_readiness"),
+    "render_promotion_gate_markdown": ("..promotion_gate", "render_promotion_gate_markdown"),
+    "render_promotion_readiness_record_markdown": (
+        "..promotion_gate",
+        "render_promotion_readiness_record_markdown",
+    ),
+    "build_upgrade_plan": ("..upgrade", "build_upgrade_plan"),
+    "render_upgrade_plan_markdown": ("..upgrade", "render_upgrade_plan_markdown"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -115,7 +135,7 @@ def handle_promotion_control_command(
 
     if args.command == "promotion-gate":
         try:
-            payload = build_promotion_gate(
+            payload = _lazy("build_promotion_gate")(
                 registry_path=registry_path,
                 runtime_root_override=args.runtime_root,
             )
@@ -132,12 +152,12 @@ def handle_promotion_control_command(
                 "error": str(exc),
                 "recommended_action": "fix promotion readiness gate collection before promotion",
             }
-        print_payload(payload, output_format(args), render_promotion_gate_markdown)
+        print_payload(payload, output_format(args), _lazy("render_promotion_gate_markdown"))
         return 0 if payload.get("ok") else 1
 
     if args.command == "promotion-readiness":
         try:
-            payload = record_promotion_readiness(
+            payload = _lazy("record_promotion_readiness")(
                 registry_path=registry_path,
                 runtime_root_override=args.runtime_root,
                 dashboard_readiness=args.dashboard_readiness,
@@ -156,13 +176,13 @@ def handle_promotion_control_command(
         print_payload(
             payload,
             output_format(args),
-            render_promotion_readiness_record_markdown,
+            _lazy("render_promotion_readiness_record_markdown"),
         )
         return 0 if payload.get("ok") else 1
 
     if args.command == "upgrade-plan":
         try:
-            payload = build_upgrade_plan(
+            payload = _lazy("build_upgrade_plan")(
                 registry_path=registry_path,
                 runtime_root_override=args.runtime_root,
                 installed_manifest=Path(args.installed_manifest).expanduser()
@@ -195,7 +215,7 @@ def handle_promotion_control_command(
                 },
                 "recommended_action": "fix upgrade-plan collection before default promotion",
             }
-        print_payload(payload, output_format(args), render_upgrade_plan_markdown)
+        print_payload(payload, output_format(args), _lazy("render_upgrade_plan_markdown"))
         return 0 if payload.get("ok") else 1
 
     return None

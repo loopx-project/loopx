@@ -85,8 +85,10 @@ async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-
     title: string;
     status?: string;
     clientRequestId?: string;
+    returnRoute?: Record<string, unknown>;
+    createdAt?: string;
   }) => {
-    const now = new Date().toISOString();
+    const now = opts.createdAt ?? new Date().toISOString();
     store.db
       .prepare(
         `INSERT INTO steward_tasks (
@@ -107,7 +109,7 @@ async function makeControllerHarness(dir = mkdtempSync(join(tmpdir(), 'wsr-ctrl-
         JSON.stringify({ mode: 'shared', path: cwd, worktree: null, queued: false, queuedBehindTaskId: null, queuePosition: null }),
         opts.workerThreadId,
         opts.status ?? 'running',
-        JSON.stringify({ goalId: opts.goalId, parentThreadId: opts.parentThreadId }),
+        JSON.stringify(opts.returnRoute ?? { goalId: opts.goalId, parentThreadId: opts.parentThreadId }),
         opts.goalId,
         opts.parentThreadId,
         opts.clientRequestId ?? opts.taskId,
@@ -800,12 +802,17 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
     assert.equal(disabledHandoverExec.receipt.provider_call_count, 0);
     assert.deepEqual(retrievalTables(), []);
 
-    // Independently opt in via canonical Workbench hubSetting: Goal prompt, lazy schema, and both routes activate cleanly.
+    // Independently opt in via canonical Workbench hubSetting: default promptMode stays 'off' unless 'passive' or 'gated' is requested.
     h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
     assert.equal(h.ledger.isSessionRetrievalEnabled(), true);
     assert.equal(h.manager.references.isSessionRetrievalEnabled(), true);
+    const defaultPrompt = goalContextBlock(binding, null, undefined, {
+      sessionRetrievalEnabled: h.manager.references.isSessionRetrievalEnabled(),
+    });
+    assert.ok(!defaultPrompt.includes('loopx-context session'));
     const enabledPrompt = goalContextBlock(binding, null, undefined, {
       sessionRetrievalEnabled: h.manager.references.isSessionRetrievalEnabled(),
+      sessionRetrievalPromptMode: 'passive',
     });
     assert.match(enabledPrompt, /loopx-context"?\s+session/);
 
@@ -822,6 +829,28 @@ test('default-off preserves baseline Workbench SQLite schema and Goal main promp
       'worker_session_retrieval_turns',
       'worker_session_retrieval_watermarks',
     ]);
+
+    const indexRows = () => ({
+      turns: h.store.db.prepare('SELECT * FROM worker_session_retrieval_turns').all(),
+      watermarks: h.store.db.prepare('SELECT * FROM worker_session_retrieval_watermarks').all(),
+    });
+    const indexed = indexRows();
+    assert.ok(indexed.turns.length && indexed.watermarks.length);
+    appendTurnEvents(h.store, 'worker-off', 'turn-2', {
+      ask: 'Check the new rollback marker', tools: [], answer: 'ROLLBACK_PROBE',
+    });
+    const search = ['session', 'search', 'alpha', '--query', 'ROLLBACK_PROBE'];
+    const assertNoRead = async (args: string[], status: string, reason: string) => {
+      const result = await h.runMainCli('goal-off-main', args);
+      assert.equal(result.receipt.status, status);
+      assert.equal(result.receipt.reason_code, reason);
+      assert.equal(result.receipt.provider_call_count, 0);
+      assert.deepEqual(indexRows(), indexed);
+    };
+    await assertNoRead(search, 'preview', 'preview_only');
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: false });
+    await assertNoRead(search, 'preview', 'provider_not_configured');
+    await assertNoRead([...search, '--execute'], 'provider_unavailable', 'provider_not_configured');
   } finally {
     await h.close();
   }
@@ -2336,6 +2365,343 @@ test('peer reads require a directional grant and current Goal instance on both e
     assert.equal((await peer('left', 'timeline', '--session-ref', ref)).receipt.provider_call_count, 0);
     h.loopx.bindings.update('left', { goalInstanceId: null });
     assert.equal((await peer('left', 'locate')).receipt.status, 'scope_rejected');
+  } finally {
+    await h.close();
+  }
+});
+
+test('promptMode decouples off, gated, and passive Goal prompt hints from backend retrieval enablement', async () => {
+  const h = await makeControllerHarness();
+  const prevEnv = process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT;
+  delete process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT;
+  try {
+    h.bindGoalMain('goal-main', 'goal-prompt', 'Goal Prompt');
+    h.loopx.bindings.update('goal-main', { goalInstanceId: 'inst-prompt' });
+    h.bindGoalMain('goal-peer', 'goal-prompt', 'Goal Peer');
+    h.loopx.bindings.update('goal-peer', { goalInstanceId: 'inst-prompt' });
+
+    const baselineDisabled = await h.loopx.context('goal-main');
+    assert.ok(!baselineDisabled.includes('loopx-context session'));
+
+    // Enabling backend alone defaults promptMode to 'off' -> byte-identical Goal prompt prefix.
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    assert.equal(h.manager.references.isSessionRetrievalEnabled(), true);
+    assert.equal(h.manager.references.sessionRetrievalPromptMode(), 'off');
+    assert.equal(await h.loopx.context('goal-main'), baselineDisabled);
+
+    // Gated mode on a routine turn with healthy child worker and zero peer/handover signals stays byte-identical.
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'gated' });
+    createThreadRow(h.store, 'worker-ok', h.cwd, 'healthy-worker');
+    h.registerWorkerTask({
+      taskId: 'task-ok',
+      goalId: 'goal-prompt',
+      parentThreadId: 'goal-main',
+      workerThreadId: 'worker-ok',
+      title: 'healthy-worker',
+    });
+    appendTurnEvents(h.store, 'worker-ok', 'ok-turn-1', {
+      ask: 'Run passing check',
+      tools: [{ name: 'run_command', command: 'npm test', exitCode: 0, output: 'all green' }],
+      answer: 'Done.',
+    });
+    assert.equal(await h.loopx.context('goal-main'), baselineDisabled);
+
+    // Worker tool failure triggers only the `--scope workers` gated hint.
+    createThreadRow(h.store, 'worker-err', h.cwd, 'failing-worker');
+    h.registerWorkerTask({
+      taskId: 'task-err',
+      goalId: 'goal-prompt',
+      parentThreadId: 'goal-main',
+      workerThreadId: 'worker-err',
+      title: 'failing-worker',
+    });
+    appendTurnEvents(h.store, 'worker-err', 'err-turn-1', {
+      ask: 'Run failing check',
+      tools: [{ name: 'run_command', command: 'npm test', exitCode: 2, output: 'ERR_GATED_WORKER' }],
+      answer: 'Command failed.',
+    });
+    const workerGated = await h.loopx.context('goal-main');
+    assert.match(workerGated, /--scope workers --execute/);
+    assert.doesNotMatch(workerGated, /--scope peers/);
+    assert.doesNotMatch(workerGated, /--scope handover/);
+
+    // Attaching a same-Goal peer conversation reference adds the `--scope peers` gated hint.
+    appendTurnEvents(h.store, 'goal-peer', 'peer-turn-1', { ask: 'Peer work', answer: 'Peer result' });
+    const peerRef = h.manager.references.create({ kind: 'thread', sourceId: 'goal-peer' });
+    h.manager.references.grant('goal-main', [peerRef]);
+    const peerAndWorkerGated = await h.loopx.context('goal-main');
+    assert.match(peerAndWorkerGated, /--scope workers --execute/);
+    assert.match(peerAndWorkerGated, /--scope peers --execute/);
+
+    // Repeated failures (>= 2 failed turns) on a clean Goal thread trigger `--scope handover` gated hint.
+    h.bindGoalMain('goal-retry', 'goal-retry-id', 'Goal Retry');
+    assert.equal(await h.loopx.context('goal-retry'), await (async () => {
+      h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'off' });
+      const offText = await h.loopx.context('goal-retry');
+      h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'gated' });
+      return offText;
+    })());
+    appendTurnEvents(h.store, 'goal-retry', 'fail-1', {
+      ask: 'Try 1',
+      tools: [{ name: 'run_command', command: 'pytest', exitCode: 1, output: 'fail 1' }],
+    });
+    assert.doesNotMatch(await h.loopx.context('goal-retry'), /--scope handover/);
+    appendTurnEvents(h.store, 'goal-retry', 'fail-2', {
+      ask: 'Try 2',
+      tools: [{ name: 'run_command', command: 'pytest', exitCode: 1, output: 'fail 2' }],
+    });
+    assert.match(await h.loopx.context('goal-retry'), /--scope handover --execute/);
+
+    // Recovering with 3 consecutive healthy turns clears the recent-window repeated-failure handover hint.
+    for (const idx of [1, 2, 3]) {
+      appendTurnEvents(h.store, 'goal-retry', `ok-${idx}`, {
+        ask: `Healthy turn ${idx}`,
+        tools: [{ name: 'run_command', command: 'pytest', exitCode: 0, output: 'ok' }],
+        answer: 'Green.',
+      });
+    }
+    assert.doesNotMatch(await h.loopx.context('goal-retry'), /--scope handover/);
+
+    // Same-Goal peer references suppress the self repeated-failure handover fallback so `--scope peers` is not shadowed.
+    h.bindGoalMain('goal-peer-only', 'goal-prompt', 'Goal Peer Only');
+    h.loopx.bindings.update('goal-peer-only', { goalInstanceId: 'inst-prompt' });
+    const peerSelfRef = h.manager.references.create({ kind: 'thread', sourceId: 'goal-peer' });
+    h.manager.references.grant('goal-peer-only', [peerSelfRef]);
+    appendTurnEvents(h.store, 'goal-peer-only', 'peer-fail-1', { ask: 'Try 1', turnError: 'err 1' });
+    appendTurnEvents(h.store, 'goal-peer-only', 'peer-fail-2', { ask: 'Try 2', turnError: 'err 2' });
+    const peerOnlyContext = await h.loopx.context('goal-peer-only');
+    assert.match(peerOnlyContext, /--scope peers --execute/);
+    assert.doesNotMatch(peerOnlyContext, /--scope handover/);
+
+    // Dangling/deleted sourceThread references do not emit a dead `--scope handover` hint.
+    createThreadRow(h.store, 'deleted-ref-source', h.cwd, 'Deleted Ref');
+    const danglingRef = h.manager.references.create({ kind: 'thread', sourceId: 'deleted-ref-source' });
+    h.bindGoalMain('goal-dangling', 'goal-dangling-id', 'Goal Dangling');
+    h.manager.references.grant('goal-dangling', [danglingRef]);
+    h.store.deleteThread('deleted-ref-source');
+    assert.doesNotMatch(await h.loopx.context('goal-dangling'), /--scope handover/);
+
+    // Passive mode injects standing instructions even on routine turns; env override and malformed env fail closed to 'off'.
+    process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = 'passive';
+    const passiveText = await h.loopx.context('goal-retry');
+    assert.match(passiveText, /loopx-context session locate/);
+    process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = 'invalid_mode';
+    assert.equal(h.manager.references.sessionRetrievalPromptMode(), 'off');
+    assert.ok(!(await h.loopx.context('goal-main')).includes('loopx-context session'));
+  } finally {
+    if (prevEnv === undefined) delete process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT;
+    else process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT = prevEnv;
+    await h.close();
+  }
+});
+
+test('CLI supports --todo-id target filtering and multi-value --event-kind queries', async (t) => {
+  const h = await makeControllerHarness();
+  try {
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
+    h.bindGoalMain('goal-todo-main', 'goal-todo', 'Goal Todo Main');
+    h.loopx.bindings.update('goal-todo-main', { goalInstanceId: 'inst-todo' });
+    createThreadRow(h.store, 'worker-todo-1', h.cwd, 'worker-one');
+    createThreadRow(h.store, 'worker-todo-2', h.cwd, 'worker-two');
+    createThreadRow(h.store, 'outsider-todo', h.cwd, 'outsider-worker');
+
+    h.registerWorkerTask({
+      taskId: 'task-todo-1',
+      goalId: 'goal-todo',
+      parentThreadId: 'goal-todo-main',
+      workerThreadId: 'worker-todo-1',
+      title: 'worker-one',
+    });
+    h.registerWorkerTask({
+      taskId: 'task-todo-2',
+      goalId: 'goal-todo',
+      parentThreadId: 'goal-todo-main',
+      workerThreadId: 'worker-todo-2',
+      title: 'worker-two',
+    });
+
+    h.store.createTodo('todo-linked-1', 'Fix parser defect', null);
+    h.store.createTodo('todo-outsider', 'Unrelated outsider todo', null);
+    h.store.linkTodoThread('todo-linked-1', 'worker-todo-1');
+    h.store.linkTodoThread('todo-outsider', 'outsider-todo');
+
+    appendTurnEvents(h.store, 'worker-todo-1', 't-err', {
+      ask: 'Run parser test',
+      tools: [{ name: 'run_command', command: 'npm test', exitCode: 1, output: 'MULTI_KIND_TOKEN_ERR' }],
+    });
+    appendTurnEvents(h.store, 'worker-todo-1', 't-sum', {
+      ask: 'Summarize findings',
+      answer: 'Summary note with MULTI_KIND_TOKEN_SUM.',
+    });
+    appendTurnEvents(h.store, 'worker-todo-2', 't-other', {
+      ask: 'Other task',
+      answer: 'MULTI_KIND_TOKEN_ERR in worker two.',
+    });
+
+    const todoLinks = t.mock.method(h.store, 'threadTodoIds');
+    const workers = await h.runMainCli('goal-todo-main', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(workers.context.bindings?.length, 2);
+    const self = await h.runHandoverCli('worker-todo-2', ['session', 'locate', '--scope', 'handover', '--execute']);
+    assert.ok(self.context.bindings?.some((b) => b.target_agent_id === 'worker-todo-2'));
+    assert.equal(todoLinks.mock.callCount(), 0, 'unfiltered retrieval must not read Todo links');
+
+    const locatedByTodo = await h.runMainCli('goal-todo-main', [
+      'session', 'locate', '--scope', 'workers', '--todo-id', 'todo-linked-1', '--execute',
+    ]);
+    assert.equal(locatedByTodo.receipt.status, 'completed');
+    assert.deepEqual(locatedByTodo.context.bindings?.map((b) => b.target_agent_id), ['worker-todo-1']);
+    assert.equal(locatedByTodo.receipt.target_refs.todo_id, 'todo-linked-1');
+
+    // Out-of-scope Todo ID never widens beyond authorized children.
+    const outsiderTodo = await h.runMainCli('goal-todo-main', [
+      'session', 'locate', '--scope', 'workers', '--todo-id', 'todo-outsider', '--execute',
+    ]);
+    assert.equal(outsiderTodo.receipt.reason_code, 'target_not_found');
+
+    // Handover / peer reference path also resolves linked --todo-id.
+    const ref = h.manager.references.create({ kind: 'thread', sourceId: 'worker-todo-1' });
+    h.manager.references.grant('worker-todo-2', [ref]);
+    const handoverTodo = await h.runHandoverCli('worker-todo-2', [
+      'session', 'locate', '--scope', 'handover', '--todo-id', 'todo-linked-1', '--execute',
+    ]);
+    assert.deepEqual(handoverTodo.context.bindings?.map((b) => b.target_agent_id), ['worker-todo-1']);
+
+    // Multi-value --event-kind works both via repeated flags and comma-separated list.
+    const repeatedKinds = await h.runMainCli('goal-todo-main', [
+      'session', 'search', '--scope', 'workers', '--todo-id', 'todo-linked-1',
+      '--query', 'MULTI_KIND_TOKEN',
+      '--event-kind', 'tool_error',
+      '--event-kind', 'assistant_summary',
+      '--execute',
+    ]);
+    assert.equal(repeatedKinds.receipt.status, 'completed');
+    assert.deepEqual(
+      repeatedKinds.context.hits?.map((hit) => hit.turn_id).sort(),
+      ['t-err', 't-sum'],
+    );
+
+    const commaKinds = await h.runMainCli('goal-todo-main', [
+      'session', 'search', '--scope', 'workers', '--todo-id', 'todo-linked-1',
+      '--query', 'MULTI_KIND_TOKEN',
+      '--event-kind', 'tool_error,assistant_summary',
+      '--execute',
+    ]);
+    assert.deepEqual(
+      commaKinds.context.hits?.map((hit) => hit.turn_id).sort(),
+      ['t-err', 't-sum'],
+    );
+
+    // Unknown kind inside multi-value --event-kind still fails closed as scope_rejected.
+    const invalidKind = await h.runMainCli('goal-todo-main', [
+      'session', 'search', '--scope', 'workers',
+      '--event-kind', 'tool_error,unknown_kind',
+      '--execute',
+    ]);
+    assert.equal(invalidKind.receipt.status, 'scope_rejected');
+    assert.equal(invalidKind.receipt.reason_code, 'missing_scope');
+    assert.equal(invalidKind.receipt.provider_call_count, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('gatedRetrievalHints isolates workers hints across sibling parents, Goal instance rebuilds, and worker thread takeovers', async () => {
+  const h = await makeControllerHarness();
+  try {
+    h.bindGoalMain('main-a', 'goal-shared', 'Goal Main A');
+    h.bindGoalMain('main-b', 'goal-shared', 'Goal Main B');
+    h.loopx.bindings.update('main-a', { goalInstanceId: 'inst-1' });
+    h.loopx.bindings.update('main-b', { goalInstanceId: 'inst-1' });
+    createThreadRow(h.store, 'shared-worker', h.cwd, 'shared-worker');
+
+    // Only B has a failed child task on inst-1 with an explicit main_conversation route.
+    h.registerWorkerTask({
+      taskId: 'task-b-failed',
+      goalId: 'goal-shared',
+      parentThreadId: 'main-b',
+      workerThreadId: 'shared-worker',
+      title: 'shared-worker',
+      status: 'failed',
+      createdAt: '2026-12-17T01:00:00.000Z',
+      returnRoute: {
+        channel: 'main_conversation',
+        originId: 'main-b',
+        goalId: 'goal-shared',
+        goalInstanceId: 'inst-1',
+        parentThreadId: 'main-b',
+      },
+    });
+    appendTurnEvents(h.store, 'shared-worker', 'turn-err-b', {
+      ask: 'Run failing check',
+      turnError: 'failed inside B task',
+    });
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'off' });
+    const offContextA = await h.loopx.context('main-a');
+    const offContextB = await h.loopx.context('main-b');
+
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'gated' });
+
+    // 1. Sibling Goal conversation A (same goalId + goalInstanceId) receives no workers hint and no locate bindings.
+    assert.equal(await h.loopx.context('main-a'), offContextA);
+    const locateA = await h.runMainCli('main-a', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateA.receipt.status, 'empty');
+    assert.equal(locateA.receipt.reason_code, 'target_not_found');
+
+    // Meanwhile B receives the gated workers hint and resolves the worker binding.
+    const gatedContextB = await h.loopx.context('main-b');
+    assert.match(gatedContextB, /--scope workers --execute/);
+    const locateB = await h.runMainCli('main-b', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateB.receipt.status, 'completed');
+    assert.deepEqual(locateB.context.bindings?.map((b) => b.target_agent_id), ['shared-worker']);
+
+    // 2. Rebinding B to a rebuilt instance invalidates both the hint and --scope workers locate.
+    h.loopx.bindings.update('main-b', { goalInstanceId: 'inst-2' });
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'off' });
+    const offContextBInst2 = await h.loopx.context('main-b');
+    h.store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true, promptMode: 'gated' });
+    assert.equal(await h.loopx.context('main-b'), offContextBInst2);
+    const locateBRebuilt = await h.runMainCli('main-b', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateBRebuilt.receipt.status, 'empty');
+    assert.equal(locateBRebuilt.receipt.reason_code, 'target_not_found');
+
+    // 3. Restoring B to inst-1 recovers the hint/binding, then a newer healthy task taking over shared-worker under A drops B's stale hint without leaking turn-err-b into A.
+    h.loopx.bindings.update('main-b', { goalInstanceId: 'inst-1' });
+    assert.match(await h.loopx.context('main-b'), /--scope workers --execute/);
+
+    await new Promise((r) => setTimeout(r, 10));
+    h.registerWorkerTask({
+      taskId: 'task-a-takeover',
+      goalId: 'goal-shared',
+      parentThreadId: 'main-a',
+      workerThreadId: 'shared-worker',
+      title: 'shared-worker-takeover',
+      status: 'running',
+      returnRoute: {
+        channel: 'main_conversation',
+        originId: 'main-a',
+        goalId: 'goal-shared',
+        goalInstanceId: 'inst-1',
+        parentThreadId: 'main-a',
+      },
+    });
+    assert.equal(await h.loopx.context('main-b'), offContextB);
+    const locateBAfterTakeover = await h.runMainCli('main-b', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateBAfterTakeover.receipt.status, 'empty');
+    assert.equal(locateBAfterTakeover.receipt.reason_code, 'target_not_found');
+
+    // A owns the latest healthy task on shared-worker, so locate succeeds while gated prompt stays clean until A's own task fails.
+    assert.equal(await h.loopx.context('main-a'), offContextA);
+    const locateAAfterTakeover = await h.runMainCli('main-a', ['session', 'locate', '--scope', 'workers', '--execute']);
+    assert.equal(locateAAfterTakeover.receipt.status, 'completed');
+    assert.deepEqual(locateAAfterTakeover.context.bindings?.map((b) => b.target_agent_id), ['shared-worker']);
+
+    await new Promise((r) => setTimeout(r, 10));
+    appendTurnEvents(h.store, 'shared-worker', 'turn-err-a', {
+      ask: 'Run failing check under A',
+      turnError: 'failed inside A task',
+    });
+    assert.match(await h.loopx.context('main-a'), /--scope workers --execute/);
   } finally {
     await h.close();
   }

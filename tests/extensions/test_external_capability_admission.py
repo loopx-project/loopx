@@ -642,6 +642,49 @@ def test_read_only_result_accepts_bounded_noncredential_metadata() -> None:
     assert result["observations"][0]["token_count"] == 12
 
 
+def test_inspection_and_advice_cannot_authorize_an_unbound_provider(tmp_path, capsys):
+    state_file = _installed_extension(tmp_path)
+    registry = _registry(tmp_path / "registry.json", runtime_root=tmp_path / "runtime")
+    data = json.loads(registry.read_text())
+    data["goals"][0].update({
+        "registered_agents": ["coordinator"],
+        "control_plane": {"capability_improvement": {"mode": "bounded"}},
+    })
+    registry.write_text(json.dumps(data))
+    before = registry.read_bytes(), state_file.read_bytes()
+    route = ["--registry", str(registry), "--format", "json"]
+    goal = ["--goal-id", "fixture-goal"]
+    inspect = [*route, "capability", "inspect", *goal, "--setting", "goal_capability_organization"]
+    assert main(inspect) == 0
+    settings = json.loads(capsys.readouterr().out)
+    policy = settings["settings"][0]["effective_configuration"]
+    assert policy["configuration"]["mode"] == "bounded"
+    assert not settings["execution_authorized"]
+    candidate = {
+        "capability_id": "fixture-requirement-delivery", "enabled": True,
+        "applicable": True, "configuration_ref": "fixture/config",
+    }
+    advice = [*route, "agent-context", *goal, "--agent-id", "coordinator", "--phase", "before_plan",
+              "--capability-planning-trigger", "replan", "--capability-candidate-json", json.dumps(candidate)]
+    for extra, recommendation in [
+        ([], "continue_current_work"),
+        (["--capability-gap-ref", "fixture/gap"], "inspect_direct_capability"),
+    ]:
+        assert main([*advice, *extra]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["read_only"]
+        facts = next(item["facts"] for item in result["agent_context"]["contributions"]
+                     if item["capability_id"] == "goal_capability_organization")
+        assert facts["recommendation"] == recommendation
+    provider_input = tmp_path / "input.json"
+    provider_input.write_text(json.dumps(_provider_input()))
+    assert main([*route, "capability", "invoke", facts["capability_id"], *goal,
+                 "--state-file", str(state_file), "--operation", "observe",
+                 "--input-json", str(provider_input), "--execute"]) == 2
+    assert "does not enable external capability" in json.loads(capsys.readouterr().out)["error"]
+    assert before == (registry.read_bytes(), state_file.read_bytes())
+
+
 def test_capability_invoke_cli_uses_managed_runtime(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

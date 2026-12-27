@@ -44,6 +44,7 @@ export class ControllerProfileContextConflict extends Error {
 }
 
 export const OAR_MANAGED_WORKBENCH_RUNTIMES = {
+  claude: 'claude',
   pi: 'pi',
   opencode: 'opencode',
   agy: 'antigravity',

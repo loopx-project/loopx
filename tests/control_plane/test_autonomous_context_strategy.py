@@ -60,6 +60,27 @@ def _proposal_json(
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def test_configuration_discovery_defers_execution_and_preserves_exports() -> None:
+    probe = '''import sys
+from loopx.capabilities import context_strategy as strategy
+assert strategy.resolve_context_strategy_config() == {"mode": "off", "enabled": False}
+assert strategy.resolve_context_strategy_config(cli_mode="auto") == {"mode": "auto", "enabled": True}
+assert "loopx.capabilities.context_strategy.turn_hooks" not in sys.modules
+assert set(strategy.__all__) <= set(dir(strategy))
+from loopx.capabilities.context_strategy import turn_hooks
+for name in strategy.__all__:
+    assert getattr(strategy, name) is getattr(turn_hooks, name), name
+try:
+    strategy.missing_context_strategy_export
+except AttributeError:
+    pass
+else:
+    raise AssertionError("unknown capability export was accepted")
+'''
+    observed = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=30)
+    assert observed.returncode == 0, observed.stderr
+
+
 def test_default_off_and_explicit_off_override_goal_policy(tmp_path: Path) -> None:
     registry = tmp_path / "registry.json"
     registry.write_text(

@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -6,11 +6,13 @@ import react from '@vitejs/plugin-react';
 // In development the UI runs on Vite and forwards /api to the daemon.
 // Override the target with LOOPX_WORKBENCH_DAEMON_URL when the daemon is not on localhost:8787.
 const daemon = process.env.LOOPX_WORKBENCH_DAEMON_URL ?? process.env.LOOCHAT_DAEMON_URL ?? 'http://127.0.0.1:8787';
+const appDir = resolve(import.meta.dirname, '../..');
+const repoDir = resolve(appDir, '../..');
 
-// A release can reuse the UI only if the repository modules Vite bundled still match.
+// A release can reuse the UI and daemon only if all repository modules bundled outside apps/workbench still match.
 function recordSharedBuildInputs(): Plugin {
-  const app = resolve(import.meta.dirname, '../..');
-  const repo = resolve(app, '../..');
+  const app = appDir;
+  const repo = repoDir;
   return {
     name: 'workbench-release-inputs',
     apply: 'build',
@@ -25,6 +27,14 @@ function recordSharedBuildInputs(): Plugin {
         }
         files.add(path.split(sep).join('/'));
       }
+      const webOnlyList = [...files].sort();
+      writeFileSync(resolve(app, 'node_modules/.loopx-web-only-inputs.json'), JSON.stringify(webOnlyList));
+      const daemonManifest = resolve(app, 'node_modules/.loopx-daemon-inputs.json');
+      if (existsSync(daemonManifest)) {
+        for (const item of JSON.parse(readFileSync(daemonManifest, 'utf8')) as string[]) {
+          files.add(item);
+        }
+      }
       writeFileSync(resolve(app, 'node_modules/.loopx-web-inputs.json'), JSON.stringify([...files].sort()));
     },
   };
@@ -32,6 +42,12 @@ function recordSharedBuildInputs(): Plugin {
 
 export default defineConfig({
   plugins: [react(), ...(process.env.LOOPX_WORKBENCH_RELEASE_BUILD === '1' ? [recordSharedBuildInputs()] : [])],
+  resolve: {
+    alias: [
+      { find: /^@loopx\/lark$/, replacement: resolve(repoDir, 'packages/loopx-lark/src/index.ts') },
+      { find: /^@loopx\/lark\/(.+)$/, replacement: resolve(repoDir, 'packages/loopx-lark/src/$1') },
+    ],
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,

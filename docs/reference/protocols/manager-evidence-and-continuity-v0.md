@@ -36,6 +36,18 @@ pending reply. Unavailable receipts remain unknown. These are receipt facts,
 not independent acceptance that the original question was answered. The Chat
 runtime owns transport recovery, separately from work completion.
 
+After the owner selects a private steward, Workbench and Lark share the
+original lobby, transcript, executor policy, tools and Goal scope. Workbench
+can open that lobby and submit a local Turn while Lark is offline. Core
+rechecks the saved grant, workspace, channel and Session at admission and
+execution. This path cannot create a new binding, resume a topic, or substitute
+another steward when the selected grant is missing or revoked.
+
+Lark delivery catches up from the same transcript after reconnecting. The
+existing outbox verifies the original provider and owner before sending each
+message, and advances only on a verified receipt. A changed account holds
+delivery. Synchronization never resubmits the Turn to the model.
+
 An ordinary private project request interrupted by a host restart after tool
 work is not safe to replay. The original worker can reserve one separately
 correlated read-only review in the same native thread, retaining the failed

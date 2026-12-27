@@ -36,7 +36,10 @@ from loopx.control_plane.testing.release_commit_qualification import (  # noqa: 
     collect_release_source_identity,
     validate_release_verify_tree,
 )
-from loopx.control_plane.testing.release_metadata import read_release_json  # noqa: E402
+from loopx.control_plane.testing.release_metadata import (  # noqa: E402
+    read_release_json,
+    release_payload_digest as _canonical_sha256,
+)
 from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_bytes_atomic  # noqa: E402
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
@@ -64,13 +67,27 @@ def default_pytest_parallelism(
     *,
     platform_name: str | None = None,
 ) -> int:
-    """Choose single-wave shard concurrency; cap macOS at 8 (half CPUs) to avoid P-core contention."""
+    """Size one wave. An explicit CPU count models a host without probing this one."""
     cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
     if cpus < 1:
         cpus = 1
     platform = (platform_name or sys.platform).lower()
     if platform == "darwin":
-        return min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
+        limit = min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
+        if cpu_count is not None or limit == 1:
+            return limit
+        # The fastest CPU tier can be smaller than half the logical CPUs.
+        # An absent or unusable topology hint keeps the existing ceiling.
+        try:
+            raw = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                stderr=subprocess.DEVNULL, timeout=1,
+            ).strip()
+            if raw.isdigit() and 0 < (cores := int(raw)) < limit:
+                return cores
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return limit
     return max(1, min(_MAX_DEFAULT_SHARDS, round(cpus * 2 / 3)))
 
 
@@ -78,16 +95,13 @@ def _pytest_layout(shards: int | None, max_workers: int | None) -> tuple[int, in
     """Size automatic partitions for one wave. Explicit partitions can span waves."""
     if shards is not None and shards < 1:
         raise ValueError("--shards must be at least 1")
-    default = default_pytest_parallelism()
-    limit = default if max_workers is None else max(1, max_workers)
-    if shards is None:
-        shards = min(default, limit)
-    return shards, min(shards, limit)
-
-
-def _canonical_sha256(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+    if shards is not None:
+        limit = default_pytest_parallelism() if max_workers is None else max(1, max_workers)
+        return shards, min(shards, limit)
+    wave = default_pytest_parallelism()
+    if max_workers is not None:
+        wave = min(wave, max(1, max_workers))
+    return wave, wave
 
 
 def _is_direct_test_path(rel_path: str) -> bool:
@@ -541,13 +555,23 @@ def _require_clean_source(repo_root: Path) -> dict[str, Any]:
     return source
 
 
+def _packages_chat_bundle(repo_root: Path) -> bool:
+    # Use the candidate's distribution inputs. Neither generated assets nor
+    # the verifier itself are reliable indicators when a checkout is incomplete.
+    with (repo_root / "pyproject.toml").open("rb") as stream:
+        tool = tomllib.load(stream).get("tool", {})
+    packages = tool.get("setuptools", {}).get("package-data", {})
+    return any(pattern.startswith("web/chat/") for pattern in packages.get("loopx", ()))
+
+
 def _ensure_chat_bundle(
     *,
     repo_root: Path,
     python_bin: Path,
+    allow_build: bool,
     extra_bin_dirs: Sequence[Path] = (),
-) -> dict[str, Any]:
-    """Verify the source chat bundle, building and re-verifying if missing or stale."""
+) -> None:
+    """Check source assets before the wave. Only explicit repair may install dependencies."""
     script_path = repo_root / "scripts" / "chat_bundle.py"
     if not script_path.is_file():
         raise RuntimeError(f"chat bundle script not found: {script_path}")
@@ -556,45 +580,34 @@ def _ensure_chat_bundle(
     if env.get("PATH"):
         prefix_bins.append(env["PATH"])
     env["PATH"] = os.pathsep.join(prefix_bins)
-    verify_cmd = [str(python_bin), str(script_path), "verify", "--source"]
-    verify_first = subprocess.run(
-        verify_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify_first.returncode == 0:
-        return {"verified_initially": True, "built": False}
-    build_cmd = [str(python_bin), str(script_path), "build", "--install"]
-    build_res = subprocess.run(
-        build_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if build_res.returncode != 0:
-        detail = (build_res.stderr or build_res.stdout).strip()
-        raise RuntimeError(
-            f"chat_bundle.py build --install failed (exit {build_res.returncode}): {detail}"
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(python_bin), str(script_path), *args],
+            cwd=repo_root, env=env, capture_output=True, text=True, check=False,
         )
-    verify_second = subprocess.run(
-        verify_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify_second.returncode != 0:
-        detail = (verify_second.stderr or verify_second.stdout).strip()
+
+    verified = run("verify", "--source")
+    if verified.returncode == 0:
+        return
+    if not allow_build:
         raise RuntimeError(
-            f"chat_bundle.py verify --source failed after build (exit {verify_second.returncode}): {detail}"
+            f"chat_bundle.py verify --source failed (exit {verified.returncode}). "
+            "Check the candidate assets or retry with --ensure-chat-bundle to install and rebuild. "
+            f"{(verified.stderr or verified.stdout).strip()}"
         )
-    return {"verified_initially": False, "built": True}
+    built = run("build", "--install")
+    if built.returncode != 0:
+        raise RuntimeError(
+            f"chat_bundle.py build --install failed (exit {built.returncode}): "
+            f"{(built.stderr or built.stdout).strip()}"
+        )
+    verified = run("verify", "--source")
+    if verified.returncode != 0:
+        raise RuntimeError(
+            f"chat_bundle.py verify --source failed after build (exit {verified.returncode}): "
+            f"{(verified.stderr or verified.stdout).strip()}"
+        )
 
 
 class _PytestNamespace:
@@ -844,16 +857,21 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-workers", type=int,
-        help="Limit simultaneous pytest processes. Defaults to the host limit even with --shards.",
+        help="Limit simultaneous pytest processes. The default respects the macOS performance-core limit "
+             "even with --shards. Set both options to override it.",
     )
     parser.add_argument("--preflight-since", type=str, default=None)
     parser.add_argument("--only-preflight", action="store_true")
     parser.add_argument("--verify-tree-repo", type=Path,
                         help="Run the full offline release profile from this trusted, clean Git checkout.")
     parser.add_argument("--verify-tree-revision", help="Required with --verify-tree-repo. Supply the reviewed full commit SHA.")
+    parser.add_argument("--verify-tree-diagnostics-dir", type=Path,
+                        help="New private directory outside both checkouts and the receipt directory. "
+                             "Retain only the last 64 KiB of a failed pack's output locally.")
     parser.add_argument("--only-verify-tree", action="store_true",
                         help="Write only the required VerifyTree release receipt, without running pytest shards.")
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume matching successful pytest shards and complete offline VerifyTree packs.")
     parser.add_argument("--durations-path", type=Path, default=None)
     parser.add_argument("--durations-out", type=Path, default=None)
     parser.add_argument("--no-pytest-split", action="store_true")
@@ -866,7 +884,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ensure-chat-bundle",
         action="store_true",
-        help="Verify scripts/chat_bundle.py --source and build+re-verify if missing or stale.",
+        help="Full runs verify packaged Chat assets automatically. Allow build --install and "
+             "re-verification on failure. Also request the check on standalone runs.",
     )
     return parser
 
@@ -891,11 +910,13 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     # A full retry supersedes its aggregate even if preparation or preflight fails.
     # Keep individual shard evidence for validated resume and standalone checks.
     pytest_receipt = output_dir / "receipt-pytest.json"
-    if not args.only_preflight and not args.only_verify_tree:
+    full_run = not args.only_preflight and not args.only_verify_tree
+    if full_run:
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
     reviewed_revision = args.verify_tree_revision or ""
-    if args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None:
+    if (args.only_verify_tree or args.verify_tree_repo or args.verify_tree_revision is not None
+            or args.verify_tree_diagnostics_dir):
         # Even an omitted release pin must invalidate an older success.
         receipt_path.unlink(missing_ok=True)
         if not args.verify_tree_repo or not reviewed_revision:
@@ -920,8 +941,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
 
     source = _require_clean_source(repo_root)
-    if args.ensure_chat_bundle:
+    if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
+            allow_build=args.ensure_chat_bundle,
             repo_root=repo_root,
             python_bin=python_bin,
             extra_bin_dirs=extra_bins,
@@ -936,9 +958,24 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
         from scripts.qualify_release_verify_tree import run_release_verify_tree
 
         try:
+            diagnostics = args.verify_tree_diagnostics_dir
+            if diagnostics is not None:
+                diagnostics = diagnostics.expanduser()
+                if diagnostics.is_symlink():
+                    raise ValueError("VerifyTree diagnostics require a new private directory")
+                # A case-insensitive filesystem can resolve two differently spelt
+                # paths to the same directory without normalizing their spelling.
+                try:
+                    diagnostics = diagnostics.parent.resolve(strict=True) / diagnostics.name
+                    protected = (repo_root, args.verify_tree_repo.expanduser(), output_dir)
+                    if any(parent.samefile(root) for parent in diagnostics.parents for root in protected):
+                        raise ValueError("Keep VerifyTree diagnostics outside both checkouts and release receipts")
+                except (OSError, RuntimeError):
+                    raise ValueError("Cannot verify private VerifyTree diagnostics directory") from None
             summary = run_release_verify_tree(
                 core=repo_root, source=source, pack_repo=args.verify_tree_repo,
-                expected_revision=reviewed_revision,
+                expected_revision=reviewed_revision, diagnostics=diagnostics,
+                output_dir=output_dir, resume=args.resume,
             )
             digest = _canonical_sha256(summary)
             issues = validate_release_verify_tree(summary, commit=source["git_commit"], digest=digest)

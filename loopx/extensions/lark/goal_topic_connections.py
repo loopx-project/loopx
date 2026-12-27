@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ...agent_registry import registered_agent_ids_for_goal
-from ...chat_manager import MANAGER_AGENT_GOAL_ID
+from ...chat.manager import MANAGER_AGENT_GOAL_ID
 from ...control_plane.goals.configure_goal_service import (
     configure_goal_with_global_sync,
 )

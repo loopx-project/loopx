@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..goals.acceptance_readback import configured_checks
+from ..goals.acceptance_readback import attached_acceptance_contract
 from ..runtime.public_safety import compact_text
 
 
@@ -190,11 +190,7 @@ def project_agent_replan_context(
     if not agent_id:
         return None
     asset = (item or {}).get("project_asset") or {}
-    acceptance = next((candidate for candidate in (
-        (item or {}).get("goal_acceptance_contract"), asset.get("goal_acceptance_contract"),
-        ((item or {}).get("agent_todos") or {}).get("goal_acceptance_contract"),
-        (asset.get("agent_todos") or {}).get("goal_acceptance_contract"),
-    ) if configured_checks(candidate) is not None), None)
+    acceptance = attached_acceptance_contract(item or {}, asset)
     return project_replan_context(goal_id=goal_id, agent_id=agent_id, runs=(), source_status=status_payload,
                                   goal_acceptance_contract=acceptance)
 

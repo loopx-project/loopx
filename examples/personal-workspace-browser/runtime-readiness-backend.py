@@ -33,7 +33,7 @@ if os.name != "nt":
 tempfile.tempdir = str(root)
 for variable in ("TMPDIR", "TEMP", "TMP"):
     os.environ[variable] = str(root)
-from loopx.chat_server import default_chat_assets_dir, serve_chat  # noqa: E402
+from loopx.chat.server import default_chat_assets_dir, serve_chat  # noqa: E402
 from loopx.control_plane.effect_runtime import restart_effect_runtime  # noqa: E402
 
 bins = root / "bin"

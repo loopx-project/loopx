@@ -728,11 +728,13 @@ uv run --extra test python -m pytest tests/test_state_recovery.py \
 
 Keep an over-limit backup complete and use the owning storage recovery process;
 do not trim historical transactions to force inspection through this profile.
-The optional browser capacity case accepts a native over-limit archive pair via
-`LOOPX_RECOVERY_HISTORY_OVERFLOW_ARCHIVE` and
-`LOOPX_RECOVERY_HISTORY_OVERFLOW_MANIFEST`, alongside the existing
-`configuration-backup` scenario. It must show refusal and retain the earlier
-historical report. Installed-wheel checks on Python 3.12.13 and 3.13.12 also
+The optional browser history case accepts a native SQLite archive pair with
+one Goal and exactly 20,001 retained commits via
+`LOOPX_RECOVERY_HISTORY_ARCHIVE` and `LOOPX_RECOVERY_HISTORY_MANIFEST`, alongside
+the existing `configuration-backup` scenario. It must read back all 20,001
+commits and the captured cursor, keep the Goal inactive and preserve the earlier
+historical report. The 20,000-member limit counts archive entries, not commits
+inside one SQLite database. Installed-wheel checks on Python 3.12.13 and 3.13.12 also
 passed normal source-loss inspection and early GNU/PAX sparse/metadata refusal;
 they do not expand the capacity observations or qualify other platforms.
 

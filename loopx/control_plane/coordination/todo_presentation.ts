@@ -10,6 +10,8 @@ import {
   TODO_DOMAIN_ITEM_SCHEMA,
   TODO_DOMAIN_READ_RECORD_SCHEMA,
   TODO_ITEM_SCHEMA,
+  validateCoordinationTodoRecord,
+  validateTodoDomainRecord,
 } from "./coordination_state_contract.ts";
 
 export const TODO_PRESENTATION_METADATA_SCHEMA =
@@ -72,19 +74,30 @@ export function todoPresentationMetadata(
   }, label) as TodoPresentationMetadata;
 }
 
+/** Validate an already-canonical persisted Todo record in place without deep-cloning. */
+export function validateCanonicalTodoRecord(
+  record: JsonObject,
+  label = "coordination Todo record",
+): void {
+  if (record.schema_version === TODO_DOMAIN_ITEM_SCHEMA) {
+    validateTodoDomainRecord(record, label);
+    return;
+  }
+  if (record.schema_version === TODO_ITEM_SCHEMA) {
+    validateCoordinationTodoRecord(record, label);
+    return;
+  }
+  throw new TypeError(`${label} has unsupported Todo schema`);
+}
+
 /** Validate either persisted wire shape through its shared domain contract. */
 export function canonicalTodoRecord(
   value: unknown,
   label = "coordination Todo record",
 ): JsonObject {
   const record = canonicalAuthorityObject(value, label);
-  if (record.schema_version === TODO_DOMAIN_ITEM_SCHEMA) {
-    return canonicalTodoDomainRecord(record, label);
-  }
-  if (record.schema_version === TODO_ITEM_SCHEMA) {
-    return canonicalCoordinationTodoRecord(record, label);
-  }
-  throw new TypeError(`${label} has unsupported Todo schema`);
+  validateCanonicalTodoRecord(record, label);
+  return record;
 }
 
 /**

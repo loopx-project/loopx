@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import plistlib
+import stat
 import sys
 import time
 from typing import Any, Literal, cast
@@ -162,8 +163,13 @@ def _safe_conversation_dir(brain_root: Path, thread_id: str) -> Path | None:
         return None
     candidate = brain_root / normalized
     try:
-        if candidate.is_symlink():
-            return None
+        # Path predicates can hide permission errors. A missing transcript
+        # still permits the live observation path, an unreadable one does not.
+        try:
+            if stat.S_ISLNK(candidate.lstat().st_mode):
+                return None
+        except FileNotFoundError:
+            pass
         resolved_candidate = Path(os.path.realpath(candidate))
     except OSError:
         return None
@@ -603,29 +609,6 @@ def antigravity_thread_observers(
         )
 
     return {surface: observe for surface in sorted(ANTIGRAVITY_THREAD_HOST_SURFACES)}
-
-
-def default_host_thread_observers(
-    *,
-    codex_homes: list[Path] | None = None,
-    codex_cache_root: Path | None = None,
-    brain_root: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    user_home: Path | None = None,
-    discover_ls_fn: Callable[[], Mapping[str, Any] | None] | None = None,
-) -> dict[str, HostThreadObserver]:
-    """Return combined read-only observers across Codex and Antigravity surfaces."""
-    from ...codex_app_thread_activity import codex_thread_observers
-
-    return {
-        **codex_thread_observers(codex_homes, cache_root=codex_cache_root),
-        **antigravity_thread_observers(
-            brain_root=brain_root,
-            env=env,
-            user_home=user_home,
-            discover_ls_fn=discover_ls_fn,
-        ),
-    }
 
 
 def _extract_flag(tokens: list[str], name: str) -> str | None:
@@ -1077,34 +1060,6 @@ def inspect_goal_antigravity_watchdog_health(
         if preferred_missing or preferred_unknown:
             return {"missing": preferred_missing, "unknown": preferred_unknown}
     return {"missing": missing, "unknown": unknown}
-
-
-def resolve_missing_antigravity_watchdogs_for_goal(
-    registry_goal: Mapping[str, Any] | None,
-    *,
-    goal_id: str,
-    agent_id: str | None = None,
-    preferred_thread_id: str | None = None,
-    cli_bin: str = "loopx",
-    runtime_root: str | None = None,
-    launch_agents_dir: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    user_home: Path | None = None,
-    platform: str | None = None,
-) -> list[dict[str, Any]]:
-    """Return bound macOS Antigravity sessions missing their plist or confirmed unloaded in launchd."""
-    return inspect_goal_antigravity_watchdog_health(
-        registry_goal,
-        goal_id=goal_id,
-        agent_id=agent_id,
-        preferred_thread_id=preferred_thread_id,
-        cli_bin=cli_bin,
-        runtime_root=runtime_root,
-        launch_agents_dir=launch_agents_dir,
-        env=env,
-        user_home=user_home,
-        platform=platform,
-    )["missing"]
 
 
 def _inspect_hooks_antigravity_watchdogs(

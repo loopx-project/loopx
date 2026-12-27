@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, cast
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, cast
 
 import hashlib
 import json
@@ -21,10 +22,30 @@ from ...control_plane.operator_inbox_binding import (
     local_private_config_snapshot,
 )
 from ...control_plane.todos.contract import normalize_todo_claimed_by
-from ..context_providers import build_context_provider
-from ..context_providers.base import ContextProvider
-from ..context_providers.openviking_scope import classify_openviking_scope
 from . import _SCOPED_FEEDBACK_ADAPTER as SCOPED_FEEDBACK_ADAPTER
+
+if TYPE_CHECKING:
+    from ..context_providers.base import ContextProvider
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ContextProvider": ("..context_providers.base", "ContextProvider"),
+    "build_context_provider": ("..context_providers", "build_context_provider"),
+    "classify_openviking_scope": ("..context_providers.openviking_scope", "classify_openviking_scope"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 REWARD_MEMORY_EXPERIMENT_SCHEMA_VERSION = "reward_memory_experiment_config_v1"
@@ -261,7 +282,7 @@ def validate_reward_memory_goal_agent_scope(
                 "private Reward Memory actor_peer_id must be the canonical "
                 "Goal-scoped Agent actor"
             )
-        provider_scope = classify_openviking_scope(str(binding.get("scope_ref") or ""))
+        provider_scope = _lazy("classify_openviking_scope")(str(binding.get("scope_ref") or ""))
         if (
             provider_scope.visibility != "private"
             or provider_scope.actor_scope_id != expected_actor
@@ -362,7 +383,7 @@ def preflight_reward_memory_experiment_config(
                     + "\n",
                     encoding="utf-8",
                 )
-                configured_provider = provider or build_context_provider(
+                configured_provider = provider or _lazy("build_context_provider")(
                     {
                         "provider": binding["provider_id"],
                         "provider_binary": binding.get("provider_binary"),

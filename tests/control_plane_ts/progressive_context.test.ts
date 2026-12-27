@@ -5,6 +5,7 @@ import {exploreResultWritebackAffordance} from "../../loopx/control_plane/capabi
 import {contextReadSectionDigests, initialContextReadPointers, inlineNormalWorkOpening, pendingInboxSettlementSelectors,
   prepareProgressiveContextDelivery, progressiveContextPlan} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
+import {evaluateGoalAgentContext} from "../../loopx/control_plane/goal_agent_context.ts";
 import {validateTurnContextContribution} from "../../loopx/control_plane/turn_driver/capability_context.ts";
 import {expandCliVisionAuditForRead, referenceExploreGuidance}
   from "../../loopx/control_plane/quota/turn_envelope_references.ts";
@@ -46,11 +47,12 @@ test("initial navigation carries only validated context for the bound Todo", () 
     },
     ...result.readback,
   };
-  const contribution = validateTurnContextContribution({
-    source: {...context, agent_id: agent.agent_id}, result,
+  const contributionFor = (source: typeof context) => validateTurnContextContribution({
+    source: {...source, agent_id: agent.agent_id}, result,
     registration: {capability_id: "fixture-context", hook_id: "fixture.context", readback_slots: ["fixture_status"],
       max_result_bytes: 4096},
   });
+  const contribution = contributionFor(context);
   const admitted = {...context, turn_context_contributions: [contribution]};
   const path = "/turn_context_contributions/";
   const contributionPointers = (value: Record<string, unknown>) =>
@@ -60,6 +62,44 @@ test("initial navigation carries only validated context for the bound Todo", () 
     [path + "0/context_fields", path + "0/instructions"]);
   assert.ok(inlineNormalWorkOpening(context, {}));
   assert.equal(inlineNormalWorkOpening(admitted, {}), undefined);
+  const scope = {goal_id: identity.goal_id, agent_id: identity.agent_id, todo_id: identity.todo_id};
+  const guidance = evaluateGoalAgentContext({phase: "before_plan", scope,
+    capability_improvement: {mode: "bounded", max_trials: 0}});
+  assert.ok(guidance);
+  const withGuidance = {...context, interaction_contract: {...context.interaction_contract, agent_context: guidance}};
+  const address = "/interaction_contract/agent_context";
+  const planning = (packet: Record<string, unknown>) =>
+    initialContextReadPointers(packet, []).filter(path => path === address);
+  assert.deepEqual(planning(context), []);
+  assert.deepEqual(planning(withGuidance), [address]);
+  const both = {...withGuidance, turn_context_contributions: [contributionFor(withGuidance)]};
+  assert.deepEqual(contributionPointers(both), contributionPointers(admitted));
+  assert.deepEqual(planning(both), [address]);
+  assert.equal(inlineNormalWorkOpening(withGuidance, {}), undefined);
+  for (const mismatch of [{phase: "after_delegate_result"}, {authority: "other"},
+    {scope: {...scope, todo_id: "other"}}, {scope: {...scope, agent_id: "other"}}, {scope: {...scope, goal_id: "other"}}])
+    assert.deepEqual(planning({...context, interaction_contract: {...context.interaction_contract,
+      agent_context: {...guidance, ...mismatch}}}), []);
+  for (const altered of [
+    {...withGuidance, should_run: false},
+    {...withGuidance, normal_delivery_allowed: false},
+    {...withGuidance, goal_id: "other"},
+    {...withGuidance, agent_identity: {...agent, agent_id: "other"}},
+    {...withGuidance, selected_todo: {todo_id: "other"}},
+    {...withGuidance, heartbeat_receipt: {...context.heartbeat_receipt, settlement_binding_owed: true}},
+    {...withGuidance, interaction_contract: {...withGuidance.interaction_contract,
+      cli_channel: {...context.interaction_contract.cli_channel, selection_required: true}}},
+  ]) assert.deepEqual(planning(altered), []);
+  const staged = {...both, effective_action: "autonomous_replan_required", normal_delivery_allowed: false,
+    replan_action_packet: {schema_version: "replan_action_packet_v0", decision: "replan_required", review: "read review"},
+    interaction_contract: {...both.interaction_contract,
+      agent_channel: {...context.interaction_contract.agent_channel, delivery_allowed: false},
+      cli_channel: {spend_allowed_now: false, settlement_identity: identity}}};
+  assert.deepEqual(planning(staged), [address]);
+  assert.deepEqual(contributionPointers(staged), []);
+  assert.deepEqual(planning({...staged, replan_action_packet: {...staged.replan_action_packet, settlement_only: true}}), []);
+  assert.deepEqual(planning({...staged, heartbeat_receipt: {...context.heartbeat_receipt,
+    settlement_identity: {...identity, effect_id: "other"}}}), []);
   for (const unbound of [
     context,
     {...admitted, normal_delivery_allowed: false},
@@ -872,9 +912,12 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
           reason: "Adopt goal objective. " + FULL_OUTCOME_READ_GUIDANCE,
           content: {
             status: "loaded", ok: true, read_complete: true,
-            outcome_context: {coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
+            provider_revision: "current", decision_read_from_provider: true, legacy_fallback_used: false,
+            outcome_context: {schema_version: "outcome_context_navigation_v1", goal_id: "goal-unscoped",
+              agent_id: "a1", todo_id: "todo-cur", outcome_revision: 1, provider_revision: "current",
+              coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
             goal_acceptance_contract: {outcome_requirements: {
-              schema_version: "loopx_goal_outcomes_v0", outcomes: structuredClone(outcomes),
+              schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 1, outcomes: structuredClone(outcomes),
             }},
           },
         }]},
@@ -901,6 +944,11 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
   assert.ok(!wcDeferredPaths.includes("2/requirements"), "suggested outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("8/requirements"), "unlinked work can still carry current constraints");
   assert.ok(wcDeferredPaths.includes("8/sources"), "unlinked evidence remains selectable");
+  const stale = structuredClone(payload);
+  stale.interaction_contract.agent_channel.work_context.sources[0].content.provider_revision = "newer";
+  const stalePlan = progressiveContextPlan({payload: stale, surface: "quota_packet"}) as typeof plan;
+  assert.ok(!stalePlan.deferred.some(item => item.path[0] === "interaction_contract" && item.path.at(-1) === "requirements"),
+    "a stale relationship cannot hide required criteria in the captured source");
   const phDeferredPaths = plan.deferred
     .filter(item => item.path[0] === "planning_horizon")
     .map(item => item.path.slice(-2).join("/"));

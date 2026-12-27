@@ -1141,7 +1141,10 @@ def test_explore_uses_its_own_incremental_budget_and_real_result_log(tmp_path):
         "reference_decision_ref", "adoption", "information_gain", "goal_gain", "evidence_refs", "lesson",
     }
     assert example["previous_review"]["reference_decision_ref"] == control["previous_decision_ref"]
-    assert {example["previous_review"][key] for key in ("adoption", "information_gain", "goal_gain")} == {"unknown"}
+    assert example["previous_review"]["adoption"] == "unknown"
+    assert example["previous_review"]["information_gain"] == "new_evidence"
+    assert example["previous_review"]["goal_gain"] == "unknown"
+    assert example["previous_review"]["evidence_refs"]
     assert set(example["explore_review"]) >= {"revision", "disposition", "considered_refs", "reason"}
     assert example["explore_review"]["revision"] == basis["revision"]
     basis_ref = control["explore_basis"]

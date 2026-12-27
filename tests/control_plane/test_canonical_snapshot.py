@@ -273,3 +273,54 @@ def test_unicode_order_is_code_point_order_across_runtimes():
         page["goal_acceptance_work_guards"] = {}
     result, _ = read(source)
     assert result["todo_ids"] == ["z", "\ue000", "🙂"]
+
+
+@pytest.mark.parametrize("status", ["current", "delivered"])
+def test_confirmed_row_omission_requires_matching_explicit_proof(status):
+    from loopx.control_plane.coordination.local_authority import (
+        LocalCoordinationAuthorityUnavailable,
+        validate_canonical_todo_read,
+    )
+
+    witness = {"provider_revision": "r1", "changed": status == "delivered",
+               "attempt": 1, "target": "latest"}
+    payload = {
+        "status": "loaded", "source_authority": "sqlite_v0",
+        "decision_read_from_provider": True, "legacy_fallback_used": False,
+        "provider_revision": "r1", "todos": [],
+        "todo_read_model": {"schema_version": "loopx_todo_domain_read_record_v0", "todo_count": 3},
+        "projection_readback": {"provider_revision": "r1", "observed_provider_revision": "r1",
+                                "status": status, "next_action": "finish"},
+    }
+    kwargs = {"goal_id": "goal-a", "projection_readback": witness, "omit_confirmed_todos": True}
+    assert validate_canonical_todo_read(payload, **kwargs) == payload
+    for change in [{"omit_confirmed_todos": False}, {"projection_readback": None}]:
+        with pytest.raises(LocalCoordinationAuthorityUnavailable):
+            validate_canonical_todo_read(payload, **{**kwargs, **change})
+    for mutation in ["missing_proof", "wrong_revision", "wrong_observed", "retry", "pending",
+                     "unexpected_rows", "missing_count", "negative_count", "boolean_count"]:
+        corrupt = deepcopy(payload)
+        if mutation == "missing_proof":
+            del corrupt["projection_readback"]
+        elif mutation == "wrong_revision":
+            corrupt["projection_readback"]["provider_revision"] = "r0"
+        elif mutation == "wrong_observed":
+            corrupt["provider_revision"] = "r2"
+            corrupt["projection_readback"]["observed_provider_revision"] = "r2"
+        elif mutation == "retry":
+            corrupt["projection_readback"]["next_action"] = "retry"
+        elif mutation == "pending":
+            corrupt["projection_readback"]["status"] = "pending"
+        elif mutation == "unexpected_rows":
+            corrupt["todos"] = [{"todo_id": "a"}]
+        elif mutation == "missing_count":
+            del corrupt["todo_read_model"]["todo_count"]
+        else:
+            corrupt["todo_read_model"]["todo_count"] = -1 if mutation == "negative_count" else True
+        with pytest.raises(LocalCoordinationAuthorityUnavailable):
+            validate_canonical_todo_read(corrupt, **kwargs)
+    # Pending delivery retains the complete retry source, even with the opt-in.
+    pending = deepcopy(payload)
+    pending["todos"] = [{"todo_id": key} for key in "abc"]
+    pending["projection_readback"].update(status="pending", next_action="retry")
+    assert validate_canonical_todo_read(pending, **kwargs) == pending

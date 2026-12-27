@@ -140,7 +140,7 @@ def extract_visible_history_prefix(
 
     prefix_events: list[dict[str, Any]] = []
     boundary_found = False
-    has_native_codex_schema = False
+    has_native_codex_schema = None
     raw_lines = rollout_path.read_text(encoding="utf-8").splitlines()
     for line_no, raw_line in enumerate(raw_lines, start=1):
         stripped = raw_line.strip()
@@ -152,8 +152,13 @@ def extract_visible_history_prefix(
             raise ValueError(f"Malformed JSONL at rollout line {line_no}") from exc
         if not isinstance(event, dict):
             raise ValueError(f"Rollout line {line_no} must be a JSON object")
-        if "ordinal" in event and "seq" not in event:
-            has_native_codex_schema = True
+        native = "ordinal" in event
+        if has_native_codex_schema is None:
+            has_native_codex_schema = native
+        if native != has_native_codex_schema or (native and "seq" in event):
+            raise ValueError("Mixed sequence formats in rollout prefix")
+        if native and event["ordinal"] != len(prefix_events):
+            raise ValueError("Native rollout must have contiguous ordinals starting at zero")
         ev_seq, ev_turn = _extract_event_seq_and_turn_id(event)
         if ev_seq is None:
             raise ValueError(
@@ -167,6 +172,15 @@ def extract_visible_history_prefix(
             break
         prefix_events.append(event)
         if ev_turn == turn_id and ev_seq == seq:
+            if native:
+                payload = event.get("payload")
+                if (
+                    event.get("type") != "event_msg"
+                    or not isinstance(payload, dict)
+                    or payload.get("type") != "task_complete"
+                    or payload.get("turn_id") != turn_id
+                ):
+                    raise ValueError("Native boundary requires task_complete for the exact turn")
             boundary_found = True
             break
 
@@ -177,6 +191,49 @@ def extract_visible_history_prefix(
 
     visible_sha256 = _canonical_sha256(prefix_events)
     return prefix_events, visible_sha256
+
+
+def _check_session_copies(external_state: Path, visible_sha256: str) -> None:
+    """The bundle has only one witnessed cursor, including for raw worker copies."""
+    for path in (external_state / "terminal_sessions").rglob("*.jsonl"):
+        with path.open(encoding="utf-8") as stream:
+            events = [json.loads(line) for line in stream if line.strip()]
+        if _canonical_sha256(events) != visible_sha256:
+            raise ValueError("Unverified terminal session outside the visible history prefix")
+
+
+def _check_embedded_settlements(authority: Path, settled: set[str]) -> None:
+    """Cross-check captured worker journals without modifying any authority state."""
+    if not authority.exists():
+        return
+    if (authority / "benchmark-pending-turn.json").exists():
+        raise ValueError("Checkpoint contains a pending benchmark turn")
+    seen = set()
+    for path in authority.glob("goals/*/turns/*.json"):
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(entry, dict) or entry.get("status") != "committed":
+            raise ValueError("Checkpoint contains an uncommitted turn")
+        try:
+            if entry["quota_spend"]["appended"] is False:
+                continue
+            receipt = entry["receipt"]
+            effect = receipt["settlement_effect_id"]
+            identity = entry["plan"]["transaction"]["settlement_plan"]["identity"]
+            if (
+                entry["quota_spend"]["appended"] is not True
+                or receipt["ok"] is not True
+                or not entry["turn_key"]
+                or receipt["turn_key"] != entry["turn_key"]
+                or not isinstance(effect, str)
+                or not effect
+                or effect != identity["effect_id"]
+            ):
+                raise ValueError("Checkpoint settlement receipt mismatch")
+        except (KeyError, TypeError) as exc:
+            raise ValueError("Incomplete checkpoint settlement receipt") from exc
+        seen.add(effect)
+    if not seen or not seen.issubset(settled):
+        raise ValueError("Checkpoint replay barrier lacks verified settlement coverage")
 
 
 def _validate_loopx_state_dir(loopx_state_dir: Path) -> dict[str, Any]:
@@ -196,6 +253,7 @@ def _validate_loopx_state_dir(loopx_state_dir: Path) -> dict[str, Any]:
     settled_effects = quota.get("settled_effect_ids", [])
     if not isinstance(settled_effects, list) or any(not isinstance(item, str) or not item for item in settled_effects):
         raise ValueError("loopx_state quota.json settled_effect_ids must be a list of non-empty strings")
+    _check_embedded_settlements(loopx_state_dir / "terminal_authority", set(settled_effects))
     return {
         "ledger_files": list(required),
         "settled_effect_ids": sorted(set(settled_effects)),
@@ -462,6 +520,7 @@ def pack_bench_ckpt(
     prefix_events, visible_history_sha256 = extract_visible_history_prefix(
         rollout_path, turn_id=turn_id, seq=seq
     )
+    _check_session_copies(external_state, visible_history_sha256)
     scorer_template = _relative_scorer_argv(
         scorer_argv, workspace=workspace, external_state=external_state
     )
@@ -609,14 +668,19 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
     if not isinstance(session_meta, dict):
         raise ValueError("summary_only_archive_rejected: missing native_session metadata")
     rollout_file = root / "components" / "native_session" / str(session_meta.get("rollout_filename", ""))
-    _, observed_history_sha = extract_visible_history_prefix(
+    prefix, observed_history_sha = extract_visible_history_prefix(
         rollout_file,
         turn_id=str(session_meta.get("turn_id", "")),
         seq=int(session_meta.get("seq", -1)),
     )
+    with rollout_file.open(encoding="utf-8") as stream:
+        event_count = sum(bool(line.strip()) for line in stream)
+    if len(prefix) != session_meta.get("event_count") or len(prefix) != event_count:
+        raise ValueError("Frozen rollout must contain exactly the visible history prefix")
     if observed_history_sha != session_meta.get("visible_history_sha256"):
         raise ValueError("visible_history_sha256 mismatch against materialized rollout prefix")
 
+    _check_session_copies(root / "components" / "external_state", observed_history_sha)
     receipt_file = root / "components" / "score_receipt" / "score-receipt.json"
     if not receipt_file.is_file():
         raise ValueError("Checkpoint missing score-receipt.json")
@@ -802,6 +866,8 @@ def qualify_local_bench_ckpt(
     checkpoint_root = _physical(checkpoint_root, must_exist=True)
     output_dir = _physical(output_dir, must_exist=False)
     verified = verify_bench_ckpt(checkpoint_root, expected_sha256=expected_sha256)
+    if not verified["settled_effect_ids"]:
+        raise ValueError("No historical effect available for replay qualification")
     output_dir.mkdir(mode=0o700)
 
     managed_dir = output_dir / "restore-a-managed"
@@ -837,19 +903,20 @@ def qualify_local_bench_ckpt(
         probe_file.unlink()
 
     # Prove historical side-effect replay barrier rejects historical settled effect IDs.
-    replay_blocked = True
     settled_ids = verified["settled_effect_ids"]
-    if settled_ids:
-        for clone_dir in (managed_dir, attached_dir):
+    fresh_id = "fresh-post-ckpt-effect-001"
+    while fresh_id in settled_ids:
+        fresh_id += "-new"
+    for clone_dir in (managed_dir, attached_dir):
+        for effect_id in settled_ids:
             try:
-                assert_not_historical_effect_replay(clone_dir, settled_ids[0])
-                replay_blocked = False
+                assert_not_historical_effect_replay(clone_dir, effect_id)
             except ValueError as err:
                 if "historical_side_effect_replay_blocked" not in str(err):
                     raise
-            assert_not_historical_effect_replay(clone_dir, "fresh-post-ckpt-effect-001")
-    if not replay_blocked:
-        raise RuntimeError("Historical side-effect replay was not rejected")
+            else:
+                raise RuntimeError("Historical side-effect replay was not rejected")
+        assert_not_historical_effect_replay(clone_dir, fresh_id)
 
     # Re-verify sealed checkpoint integrity after dual restores.
     reverified = verify_bench_ckpt(checkpoint_root, expected_sha256=expected_sha256)

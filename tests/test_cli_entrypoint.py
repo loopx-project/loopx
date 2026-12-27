@@ -1004,8 +1004,10 @@ assert "loopx.cli" not in sys.modules
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("operation", ["list", "show"])
 def test_capability_discovery_does_not_activate_providers_and_keeps_disabled_default_off(
     tmp_path: Path,
+    operation: str,
 ) -> None:
     from loopx.extensions.runtime import default_extension_state_file, disable_extension, install_extension
     from tests.capabilities.test_capability_extension_registry import _write_manifest
@@ -1022,6 +1024,7 @@ def test_capability_discovery_does_not_activate_providers_and_keeps_disabled_def
         f"#!{sys.executable}\nraise AssertionError('discovery cannot run a provider')\n",
         encoding="utf-8",
     )
+    discovery_args = [operation, "sample-report"] if operation == "show" else [operation]
 
     script = f"""
 import json
@@ -1043,18 +1046,30 @@ from loopx.entrypoint import main
 assert main([
     "--registry", {str(tmp_path / "absent.json")!r},
     "--runtime-root", {str(runtime)!r},
-    "--format", "json", "capability", "show", "sample-report",
+    "--format", "json", "capability", *{discovery_args!r},
     "--extension-manifest", {str(manifest)!r},
 ]) == 0
 assert "loopx.cli" not in sys.modules
+assert "loopx.extensions.capability_admission" not in sys.modules
+assert "loopx.history" not in sys.modules
+assert "loopx.capabilities.repository_change_window.git_hook" not in sys.modules
+assert "loopx.capabilities.repository_change_window.interaction_hook" not in sys.modules
+assert "loopx.control_plane.capability_hooks" not in sys.modules
 """
     before = {str(p): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     result = run_isolated_script(script, environment={"PATH": str(tmp_path / "no-node")})
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
-    assert payload["schema_version"] == "loopx_capability_detail_v0"
-    assert payload["capability"]["origin"] == "extension"
-    assert payload["capability"]["provider_state"] == {
+    if operation == "show":
+        assert payload["schema_version"] == "loopx_capability_detail_v0"
+        capability = payload["capability"]
+    else:
+        assert payload["schema_version"] == "loopx_capability_catalog_v0"
+        capability = next(
+            item for item in payload["capabilities"] if item["id"] == "sample-report"
+        )
+    assert capability["origin"] == "extension"
+    assert capability["provider_state"] == {
         "declared": True,
         "installed": True,
         "enabled": False,
@@ -1182,7 +1197,7 @@ assert (chat.host, chat.port) == ("127.0.0.1", 8767)
 assert (dashboard.host, dashboard.port) == (chat.host, chat.port)
 assert release.canary_command == "release-qualification"
 assert release.manifest_json.name == "receipt.json"
-assert "loopx.chat_server" not in sys.modules
+assert "loopx.chat.server" not in sys.modules
 assert "loopx.control_plane.testing.release_commit_qualification" not in sys.modules
 """
     )
@@ -1252,7 +1267,7 @@ def test_selected_routes_defer_heavy_subsystems(tmp_path: Path) -> None:
         ],
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_server",
+            "loopx.chat.server",
             "loopx.dashboard_launcher",
             "loopx.cli_commands.benchmark_dispatch",
             "loopx.capabilities.issue_fix.workflow_plan",
@@ -1361,9 +1376,9 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
         cases,
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_manager",
-            "loopx.chat_agent",
-            "loopx.chat_store",
+            "loopx.chat.manager",
+            "loopx.chat.agent",
+            "loopx.chat.store",
             "loopx.capabilities.issue_fix.pr_wait_reconcile",
             "loopx.capabilities.explore.result_log",
             "loopx.capabilities.progress_review.receipt",
@@ -1388,6 +1403,18 @@ def test_selected_subcommand_errors_keep_full_diagnostics_without_loading_the_fa
     selected = run_cli_batch("loopx.entrypoint", cases, forbidden_modules=("loopx.cli",), environment=env)
     assert all(result["returncode"] == 2 and result["stderr"] for result in selected)
     assert selected == run_cli_batch("loopx.cli", cases, environment=env)
+
+
+def test_automation_cadence_uses_existing_cli_without_loading_full_facade(tmp_path: Path) -> None:
+    registry, runtime = write_command_fixture(tmp_path)
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    cases = [
+        ["automation-cadence", "--help"],
+        [*prefix, "automation-cadence", "--goal-id", "unregistered"],
+        [*prefix, "automation-cadence", "--goal-id", "perf-goal", "--execute"],
+    ]
+    selected = run_cli_batch("loopx.entrypoint", cases, forbidden_modules=("loopx.cli", "loopx.chat"))
+    assert selected == run_cli_batch("loopx.cli", cases)
 
 
 def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> None:
@@ -1462,6 +1489,7 @@ def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> 
         ["host-mode-plan", "--goal-id", "fixture-goal", "--host-identity", "unknown"],
         [*cap_prefix, "list", "--unknown"],
         [*cap_prefix, "show", "absent-capability"],
+        [*cap_prefix, "inspect", "--goal-id", ""],
         [*cap_prefix, "list", "--extension-manifest", str(invalid_manifest)],
         ["history", "unknown-action"],
         ["history", "--limit", "invalid"],
@@ -1873,6 +1901,11 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
     assert ("loopx preset list" in paths) is ready
 
     for argv, detail in [
+        (["--bad-global", "performance-diagnosis", "inspect", "--profile-json", "missing"], "--bad-global"),
+        (["--format=json", "--bad-global", "version"], "--bad-global"),
+        (["-", "version"], "invalid choice"),
+        (["-1", "version"], "invalid choice"),
+        (["--format", "yaml", "--bad-global", "version"], "invalid choice"),
         (["--registry"], "expected one argument"),
         (["performance-diagnosis", "unknown"], "invalid choice"),
         (["performance-diagnosis", "inspect"], "--profile-json"),
@@ -1883,6 +1916,7 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
         assert invalid.value.code == 2
         error = capsys.readouterr().err
         assert detail in error and "unavailable in the standalone core" not in error
+        assert "choose from )" not in error
         if argv == ["--registry"]:
             assert "{}" not in error
             assert "COMMAND" in error.upper()

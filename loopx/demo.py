@@ -1,18 +1,33 @@
 from __future__ import annotations
 
 from pathlib import Path
+from importlib import import_module
 import stat
 from typing import Any
 
-from .bootstrap import (
-    DEFAULT_DOMAIN,
-    bootstrap_project,
-)
-from .paths import select_default_runtime_root, validate_goal_id_path_segment
-from .quota import build_quota_should_run
-from .state_refresh import refresh_state_run
-from .status import collect_status
-from .control_plane.todos.mutation_api import add_goal_todo
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_DOMAIN": (".bootstrap", "DEFAULT_DOMAIN"),
+    "bootstrap_project": (".bootstrap", "bootstrap_project"),
+    "select_default_runtime_root": (".paths", "select_default_runtime_root"),
+    "validate_goal_id_path_segment": (".paths", "validate_goal_id_path_segment"),
+    "build_quota_should_run": (".quota", "build_quota_should_run"),
+    "refresh_state_run": (".state_refresh", "refresh_state_run"),
+    "collect_status": (".status", "collect_status"),
+    "add_goal_todo": (".control_plane.todos.mutation_api", "add_goal_todo"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DEFAULT_DEMO_PROJECT = Path("/tmp/loopx-demo")
@@ -118,7 +133,7 @@ def run_demo(
     user_todo: str,
     agent_todo: str,
 ) -> dict[str, Any]:
-    goal_id = validate_goal_id_path_segment(goal_id)
+    goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
     objective = _require_non_blank_text(objective, flag="--objective")
     user_todo = _require_non_blank_text(user_todo, flag="--user-todo")
     agent_todo = _require_non_blank_text(agent_todo, flag="--agent-todo")
@@ -126,7 +141,7 @@ def run_demo(
     runtime_root = (
         validate_demo_directory_target(runtime_root, flag="--runtime-root")
         if runtime_root is not None
-        else select_default_runtime_root()
+        else _resolve("select_default_runtime_root")()
     )
     registry_path = project / ".loopx" / "registry.json"
     goal_doc = project / "GOAL.md"
@@ -141,13 +156,13 @@ def run_demo(
         goal_doc.write_text(f"{objective}\n", encoding="utf-8")
         goal_doc_action = "created"
 
-    bootstrap = bootstrap_project(
+    bootstrap = _resolve("bootstrap_project")(
         project=project,
         registry_path=registry_path,
         runtime_root=runtime_root,
         goal_id=goal_id,
         objective=objective,
-        domain=DEFAULT_DOMAIN,
+        domain=_resolve("DEFAULT_DOMAIN"),
         role="controller",
         parent_goal_id=None,
         state_file=None,
@@ -163,6 +178,7 @@ def run_demo(
         dry_run=False,
         sync_global=False,
     )
+    add_goal_todo = _resolve("add_goal_todo")
     user_todo_payload = add_goal_todo(
         registry_path=registry_path,
         goal_id=goal_id,
@@ -178,7 +194,7 @@ def run_demo(
         role="agent",
         text=agent_todo,
     )
-    refresh = refresh_state_run(
+    refresh = _resolve("refresh_state_run")(
         registry_path=registry_path,
         runtime_root_override=str(runtime_root),
         goal_id=goal_id,
@@ -189,13 +205,13 @@ def run_demo(
         dry_run=False,
         sync_global=False,
     )
-    status_payload = collect_status(
+    status_payload = _resolve("collect_status")(
         registry_path=registry_path,
         runtime_root_override=str(runtime_root),
         limit=5,
         goal_id=goal_id,
     )
-    quota = build_quota_should_run(status_payload, goal_id=goal_id)
+    quota = _resolve("build_quota_should_run")(status_payload, goal_id=goal_id)
     queue_item = _first_queue_item(status_payload, goal_id)
     state_file = bootstrap.get("state_file")
     return {

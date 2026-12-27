@@ -76,8 +76,8 @@ DAG, autonomous trading loop, transfer service or cross-venue portfolio engine.
 
 | Current code | Verified boundary |
 | --- | --- |
-| `loopx/chat_action_store.py` | Request digest, idempotency, state-checked proposals; built-in Goal/Todo actions only; `failed` is currently retryable |
-| `loopx/chat_actions.py` | Validates and applies built-in actions; local API invocation does not prove a human financial confirmation |
+| `loopx/control_plane/collaboration/action_store.py` | Request digest, idempotency, state-checked proposals; built-in Goal/Todo actions only; `failed` is currently retryable |
+| `loopx/chat/actions.py` | Validates and applies built-in actions; local API invocation does not prove a human financial confirmation |
 | `loopx/extensions/lark/event_collector.py` | Collector currently selects `im.message.receive_v1`; text readiness is not card-callback readiness |
 | `loopx/capabilities/manager_context/roundtrip.py` | Original-conversation return, receipt persistence and transport retry; context delegation is not transaction authority |
 | `deprecated/dashboard/src/data/chat.ts` | Typed-action schema paired with existing chat action details and controls |
@@ -194,8 +194,8 @@ separate linked workflow.
 
 The first implementation must be reviewed as one cross-entrypoint slice:
 
-- extend the canonical typed-action owner behind `loopx/chat_action_store.py`
-  and `loopx/chat_actions.py` only with a provider-neutral operation envelope;
+- extend the canonical typed-action owner behind `loopx/control_plane/collaboration/action_store.py`
+  and `loopx/chat/actions.py` only with a provider-neutral operation envelope;
 - add a separate authenticated `card.action.trigger` consumer beside the
   text-only path in `loopx/extensions/lark/event_collector.py`, preserving the
   existing WebSocket supervision and callback acknowledgement contract;

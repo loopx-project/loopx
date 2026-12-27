@@ -339,3 +339,46 @@ def test_settlement_qualification_and_malformed_inputs(monkeypatch: pytest.Monke
     assert ack_mod.watch_lane_continuation_todo_ids({"auto_evidence": "not-a-list"}) == []
     assert ack_mod.latest_monitor_replan_frontier_identity([{"agent_id": AGENT_ID, "classification": "quota_monitor_poll", "monitor_target": "bad"}], agent_id=AGENT_ID) is None
     assert ack_mod.autonomous_replan_ack_matches_frontier(_sample_ack(), {"frontier_identity": "f-1", "triggers": "bad"}) is True
+
+
+def test_ack_history_uses_o1_rpc_and_preserves_original_mappings_and_enums(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from enum import Enum
+
+    class EventKindEnum(str, Enum):
+        QUOTA = "quota_should_run"
+        REFRESH = "refresh_state"
+
+    calls: list[tuple[str, str]] = []
+    real_rpc = history_mod.effect_runtime_projection_result
+
+    def spy_rpc(method: str, params: Mapping[str, object]) -> object:
+        calls.append((method, str(params.get("operation"))))
+        return real_rpc(method, params)
+
+    monkeypatch.setattr(history_mod, "effect_runtime_projection_result", spy_rpc)
+
+    ref_a = {"goal_id": GOAL_ID, "goal_instance_id": GINST_A}
+    proxy = MappingProxyType(_sample_run(1, goal_ref=ref_a))
+    kept, changed = history_mod.drop_unowned_recorded_replan_acks(
+        [proxy, _sample_run(2)], goal_id=GOAL_ID, goal_ref=ref_a
+    )
+    assert calls == [("work_item.autonomous_replan_ack_history.project", "drop_unowned")]
+    assert changed is True and len(kept) == 1 and kept[0] is proxy
+
+    calls.clear()
+    candidates: list[dict[str, object]] = [{"turn_instance_id": f"turn:{i}"} for i in range(6)]
+    events: list[Mapping[str, object]] = [
+        {"event_kind": EventKindEnum.QUOTA, "event_id": "evt-0", "goal_id": GOAL_ID, "agent_id": AGENT_ID, "run_id": "guard:0", "recorded_at": "2026-08-19T12:00:00Z", "goal_ref": ref_a},
+        *[
+            {"event_kind": EventKindEnum.REFRESH, "goal_id": GOAL_ID, "agent_id": AGENT_ID, "run_id": f"turn:{i}", "recorded_at": f"2026-08-19T12:00:0{i + 1}Z", "goal_ref": ref_a, "details": {"autonomous_replan_recorded": True, "replan_obligation_id": OBLIGATION_ID}}
+            for i in range(6)
+        ],
+    ]
+    history_mod.attach_historical_ack_writeback_order(
+        candidates, events, goal_id=GOAL_ID, agent_id=AGENT_ID, obligation_id=OBLIGATION_ID,
+        guard_recorded_at=None, guard_turn_instance_id="guard:0", admission_event_id="evt-0", goal_ref=ref_a,
+    )
+    assert calls == [("work_item.autonomous_replan_ack_history.project", "attach_writeback_order")]
+    assert all(c["writeback_follows_admission"] is True for c in candidates)

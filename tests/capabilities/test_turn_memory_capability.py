@@ -320,7 +320,7 @@ def test_managed_turn_bound_context_reaches_host_and_capture_follows_settlement(
 
 @pytest.mark.parametrize("revoke_during_read", [False, True])
 def test_direct_chat_captures_only_the_committed_visible_exchange(tmp_path, monkeypatch, revoke_during_read):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     log = _install(tmp_path)
     _consent(tmp_path, "demo", "worker", recall=False, capture=["direct_chat"])

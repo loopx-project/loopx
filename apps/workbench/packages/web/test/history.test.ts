@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -110,6 +110,52 @@ test('reconnect replaces existing turns without deleting earlier pages or a newe
   const events = [event(1,'old'), event(4,'a'), event(8,'new')];
   const reset = { ...event(7,''), type: 'history.reset', data: { turns: ['a'], events: [event(2,'a'),event(7,'a')] } };
   assert.deepEqual(mergeHistory(events,[reset]).map(e => e.seq), [1,2,7,8]);
+});
+
+function startGoalQuery(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'goal-reconnect-'));
+  const store = new Store(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
+  const add = (turn: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turn, type, data);
+  add('a', 'turn.started', { text: 'foreground work' });
+  add('b', 'turn.started', { text: '/goal', control: true });
+  const reconnect = async (previous: StoredEvent[], after: number) => {
+    const data = await store.history.since('th', after);
+    const events = mergeHistory(previous, [{ threadId: 'th', turnId: null, type: 'history.reset', ts: '', seq: data.snapshotSeq, data }]);
+    return { events, snapshotSeq: data.snapshotSeq };
+  };
+  return { add, history: store.history, reconnect };
+}
+
+test('reconnect shows the foreground interruption once and keeps the completed /goal reply', async t => {
+  const { add, history, reconnect } = startGoalQuery(t);
+  add('b', 'message.delta', { text: 'working' });
+  add('b', 'turn.done', { stopReason: 'end_turn' });
+  const page = await history.page('th');
+  const interruption = add('a', 'turn.error', { code: 'interrupted' });
+  const first = await reconnect(page.events, page.snapshotSeq);
+  assert.deepEqual(first.events.filter(e => e.turnId === 'b'), page.events.filter(e => e.turnId === 'b'));
+  assert.deepEqual(first.events.filter(e => e.type === 'turn.error'), [interruption]);
+  assert.deepEqual(buildTimeline(first.events).items.filter(i => i.kind === 'error').map(i => i.turnId), ['a']);
+  assert.deepEqual(await reconnect(first.events, first.snapshotSeq), first);
+});
+
+test('a late /goal reply on reconnect leaves the next answer streaming', async t => {
+  const { add, history, reconnect } = startGoalQuery(t);
+  add('a', 'turn.done', { stopReason: 'end_turn' });
+  add('c', 'turn.started', { text: 'next task' });
+  add('c', 'message.delta', { text: 'still working' });
+  const page = await history.page('th');
+  add('b', 'message.delta', { text: 'goal status' });
+  add('b', 'turn.done', { stopReason: 'end_turn' });
+  const { events } = await reconnect(page.events, page.snapshotSeq);
+  const timeline = buildTimeline(events);
+  const answer = timeline.items.find(i => i.kind === 'assistant' && i.turnId === 'c');
+  assert.ok(answer?.kind === 'assistant');
+  assert.equal(answer.text, 'still working');
+  assert.equal(answer.done, false);
+  assert.equal(timeline.running, true);
 });
 
 test('an earlier page goes in front without dropping answers listed after their work', () => {

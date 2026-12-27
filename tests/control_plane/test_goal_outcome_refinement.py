@@ -480,8 +480,8 @@ def test_batched_refinement_receipt_survives_later_writeback_failure(acceptance_
 
 @pytest.mark.parametrize("change_requirements", [False, True])
 def test_referenced_native_plan_reviews_retained_requirements_before_owner_execution(conversation_check, change_requirements):
-    from loopx.chat_actions import ChatActionService
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.chat.actions import ChatActionService
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     project, cli, controller, _, _, call, _ = conversation_check
     requirement = {"id": "opening", "description": "Keep the introduction"}
     assert record(project, cli, refinement([requirement], "message:first"), "first")[0][0] == 0

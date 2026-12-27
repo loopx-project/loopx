@@ -13,7 +13,7 @@ import { testPythonCommand } from '../../scripts/test-python.mjs';
 // chat APIs use the existing synthetic workspace; no active runtime is touched.
 const serverCode = `
 import json,pathlib,sys
-from loopx.chat_server import ChatHTTPServer,ChatRequestHandler,default_chat_assets_dir
+from loopx.chat.server import ChatHTTPServer,ChatRequestHandler,default_chat_assets_dir
 s=ChatHTTPServer(('127.0.0.1',0),ChatRequestHandler)
 s.runtime_root=pathlib.Path(sys.argv[1]);s.assets_dir=default_chat_assets_dir();s.verbose=False
 print(json.dumps({'port':s.server_address[1]}),flush=True)

@@ -7,13 +7,12 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from ...control_plane.runtime.public_safety import SECRET_LIKE_SURFACE_PATTERN
 from ...public_safe_text import PUBLIC_SAFE_SLUG_PATTERN
+from .contract import TRIGGER_DECISION_SCHEMA
 
 
 REQUEST_SCHEMA = "periodic_report_run_request_v0"
 RUN_SCHEMA = "periodic_report_v0"
-TRIGGER_DECISION_SCHEMA = "periodic_report_trigger_decision_v0"
 
 _SOURCE_STATUSES = {"complete", "partial", "failed", "unknown"}
 _ARTIFACT_STATUSES = {"pending", "rendered", "failed", "unknown"}
@@ -138,11 +137,11 @@ def _reject_raw_keys(value: object, label: str) -> None:
     elif isinstance(value, list):
         for index, item in enumerate(value):
             _reject_raw_keys(item, f"{label}[{index}]")
-    elif isinstance(value, str) and (
-        _LOCAL_PATH_SURFACE_PATTERN.search(value)
-        or SECRET_LIKE_SURFACE_PATTERN.search(value)
-    ):
-        raise ValueError(f"{label} contains a private path or credential-like value")
+    elif isinstance(value, str):
+        from ...control_plane.runtime.public_safety import SECRET_LIKE_SURFACE_PATTERN
+
+        if _LOCAL_PATH_SURFACE_PATTERN.search(value) or SECRET_LIKE_SURFACE_PATTERN.search(value):
+            raise ValueError(f"{label} contains a private path or credential-like value")
 
 
 def _digest(value: object, *, prefix: str) -> str:

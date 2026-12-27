@@ -90,9 +90,13 @@ def test_pin_cli_path_preserves_parent_segments_after_directory_symlinks(
         pytest.skip("directory symlinks are unavailable in this environment")
 
     monkeypatch.chdir(tmp_path)
+    # Record what the caller actually opened. Windows and POSIX differ on
+    # how native file lookup handles a parent segment after a directory link.
+    registry_identity = os.stat("view/../registry.json")
+    runtime_identity = os.stat("view/../runtime")
     pinned = pin_cli_path("view/../registry.json")
-    assert os.path.samefile(pinned, actual_reg)
-    assert not os.path.samefile(pinned, decoy_reg)
+    assert Path(pinned).is_absolute() and ".." in Path(pinned).parts
+    assert os.path.samestat(os.stat(pinned), registry_identity)
 
     argv = explicit_global_cli_argv(
         SimpleNamespace(registry="view/../registry.json", runtime_root="view/../runtime"),
@@ -103,10 +107,10 @@ def test_pin_cli_path_preserves_parent_segments_after_directory_symlinks(
     other_cwd = tmp_path / "elsewhere"
     other_cwd.mkdir()
     monkeypatch.chdir(other_cwd)
-    assert os.path.samefile(argv[argv.index("--registry") + 1], actual_reg)
-    assert not os.path.samefile(argv[argv.index("--registry") + 1], decoy_reg)
-    assert os.path.samefile(argv[argv.index("--runtime-root") + 1], actual_rt)
-    assert not os.path.samefile(argv[argv.index("--runtime-root") + 1], decoy_rt)
+    for flag, identity in (("--registry", registry_identity), ("--runtime-root", runtime_identity)):
+        forwarded = Path(argv[argv.index(flag) + 1])
+        assert forwarded.is_absolute() and ".." in forwarded.parts
+        assert os.path.samestat(forwarded.stat(), identity)
 
 
 def test_pin_cli_path_anchors_leading_and_trailing_space_filenames_across_cwds(

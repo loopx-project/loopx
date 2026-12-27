@@ -13,7 +13,7 @@ import pytest
 from loopx.capabilities.native_chat.session_archive import (
     CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION,
 )
-from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
 
 def _make_store(tmp_path: Path) -> ChatSessionStore:
@@ -705,7 +705,7 @@ import sys
 from pathlib import Path
 
 import loopx.capabilities.native_chat.session_archive as session_archive_mod
-from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 target_soft = 256 if hard == resource.RLIM_INFINITY else min(256, hard)

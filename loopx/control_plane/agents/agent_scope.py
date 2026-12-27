@@ -7,8 +7,6 @@ from collections.abc import Mapping
 from ..effect_runtime import effect_runtime_projection_result
 from ..todos.contract import (
     TODO_TASK_CLASS_ADVANCEMENT,
-    normalize_todo_blocks_agent,
-    normalize_todo_bound_agent,
     normalize_todo_id,
 )
 from ..todos.todo_semantics import (
@@ -61,14 +59,6 @@ def _todo_task_class(item: Mapping[str, object]) -> str:
 
 def _todo_item_is_actionable_open(item: dict[str, object]) -> bool:
     return todo_item_is_actionable_open(item)
-
-
-def agent_scope_item_blocks_agent(item: Mapping[str, object]) -> str | None:
-    return normalize_todo_blocks_agent(item.get("blocks_agent"))
-
-
-def agent_scope_item_bound_agent(item: Mapping[str, object]) -> str | None:
-    return normalize_todo_bound_agent(item.get("bound_agent"))
 
 
 def _lane_context(work_lane_contract: dict[str, object] | None) -> dict[str, object]:

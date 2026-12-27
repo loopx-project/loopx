@@ -266,6 +266,47 @@ def observation_matches_material_state(
     )
 
 
+_TRANSIENT_UNKNOWN_MERGE_FIELDS = ("merge_state", "mergeability")
+_TRANSIENT_UNKNOWN_MERGE_VALUES = frozenset({"", "UNKNOWN"})
+
+
+def transient_unknown_merge_fields(
+    observation: Mapping[str, Any], material_state: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """Return merge fields transiently UNKNOWN relative to a verified prior observation."""
+
+    if (
+        observation.get("schema_version")
+        != MERGE_READINESS_OBSERVATION_SCHEMA_VERSION
+    ):
+        return ()
+    expected_fingerprint = _text(observation.get("material_fingerprint"))
+    prior_state = _mapping(observation.get("material_state"))
+    if (
+        len(expected_fingerprint) != 64
+        or not prior_state
+        or readiness_material_fingerprint(prior_state) != expected_fingerprint
+    ):
+        return ()
+
+    unknown_fields: list[str] = []
+    reconciled = dict(material_state)
+    for field in _TRANSIENT_UNKNOWN_MERGE_FIELDS:
+        current_value = _text(material_state.get(field)).upper()
+        prior_value = _text(prior_state.get(field)).upper()
+        if (
+            current_value in _TRANSIENT_UNKNOWN_MERGE_VALUES
+            and prior_value not in _TRANSIENT_UNKNOWN_MERGE_VALUES
+        ):
+            reconciled[field] = prior_value
+            unknown_fields.append(field)
+    if not unknown_fields:
+        return ()
+    if readiness_material_fingerprint(reconciled) != expected_fingerprint:
+        return ()
+    return tuple(unknown_fields)
+
+
 __all__ = [
     "MERGE_READINESS_OBSERVATION_SCHEMA_VERSION",
     "MERGE_READINESS_OBSERVATION_STORE_SCHEMA_VERSION",
@@ -276,4 +317,5 @@ __all__ = [
     "readiness_material_fingerprint",
     "readiness_material_state",
     "record_readiness_observation",
+    "transient_unknown_merge_fields",
 ]

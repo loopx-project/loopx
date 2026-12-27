@@ -1,7 +1,7 @@
 import { getLoopxHostId } from '../loopx/host-url';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
-import { applyReportSchedule, changeReportSchedule, previewReportSchedule, readReportSchedule, ReportScheduleError,
+import { applyReportSchedule, changeReportSchedule, previewReportSchedule, readReportSchedule, ReportScheduleError, reportWeekdays,
   type ReportScheduleRead, type ReportSchedulePlan, type ScheduleFields } from '../loopx/report-schedule';
 
 /** Mounted per Goal; collapsing/unmounting invalidates any late response, never retries a write. */
@@ -104,18 +104,19 @@ function ScheduleEditor({ token, goalId, readOnly, hostId }: Props & { hostId: s
             <legend>{t('loopx.reportSchedule.frequency')}</legend>
             <div className="report-schedule-frequency">{(['DAILY', 'WEEKLY'] as const).map(value => <label key={value}><input type="radio" name={`report-frequency-${goalId}`} checked={fields.frequency === value} onChange={() => change({ frequency: value })} />{t(value === 'DAILY' ? 'loopx.reportSchedule.daily' : 'loopx.reportSchedule.weekly')}</label>)}</div>
             {fields.frequency === 'WEEKLY' ? <div className="report-schedule-days" role="group" aria-label={t('loopx.reportSchedule.weekday')}>
-              {['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'].map((day, i) => <button type="button" className="goal-task-btn" aria-pressed={fields.day === day} key={day} onClick={() => change({ day })}>{t('loopx.reportSchedule.day', i)}</button>)}
+              {reportWeekdays.map((day, i) => <button type="button" className="goal-task-btn" aria-pressed={fields.day.split(',').includes(day)} key={day} onClick={() => change({ day: reportWeekdays.filter(d => d === day ? !fields.day.split(',').includes(d) : fields.day.split(',').includes(d)).join(',') })}>{t('loopx.reportSchedule.day', i)}</button>)}
             </div> : null}
+            {fields.frequency === 'WEEKLY' ? <><button type="button" className="goal-task-btn" onClick={() => change({ day: 'MO,TU,WE,TH,FR' })}>{t('loopx.reportSchedule.weekdays')}</button><p className="goal-acceptance-note">{t('loopx.reportSchedule.deliveryDays')}</p>{!fields.day ? <p role="status">{t('loopx.reportSchedule.chooseDay')}</p> : null}</> : null}
             <label className="goal-task-field"><span>{t('loopx.reportSchedule.time')}</span><input ref={timeField} type="time" required value={fields.time} onChange={e => change({ time: e.target.value })} /></label>
             <label className="goal-task-field"><span>{t('loopx.reportSchedule.startDate')}</span><input type="date" value={fields.startDate} onChange={e => change({ startDate: e.target.value })} /></label>
           </fieldset> : null}
-          {plan ? <div role="status"><p ref={confirmation} tabIndex={-1}>{t('loopx.reportSchedule.confirmHint')}</p><p>{fields.frequency === 'DAILY' ? t('loopx.reportSchedule.daily') : `${t('loopx.reportSchedule.weekly')} ${t('loopx.reportSchedule.day', ['MO','TU','WE','TH','FR','SA','SU'].indexOf(fields.day))}`} · {fields.time} · {String(read.configuration?.timezone)}{fields.startDate ? ` · ${fields.startDate}` : ''}</p></div> : null}
+          {plan ? <div role="status"><p ref={confirmation} tabIndex={-1}>{t('loopx.reportSchedule.confirmHint')}</p><p>{fields.frequency === 'DAILY' ? t('loopx.reportSchedule.daily') : `${t('loopx.reportSchedule.weekly')} ${fields.day.split(',').map(day => t('loopx.reportSchedule.day', reportWeekdays.indexOf(day))).join(' · ')}`} · {fields.time} · {String(read.configuration?.timezone)}{fields.startDate ? ` · ${fields.startDate}` : ''}</p></div> : null}
           <div className="goal-task-action-row">
             {plan ? <><button className="goal-task-btn is-primary" disabled={busy} onClick={() => void act(true)}>{t('loopx.reportSchedule.confirm')}</button><button className="goal-task-btn" disabled={busy} onClick={event => {
               focusStep.current = document.activeElement === event.currentTarget && document.hasFocus()
                 ? { id: generation.current, source: event.currentTarget, target: 'edit' } : null;
               setPlan(null);
-            }}>{t('loopx.reportSchedule.edit')}</button></> : <button className="goal-task-btn" disabled={busy || Boolean(unchanged) || !fields.time} onClick={event => void act(false, event.currentTarget)}>{t('loopx.reportSchedule.preview')}</button>}
+            }}>{t('loopx.reportSchedule.edit')}</button></> : <button className="goal-task-btn" disabled={busy || Boolean(unchanged) || !fields.time || (fields.frequency === 'WEEKLY' && !fields.day)} onClick={event => void act(false, event.currentTarget)}>{t('loopx.reportSchedule.preview')}</button>}
           </div>
         </> : null}
       </> : null}

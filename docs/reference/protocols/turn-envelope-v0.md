@@ -1314,8 +1314,11 @@ do not use them as wire-byte measurements.
 ### Execution boundary retention
 
 The envelope preserves complete `write_scope`, `available_capabilities`,
-`requires_parent_approval`, `guards` and `stop_condition` values, including
-literal path whitespace and explicit empty lists. Resolved checkpointed write
+`guards` and `stop_condition` values, including literal path whitespace and
+explicit empty lists. New projections omit the retired
+`coordination.requires_parent_approval` field for both roots and children.
+Historical executor envelopes still verify against their original signed
+boundary. Retiring the field grants no authority. Resolved checkpointed write
 approval retains every active scope; private approval entries stay on the
 authorized full-decision path. Display limits must not remove restrictions or
 change path patterns. The 8 KiB warning remains diagnostic.

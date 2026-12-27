@@ -164,13 +164,19 @@ next input. The saved label stays the preference. The original identity is
 checked every time and is preferred again when available. A disabled,
 replaced or unverified account stops work. No desktop login change, API
 fallback, in-flight switch or automatic replay is authorized by this setting.
+From 0.15.13, if only the desktop subscription's quota is unknown, other
+approved subscriptions with fresh, verified availability remain usable.
+Unknown quota never triggers a switch. A login mismatch or an interrupted
+handoff still blocks the entire owner.
 Check the last accepted Turn before retrying. Stop continuation before
 rolling back to an older Chat host that cannot enforce pins.
 
 托管 Codex 会话默认固定使用选定订阅。可通过本机账号配置
 `managed_subscription_failover: true` 开启自动切换。仅当近期观测确认首选订阅
 额度耗尽且尚未重置时，下一轮才借用获准且余量最多的订阅。原绑定保持不变，
-恢复后优先使用原订阅。认证异常、账号替换或额度不明时停止。此选项不会切换
+恢复后优先使用原订阅。从 0.15.13 起，桌面订阅的额度暂时未知时，其他刚刚确认
+可用的获准订阅仍可使用。额度未知的订阅会暂停，不触发切换。登录身份不匹配或
+交接中断时，所有订阅仍须等待核验。此选项不会切换
 桌面登录、启用付费 API 或重放已执行的请求。设为 false 可恢复固定订阅。
 
 ## The user task

@@ -531,10 +531,40 @@ test('conversation history and pending actions follow only the bound Core receiv
     assert.equal(read.coverage.truncated, true);
     assert.equal(read.coverage.sessionsInspected, 1);
     assert.equal(read.turns[0].gate.gateId, 'action:proposal');
-    assert.ok(h.core.history.some(r => r.path.endsWith('/original?message_order=tail&message_limit=80')));
-    assert.ok(h.core.history.some(r => r.path.endsWith('/original?turn_id=past&message_limit=24')));
+    assert.ok(h.core.history.some(r => r.path.endsWith('/original?message_order=tail&message_limit=80&turn_receipts=1')));
+    assert.ok(h.core.history.some(r => r.path.endsWith('/original?turn_id=past&message_limit=24&turn_receipts=1')));
     assert.ok(!h.core.history.some(r => r.path.includes('/sessions/sibling')));
     assert.equal((await h.call(resolve, decision)).outcome, 'applied');
+  } finally { await h.close(); }
+});
+
+test('completed handoff reads the registered member and exact receiver, never the executor', async () => {
+  const h = await inlineHarness();
+  try {
+    const parentThreadId = h.parent.id;
+    const route = 'inline-turns?parentThreadId=' + encodeURIComponent(parentThreadId);
+    const handoff = {
+      source: { goalId: 'g', goalInstanceId: 'instance', agentId: 'claude-code', host: 'codex-app' as const, sessionId: 'prior' },
+      model: 'model', effort: 'high', revision: 'rev', phase: 'completed' as const, sessionId: 'original', clientTurnId: 'turn',
+    };
+    h.loopx.bindings.update(parentThreadId, { goalInstanceId: null, goalAgentId: 'codex', managedAgentId: null, handoff });
+    h.core.proposal.context.session_id = 'sibling';
+    const read = await h.call(route);
+    assert.equal(read.coverage.sessionsInspected, 1);
+    assert.equal(read.permissions.goalInstanceId, 'instance');
+    assert.ok(read.turns.length && read.turns.every((t: { gate?: unknown }) => !t.gate));
+    assert.deepEqual(h.core.history.filter(r => r.path.startsWith('/api/chat/sessions?')).map(r => r.path),
+      ['/api/chat/sessions?goal_id=g&managed_agent_id=claude-code&session_id=original']);
+    await h.call('gates/action%3Aproposal/resolve', { parentThreadId, decision: 'approve' }, 409);
+    assert.equal(h.core.proposal.status, 'preview_ready');
+    h.loopx.bindings.update(parentThreadId, { handoff: { ...handoff, phase: 'activating' } });
+    assert.deepEqual((await h.call(route)).turns, []);
+    h.loopx.bindings.update(parentThreadId, { handoff: { ...handoff, source: { ...handoff.source, goalInstanceId: 'old' } } });
+    await h.call(route, undefined, 502);
+    h.loopx.bindings.update(parentThreadId, { handoff, goalInstanceId: 'other' });
+    await h.call(route, undefined, 502);
+    h.loopx.bindings.update(parentThreadId, { goalInstanceId: 'instance', managedAgentId: 'other' });
+    await h.call(route, undefined, 502);
   } finally { await h.close(); }
 });
 
@@ -585,9 +615,11 @@ test('ManagedGoals bounds per-session receipts and caches quota reads without sp
       sessionsTotal: 6, turnsReturned: 2, truncated: true });
     assert.equal(read.budget.tokensUsed, 17);
     assert.equal(existsSync(marker), false, 'Core quota projection prevents the CLI subprocess');
-    const eventPaths = h.core.history.filter(row => row.path.includes('/turns/bounded-turn-'));
-    assert.equal(eventPaths.length, 4, 'only the latest two completed messages in each of two sessions are inspected');
-    assert.ok(eventPaths.every(row => /bounded-session-[45]\//.test(row.path)), 'newest sessions are inspected first');
+    const pages = h.core.history.filter(row => row.path.includes('turn_receipts=1'));
+    assert.equal(pages.length, 2);
+    assert.ok(pages.every(row => /bounded-session-[45]\?message_order=tail&message_limit=4&/.test(row.path)));
+    assert.equal(h.core.history.some(row => row.path.includes('/events')), false);
+    assert.ok(read.turns.every(turn => /-[23]$/.test(turn.id)));
 
     const [first, second] = await Promise.all([managed.quota('quota-cache'), managed.quota('quota-cache')]);
     assert.deepEqual(first, second);

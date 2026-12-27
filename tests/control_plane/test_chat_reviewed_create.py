@@ -14,9 +14,9 @@ from canonical_authority_fixture import (
     managed_module_sqlite_runtime,
     promoted_create_fixture,
 )
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
@@ -158,7 +158,7 @@ def test_http_create_uses_goal_runtime(tmp_path, monkeypatch, provider, route, k
                 raise OSError("Interrupted after the reviewed Monitor was created")
 
             monitor_time = datetime.now(timezone.utc).replace(microsecond=0)
-            monkeypatch.setattr("loopx.chat_actions.now_utc", lambda: monitor_time)
+            monkeypatch.setattr("loopx.chat.actions.now_utc", lambda: monitor_time)
             monkeypatch.setattr("loopx.control_plane.todos.provider_create.now_local", lambda: monitor_time.isoformat())
             with monkeypatch.context() as fault:
                 fault.setattr(store, "apply", interrupt_after_create)

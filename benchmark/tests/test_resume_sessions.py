@@ -177,7 +177,9 @@ def resume_env(tmp_path, monkeypatch):
 import json, os, pathlib, sys, time, uuid
 args = sys.argv[1:]
 body = sys.stdin.read()
-session = args[-2] if "resume" in args else str(uuid.uuid4())
+# Planning may append a -c setting after the positional session ID.
+positional = [arg for i, arg in enumerate(args) if arg != "-c" and (not i or args[i - 1] != "-c")]
+session = positional[-2] if "resume" in args else str(uuid.uuid4())
 if os.environ.get("FORK_SESSION"):
     session = str(uuid.uuid4())
 home = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions"
@@ -238,14 +240,21 @@ def test_planning_heartbeat_and_turn_share_one_binding(
     if planning_mode == "turn":
         plan_env["LOOPX_VALIDATION_COMMAND_JSON"] = '["true"]'
     first = run_once(plan_env)
-    second = run_once(env)
-    third = run_once(env)
+    # The sealed trial includes task entry, mode and validator. Reusing a
+    # session must not silently change treatments between wakes.
+    continuation = plan_env if planning_mode == "turn" else env
+    second = run_once(continuation)
+    third = run_once(continuation)
     assert first["ok"] and second["ok"] and third["ok"]
     assert first["session"]["action"] == "start_new"
     assert second["session"]["action"] == third["session"]["action"] == "resume"
     assert len({r["session"]["session_id"] for r in (first, second, third)}) == 1
     assert binding(env)["session_id"] == first["session"]["session_id"]
     assert len(list((tmp_path / "logs/sessions").glob("*.jsonl"))) == 1
+    if planning_mode == "turn":
+        with pytest.raises(ValueError, match="Codex settings changed within a trial"):
+            run_once(env)
+        assert binding(env)["session_id"] == first["session"]["session_id"]
 
 
 def test_timeout_keeps_the_observed_session_for_next_heartbeat(tmp_path, monkeypatch):
@@ -389,9 +398,17 @@ def test_explicit_fresh_replaces_corrupt_shared_binding(tmp_path, monkeypatch):
     next((tmp_path / "runtime").glob("goals/*/turn-sessions/*.json")).write_text(
         "invalid"
     )
-    second = run_once(env | {"LOOPX_ITERATION_CONTEXT": "fresh"})
-    third = run_once(env)
+    fresh = env | {"LOOPX_ITERATION_CONTEXT": "fresh"}
+    with pytest.raises(ValueError, match="Codex settings changed within a trial"):
+        run_once(fresh)
+    # Keep the shared runtime, start the changed treatment with a new home.
+    fresh["LOOPX_CODEX_HOME"] = str(tmp_path / "fresh-home")
+    fresh["LOOPX_WAKE_LOG_DIR"] = str(tmp_path / "fresh-logs/wakes")
+    second = run_once(fresh)
     assert second["session"]["session_id"] != first["session"]["session_id"]
+    assert binding(env)["session_id"] == second["session"]["session_id"]
+    third = run_once(fresh | {"LOOPX_HOST_RETRY_SESSION_ID": second["session"]["session_id"]})
+    assert third["session"]["action"] == "resume"
     assert third["session"]["session_id"] == second["session"]["session_id"]
 
 
@@ -471,11 +488,11 @@ def test_native_codex_request_history_follows_session_action(tmp_path, monkeypat
         }
         if context is None:
             env.pop("LOOPX_ITERATION_CONTEXT")
+        else:
+            env["LOOPX_ITERATION_CONTEXT"] = context
         first = run_once(plan_stage(env, monkeypatch))
         next_input = "Current Todo input. Verified fixture receipt for the preceding work."
         monkeypatch.setattr("benchmark.runtime.worker.heartbeat_body", lambda *a, **kw: next_input)
-        if context == "fresh":
-            env["LOOPX_ITERATION_CONTEXT"] = "fresh"
         second = run_once(env)
         assert first["ok"] and second["ok"]
         resumed = context != "fresh"

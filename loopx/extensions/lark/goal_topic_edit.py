@@ -4,30 +4,62 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...agent_registry import registered_agent_ids_for_goal
-from ...control_plane.goals.configure_goal_service import (
-    configure_goal_with_global_sync,
-    _configure_goal_with_global_sync_unlocked,
-    resolve_configure_goal_sync_target,
-)
-from ...control_plane.projects.registry_codec import project_registry_transaction
-from ...global_registry import GlobalRegistryReduction, mutate_global_registry
-from ...history import load_registry
-from ...registry import read_json, registry_goals
-from .goal_channel_contracts import (
-    binding_for_goal,
-    bindings_for_goal,
-    read_goal_channel_binding,
-    operation_packet,
-    write_goal_channel_binding,
-)
-from .goal_channel_targets import (
-    goal_channel_target_for_name,
-    read_goal_channel_targets,
-)
+if TYPE_CHECKING:
+    from ...global_registry import GlobalRegistryReduction
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": ("loopx.agent_registry", "registered_agent_ids_for_goal"),
+    "configure_goal_with_global_sync": (
+        "loopx.control_plane.goals.configure_goal_service",
+        "configure_goal_with_global_sync",
+    ),
+    "_configure_goal_with_global_sync_unlocked": (
+        "loopx.control_plane.goals.configure_goal_service",
+        "_configure_goal_with_global_sync_unlocked",
+    ),
+    "resolve_configure_goal_sync_target": (
+        "loopx.control_plane.goals.configure_goal_service",
+        "resolve_configure_goal_sync_target",
+    ),
+    "project_registry_transaction": (
+        "loopx.control_plane.projects.registry_codec",
+        "project_registry_transaction",
+    ),
+    "GlobalRegistryReduction": ("loopx.global_registry", "GlobalRegistryReduction"),
+    "mutate_global_registry": ("loopx.global_registry", "mutate_global_registry"),
+    "load_registry": ("loopx.history", "load_registry"),
+    "read_json": ("loopx.registry", "read_json"),
+    "registry_goals": ("loopx.registry", "registry_goals"),
+    "binding_for_goal": ("loopx.extensions.lark.goal_channel_contracts", "binding_for_goal"),
+    "bindings_for_goal": ("loopx.extensions.lark.goal_channel_contracts", "bindings_for_goal"),
+    "read_goal_channel_binding": ("loopx.extensions.lark.goal_channel_contracts", "read_goal_channel_binding"),
+    "operation_packet": ("loopx.extensions.lark.goal_channel_contracts", "operation_packet"),
+    "write_goal_channel_binding": ("loopx.extensions.lark.goal_channel_contracts", "write_goal_channel_binding"),
+    "goal_channel_target_for_name": ("loopx.extensions.lark.goal_channel_targets", "goal_channel_target_for_name"),
+    "read_goal_channel_targets": ("loopx.extensions.lark.goal_channel_targets", "read_goal_channel_targets"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 @dataclass(frozen=True)
@@ -53,8 +85,9 @@ def resolve_existing_goal_topic(
     capture_scope: str | None,
 ) -> ExistingGoalTopic:
     """Caller holds the Goal binding mutation lock through validation and save."""
-    editing = binding_for_goal(
-        read_goal_channel_binding(binding_path),
+    read_binding = _resolve("read_goal_channel_binding")
+    editing = _resolve("binding_for_goal")(
+        read_binding(binding_path),
         goal_id,
         connection_id=connection_id,
     )
@@ -62,8 +95,8 @@ def resolve_existing_goal_topic(
         raise ValueError(
             "connection_id must name an enabled Lark connection for this Goal"
         )
-    target = goal_channel_target_for_name(
-        read_goal_channel_targets(target_path), str(editing.get("target_ref") or "")
+    target = _resolve("goal_channel_target_for_name")(
+        _resolve("read_goal_channel_targets")(target_path), str(editing.get("target_ref") or "")
     )
     if not target:
         raise ValueError("the existing connection target is unavailable")
@@ -82,7 +115,7 @@ def resolve_existing_goal_topic(
         raise ValueError("editing cannot reassign an existing Agent connection")
     agent_id = agent_id or stored_agent or None
     if not agent_id:
-        agents = registered_agent_ids_for_goal(goal)
+        agents = _resolve("registered_agent_ids_for_goal")(goal)
         if len(agents) == 1:
             agent_id = next(iter(agents))
     raw_routing = editing.get("routing")
@@ -101,7 +134,7 @@ def resolve_existing_goal_topic(
                 "upgrading a legacy connection must preserve its capture scope"
             )
         capture_scope = stored_scope
-    for sibling in bindings_for_goal(read_goal_channel_binding(binding_path), goal_id):
+    for sibling in _resolve("bindings_for_goal")(read_binding(binding_path), goal_id):
         if (
             sibling.get("connection_id") != connection_id
             and agent_id
@@ -133,7 +166,7 @@ def resolve_conversation_policy(
     that the route would then ignore.
     """
 
-    from ...chat_manager import manager_connection_executor_endpoint
+    from ...chat.manager import manager_connection_executor_endpoint
     from .goal_channel_transport import SAFE_PROFILE_PATTERN
 
     prior = (editing or {}).get("routing") or {}
@@ -172,7 +205,7 @@ def _unregister_async_inbox(
         error = "source registry path is required to unregister the Agent inbox"
         return {"ok": False, "error": error}, agent_id
     try:
-        return configure_goal_with_global_sync(
+        return _resolve("configure_goal_with_global_sync")(
             registry_path=registry_path,
             goal_id=goal_id,
             runtime_root_override=None,
@@ -193,7 +226,7 @@ class GoalTopicUpgradeError(OSError):
 
     def operation_packet(self, *, goal_id: str) -> dict[str, Any]:
         """Expose the upgrade recovery result through the existing API contract."""
-        return operation_packet(
+        return _resolve("operation_packet")(
             ok=False,
             goal_id=goal_id,
             operation="connect_topic",
@@ -230,27 +263,33 @@ def save_retiring_async_inbox(
         raise ValueError("the prior async inbox must identify its exact Agent")
     if registry_path is None:
         raise ValueError("source registry path is required to retire the Agent inbox")
-    with project_registry_transaction(
+    read_binding = _resolve("read_goal_channel_binding")
+    write_binding = _resolve("write_goal_channel_binding")
+    read_json_fn = _resolve("read_json")
+    goals_fn = _resolve("registry_goals")
+    load_reg = _resolve("load_registry")
+    reduction_cls = _resolve("GlobalRegistryReduction")
+    with _resolve("project_registry_transaction")(
         registry_path,
         operation="upgrade_lark_manager_route",
     ) as registry_transaction:
         source_before = registry_transaction.payload_copy()
-        binding_before = read_goal_channel_binding(binding_path)
-        target = resolve_configure_goal_sync_target(
+        binding_before = read_binding(binding_path)
+        target = _resolve("resolve_configure_goal_sync_target")(
             registry_path=registry_path, goal_id=goal_id, runtime_root_override=None
         )
         global_path = Path(target["target_global_registry"])
         shared_source = global_path.resolve() == registry_path.resolve()
         global_before_payload = (
-            source_before if shared_source else read_json(global_path)
+            source_before if shared_source else read_json_fn(global_path)
         )
         global_goal_before = next(
-            (g for g in registry_goals(global_before_payload) if g["id"] == goal_id),
+            (g for g in goals_fn(global_before_payload) if g["id"] == goal_id),
             None,
         )
         try:
             # The source lock spans cleanup, binding commit, and compensation.
-            cleanup = _configure_goal_with_global_sync_unlocked(
+            cleanup = _resolve("_configure_goal_with_global_sync_unlocked")(
                 registry_path=registry_path,
                 goal_id=goal_id,
                 runtime_root_override=None,
@@ -266,11 +305,11 @@ def save_retiring_async_inbox(
             restored = True
 
             def restore_binding() -> None:
-                if read_goal_channel_binding(binding_path) != binding_before:
-                    write_goal_channel_binding(binding_path, binding_before)
+                if read_binding(binding_path) != binding_before:
+                    write_binding(binding_path, binding_before)
 
             def restore_source() -> None:
-                if load_registry(registry_path) != source_before:
+                if load_reg(registry_path) != source_before:
                     registry_transaction.restore()
 
             def restore_global() -> None:
@@ -291,9 +330,9 @@ def save_retiring_async_inbox(
                         goals.append(global_goal_before)
                     else:
                         goals[index] = global_goal_before
-                    return GlobalRegistryReduction({**current, "goals": goals}, {})
+                    return reduction_cls({**current, "goals": goals}, {})
 
-                mutate_global_registry(global_path, "restore_lark_manager_route", reduce)
+                _resolve("mutate_global_registry")(global_path, "restore_lark_manager_route", reduce)
 
             for restore in (restore_binding, restore_source, restore_global):
                 try:
@@ -302,22 +341,22 @@ def save_retiring_async_inbox(
                     restored = False
             try:
                 global_after_payload = (
-                    load_registry(registry_path)
+                    load_reg(registry_path)
                     if shared_source
-                    else read_json(global_path)
+                    else read_json_fn(global_path)
                 )
                 global_goal_after = next(
                     (
                         g
-                        for g in registry_goals(global_after_payload)
+                        for g in goals_fn(global_after_payload)
                         if g["id"] == goal_id
                     ),
                     None,
                 )
                 restored = bool(
                     restored
-                    and read_goal_channel_binding(binding_path) == binding_before
-                    and load_registry(registry_path) == source_before
+                    and read_binding(binding_path) == binding_before
+                    and load_reg(registry_path) == source_before
                     and global_goal_after == global_goal_before
                 )
             except (OSError, ValueError, TimeoutError):

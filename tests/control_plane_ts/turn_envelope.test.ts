@@ -1,6 +1,7 @@
 import { EFFECTIVE_ACTIONS } from "../../loopx/control_plane/quota/effective_action.generated.ts";
 import { AGENT_SCOPE_FRONTIER_ACTIONS } from "../../loopx/control_plane/agents/agent_scope_frontier.generated.ts";
 import assert from "node:assert/strict";
+import { canonicalHash } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { deflateSync } from "node:zlib";
@@ -226,7 +227,8 @@ test("operation preflight optionally shares the existing normalized session line
   const envelope = buildTurnEnvelope({payload: complete, scheduler_execution_args: ""});
   const before = structuredClone(complete);
   const legacy = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: complete, envelope});
-  assert.equal(legacy.checkpointed_write_approval, true);
+  assert.deepEqual((envelope.boundary as JsonObject).checkpointed_boundary_authority,
+    (source.goal_boundary as JsonObject).checkpointed_boundary_authority);
   for (const carrier of [{envelope}, {complete_host_request: {
     schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"a".repeat(64)}`,
   }}]) {
@@ -521,6 +523,8 @@ test("complete recovery and historical readers share all admitted route facts", 
   for (const [effectiveAction, shouldRun, mustAttempt, delivery, quiet, userAction, route] of [
     ["normal_run", true, true, true, false, false, "ready_for_host"],
     ["control_plane_repair", true, true, true, false, false, "repair_required"],
+    ["boundary_projection_repair", true, true, false, false, false, "blocked"],
+    ["boundary_projection_repair", true, true, true, false, false, "repair_required"],
     ["autonomous_replan_required", true, true, false, false, false, "replan_required"],
     ["normal_run", true, false, false, false, false, "blocked"],
     ["normal_run", true, true, false, false, false, "blocked"],
@@ -1375,6 +1379,29 @@ test("large peer inventories retain scoped gates and signed detail without hidin
   }
 });
 
+test("historical executor signatures bind the original boundary even after retirement", () => {
+  const source = payload();
+  (source.goal_boundary as JsonObject).requires_parent_approval = ["publish"];
+  const complete = evaluateTurnEnvelope({operation: "compose_complete", payload: source, scheduler_execution_args: ""});
+  const envelope = buildTurnEnvelope({payload: complete, scheduler_execution_args: ""});
+  const request = {operation: "host_dispatch_context", payload: complete, envelope};
+  const expected = evaluateTurnEnvelope(request);
+  const boundary = envelope.boundary as JsonObject;
+  assert.equal(boundary.requires_parent_approval, undefined);
+  function sign() {
+    const hash = canonicalHash(turnEnvelopeActionSignatureDocument(envelope));
+    Object.assign(envelope.action_signature as JsonObject, {source_hash: hash, envelope_hash: hash});
+  }
+  boundary.requires_parent_approval = ["publish"];
+  sign();
+  assert.deepEqual(evaluateTurnEnvelope(request), expected);
+  for (const change of [{requires_parent_approval: []}, {requires_parent_approval: ["publish"], write_scope: ["**"]}]) {
+    Object.assign(boundary, change);
+    sign();
+    assert.throws(() => evaluateTurnEnvelope(request), /projection differs/);
+  }
+});
+
 test("Turn preserves checkpointed scope approval without lifting other gates", () => {
   const source = payload();
   const scope = source.goal_boundary as Record<string, unknown>;
@@ -1392,7 +1419,7 @@ test("Turn preserves checkpointed scope approval without lifting other gates", (
     schema_version: "checkpointed_boundary_authority_v0", active_count: 1,
     active_write_scope: ["src/**"],
   });
-  assert.deepEqual(boundary.requires_parent_approval, ["write", "publish", "production-action"]);
+  assert.equal(boundary.requires_parent_approval, undefined);
   for (const inactive of [
     {schema_version: "checkpointed_boundary_authority_v0", active_count: 0, active_write_scope: []},
     {schema_version: "unknown", active_count: 1, active_write_scope: ["**"]},
@@ -1426,7 +1453,7 @@ test("boundary obligations remain complete literals beyond display budgets", () 
   const envelope = buildTurnEnvelope({payload: source,
      scheduler_execution_args: ""});
   const projected = envelope.boundary as JsonObject;
-  for (const field of ["write_scope", "available_capabilities", "requires_parent_approval", "guards", "stop_condition"]) {
+  for (const field of ["write_scope", "available_capabilities", "guards", "stop_condition"]) {
     assert.deepEqual(projected[field], boundary[field], field);
     const changedSource = structuredClone(source);
     const changed = changedSource.goal_boundary as JsonObject;
@@ -1435,6 +1462,10 @@ test("boundary obligations remain complete literals beyond display budgets", () 
     assert.notDeepEqual(quotaActionSignatureDocument(changedSource),
       turnEnvelopeActionSignatureDocument(envelope), field);
   }
+  assert.equal(projected.requires_parent_approval, undefined);
+  const current = structuredClone(source);
+  delete (current.goal_boundary as JsonObject).requires_parent_approval;
+  assert.deepEqual(quotaActionSignatureDocument(current), quotaActionSignatureDocument(source));
   const approval = projected.checkpointed_boundary_authority as JsonObject;
   assert.deepEqual(approval.active_write_scope, scopes);
   assert.equal(approval.entries, undefined);
@@ -1445,7 +1476,7 @@ test("boundary obligations remain complete literals beyond display budgets", () 
 
 test("explicit empty boundary lists remain distinguishable from absent facts", () => {
   const source = payload();
-  source.goal_boundary = {write_scope: [], available_capabilities: [], requires_parent_approval: [], guards: [], stop_condition: ""};
+  source.goal_boundary = {write_scope: [], available_capabilities: [], guards: [], stop_condition: ""};
   const envelope = buildTurnEnvelope({payload: source,
      scheduler_execution_args: ""});
   assert.deepEqual(envelope.boundary, {rule: "stay_in_scope_or_stop", ...source.goal_boundary as JsonObject});
@@ -2452,7 +2483,7 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
   source.planning_horizon = {
     ...(source.planning_horizon as JsonObject ?? {}),
     core_goal: {
-      goal_id: "g1",
+      goal_id: source.goal_id,
       objective: "Deliver X",
       acceptance_contract: {
         checks: ["pytest"],
@@ -2522,12 +2553,13 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
   assert.equal((nonWcEnvelope.action_signature as JsonObject).matches, true);
 
   // Progressive context delivery: halved unread outcome pointers & lossless Turn-2 delta recovery.
+  const scope = {goal_id: source.goal_id, agent_id: source.agent_id, session_id: "s1", context_epoch: "ep-1"};
   const progReq1: JsonObject = {
     operation: "context_delivery",
     surface: "complete_turn",
     context: composed,
     capture_id: "c1".repeat(32),
-    scope: {goal_id: "g1", agent_id: "a1", session_id: "s1", context_epoch: "ep-1"},
+    scope,
     recovery: {path: "/tmp/c1/decision.json", sha256: "b".repeat(64)},
     native_projection: {
       path: "/tmp/c1/decision.json",
@@ -2552,7 +2584,7 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
     surface: "complete_turn",
     context: editedComposed,
     capture_id: "c2".repeat(32),
-    scope: {goal_id: "g1", agent_id: "a1", session_id: "s1", context_epoch: "ep-1"},
+    scope,
     recovery: {path: "/tmp/c2/decision.json", sha256: "d".repeat(64)},
     native_projection: {
       path: "/tmp/c2/decision.json",
@@ -2579,7 +2611,18 @@ test("C1 compose_complete deduplicates outcome_requirements across differing goa
     baseline: turn1Delivery,
     current: turn2FullDelivery,
   });
+  assert.equal(restored.mode, "delta");
   assert.deepEqual(restored.context, turn2Full.context);
+
+  // A peer can own the outcome without owning the consumer session. Even
+  // two identical cursor scopes must not override the actual Turn identity.
+  const peerScope = {...scope, agent_id: "a1"};
+  const peerFirst = {...progReq1, scope: peerScope};
+  const peerBaseline = applyTestChanges(peerFirst, evaluateTurnEnvelope(peerFirst).changes).delivery as JsonObject;
+  const peerNext = {...progReq2Base, scope: peerScope, baseline: peerBaseline,
+    continuity: {basis: "captured_file", capture_bytes_verified: true, target: peerBaseline.target}};
+  const peerResult = applyTestChanges(peerNext, evaluateTurnEnvelope(peerNext).changes);
+  assert.equal((peerResult.delivery as JsonObject).mode, "full");
 });
 
 test("C1 replanGoalContext and replanCliView resolve outcome_requirements_ref with intact distinct goal_objective", () => {

@@ -47,6 +47,21 @@ function prepareRequest(overrides: Record<string, unknown> = {}) {
   };
 }
 
+test("Vision prepare canonicalizes legacy lifecycle tokens and preserves custom open states", () => {
+  for (const [state, expected] of [
+    ["", "vision_patch_proposed"], ["closed", "vision_closed"], ["satisfied", "vision_closed"],
+    [" Vision-Satisfied ", "vision_closed"], ["vision_retired", "retired"],
+    ["vision_superseded", "superseded"], ["vision_no_followup", "no_followup"],
+    ["closed_no_followup", "no_followup"], ["no_follow_up", "no_followup"],
+    ["constructor", "constructor"], ["Custom-Open", "custom_open"],
+  ]) {
+    const prepared = buildVisionCheckpoint(prepareRequest({
+      agent_vision_packet: {state, vision_patch: {vision_summary: "Verify the export."}},
+    })).agent_vision as Record<string, unknown>;
+    assert.equal(prepared.state, expected, state);
+  }
+});
+
 test("authoring examples distinguish ordinary continuation from autonomous durable changes", () => {
   const existing = {vision_patch: {acceptance_summary: "Original evidence pending."}};
   for (const autonomous of [false, true]) {

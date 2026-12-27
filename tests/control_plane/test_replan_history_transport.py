@@ -2,7 +2,7 @@
 import json
 import time
 import pytest
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_monitor_followthrough_contract import (
     AGENT_ID as MONITOR_AGENT, GOAL_ID as MONITOR_GOAL, _write_fixture as write_monitor_fixture,
 )
@@ -12,6 +12,12 @@ from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, _run_cli, _spend_run_count, _write_fixture,
     DUE_MONITOR_TODO_ID, _append_newly_due_monitor, _initialize_fixture_authority,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "replan-history-transport"):
+        yield
 
 
 @pytest.mark.parametrize("watch_only", [True, False])
@@ -44,7 +50,6 @@ def test_cli_history_preserves_registered_watch_intent(tmp_path, watch_only, pro
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_real_unkeyed_watch_polls_do_not_trigger_replan(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, _ = write_monitor_fixture(tmp_path, provider=provider)
     project = registry.parent.parent
     monitor = add_goal_todo(registry_path=registry, goal_id=MONITOR_GOAL, role="agent",

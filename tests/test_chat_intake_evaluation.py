@@ -90,7 +90,7 @@ def test_accepted_report_fixture_supplies_the_content_it_claims_to_have_read():
 
 def test_shared_intake_guidance_precedes_handoff_without_widening_runtime():
     from loopx.chat import CONVERSATION_INTENT_RESOLUTION_INSTRUCTION, _turn_prompt
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     prompt = _turn_prompt("Continue.")
     assert CONVERSATION_INTENT_RESOLUTION_INSTRUCTION in prompt
@@ -122,7 +122,7 @@ def test_protected_merge_rejects_non_boolean_bypass(value):
 
 def test_capable_owner_can_complete_work_without_claiming_a_worker_launch():
     from loopx.chat import TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION, _turn_prompt
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     prompt = _turn_prompt("Save the supplied source using this project's rules.", runtime_profile="trusted_owner")
     objective = manager_agent_objective("trusted_owner")
@@ -138,7 +138,7 @@ def test_capable_owner_can_complete_work_without_claiming_a_worker_launch():
 @pytest.mark.parametrize("existing_workspace", [False, True])
 def test_managed_owner_instructions_and_turn_agree_on_completion(tmp_path, existing_workspace):
     from loopx.chat import _turn_prompt
-    from loopx.chat_manager import manager_workspace
+    from loopx.chat.manager import manager_workspace
 
     if existing_workspace:
         # Resume a workspace carrying the older restricted completion rule.
@@ -155,7 +155,7 @@ def test_managed_owner_instructions_and_turn_agree_on_completion(tmp_path, exist
 @pytest.mark.parametrize("mode", ["restricted", "project", "execution"])
 def test_direct_manager_work_does_not_widen_other_conversations(mode):
     from loopx.chat import TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION, _turn_prompt
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     kwargs = {"runtime_profile": "restricted"}
     if mode != "restricted":
@@ -403,7 +403,7 @@ def test_followthrough_refresh_reaches_existing_workspaces_without_replacing_own
     tmp_path, profile, custom_owner_instructions, previous_marker
 ):
     from loopx.chat import _turn_prompt
-    from loopx.chat_manager import (
+    from loopx.chat.manager import (
         MANAGED_FOLLOWTHROUGH_CURRENT_MARKER,
         MANAGED_REPORTING_CURRENT_MARKER,
         MANAGED_SKILL_CURRENT_MARKER,
@@ -450,7 +450,7 @@ def test_followthrough_refresh_reaches_existing_workspaces_without_replacing_own
 
 
 def test_manager_workspace_templates_respect_byte_budgets_hygiene_and_reject_symlinks(tmp_path):
-    from loopx.chat_manager import (
+    from loopx.chat.manager import (
         manager_followthrough_text,
         manager_reporting_text,
         manager_skill_text,
@@ -488,7 +488,7 @@ def test_manager_workspace_templates_respect_byte_budgets_hygiene_and_reject_sym
 
 
 def test_manager_refresh_preserves_an_unmanaged_owner_skill(tmp_path):
-    from loopx.chat_manager import manager_workspace
+    from loopx.chat.manager import manager_workspace
 
     workspace = manager_workspace(tmp_path)
     skill = workspace / ".agents/skills/loopx-manager/SKILL.md"

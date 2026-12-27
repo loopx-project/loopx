@@ -1,6 +1,7 @@
 """Explicit packaged integration: real managed SQLite Goal/Core configuration, synthetic hosts only."""
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime
 import importlib
 import json
 from pathlib import Path
@@ -22,13 +23,13 @@ configured_local_report = importlib.import_module("test_native_steward_reports")
 setup_task = importlib.import_module("test_managed_session_calendar_tasks").setup_task
 
 
-@pytest.mark.parametrize("kind,remote", [("report", False), ("task", False), ("report", True)])
+@pytest.mark.parametrize("kind,remote", [("report", False), ("task", False), ("report", True), ("weekday", False), ("weekday", True)])
 def test_packaged_report_schedule(steward, tmp_path, monkeypatch, kind, remote):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     import loopx.capabilities.native_chat.steward_reports as owner
     store, runtime, _, transport, *_ = steward
-    if kind == "report":
-        session, _, config, _ = configured_local_report(steward, tmp_path, monkeypatch, start_date="2099-01-01", review_required=True)
+    if kind in ("report", "weekday"):
+        session, _, config, _ = configured_local_report(steward, tmp_path, monkeypatch, start_date="2001-01-01" if kind == "weekday" else "2099-01-01", review_required=True)
         goal_id = session["goal_id"]
     else:
         session, actor, _, _, _, config = setup_task(steward, tmp_path, monkeypatch, "sqlite")
@@ -56,7 +57,10 @@ def test_packaged_report_schedule(steward, tmp_path, monkeypatch, kind, remote):
                     "activation_state": "active", "registered_agents": [session["managed_agent_id"]]}]}})
                 return
             if self.path.startswith("/fixture/inspect"):
-                self._send_json({"configuration": configuration_summary(load_goal_from_registry(runtime.registry_path, goal_id)), "calls": calls})
+                current = configuration_summary(load_goal_from_registry(runtime.registry_path, goal_id))
+                from loopx.capabilities.periodic_report.cadence import report_cadence_next_due_at
+                self._send_json({"configuration": current, "calls": calls,
+                    "next_due": report_cadence_next_due_at(current["schedule"], now=datetime.fromisoformat("2026-12-18T15:00:00+08:00")) if kind == "weekday" else None})
                 return
             if "/goal-configuration" in self.path:
                 calls.append({"method": "GET", "path": self.path})

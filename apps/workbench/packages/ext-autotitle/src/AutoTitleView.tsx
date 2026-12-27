@@ -85,7 +85,13 @@ export function AutoTitleView({ host }: ExtensionViewProps) {
     if (!target) return;
     setTrial({ state: 'running' });
     try {
-      if (rules !== settings.rules) await save({ rules });
+      if (rules !== settings.rules) {
+        const next = await save({ rules });
+        if (!next) {
+          setTrial({ state: 'idle' });
+          return;
+        }
+      }
       const { title } = await api.preview(target.id);
       setTrial({ state: 'done', title });
     } catch (error) {

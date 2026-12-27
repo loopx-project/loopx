@@ -87,6 +87,7 @@ def test_core_and_research_bidirectional_staging_ownership(tmp_path):
         "loopx/cli_commands/explore_turn_context.py",
         "loopx/capabilities/turn_execution_config.py",
         "loopx/capabilities/explore/result_log.py",
+        "loopx/capabilities/explore/recent_findings.py",
         "loopx/capabilities/explore/turn_context.py",
         "loopx/capabilities/explore/result_writeback.py",
         "loopx/capabilities/explore/machine_defaults.py",

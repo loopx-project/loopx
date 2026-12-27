@@ -11,6 +11,7 @@ import { goalConversations, type GoalSection } from '../loopx/goal-navigation';
 import type { HomeDestination, HomeTarget } from '../loopx/goal-home';
 import { statusWord } from '../loopx/launch';
 import { hasRegisteredExternalThreads, probeOriginalConversations, type OriginalConversationsProbe } from '../loopx/original-conversations';
+import { quoteMarkdown } from '../clipboard';
 import { formatDateTime, t } from '../i18n';
 import { GoalReaderMenu } from './GoalReaderMenu';
 import { goalDisplayTitle } from '../loopx/goal-summary';
@@ -18,6 +19,7 @@ import { GoalConversationsList, type GoalConversationActions } from './GoalConve
 import { GoalTasks } from './GoalTasks';
 import { GoalControllerProfile } from './GoalControllerProfile';
 import { OriginalConversations } from './OriginalConversations';
+import type { OpenGitRequest } from './TurnGitChangesCard';
 import { GoalFiles } from './GoalFiles';
 import { AcceptanceTreeAdaptiveCard, GoalAcceptance } from './GoalAcceptance';
 import { GoalProgressHero } from './GoalProgressHero';
@@ -32,6 +34,7 @@ import {
   type AcceptanceTreeReadAttempt,
   type AcceptanceTreeView,
 } from '../loopx/acceptance';
+import { GoalEvidenceCard } from './GoalEvidenceCard';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
@@ -423,13 +426,20 @@ function GoalOverviewRead({
   </div>;
 }
 
-/** Shared in-place Goal details; an unbound Core Goal is a read-only reader. */
-export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, headerSlot, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
+/** Unbound side-panel Goals stay read-only; the full direct reader may write only with an operator credential. */
+export function goalTasksReadOnly(bound: boolean, directReader?: boolean, readOnlySession = false) {
+  return readOnlySession || (!bound && !directReader);
+}
+
+/** Shared in-place Goal details; an unbound Core Goal is a read-only reader unless opened in the full operator route. */
+export function GoalDetails({ original, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession, headerSlot, onOpenGit, onRenameGoal, cadenceThreadId, onOpenCadenceThread, token, goalId, goalTurns, machineAvailable = true, surfaceApi, surfaceEvent, hostId = null, goal, attention, threads, agents, onSelectConversation, onNewConversation, refreshKey = 0, onBrowseFiles, onOpenConversation, directReader, readOnlySession = false, section = null, reportId = null, onAskSteward, onSectionChange, onSelectReport, onChanged, compactOverview }: GoalConversationActions & GoalDispatchProps & {
   cadenceThreadId?: string | null;
   onOpenCadenceThread?: (thread: Thread) => void;
   surfaceApi?: Api;
+  onOpenGit?: (opts?: OpenGitRequest) => void;
   goalTurns?: GoalTurns;
   headerSlot?: HTMLElement | null;
+
   onRenameGoal?: (goalId: string, title: string) => void;
   surfaceEvent?: GoalSurfaceChangedEvent;
   hostId?: string | null;
@@ -438,6 +448,8 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   attention?: LoopxAttention;
   onBrowseFiles: (threadId: string) => void;
   directReader?: boolean;
+  /** A read-only share link must not expose Todo writes or task follow-up. */
+  readOnlySession?: boolean;
   /** The section a link named, open from the start. */
   original?: import('../loopx/original-conversations').OriginalConversation;
   section?: GoalSection | null;
@@ -590,15 +602,21 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     selectDirectSection(id, target);
   };
   const dispatch = {
-    agents, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenConversation: bound ? onOpenConversation : undefined,
+    agents, delegations, threadEvents, hostSubagents, onOpenThread, onOpenSubagent, onOpenSteward, onOpenTaskSession,
+    token, refreshNonce: snapshot.version, onOpenConversation: bound ? onOpenConversation : undefined,
     threads: threads.filter(th => (th.loopx?.goalId ?? th.loopxInfo?.goalId) === goalId),
     onOpenExternalRuns: hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
       ? () => openFromHome('conversations') : undefined,
   };
+  const evidenceNode = token && machineAvailable && !readOnlySession
+    ? <GoalEvidenceCard key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} refreshKey={refreshKey + localRefresh + probeRefresh} />
+    : null;
   const localOwnerAuthenticated = Boolean(token) && machineAvailable;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (
+      <>
+      {!directReader && evidenceNode}
       <GoalOverviewRead
         dispatch={dispatch}
         key={JSON.stringify([hostId, goalId])}
@@ -623,6 +641,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       >
         <GoalConversationsList goalId={goalId} goalTitle={goal?.title} {...chats} />
       </GoalOverviewRead>
+      </>
     ) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
@@ -631,10 +650,18 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       body: <GoalControllerProfile key={bound.id} token={token} goalId={goalId} threadId={bound.id} writable={bound.loopx.permission !== 'read_only'} />,
     }] : []),
     { id: 'tasks', label: t('loopx.tabTasks'), open: section === 'tasks', body: (
-      <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} readOnly={!bound} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
+      <GoalTasks key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} focusTask={focus?.task} refreshKey={snapshot.version} onOpenTaskSession={onOpenTaskSession} readOnly={goalTasksReadOnly(Boolean(bound), directReader, readOnlySession)}
+        editContext={machineAvailable && bound?.loopx?.goalId === goalId
+          && (bound.loopx.permission === 'workspace_auto' || bound.loopx.permission === 'full_access') ? bound.id : null} allowMonitorRunNow={Boolean(token) && !goalStopped} onOpenReport={todoId => { setSelectedReportId(todoId); setReportsFocused(true); selectDirectSection('reports'); setReportOpenNonce(n => n + 1); onSelectReport?.(todoId); }} onChanged={handleMutated} />
     ) },
     { id: 'conversations', label: t('loopx.original.title'), open: section === 'conversations', body: (
-      <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} />
+      <OriginalConversations original={original} handoffs={handoffs} directReader={directReader} binding={bound?.loopx} key={goalId} token={token} goalId={goalId} agents={goal?.registeredAgents} hostTurns={goal?.hostTurns} goalStopped={goalStopped} onAgentsChanged={handleMutated} headerSlot={headerSlot} api={surfaceApi} onOpenGit={onOpenGit} onOpenSubagent={onOpenSubagent}
+        onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
+          const chars = Array.from(text.trim().slice(0, 2002));
+          const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
+          const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', goal?.title || goalId) + '\n' + excerpt);
+          onAskSteward(quote + '\n\n');
+        } : undefined} />
     ) },
     { id: 'files', label: t('loopx.tabFiles'), open: section === 'files', body: (
       <GoalFiles token={token} goalId={goalId} threads={threads} onBrowse={onBrowseFiles} onOpenConversations={bound ? onOpenConversation : undefined} />
@@ -643,7 +670,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
-      <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
+      <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
     ) },
     { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports
@@ -727,7 +754,10 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         onRenameGoal={rename}
         onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
-          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
+          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl,
+            openUserTodoCount: attention?.goalId === goalId ? attention.userTodos.open : undefined,
+            cadence: { api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread, machineAvailable },
+            onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
         feedback={feedback}
         onClassic={() => switchSurface(false)}
@@ -805,6 +835,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
           </Popover>
         )}
       </nav>}
+      {(showSurface || (!conversationsActive && activePanel?.id === 'overview')) && evidenceNode}
       {surfacePanel}
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>
@@ -820,6 +851,16 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
             hostTurns={goal?.hostTurns}
             goalStopped={goalStopped}
             onAgentsChanged={handleMutated}
+            headerSlot={headerSlot}
+            api={surfaceApi}
+            onOpenGit={onOpenGit}
+            onOpenSubagent={onOpenSubagent}
+            onAskGoalSteward={!readOnlySession && !goalStopped && onAskSteward ? text => {
+              const chars = Array.from(text.trim().slice(0, 2002));
+              const excerpt = chars.length > 1000 ? chars.slice(0, 1000).join('') + '…' : chars.join('');
+              const quote = quoteMarkdown(t('loopx.goalSteward.fromLoop', goal?.title || goalId) + '\n' + excerpt);
+              onAskSteward(quote + '\n\n');
+            } : undefined}
           />
         </div>
       )}

@@ -1,20 +1,13 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from ..attached_session import (
-    bind_attached_agent_session,
-    claim_attached_agent_turn,
-    complete_attached_agent_turn,
-    load_attached_session_registry,
-    render_attached_session_broker_markdown,
-)
-from ..chat_store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
-from ..paths import resolve_runtime_root
 from ..worker_bridge import (
     ATTACHED_SESSION_BRIDGE_COMMANDS,
     DEFAULT_ACTIVE_USER_CODEX_BIN,
@@ -55,6 +48,31 @@ WORKER_BRIDGE_COMMANDS = {
     "active-user-simulator-output",
     "contract",
 } | ATTACHED_SESSION_BRIDGE_COMMANDS
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "CHAT_SESSION_MODE_ATTACHED": ("..chat.store", "CHAT_SESSION_MODE_ATTACHED"),
+    "ChatSessionStore": ("..chat.store", "ChatSessionStore"),
+    "bind_attached_agent_session": ("..attached_session", "bind_attached_agent_session"),
+    "claim_attached_agent_turn": ("..attached_session", "claim_attached_agent_turn"),
+    "complete_attached_agent_turn": ("..attached_session", "complete_attached_agent_turn"),
+    "load_attached_session_registry": ("..attached_session", "load_attached_session_registry"),
+    "render_attached_session_broker_markdown": (
+        "..attached_session",
+        "render_attached_session_broker_markdown",
+    ),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+}
+
+
+def _lazy(name: str) -> Any:
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def register_worker_bridge_commands(
@@ -416,6 +434,16 @@ def handle_worker_bridge_command(
     renderer = render_worker_bridge_install_contract_markdown
     try:
         if args.worker_bridge_command in ATTACHED_SESSION_BRIDGE_COMMANDS:
+            bind_attached_agent_session = _lazy("bind_attached_agent_session")
+            claim_attached_agent_turn = _lazy("claim_attached_agent_turn")
+            complete_attached_agent_turn = _lazy("complete_attached_agent_turn")
+            load_attached_session_registry = _lazy("load_attached_session_registry")
+            render_attached_session_broker_markdown = _lazy(
+                "render_attached_session_broker_markdown"
+            )
+            CHAT_SESSION_MODE_ATTACHED = _lazy("CHAT_SESSION_MODE_ATTACHED")
+            ChatSessionStore = _lazy("ChatSessionStore")
+            resolve_runtime_root = _lazy("resolve_runtime_root")
             effective_registry_path = registry_path or Path(args.registry)
             registry = load_attached_session_registry(effective_registry_path)
             runtime_root = resolve_runtime_root(

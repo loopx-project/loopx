@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFile } from 'node:fs/promises';
+import { constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 import { HttpError } from './errors.js';
 import { cleanFileName, FILE_TYPE, MAX_UPLOADS, MAX_VIDEOS, storeFile, storeVideo, VIDEO_EXTENSIONS } from './videos.js';
 
@@ -86,6 +87,23 @@ export class AttachmentStore {
 
   constructor(dataDir: string) {
     this.root = join(dataDir, 'attachments');
+  }
+
+  static launchStaging(dataDir: string) {
+    return new AttachmentStore(join(dataDir, 'loopx-launch'));
+  }
+
+  // The previous daemon's previews were in memory. Only their unadopted copies live here.
+  static retireAbandonedLaunches(dataDir: string): void {
+    const staging = AttachmentStore.launchStaging(dataDir);
+    try {
+      for (const dir of [dirname(staging.root), staging.root]) {
+        if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+      }
+      for (const entry of readdirSync(staging.root, { withFileTypes: true })) {
+        if (entry.isDirectory()) staging.removeThread(entry.name);
+      }
+    } catch { console.warn('loopx: could not retire abandoned launch uploads'); }
   }
 
   async saveVideo(threadId: string, source: AsyncIterable<Uint8Array>, name: string): Promise<StoredVideo> {
@@ -210,6 +228,34 @@ export class AttachmentStore {
     const path = name && name === cleanFileName(name) && join(this.root, threadId, id, name);
     if (path && existsSync(path)) return { path, mimeType: FILE_TYPE, size: statSync(path).size };
     return null;
+  }
+
+  /** Keep staging available until the launch is bound. Never copy sibling or partial uploads. */
+  async copyUploadsTo(stagingId: string, ids: string[], destination: AttachmentStore, threadId: string): Promise<void> {
+    if (!UUID.test(threadId)) throw new HttpError(400, 'invalid thread id');
+    const from = join(this.root, stagingId);
+    const to = join(destination.root, threadId);
+    for (const { id } of this.videos(stagingId, ids)) {
+      const file = this.find(stagingId, id);
+      if (!file) throw new HttpError(404, 'staged file not found');
+      const target = join(to, relative(from, file.path));
+      mkdirSync(dirname(target), { recursive: true });
+      await copyFile(file.path, target, constants.COPYFILE_FICLONE);
+      await copyFile(join(from, id + '.json'), join(to, id + '.json'));
+    }
+  }
+
+  /** Idempotent after a lost response. A partial upload or another selection may share the directory. */
+  discardUploads(stagingId: string, ids: string[]): void {
+    if (!UUID.test(stagingId)) return;
+    const dir = join(this.root, stagingId);
+    for (const id of ids) {
+      const file = this.find(stagingId, id);
+      if (!file) continue;
+      rmSync(file.mimeType === FILE_TYPE ? dirname(file.path) : file.path, { recursive: true, force: true });
+      rmSync(join(dir, id + '.json'), { force: true });
+    }
+    try { rmdirSync(dir); } catch { /* absent or still in use */ }
   }
 
   /** Gives a forked thread its own copy of the images, so deleting either thread leaves the other intact. */

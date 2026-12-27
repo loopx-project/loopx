@@ -31,7 +31,7 @@ from loopx.capabilities.native_chat.antigravity_contracts import (
     AntigravityModelOptionDict,
     AntigravityRpcResponseDict,
 )
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _MODULE_FILES: tuple[Path, ...] = (
@@ -61,8 +61,8 @@ _CALLER_ERROR_CAPS: dict[str, int] = {
     "loopx/chat/coordination.py": 1,
     "loopx/chat/endpoint_catalog.py": 0,
     "loopx/chat/session_open.py": 27,
-    "loopx/chat_manager.py": 4,
-    "loopx/chat_runtime.py": 27,
+    "loopx/chat/manager.py": 4,
+    "loopx/chat/runtime.py": 27,
 }
 
 _SUMMARY_SUCCESS_RE = re.compile(r"^Success: no issues found in (\d+) source files?$")
@@ -510,7 +510,7 @@ def test_antigravity_reconnect_grace_tolerates_transient_canceled_step_then_resu
     """After an LS restart reconnect, a brief IDLE cancelled step must wait for auto-resume."""
     import loopx.capabilities.native_chat.antigravity_adapter as agy_mod
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     sent_prompts: list[str] = []
     cancel_calls = 0
@@ -646,7 +646,7 @@ def test_antigravity_reconnect_grace_fails_once_grace_expires_on_persistent_canc
     """If a post-reconnect cancelled cascade never resumes before grace expires, fail truthfully."""
     import loopx.capabilities.native_chat.antigravity_adapter as agy_mod
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
 
     sent_prompts: list[str] = []
     cancel_calls = 0
@@ -734,7 +734,7 @@ def test_antigravity_reconnect_grace_fails_once_grace_expires_on_persistent_canc
 
 
 def test_chat_store_reexports_preserve_caller_imports_and_mypy_contracts() -> None:
-    from loopx import chat_store
+    from loopx.chat import store as chat_store
     from loopx.control_plane.collaboration import source_chat_observation
 
     for symbol in (
@@ -747,7 +747,7 @@ def test_chat_store_reexports_preserve_caller_imports_and_mypy_contracts() -> No
 
     caller_paths = (
         "loopx/chat/session_open.py",
-        "loopx/chat_runtime.py",
+        "loopx/chat/runtime.py",
         "loopx/chat/ingress.py",
         "loopx/chat/event_cache.py",
         "loopx/capabilities/native_chat/external_conversations.py",
@@ -764,7 +764,7 @@ def test_chat_store_reexports_preserve_caller_imports_and_mypy_contracts() -> No
     for caller in caller_paths:
         reexport_errors = [
             err for err in errors_by_file[caller]
-            if 'Module "loopx.chat_store" does not explicitly export attribute' in err
+            if 'Module "loopx.chat.store" does not explicitly export attribute' in err
         ]
         assert reexport_errors == [], f"{caller} hit implicit re-export error: {reexport_errors}"
     assert (

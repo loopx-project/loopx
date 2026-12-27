@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import (
     EffectRuntimePermanentIOError,
     EffectRuntimeStartupError,
@@ -156,7 +156,7 @@ def test_chat_readiness_reports_bound_scan_roots_file_and_discovers_added_projec
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from loopx.chat_server import serve_chat
+    from loopx.chat.server import serve_chat
 
     assets_dir = tmp_path / "assets"
     assets_dir.mkdir()
@@ -238,7 +238,7 @@ def test_macos_launchagent_scan_roots_file_recovery_and_real_chat_preview(
         pytest.skip("macOS LaunchAgent script test requires POSIX shell")
 
     from loopx.chat.action_normalization import WorkspaceNotGranted
-    from loopx.chat_server import serve_chat
+    from loopx.chat.server import serve_chat
 
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "scripts" / "macos-dashboard-launchagent.sh"
@@ -457,7 +457,7 @@ def test_macos_launchagent_scan_roots_file_recovery_and_real_chat_preview(
 
 def test_chat_keeps_its_startup_identity_after_package_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
     current = {"schema_version": "loopx_runtime_identity_v1", "package_fingerprint": "sha256:original"}
-    monkeypatch.setattr("loopx.chat_server.release_runtime_identity", lambda: dict(current))
+    monkeypatch.setattr("loopx.chat.server.release_runtime_identity", lambda: dict(current))
     server, thread = _start_server()
     try:
         current["package_fingerprint"] = "sha256:replacement"
@@ -1081,6 +1081,248 @@ def test_workspace_directory_states_no_warning_for_a_present_registry(tmp_path) 
         assert payload["goals"] == []
         assert payload["contract"]["warnings"] == []
         assert payload["contract"]["summary"]["warnings"] == 0
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_owner_confirmed_typed_chat_action_closes_and_supersedes_unclaimed_multi_agent_todos(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.todos.mutation_api import add_goal_todo
+    from loopx.global_registry import sync_project_registry_to_global
+    from tests.control_plane.canonical_authority_fixture import (
+        initialize_canonical_authority,
+        isolate_sqlite_runtime,
+    )
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime = tmp_path / "runtime"
+    project = tmp_path / "project"
+    state = project / ".loopx" / "goals" / "goal-multi" / "ACTIVE_GOAL_STATE.md"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("# Multi-Agent Goal\n\n## Agent Todo\n\n## User Todo\n", encoding="utf-8")
+    registry = project / ".loopx" / "registry.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({
+        "schema_version": "0.1",
+        "common_runtime_root": str(runtime),
+        "goals": [{
+            "id": "goal-multi",
+            "display_name": "Multi-Agent Goal",
+            "domain": "steward-hygiene",
+            "status": "active",
+            "repo": str(project),
+            "state_file": str(state.relative_to(project)),
+            "adapter": {"kind": "generic_project_goal_v0", "status": "connected"},
+            "authority_sources": [],
+            "coordination": {
+                "agent_model": "peer_v1",
+                "registered_agents": ["agent-a", "agent-b", "agent-c"],
+            },
+        }],
+    }), encoding="utf-8")
+    initialize_canonical_authority(
+        runtime,
+        "goal-multi",
+        build_todo_runtime_shadow_projection(goal_id="goal-multi", handoff_mode="hard_lease", todos=[]),
+        state_path=state,
+        provider="sqlite",
+    )
+    assert sync_project_registry_to_global(
+        registry_path=registry,
+        runtime_root_override=str(runtime),
+        goal_id="goal-multi",
+        dry_run=False,
+    )["ok"]
+    active_id = str(add_goal_todo(
+        registry_path=registry,
+        goal_id="goal-multi",
+        role="agent",
+        text="Active claimed lane",
+        priority="P0",
+        claimed_by="agent-a",
+        agent_id="agent-a",
+    )["todo_id"])
+    dup_id = str(add_goal_todo(
+        registry_path=registry,
+        goal_id="goal-multi",
+        role="agent",
+        text="Duplicate unclaimed lane",
+        priority="P0",
+        excluded_agents=["agent-a", "agent-b"],
+        agent_id="agent-c",
+    )["todo_id"])
+    merged_id = str(add_goal_todo(
+        registry_path=registry,
+        goal_id="goal-multi",
+        role="agent",
+        text="Already satisfied unclaimed lane",
+        priority="P0",
+        excluded_agents=["agent-a", "agent-b"],
+        agent_id="agent-c",
+    )["todo_id"])
+    server, thread = _start_server()
+    server.action_store = ChatActionStore(tmp_path / "actions")
+    server.action_service = ChatActionService(
+        store=server.action_store,
+        registry_path=runtime / "registry.global.json",
+        runtime_root_override=runtime,
+    )
+    try:
+        # 1. Claimed Todo still rejects actorless completion with actor_required,
+        #    non-terminal edit on an unclaimed Todo still requires a registered actor,
+        #    and supersede without successor_todo_ids fails normalization.
+        claimed_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Attempt to close claimed task without actor",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": active_id,
+                    "operation": "complete",
+                    "note": "Should not close claimed task",
+                    "no_followup": True,
+                },
+                "context": {},
+                "idempotency_key": "claimed-denied",
+            }).encode(),
+        )
+        claimed_payload = json.loads(claimed_resp.read())
+        assert claimed_resp.status == 400
+        assert claimed_payload["error_code"] == "actor_required"
+
+        edit_unclaimed_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Attempt actorless priority edit on unclaimed task",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": dup_id,
+                    "operation": "edit",
+                    "priority": "P2",
+                },
+                "context": {},
+                "idempotency_key": "edit-unclaimed-denied",
+            }).encode(),
+        )
+        edit_unclaimed_payload = json.loads(edit_unclaimed_resp.read())
+        assert edit_unclaimed_resp.status == 400
+        assert edit_unclaimed_payload["error_code"] == "actor_not_registered"
+
+        missing_succ_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Supersede without successor_todo_ids",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": dup_id,
+                    "operation": "supersede",
+                },
+                "context": {},
+                "idempotency_key": "supersede-missing-successor",
+            }).encode(),
+        )
+        missing_succ_payload = json.loads(missing_succ_resp.read())
+        assert missing_succ_resp.status == 400
+        assert missing_succ_payload["error_code"] == "invalid_action_preview"
+
+        # 2. Unclaimed duplicate Todo with excluded_agents succeeds via supersede preview + apply.
+        sup_preview_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Supersede duplicate unclaimed Todo",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": dup_id,
+                    "operation": "supersede",
+                    "successor_todo_ids": [active_id],
+                    "note": "Duplicate of active lane",
+                },
+                "context": {},
+                "idempotency_key": "owner-supersede-dup",
+            }).encode(),
+        )
+        sup_preview = json.loads(sup_preview_resp.read())
+        assert sup_preview_resp.status == 201, sup_preview
+        sup_id = sup_preview["proposal"]["proposal_id"]
+        sup_apply_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path=f"/api/actions/{sup_id}/apply",
+            body=b"{}",
+        )
+        sup_applied = json.loads(sup_apply_resp.read())
+        assert sup_apply_resp.status == 200, sup_applied
+        assert sup_applied["proposal"]["status"] == "applied", sup_applied
+        assert sup_applied["proposal"]["receipt"]["outcome"] == "todo_superseded"
+
+        # 3. Unclaimed already-merged Todo with excluded_agents succeeds via complete preview + apply.
+        cmp_preview_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path="/api/actions/preview",
+            body=json.dumps({
+                "action_kind": "todo.update",
+                "summary": "Complete already-merged unclaimed Todo",
+                "normalized_parameters": {
+                    "goal_id": "goal-multi",
+                    "todo_id": merged_id,
+                    "operation": "complete",
+                    "note": "Delivered in PR #11621",
+                    "evidence": "https://github.com/loopx-project/loopx/pull/11621",
+                    "no_followup": True,
+                },
+                "context": {},
+                "idempotency_key": "owner-complete-merged",
+            }).encode(),
+        )
+        cmp_preview = json.loads(cmp_preview_resp.read())
+        assert cmp_preview_resp.status == 201, cmp_preview
+        cmp_id = cmp_preview["proposal"]["proposal_id"]
+        cmp_apply_resp = _request(
+            server.server_address[1],
+            method="POST",
+            origin=None,
+            path=f"/api/actions/{cmp_id}/apply",
+            body=b"{}",
+        )
+        cmp_applied = json.loads(cmp_apply_resp.read())
+        assert cmp_apply_resp.status == 200, cmp_applied
+        assert cmp_applied["proposal"]["status"] == "applied", cmp_applied
+        assert cmp_applied["proposal"]["receipt"]["outcome"] == "todo_completed"
+
+        after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-multi", include_leases=True)
+        assert after is not None
+        by_id = {item["todo_id"]: item for item in after["todos"]}
+        assert by_id[active_id]["status"] == "open"
+        assert by_id[dup_id]["status"] == "done"
+        assert by_id[dup_id]["successor_todo_ids"] == [active_id]
+        assert by_id[merged_id]["status"] == "done"
+        assert by_id[merged_id]["evidence"] == "https://github.com/loopx-project/loopx/pull/11621"
+        assert str(tmp_path) not in json.dumps(sup_applied)
+        assert str(tmp_path) not in json.dumps(cmp_applied)
     finally:
         server.shutdown()
         thread.join(timeout=5)

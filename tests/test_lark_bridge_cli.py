@@ -8,7 +8,7 @@ import pytest
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_lark_private_conversations import Provider
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.cli import build_parser, main
 from loopx.cli_commands.lark_bridge import NativeChatClient, run
 from loopx.extensions.lark.conversation_identity import identity_ref, observe_lark_conversation_identity

@@ -2,14 +2,15 @@
 import http.client
 import json
 import threading
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from loopx.capabilities.native_chat import codex_auth, managed_subscription as pins
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from test_native_steward_turn_host import managed_fixture, finish, steward  # noqa: F401
 
 
@@ -82,7 +83,7 @@ def _subscription_host(controller, capture, monkeypatch, selection):
 def test_conditional_member_launch_across_controllers(steward, tmp_path, monkeypatch, provider):  # noqa: F811
     from concurrent.futures import ThreadPoolExecutor
 
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from test_native_steward_managed_mode import original, storage
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
@@ -101,8 +102,9 @@ def test_conditional_member_launch_across_controllers(steward, tmp_path, monkeyp
         handler = ChatRequestHandler.__new__(ChatRequestHandler)
         handler.server = SimpleNamespace(registry_path=runtime.registry_path, chat_store=store,
                                          selected_goal_id=actor["goal_id"], runtime_controller=controller)
-        handler.headers = {}
-        handler._read_json = lambda: body
+        data = json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(data))}
+        handler.rfile = BytesIO(data)
         replies = []
         handler._send_json = lambda payload, status=200: replies.append((status, payload))
         handler._create_session()

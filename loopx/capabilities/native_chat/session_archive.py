@@ -280,7 +280,7 @@ def _parse_jsonl_rows(raw_bytes: bytes) -> list[dict[str, object]] | None:
 def _is_lossless_compacted_events(archived_bytes: bytes, live_bytes: bytes) -> bool:
     """Return True when live_bytes equals lossless replay-delta compaction of archived_bytes."""
     from ...chat.event_cache import _compacted_rows
-    from ...chat_store import REPLAY_ONLY_EVENT_KINDS, TERMINAL_EVENT_KINDS
+    from ...chat.store import REPLAY_ONLY_EVENT_KINDS, TERMINAL_EVENT_KINDS
 
     archived_rows = _parse_jsonl_rows(archived_bytes)
     live_rows = _parse_jsonl_rows(live_bytes)
@@ -471,7 +471,7 @@ def archive_session_history(
     Preserves ``session.json`` untouched and swaps ``messages.jsonl`` atomically
     only after writing and verifying the archive bundle and manifest.
     """
-    from ...chat_store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES, _opaque_id, _read_json, utc_now
+    from ...chat.store import CHAT_TURN_SCHEMA_VERSION, TERMINAL_TURN_STATES, _opaque_id, _read_json, utc_now
 
     session_token = _opaque_id(session_id, field="session_id")
     keep_messages = _validate_non_negative_int(retain_messages, field="retain_messages")
@@ -486,10 +486,14 @@ def archive_session_history(
     messages_path = session_dir / "messages.jsonl"
     turns_dir = session_dir / "turns"
 
+    from ...file_lock import exclusive_cross_runtime_file_lock
+
     with (
-        store._locked_session_path(session_token, "archive_session_history"),
-        exclusive_file_lock(messages_path, agent_id="loopx-chat", operation="archive_session_messages"),
         store.locked_session_maintenance(session_token, "archive_session_maintenance"),
+        store._locked_session_path(session_token, "archive_session_history"),
+        exclusive_cross_runtime_file_lock(
+            messages_path, agent_id="loopx-chat", operation="archive_session_messages"
+        ),
     ):
         session = store.load_session(session_token)
         if session is None:

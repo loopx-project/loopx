@@ -166,9 +166,9 @@ def test_cli_reports_the_gap_without_rewriting_an_immutable_result(exchange):
 def test_original_app_conversation_retains_readback_and_recovers_over_real_http(tmp_path, damaged_lane):
     from loopx.capabilities.manager_context import deliver
     from loopx.capabilities.manager_context.roundtrip import drain
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.store import ChatSessionStore
 
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps({"goals": [{"id": "delivery", "repo": str(tmp_path),

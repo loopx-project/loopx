@@ -8,8 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 import pytest
 
-from loopx import chat_action_store
-from loopx.chat_action_store import (
+from loopx.control_plane.collaboration import action_store as chat_action_store
+from loopx.control_plane.collaboration.action_store import (
     ACTION_KINDS,
     HUMAN_ACTOR_CLASS,
     ActionConflictError,
@@ -29,7 +29,7 @@ from loopx.chat_action_store import (
 def test_chat_action_store_modularization_zero_any_and_exports() -> None:
     root = Path(__file__).resolve().parents[1] / "loopx"
     limits = {
-        "chat_action_store.py": 650,
+        "control_plane/collaboration/action_store.py": 650,
         "control_plane/collaboration/action_store_common.py": 700,
         "control_plane/collaboration/action_store_review_cards.py": 700,
         "control_plane/collaboration/action_store_operations.py": 700,
@@ -96,7 +96,7 @@ def test_store_monkeypatch_hooks_propagate_across_submodules(
         ) as locked:
             yield locked
 
-    monkeypatch.setattr("loopx.chat_action_store._utc_now", lambda: next(stamps))
+    monkeypatch.setattr("loopx.control_plane.collaboration.action_store._utc_now", lambda: next(stamps))
     monkeypatch.setattr(chat_action_store, "exclusive_file_lock", spy_lock)
     write_paths: list[Path] = []
     real_write = chat_action_store.atomic_write_json

@@ -257,7 +257,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     _configure_codex_response(runtime, sid, triage_response)
 
     if pause_before_delivery:
-        from loopx import chat_runtime
+        from loopx.chat import runtime as chat_runtime
 
         publish = chat_runtime.apply_context_handoff
 
@@ -546,6 +546,11 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
         _normalize_steward_advancement_kernel_candidate,
     )
 
+    from loopx.control_plane.turn_driver.host_candidate import normalize_turn_evidence_candidate
+
+    def prepare(candidate):
+        return _normalize_steward_advancement_kernel_candidate(normalize_turn_evidence_candidate(candidate))
+
     long_item_a = (
         "Evaluated filtered signal_snapshot.repository_snapshot.items covering 7 non-conflicting "
         "open PRs (#9051, #9127, #9136, #9146, #9171, #9175, #9181) with GPT/OpenAI exact-head "
@@ -556,7 +561,7 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
         "Cross-checked review blockers; confirmed read-only boundary; emitted single aggregated report "
         "without per-PR user actions; verified mergeable state and exact head SHA across all items."
     )
-    normalized = _normalize_steward_advancement_kernel_candidate({
+    normalized = prepare({
         "result_kind": "validated_completion",
         "delivery_batch_scale": "multi_surface_or_implementation",
         "work_evidence": [long_item_a, long_item_b],
@@ -571,7 +576,8 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
         assert sum(len(item) for item in items) <= 1200
 
     # Overflow >1200 chars / >8 items compacts strictly inside kernel limits.
-    huge = _normalize_steward_advancement_kernel_candidate({
+    huge = prepare({
+        "result_kind": "validated_progress",
         "work_evidence": [" ".join(["segment"] * 60) for _ in range(6)],
     })
     assert 1 <= len(huge["work_evidence"]) <= 8
@@ -579,9 +585,12 @@ def test_normalize_steward_advancement_kernel_candidate_splits_overlong_evidence
     assert sum(len(item) for item in huge["work_evidence"]) <= 1200
 
     # Malformed shapes must remain unmasked for kernel rejection.
-    assert _normalize_steward_advancement_kernel_candidate({"work_evidence": []})["work_evidence"] == []
-    assert _normalize_steward_advancement_kernel_candidate({"work_evidence": [""]})["work_evidence"] == [""]
-    assert _normalize_steward_advancement_kernel_candidate({"work_evidence": "not-a-list"})["work_evidence"] == "not-a-list"
+    for bad in ([], [""], "  ", ["valid", 1], {"summary": "invalid"}, "word " * 300):
+        assert prepare({"result_kind": "validated_progress", "work_evidence": bad})["work_evidence"] == bad
+    assert prepare({"work_evidence": "not-a-list"})["work_evidence"] == "not-a-list"
+    assert prepare({"result_kind": "wait", "work_evidence": "ignored"})["work_evidence"] == "ignored"
+    for kind in ("validated_progress", "replan_required", "repair_required"):
+        assert prepare({"result_kind": kind, "work_evidence": "a check"})["work_evidence"] == ["a check"]
 
 
 def _pull_request_watch(actor):
@@ -1087,7 +1096,7 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 ) -> None:
     import contextlib
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
     from loopx.configure_goal import configure_goal
     from test_chat_manager_model_adoption import configure
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod

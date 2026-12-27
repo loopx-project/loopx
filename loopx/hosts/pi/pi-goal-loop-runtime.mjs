@@ -473,7 +473,8 @@ export async function resolveQuotaDecisionEnvelope(payload, binding) {
   // Pauses and terminal decisions also write the binding. Only legacy direct
   // replies may omit identity. Check both agent fields when both are present.
   const agents = [decision.agent_identity?.agent_id, decision.agent_id].filter(id => id !== undefined)
-  const wrongGoal = (wrapped || decision.goal_id !== undefined) && decision.goal_id !== binding.goalId
+  const wrongGoal = ((wrapped || decision.goal_id !== undefined) && decision.goal_id !== binding.goalId) ||
+    (decision.goal_ref != null && decision.goal_ref.goal_id !== binding.goalId)
   const wrongAgent = binding.agentId && ((wrapped && agents.length === 0) || agents.some(id => id !== binding.agentId))
   // A work receipt cannot trigger a second Turn from a readiness probe.
   if (wrongGoal || wrongAgent || (decision.should_run === true && decision.heartbeat_receipt)) {
@@ -792,7 +793,8 @@ export function isTerminalNoFollowup(decision) {
   const terminal = frontier?.terminal_state
   const completeness = frontier?.source_completeness
   return Boolean(
-    decision?.should_run === false &&
+    decision?.ok !== false &&
+      decision?.should_run === false &&
       decision?.effective_action === "terminal_no_followup" &&
       terminal?.schema_version === TERMINAL_STATE_SCHEMA_VERSION &&
       terminal?.kind === "no_followup" &&
@@ -800,7 +802,8 @@ export function isTerminalNoFollowup(decision) {
       terminal?.source === "validated_goal_closure" &&
       completeness?.schema_version === SOURCE_COMPLETENESS_SCHEMA_VERSION &&
       completeness?.user_todos === "valid" &&
-      completeness?.agent_todos === "valid",
+      completeness?.agent_todos === "valid" &&
+      (completeness.goal_acceptance === undefined || completeness.goal_acceptance === "accepted"),
   )
 }
 

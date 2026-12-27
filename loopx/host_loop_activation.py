@@ -26,6 +26,7 @@ from .control_plane.todos.contract import (
     normalize_required_capabilities,
     normalize_todo_claimed_by,
 )
+from .hosts.agent_types import SUPPORTED_AGENT_TYPES as SUPPORTED_AGENT_TYPES
 from .project_prompt import (
     render_heartbeat_prompt_command,
     render_heartbeat_prompt_json_command,
@@ -79,30 +80,6 @@ def scheduler_command_binding_for_agent_type(
 def agent_type_uses_host_managed_skills(agent_type: str) -> bool:
     return normalize_agent_type(agent_type) in HOST_MANAGED_SKILL_AGENT_TYPES
 
-
-SUPPORTED_AGENT_TYPES = [
-    "codex-app",
-    "codex-app-ssh",
-    "codex-ide-plugin",
-    "codex-cli",
-    "trae_app",
-    "claude-code",
-    "kunluncode",
-    "opencode",
-    "opencode2",
-    "traex-cli",
-    "pi",
-    "gemini-cli",
-    "cursor-agent",
-    "zcode",
-    "agy",
-    "antigravity-app",
-    "kiro-cli",
-    "deepseek-harness",
-    "deepseek-harness-native",
-    "manual",
-    "other-agent",
-]
 
 AGENT_TYPE_CATALOG: dict[str, dict[str, Any]] = {
     "codex-app": {

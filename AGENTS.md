@@ -60,7 +60,8 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
 6. **TypeScript-first single authority & clean cutover:** Prefer TypeScript and
    the existing typed owner for domain-neutral control-plane/orchestration/projection
    logic ([migration RFC](docs/architecture/rfcs/typescript-control-plane-migration-v0.md));
-   never create a parallel Python/TS decision owner, duplicate state machine, or
+   never create a parallel Python decision owner or parallel TS decision owner,
+   duplicate state machine, or
    indefinite dual-language Strangler-Fig fallback (cut over cleanly and delete
    superseded code in the same slice; stable domain providers and transport
    adapters may stay Python with a placement rationale).

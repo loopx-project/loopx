@@ -368,6 +368,43 @@ def test_vt_cli_entry_02_registry_runtime_root_and_dual_default_conflict(tmp_pat
     assert _snapshot_tree(dual_home) == home_before
 
 
+def test_vt_cli_entry_02_repository_integration_needs_no_default_registry(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for runtime in (home / ".loopx", home / ".codex" / "loopx"):
+        runtime.mkdir(parents=True)
+        (runtime / "registry.global.json").write_text('{"goals": []}\n', encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, env=_isolated_env(home), check=True)
+
+    git("init", "--quiet", "-b", "main")
+    (repo / ".gitignore").write_text(".loopx/\n", encoding="utf-8")
+    git("add", "--", ".gitignore")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "--quiet", "--no-gpg-sign", "-m", "base")
+    git("branch", "feature")
+    before = _snapshot_tree(home)
+    common = ["--format", "json", "integration-branch"]
+    target = ["--repo-path", str(repo)]
+    configured = _run_cli(
+        *common, "configure", *target, "--base-ref", "main", "--source-branch", "feature",
+        "--integration-branch", "codex/local", "--execute", cwd=tmp_path, home_dir=home,
+    )
+    assert configured.returncode == 0, configured.stderr
+    assert _parse_single_line_json(configured.stdout)["status"] == "configured"
+    for verb in ("status", "sync"):
+        result = _run_cli(*common, verb, *target, cwd=tmp_path, home_dir=home)
+        assert result.returncode == 0, result.stderr
+        assert _parse_single_line_json(result.stdout)["ok"] is True
+    explicit = _run_cli(
+        "--registry", "@host-global", *common, "status", *target, cwd=tmp_path, home_dir=home,
+    )
+    assert explicit.returncode != 0 and "Both default LoopX registries exist" in explicit.stderr
+    assert _snapshot_tree(home) == before
+
+
 def test_vt_cli_entry_03_doctor_python_owner_shim_and_env_boundary(tmp_path: Path) -> None:
     """VT-CLI-ENTRY-03: `doctor` installation/environment diagnostics and BYOC fail-closed gate."""
     home_dir = tmp_path / "home"

@@ -94,20 +94,52 @@ wake 上限均改为显式选择。取消、租约失效、输出限制、请求
 LoopX Turn is a four-stage control loop, not another agent runtime:
 
 ```text
-LoopX decides -> agent CLI executes -> validator proves -> LoopX commits
+LoopX decides -> agent CLI executes -> LoopX checks the result -> LoopX commits
 ```
 
 | Stage | Owner | Contract |
 | --- | --- | --- |
 | Decide | LoopX CLI | Select one allowed action from live goal, todo, gate, capability, quota, and cadence state. |
 | Execute | Host adapter plus an agent CLI such as Trae CLI or Codex CLI | Consume one typed request, run one bounded segment, and emit one typed candidate result. |
-| Validate | Independent task-specific command or callback | Check the real artifact, test, remote state, or declared read-only postcondition. |
+| Validate | Core and any required independent checks | Verify the admitted work and evidence. Run applicable task and Goal checks before completion. |
 | Commit | LoopX CLI | Write durable state and spend one quota slot only after validation passes. |
 
 This separation lets the same Turn contract govern coding, operations, data,
 document, knowledge-maintenance, and other long-running workflows. The agent
 CLI remains responsible for model and tool execution; it does not become the
 authority for goal state or completion.
+
+### Closing a managed Todo / 受管 Todo 收尾
+
+A writable managed Agent decides whether its claimed, open advancement Todo
+has met the original outcome. Return `validated_progress` for partial work.
+When the outcome is met, return `validated_completion` with `work_evidence`
+and an accountable delivery outcome. Core rechecks admission, the original
+task and claim, and owns the leased completion, writeback and quota debit.
+An attached quota caller follows its settlement plan and uses ordinary
+`todo complete` before writeback and spend.
+
+If no check applies, `todo_lifecycle` records the scope and ownership check.
+The Agent supplies the evidence. This receipt makes no independent artifact
+claim. Required Todo and Goal checks remain cumulative. A missing required
+declaration blocks completion. Read-only observations cannot use this path.
+
+When every counted Turn in a periodic review window of at least two Turns
+binds to one Agent and Todo, `periodic_review_due.single_todo_id` identifies
+it. Compare the remaining gap with other due work. The Agent can continue
+with evidence. Neither the count nor an open Goal expands the original scope,
+forces closure or requires a successor.
+
+在可写的受管回合，Agent 按原始交付目标判断自己已认领的开放推进任务是否完成。
+部分进展返回 `validated_progress`。达成后返回 `validated_completion`、工作证据
+和实际交付结果。Core 复核准入、任务内容及归属，持租约完成结单、回写与扣额。
+attached quota 调用方按照结算计划先执行 `todo complete`，再回写、扣额。
+
+没有适用的检查时，`todo_lifecycle` 只证明任务范围和归属已复核，成果证据由
+Agent 提供。已声明的 Todo 和 Goal 检查均须通过，必需声明缺失时禁止结单。
+只读观察不能走这条路径。周期复盘窗口内至少两轮且全部绑定同一 Agent 和
+Todo 时，`single_todo_id` 指明原单。Agent 对照剩余缺口和其他到期事项，
+有据可继续。轮数和 Goal 未完成均不要求扩单、强制结单或另建后续任务。
 
 ## Generic Agent CLI Quick Start
 
@@ -181,6 +213,12 @@ Nonempty lanes, counts, references, upstream truncation and unknown fields
 remain visible. Complete summaries are available through the original source
 reader when needed.
 
+When a captured Turn offloads the Agent summary, a positive Quota
+`stale_peer_watches` count stays visible with `diagnostic_only: true` and a
+pointer to the original diagnostic. Read that pointer to check which peers
+may need attention. Missing check evidence cannot establish readiness or
+authorize polling, reassignment or a quota debit.
+
 内置模型 renderer 在校验 adapter 请求中的完整来源后派生
 `loopx_turn_model_context_v0`。`task_context` 保留任务事实、backlog、必需读取、
 范围、执行要求和未知新增信息。来源绑定、effect projection、scheduler/automation
@@ -214,6 +252,10 @@ Goal acceptance 中识别独立后继；自定义 `todo_write_hint.rule` 文本�
 
 对于获准执行的普通任务，视图可以省去已知为空的 Todo 摘要列表。非空列表、计数、
 引用、来源截断信息和未知字段继续可见。需要完整摘要时，使用原有来源读取入口。
+
+当托管 Turn 将 Agent 摘要移至原始记录时，若 Quota 的 `stale_peer_watches` 计数为正，
+精简视图保留计数、`diagnostic_only: true` 和指向原始诊断的指针。可按指针核对哪些同伴
+可能需要关注。缺少巡检证据不能证明已就绪，也不授权巡检、转派或扣额。
 
 Use `loopx turn plan --include-transaction-detail --format markdown` to inspect
 `should_run`, the effective action, reason and selected work summary. Its **Full

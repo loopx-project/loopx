@@ -6,7 +6,7 @@ import hashlib
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.goals.activation import build_goal_activation
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, SELECTED_REPLAN_TODO_ID,
@@ -16,12 +16,17 @@ from test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "replan-writeback-lease-scope"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("case", [
     "planning", "foreign_turn", "explicit_execution", "prepared_execution", "stopped",
 ])
 def test_planning_closeout_keeps_business_execution_authority(tmp_path, monkeypatch, provider, case):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selected_todo_replan_fixture(project, registry)
     _initialize_git_checkout(project)

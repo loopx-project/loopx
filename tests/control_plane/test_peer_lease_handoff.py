@@ -123,6 +123,13 @@ def test_peer_lease_takeover_preserves_work_and_fences_late_completion(
 
     second = delegate("replacement-worker", "continued-assignment", [todo])
     assert second != first
+    # A changed input still takes precedence over routing advice.
+    previous = source.read_bytes()
+    source.write_text('{"total": 6}', encoding="utf-8")
+    changed, = cli("manager-inbox", "read", *goal, "--agent-id", "original-worker")["items"]
+    assert changed["receiver_followthrough"]["step"] == "recover_evidence"
+    assert "child request" not in changed["next_action"]
+    source.write_bytes(previous)
     stale_page = cli("manager-inbox", "read", *goal, "--agent-id", "original-worker")
     stale_request = next(item for item in stale_page["items"] if item["request_id"] == first)
     recovery = stale_request["receiver_followthrough"]
@@ -131,6 +138,11 @@ def test_peer_lease_takeover_preserves_work_and_fences_late_completion(
     links = {item["todo_id"]: item for item in recovery["linked_todos"]}
     assert links[todo]["handoff_confirmed"] is True and links[todo]["status"] == "open"
     assert "title" not in links[todo] and "replacement-worker" not in json.dumps(recovery)
+    advice = recovery["next_action"]
+    assert advice == stale_request["next_action"]
+    assert "child request" in advice and "direct requester" in advice
+    assert "checked output" in advice and "producer" in advice
+    assert "original-worker" not in advice
     if mixed_links:
         assert links[completed_elsewhere]["handoff_confirmed"] is True
         assert links[completed_elsewhere]["status"] == "done" and "title" not in links[completed_elsewhere]
@@ -143,8 +155,19 @@ def test_peer_lease_takeover_preserves_work_and_fences_late_completion(
     complete(todo, "original-worker", original, ok=False)
     assert status(todo) == "open" and lease(todo) == replacement
     handoff_note = "The linked work changed owners and is still open."
-    cli("manager-inbox", "report", *goal, "--agent-id", "replacement-worker",
-        "--request-id", first, "--reply-text", "Cannot report through the original worker", ok=False)
+
+    # A transferred task does not transfer the original receiver's inbox.
+    def refused(request_id):
+        return cli("manager-inbox", "report", *goal, "--agent-id", "replacement-worker",
+                   "--request-id", request_id, "--reply-text", "Wrong request", ok=False)
+
+    denied = refused(first)
+    assert denied == refused("0" * 64)
+    assert not denied["ok"] and "inbox" in denied["error"] and "request ID" in denied["error"]
+    assert all(secret not in json.dumps(denied) for secret in
+               (first, "original-worker", "manager-context", "entries", tmp_path.name))
+    assert refused("invalid")["error"] == "invalid context request id"
+    assert lease(todo) == replacement
     report_original = ("manager-inbox", "report", *goal, "--agent-id", "original-worker", "--request-id", first)
     if mixed_links:
         cli(*report_original, "--reply-text", handoff_note,
@@ -162,6 +185,7 @@ def test_peer_lease_takeover_preserves_work_and_fences_late_completion(
                         "--request-id", first)["items"]
         assert finished["inbox_state"] == "settled"
         assert not finished["receiver_followthrough"]["answer_owed"]
+        assert "next_action" not in finished["receiver_followthrough"]
     else:
         cli(*report_original, "--reply-text", handoff_note)
     assert status(todo) == "open"

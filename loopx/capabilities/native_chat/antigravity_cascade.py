@@ -17,7 +17,7 @@ from ...chat import (
     _review_openings,
     parse_agent_response,
 )
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from .antigravity_activity import AntigravityActivity
 from .antigravity_contracts import (
     AntigravityRpcResponseDict,

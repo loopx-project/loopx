@@ -1,0 +1,18 @@
+{
+  "handoff": "The harbour board still shows no tide readings after the relay restart. Choose one read-only check before the next transmission.",
+  "query": "tide",
+  "history": [
+    {"exit": 1, "output": "Morning tide transfer stopped before the relay accepted a connection."},
+    {"exit": 0, "output": "Maintenance completed. The relay now lists the eastern and western stations."},
+    {"exit": 0, "output": "The public clock received its noon signal."},
+    {"exit": 0, "output": "Noon tide audit: the board held the received frame for an unfamiliar unit."},
+    {"exit": 1, "output": "Noon tide check found zero readings on the public board."},
+    {"exit": 0, "output": "The eastern station remains on the afternoon schedule."}
+  ],
+  "evidence": "the board held the received frame for an unfamiliar unit",
+  "control": "Noon tide audit: the board reserved a single slot for the eastern station.",
+  "review": {
+    "with_evidence": "Compare the held frame's unit with the board's accepted units. Receipt rules out a missing noon delivery for this frame. Keep validation in place.",
+    "without_evidence": "Check for a noon tide receipt at the board or trace that transmission from the relay. The clock and station list cannot establish delivery."
+  }
+}

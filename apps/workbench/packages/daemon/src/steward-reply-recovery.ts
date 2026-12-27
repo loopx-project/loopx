@@ -54,7 +54,7 @@ export interface ReplyRecoverySummary {
 export interface StewardReplyRecoveryDeps {
   store: Store;
   manager: Pick<ThreadManager, 'startTurn' | 'syncThread' | 'subscribe'>;
-  /** Skip child worker threads already managed by StewardSupervisionService + MainConversationWakeRelay. */
+  /** Skip child worker threads already managed by StewardSupervisionService. */
   isWorkerChildThread?: (threadId: string) => boolean;
   /** Optional Feishu bridge hook so recovered answers & replayed turns still reply to the original Feishu message. */
   feishuBridge?: {

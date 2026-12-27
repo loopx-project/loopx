@@ -258,18 +258,32 @@ def test_todo_meta_goal_survives_turns_and_links_decisive_evidence(tmp_path, mon
     observations = context["decision_followthrough"]["observations"]
     foreign = next(row for row in observations if row["todo_id"] == other)
     if compact:
+        original_review_refs = list(stride["previous_review"]["evidence_refs"])
         packet["path_delta"]["evidence_refs"] = [foreign["evidence_ref"]]
+        stride["previous_review"]["evidence_refs"] = [foreign["evidence_ref"]]
     else:
         stride["meta_goal"] = {**meta, "previous_decision_ref": previous, "resolution": resolution,
             "evidence_refs": [foreign["evidence_ref"]]}
     before = journal.read_bytes()
-    assert "subsequent settled work" in store("review-peak-result", packet, expected=1)["error"]
+    rejection = store("review-peak-result", packet, expected=1)["error"]
+    assert ("bound Todo" if compact else "subsequent settled work") in rejection
     assert journal.read_bytes() == before
     if compact:
+        current_todo_for_check = cli("todo", "list", "--goal-id", goal, "--todo-id", todo)["todo"]
+        with pytest.raises(ValueError, match="subsequent settled work"):
+            project_todo_stride_meta_goal(
+                goal_id=goal, agent_id=agent, todo_id=todo, goal_ref=None,
+                runs=load_index_snapshot(journal, include_artifact_status=False).records,
+                history_newest_first=False, runtime_root=runtime, include_evidence=True,
+                proposal=stride, path_delta=packet["path_delta"],
+                todo_delta=packet["todo_delta"], todo=current_todo_for_check, settlement_todo_id=todo,
+                candidate_runs=context["decision_followthrough"],
+            )
         tail_path = next(row["evidence_ref"] for row in observations
             if row["todo_id"] == todo and row["result_class"] == result_class)
         assert tail_path != tail["evidence_ref"]
         packet["path_delta"]["evidence_refs"] = [tail_path]
+        stride["previous_review"]["evidence_refs"] = original_review_refs
     else:
         stride["meta_goal"]["evidence_refs"] = [tail["evidence_ref"]]
 

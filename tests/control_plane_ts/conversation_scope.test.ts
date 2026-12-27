@@ -181,5 +181,69 @@ test("boundConversationExecutorMatches validates bidirectional flexible fallback
       },
     }), false);
     assert.equal(boundConversationExecutorMatches({...primaryRow, audience: "group"}, directFresh), false);
+
+    const explicitPoolSession = {
+      agent_id: migrated,
+      executor_endpoint_id: migrated,
+      manager_executor_allocation: {
+        schema_version: "manager_executor_allocation_v0",
+        selection_policy: "flexible",
+        configured_endpoint: migrated,
+        executor_endpoint: migrated,
+        allocation_reason: "user_explicit",
+        executor_endpoint_source: "explicit_user_intent",
+        available: true,
+        configuration_revision: "rev-explicit-1",
+        eligible_endpoints: [migrated, configured],
+      },
+      upstream_context_history: [],
+    };
+    assert.equal(boundConversationExecutorMatches(primaryRow, explicitPoolSession), true);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      ...explicitPoolSession,
+      manager_executor_allocation: {
+        ...explicitPoolSession.manager_executor_allocation,
+        configured_endpoint: configured,
+      },
+    }), true);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      ...explicitPoolSession,
+      manager_executor_allocation: {
+        ...explicitPoolSession.manager_executor_allocation,
+        available: false,
+      },
+    }), false);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      ...explicitPoolSession,
+      manager_executor_allocation: {
+        ...explicitPoolSession.manager_executor_allocation,
+        selection_policy: "preferred",
+      },
+    }), false);
+    assert.equal(boundConversationExecutorMatches({...primaryRow, context_kind: "project"}, explicitPoolSession), false);
+
+    const legacyTopicSession = {
+      agent_id: migrated,
+      executor_endpoint_id: migrated,
+      steward_context: {
+        topic_ref: "a".repeat(24),
+      },
+    };
+    assert.equal(boundConversationExecutorMatches(primaryRow, legacyTopicSession), true);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      agent_id: migrated,
+      executor_endpoint_id: migrated,
+      steward_context: {},
+    }), false);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      agent_id: migrated,
+      executor_endpoint_id: migrated,
+      steward_context: {topic_ref: "not-a-hex-topic"},
+    }), false);
+    assert.equal(boundConversationExecutorMatches(primaryRow, {
+      agent_id: "kiro-cli",
+      executor_endpoint_id: "kiro-cli",
+      steward_context: {topic_ref: "a".repeat(24)},
+    }), false);
   }
 });

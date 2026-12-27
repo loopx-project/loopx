@@ -110,9 +110,9 @@ def test_revalidation_preserves_an_internal_lock_timeout(service, monkeypatch):
 @pytest.fixture
 def revalidation_http(service):
     from loopx.agent_registry import load_goal_from_registry
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.store import ChatSessionStore
 
     root, runner = service
     workspace = Path(load_goal_from_registry(runner.registry, runner.goal_id)["repo"])

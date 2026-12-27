@@ -144,3 +144,149 @@ test('Codex identity is checked and only public chat messages are indexed', asyn
   assert.equal(page.operation, 'timeline');
   assert.deepEqual(page.hits.map(h => h.preview), ['edited', 'edit']);
 });
+
+test('Codex completed messages retain their turn and expose only visible text in a mixed history', async t => {
+  const { path, dir } = setup(t);
+  const who: SessionOrigin = { ...origin, host: 'codex-app' };
+  const item = (type: string, content: unknown, thread_id = who.sessionId) => ({
+    type: 'event_msg', payload: { type: 'item_completed', thread_id, item: { type, content } },
+  });
+  const text = { type: 'Text', text: 'hidden' };
+  const header = { type: 'session_meta', payload: { id: who.sessionId } };
+  const hidden = [
+    ...['Reasoning', 'CommandExecution', 'McpToolCall'].map(kind => item(kind, [text])),
+    item('AgentMessage', null), item('AgentMessage', [{ type: 'Image', text: 'hidden' }]),
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [text] } },
+  ];
+  const pin = async () => pinSession(dir, await prepareSession(await nativeSource(who, path)), 'receiver');
+  writeFileSync(path, jsonl(header, ...hidden));
+  await assert.rejects(pin(), /No readable answer/);
+  for (const legacy of [[], [
+    { type: 'event_msg', payload: { type: 'user_message', message: 'earlier' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'done' } },
+  ]]) {
+    writeFileSync(path, jsonl(header, ...legacy, ...hidden,
+      item('UserMessage', [{ type: 'text', text: 'check' }, { type: 'image', text: 'hidden' }]),
+      item('AgentMessage', [{ type: 'Text', text: 'result ' }, { type: 'Text', text: '📖 password=placeholder' }])));
+    const index = await pin();
+    assert.equal(index.latest, legacy.length + 2);
+    const page = await sessionCommand([index.ref, 'timeline']);
+    assert.equal(page.operation, 'timeline');
+    assert.deepEqual(page.hits.slice(0, 2).map(h => [h.role, h.turn]), [['agent', index.turns], ['user', index.turns]]);
+    assert.equal(index.turns, legacy.length ? 2 : 1);
+    assert.equal(page.hits[1].preview, 'check');
+    assert.match(page.hits[0].preview, /^result 📖/);
+    assert.doesNotMatch(JSON.stringify(page), /hidden|placeholder/);
+    const slice = await sessionCommand([index.ref, 'read_slice', String(index.latest)]);
+    assert.equal(slice.operation, 'read_slice');
+    assert.equal(slice.text, page.hits[0].preview);
+    assert.doesNotMatch(readFileSync(index.ref, 'utf8'), /result|hidden|placeholder/);
+  }
+  appendFileSync(path, jsonl(item('AgentMessage', [text], 'other')));
+  await assert.rejects(pin(), /Wrong session/);
+});
+
+test('Codex replays do not invent turns or replace a verified answer with partial text', async t => {
+  const { path, dir } = setup(t);
+  const who: SessionOrigin = { ...origin, host: 'codex-app' };
+  const completed = (turn_id: string, id: string, user: boolean, ...parts: unknown[]) => ({
+    type: 'event_msg', payload: { type: 'item_completed', thread_id: who.sessionId, turn_id,
+      item: { id, type: user ? 'UserMessage' : 'AgentMessage',
+        content: parts.map(text => ({ type: user ? 'text' : 'Text', text })) } },
+  });
+  const pair = [completed('one', 'u', true, 'ask'), completed('one', 'a', false, 'ok')];
+  const pin = async () => pinSession(dir, await prepareSession(await nativeSource(who, path)), 'receiver');
+  writeFileSync(path, jsonl({ type: 'session_meta', payload: { id: who.sessionId } }, ...pair, ...pair,
+    completed('one', 'empty', true, ' '), completed('one', 'b', false, 'ok'),
+    completed('two', 'u', true, 'ask'), completed('two', 'a', false, 'ok')));
+  const index = await pin();
+  assert.equal(index.events, 5);
+  assert.equal(index.turns, 2);
+  const hits = await sessionCommand([index.ref, 'search', 'ok']);
+  assert.equal(hits.operation, 'search');
+  assert.deepEqual(hits.hits.map(hit => hit.turn), [2, 1, 1]);
+  const valid = readFileSync(path, 'utf8');
+  for (const damaged of [completed('one', 'a', false, 'different'), completed('two', 'b', false, 'partial', 123)]) {
+    writeFileSync(path, valid + jsonl(damaged));
+    await assert.rejects(pin(), /Invalid conversation record/);
+    const last = await sessionCommand([index.ref, 'read_slice', String(index.latest)]);
+    assert.equal(last.operation, 'read_slice');
+    assert.equal(last.text, 'ok');
+  }
+});
+
+test('modern Codex item_completed UserMessage and AgentMessage records are indexed cleanly', async t => {
+  const { path, dir } = setup(t);
+  const who: SessionOrigin = { ...origin, host: 'codex-app' };
+  const record = jsonl(
+    { type: 'session_meta', payload: { id: who.sessionId } },
+    { type: 'event_msg', payload: { type: 'item_completed', thread_id: who.sessionId, item: { type: 'UserMessage', content: [
+      { type: 'image', url: 'data:image/png;base64,AA==' },
+      { type: 'text', text: 'Review the two changes' },
+    ] } } },
+    { type: 'event_msg', payload: { type: 'item_completed', thread_id: who.sessionId, item: { type: 'CommandExecution', command: ['git', 'status'] } } },
+    { type: 'event_msg', payload: { type: 'item_completed', thread_id: who.sessionId, item: { type: 'Reasoning', summary_text: ['private'] } } },
+    { type: 'event_msg', payload: { type: 'item_completed', thread_id: who.sessionId, item: { type: 'AgentMessage', phase: 'final_answer', content: [
+      { type: 'Text', text: 'Reviewed both items' },
+    ] } } },
+  );
+  writeFileSync(path, record);
+  const source = await nativeSource(who, path);
+  const first = await prepareSession(source);
+  const second = await prepareSession(source);
+  assert.equal(first.index, second.index);
+  assert.equal(first.latest, 2);
+  const pinned = await pinSession(dir, first, 'receiver');
+  const timeline = await sessionCommand([pinned.ref, 'timeline']);
+  assert.equal(timeline.operation, 'timeline');
+  assert.deepEqual(timeline.hits.map(h => ({ role: h.role, preview: h.preview })), [
+    { role: 'agent', preview: 'Reviewed both items' },
+    { role: 'user', preview: 'Review the two changes' },
+  ]);
+});
+
+test('CodexAppServerAdapter.sessionLocation discovers sibling .codex-* homes while preserving explicit CODEX_HOME isolation', async t => {
+  const { mkdirSync } = await import('node:fs');
+  const { delimiter } = await import('node:path');
+  const { CodexAppServerAdapter } = await import('../src/adapters/codex.js');
+  const root = mkdtempSync(join(tmpdir(), 'codex-multi-home-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const defaultHome = join(root, '.codex');
+  const siblingHome = join(root, '.codex-secondary');
+  const isolatedHome = join(root, '.codex-isolated');
+  mkdirSync(join(defaultHome, 'sessions', '2026', '12', '18'), { recursive: true });
+  mkdirSync(join(siblingHome, 'sessions', '2026', '10', '04'), { recursive: true });
+  mkdirSync(join(isolatedHome, 'sessions'), { recursive: true });
+  const sid = '01a10599-5598-7bc3-9f4b-cd5cc7178c9a';
+  const rollout = join(siblingHome, 'sessions', '2026', '10', '04', `rollout-2026-10-04T14-28-17-${sid}.jsonl`);
+  writeFileSync(rollout, jsonl({ type: 'session_meta', payload: { id: sid } }));
+
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevCodexHomes = process.env.LOOPX_CODEX_HOMES;
+  delete process.env.CODEX_HOME;
+  delete process.env.LOOPX_CODEX_HOMES;
+  t.after(() => {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevCodexHomes === undefined) delete process.env.LOOPX_CODEX_HOMES;
+    else process.env.LOOPX_CODEX_HOMES = prevCodexHomes;
+  });
+
+  const multi = new CodexAppServerAdapter(['codex'], { HOME: root });
+  const found = await multi.sessionLocation(sid, root);
+  assert.equal(found.configDir, siblingHome);
+  assert.equal(found.sessionPath, rollout);
+  assert.match(found.resumeCommand ?? '', /\.codex-secondary/);
+
+  // Explicit CODEX_HOME on a named adapter must never leak into sibling homes.
+  const pinned = new CodexAppServerAdapter(['codex'], { HOME: root, CODEX_HOME: isolatedHome });
+  const isolated = await pinned.sessionLocation(sid, root);
+  assert.equal(isolated.configDir, isolatedHome);
+  assert.equal(isolated.sessionPath, null);
+
+  // LOOPX_CODEX_HOMES overrides discovery order explicitly.
+  const explicitList = new CodexAppServerAdapter(['codex'], { HOME: root, LOOPX_CODEX_HOMES: [isolatedHome, siblingHome].join(delimiter) });
+  const listed = await explicitList.sessionLocation(sid, root);
+  assert.equal(listed.configDir, siblingHome);
+  assert.equal(listed.sessionPath, rollout);
+});

@@ -55,6 +55,30 @@ def test_invalid_provider_evidence_never_advances_journal(invalid, recovered):
     )
 
 
+@pytest.mark.parametrize("fault", ["absent", "unknown", "wrong_ref", "partial"])
+def test_unprepared_debit_confirmation_requires_exact_committed_evidence(fault):
+    plan = _plan()
+    identity = _effect_id(plan)
+    ref = f"{identity}#quota_spend"
+    observed = {"kind": fault} if fault in {"absent", "unknown"} else {
+        "kind": "committed",
+        "payload": {"ok": True, "appended": fault != "partial",
+                    "effect_ref": "other#quota_spend" if fault == "wrong_ref" else ref},
+    }
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unconfirmed accounting must not prepare, execute or checkpoint")
+
+    with pytest.raises(ValueError, match="original quota spend is still unconfirmed"):
+        execute_turn_driver_settlement(
+            plan["transaction"], transaction_phases=TRANSACTION_PHASES,
+            completed_phases=TRANSACTION_PHASES[:4], committed_effect_id=identity,
+            writeback_payload={"ok": True, "appended": True}, quota_spend_payload=None,
+            writeback=forbidden, spend=forbidden, checkpoint=forbidden, prepare=forbidden,
+            spend_confirmation_only=True, effect_resolvers={"quota_spend": lambda _: observed},
+        )
+
+
 @pytest.mark.parametrize(
     "step", ["durable_writeback", "quota_spend", "terminal_closeout"]
 )

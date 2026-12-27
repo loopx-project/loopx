@@ -16,6 +16,36 @@ from .configuration_inspection import (
     project_goal_configuration,
 )
 
+_SETTINGS_SCHEMA = "loopx_goal_capability_settings_v0"
+
+
+def _settings_view(configuration: dict[str, Any], setting: str) -> dict[str, Any]:
+    """Project the validated settings catalog without inferring product ID aliases."""
+    rows = []
+    for entry in configuration["capability_catalog"]["capabilities"]:
+        if setting and entry["capability_id"] != setting:
+            continue
+        effective = entry["effective_configuration"]
+        row = {
+            "capability_id": entry["capability_id"],
+            "display_name": entry["display_name"],
+            "source": effective["source"],
+        }
+        if setting:
+            row["effective_configuration"] = effective
+        rows.append(row)
+    if setting and not rows:
+        raise ValueError("Unknown Goal setting. Use --setting without an ID to list exact settings.")
+    return {
+        "ok": True,
+        "schema_version": _SETTINGS_SCHEMA,
+        "read_only": True,
+        "execution_authorized": False,
+        "goal_id": configuration["goal_id"],
+        "goal_configuration_revision": configuration["revision"],
+        "settings": rows,
+    }
+
 
 def inspect_goal_capabilities(
     *,
@@ -25,12 +55,15 @@ def inspect_goal_capabilities(
     agent_id: str | None = None,
     phase: str | None = None,
     runtime_root_override: str | None = None,
+    setting: str | None = None,
 ) -> dict[str, Any]:
     """Compose independent owner reads without inferring applicability or use.
 
     Context remains the existing TS owner's bounded, guidance-only projection.
     Nothing is appended to automatic hooks; inspection is an explicit cold path.
     """
+    if setting is not None and (agent_id is not None or phase is not None):
+        raise ValueError("--setting cannot be combined with --agent-id or --phase")
     if bool(agent_id) != bool(phase):
         raise ValueError("--agent-id and --phase must be provided together")
     if phase is not None and phase not in {
@@ -45,6 +78,8 @@ def inspect_goal_capabilities(
         ),
         machine_namespaces=inspect_machine_namespaces(runtime_root),
     )
+    if setting is not None:
+        return _settings_view(configuration, setting)
     context = None
     context_status = "not_requested"
     if agent_id:
@@ -93,6 +128,19 @@ def inspect_goal_capabilities(
 def render_goal_capabilities(payload: dict[str, Any]) -> str:
     if not payload.get("ok"):
         return str(payload.get("error") or "Capability inspection failed")
+    if payload.get("schema_version") == _SETTINGS_SCHEMA:
+        lines = [
+            f"# Goal settings for {payload['goal_id']}",
+            "",
+            "Read-only. Check the provider's readiness and permissions before use.",
+            "",
+        ]
+        for row in payload["settings"]:
+            lines.append(f"- `{row['capability_id']}` — {row['display_name']} ({row['source']})")
+            if "effective_configuration" in row:
+                lines.append(f"  - revision `{row['effective_configuration']['effective_revision']}`")
+        lines.extend(["", "Use `--setting <id> --format json` for effective values."])
+        return "\n".join(lines) + "\n"
     configuration = payload["configuration"]
     lines = [
         f"# Goal capability inspection: {configuration['goal_id']}",

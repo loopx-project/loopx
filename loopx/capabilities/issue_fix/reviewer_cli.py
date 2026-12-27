@@ -29,9 +29,6 @@ from .reviewer_notification import (
     reviewer_notification_receipts_from_state,
     with_reviewer_notification_state,
 )
-from .reviewer_notification_drain import (
-    drain_issue_fix_reviewer_notification_queue,
-)
 from .reviewer_recommendation import (
     build_issue_fix_reviewer_recommendation_packet,
     render_issue_fix_reviewer_recommendation_markdown,
@@ -572,6 +569,10 @@ def handle_issue_fix_reviewer_command(
                         config_path=sink_config_ref or default_config_ref,
                         text=permalink,
                     )
+
+            from .reviewer_notification_drain import (
+                drain_issue_fix_reviewer_notification_queue,
+            )
 
             payload = drain_issue_fix_reviewer_notification_queue(
                 ledger_path=lifecycle_path,

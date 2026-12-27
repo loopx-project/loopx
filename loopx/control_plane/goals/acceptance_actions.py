@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ...chat_action_store import (
+from ..collaboration.action_store import (
     ActionConflictError,
     ChatActionStore,
     normalize_idempotency_key,
@@ -62,7 +62,7 @@ def prepare_acceptance_check(*, registry_path: Path, runtime_root: str | None,
                              document: dict[str, Any], operation_id: str,
                              execute: bool,
                              legacy_document: dict[str, Any] | None = None) -> dict[str, Any]:
-    from ...chat_actions import ChatActionService
+    from ...chat.actions import ChatActionService
     from ...paths import effective_runtime_root
 
     root = effective_runtime_root(registry_path, runtime_root)

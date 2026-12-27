@@ -13,64 +13,136 @@ import argparse
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
-from ..cli_rollout import turn_rollout_identity_fields
-from ..capabilities.explore.activation import (
-    sync_explore_graph_after_material_refresh,
-)
-from ..control_plane.agents.capability_gate import (
-    runtime_capabilities_for_cli_projection,
-)
-from ..control_plane.capability_hooks import PostWritebackHookRegistration
-from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.goal_vision_policy import (
     GOAL_VISION_ADVANCEMENT_POLICY_CHOICES,
-)
-from ..control_plane.quota.settlement import (
-    attach_settled_replan_scheduler_handoff,
-    attach_settlement_progress,
-    attach_settlement_receipt,
-    read_heartbeat_settlement,
 )
 from ..control_plane.work_items.delivery_batch_scale import (
     DELIVERY_BATCH_SCALE_INPUT_CHOICES,
 )
 from ..control_plane.work_items.delivery_outcome import DELIVERY_OUTCOME_CHOICES
-from ..control_plane.work_items.progress_observation import ProgressResultClass
-from ..control_plane.work_items.semantic_replan_writeback import (
-    ReplanWritebackRejected,
-    project_replan_writeback_rejection,
-)
-from ..file_lock import lock_timeout_error_fields
-from ..paths import effective_runtime_root
-from ..state_refresh import (
+from ..control_plane.work_items.progress_result import ProgressResultClass
+from ..control_plane.work_items.refresh_cli_constants import (
     DEFAULT_REFRESH_ACTION,
     DEFAULT_REFRESH_CLASSIFICATION,
     PROGRESS_SCOPE_CHOICES,
     REPAIR_DELTA_KIND_CHOICES,
-    refresh_state_run,
-    render_state_refresh_markdown,
-)
-from .post_writeback import (
-    PostWritebackProjectionBuilder,
-    dispatch_committed_cli_post_writeback_hooks,
 )
 from .project_lifecycle_checkpoint_context import (
     configure_checkpoint_context_parser,
     handle_checkpoint_context_command,
 )
-from .project_lifecycle_inputs import (
-    parse_refresh_state_inputs,
-)
-from .quota_reward_memory import (
-    attach_reward_memory_ingest_after_spend,
-    reward_memory_candidate_details,
-    stage_reward_memory_outcome_candidate,
-)
-from ..control_plane.quota.cli_projection import compact_refresh_state_cli_payload
-from .refresh_settlement import refresh_from_current_source, settle_requested_refresh
-from .refresh_recovery import attach_refresh_settlement_recovery
+
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import PostWritebackHookRegistration
+    from .post_writeback import PostWritebackProjectionBuilder
+
+_LAZY_REFRESH_EXPORTS = {
+    "turn_rollout_identity_fields": ("loopx.cli_rollout", "turn_rollout_identity_fields"),
+    "sync_explore_graph_after_material_refresh": (
+        "loopx.capabilities.explore.activation",
+        "sync_explore_graph_after_material_refresh",
+    ),
+    "runtime_capabilities_for_cli_projection": (
+        "loopx.control_plane.agents.capability_gate",
+        "runtime_capabilities_for_cli_projection",
+    ),
+    "effect_runtime_request_scope": (
+        "loopx.control_plane.effect_runtime",
+        "effect_runtime_request_scope",
+    ),
+    "attach_settled_replan_scheduler_handoff": (
+        "loopx.control_plane.quota.settlement",
+        "attach_settled_replan_scheduler_handoff",
+    ),
+    "attach_settlement_progress": (
+        "loopx.control_plane.quota.settlement",
+        "attach_settlement_progress",
+    ),
+    "attach_settlement_receipt": (
+        "loopx.control_plane.quota.settlement",
+        "attach_settlement_receipt",
+    ),
+    "read_heartbeat_settlement": (
+        "loopx.control_plane.quota.settlement",
+        "read_heartbeat_settlement",
+    ),
+    "ReplanWritebackRejected": (
+        "loopx.control_plane.work_items.semantic_replan_writeback",
+        "ReplanWritebackRejected",
+    ),
+    "project_replan_writeback_rejection": (
+        "loopx.control_plane.work_items.semantic_replan_writeback",
+        "project_replan_writeback_rejection",
+    ),
+    "lock_timeout_error_fields": ("loopx.file_lock", "lock_timeout_error_fields"),
+    "effective_runtime_root": ("loopx.paths", "effective_runtime_root"),
+    "refresh_state_run": ("loopx.state_refresh", "refresh_state_run"),
+    "render_state_refresh_markdown": (
+        "loopx.state_refresh",
+        "render_state_refresh_markdown",
+    ),
+    "dispatch_committed_cli_post_writeback_hooks": (
+        "loopx.cli_commands.post_writeback",
+        "dispatch_committed_cli_post_writeback_hooks",
+    ),
+    "parse_refresh_state_inputs": (
+        "loopx.cli_commands.project_lifecycle_inputs",
+        "parse_refresh_state_inputs",
+    ),
+    "attach_reward_memory_ingest_after_spend": (
+        "loopx.cli_commands.quota_reward_memory",
+        "attach_reward_memory_ingest_after_spend",
+    ),
+    "reward_memory_candidate_details": (
+        "loopx.cli_commands.quota_reward_memory",
+        "reward_memory_candidate_details",
+    ),
+    "stage_reward_memory_outcome_candidate": (
+        "loopx.cli_commands.quota_reward_memory",
+        "stage_reward_memory_outcome_candidate",
+    ),
+    "compact_refresh_state_cli_payload": (
+        "loopx.control_plane.quota.cli_projection",
+        "compact_refresh_state_cli_payload",
+    ),
+    "refresh_from_current_source": (
+        "loopx.cli_commands.refresh_settlement",
+        "refresh_from_current_source",
+    ),
+    "settle_requested_refresh": (
+        "loopx.cli_commands.refresh_settlement",
+        "settle_requested_refresh",
+    ),
+    "attach_refresh_settlement_recovery": (
+        "loopx.cli_commands.refresh_recovery",
+        "attach_refresh_settlement_recovery",
+    ),
+}
+
+
+def _lazy_export(name: str) -> Any:
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    target = _LAZY_REFRESH_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module_name, attr_name = target
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy_export(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_REFRESH_EXPORTS))
 
 
 def register_refresh_state_command(
@@ -430,8 +502,31 @@ def register_refresh_state_command(
     )
 
 
-@effect_runtime_request_scope()
 def handle_refresh_state_command(
+    args: argparse.Namespace,
+    *,
+    registry_path: Path,
+    print_payload: Callable[
+        [dict[str, object], str, Callable[[dict[str, object]], str]], None
+    ],
+    output_format: Callable[[argparse.Namespace], str],
+    append_cli_rollout_event: Callable[..., dict[str, object]],
+    post_writeback_hooks: Sequence[PostWritebackHookRegistration] | None = None,
+    post_writeback_projection_builder: PostWritebackProjectionBuilder | None = None,
+) -> int | None:
+    with _lazy_export("effect_runtime_request_scope")():
+        return _handle_refresh_state_command(
+            args,
+            registry_path=registry_path,
+            print_payload=print_payload,
+            output_format=output_format,
+            append_cli_rollout_event=append_cli_rollout_event,
+            post_writeback_hooks=post_writeback_hooks,
+            post_writeback_projection_builder=post_writeback_projection_builder,
+        )
+
+
+def _handle_refresh_state_command(
     args: argparse.Namespace,
     *,
     registry_path: Path,
@@ -452,6 +547,46 @@ def handle_refresh_state_command(
         )
     if args.command != "refresh-state":
         return None
+    turn_rollout_identity_fields = _lazy_export("turn_rollout_identity_fields")
+    sync_explore_graph_after_material_refresh = _lazy_export(
+        "sync_explore_graph_after_material_refresh"
+    )
+    runtime_capabilities_for_cli_projection = _lazy_export(
+        "runtime_capabilities_for_cli_projection"
+    )
+    attach_settled_replan_scheduler_handoff = _lazy_export(
+        "attach_settled_replan_scheduler_handoff"
+    )
+    attach_settlement_progress = _lazy_export("attach_settlement_progress")
+    attach_settlement_receipt = _lazy_export("attach_settlement_receipt")
+    read_heartbeat_settlement = _lazy_export("read_heartbeat_settlement")
+    ReplanWritebackRejected = _lazy_export("ReplanWritebackRejected")
+    project_replan_writeback_rejection = _lazy_export(
+        "project_replan_writeback_rejection"
+    )
+    lock_timeout_error_fields = _lazy_export("lock_timeout_error_fields")
+    effective_runtime_root = _lazy_export("effective_runtime_root")
+    refresh_state_run = _lazy_export("refresh_state_run")
+    render_state_refresh_markdown = _lazy_export("render_state_refresh_markdown")
+    dispatch_committed_cli_post_writeback_hooks = _lazy_export(
+        "dispatch_committed_cli_post_writeback_hooks"
+    )
+    parse_refresh_state_inputs = _lazy_export("parse_refresh_state_inputs")
+    attach_reward_memory_ingest_after_spend = _lazy_export(
+        "attach_reward_memory_ingest_after_spend"
+    )
+    reward_memory_candidate_details = _lazy_export("reward_memory_candidate_details")
+    stage_reward_memory_outcome_candidate = _lazy_export(
+        "stage_reward_memory_outcome_candidate"
+    )
+    compact_refresh_state_cli_payload = _lazy_export(
+        "compact_refresh_state_cli_payload"
+    )
+    refresh_from_current_source = _lazy_export("refresh_from_current_source")
+    settle_requested_refresh = _lazy_export("settle_requested_refresh")
+    attach_refresh_settlement_recovery = _lazy_export(
+        "attach_refresh_settlement_recovery"
+    )
     fmt = output_format(args)
     if args.execution_loss_closeout and getattr(args, "archive_unsettled_turn", False):
         payload = {"ok": False, "goal_id": args.goal_id, "appended": False,

@@ -7,7 +7,7 @@ from loopx.extensions.lark.goal_channel_message_delivery import (
     message_card_matches,
     normalized_card_text,
 )
-from loopx.extensions.lark.presentation.message_card import (
+from loopx.extensions.lark.ts_bridge import (
     build_lark_markdown_reply_card,
 )
 

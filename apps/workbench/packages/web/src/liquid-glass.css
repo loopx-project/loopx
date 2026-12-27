@@ -485,9 +485,8 @@
   pointer-events: auto;
 }
 
-/* Quiet glass starter pills, floating attention orb chip, and frosted tray on Steward */
-.steward-ask,
-.steward-ask-orb:not(.main-dock-capsule) {
+/* Steward question shortcuts */
+.steward-ask {
   border: 0;
   background: var(--lg-sheen), var(--lg-fill);
   box-shadow: var(--lg-rim);
@@ -501,24 +500,14 @@
 }
 
 @media (hover: hover) {
-  .steward-ask:hover,
-  .steward-ask-orb:not(.main-dock-capsule):not(.active):hover {
+  .steward-ask:hover {
     background: var(--lg-sheen), color-mix(in srgb, var(--surface) 88%, transparent);
     color: var(--text);
   }
 }
 
-.steward-ask:active,
-.steward-ask-orb:active {
+.steward-ask:active {
   transform: scale(0.97);
-}
-
-.steward-tray {
-  border: 0;
-  background: var(--lg-sheen), var(--lg-pop-fill);
-  box-shadow: var(--lg-pop-rim);
-  -webkit-backdrop-filter: var(--lg-pop-filter);
-  backdrop-filter: var(--lg-pop-filter);
 }
 
 /* Embedded side panels keep their quiet card composer */
@@ -563,6 +552,7 @@ button.pet-summon:hover,
 /* Menus, popovers, slash/mention palettes, approval sheets, quick-switcher, and desk trays. */
 .menu-panel,
 .pop-panel.anchored-pop,
+.steward-composer .steward-mention-popover,
 .selection-menu,
 .command-menu,
 .coord-mention-menu,
@@ -719,11 +709,11 @@ button.pet-summon:hover,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar:has(.topbar-actions) .topbar-title-pill,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip,
   .main:has(> .composer-slot) > .composer-slot .composer-box,
-  .steward-composer .composer-box, .steward-ask, .steward-ask-orb:not(.main-dock-capsule):not(.active), .steward-tray,
+  .steward-composer .composer-box, .steward-ask,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn,
   .round-btn, .jump-btn, .pet-summon, .chat-entry, .chat-ask-orb, .quick-switch-handle,
-  .menu-panel, .pop-panel.anchored-pop, .selection-menu, .command-menu, .coord-mention-menu,
+  .menu-panel, .pop-panel.anchored-pop, .steward-composer .steward-mention-popover, .selection-menu, .command-menu, .coord-mention-menu,
   .action-sheet-card, .quick-switch-panel, .chat-tray, .chat-composer .composer-box,
   .dialog:not(.desk-spread), .settings-topbar > .icon-btn, .settings-actions,
   .files-panel.phone .files-head .icon-btn, .git-panel.phone .git-head .icon-btn, .trace-side.phone .trace-phone-head .icon-btn {
@@ -744,11 +734,11 @@ button.pet-summon:hover,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar:has(.topbar-actions) .topbar-title-pill,
   .app:not(.in-titlebar) .main:has(> .composer-slot, .steward-page) > .topbar .topbar-chip,
   .main:has(> .composer-slot) > .composer-slot .composer-box,
-  .steward-composer .composer-box, .steward-ask, .steward-ask-orb:not(.main-dock-capsule):not(.active), .steward-tray,
+  .steward-composer .composer-box, .steward-ask,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .icon-btn,
   .app:not(.in-titlebar) .main:has(.steward-page) > .topbar .topbar-actions.steward-actions > .pop > .icon-btn,
   .round-btn, .jump-btn, .pet-summon, .chat-entry, .chat-ask-orb, .quick-switch-handle,
-  .menu-panel, .pop-panel.anchored-pop, .selection-menu, .command-menu, .coord-mention-menu,
+  .menu-panel, .pop-panel.anchored-pop, .steward-composer .steward-mention-popover, .selection-menu, .command-menu, .coord-mention-menu,
   .action-sheet-card, .quick-switch-panel, .chat-tray, .chat-composer .composer-box,
   .dialog:not(.desk-spread), .settings-topbar > .icon-btn, .settings-actions,
   .files-panel.phone .files-head .icon-btn, .git-panel.phone .git-head .icon-btn, .trace-side.phone .trace-phone-head .icon-btn {
@@ -768,7 +758,6 @@ button.pet-summon:hover,
   .main:has(> .composer-slot) > .composer-slot .composer-box,
   .steward-composer .composer-box,
   .steward-ask,
-  .steward-ask-orb,
   .composer-sheen,
   .round-btn, .jump-btn, .pet-summon, .chat-entry, .chat-ask-orb, .quick-switch-handle,
   .settings-topbar > .icon-btn,

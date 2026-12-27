@@ -13,8 +13,12 @@ export const WORKER_SESSION_PROVIDER_ID = 'workbench-session-store' as const;
 export const WORKER_SESSION_DISABLED_PROVIDER_ID = 'disabled' as const;
 export const WORKER_SESSION_RETRIEVAL_SETTING_KEY = 'workerSessionRetrieval' as const;
 
+export const SESSION_RETRIEVAL_PROMPT_MODES = ['off', 'gated', 'passive'] as const;
+export type SessionRetrievalPromptMode = (typeof SESSION_RETRIEVAL_PROMPT_MODES)[number];
+
 export interface WorkerSessionRetrievalSettings {
   enabled?: boolean;
+  promptMode?: SessionRetrievalPromptMode;
 }
 
 export const SESSION_RETRIEVAL_OPERATIONS = ['locate', 'timeline', 'search', 'read_slice'] as const;
@@ -2908,6 +2912,33 @@ export function isWorkerSessionRetrievalEnabled(store: Store, explicitOverride?:
   if (process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL === '0') return false;
   const setting = store.hubSetting<WorkerSessionRetrievalSettings>(WORKER_SESSION_RETRIEVAL_SETTING_KEY, {});
   return setting?.enabled === true;
+}
+
+function normalizePromptMode(value: unknown): SessionRetrievalPromptMode | undefined {
+  if (typeof value !== 'string') return undefined;
+  const norm = value.trim().toLowerCase();
+  return (SESSION_RETRIEVAL_PROMPT_MODES as readonly string[]).includes(norm)
+    ? (norm as SessionRetrievalPromptMode)
+    : undefined;
+}
+
+/**
+ * Decouples prompt injection (`off | gated | passive`) from backend provider readiness.
+ * Defaults to `'off'` (manual/CLI-only, preserving baseline KV-cache prefix parity) unless
+ * `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT` or `workerSessionRetrieval.promptMode` opts in.
+ */
+export function resolveWorkerSessionRetrievalPromptMode(
+  store: Store,
+  explicitOverride?: SessionRetrievalPromptMode,
+): SessionRetrievalPromptMode {
+  if (!isWorkerSessionRetrievalEnabled(store)) return 'off';
+  if (explicitOverride !== undefined) return normalizePromptMode(explicitOverride) ?? 'off';
+  const envRaw = process.env.LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT;
+  if (envRaw !== undefined && envRaw.trim() !== '') {
+    return normalizePromptMode(envRaw) ?? 'off';
+  }
+  const setting = store.hubSetting<WorkerSessionRetrievalSettings>(WORKER_SESSION_RETRIEVAL_SETTING_KEY, {});
+  return normalizePromptMode(setting?.promptMode) ?? 'off';
 }
 
 export interface ParsedSessionRetrievalInput {

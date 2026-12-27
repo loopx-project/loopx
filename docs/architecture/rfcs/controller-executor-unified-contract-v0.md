@@ -422,6 +422,36 @@ Do not blindly resume an old report. Reporting uses evidenced state in bounded
 opportunities while execution proceeds or the loop genuinely waits; it neither
 holds the main loop hostage nor becomes a requirement after every exchange.
 
+#### Proposed acceptance for long-running Turns under Quota (C1 and C4)
+
+When a task cannot proceed, which work can still run safely? Core must give
+the same answer to a managed session and a native heartbeat with equivalent
+capabilities and evidence. Quota supplies fresh eligibility, budget and stop
+conditions. The Turn journal supplies the original attempt and effect receipts.
+Use the existing TypeScript transition owner to combine them. Adapters report
+host observations and enact admitted actions. Remove the corresponding local
+retry and exclusion rules as each caller switches over.
+
+| Observation | Decision to verify |
+| --- | --- |
+| Two selections fail before binding a task, then the executor changes | Prove that neither attempt dispatched work or left an effect unresolved. Reassess once for the verified change within the existing retry budget. A duplicate wake must not renew that budget. |
+| A selected task loses eligibility before launch | Recheck the task revision, lease and scope. If dispatch demonstrably never happened, select from fresh candidates. Otherwise retain the original attempt for reconciliation. |
+| Task A has an incomplete journal, B awaits review and C is ready | Keep A's effects unknown and B waiting. Admit C only if Core can prove its effects, workspace and leases are independent and no shared gate applies. Otherwise expose the shared blocker. |
+| Writeback succeeds before a crash | Read the original receipt and settle only the outstanding effect. Repeated wakes and restarts must yield one write and one debit. |
+
+A verified change in capacity, authentication, runtime, dependency or Inbox
+evidence can trigger a cheap eligibility check. Preserve explicit pauses, stops,
+generation fences and spend limits. For each wait expose its scope, reason and
+next event or time. With unchanged evidence and no eligible work, call no model.
+
+Exercise both entrypoints on File and SQLite, including a user interruption,
+restart and explicit pause. First demonstrate that the managed session advances
+an eligible task without a manual prompt after recovery. Compare with the
+original single-session Quota path under equal budgets. Count recoveries without
+intervention out of recoverable failures, time from eligibility to verified
+progress, idle time with eligible work, duplicate effects and full costs.
+Report unknowns. A wake, replan or delivery acknowledgment alone earns no progress.
+
 <a id="asynchronous-control"></a>
 
 ### Asynchronous control while the worker executes

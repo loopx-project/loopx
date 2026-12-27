@@ -16,11 +16,11 @@ from pathlib import Path
 import pytest
 
 from test_new_goal_storage_defaults import environment as environment
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.goals.acceptance import inspect_goal_acceptance
@@ -179,16 +179,13 @@ def test_original_http_task_reuses_requested_checker_and_session(environment, ca
         assert "effects" not in observed["task"]
     if mode == "changed-source":
         (project / "checks.py").write_text("raise SystemExit(0)\n")
-    if mode in {"valid", "failed"}:
-        # An explicit, existing owner approval is separate from check adoption
-        # and native Task selection. Default new Goals do not gain write rights.
-        approved = subprocess.run([sys.executable, "-m", "loopx.entrypoint",
-            "--registry", str(controller.registry_path), "--runtime-root", str(runtime), "--format", "json",
-            "configure-goal", "--goal-id", "cart-repair", "--write-scope", "**",
-            "--boundary-authority-scope", "**", "--boundary-authority-source", "owner-approved-exercise",
-            "--boundary-authority-decision-id", "cart-workspace", "--execute"],
-            capture_output=True, text=True, timeout=20)
-        assert approved.returncode == 0, approved.stdout + approved.stderr
+    # Check adoption and executor access are independent. Restrict the session
+    # for the observation cases. The others exercise the workspace default.
+    if mode in {"unconfirmed", "read-only"}:
+        controller.store.handoff_managed_session(
+            controller.store.load_session(sid), {"managed_permission_mode": "read_only"},
+            before_publish=lambda: None,
+        )
     (project / "execute-native").write_text(mode)
     status, accepted = request(f"/api/chat/sessions/{sid}/native-turn", {
         "agent_id": "codex", "operation_id": "original-cart-execution", "todo_id": todo})

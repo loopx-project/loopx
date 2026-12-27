@@ -38,6 +38,7 @@ class RuntimeBundleBuildTests(unittest.TestCase):
         self.root = Path(temporary.name)
         provider = "packages/loopx-codex-provider-routing"
         self.provider_files = {
+            "packages/loopx-lark/src/card-templates.ts": "export const card = true;\n",
             f"{provider}/pyproject.toml": '[project]\nname = "loopx-codex-provider-routing"\nversion = "1.0.0"\n',
             f"{provider}/README.md": "Synthetic provider\n",
             f"{provider}/src/loopx_codex_provider_routing/__init__.py": "# Committed provider\n",

@@ -104,6 +104,9 @@ def test_handoff_prepare_adopt_and_replay_keep_the_original_todo(canonical_mode)
         "--source-ref", "artifact:validation", family="handoff",
     )
     assert code == 0 and prepared["ok"] is True, prepared
+    code, source = cli("inspect", *args, "--session-id", "source-session", family="handoff")
+    assert code == 0 and source["note_state"] == "current" and source["can_adopt"] is False
+    assert "source session" in source["next_step"].lower()
     code, inspected = cli("inspect", *args, "--session-id", "target-session", family="handoff")
     assert code == 0 and inspected["can_adopt"] is True and inspected["todo_id"] == todo_id, inspected
     adoption = ["adopt", *args, "--session-id", "target-session", "--operation-id", "adopt-source",
@@ -483,8 +486,8 @@ def test_chat_loopx_mode_snapshot_shares_request_scope(monkeypatch: pytest.Monke
 
 
 def test_chat_actions_preview_shares_request_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from loopx.chat_action_store import ChatActionStore
-    from loopx.chat_actions import ChatActionService
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
+    from loopx.chat.actions import ChatActionService
     from loopx.control_plane import effect_runtime
 
     revisions: list[str | None] = []

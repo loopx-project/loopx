@@ -60,6 +60,7 @@ def main() -> None:
         ):
             for name in (
                 "loopx",
+                "packages/loopx-lark/src",
                 "scripts",
                 "skills",
                 "docs",
@@ -125,6 +126,13 @@ def main() -> None:
         doctor_payload = json.loads(doctor_json.stdout)
         release_root = Path(doctor_payload["package"]["release_root"])
         validate_bundle(release_root / "loopx" / "web" / "chat", source_root=REPO_ROOT)
+        # Exercise the shipped provider through the installed CLI outside the checkout.
+        lark = subprocess.run(
+            [str(installed), "--runtime-root", str(tmp / "isolated-runtime"), "--format", "json",
+             "extension", "install", "--bundled", "loopx-lark", "--execute"],
+            env=env, cwd=tmp, check=True, capture_output=True, text=True,
+        )
+        assert json.loads(lark.stdout)["doctor"]["verified"] is True
         manifest_path = release_root / "release.json"
         assert manifest_path.is_file(), manifest_path
         manifest = doctor_payload["release_manifest"]["manifest"]

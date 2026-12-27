@@ -40,8 +40,6 @@ export interface LoopxBinding {
   permissionChangedAt?: string;
   /** The creation proposal that made this Goal; a retried launch finds its thread again by it. */
   proposalId?: string;
-  /** Kept until the first message has gone out; a retried launch sends it then instead of reporting success. */
-  firstMessage?: string;
   /** The Goal's name as last read from the core, for lists that cannot ask the core per row. */
   goalTitle?: string;
   /** The core no longer has this Goal. The binding stays, so the conversation keeps its record. */
@@ -61,9 +59,29 @@ export interface LoopxBinding {
   attachedAgentId?: string | null;
 }
 
+/** A handoff keeps the registered member even when the executor changes. */
+export function managedReceiver(binding: LoopxBinding) {
+  const { handoff, managedLaunch, managedAgentId, goalId, goalInstanceId } = binding;
+  if (handoff) {
+    const { source, sessionId, phase } = handoff;
+    if (phase !== 'completed' || !sessionId || !source?.agentId || source.goalId !== goalId
+      // A native import has no instance until handoff pins it. An existing pin must agree.
+      || (goalInstanceId != null && source.goalInstanceId !== goalInstanceId)
+      || (managedAgentId && source.agentId !== managedAgentId)
+      || (managedLaunch?.sessionId && managedLaunch.sessionId !== sessionId)) return null;
+    return { source, sessionId };
+  }
+  return managedLaunch?.sessionId && managedAgentId
+    ? { source: { goalId, goalInstanceId, agentId: managedAgentId }, sessionId: managedLaunch.sessionId } : null;
+}
+
 /** Bindings live in their own file, so removing this adapter leaves the thread store untouched. */
 export class LoopxBindings {
   private map = new Map<string, LoopxBinding>();
+  private generation = Symbol();
+
+  /** Changes only when the replacement map becomes visible, including a same-size rebind. */
+  get revision(): symbol { return this.generation; }
 
   constructor(private readonly file: string) {
     if (!existsSync(file)) return;
@@ -151,6 +169,7 @@ export class LoopxBindings {
     writeFileSync(tmp, JSON.stringify(Object.fromEntries(next), null, 1));
     renameSync(tmp, this.file);
     this.map = next;
+    this.generation = Symbol();
   }
 }
 

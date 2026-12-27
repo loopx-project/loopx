@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope, turn_envelope_action_signature_document
@@ -26,8 +26,13 @@ from test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "turn-todoless-settlement"):
+        yield
+
+
 def _fixture(tmp_path, monkeypatch, provider, *, replan=True, capture_dir=None):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     if replan:
         _configure_autonomous_replan_fixture(project, runtime, registry)
@@ -173,7 +178,6 @@ def _run_turn(project, runtime, registry, host, *, turn=None, resume=None, valid
 def test_direct_turn_keeps_the_blocked_review_batch(tmp_path, monkeypatch, provider):
     from loopx.control_plane.quota.settlement import read_heartbeat_settlement
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry, _ = _blocked_backlog_fixture(tmp_path, provider, 8)
     _initialize_git_checkout(project)
 

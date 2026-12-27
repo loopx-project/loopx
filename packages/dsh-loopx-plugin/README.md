@@ -61,7 +61,7 @@ copy under `$DSH_AGENTS_HOME/runtime/dsh-loopx-plugin` (default
 `~/.agents/runtime/dsh-loopx-plugin`) and never mutates the system Python
 environment. This works with externally managed Python distributions that
 enforce PEP 668; the plugin does not use `--break-system-packages`.
-The `0.1.1-beta.8` package retains the Core floor of LoopX 2.4.0
+The `0.1.1-beta.9` package retains the Core floor of LoopX 2.4.0
 (`loopx>=2.4.0`) for the original-Turn `quota receipt` reader. LoopX 2.3.0
 does not provide that command.
 Bootstrap, Driver and GoalBar use the same
@@ -80,18 +80,19 @@ Windows), or uses the `python -m loopx.cli` fallback, the Driver logs
 `cli_route_unpinned` and Core renders bare `loopx` commands. Set `LOOPX_BIN`
 to an absolute LoopX executable to pin those sessions.
 
-After the beta.8 GitHub release lists its tarball, install the pinned
-`0.1.1-beta.8` asset into the web profile. If the asset is not yet listed,
+After the beta.9 GitHub release lists its tarball, install the pinned
+`0.1.1-beta.9` asset into the web profile. If the asset is not yet listed,
 keep your installed version or use the source-build instructions below:
 
 ```bash
 dsh plugin --profile web add \
-  "https://github.com/loopx-project/loopx/releases/download/dsh-loopx-plugin-v0.1.1-beta.8/dsh-loopx-plugin-0.1.1-beta.8.tgz"
+  "https://github.com/loopx-project/loopx/releases/download/dsh-loopx-plugin-v0.1.1-beta.9/dsh-loopx-plugin-0.1.1-beta.9.tgz"
 ```
 
-The `0.1.1-beta.8` package requires `loopx>=2.4.0`. The qualified DSH versions
-are `0.2.2-rc.1`, `0.2.2-rc.3`, `0.1.5`, `0.1.7-rc.2`, `0.2.0-rc.2`,
-`0.2.1-rc.1`, and `0.2.1-rc.2`. The development host pins Cordis 4.1.0.
+The `0.1.1-beta.9` package requires `loopx>=2.4.0`. The qualified DSH versions
+are `0.3.0-rc.4`, `0.2.2-rc.3`, `0.2.2-rc.1`, `0.2.1-rc.2`, `0.2.1-rc.1`,
+`0.2.0-rc.2`, `0.1.7-rc.2`, and `0.1.5`. The development host pins
+Cordis 4.2.1 and, for DSH 0.3, React 19.3 and `@deepseek-ai/dsh-session-store`.
 The exported legacy RPC registration remains available to explicit
 callers, but plugin startup always uses the shared API. Its frozen development
 host uses MCP client 2.3.0 and SDK 1.32.0 to address
@@ -695,11 +696,11 @@ sandbox configuration and the PEP 668 guard intact.
 
 Check `dsh --version` before choosing an artifact. The current source accepts
 DSH 0.1.5 release candidates from rc.1, stable 0.1.x from 0.1.5, and the explicitly
-qualified 0.1.7-rc.2, 0.2.0-rc.2, 0.2.1-rc.1, 0.2.1-rc.2, 0.2.2-rc.1 and
-0.2.2-rc.3 candidates. It excludes earlier 0.2 candidates, stable 0.2.1 and
-0.2.2, and other unqualified prerelease
+qualified 0.1.7-rc.2, 0.2.0-rc.2, 0.2.1-rc.1, 0.2.1-rc.2, 0.2.2-rc.1,
+0.2.2-rc.3, and 0.3.0-rc.4 candidates. It excludes earlier 0.2 and 0.3
+candidates, stable 0.2.1, 0.2.2, and 0.3.0, and other unqualified prerelease
 tuples. A stable-version range alone does not admit every prerelease.
-Building this checkout produces the `0.1.1-beta.8` package. It retains the
+Building this checkout produces the `0.1.1-beta.9` package. It retains the
 `loopx>=2.4.0` floor and the qualified DSH versions listed above. A local build
 does not publish an immutable asset, change npm tags, or update the Hub.
 
@@ -711,7 +712,7 @@ whose repository points here and whose keywords include `dsh-plugin`; otherwise
 older Hubs fall back to that invalid Git target.
 The [marketplace listing](https://dsh-plugin.org/plugins/loopx-project/loopx?ref=hub)
 and npm can show an older version. Check which version each channel actually
-serves before using it for a beta.8 upgrade.
+serves before using it for a beta.9 upgrade.
 [DSH Plugin Hub v1.6.0](https://github.com/dshplugin/dsh-plugin-hub/releases/tag/v1.6.0)
 or later provides profile-specific install guidance and includes the earlier
 fixes for release-package readback, stale npm targets, and desktop-profile
@@ -721,15 +722,15 @@ installs. Upgrade the Hub in the profile you use:
 dsh plugin --profile web add dsh-plugin
 ```
 
-Replace `web` with `desktop` when using the desktop app. For a beta.8 upgrade,
-use the pinned beta.8 GitHub command above once its asset is listed, then run
+Replace `web` with `desktop` when using the desktop app. For a beta.9 upgrade,
+use the pinned beta.9 GitHub command above once its asset is listed, then run
 `dsh plugin --profile web` to confirm the version (use the same profile for
-both commands). To roll back to beta.7, remove beta.8 from the same profile and
-install the historical beta.7 asset. Beta.7 lacks the beta.8 Driver pause fix:
+both commands). To roll back to beta.8, remove beta.9 from the same profile and
+install the historical beta.8 asset. Beta.8 lacks DSH 0.3 host compatibility:
 
 ```bash
 dsh plugin --profile web remove dsh-loopx-plugin
-dsh plugin --profile web add https://github.com/loopx-project/loopx/releases/download/dsh-loopx-plugin-v0.1.1-beta.7/dsh-loopx-plugin-0.1.1-beta.7.tgz
+dsh plugin --profile web add https://github.com/loopx-project/loopx/releases/download/dsh-loopx-plugin-v0.1.1-beta.8/dsh-loopx-plugin-0.1.1-beta.8.tgz
 ```
 
 To build from source instead, use the package installer with

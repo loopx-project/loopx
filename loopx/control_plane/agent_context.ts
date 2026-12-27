@@ -1,6 +1,7 @@
 /** Bounded, read-only capability contributions to coordinator lifecycle context. */
 import { createHash } from "node:crypto";
 import type { JsonObject } from "./effect_program.ts";
+import { EffectRuntimeRequestError } from "./effect_runtime_errors.ts";
 import { requireJsonObject, requireNonEmptyString } from "./runtime_decode.ts";
 
 export const AGENT_CONTEXT_PHASES = [
@@ -26,7 +27,7 @@ const CONTRIBUTION_BYTES = 2_048;
 function identifier(value: unknown): string {
   const text = requireNonEmptyString(value, "context identifier");
   if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/u.test(text)) {
-    throw new Error("invalid context identifier");
+    throw new EffectRuntimeRequestError("invalid context identifier");
   }
   return text;
 }

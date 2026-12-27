@@ -15,19 +15,43 @@ Routes:
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .presentation.projections.session_dash import (
-    build_session_dash_projection,
-)
-from .presentation.renderers.session_dash_html import (
-    render_session_dash_html,
-    render_session_dash_main,
-)
-from .presentation.public_safety import scan_public_boundary_text
-from .status import collect_status
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "build_session_dash_projection": (
+        ".presentation.projections.session_dash",
+        "build_session_dash_projection",
+    ),
+    "render_session_dash_html": (
+        ".presentation.renderers.session_dash_html",
+        "render_session_dash_html",
+    ),
+    "render_session_dash_main": (
+        ".presentation.renderers.session_dash_html",
+        "render_session_dash_main",
+    ),
+    "scan_public_boundary_text": (
+        ".presentation.public_safety",
+        "scan_public_boundary_text",
+    ),
+    "collect_status": (".status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DEFAULT_DASH_HOST = "127.0.0.1"
@@ -67,13 +91,13 @@ class DashRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _build_projection(self) -> dict[str, Any]:
-        status_payload = collect_status(
+        status_payload = _resolve("collect_status")(
             registry_path=self.server.registry_path,
             runtime_root_override=self.server.runtime_root_override,
             limit=20,
             goal_id=self.server.goal_id,
         )
-        projection = build_session_dash_projection(
+        projection = _resolve("build_session_dash_projection")(
             status_payload=status_payload,
             run_history=_as_mapping(status_payload.get("run_history")),
             todo_index=_as_mapping(status_payload.get("todo_index")),
@@ -106,7 +130,7 @@ class DashRequestHandler(BaseHTTPRequestHandler):
     def _serve_html_with_boundary(
         self, html: str, *, endpoint: str
     ) -> None:
-        boundary = scan_public_boundary_text(html)
+        boundary = _resolve("scan_public_boundary_text")(html)
         if not boundary.get("ok"):
             self._withhold_boundary(boundary, endpoint=endpoint)
             return
@@ -116,7 +140,7 @@ class DashRequestHandler(BaseHTTPRequestHandler):
         self, payload: dict[str, Any], *, endpoint: str
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False, indent=2)
-        boundary = scan_public_boundary_text(body)
+        boundary = _resolve("scan_public_boundary_text")(body)
         if not boundary.get("ok"):
             self._withhold_boundary(boundary, endpoint=endpoint)
             return
@@ -141,7 +165,7 @@ class DashRequestHandler(BaseHTTPRequestHandler):
             return
         if path == DASH_PANEL_PATH:
             self._serve_html_with_boundary(
-                render_session_dash_main(projection), endpoint="panel"
+                _resolve("render_session_dash_main")(projection), endpoint="panel"
             )
             return
         if path == "/status.json":
@@ -149,7 +173,7 @@ class DashRequestHandler(BaseHTTPRequestHandler):
             return
         if path in {"", "/"}:
             self._serve_html_with_boundary(
-                render_session_dash_html(
+                _resolve("render_session_dash_html")(
                     projection,
                     live_refresh_seconds=self.server.refresh_seconds,
                 ),

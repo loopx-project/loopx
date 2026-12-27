@@ -3,6 +3,7 @@ import { t } from '../i18n';
 import {
   fetchManagedSubscriptions, handoffModels, type HandoffDestination, type ManagedLaunchOption,
 } from '../loopx/original-conversations';
+import { modes, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import { Popover } from './Popover';
 import { IconAlertTriangle, IconCheck, IconChevron } from './icons';
 
@@ -23,6 +24,7 @@ export function HandoffChoice({ label, items, value, onChange, locked, placehold
 
 export interface HandoffSelection {
   id: string;
+  permission?: PermissionMode;
   choice?: ManagedLaunchOption;
   slot?: string;
 }
@@ -67,10 +69,27 @@ type PickerProps = {
   preferredEffort?: string;
 };
 
+export const permissionLabel = (value: PermissionMode) => t(value === 'read_only' ? 'loopx.switch.read'
+  : value === 'workspace_write' ? 'loopx.switch.workspace' : 'loopx.switch.full');
+
+// Preserve old grants for display. A new grant must be an explicit execution choice.
+export const loopAccessOptions = (options: readonly PermissionMode[] = modes) =>
+  options.filter(mode => mode !== 'read_only');
+
+export function LoopPermission({ value, options = modes, onChange, locked }: {
+  value: PermissionMode; options?: readonly PermissionMode[]; onChange: (value: PermissionMode) => void; locked: boolean;
+}) {
+  return <>
+    <Options label={t('statusPanel.permission')} items={loopAccessOptions(options).map(id => ({ id, label: permissionLabel(id) }))}
+      locked={locked} value={value} onChange={id => { const next = options.find(v => v === id); if (next) onChange(next); }} />
+    {value === 'unrestricted_explicit' && <p className="handoff-warning">
+      <IconAlertTriangle size={16} />{t('loopx.switch.fullNote')}</p>}
+  </>;
+}
+
 export function HandoffPermission({ currentPermission, permissionMode, lowersPermission, label, subscriptions }:
   Pick<HandoffDestination, 'currentPermission' | 'permissionMode' | 'lowersPermission' | 'label' | 'subscriptions'>) {
-  const mode = (id: HandoffDestination['permissionMode']) => t(id === 'read_only' ? 'loopx.switch.read'
-    : id === 'workspace_write' ? 'loopx.switch.workspace' : 'loopx.switch.full');
+  const mode = permissionLabel;
   const unchanged = currentPermission === permissionMode;
   return <div className="handoff-permission">
     <div className="agent-handoff-row">
@@ -90,16 +109,22 @@ export function HandoffPicker({ destinations, reader, ...props }: PickerProps & 
 }) {
   const { selection, change, locked } = props;
   const target = destinations.find(row => row.id === selection.id);
+  const destinationItems = destinations.map(row => ({
+    id: row.id,
+    label: row.inPlace ? t('loopx.switch.inPlaceOption', row.label) : row.label,
+  }));
   return <>
     {(reader || destinations.length > 1) && <Options label={t('loopx.switch.target')} locked={locked}
-      items={[...(reader ? [{ id: reader, label: reader }] : []), ...destinations]}
+      items={[...(reader ? [{ id: reader, label: reader }] : []), ...destinationItems]}
       value={selection.id} placeholder={t('loopx.switch.select')} onChange={id => {
         if (id !== selection.id) change({ id });
       }} />}
     {target && <>
       {target.available ? <TargetModels key={target.id} target={target} {...props} /> :
         <p role="alert">{t(target.supported ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}</p>}
-      {target.available && <HandoffPermission {...target} currentPermission={reader ? 'read_only' : target.currentPermission} />}
+      {target.available && (target.permissions ? <LoopPermission options={target.permissions} locked={locked}
+        value={selection.permission ?? target.permissionMode} onChange={permission => change({ ...selection, permission })} /> :
+        <HandoffPermission {...target} currentPermission={reader ? 'read_only' : target.currentPermission} />)}
     </>}
   </>;
 }

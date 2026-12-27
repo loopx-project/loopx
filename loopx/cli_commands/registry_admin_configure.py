@@ -118,6 +118,7 @@ def register_configure_goal_command(subparsers: argparse._SubParsersAction) -> N
         help="Enable or disable waiting-projection repair for this goal.",
     )
     configure_goal_parser.add_argument("--pr-review-wait-for-ci", action=argparse.BooleanOptionalAction, default=None, help="Whether this Goal waits for CI during PR review; omitted inherits the machine default (true).")
+    configure_goal_parser.add_argument("--pr-review-anti-entropy-review", action=argparse.BooleanOptionalAction, default=None, help="Whether this Goal attaches the 4 advisory slow-lane anti-entropy checklist items during PR review; omitted inherits the machine default (false). Fast lane and merge authority stay unchanged.")
     configure_goal_parser.add_argument("--pr-review-order", choices=("forward", "reverse"), help="Goal default PR review direction; reverse inverts the complete actionable forward queue (within each repository priority tier when multiple repositories are configured).")
     configure_goal_parser.add_argument("--pr-review-agent-order", action="append", default=[], metavar="AGENT=forward|reverse|inherit", help="Persist one registered Agent's review direction; inherit removes only its override. Repeat for multiple Agents.")
     owners = configure_goal_parser.add_mutually_exclusive_group()
@@ -344,10 +345,18 @@ def register_configure_goal_command(subparsers: argparse._SubParsersAction) -> N
         action="append",
         default=None,
         help=(
-            "Validated agent_profile_v1 JSON object for a registered peer. "
-            "Repeatable; writes advisory task routing hints plus the peer lane's "
-            "vision requirement."
+            "Replace a registered peer's whole agent_profile_v1. Repeatable. "
+            "Use --agent-preferences-json to change only action preferences."
         ),
+    )
+    configure_goal_parser.add_argument(
+        "--agent-preferences-json",
+        help="Preview one registered agent_id and preferred_action_kinds or avoid_action_kinds. "
+             "Omitted lists stay unchanged. Use [] to clear a list. Apply separately with registry authority.",
+    )
+    configure_goal_parser.add_argument(
+        "--expected-preference-revision",
+        help="Exact agent_preference_plan.plan_revision required to execute a preference change.",
     )
     configure_goal_parser.add_argument(
         "--clear-agent-profile",

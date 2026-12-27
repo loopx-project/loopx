@@ -40,7 +40,7 @@ rows pass.
    actual App identity and authorized user independently. Provider user ids can
    be App-scoped; do not copy an old user id or grant into a different App.
 5. Review permissions against the enabled journey. The current
-   [recommended scope bundle](../bot_scopes.py) includes group management and
+   [recommended scope bundle](../../../../packages/loopx-lark/src/bot-scopes.ts) includes group management and
    document comments as well as conversation features. It is not evidence of a
    minimal assistant-only permission set. Verify message events, readback and
    any enabled card/media operations against the actual provider version.

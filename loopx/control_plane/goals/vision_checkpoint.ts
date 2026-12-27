@@ -29,7 +29,7 @@ const GOAL_VISION_BUDGET_ERROR = "vision_budget_exceeded";
 const GOAL_VISION_TOTAL_LIMIT = 1_800;
 const GOAL_VISION_ADVANCEMENT_POLICIES = ["as_needed", "repeat_until_closed"] as const;
 const VISION_UNCHANGED_REASON_LIMIT = 240;
-const VISION_TODO_DELTA_ENTRY_LIMIT = 8;
+export const VISION_TODO_DELTA_ENTRY_LIMIT = 8;
 const VISION_TODO_DELTA_TEXT_LIMIT = 80;
 const VISION_BUDGET_SUGGESTION_LIMIT = 96;
 
@@ -42,7 +42,7 @@ const GOAL_VISION_FIELD_LIMITS = {
   dreaming_policy: 240,
   last_patch_summary: 240,
 } as const;
-const GOAL_VISION_DURABLE_FIELDS = [
+export const GOAL_VISION_DURABLE_FIELDS = [
   "vision_summary",
   "role_scope",
   "acceptance_summary",
@@ -98,10 +98,10 @@ export function visionAuthoringContract(autonomousReplan = false): JsonObject {
         retain_existing: "retain:todo_<id>",
       },
     },
-    common_states: ["vision_patch_proposed", "vision_closed", "no_followup"],
+    common_states: [lifecycle.default_state, lifecycle.stage_closed_state, "no_followup"],
     advancement_policies: [...GOAL_VISION_ADVANCEMENT_POLICIES],
     minimal_example: {
-      schema_version: GOAL_VISION_REPLAN_SCHEMA_VERSION, state: "vision_patch_proposed",
+      schema_version: GOAL_VISION_REPLAN_SCHEMA_VERSION, state: lifecycle.default_state,
       vision_patch: {acceptance_summary: "Verified result; scoped work remains."},
       path_delta: {
         schema_version: GOAL_PATH_DELTA_SCHEMA_VERSION,
@@ -160,16 +160,7 @@ const VISION_FALLBACK_DECLARATION_FIELDS = [
   "target_todo_id",
   "successor_todo_id",
 ] as const;
-const GOAL_VISION_STATE_ALIASES: Readonly<Record<string, string>> = {
-  closed: "vision_closed",
-  satisfied: "vision_closed",
-  vision_satisfied: "vision_closed",
-  vision_retired: "retired",
-  vision_superseded: "superseded",
-  vision_no_followup: "no_followup",
-  closed_no_followup: "no_followup",
-  no_follow_up: "no_followup",
-};
+const GOAL_VISION_STATE_ALIASES = new Map(Object.entries(lifecycle.aliases));
 // Mirrors loopx/public_safe_text.py. Both runtimes are pinned to the shared
 // corpus in tests/fixtures/public_safe_text_corpus.json: ordinary governance
 // prose such as "needs owner authorization" must pass, while the header,
@@ -479,7 +470,7 @@ function packetText(
 }
 
 function normalizeGoalVisionState(value: unknown): string {
-  const state = compactText(value || "vision_patch_proposed")
+  const state = compactText(value || lifecycle.default_state)
     .toLowerCase()
     .replaceAll("-", "_");
   if (!/^[a-z][a-z0-9_]{0,79}$/.test(state)) {
@@ -487,7 +478,7 @@ function normalizeGoalVisionState(value: unknown): string {
       "agent_vision.state must be a lower snake_case lifecycle token such as vision_patch_proposed or vision_closed",
     );
   }
-  return GOAL_VISION_STATE_ALIASES[state] ?? state;
+  return GOAL_VISION_STATE_ALIASES.get(state) ?? state;
 }
 
 /** The existing lifecycle vocabulary is shared with the Python read model. */

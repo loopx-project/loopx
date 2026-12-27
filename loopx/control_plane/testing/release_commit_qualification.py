@@ -413,6 +413,16 @@ def required_release_verify_tree_packs() -> list[str]:
     return packs
 
 
+def reusable_verify_tree_pack(
+    report: object, *, pack: str, commit: str, pin: str, digest: object,
+) -> bool:
+    """Check one full pack with the release decoder, without granting release eligibility."""
+    return _verify_tree_facts({
+        "operation": "verify_checkpoint", "pack_id": pack, "candidate_core_sha": commit,
+        "summary": {"pinned_tree_sha": pin, "packs": [report]}, "result_digest": digest,
+    }).get("reusable") is True
+
+
 def validate_release_verify_tree(summary: object, *, commit: str, digest: object) -> list[str]:
     """Use the same release evidence check before writing or accepting a receipt."""
     verified = _verify_tree_facts({
@@ -488,6 +498,7 @@ def build_exact_release_commit_qualification(
     evaluation_json: Path | None = None,
     repo_root: Path | None = None,
     verify_git_tags: bool = False,
+    diagnostic_only: bool = False,
 ) -> dict[str, Any]:
     """Validate exact-source release evidence without executing checks or publishing."""
 
@@ -534,6 +545,18 @@ def build_exact_release_commit_qualification(
     if candidate["git_dirty"]:
         source_mismatches.append("candidate:git_dirty")
 
+    candidate_semver = parse_semver_tuple(candidate["package_version"])
+    inferred_transition = classify_semver_transition(
+        candidate["package_version"], prior_stable_version
+    )
+    requires_formal_evaluation = (
+        candidate_semver >= (2, 5, 0) and candidate_semver[2] == 0
+    ) or (
+        prior_stable_version is not None
+        and bool(prior_stable_version.strip())
+        and inferred_transition in {"major", "minor"}
+    )
+
     evaluation_gate: dict[str, Any] | None = None
     if evaluations_dir is not None:
         evaluation_gate = dict(
@@ -546,9 +569,31 @@ def build_exact_release_commit_qualification(
                 verify_git_tags=verify_git_tags,
             )
         )
+    elif requires_formal_evaluation and not diagnostic_only:
+        missing_eval_issues = ["missing_evaluations_dir_for_formal_release"]
+        if prior_stable_version is None or not prior_stable_version.strip():
+            missing_eval_issues.append("missing_prior_stable_version_for_formal_release")
+        evaluation_gate = {
+            "schema_version": RELEASE_EVALUATION_GATE_RECEIPT_SCHEMA_VERSION,
+            "ready": False,
+            "transition_kind": inferred_transition,
+            "candidate_version": candidate["package_version"],
+            "prior_stable_version": prior_stable_version,
+            "inherited_from": None,
+            "evaluation_path": None,
+            "a_scale_score": None,
+            "b_scale_score": None,
+            "issues": sorted(set(missing_eval_issues)),
+        }
 
     evaluation_ready = evaluation_gate is None or evaluation_gate.get("ready") is True
-    ready = not missing and not failures and not source_mismatches and evaluation_ready
+    ready = (
+        not missing
+        and not failures
+        and not source_mismatches
+        and evaluation_ready
+        and not diagnostic_only
+    )
     if source_mismatches:
         decision = "hold_source_mismatch"
     elif missing:
@@ -557,6 +602,8 @@ def build_exact_release_commit_qualification(
         decision = "hold_failed_qualification"
     elif not evaluation_ready:
         decision = "hold_evaluation_gate_failed"
+    elif diagnostic_only:
+        decision = "diagnostic_only_not_for_release"
     else:
         decision = "ready_for_owner_release"
     receipt: dict[str, Any] = {
@@ -583,6 +630,8 @@ def build_exact_release_commit_qualification(
             "local_paths_recorded": False,
         },
     }
+    if diagnostic_only:
+        receipt["diagnostic_only"] = True
     if evaluation_gate is not None:
         receipt["evaluation_gate"] = evaluation_gate
     return receipt

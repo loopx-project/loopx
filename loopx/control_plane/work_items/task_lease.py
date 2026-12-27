@@ -260,6 +260,7 @@ def transfer_task_lease(
     ttl_seconds: int | None = None,
     expected_version: int | None = None,
     transfer_claim: bool = False,
+    expected_provider_revision: str | None = None,
 ) -> dict[str, Any]:
     """Transfer a local lease, optionally with its canonical Todo claim."""
 
@@ -286,6 +287,7 @@ def transfer_task_lease(
         new_owner=normalized_new_owner,
         new_idempotency_key=normalized_new_key,
         **({"transfer_claim": True} if transfer_claim else {}),
+        **({"expected_provider_revision": expected_provider_revision} if expected_provider_revision is not None else {}),
         ttl_seconds=normalized_ttl,
         expected_version=normalized_expected_version,
     )
