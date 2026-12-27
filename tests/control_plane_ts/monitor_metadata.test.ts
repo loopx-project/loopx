@@ -312,7 +312,17 @@ test("material observations consume a reached deadline without inventing a retry
   assert.equal(observe({...oneShot, ...first.metadata}).transition?.provider_replayed, true);
   const future = "2030-01-01T01:00:00.000001Z";
   const early = {...oneShot, next_due_at: future};
-  assert.equal({...early, ...observe(early).metadata}.next_due_at, future);
+  const earlyPoll = observe(early);
+  assert.equal(Object.hasOwn(earlyPoll.metadata, "next_due_at"), false);
+  const persisted = {...early, ...earlyPoll.metadata};
+  assert.equal(persisted.next_due_at, future);
+  const retry = observe(persisted);
+  assert.equal(retry.transition?.provider_replayed, true);
+  assert.equal(retry.transition?.material_change_applied, false);
+  assert.equal(retry.transition?.next_due_at, future);
+  assert.equal(earlyPoll.transition?.next_due_at, future);
+  assert.throws(() => observe(persisted, {next_due_at: "2030-01-01T03:00:00Z"}), /different observation/);
+  assert.throws(() => observe(early, {material_change: false}), /requires --next-due-at/);
   assert.equal(observe(oneShot, {next_due_at: future}).metadata.next_due_at, future);
   assert.equal(observe(oneShot, {cadence: "1h"}).metadata.next_due_at, "2030-01-01T02:00:00Z");
   assert.throws(() => observe(oneShot, {material_change: false}), /requires --next-due-at/);

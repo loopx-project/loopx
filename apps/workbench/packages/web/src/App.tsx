@@ -3463,7 +3463,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         } : {}),
       });
     };
-    if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
+    if (joined.delivery === 'uncertain') {
+      setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: thread.id });
+    } else if (joined.coreBinding !== undefined && joined.coreBinding?.status !== 'recorded') {
       applyCoreBindingNotice(joined.coreBinding);
     }
   };
@@ -4919,7 +4921,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       <main className={`main${!newChatGoal && (selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
         {newChatGoal ? <GoalChatCanvas key={newChatGoal.goalId} api={api} token={token} goal={newChatGoal}
           recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
-          modelsByAgent={modelsByAgent} onNeedModels={needModels}
+          modelsByAgent={modelsByAgent} onNeedModels={needModels} ownerView={ownerView}
           directoryError={directoryError} onCreated={showJoinedChat} onClose={closeGoalDialog} /> : <>
         {compact && selected && !listOpen && !onPage && hostUp && (
           <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />

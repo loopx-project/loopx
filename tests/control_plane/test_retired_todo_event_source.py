@@ -10,8 +10,6 @@ import urllib.request
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx.control_plane.goals.legacy_event_source import (
     RetiredTodoEventSourceError, require_no_legacy_todo_events,
 )
@@ -28,6 +26,8 @@ from tests.control_plane.canonical_authority_fixture import (
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.control_plane.effect_runtime import restart_effect_runtime
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("status", ["open", "blocked", "deferred", "done"])

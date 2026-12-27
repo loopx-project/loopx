@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..control_plane.goals.activation import GoalActivationState, goal_activation_state
+from ..control_plane.goals.activation import GoalActivationState
 from ..control_plane.goals.activation_service import set_goal_activation_state
 from ..control_plane.goals.deletion_service import (
     DeletionResult,

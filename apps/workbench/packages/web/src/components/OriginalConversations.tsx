@@ -508,7 +508,7 @@ async function launchEmployee(
     }
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, randomUuid(), stamp);
+    const ack = await runManagedTurn(session, token, signal, randomUuid(), { initialStamp: stamp });
     // A recovered receipt may already be terminal. Let history render it without opening a live stream.
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
@@ -1299,7 +1299,7 @@ function AgentConversations({
     }
   }
 
-  async function handleAdvanceTurn() {
+  async function handleAdvanceTurn(recheck = false) {
     if (!canManage || !selected || controlBusy || activeTurn) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
@@ -1307,7 +1307,7 @@ function AgentConversations({
     setControlError(null);
     // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
-      const ack = await runManagedTurn(selected, token, signal, randomUuid());
+      const ack = await runManagedTurn(selected, token, signal, randomUuid(), recheck ? { ownerWake: true } : undefined);
       if (signal.aborted || actionGenRef.current !== gen) return;
       attachTurn({
         turnId: ack.turnId,
@@ -1317,6 +1317,7 @@ function AgentConversations({
       });
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
+        if (recheck) retryInspection(n => n + 1);
         setControlError({
           sessionId,
           message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
@@ -1367,13 +1368,13 @@ function AgentConversations({
     }
   }
 
-  async function handleToggleContinue(recheck = false) {
+  async function handleToggleContinue() {
     if (!canManage || !selected || !control || controlBusy || enableAfterTurn) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    const nextContinue = recheck || !control.continueGoal;
+    const nextContinue = !control.continueGoal;
     const routesToPreserve = control.replyRoutes.length > 0 ? control.replyRoutes : preservedRoutesRef.current;
     try {
       const updated = await configureManagedContinuation(selected, token, signal, {
@@ -1751,7 +1752,7 @@ function AgentConversations({
   const statusNote = notice && <div className="original-continuation-note" role="status">
     <span>{notice.text}</span>
     {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
-      onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
+      onClick={() => void handleAdvanceTurn(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
   // The attachment records the original transfer. Core owns subsequent executor changes.
   const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
@@ -2080,6 +2081,8 @@ function AgentConversations({
             ? prev : { ...prev, messages: [...prev.messages, input] });
           queue.enqueue(turnId, input);
         }}
+        steerEvents={insertions}
+        history={history}
         onSteered={queue.inserted}
       />
     }

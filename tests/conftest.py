@@ -14,8 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Suppress collection before imports and in inherited test subprocesses.
 # Telemetry transport tests explicitly opt in against disposable collectors.
 os.environ["LOOPX_USAGE_PING"] = "0"
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+# The checkout can already occur after a managed release in PYTHONPATH.
+sys.path[:] = [str(REPO_ROOT), *(entry for entry in sys.path if entry != str(REPO_ROOT))]
 
 import pytest  # noqa: E402
 from _pytest.junitxml import xml_key  # noqa: E402
