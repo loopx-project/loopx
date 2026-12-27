@@ -427,6 +427,21 @@ export async function commitGoalAcceptanceVerification(store: AuthorityStore, va
   const verification: AcceptanceVerification = {operation_id: String(request.operation_id),
     contract_revision: state.revision, contract_digest: state.digest, todo_id: todoId,
     work_digest: goalAcceptanceWorkDigest(head.head, goalId, state.document.scope), results};
+  // A previous ACK for failure must not silence a regression after a pass.
+  // Anchor only the affected checks to the intervening pass. Repeated failed
+  // verification operations must keep the same checkpoint.
+  const prior = state.verification;
+  if (head.head.goal_outcomes && todoId === null && prior?.todo_id === null &&
+      prior.contract_revision === state.revision && prior.work_digest === verification.work_digest) {
+    const passed = new Set(prior.results.filter(row => row.passed).map(row => row.criterion_id));
+    const refs = new Map<string, string>();
+    for (const {criterion_id: id, passed: ok} of results) {
+      if (ok) continue;
+      if (passed.has(id)) refs.set(id, canonicalAuthoritySha256([prior.operation_id, id]));
+      else if (prior.regression_refs && Object.hasOwn(prior.regression_refs, id)) refs.set(id, prior.regression_refs[id]!);
+    }
+    if (refs.size) verification.regression_refs = Object.fromEntries(refs);
+  }
   return commit(store, request, head, {...state, verification}, command, "verify");
 }
 

@@ -596,6 +596,16 @@ export function outcomeContextNavigation(head: JsonObject, goalId: string, agent
       "Goal intent, required criteria, permissions, stops and verification obligations still apply."};
 }
 
+// A check run's timestamp and operation ID change on every retry. Only
+// include evidence for this criterion and any intervening verified recovery.
+function checkpointResult(result: JsonObject, regressions: JsonObject | undefined): JsonObject {
+  const id = String(result.criterion_id);
+  const oracle = result.oracle_evidence as JsonObject | undefined;
+  return {...result,
+    ...(regressions && Object.hasOwn(regressions, id) ? {regression_ref: regressions[id]} : {}),
+    ...(oracle ? {oracle_evidence: Object.fromEntries(Object.entries(oracle).filter(([key]) => key !== "checked_at"))} : {})};
+}
+
 /** Re-use after the host observes oracle freshness; raw stored evidence cannot
  * become a current passing result without those observations. No state writes. */
 export function observeOutcomeRequirements(declaration: JsonObject, acceptance: JsonObject,
@@ -635,6 +645,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
     const criteria = criteriaForOutcome(outcome.id)
       .filter(criterion => outcome.requirements.some(requirement => requirement.id === criterion.id));
     const receipt = acceptance.verification as JsonObject | null | undefined;
+    const regressions = receipt?.regression_refs as JsonObject | undefined;
     const basis = {outcome_id: outcome.id, basis_digest: outcome.basis_digest ?? null, work: outcome.work,
       requirements: outcome.requirements.map(({id, status, planning_satisfied, agent_review}) => ({id, status, planning_satisfied,
         ...(agent_review ? {agent_review: {conclusion: agent_review.conclusion,
@@ -642,8 +653,7 @@ export function observeOutcomeRequirements(declaration: JsonObject, acceptance: 
       checks: criteria.length ? {revision: acceptance.revision ?? null, digest: acceptance.digest ?? null, status: acceptance.status ?? null,
         criteria, verification: receipt ? {contract_revision: receipt.contract_revision ?? null, contract_digest: receipt.contract_digest ?? null,
           todo_id: receipt.todo_id ?? null, results: (receipt.results as JsonObject[] ?? []).filter(result => criteria.some(c => c.id === result.criterion_id))
-            .map(result => ({...result, ...(result.oracle_evidence ? {oracle_evidence: Object.fromEntries(
-              Object.entries(result.oracle_evidence as JsonObject).filter(([key]) => key !== "checked_at"))} : {})}))} : null,
+            .map(result => checkpointResult(result, regressions))} : null,
         observations: oracleObservations.filter(row => criteria.some(c => c.id === row.criterion_id))} : null};
     return [{outcome, unmet, basis, waitingOnLinkedWork}];
   }) : [];

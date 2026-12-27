@@ -24,6 +24,7 @@ import {commitGoalAcceptanceVerification, commitLocalGoalAcceptance, commitLocal
 import {decodeCompletionValidationRevision, planCompletionValidationRevision}
   from "../../loopx/control_plane/todos/completion_validation_revision.ts";
 
+import {refineGoalOutcome} from "../../loopx/control_plane/goals/outcome_requirements.ts";
 import {acceptanceOracleBasis} from "../../loopx/control_plane/goals/acceptance_oracle.ts";
 
 const goal = "goal-acceptance-test";
@@ -734,6 +735,34 @@ for (const provider of providers) {
       (successful.head.goal_acceptance as JsonObject).verification, "historical execution evidence is retained");
   });
 
+  test(`${provider}: a verified recovery distinguishes later failures only for that criterion`, options, async t => {
+    const store = await fixture(t, provider);
+    const base = originalHead();
+    const outcomes = refineGoalOutcome(base, goal, null, "author", {outcome_id: "delivery", owner_agent_id: "author",
+      objective: "Check delivery", todo_ids: ["todo_first", "todo_second"],
+      source: {ref: "message:test", summary: "Delivery requirements"},
+      requirements: (document().criteria as JsonObject[]).map(({id, description}) => ({id, description}))});
+    await store.commitAuthority({operation_id: "seed", expected_provider_revision: null, events: [], receipts: [],
+      next_projection: {...base, goal_outcomes: outcomes}});
+    await configureGoalAcceptance(store, await configureRequest(store));
+    const verify = async (...failures: string[]) => {
+      const results = ["outcome", "prerequisite"].map(criterion_id => ({
+        criterion_id, passed: !failures.includes(criterion_id), exit_code: failures.includes(criterion_id) ? 1 : 0}));
+      const request = await verifyRequest(store, {results});
+      assert.equal((await commitGoalAcceptanceVerification(store, request)).status, "applied");
+      return readGoalAcceptance((await head(store)).head, goal)!.verification!.regression_refs;
+    };
+    assert.equal(await verify("outcome"), undefined);
+    const first = await verify("outcome", "prerequisite");
+    assert.deepEqual(Object.keys(first!), ["prerequisite"]);
+    assert.deepEqual(await verify("prerequisite"), first);
+    const both = await verify("outcome", "prerequisite");
+    assert.equal(both!.prerequisite, first!.prerequisite);
+    assert.ok(both!.outcome);
+    assert.equal(await verify(), undefined);
+    assert.notEqual((await verify("outcome"))!.outcome, both!.outcome);
+  });
+
   test(`${provider}: persisted verification validates its complete basis and returns only compact results`, options, async t => {
     const store = await fixture(t, provider); await seed(store);
     await configureGoalAcceptance(store, await configureRequest(store));
@@ -746,7 +775,8 @@ for (const provider of providers) {
       const missing = {...original}; delete missing[field];
       assert.throws(() => readGoalAcceptance(corrupt(missing), goal), /fields/);
     }
-    for (const patch of [{operation_id: " op "}, {contract_revision: "1"}, {contract_revision: 2},
+    for (const patch of [{regression_refs: {}}, {regression_refs: {unknown: "a".repeat(64)}},
+      {regression_refs: {outcome: "b".repeat(64)}}, {operation_id: " op "}, {contract_revision: "1"}, {contract_revision: 2},
       {contract_digest: "0".repeat(64)}, {work_digest: 3}, {todo_id: ""}, {todo_id: "todo_unknown"},
       {results: [{criterion_id: "outcome", passed: false, exit_code: 1}]},
       {todo_id: "todo_first", results: [{criterion_id: "outcome", passed: true, exit_code: 0}]}]) {

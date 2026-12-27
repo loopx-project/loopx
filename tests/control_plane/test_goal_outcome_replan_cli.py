@@ -42,6 +42,7 @@ def _complete(run, todo_id="todo_export"):
 
 def _record_blocker(project, run, decision, *, turn, source="heartbeat"):
     obligation = decision["autonomous_replan_obligation"]["obligation_id"]
+    evidence = "checkpoint:" + _gaps(decision)[0]["frontier_revision"]
     document = project / "blocked-outcome-vision.json"
     document.write_text(json.dumps({"goal_id": GOAL, "agent_id": AGENT, "state": "vision_patch_proposed",
         "vision_patch": {"acceptance_summary": "Retain the original tour requirements while its owner evidence is unavailable."},
@@ -53,7 +54,7 @@ def _record_blocker(project, run, decision, *, turn, source="heartbeat"):
         "--turn-instance-id", turn, "--replan-obligation-id", obligation,
         "--classification", "bounded_replan_progress", "--delivery-batch-scale", "single_surface",
         "--delivery-outcome", "outcome_gap", "--progress-result-class", "blocked",
-        "--progress-blocker-id", "owner-review:pending", "--progress-evidence-id", "owner-review:pending-evidence",
+        "--progress-blocker-id", evidence, "--progress-evidence-id", evidence,
         "--agent-vision-json", str(document), "--no-global-sync", "--suppress-external-sinks")
     assert code == 0, written
     ack = written.get("autonomous_replan_ack") or written.get("run", {}).get("autonomous_replan_ack")
@@ -211,6 +212,44 @@ def test_shared_manager_observes_the_source_goal_workspace(acceptance_goal, monk
     assert len(planning_reads) == 3, "both initial planning and its guarded recheck use current source bytes"
     assert all(contract["criteria"][0]["oracle"]["state"] == "current" for contract in planning_reads)
     assert all(not contract["outcome_requirements"]["acceptance_gaps"] for contract in planning_reads)
+
+
+def test_verified_regression_rearms_an_acknowledged_failure_once(acceptance_goal):
+    project, document, cli, run = acceptance_goal
+    patch = refinement([{"id": "opening", "description": "Retain the introduction"}], "message:initial")
+    assert record(project, cli, patch, "initial-outcome")[0][0] == 0
+    # An ordinary configured check can fail with exactly the same exit code
+    # on either side of a verified recovery. There is no file oracle here.
+    document.write_text(json.dumps({"outcome_id": "tour", "criteria": [{"id": "opening",
+        "validation_argv": [sys.executable, "-c", "from pathlib import Path; assert Path('intro').is_file()"]}]}))
+    assert cli("configure", "--document", str(document), "--operation-id", "checks",
+        "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute")[0] == 0
+    artifact = project / "intro"
+    artifact.touch()
+    _complete(run)
+    artifact.unlink()
+
+    def fail():
+        code, checked = cli("verify", "--execute")
+        assert code == 1 and checked["checks_passed"] is False, checked
+
+    fail()
+    first = _decision(run, turn="missing-intro")
+    _record_blocker(project, run, first, turn="missing-intro")
+    fail()
+    assert not _decision(run).get("autonomous_replan_obligation")
+    artifact.touch()
+    assert cli("verify", "--execute")[0] == 0
+    assert not _gaps(_decision(run))
+    artifact.unlink()
+    fail()
+    again = _decision(run, turn="lost-intro")
+    assert _gaps(again)[0]["requirement_ids"] == ["opening"]
+    assert _gaps(again)[0]["frontier_revision"] != _gaps(first)[0]["frontier_revision"]
+    assert again["autonomous_replan_obligation"] and not again["normal_delivery_allowed"]
+    _record_blocker(project, run, again, turn="lost-intro")
+    fail()
+    assert not _decision(run).get("autonomous_replan_obligation")
 
 
 def test_wait_evidence_change_reopens_acknowledged_scope(acceptance_goal):

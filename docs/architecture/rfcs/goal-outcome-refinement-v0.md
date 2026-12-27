@@ -358,6 +358,20 @@ review, not unresolved requirements, existing wait/stop rules or authorized work
 Agent-supplied artifact references remain assertions; only the existing pinned
 oracle path supplies host-observed file versions.
 
+When a Goal with declared outcomes runs consecutive full checks against the
+same contract and work, a criterion that passes and then fails needs a new
+review even if its exit code matches an earlier failure. The verification
+receipt carries an optional `regression_refs` map for these failed criteria.
+Each reference identifies the intervening pass. Repeating the failure keeps
+the reference stable. A subsequent pass clears it. Only the affected checks
+contribute their references to an outcome checkpoint. This opens a review
+opportunity without granting execution or prescribing a route.
+
+Existing receipts need no migration. Upgrade readers before enabling writers
+that record these references. Older strict readers reject the extended
+receipt. Retain a compatible reader on rollback and preserve the evidence.
+Partial and task-scoped checks cannot establish this full-check sequence.
+
 Status and refresh observe those configured pins from the same canonical snapshot
 as their Todos and checks, using the current source Goal's workspace. A stale
 shared roster cannot select an older checkout. The private observation basis
