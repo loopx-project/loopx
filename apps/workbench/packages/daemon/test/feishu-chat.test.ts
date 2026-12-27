@@ -164,6 +164,7 @@ async function setup(config: Record<string, unknown> = {}, options: FeishuChatOp
   const chat = new FeishuChat(store, manager, {
     executable: resolve('test/fixtures/fake-lark-feishu.mjs'),
     timeoutMs: 1500,
+    leaseDir: dir,
     retryMs: 20,
     setupTimeoutMs: 3000,
     ...options,
@@ -1780,6 +1781,19 @@ test('a transient reply failure succeeds on the third attempt with one record', 
   } finally {
     await h.close();
   }
+});
+
+test('a missing App holds both message and card listening until identity recovers', async () => {
+  const h = await setup({ configured: false });
+  try {
+    h.settings();
+    await wait(async () => ['live', 'unavailable'].includes((await h.chat.status()).realtime));
+    assert.equal(h.calls().some(call => call.args.includes('consume')), false);
+    h.changeConfig({ configured: true });
+    await wait(async () => (await h.chat.status()).realtime === 'live');
+    assert.equal(h.calls().filter(call => call.args.includes('im.message.receive_v1')
+      && call.args.includes('consume') && !call.args.includes('--dry-run')).length, 1);
+  } finally { await h.close(); }
 });
 
 test('unsupported card.action.trigger consumer does not degrade primary message realtime status', async () => {
