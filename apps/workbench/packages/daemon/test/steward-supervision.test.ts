@@ -2278,3 +2278,56 @@ test('a restart inspects delegated work once without replaying unrelated closed 
     await h.cleanup();
   }
 });
+
+test('Core delegation replays one support task and returns current evidence with recovery off', async () => {
+  const h = await createSupervisionHarness({ omitEnabledOption: true });
+  const delegation = { requestId: 'a'.repeat(64), revision: 2, goalId: 'goal-a', agentId: 'worker' };
+  const input = { mode: 'spawn' as const, objective: 'Check supporting evidence', cwd: h.workdir, readonly: true };
+  const rpc = (operation: string, args: object = {}) => callUnixSocket(h.cred.socketPath, {
+    method: 'steward_delegation', params: { operation, delegation, ...args },
+  }, h.cred.token);
+  const spawn = 'steward_session_handoff';
+  const read = 'steward_task_list';
+  try {
+    assert.equal((await rpc('steward_agent_send')).status, 400);
+    assert.equal((await rpc(spawn, { ...input, delegation: { ...delegation, revision: 0 } })).status, 400);
+    assert.equal((await rpc(spawn, { ...input, return_route: { originId: 'other' } })).status, 400);
+    await assert.rejects(h.ledger.dispatch.sessionHandoff({ ...input, returnRoute: { delegation } }), /use_original_core/);
+    await assert.rejects(h.ledger.dispatch.sessionHandoff({
+      ...input, clientRequestId: `core.${delegation.requestId}.2`,
+    }), /reserved_client_request_id/);
+    h.adapter.enqueue(async (_, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: '<closeout status="done" merged="no">\ndid: Reviewed output\nverified: local check\n</closeout>' } });
+      return { stopReason: 'end_turn' };
+    });
+    const [first, second] = await Promise.all([rpc(spawn, input), rpc(spawn, input)]);
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    const task = first.json.result.task;
+    assert.equal(second.json.result.task.id, task.id);
+    assert.deepEqual(task.returnRoute, { delegation });
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    assert.equal((await rpc(spawn, { ...input, objective: 'Other' })).status, 409);
+    assert.equal((await rpc(read, { delegation: { ...delegation, agentId: 'another' } })).status, 409);
+    assert.deepEqual((await rpc(read, { delegation: { ...delegation, revision: 3 } })).json.result.tasks, []);
+    const ordinary = await callUnixSocket(h.cred.socketPath, { method: read, params: {} }, h.cred.token);
+    assert.deepEqual(ordinary.json.result.tasks, []);
+    const result = (await rpc(read)).json.result.tasks;
+    assert.equal(result.length, 1);
+    assert.equal(result[0].id, task.id);
+    assert.equal(result[0].workerReport.verification, 'agent_reported');
+    assert.equal(result[0].workerReport.merged, 'no');
+    assert.equal(result[0].reviewStatus, undefined);
+    assert.equal(h.adapter.prompts.length, 1);
+    const reopened = createSupervisionServices({ omitEnabledOption: true }, h);
+    try {
+      const replay = await reopened.ledger.dispatch.sessionHandoff(input, undefined, delegation);
+      assert.equal(replay.task.id, task.id);
+      assert.equal(replay.reused, true);
+      assert.equal(reopened.adapter.prompts.length, 0);
+    } finally {
+      await reopened.shutdown();
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
