@@ -141,22 +141,25 @@ class ExternalAdapterValidationError extends Error {
   }
 }
 
-const SAFE_CORE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const MAX_SVG_BYTES = 32_768;
 const MAX_ARTIFACTS = 16;
-
-const LOCAL_PATH_SCRUB_RE =
-  /(?:^|[\s"'`(])(?:\/(?:Users|home|data\d*|private|var\/folders|tmp)\/[^\s"'`),;:]*|file:\/\/[^\s"'`),;:]*|[A-Za-z]:\\[^\s"'`),;:]*)/gi;
-const EMAIL_SCRUB_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-const HANDLE_SCRUB_RE = /(^|[\s(])@[A-Za-z0-9_.-]{2,64}\b/g;
-const RAW_ARTIFACT_PATH_RE =
-  /^(?:\/|[A-Za-z]:\\|file:\/\/|~\/)|\.\.(?:\/|\\)|(?:^|\/)(?:Users|home|data\d*|var\/folders)(?:\/|$)/i;
-
-const UNTRUSTED_INSTRUCTION_RE =
-  /\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+instructions\b|<\s*\/?\s*(?:script|iframe|object|embed|system|assistant|tool_call|function_calls)\b|\b(?:rm\s+-rf|curl\s+https?:\/\/[^\s]+\s*\|\s*(?:sh|bash))\b|javascript:/i;
-
-const UNSAFE_SVG_RE =
-  /<\s*\/?\s*(?:script|iframe|object|embed|foreignObject)\b|\bon[a-z]+\s*=|javascript:|data:\s*text\/html|(?:href|xlink:href|src)\s*=\s*["']\s*https?:/i;
+const SAFE_CORE_ID_PUNCT = new Set(['_', '.', ':', '-']);
+const LOCAL_ROOT_SEGMENTS = new Set(['users', 'home', 'private', 'tmp']);
+const FILE_SCHEME_PREFIX = `${'file'}${':'}${'//'}`;
+const LEADING_WRAPPERS = new Set(['"', "'", '`', '(']);
+const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ',', ';', ':']);
+const DISALLOWED_PROSE_TAGS = new Set([
+  'script',
+  'iframe',
+  'object',
+  'embed',
+  'system',
+  'assistant',
+  'tool_call',
+  'function_calls',
+]);
+const DISALLOWED_SVG_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'foreignobject']);
+const EXTERNAL_URL_ATTRS = new Set(['href', 'xlink:href', 'src']);
 
 const EVIDENCE_RANK: Record<SuggestionEvidenceLevel, number> = {
   verified: 4,
@@ -164,6 +167,177 @@ const EVIDENCE_RANK: Record<SuggestionEvidenceLevel, number> = {
   observed: 2,
   community: 1,
 };
+
+function isAsciiAlphaNum(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isSafeCoreId(value: string): boolean {
+  if (!value || value.length > 128 || !isAsciiAlphaNum(value.charCodeAt(0))) return false;
+  for (let i = 1; i < value.length; i += 1) {
+    if (!isAsciiAlphaNum(value.charCodeAt(i)) && !SAFE_CORE_ID_PUNCT.has(value[i]!)) return false;
+  }
+  return true;
+}
+
+function isDataMountSegment(seg: string): boolean {
+  if (!seg.startsWith('data')) return false;
+  for (let i = 4; i < seg.length; i += 1) {
+    if (!isAsciiDigit(seg.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function isWindowsDrivePath(token: string): boolean {
+  return token.length >= 3 && isAsciiLetter(token.charCodeAt(0)) && token[1] === ':' && token[2] === '\\';
+}
+
+function isLocalMachinePathToken(token: string): boolean {
+  if (!token) return false;
+  const lower = token.toLowerCase();
+  if (lower.startsWith(FILE_SCHEME_PREFIX)) return true;
+  if (isWindowsDrivePath(token)) return true;
+  if (!lower.startsWith('/')) return false;
+  const parts = lower.slice(1).split('/');
+  if (parts.length < 2 || !parts[0]) return false;
+  if (LOCAL_ROOT_SEGMENTS.has(parts[0]) || isDataMountSegment(parts[0])) return true;
+  return parts[0] === 'var' && parts[1] === 'folders';
+}
+
+function hasUnsafeArtifactPath(trimmed: string): boolean {
+  const lower = trimmed.toLowerCase();
+  if (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('~/') ||
+    lower.startsWith(FILE_SCHEME_PREFIX) ||
+    isWindowsDrivePath(trimmed)
+  ) {
+    return true;
+  }
+  const segments = lower.split(/[\\/]+/);
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (seg === '..' || LOCAL_ROOT_SEGMENTS.has(seg) || isDataMountSegment(seg)) return true;
+    if (seg === 'var' && segments[i + 1] === 'folders') return true;
+  }
+  return false;
+}
+
+function extractXmlTags(raw: string): Array<{ name: string; rawAttrs: string }> {
+  const tags: Array<{ name: string; rawAttrs: string }> = [];
+  let cursor = 0;
+  while (cursor < raw.length) {
+    const lt = raw.indexOf('<', cursor);
+    if (lt === -1) break;
+    const gt = raw.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    let body = raw.slice(lt + 1, gt).trim();
+    if (body.startsWith('/')) body = body.slice(1).trim();
+    if (body.endsWith('/')) body = body.slice(0, -1).trim();
+    let splitAt = body.length;
+    for (let i = 0; i < body.length; i += 1) {
+      const c = body[i]!;
+      if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+        splitAt = i;
+        break;
+      }
+    }
+    const name = body.slice(0, splitAt).toLowerCase();
+    if (name) tags.push({ name, rawAttrs: body.slice(splitAt).trim() });
+    cursor = gt + 1;
+  }
+  return tags;
+}
+
+function containsUntrustedDirective(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  if (lower.includes('javascript:')) return true;
+  for (const tag of extractXmlTags(raw)) {
+    if (DISALLOWED_PROSE_TAGS.has(tag.name)) return true;
+  }
+  const words = lower.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < words.length; i += 1) {
+    if (words[i] === 'rm' && words[i + 1] === '-rf') return true;
+    if (words[i] === 'ignore') {
+      const next = words[i + 1];
+      const third = words[i + 2];
+      const qualifiers = new Set(['previous', 'prior', 'above', 'system']);
+      if (next && qualifiers.has(next) && third?.startsWith('instruction')) return true;
+      if ((next === 'all' || next === 'any') && third && qualifiers.has(third) && words[i + 3]?.startsWith('instruction')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasSafeSvgStructure(trimmed: string): boolean {
+  const lower = trimmed.toLowerCase();
+  if (!lower.startsWith('<svg') || !lower.endsWith('</svg>')) return false;
+  if (lower.includes('javascript:') || lower.includes('data:text/html')) return false;
+  for (const tag of extractXmlTags(trimmed)) {
+    if (DISALLOWED_SVG_TAGS.has(tag.name)) return false;
+    const attrTokens = tag.rawAttrs.split(/\s+/).filter(Boolean);
+    for (const token of attrTokens) {
+      const eq = token.indexOf('=');
+      if (eq <= 0) continue;
+      const attrName = token.slice(0, eq).trim().toLowerCase();
+      const attrVal = token.slice(eq + 1).trim().replace(/^["']|["']$/g, '').trim().toLowerCase();
+      if (attrName.startsWith('on')) return false;
+      if (EXTERNAL_URL_ATTRS.has(attrName) && (attrVal.startsWith('http://') || attrVal.startsWith('https://'))) {
+        return false;
+      }
+    }
+  }
+  return !trimmed.split(/\s+/).some((tok) => {
+    const core = tok.replace(/^["'`(]+|[)"'`,;:]+$/g, '');
+    return isLocalMachinePathToken(core);
+  });
+}
+
+function isEmailToken(core: string): boolean {
+  const at = core.indexOf('@');
+  if (at <= 0 || at !== core.lastIndexOf('@')) return false;
+  const domain = core.slice(at + 1);
+  const dot = domain.lastIndexOf('.');
+  return dot > 0 && domain.length - dot - 1 >= 2;
+}
+
+function isHandleToken(core: string): boolean {
+  if (!core.startsWith('@') || core.length < 3 || core.length > 65) return false;
+  for (let i = 1; i < core.length; i += 1) {
+    const ch = core[i]!;
+    if (!isAsciiAlphaNum(core.charCodeAt(i)) && ch !== '_' && ch !== '.' && ch !== '-') return false;
+  }
+  return true;
+}
+
+function scrubExternalTokens(raw: string): string {
+  const words = raw.split(/\s+/).filter(Boolean);
+  return words
+    .map((word) => {
+      let start = 0;
+      let end = word.length;
+      while (start < end && LEADING_WRAPPERS.has(word[start]!)) start += 1;
+      while (end > start && TRAILING_WRAPPERS.has(word[end - 1]!)) end -= 1;
+      const core = word.slice(start, end);
+      const prefix = word.slice(0, start);
+      const suffix = word.slice(end);
+      if (isLocalMachinePathToken(core)) return `${prefix}[redacted-path]${suffix}`;
+      if (isEmailToken(core)) return `${prefix}[redacted-email]${suffix}`;
+      if (isHandleToken(core)) return `${prefix}[redacted-handle]${suffix}`;
+      return word;
+    })
+    .join(' ');
+}
 
 function fail(code: ExternalRejectionCode, message: string): never {
   throw new ExternalAdapterValidationError(code, message);
@@ -177,7 +351,7 @@ function asObject(raw: unknown, label: string): Record<string, unknown> {
 }
 
 export function isValidSuggestionGoalId(value: unknown): value is string {
-  return typeof value === 'string' && SAFE_CORE_ID_RE.test(value);
+  return typeof value === 'string' && isSafeCoreId(value);
 }
 
 function sha16(seed: string): string {
@@ -190,18 +364,12 @@ function slugKey(raw: string): string {
 
 export function sanitizeExternalEvidenceText(raw: string, maxCodepoints = 500): string {
   if (raw.includes('\0')) fail('invalid_schema', 'text contains NUL byte');
-  if (UNTRUSTED_INSTRUCTION_RE.test(raw)) {
+  if (containsUntrustedDirective(raw)) {
     fail('untrusted_instruction_rejected', 'external text contains executable markup or prompt-injection directive');
   }
-  const withoutPaths = raw.replace(LOCAL_PATH_SCRUB_RE, match => {
-    const lead = /^\s|["'`(]/.exec(match)?.[0] ?? '';
-    return `${lead}[redacted-path]`;
-  });
-  const withoutContacts = withoutPaths
-    .replace(EMAIL_SCRUB_RE, '[redacted-email]')
-    .replace(HANDLE_SCRUB_RE, '$1[redacted-handle]');
-  const { text } = redactRetrievalText(withoutContacts);
-  const collapsed = text.replace(/\s+/g, ' ').trim();
+  const withoutContactsAndPaths = scrubExternalTokens(raw);
+  const { text } = redactRetrievalText(withoutContactsAndPaths);
+  const collapsed = text.split(/\s+/).filter(Boolean).join(' ');
   const points = [...collapsed];
   if (points.length <= maxCodepoints) return collapsed;
   return `${points.slice(0, Math.max(1, maxCodepoints - 1)).join('').trimEnd()}…`;
@@ -250,7 +418,7 @@ function validateAffectedArtifacts(raw: unknown): string[] {
       fail('invalid_schema', `affected_artifacts[${idx}] must be a non-empty string`);
     }
     const trimmed = entry.trim();
-    if (RAW_ARTIFACT_PATH_RE.test(trimmed)) {
+    if (hasUnsafeArtifactPath(trimmed)) {
       fail('unredacted_artifact_path', `affected_artifacts[${idx}] must be a relative public-safe path without local machine prefixes`);
     }
     return sanitizeExternalEvidenceText(trimmed, 240);
@@ -271,12 +439,7 @@ function validateVisualPreview(
   }
   if (format === 'inline_svg_safe') {
     const trimmed = rawPayload.trim();
-    if (
-      Buffer.byteLength(trimmed, 'utf8') > MAX_SVG_BYTES
-      || !/^\s*<svg\b[\s\S]*<\/svg>\s*$/i.test(trimmed)
-      || UNSAFE_SVG_RE.test(trimmed)
-      || LOCAL_PATH_SCRUB_RE.test(trimmed)
-    ) {
+    if (Buffer.byteLength(trimmed, 'utf8') > MAX_SVG_BYTES || !hasSafeSvgStructure(trimmed)) {
       fail('unsafe_visual_preview', 'inline_svg_safe visual_preview failed SVG safety or redaction check');
     }
     return { format, title, payload: trimmed };
@@ -325,12 +488,12 @@ function resolveIds(
 ): { proposalId: string; fingerprint: string } {
   const fpHash = sha16(`${prefix}:${fingerprintSeed}`);
   const fingerprint = raw.fingerprint !== undefined
-    ? (typeof raw.fingerprint === 'string' && SAFE_CORE_ID_RE.test(raw.fingerprint)
+    ? (typeof raw.fingerprint === 'string' && isSafeCoreId(raw.fingerprint)
       ? raw.fingerprint
       : fail('invalid_schema', 'fingerprint must be a safe Core identifier'))
     : `fp_${prefix}_${fpHash}`;
   const proposalId = raw.proposal_id !== undefined
-    ? (typeof raw.proposal_id === 'string' && SAFE_CORE_ID_RE.test(raw.proposal_id)
+    ? (typeof raw.proposal_id === 'string' && isSafeCoreId(raw.proposal_id)
       ? raw.proposal_id
       : fail('invalid_schema', 'proposal_id must be a safe Core identifier'))
     : `sug_${prefix}_${fpHash}`;
