@@ -135,17 +135,17 @@ function callUnixSocket(
   });
 }
 
-async function createSupervisionHarness(opts: {
+function createSupervisionServices(opts: {
   enabled?: boolean;
   omitEnabledOption?: boolean;
   startTimer?: boolean;
   autoReviewOnIdle?: boolean;
   noProgressThreshold?: number;
-} = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'steward-supervision-'));
+} = {}, previous?: { dir: string; now: () => number }) {
+  const dir = previous?.dir ?? mkdtempSync(join(tmpdir(), 'steward-supervision-'));
   const workdir = join(dir, 'repo-main');
   mkdirSync(workdir, { recursive: true });
-  let clockMs = Date.parse('2026-12-01T10:00:00.000Z');
+  let clockMs = previous?.now() ?? Date.parse('2026-12-01T10:00:00.000Z');
   const adapter = new ScriptedAdapter();
   const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
   const dataDir = join(dir, 'data');
@@ -169,22 +169,11 @@ async function createSupervisionHarness(opts: {
     dataDir,
     supervision: supervisionOpts,
   });
-  const sockServer = stewardServer(ledger);
-  await listenPrivate(sockServer, ledger.socketPath);
-  const httpServer = createHttpServer({ manager, trusted: true, version: '0.1.0', stewardLedger: ledger });
-  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
-  const port = (httpServer.address() as AddressInfo).port;
-  const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
-
-  const cleanup = async () => {
+  const shutdown = async () => {
     await manager.shutdown();
-    await new Promise<void>((r) => sockServer.close(() => r()));
-    await new Promise<void>((r) => httpServer.close(() => r()));
     ledger.dispose();
     store.close();
-    rmSync(dir, { recursive: true, force: true });
   };
-
   return {
     dir,
     dataDir,
@@ -193,12 +182,42 @@ async function createSupervisionHarness(opts: {
     store,
     manager,
     ledger,
-    port,
-    cred,
     now: () => clockMs,
     advanceMs: (delta: number) => { clockMs += delta; },
-    cleanup,
+    shutdown,
+    cleanup: async () => {
+      await shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    },
   };
+}
+
+async function createSupervisionHarness(opts: Parameters<typeof createSupervisionServices>[0] = {}) {
+  const services = createSupervisionServices(opts);
+  const { ledger, manager } = services;
+  const sockServer = stewardServer(ledger);
+  const httpServer = createHttpServer({ manager, trusted: true, version: '0.1.0', stewardLedger: ledger });
+  const cleanup = async () => {
+    await new Promise<void>((r) => sockServer.close(() => r()));
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    await services.cleanup();
+  };
+  try {
+    await listenPrivate(sockServer, ledger.socketPath);
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(0, '127.0.0.1', () => {
+        httpServer.off('error', reject);
+        resolve();
+      });
+    });
+    const port = (httpServer.address() as AddressInfo).port;
+    const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
+    return { ...services, port, cred, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 }
 
 test('pure rules: closeout parser, error classifier, no_progress loop detector, verbatim question', () => {
@@ -1721,6 +1740,60 @@ test('7-day OAuth expiry and usage_limit fence retries, pause loop auto-supervis
   }
 });
 
+for (const [kind, error, failure] of [
+  ['auth_expired', 'OAuth token expired: invalid_grant', 'steward_loop_supervision_policy WHEN NEW.auto_grant = 0'],
+  ['usage_limit', 'usage_limit reached', "steward_supervision_events WHEN NEW.kind = 'loop_supervision_paused'"],
+] as const) {
+  test(`a failed ${kind} pause write remains retryable across restart without replaying the worker`, async () => {
+    let h = createSupervisionServices({});
+    try {
+      const parent = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Main', worktree: false });
+      const scope = { goalId: 'pause-rollback', parentThreadId: parent.id };
+      const armed = h.ledger.supervision.setLoopAutoSupervision({ ...scope, enabled: true, source: 'chat_input' });
+      h.adapter.enqueue(async () => { throw new Error(error); });
+      const plan = await h.ledger.dispatch.taskPlan({
+        returnRoute: { channel: 'main_conversation', ...scope, originId: parent.id },
+        tasks: [{ title: 'Worker', objective: 'check', cwd: h.workdir, readonly: true }],
+      });
+      const threadId = plan.tasks[0]!.threadId!;
+      await waitFor(() => h.store.getThread(threadId)?.status === 'error');
+      const failed = h.store.latestStartedTurn(threadId);
+      assert.ok(failed);
+      const events = () => h.store.db.prepare(
+        "SELECT kind FROM steward_supervision_events WHERE kind IN (?, 'loop_supervision_paused') ORDER BY rowid",
+      ).all(kind).map(row => row.kind);
+
+      // A partial alert would suppress the next scan, even if the loop was never paused.
+      h.store.db.exec(`CREATE TEMP TRIGGER fail_pause BEFORE INSERT ON ${failure}
+        BEGIN SELECT RAISE(ABORT, 'pause write failed'); END`);
+      await assert.rejects(h.ledger.supervision.tick(h.now()), /pause write failed/);
+      assert.deepEqual(events(), []);
+      assert.deepEqual(h.ledger.supervision.getActiveAlerts(), []);
+      assert.equal(h.ledger.supervision.getLoopSupervisionPolicy(scope)?.enabled, true);
+      await h.shutdown();
+      h = createSupervisionServices({}, h);
+      await h.ledger.supervision.tick(h.now());
+      await h.ledger.supervision.tick(h.now());
+      const policy = h.ledger.supervision.getLoopSupervisionPolicy(scope);
+      assert.equal(policy?.pausedReason, kind);
+      assert.deepEqual(policy.standingIntent, armed.standingIntent);
+      assert.deepEqual(events(), [kind, 'loop_supervision_paused']);
+      const alerts = h.ledger.supervision.getActiveAlerts();
+      assert.equal(alerts.length, 1);
+      assert.equal(alerts[0]!.turnId, failed.turnId);
+      assert.deepEqual(h.store.latestStartedTurn(threadId), failed);
+      assert.deepEqual(h.adapter.prompts, []);
+      const result = h.ledger.supervision.dismissAlert(threadId, {
+        expectedAlertId: alerts[0]!.id,
+        resumeAuthFence: true,
+      });
+      assert.equal(result.resumedLoopScopeKey, armed.scopeKey);
+    } finally {
+      await h.cleanup();
+    }
+  });
+}
+
 test('server-side standing supervision persists across 0-subtask window, HTTP readback, and daemon tick reconciliation', async () => {
   const h = await createSupervisionHarness();
   const reqJson = (method: string, path: string, body?: unknown) =>
@@ -2261,6 +2334,56 @@ test('an external reopen during a scan is processed on the next tick exactly onc
     assert.equal(scans, 2);
   } finally {
     writer.close();
+    await h.cleanup();
+  }
+});
+
+test('a restart inspects delegated work once without replaying unrelated closed turns or tool payloads', async () => {
+  let h = createSupervisionServices({});
+  try {
+    const unrelated = await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Ordinary' });
+    h.adapter.enqueue(async (_, hooks) => {
+      hooks.emit({ type: 'message.delta', data: { text: '需要继续吗？' } });
+      return { stopReason: 'end_turn' };
+    });
+    await h.manager.startTurn(unrelated.id, { text: 'Discuss' });
+    await waitFor(() => h.store.getThread(unrelated.id)?.status === 'idle');
+    h.adapter.enqueue(async (_, hooks) => {
+      hooks.emit({ type: 'tool.start', data: { id: 'call', title: 'Search', input: { text: 'x'.repeat(65536) } } });
+      hooks.emit({ type: 'message.delta', data: { text: 'Draft' } });
+      hooks.emit({ type: 'message.replace', data: { previous: 'Draft', text: 'Ready for verification' } });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Worker', objective: 'prepare', cwd: h.workdir, doneWhen: ['verified'] }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    h.ledger.supervision.grantTaskSupervision(task.id);
+    await h.shutdown();
+    h = createSupervisionServices({}, h);
+    const visited: string[] = [];
+    const list = h.manager.listThreads.bind(h.manager);
+    h.manager.listThreads = opts => {
+      const threads = list(opts);
+      visited.push(...threads.map(t => t.id));
+      return threads;
+    };
+    const fullReads: string[] = [];
+    const full = h.store.listTurnEvents.bind(h.store);
+    h.store.listTurnEvents = (...args) => { fullReads.push(args[0]); return full(...args); };
+    const tick = await h.ledger.supervision.tick(h.now());
+    assert.deepEqual(visited, [task.threadId]);
+    assert.deepEqual(fullReads, []);
+    assert.equal(tick.questionsDetected, 0);
+    assert.equal(tick.reviewsRun, 1);
+    const [report] = h.ledger.supervision.listTaskReviews(task.id);
+    assert.equal(report?.verdict, 'pending_verification');
+    assert.match(report!.summary, /Ready for verification/);
+    assert.doesNotMatch(report!.summary, /Draft/);
+    assert.equal((await h.ledger.supervision.tick(h.now())).reviewsRun, 0);
+    assert.equal(h.ledger.supervision.listTaskReviews(task.id).length, 1);
+  } finally {
     await h.cleanup();
   }
 });

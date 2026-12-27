@@ -35,6 +35,7 @@ import {
 
 export interface StewardDispatchSupervisionHooks {
   onTaskDispatched(task: StewardTaskRecord): void;
+  onTurnSettled(threadId: string): void;
   isTransientRetryEligible(task: StewardTaskRecord): boolean;
 }
 
@@ -3254,6 +3255,7 @@ export class StewardDispatchService {
       return;
     }
     if (!ev.turnId || (ev.type !== 'turn.done' && ev.type !== 'turn.error')) return;
+    this.supervisionHooks?.onTurnSettled(ev.threadId);
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND last_turn_id = ? AND status = 'running'`)
       .all(ev.threadId, ev.turnId) as unknown as StewardTaskRow[];

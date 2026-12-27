@@ -425,8 +425,14 @@ test('old PID records cannot authorize a signal; absent status and stop preserve
 
 
 test('launch rejects overlong Unix socket paths before they can be silently truncated', () => {
-  assert.throws(() => launchEnvironment({}, '/tmp/' + 'x'.repeat(100), '/tmp/app'), /socket path is too long/);
-  assert.throws(() => launchEnvironment({ LOOPX_WORKBENCH_DATA_DIR: '/tmp/' + 'x'.repeat(100) }, '/tmp/state', '/tmp/app'), /socket path is too long/);
+  assert.throws(
+    () => launchEnvironment({}, '/tmp/' + 'x'.repeat(100), '/tmp/app'),
+    /socket path is too long \(\d+ bytes > 103-byte Unix socket limit\)/,
+  );
+  assert.throws(
+    () => launchEnvironment({ LOOPX_WORKBENCH_DATA_DIR: '/tmp/' + 'x'.repeat(100) }, '/tmp/state', '/tmp/app'),
+    /socket path is too long \(\d+ bytes > 103-byte Unix socket limit\)/,
+  );
 });
 
 async function allocateLoopbackPort(): Promise<number> {

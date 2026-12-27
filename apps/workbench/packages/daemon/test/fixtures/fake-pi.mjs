@@ -6,7 +6,7 @@ if (process.argv.includes('--version')) { process.stdout.write('fixture 1.2.3\n'
 import { personalFixture } from './personal.mjs';
 import { coordinationFixture } from './coordination.mjs';
 import { contextReaderFixture } from './context-reader.mjs';
-import { existsSync, appendFileSync, readFileSync, writeFileSync, watchFile, unwatchFile } from 'node:fs';
+import { existsSync, appendFileSync, readFileSync, renameSync, writeFileSync, watchFile, unwatchFile } from 'node:fs';
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -262,7 +262,9 @@ rl.on('line', (line) => {
       if (process.env.FAKE_PI_QUEUE_LOG && process.env.LOOPX_WORKBENCH_PI_THREAD) {
         const signal = process.env.FAKE_PI_QUEUE_LOG + ++statsRead;
         const release = signal + '.release';
-        writeFileSync(signal, process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT ?? '');
+        // The parent reads the child's inherited path as soon as the signal exists.
+        writeFileSync(signal + '.tmp', process.env.LOOPX_WORKBENCH_PI_PENDING_INPUT ?? '');
+        renameSync(signal + '.tmp', signal);
         // The parent may release the request before watchFile takes its
         // first snapshot. Check the marker itself and acknowledge it once.
         const poll = setInterval(() => {

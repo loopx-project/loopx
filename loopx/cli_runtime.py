@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "preset",
         "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
@@ -139,10 +140,10 @@ class LoopXArgumentParser(argparse.ArgumentParser):
         finally:
             self._validating_argument_metavar = previous
 
-    def _get_formatter(self) -> argparse.HelpFormatter:
+    def _get_formatter(self, *args: Any, **kwargs: Any) -> argparse.HelpFormatter:
         if self.__dict__.get("_validating_argument_metavar"):
             return _ARGUMENT_VALIDATOR_FORMATTER
-        return super()._get_formatter()
+        return super()._get_formatter(*args, **kwargs)
 
     def _hint_prog(self) -> str:
         """Keep short PATH launches, but never redirect a hint to another install."""
@@ -351,6 +352,10 @@ def resolve_cli_registry(
     if _static_plan_batch_schema_request(args):
         # Static plan-batch schema reads no Goal or runtime-root state;
         # option validation still runs in handle_todo_command.
+        return registry_path, registry_was_configured
+    if args.command == "preset":
+        # Beginner preset catalog/rendering is static and reads no registry or
+        # runtime-root state; dual-registry conflicts must not break it.
         return registry_path, registry_was_configured
     if str(args.registry) == HOST_GLOBAL_REGISTRY_SELECTOR:
         try:

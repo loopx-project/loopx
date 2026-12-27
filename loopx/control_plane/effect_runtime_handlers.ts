@@ -411,6 +411,7 @@ export function createEffectRuntimeHandlers(
     ["goal.source_session.bind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionBind}) => decideProjectSessionBind)],
     ["goal.source_session.unbind.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideProjectSessionUnbind}) => decideProjectSessionUnbind)],
     ["goal.thread_binding.route.decide", lazyHandler(() => import("./goals/thread_binding_route.ts"), ({decideThreadBindingRoute}) => decideThreadBindingRoute)],
+    ["goal.agent_registration.route.decide", lazyHandler(() => import("./goals/thread_binding_route.ts"), ({decideAgentRegistrationRoute}) => decideAgentRegistrationRoute)],
     ["goal.source_session.recreate.decide", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideGoalRecreation}) => decideGoalRecreation)],
     ["goal.source_session.turn_effect.admit", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideSourceTurnEffectAdmission}) => decideSourceTurnEffectAdmission)],
     ["goal.source_session.turn_effect.resolve_absent", lazyHandler(() => import("./goals/source_session_lifetime.ts"), ({decideSourceTurnEffectAbsentResolution}) => decideSourceTurnEffectAbsentResolution)],
@@ -473,8 +474,7 @@ export function createEffectRuntimeHandlers(
     ["quota.turn_envelope.evaluate", lazyHandler(() => import("./quota/turn_envelope.ts"), ({evaluateTurnEnvelope}) => evaluateTurnEnvelope)],
     ["quota.heartbeat_guidance.build", lazyHandler(() => import("./quota/heartbeat_guidance_policy.ts"), ({buildHeartbeatRecommendationPolicy}) => buildHeartbeatRecommendationPolicy)],
     ["quota.heartbeat_guidance.action_selection_recovery", lazyHandler(() => import("./quota/heartbeat_guidance_policy.ts"), ({buildActionSelectionRecoveryRecommendationPolicy}) => buildActionSelectionRecoveryRecommendationPolicy)],
-    ["quota.cooldown", lazyHandler(() => import("./quota/run_decision.ts"), ({quotaCooldownSeconds}) =>
-      params => quotaCooldownSeconds(params, typeof params.quota_attempt === "number" ? params.quota_attempt : 1))],
+    ["quota.cooldown", lazyHandler(() => import("./quota/run_decision.ts"), ({quotaCooldownRequest}) => quotaCooldownRequest)],
     ["quota.run_decision", lazyHandler(() => import("./quota/run_decision.ts"), ({admitQuotaRunDecision}) => admitQuotaRunDecision)],
     ["quota.workspace_guard_stall.evaluate", lazyHandler(() => import("./quota/workspace_guard_stall.ts"), ({evaluateWorkspaceGuardStall}) => evaluateWorkspaceGuardStall)],
     ["quota.scoped_override.project", lazyHandler(() => import("./quota/scoped_override.ts"), ({projectScopedOverride}) => projectScopedOverride)],

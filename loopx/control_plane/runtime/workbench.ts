@@ -461,8 +461,11 @@ export function launchEnvironment(config: NodeJS.ProcessEnv, state: string, app:
   env.LOOPX_WORKBENCH_WORKDIRS = config.LOOPX_WORKBENCH_WORKDIRS || config.LOOCHAT_WORKDIRS || dirname(dirname(app));
   for (const path of [env.LOOPX_WORKBENCH_LIFECYCLE_SOCKET, env.LOOPX_WORKBENCH_SOCKET,
     ...['personal', 'coordination', 'tools', 'steward'].map(name => join(env.LOOPX_WORKBENCH_DATA_DIR!, name, 'calli.sock'))]) {
-    if (Buffer.byteLength(path!) > 103)
-      throw new Error('Workbench Unix socket path is too long; use a shorter --state-dir or LOOPX_WORKBENCH_DATA_DIR.');
+    const byteLength = Buffer.byteLength(path!);
+    if (byteLength > 103)
+      throw new Error(
+        `Workbench Unix socket path is too long (${byteLength} bytes > 103-byte Unix socket limit); use a shorter --state-dir or LOOPX_WORKBENCH_DATA_DIR.`,
+      );
   }
   env.LOOPX_WORKBENCH_ENV_FILE = '/dev/null'; // config was loaded explicitly, never cwd/.env
   return env;

@@ -52,6 +52,9 @@ export class QuotaResume {
   private timer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
   private checking = false;
+  // Only live operations: identity, not the persisted timestamp, distinguishes an off/on cycle.
+  private readonly pending = new Map<string, Pick<ResumeWatch, 'origin'>>();
+  private adopting = new Set<string>();
 
   private graceMs = envNumber(['LOOPX_WORKBENCH_RESUME_GRACE_MS', 'LOOCHAT_RESUME_GRACE_MS'], RESUME_GRACE_MS);
 
@@ -72,6 +75,8 @@ export class QuotaResume {
 
   dispose(): void {
     this.closed = true;
+    this.pending.clear();
+    this.adopting.clear();
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }
@@ -99,52 +104,78 @@ export class QuotaResume {
   }
 
   /** The person's click on the exhausted turn's card, or a park while the global setting is on. */
-  async arm(id: string, origin: 'user' | 'global' = 'user'): Promise<ResumeView> {
+  async arm(id: string, origin: ResumeWatch['origin'] = 'user'): Promise<void> {
     const parked = this.parkedCheck(id);
-    const resetsAt = await this.resetHint(parked.agent, parked.model);
-    // The ownership change may have finished while the quota provider was answering.
-    this.manager.requireSourceAvailable(id);
-    const watches = this.watches();
-    const existing = watches[id];
-    watches[id] = {
-      agent: parked.agent,
-      failedTurn: parked.failedTurn,
-      origin: existing?.origin === 'user' ? 'user' : origin,
-      resetsAt,
-      nextCheckAt: this.schedule(resetsAt),
-      probes: 0,
-      createdAt: new Date().toISOString(),
-    };
-    this.save(watches);
-    this.manager.notifyHandover(id);
-    return this.view(id)!;
+    this.adopting.delete(id);
+    // A background adoption must not supersede a click that is still reading its reset time.
+    if (origin === 'global' && this.pending.get(id)?.origin === 'user') return;
+    const request = { origin };
+    this.pending.set(id, request);
+    try {
+      const resetsAt = await this.resetHint(parked.agent, parked.model);
+      // Keep the handoff conflict observable by the caller.
+      this.manager.requireSourceAvailable(id);
+      if (this.pending.get(id) !== request) return;
+      const watches = this.watches();
+      watches[id] = {
+        agent: parked.agent,
+        failedTurn: parked.failedTurn,
+        origin: watches[id]?.origin === 'user' ? 'user' : origin,
+        resetsAt,
+        nextCheckAt: this.schedule(resetsAt),
+        probes: 0,
+        createdAt: new Date().toISOString(),
+      };
+      this.save(watches);
+      this.manager.notifyHandover(id);
+    } finally { this.finish(id, request); }
+  }
+
+  private finish(id: string, request: Pick<ResumeWatch, 'origin'>): void {
+    if (this.pending.get(id) === request) this.pending.delete(id);
   }
 
   drop(id: string): void {
-    const watches = this.watches();
-    if (!watches[id]) return;
-    delete watches[id];
-    this.save(watches);
-    this.manager.notifyHandover(id);
+    this.adopting.delete(id);
+    this.pending.delete(id);
+    if (this.removeWatch(id)) this.manager.notifyHandover(id);
   }
 
-  /** Called after a turn ended exhausted and no handover moved the work away. */
-  parked(id: string): void {
-    if (!this.autoHandover.settings().resume) return;
-    void this.arm(id, 'global').catch(() => undefined); // not in an armable state: the card's link stays
+  private removeWatch(id: string): boolean {
+    const watches = this.watches();
+    if (!watches[id]) return false;
+    delete watches[id];
+    this.save(watches);
+    return true;
+  }
+
+  /** Reserve this failure's chance to park before handover consults the provider. */
+  afterExhaustion(id: string): (parked: boolean) => void {
+    const request = { origin: 'global' } as const;
+    this.pending.set(id, request);
+    return parked => {
+      if (this.pending.get(id) !== request) return;
+      this.pending.delete(id);
+      if (parked && this.autoHandover.settings().resume) void this.arm(id, 'global').catch(() => undefined);
+    };
   }
 
   /** The global switch: off drops everything it armed, on adopts the threads parked right now. */
   async onSettings(resume: boolean): Promise<void> {
+    this.adopting.clear();
     if (!resume) {
+      for (const [id, request] of this.pending) if (request.origin === 'global') this.pending.delete(id);
       const watches = this.watches();
       const kept = Object.fromEntries(Object.entries(watches).filter(([, w]) => w.origin === 'user'));
       if (Object.keys(kept).length !== Object.keys(watches).length) this.save(kept);
       return;
     }
-    for (const thread of this.manager.listThreads()) {
-      if (thread.archivedAt || thread.status === 'running' || this.view(thread.id)) continue;
-      try { this.parkedCheck(thread.id); await this.arm(thread.id, 'global'); } catch { /* not parked */ }
+    // Keep provider reads serial, but let a cancel withdraw a thread waiting behind another read.
+    const parked = this.manager.listThreads().filter(t => !t.archivedAt && t.status !== 'running' && !this.view(t.id));
+    const remaining = this.adopting = new Set(parked.map(t => t.id));
+    for (const id of remaining) {
+      remaining.delete(id);
+      try { await this.arm(id, 'global'); } catch { /* not parked */ }
     }
   }
 
@@ -173,12 +204,14 @@ export class QuotaResume {
   /** One pass over due watches. The interval calls it; tests call it directly. */
   async check(): Promise<void> {
     if (this.closed || this.checking) return;
-    const due = Object.entries(this.watches()).filter(([, w]) => Date.parse(w.nextCheckAt) <= Date.now());
+    const due = Object.entries(this.watches()).filter(([id, w]) => !this.pending.has(id) && Date.parse(w.nextCheckAt) <= Date.now());
     if (!due.length) return;
     this.checking = true;
+    for (const [id, w] of due) this.pending.set(id, w);
     try {
       const quotaByAgent = new Map<string, PlanQuota | null>();
       for (const [id, w] of due) {
+        if (this.pending.get(id) !== w) continue;
         const thread = this.store.getThread(id);
         if (!thread || thread.archivedAt || !this.manager.hasAgent(w.agent)) { this.drop(id); continue; }
         const view = this.manager.threadView(id);
@@ -191,17 +224,20 @@ export class QuotaResume {
             .catch(() => null);
           quotaByAgent.set(w.agent, quota);
         }
-        if (this.manager.loopx?.handoffLocked?.(id)) continue;
+        if (this.pending.get(id) !== w || this.manager.loopx?.handoffLocked?.(id)) continue;
         const quota = quotaByAgent.get(w.agent) ?? null;
         const threshold = this.autoHandover.settings().threshold;
         const windows = quota ? instanceWindows(quota, thread.model ?? null) : [];
         const over = windows.filter(x => x.usedPercent >= threshold);
-        if (windows.length && !over.length) { await this.resume(id); continue; }
+        if (windows.length && !over.length) { await this.resume(id, w); continue; }
         const binding = over.map(x => x.resetsAt ? Date.parse(x.resetsAt) : null)
           .filter(t => t !== null && t > Date.now()).sort((a, b) => a! - b!)[0] ?? null;
         this.postpone(id, binding ? binding + this.graceMs : undefined, '额度还没有恢复');
       }
-    } finally { this.checking = false; }
+    } finally {
+      for (const [id, w] of due) this.finish(id, w);
+      this.checking = false;
+    }
   }
 
   private postpone(id: string, at?: number, error?: string): void {
@@ -219,15 +255,26 @@ export class QuotaResume {
   }
 
   /** Quota verified back: clear the stop, mark the timeline, and resend the failed ask. */
-  private async resume(id: string): Promise<void> {
-    const w = this.watches()[id];
-    if (!w) return;
-    this.drop(id);
-    this.autoHandover.clearNotice(id);
-    this.manager.recordQuotaResume(id, w.resetsAt);
+  private async resume(id: string, w: ResumeWatch): Promise<void> {
     try {
-      await this.manager.retryAutoHandoverTurn(id, w.failedTurn);
+      await this.manager.retryAutoHandoverTurn(id, w.failedTurn, {
+        resetsAt: w.resetsAt,
+        claim: () => {
+          // Preparation can await the session. Consume the watch atomically with the retry.
+          if (this.pending.get(id) !== w) throw new HttpError(409, 'quota resume cancelled');
+          this.manager.requireSourceAvailable(id);
+          this.removeWatch(id);
+        },
+        committed: () => {
+          this.finish(id, w);
+          this.autoHandover.clearNotice(id);
+          this.manager.notifyHandover(id);
+        },
+      });
     } catch (error) {
+      if (this.pending.get(id) !== w) return;
+      this.drop(id);
+      this.manager.releaseQuotaQueue(id);
       const message = error instanceof Error ? error.message : String(error);
       try { this.manager.notice(id, `额度已恢复，但自动继续失败：${message.slice(0, 200)}`); } catch { /* the thread went away */ }
     }

@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
-import { appendFile, copyFile, mkdtemp, open, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, link, mkdir, mkdtemp, open, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 
+import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   DEFAULT_MAX_RETAINED_BYTES,
   DEFAULT_MAX_RETAINED_LOGS,
   isDeeplyFrozenReceiptLogRecords,
   readReceiptLogSnapshot as read,
   readReceiptLogSnapshotWithStat as readWithStat,
+  statReceiptLog,
 } from "../../loopx/control_plane/runtime/receipt_log_snapshot.ts";
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -542,3 +544,40 @@ test("warm streaming bounds tail reads strictly to fdStat.size under concurrent 
     }
   });
 });
+
+for (const kind of ["symlink", "dangling", "hard link", "directory"]) {
+  test(`receipt log refuses ${kind} across reads, cache and stat`, async (t) => {
+    await fixture(async (path) => {
+      const other = path + ".other";
+      const opts = {warmStreamThresholdBytes: 1};
+      await writeFile(path, '{"turn":"original"}\n');
+      const warm = await read(path, undefined, [], opts);
+      assert.deepEqual(warm!.records, [{turn: "original"}]);
+      await rm(path);
+      if (kind !== "dangling") await writeFile(other, '{"turn":"foreign"}\n');
+      try {
+        if (kind === "directory") await mkdir(path);
+        else if (kind === "hard link") await link(other, path);
+        else await symlink(other, path);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (kind !== "directory" && code && ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(code))
+          return t.skip(`link creation unavailable (${code})`);
+        throw error;
+      }
+      for (const op of [
+        () => read(path, undefined, [], opts), () => read(path, "v0"),
+        () => readWithStat(path), () => statReceiptLog(path),
+      ]) {
+        await assert.rejects(op, (error: unknown) => {
+          if (kind === "directory") return (error as NodeJS.ErrnoException).code === "EISDIR";
+          assert.ok(error instanceof EffectRuntimeRequestError);
+          return error.code === "receipt_log_path_unsafe";
+        });
+      }
+      await rm(path, {recursive: true});
+      await writeFile(path, '{"turn":"fresh"}\n');
+      assert.deepEqual((await read(path, undefined, [], opts))!.records, [{turn: "fresh"}]);
+    });
+  });
+}

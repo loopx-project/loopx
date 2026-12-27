@@ -687,3 +687,32 @@ def test_history_keeps_goal_and_feedback_across_inline_request_limit(monkeypatch
     with pytest.raises(effect_runtime.EffectRuntimeRejected) as error:
         compact_run(run)
     assert error.value.diagnostic_code == "request_too_large"
+
+
+def test_semantic_slot_transport_preserves_selection_and_all_settlement_candidates(monkeypatch):
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    stamp = "2026-02-03T00:00:00Z"
+    proof = {"opaque": "x" * 4096}
+    runs = [
+        _run(stamp, todo_id="t1", settlement_identity=proof, progress_observation={
+            "schema_version": "typed_progress_observation_v0", "result_class": "evidence",
+            "work_item_id": "t1", "evidence_ids": ["e1"], "fingerprint": "f",
+        }),
+        _run(stamp, todo_id="t2", settlement_identity=proof, blocked_retry=None),
+        _run(stamp, todo_id="t3", settlement_identity=proof, replan_obligation_id="obligation"),
+    ]
+    evaluate = retention._evaluate
+    full = [retention._wire_value(run, retention._SEMANTIC_FIELDS) for run in runs]
+    expected = evaluate("select_semantic_history", {"runs": full, "observed_at": stamp})
+
+    def observed(operation, payload):
+        ordinary, *candidates = payload["runs"]
+        assert "settlement_identity" not in ordinary
+        assert ordinary["progress_observation"]["evidence_ids"] == ["e1"]
+        assert candidates == full[1:]
+        return evaluate(operation, payload)
+
+    monkeypatch.setattr(retention, "_evaluate", observed)
+    assert retention._semantic_indexes(runs, stamp, None) == expected
+    assert runs[0]["settlement_identity"] is proof
