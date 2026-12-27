@@ -23,7 +23,7 @@ import {
   blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
   materialEffect, qualifyTurnResult, requireThat,
 } from "./turn_result.ts";
-import { hostFailureRecordRequest, normalizeHostFailure } from "./host_failure.ts";
+import { hostFailureRecordRequest, hostFailureRetryCheck, normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
   type LoopXTurnRouteValue, type LoopDispositionValue } from "./turn_contract_generated.ts";
@@ -416,9 +416,15 @@ function scheduledFollowup(params: JsonObject): JsonObject {
   // A single integrity check covers this snapshot. Every receipt still has
   // to prove its own selection or its position in the same replan obligation.
   if (!Array.isArray(params.checks)) return {};
-  return {followups: params.checks.map((candidate, index) =>
+  // Review slots include cooldowns and waits. Only verified host failures
+  // consume the retry budget carried between pages of this obligation.
+  const count = params.host_failure_count ?? 0;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return {};
+  const history = {host_failure_count: count};
+  const followups = params.checks.map((candidate, index) =>
     scheduledReceipt(object(candidate), decision, fresh, actor, params.obligation, params.pending_delegation,
-      typeof params.wait_count === "number" ? params.wait_count + index : null))};
+      typeof params.wait_count === "number" ? params.wait_count + index : null, history));
+  return params.obligation ? {followups, ...history} : {followups};
 }
 
 function interruptedInvocation(original: JsonObject): boolean {
@@ -755,6 +761,19 @@ function provenReplanRejection(result: JsonObject, observed: JsonObject, obligat
   }
 }
 
+// Both callers have already matched the receipt against the original journal.
+// Qualification here does not grant another invocation.
+function observedHostFailure(result: JsonObject, observed: JsonObject): JsonObject | null {
+  try {
+    const failure = normalizeHostFailure(result.host_failure);
+    return failure.attempt === observed.attempt && (failure.retryable === true || failure.kind === "unknown")
+      ? failure : null;
+  } catch (error) {
+    if (error instanceof EffectRuntimeRequestError) return null;
+    throw error;
+  }
+}
+
 /** The independent monitor remains due after a failed read. This can only
  * close the old window, never retry its host or certify a successful poll. */
 function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject, actor: JsonObject): boolean {
@@ -799,8 +818,7 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
     if (contractValidationFailed) {
       return typeof observed.attempt === "number" && Number.isInteger(observed.attempt) && observed.attempt >= 1;
     }
-    const failure = normalizeHostFailure(result.host_failure);
-    return failure.attempt === observed.attempt && (failure.retryable === true || failure.kind === "unknown");
+    return observedHostFailure(result, observed) !== null;
   } catch (error) {
     if (error instanceof EffectRuntimeRequestError) return false;
     throw error;
@@ -1021,7 +1039,8 @@ function isSelectedRepair(result: JsonObject): boolean {
 }
 
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
-  requestedObligation: unknown, pendingDelegation: unknown, waitCount: number | null): JsonObject {
+  requestedObligation: unknown, pendingDelegation: unknown, waitCount: number | null,
+  history: {host_failure_count: number}): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
   if (has(params, "watch_observation")) {
     return requestedObligation == null && fresh.route !== "replan_required"
@@ -1081,23 +1100,34 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || requestedObligation !== obligation) return {};
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
+    let retryAfterSeconds: number | undefined;
     if (result.result_kind === "host_failure") {
       if (!provenReplanHostFailure(result, observed, obligation)) return {};
       if (isQuotaExhaustedHostFailure(result)) {
         const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
         return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
       }
-      // An unknown outcome never grants a retry. The existing changed-basis
-      // check below may open a distinct review of the same obligation.
-      const host = object(result.host);
-      if (result.error_code != null || host.kind !== "codex-app-server" || host.kind !== observed.source
-          || host.executable !== "built-in" || !isDeepStrictEqual(result.host_failure,
-            hostFailureRecordRequest({kind: "unknown", attempt_text: "1"}))) return {};
+      // The original request remains terminal. Unknown outcomes still
+      // require a changed basis. Only explicit policy can retry unchanged work.
+      const host = object(result.host), failure = observedHostFailure(result, observed);
+      if (!failure || host.kind !== observed.source || host.executable !== "built-in") return {};
+      const code = result.error_code;
+      if (failure.kind === "unknown") {
+        if (code != null || host.kind !== "codex-app-server") return {};
+      } else {
+        if (observed.journal_host !== host.kind || object(result.effects).state_written !== false) return {};
+        if (code != null && code !== failure.kind
+            && !(failure.kind === "transport_lost" && code === "transport_disconnected")
+            && !(failure.kind === "executor_timeout" && (code === "idle_timeout" || code === "hard_timeout"))) return {};
+        const attempt = ++history.host_failure_count;
+        if (hostFailureRetryCheck({...failure, attempt}, true)?.outcome !== "passed") return {};
+        retryAfterSeconds = Number(object(failure.retry).backoff_seconds);
+      }
     } else if (!provenReplanRejection(result, observed, obligation)) return {};
     return replanFollowup(decision, waitCount, {
       obligation: observed.obligation, deliveredObligation: observed.delivered_obligation,
       context: observed.context, deliveredContext: observed.delivered,
-      priorDelegation: observed.pending_delegation, pendingDelegation,
+      priorDelegation: observed.pending_delegation, pendingDelegation, retryAfterSeconds,
     });
   }
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null) return {};

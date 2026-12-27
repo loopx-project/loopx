@@ -428,7 +428,8 @@ def _settlement_facts(
     request = turn["loopx_request"]
     actor = request["actor"]
     goal, agent = actor["goal_id"], actor["agent_id"]
-    key = failure["turn_key" if review is not None else "resume_turn_key"]
+    invocation = review is not None and turn.get("status") == "failed"
+    key = failure["turn_key" if invocation else "resume_turn_key"]
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal:
         raise ValueError("managed progress journal unavailable")
@@ -442,7 +443,7 @@ def _settlement_facts(
 
         admitted, packet = admitted_replan_obligation_and_packet(plan)
         if (not isinstance(obligation, str) or admitted.get("obligation_id") != obligation
-                or (review is None and not owns_replan(actor, turn, obligation)) or later is not None
+                or (not invocation and not owns_replan(actor, turn, obligation)) or later is not None
                 or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
             return None
     inspection = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
@@ -467,6 +468,10 @@ def _settlement_facts(
     if review is not None:
         if not obligation:
             return None
+        basis.update(obligation=obligation, context=(packet.get("stride_control") or {}).get("reference_context_id"),
+                     current_obligation=review.get("obligation_id"),
+                     current_context=(review.get("stride_control") or {}).get("reference_context_id"))
+    if invocation:
         events = service.store.recovery_events(
             turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
         )
@@ -474,10 +479,7 @@ def _settlement_facts(
             return None
         basis["prior"].update(_fields(turn, "turn_id", "upstream_turn_id", "error_code"))
         basis["prior"]["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
-        basis.update(obligation=obligation, invocation=failure,
-                     context=(packet.get("stride_control") or {}).get("reference_context_id"),
-                     current_obligation=review.get("obligation_id"),
-                     current_context=(review.get("stride_control") or {}).get("reference_context_id"))
+        basis["invocation"] = failure
         return basis
     basis["failure"].update(selection_facts(failure))
     lease_failure = failure.get("error_code") == "refresh_task_lease_unavailable"
@@ -492,9 +494,9 @@ def _settlement_facts(
         return basis if journal.get("result_kind") == "validated_progress" else None
     phase = _resume_phase(inspection)
     post_write = phase in ("quota_spend", "scheduler_apply")
-    if obligation:
-        if not post_write:
-            return None
+    if obligation and not post_write and review is None:
+        return None  # The current review basis comes from the normal Quota preview.
+    if obligation and post_write:
         basis["obligation"] = obligation
         receipt = failure.get("receipt") or {}
         basis["original_receipt"] = receipt == journal.get("receipt")
@@ -538,6 +540,8 @@ def _settlement_facts(
                 readback.completion_event, readback.supersede_event,
             )),
         }
+    if obligation:
+        return basis
     from ...control_plane.quota.execution_preparation import progress_writeback_source
     row, basis["writeback_source"] = progress_writeback_source(root, goal, tid)
     lease = native_command(service.controller, ["task-lease", "inspect", "--goal-id", goal, "--todo-id", tid])
@@ -680,8 +684,12 @@ def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
     return _settle(service, actor, previous, [])
 
 
-def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any]) -> bool:
-    previous = next(service.store.previous_reply_turns(actor["session_id"], errors_only=True, limit=1), None)
+def settle_interrupted_review(service: Any, actor: dict[str, Any], packet: dict[str, Any], *,
+                              restarted: bool = True) -> bool:
+    previous = (next(service.store.previous_reply_turns(actor["session_id"], errors_only=True, limit=1), None)
+                if restarted else service.store.previous_reply_turn(actor["session_id"]))
+    if not restarted and (not previous or not _failure(previous)):
+        return False
     if not previous or (previous.get("loopx_request") or {}).get("actor") != actor:
         return False
     return _settle(service, actor, previous, [], review=packet)
@@ -709,7 +717,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             if window != [*later, previous]:
                 return False
             turn = window[-1]
-        elif review is not None:
+        elif review is not None and previous.get("status") == "failed":
             turn = next(store.previous_reply_turns(sid, errors_only=True, limit=1), None)
             if turn != previous:
                 return False
@@ -717,7 +725,7 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             turn = store.previous_reply_turn(sid)
             if not turn or turn["turn_id"] != tid:
                 return False
-        if review is not None:
+        if review is not None and turn.get("status") == "failed":
             failure = _fields(store.native_result(sid, tid), "session_id", "turn_id", "upstream_turn_id",
                               "upstream_thread_id", "turn_key")
             if not isinstance(failure.get("turn_key"), str):

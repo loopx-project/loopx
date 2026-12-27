@@ -108,3 +108,104 @@ def test_run_sh_rejects_the_retired_planning_cap(tmp_path):
     )
     assert result.returncode == 1
     assert "Remove LOOPX_PLANNING_TIMEOUT_SEC" in result.stderr
+
+
+def _run_lhtb_sh_preflight_stub(tmp_path: Path, extra_env: dict[str, str]):
+    """Run benchmark/LHTB/run.sh through numeric/timeout checks and config rendering."""
+    run_sh = Path(__file__).resolve().parents[1] / "LHTB" / "run.sh"
+    (tmp_path / "upstream" / "tasks").mkdir(parents=True, exist_ok=True)
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True, exist_ok=True)
+    (venv_bin / "harbor").write_text("#!/bin/sh\nexit 0\n")
+    (venv_bin / "harbor").chmod(0o755)
+    recorded_args = tmp_path / "render_args.txt"
+    recorded_env = tmp_path / "preflight_env.txt"
+    # Proxy python: record render_config.py argv, record preflight.py env then exit 99
+    # before touching Docker/gateway/real preflight, and delegate other -c calls.
+    (venv_bin / "python").write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        "if len(sys.argv) > 1 and sys.argv[1].endswith('render_config.py'):\n"
+        f"    open({str(recorded_args)!r}, 'w').write('\\n'.join(sys.argv[2:]))\n"
+        "    raise SystemExit(0)\n"
+        "if len(sys.argv) > 1 and sys.argv[1].endswith('preflight.py'):\n"
+        "    val = os.environ.get('LOOPX_CODEX_TURN_TIMEOUT_SEC', '<UNSET>')\n"
+        f"    open({str(recorded_env)!r}, 'w').write(val)\n"
+        "    raise SystemExit(99)\n"
+        f"raise SystemExit(subprocess.call([{sys.executable!r}, *sys.argv[1:]]))\n"
+    )
+    (venv_bin / "python").chmod(0o755)
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir(exist_ok=True)
+    for exe in (stub_bin / "codex", tmp_path / "py" / "bin" / "python3", tmp_path / "node" / "bin" / "node"):
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+    (stub_bin / "docker").write_text(
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        "  *'.Internal'*) echo true ;;\n"
+        "  *'.Gateway'*) echo 192.0.2.1 ;;\n"
+        "  *) exit 0 ;;\n"
+        "esac\n"
+    )
+    (stub_bin / "docker").chmod(0o755)
+    env = {
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+        "LHTB_ROOT": str(tmp_path),
+        "OPENAI_BASE_URL": "http://192.0.2.1:8000/v1",
+        "OPENAI_API_KEY": "x",
+        "CODEX_BIN": str(stub_bin / "codex"),
+        "LOOPX_PORTABLE_PYTHON": str(tmp_path / "py"),
+        "LOOPX_NODE_DIR": str(tmp_path / "node"),
+        "LOOPX_ITERATION_CONTEXT": "resume",
+        **extra_env,
+    }
+    result = subprocess.run(
+        ["bash", str(run_sh), "preflight"],
+        capture_output=True, text=True, timeout=30, env=env,
+    )
+    return result, recorded_args, recorded_env
+
+
+def test_run_sh_allows_unset_turn_timeout_by_default_and_unsets_env(tmp_path):
+    result, recorded_args, recorded_env = _run_lhtb_sh_preflight_stub(tmp_path, {})
+    assert result.returncode == 99, result.stderr
+    args_text = recorded_args.read_text()
+    assert "--turn-timeout" not in args_text
+    assert recorded_env.read_text() == "<UNSET>"
+
+
+def test_run_sh_accepts_valid_turn_timeout_override_and_forwards_it(tmp_path):
+    result, recorded_args, recorded_env = _run_lhtb_sh_preflight_stub(
+        tmp_path, {"LOOPX_CODEX_TURN_TIMEOUT_SEC": "4700"},
+    )
+    assert result.returncode == 99, result.stderr
+    args_lines = recorded_args.read_text().splitlines()
+    idx = args_lines.index("--turn-timeout")
+    assert args_lines[idx + 1] == "4700"
+    assert recorded_env.read_text() == "4700"
+
+
+@pytest.mark.parametrize("bad_value,expected_error", [
+    ("abc", "numeric configuration expected, got: abc"),
+    ("0", "LOOPX_CODEX_TURN_TIMEOUT_SEC must be positive, got: 0"),
+    ("4930", "scheduler timeout must exceed Codex timeout plus 150s cleanup allowance"),
+])
+def test_run_sh_rejects_invalid_turn_timeout_override(tmp_path, bad_value, expected_error):
+    result, recorded_args, _ = _run_lhtb_sh_preflight_stub(
+        tmp_path, {"LOOPX_CODEX_TURN_TIMEOUT_SEC": bad_value},
+    )
+    assert result.returncode == 1
+    assert expected_error in result.stderr
+    assert not recorded_args.exists()
+
+
+def test_lhtb_env_example_leaves_turn_timeout_unset_by_default():
+    env_example = Path(__file__).resolve().parents[1] / "LHTB" / ".env.example"
+    active_lines = [
+        line.strip()
+        for line in env_example.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert not any(line.startswith("LOOPX_CODEX_TURN_TIMEOUT_SEC=") for line in active_lines)

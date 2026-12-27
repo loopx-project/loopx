@@ -123,6 +123,10 @@ export class ManagedSessions {
   }
 
   /** Reads the authoritative goal_instance_id from Core without mutating anything. */
+  async listSessions(goalId: string, agentId: string) {
+    return this.sessions(goalId, agentId);
+  }
+
   async goalInstanceId(goalId: string, agentId: string): Promise<string | null> {
     return (await this.sessions(goalId, agentId)).goal_instance_id;
   }

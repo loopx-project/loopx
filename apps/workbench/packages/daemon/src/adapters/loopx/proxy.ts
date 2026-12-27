@@ -87,8 +87,12 @@ export function isGoalSuggestions(path: string | null): boolean {
 }
 
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
-export function requiresLocalOwner(path: string | null): boolean {
-  return isGoalResults(path) || path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns))\/*(?:;[^/]*)?$/.test(path);
+export function ownerSessionRestriction(path: string | null) {
+  if (isGoalResults(path)) return 'owner_required';
+  if (!path) return null;
+  if (/^\/api\/chat\/sessions\/[^/]+\/loopx\/*(?:;[^/]*)?$/.test(path)) return 'loopx_owner';
+  if (/^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/(?:handoff|returns))\/*(?:;[^/]*)?$/.test(path)) return 'handoff_owner';
+  return null;
 }
 
 /** Match the same session upload routes and final parameters as Core. */
@@ -253,14 +257,14 @@ export function proxyToCore(
     const canUseStewardUploads = (options?.stewardOperator ?? options?.localOwner) === true;
     const taskReturns = path === '/api/chat/todo/returns';
     const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
-    const report = isGoalResults(path);
     const method = (req.method ?? '').toUpperCase();
     const superviseWrite = method === 'POST' && isGoalTodoSupervise(path);
     const suggestionWrite = method !== 'GET' && method !== 'HEAD' && isGoalSuggestions(path);
     const ownerGoalWrite = superviseWrite || suggestionWrite;
-    if ((requiresLocalOwner(path) || ownerGoalWrite) && (options?.localOwner !== true || invalidReturnRoute || ((report || ownerGoalWrite) && !localCore(core)))) {
+    const restriction = ownerGoalWrite ? 'owner_required' : ownerSessionRestriction(path);
+    if (restriction && (options?.localOwner !== true || invalidReturnRoute || (restriction === 'owner_required' && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report || ownerGoalWrite ? 'owner_required' : 'handoff_owner' }));
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: restriction }));
       resolve();
       return;
     }
