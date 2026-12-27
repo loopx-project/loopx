@@ -17,6 +17,7 @@ from tests.test_core_distribution import _prepare_module
 
 ROOT = Path(__file__).resolve().parents[1]
 LARK_VENDOR_FILES = (
+    "LICENSE",
     "hitl-card.mjs",
     "index.d.mts",
     "index.mjs",

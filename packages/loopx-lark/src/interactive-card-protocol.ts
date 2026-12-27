@@ -26,6 +26,8 @@ export interface CardActionEvent {
 const MESSAGE_ID_RE = /^om_[\w-]+$/;
 const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|credential|private[_-]?key|access[_-]?key)/i;
 const REDACTED = "[redacted]";
+// Feishu select_static / multi_select_static render at most 20 options.
+const MAX_SELECT_OPTIONS = 20;
 
 const asRecord = (v: unknown): Record<string, any> =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : {};
@@ -181,11 +183,14 @@ function degradeBodyKeepingActions(
   // Non-fenced bodies pass through unchanged — their first line is content, not a label.
   const fenced = /```/.test(bodyText);
   const innerBody = fenced ? stripFenceWrapper(bodyText) : bodyText;
-  const build = (body: string, maxChars: number): FeishuCardPayload => makeCard(title, level, [
-    ...leadElements,
-    mdElement(clipMarkdownSafe(body, maxChars, '\n…')),
-    ...actionElements,
-  ], header);
+  const build = (body: string, maxChars: number): FeishuCardPayload => {
+    const clipped = clipMarkdownSafe(body, maxChars, '\n…');
+    return makeCard(title, level, [
+      ...leadElements,
+      ...(clipped ? [mdElement(clipped)] : []),
+      ...actionElements,
+    ], header);
+  };
   for (let i = 0; i < INTERACTIVE_BODY_CAPS.length; i += 1) {
     const cap = INTERACTIVE_BODY_CAPS[i];
     if (!fenced) {
@@ -369,7 +374,7 @@ export function buildApprovalCard(input: ApprovalCardInput): RenderedFeishuCard 
     '待审批',
     `等你批准：${actionTitle}`,
     leadElements,
-    summaryBody || actionTitle,
+    summaryBody,
     actionElements,
   );
   return finalizeCard(degraded, approvalFallbackLines(input, actionTitle, summary, optionGuide, url), tier);
@@ -489,6 +494,9 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   if (input.title && oneLine(input.title) !== oneLine(normalized[0]?.question ?? '')) {
     leadElements.push(mdElement(`**${clipRunes(oneLine(maskFeishuEmails(input.title)), 140)}**`));
   }
+  if (normalized.some(q => q.options.length > MAX_SELECT_OPTIONS)) {
+    leadElements.push(noteElement(`部分题目的选项超过 ${MAX_SELECT_OPTIONS} 项，卡片仅展示前 ${MAX_SELECT_OPTIONS} 项；完整选项请前往 LoopX 网页端选择。`));
+  }
 
   const single = normalized.length === 1 ? normalized[0] : null;
 
@@ -501,8 +509,6 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   let bodyFallbackText = '';
   let isForm = false;
   let formLabelsUnresolvable = false;
-  // Question prompts (form branch) rendered inside the form so they survive compaction.
-  let questionLines: string[] = [];
   const singleQuestionMd = single && !single.multiple && single.options.length > 0 && single.options.length <= 4
     ? `**${clipRunes(oneLine(maskFeishuEmails(single.question)), 300)}**`
     : null;
@@ -514,25 +520,33 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
     const elements: Array<Record<string, unknown>> = [];
     for (let qIdx = 0; qIdx < normalized.length; qIdx += 1) {
       const q = normalized[qIdx];
-      elements.push(mdElement(clipRunes(questionLines[qIdx] ?? '', opts.promptMaxRunes)));
-      const optionLabels = q.options.length > 0
-        ? distinctOptionLabels(q.options.map(opt => opt.label), opts.labelMaxRunes)
+      // Clip the raw prompt before wrapping it in bold markers, leaving room for the
+      // prefix and the two "**" pairs so a tight prompt cap never cuts off the closing "**".
+      const promptPrefix = normalized.length > 1 ? `${qIdx + 1}. ` : '';
+      const promptText = clipRunes(
+        oneLine(maskFeishuEmails(q.question)),
+        Math.max(0, opts.promptMaxRunes - promptPrefix.length - 4),
+      );
+      elements.push(mdElement(`**${promptPrefix}${promptText}**`));
+      const offeredOptions = q.options.slice(0, MAX_SELECT_OPTIONS);
+      const optionLabels = offeredOptions.length > 0
+        ? distinctOptionLabels(offeredOptions.map(opt => opt.label), opts.labelMaxRunes)
         : [];
       if (optionLabels === null) return null;
       if (opts.includeDescriptions) {
-        const descLines = q.options
+        const descLines = offeredOptions
           .filter(opt => opt.description)
           .map(opt => `- ${clipRunes(oneLine(maskFeishuEmails(opt.label)), opts.labelMaxRunes)}：${clipRunes(oneLine(maskFeishuEmails(opt.description ?? '')), 80)}`)
           .join('\n');
         if (descLines) elements.push(mdElement(descLines));
       }
-      if (q.options.length > 0) {
+      if (offeredOptions.length > 0) {
         elements.push({
           tag: q.multiple ? 'multi_select_static' : 'select_static',
           name: `q_${qIdx}`,
           placeholder: { tag: 'plain_text', content: q.multiple ? '选择一项或多项' : '请选择一项' },
           width: 'fill',
-          options: q.options.map((opt, idx) => ({
+          options: offeredOptions.map((opt, idx) => ({
             text: { tag: 'plain_text', content: optionLabels[idx] },
             value: opt.value,
           })),
@@ -601,10 +615,6 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
     // fallback. Option descriptions render in the full card and drop first under
     // compaction, then option display labels / prompts shrink.
     isForm = true;
-    questionLines = normalized.map((q, qIdx) => {
-      const prefix = normalized.length > 1 ? `${qIdx + 1}. ` : '';
-      return `**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`;
-    });
 
     const initialFormElements = buildFormElements({ includeDescriptions: true, labelMaxRunes: 60, promptMaxRunes: 240 });
     if (initialFormElements === null) {

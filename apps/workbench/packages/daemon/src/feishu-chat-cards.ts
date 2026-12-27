@@ -452,14 +452,42 @@ export interface NoticeCardInput {
 
 export function buildNoticeCard(input: NoticeCardInput): RenderedFeishuCard {
   const level = input.level ?? 'info';
-  const elements: Array<Record<string, unknown>> = [...renderMarkdownElements(input.body)];
   const url = safeHttpUrl(input.threadUrl);
-  if (url) {
-    elements.push(hrElement());
-    elements.push(openUrlButton('在 LoopX 中查看', url));
+  const summary = `${input.title}：${clipRunes(oneLine(input.body), 60)}`;
+  const fallback = `[LoopX] ${input.title}\n${input.body}${url ? `\n打开：${url}` : ''}`;
+  const build = (bodyElements: Array<Record<string, unknown>>): FeishuCardPayload => {
+    const elements: Array<Record<string, unknown>> = [...bodyElements];
+    if (url) {
+      elements.push(hrElement());
+      elements.push(openUrlButton('在 LoopX 中查看', url));
+    }
+    return makeCard(input.title, level, elements, { tag: input.tag, summary });
+  };
+
+  // Tier 0: native Markdown blocks (tables expand into native table components).
+  const nativeBody = input.body ? renderMarkdownElements(input.body) : [mdElement(input.body)];
+  const native = build(nativeBody);
+  if (fitsFeishuCardBudget(native)) return finalizeCard(native, fallback, 0);
+
+  // Tier 1: collapse back to one plain Markdown element so tables do not expand
+  // past the 28 KB / 200-component budget.
+  const plain = build([mdElement(input.body)]);
+  if (fitsFeishuCardBudget(plain)) return finalizeCard(plain, fallback, 1);
+
+  // Tier 2: shrink the single Markdown body through caps while keeping the link.
+  for (const cap of DEGRADE_PANEL_CAPS) {
+    const candidate = build([mdElement(clipMarkdownSafe(input.body, cap, '\n…'))]);
+    if (fitsFeishuCardBudget(candidate)) return finalizeCard(candidate, fallback, 2);
   }
-  const card = makeCard(input.title, level, elements, { tag: input.tag, summary: `${input.title}：${clipRunes(oneLine(input.body), 60)}` });
-  return finalizeCard(card, `[LoopX] ${input.title}\n${input.body}${url ? `\n打开：${url}` : ''}`, 0);
+
+  // Tier 3: minimal guaranteed-safe notice plus the open-in-LoopX link.
+  const minimalElements: Array<Record<string, unknown>> = [mdElement('提示内容较长，请前往 LoopX 查看完整内容。')];
+  if (url) minimalElements.push(openUrlButton('在 LoopX 中查看', url));
+  const minimal = makeCard(clipRunes(input.title, 24), level, minimalElements, {
+    tag: input.tag,
+    summary: `${clipRunes(input.title, 24)}：${clipRunes(oneLine(input.body), 60)}`,
+  });
+  return finalizeCard(minimal, fallback, 3);
 }
 
 export interface StopConfirmCardInput {

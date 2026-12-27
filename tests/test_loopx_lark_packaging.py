@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LARK_PACKAGE = ROOT / "packages/loopx-lark"
 VENDOR_DIR = LARK_PACKAGE / "src/vendor/agent-lark-ui"
 VENDOR_FILES = (
+    "LICENSE",
     "hitl-card.mjs",
     "index.d.mts",
     "index.mjs",

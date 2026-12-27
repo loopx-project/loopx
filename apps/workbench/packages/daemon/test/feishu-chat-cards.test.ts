@@ -837,6 +837,12 @@ test('form-branch cards with many long options fit the budget while keeping subm
   });
   assert.equal(fitsFeishuCardBudget(hugeOptions.card), true, `1x100 form must fit: ${cardByteLength(hugeOptions.card)} bytes`);
   assert.equal(collectCallbackValues(hugeOptions.card.body.elements).filter(v => v.a === 'input_form').length, 1);
+  // P1: Feishu selects accept at most 20 options, so the select offers the first 20 only
+  // and the card says so instead of silently dropping the rest without a note.
+  assert.equal((hugeOptions.cardJson.match(/"value":"ho-\d+"/g) || []).length, 20, 'select offers exactly 20 options');
+  assert.ok(hugeOptions.cardJson.includes('"value":"ho-0"') && hugeOptions.cardJson.includes('"value":"ho-19"'));
+  assert.ok(!hugeOptions.cardJson.includes('"value":"ho-20"'), 'options beyond the Feishu 20-option cap stay out of the select');
+  assert.ok(collectMarkdownText(hugeOptions.card.body.elements).includes('仅展示前 20 项'), 'the truncation note is visible');
 
   // (c) error-update path on a 6x20 form.
   const errorForm = buildInputCard({
@@ -956,7 +962,7 @@ test('Codex probe: 6x20 60-CJK option labels (with and without descriptions) fit
   assert.ok(errCard.cardJson.includes('input_form') && errCard.cardJson.includes('input_cancel'), 'buttons survive error path');
 });
 
-test('Codex probe: 1x100 60-emoji option labels fit with submit + cancel + exact values', () => {
+test('Codex probe: 1x100 60-emoji option labels cap the select at 20 and keep exact values', () => {
   const card = buildInputCard({
     inputId: 'inp-probe-1x100',
     threadId: 't-1',
@@ -973,9 +979,14 @@ test('Codex probe: 1x100 60-emoji option labels fit with submit + cancel + exact
   });
   assert.equal(fitsFeishuCardBudget(card.card), true, `1x100 emoji must fit: ${cardByteLength(card.card)} bytes`);
   assert.ok(card.cardJson.includes('input_form') && card.cardJson.includes('input_cancel'), 'buttons survive');
-  for (let oi = 0; oi < 100; oi += 1) {
+  assert.equal((card.cardJson.match(/"value":"ho-\d+"/g) || []).length, 20, 'select offers exactly 20 options');
+  for (let oi = 0; oi < 20; oi += 1) {
     assert.ok(card.cardJson.includes(`"value":"ho-${oi}"`), `option value ho-${oi} unmutated`);
   }
+  for (let oi = 20; oi < 100; oi += 1) {
+    assert.ok(!card.cardJson.includes(`"value":"ho-${oi}"`), `option value ho-${oi} stays out of the select`);
+  }
+  assert.ok(collectMarkdownText(card.card.body.elements).includes('仅展示前 20 项'), 'the truncation note is visible');
 });
 
 test('Codex probe: plan + 6x40 form over budget keeps a visible plan snippet + form + buttons', () => {
@@ -1242,7 +1253,7 @@ test('a >6-question card keeps the question list when the body degrades to plain
   }
 });
 
-test('a 500-option card returns a valid minimal fallback instead of an oversize payload', () => {
+test('a 500-option card caps its select at 20 options and fits the full card', () => {
   const input = buildInputCard({
     inputId: 'inp-500-options',
     threadId: 't-1',
@@ -1257,7 +1268,10 @@ test('a 500-option card returns a valid minimal fallback instead of an oversize 
   assert.equal(fitsFeishuCardBudget(input.card), true, `500-option input must fit: ${cardByteLength(input.card)} bytes, ${countCardComponents(input.card.body.elements)} components`);
   assert.ok(cardByteLength(input.card) <= FEISHU_CARD_MAX_BYTES);
   assert.ok(countCardComponents(input.card.body.elements) <= FEISHU_CARD_MAX_COMPONENTS);
-  assert.equal(input.tier, 3);
+  // The 20-option select cap keeps the form inside budget at the full tier.
+  assert.equal(input.tier, 0);
+  assert.equal((input.cardJson.match(/"value":"v-\d+"/g) || []).length, 20, 'select offers exactly 20 options');
+  assert.ok(collectMarkdownText(input.card.body.elements).includes('仅展示前 20 项'), 'the truncation note is visible');
 
   const approval = buildApprovalCard({
     approvalId: 'appr-500-options',
@@ -1351,14 +1365,15 @@ test('compressed form keeps every option label distinguishable for shared-prefix
   walk(card.card.body.elements);
   assert.equal(selects.length, 6, 'all six select controls survive');
   for (const select of selects) {
-    assert.equal(select.length, 40);
+    assert.equal(select.length, 20, 'select offers the Feishu 20-option cap');
     const contents = select.map(option => option.text.content);
-    assert.equal(new Set(contents).size, 40, `option labels must stay distinguishable: ${contents.join(' | ')}`);
+    assert.equal(new Set(contents).size, 20, `option labels must stay distinguishable: ${contents.join(' | ')}`);
     for (const option of select) {
       assert.ok(option.text.content.includes(option.value.slice(1)), `label ${option.text.content} must distinguish ${option.value}`);
       assert.ok(option.value.startsWith('v'), 'exact callback value preserved');
     }
   }
+  assert.ok(collectMarkdownText(card.card.body.elements).includes('仅展示前 20 项'), 'the truncation note is visible');
 });
 
 test('identical option labels fall back to web completion with cancel instead of an ambiguous form', () => {
@@ -1394,4 +1409,70 @@ test('identical option labels fall back to web completion with cancel instead of
   assert.ok(text.includes('选项标签无法区分'), 'web completion notice explains the fallback');
   assert.ok(text.includes('请前往 LoopX 网页端完成提交'), 'web completion guidance is visible');
   assert.ok(callbacks.some(value => value.a === 'input_cancel'), 'cancel action stays on the web fallback');
+});
+
+test('buildNoticeCard degrades oversized native tables within budget while keeping the link', () => {
+  const rows = Array.from({ length: 120 }, (_, i) => `| ${i + 1} | 值${i} | 备注${i} | 数据${i} | 说明${i} | 其他${i} |`).join('\n');
+  const body = '提示摘要\n\n| a | b | c | d | e | f |\n| --- | --- | --- | --- | --- | --- |\n' + rows;
+  const card = buildNoticeCard({
+    title: '长提示',
+    body,
+    level: 'info',
+    tag: '提示',
+    threadUrl: 'https://example.invalid/#/thread/notice',
+  });
+  assert.equal(
+    fitsFeishuCardBudget(card.card),
+    true,
+    `notice card must fit: ${cardByteLength(card.card)} bytes, ${countCardComponents(card.card.body.elements)} components`,
+  );
+  assert.ok(card.tier >= 1, 'expanded native table must engage a fallback tier');
+  assert.ok(card.cardJson.includes('"type":"open_url"') && card.cardJson.includes('https://example.invalid/#/thread/notice'), 'the open-in-LoopX link survives');
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('提示摘要') || card.cardJson.includes('提示摘要'), 'the notice lead stays visible');
+});
+
+test('approval degradation with an empty summary keeps the action title exactly once', () => {
+  const actionTitle = '部署到生产环境并重启服务';
+  const card = buildApprovalCard({
+    approvalId: 'b'.repeat(13_670),
+    threadId: 't-1',
+    threadTitle: '空摘要审批',
+    title: actionTitle,
+    toolCall: {},
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.ok(card.tier > 0, 'large approval id forces degradation');
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const text = collectMarkdownText(card.card.body.elements);
+  const occurrences = text.split(actionTitle).length - 1;
+  assert.equal(occurrences, 1, `action title must appear once in degraded body, found ${occurrences}`);
+});
+
+test('form prompts clip the raw question before wrapping it in bold markers', () => {
+  const longQuestion = '请从下面的候选方案中选择最符合当前上线窗口的一项并说明理由：' + '细节说明'.repeat(60);
+  const card = buildInputCard({
+    inputId: 'inp-prompt-clip',
+    threadId: 't-1',
+    threadTitle: '长题干',
+    title: '长题干',
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `lc${qi}`,
+      question: `${qi + 1}) ${longQuestion}`,
+      options: Array.from({ length: 20 }, (_, oi) => ({
+        value: `lc${qi}-o${oi}`,
+        label: `第${qi}题选项${oi}这是一个六十个字符的非常非常长的选项标签文本用来触发压缩`,
+        description: `说明${qi}-${oi}`,
+      })),
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const md = collectMarkdownText(card.card.body.elements);
+  for (const line of md.split('\n')) {
+    if (!line.startsWith('**')) continue;
+    assert.ok(/^\*\*[^*]+\*\*$/.test(line), `bold prompt stays well-formed: ${line}`);
+  }
 });

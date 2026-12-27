@@ -523,6 +523,7 @@ def test_wheel_and_sdist_package_vendored_agent_lark_ui_assets(checkout, tmp_pat
     (checkout / "package.json").write_text('{"name":"fixture"}\n', encoding="utf-8")
     (checkout / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
     vendor_files = (
+        "LICENSE",
         "hitl-card.mjs",
         "index.d.mts",
         "index.mjs",
