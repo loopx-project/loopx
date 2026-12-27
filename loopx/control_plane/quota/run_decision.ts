@@ -2,6 +2,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {newDelegationReview, onlyPeriodic} from "../work_items/replan_semantics.ts";
+import {hostFailureRetryCheck, normalizeHostFailure} from "../turn_driver/host_failure.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {boundVisionBaselineAdmission} from "./vision_baseline_admission.ts";
 
@@ -180,6 +181,18 @@ export function quotaCooldownSeconds(result: JsonObject | null | undefined, quot
     QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS,
     QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS * (2 ** Math.min(normalizedAttempt - 1, 3)),
   );
+}
+
+/** Duration only. A failed work wake cannot grant admission or retry authority. */
+export function quotaCooldownRequest(params: JsonObject): number | null {
+  if (!Object.hasOwn(params, "turn"))
+    return quotaCooldownSeconds(params, typeof params.quota_attempt === "number" ? params.quota_attempt : 1);
+  const turn = jsonObject(params.turn);
+  if (turn?.status !== "failed" || turn.result_kind !== "host_failure") return null;
+  const failure = normalizeHostFailure(turn.host_failure);
+  if (isQuotaExhaustedHostFailure(turn)) return quotaCooldownSeconds(turn, Number(failure.attempt));
+  return hostFailureRetryCheck(failure, true)?.outcome === "passed"
+    ? Number((failure.retry as JsonObject).backoff_seconds) : null;
 }
 
 /** Narrow an already admitted Quota decision using a qualified prior attempt.
