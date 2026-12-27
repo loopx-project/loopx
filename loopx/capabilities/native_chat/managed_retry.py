@@ -1160,8 +1160,9 @@ def _open_writeback_lock_timeout_unsettled(
 
 def _choice_needs_progress(execution: Mapping[str, Any]) -> bool:
     """Fetch evidence for the controller, which alone decides whether a stop can clear."""
-    return ("status" not in execution or execution.get("result_kind") in ("repair_required", "validation_failed")
-            or _is_quota_exhausted_native(execution))
+    return "status" not in execution or execution.get("result_kind") in (
+        "repair_required", "validation_failed", "host_failure",
+    )
 
 
 def progress_after_failed_choice(
@@ -1250,7 +1251,7 @@ def task_stop_observation(
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     needs_window = (_choice_needs_progress(execution)
-                    or execution.get("result_kind") in ("wait", "user_action_required", "host_failure")
+                    or execution.get("result_kind") in ("wait", "user_action_required")
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)

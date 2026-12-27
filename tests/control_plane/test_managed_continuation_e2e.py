@@ -18,7 +18,8 @@ from test_original_task_entry import (
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
     "bound-contract", "legacy-contract", "persistent-contract",
-    "delayed", "delayed-choice", "observed-quota", "repeated-quota", "selected-quota", "selected-contract", "rejected-retry", "retry-contract",
+    "delayed", "delayed-choice", "observed-quota", "repeated-quota",
+    "selected-quota", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
@@ -194,6 +195,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         if policy["type"] == "workspaceWrite":
             if bound_contract:
                 assert "A rejected reply does not undo work" in prompt
+            if mode == "selected-timeout" and len(dispatches) == 2:
+                raise TimeoutError("Worker timed out")
             writes = sum(s == "workspaceWrite" for _, s in dispatches)
             if (bound_contract and (mode == "persistent-contract" or writes <= (2 if mode == "legacy-contract" else 1))
                     or (mode, len(dispatches)) in (("selected-contract", 2), ("retry-contract", 4))):
@@ -446,7 +449,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         choices.append(choices[0])
         _check_choice_retry(controller, first_done, dispatches, monkeypatch, mode)
         return
-    if mode in ("observed-quota", "repeated-quota", "selected-quota", "selected-contract"):
+    if mode in ("observed-quota", "repeated-quota", "selected-quota", "selected-contract", "selected-timeout"):
         from datetime import datetime
 
         from loopx.capabilities.native_chat import managed_goal_continuation, managed_retry
@@ -457,7 +460,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         if mode == "selected-contract":
             assert failed["validation_stage"] == "host_result_contract"
             assert "vision_unchanged_reason exceeds" in failed["reason"]
-            assert managed_retry.quota_cooldown_due_ms(first_done) is None
+        elif mode == "selected-timeout":
+            assert failed["host_failure"]["kind"] == "executor_timeout"
         else:
             assert failed["error_code"] == "quota_exhausted"
         selected = ids["todo_ids"][-1]
@@ -466,10 +470,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             assert failed["effects"]["state_written"] is True
         else:
             complete_sibling(ids["todo_ids"][0], selected)
-        delay = 60_000 if mode == "selected-contract" else 7_200_000
+        quota = mode in ("observed-quota", "repeated-quota", "selected-quota")
+        delay = 7_200_000 if quota else 60_000
         due = int(datetime.fromisoformat(first_done["completed_at"]).timestamp() * 1000) + delay
-        if mode != "selected-contract":
-            assert managed_retry.quota_cooldown_due_ms(first_done) == due
+        assert managed_retry.quota_cooldown_due_ms(first_done) == (due if quota else None)
         now = due - 1
         clock = SimpleNamespace(time_ns=lambda: now * 1_000_000)
         monkeypatch.setattr(managed_retry, "time", clock)
@@ -524,8 +528,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         request_row = first["loopx_request"]
         revision = request_row["advancement_choices"][selected]
         history = managed_history(controller.store, sid, {selected: revision})
-        assert managed_retry._indexed_progress(
-            controller.store, request_row["actor"], selected, first_done, None, controller, history, revision=revision,
+        assert managed_retry.progress_after_failed_choice(
+            controller, controller.store, request_row["actor"], request_row["advancement_choices"],
+            first["client_turn_id"].removeprefix("managed."), first_done, None, index=history,
         )
         assert corrections == (["readOnly"] if mode == "selected-contract" else [])
         assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite", *corrections, "workspaceWrite"]
