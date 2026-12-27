@@ -511,27 +511,29 @@ function SolutionCompare({ component, resolve, ctx }: NodeProps<A2UISolutionComp
   const title = localizeSynthesizedText(text(resolve(component.title))) ?? t('a2ui.solution.title');
   const items = records<GoalSurfaceSolution>(resolve(component.items));
   const selectedId = text(resolve(component.selectedId));
+  const trialId = text(ctx.trialId);
   const entries = items.map((item, index) => {
     const id = text(item.id);
-    return { item, index, id, key: id ?? `idx:${index}` };
+    return { item, index, id, key: id !== null ? `${id}:${index}` : `idx:${index}` };
   });
   const defaultKey =
+    (trialId !== null && entries.find(entry => entry.id === trialId)?.key) ||
     (selectedId !== null && entries.find(entry => entry.id === selectedId)?.key) ||
     entries.find(entry => entry.item.recommended)?.key ||
     entries[0]?.key ||
     null;
 
   const [focusedKey, setFocusedKey] = useState<string | null>(defaultKey);
-  const prevSelectedId = useRef<string | null>(selectedId);
+  const prevSync = useRef<{ trialId: string | null; selectedId: string | null }>({ trialId, selectedId });
   useEffect(() => {
-    if (prevSelectedId.current !== selectedId) {
-      prevSelectedId.current = selectedId;
-      if (selectedId !== null) setFocusedKey(selectedId);
+    if (prevSync.current.trialId !== trialId || prevSync.current.selectedId !== selectedId) {
+      prevSync.current = { trialId, selectedId };
+      setFocusedKey(defaultKey);
     }
-  }, [selectedId]);
+  }, [trialId, selectedId, defaultKey]);
 
   const focused = entries.find(entry => entry.key === focusedKey) ?? entries.find(entry => entry.key === defaultKey) ?? null;
-  const alternatives = focused ? entries.filter(entry => entry.key !== focused.key) : [];
+  const alternatives = focused ? entries.filter(entry => entry.index !== focused.index) : [];
 
   const renderFocused = (entry: (typeof entries)[number]) => {
     const { item, id } = entry;

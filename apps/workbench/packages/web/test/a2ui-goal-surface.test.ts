@@ -2398,6 +2398,24 @@ test('SolutionCompare Option A expands recommended/chosen option first, collapse
   assert.equal(chosen.props['data-selected'], true);
   await act(async () => chosen.findByProps({ 'data-action': 'start_build' }).props.onClick());
   assert.deepEqual(dispatched.at(-1), { actionId: 'start_build', payload: { solutionId: 's1' } });
+
+  // Clearing selectedId resets focus to recommended; setting ctx.trialId focuses & marks the trialed option.
+  await act(async () => {
+    tree.update(canvas({
+      surface,
+      ctx: { ...context({ goal: { id: 'g', title: 'T' }, solutions, selectedSolutionId: null }), writable: false },
+    }));
+  });
+  assert.equal(tree.root.findByProps({ 'data-testid': 'gs-solution-focus' }).props['data-solution-id'], 's2');
+  await act(async () => {
+    tree.update(canvas({
+      surface,
+      ctx: { ...context({ goal: { id: 'g', title: 'T' }, solutions, selectedSolutionId: null }), trialId: 's3', writable: false },
+    }));
+  });
+  const trialed = tree.root.findByProps({ 'data-testid': 'gs-solution-focus' });
+  assert.equal(trialed.props['data-solution-id'], 's3');
+  assert.equal(trialed.props['data-trial'], true);
   await unmountAll();
 
   // Single proposal omits the alternatives section completely.

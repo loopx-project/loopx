@@ -5930,7 +5930,7 @@ export const zh = {
   'a2ui.solution.scopeLabel': '改动范围',
   'a2ui.solution.alternatives': (count: number) => `其他备选方案（${count}）`,
   'a2ui.solution.compare': '展开对比',
-  'a2ui.solution.dismiss': '打回本轮',
+  'a2ui.solution.dismiss': '放弃这一轮',
   'a2ui.visual.title': '视觉对比',
   'a2ui.visual.empty': '还没有视觉对比',
   'a2ui.pr.empty': '还没有拉取请求',

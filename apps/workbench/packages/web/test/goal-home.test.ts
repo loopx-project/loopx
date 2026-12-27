@@ -559,7 +559,8 @@ test('Explore binds observations without enabling solution writes and retires a 
     const body = modal.findByProps({ className: 'goal-home-dialog-body' });
     const footer = modal.findByType('footer');
     assert.deepEqual(modal.children, [modal.findByType('header'), body, footer]);
-    assert.equal(body.findAllByType('article').length, 2);
+    assert.equal(body.findAllByType('article').length, 1);
+    assert.equal(body.findAllByProps({ 'data-testid': 'gs-solution-alt' }).length, 1);
     assert.deepEqual(footer.findAllByType('button').map(node => node.children[0]), [t('loopx.home.adopt'), t('loopx.home.draft')]);
     assert.equal(root.findAllByProps({ 'data-action': 'select_solution' }).length, 0);
     await click(button(t('loopx.home.adopt')));
