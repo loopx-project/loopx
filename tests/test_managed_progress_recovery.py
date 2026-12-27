@@ -206,7 +206,7 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     assert capture.read_bytes() == saved
 
 
-def _check_recovered_view(store, runtime, turn, *, independent=False):
+def _check_recovered_view(store, runtime, turn, *, independent=False, answer="Verified the original readiness signal."):
     """The original turn and receipt stay intact across owner, registered and replay reads."""
     import http.client
     import hashlib
@@ -249,7 +249,6 @@ def _check_recovered_view(store, runtime, turn, *, independent=False):
             old, *later = [row for row in plain["messages"] if row.get("turn_id") == tid and row["role"] == "agent"]
             assert old["message_id"] == f"managed.{tid}.completed" and old["progress_recovered"] is True
             assert "补写" in old["text"] and "失败" not in old["text"]
-            answer = "Verified the original readiness signal."
             if independent:
                 assert later == []
                 assert old["progress_summary"] == answer and old["text"].startswith(answer + "\n\n")

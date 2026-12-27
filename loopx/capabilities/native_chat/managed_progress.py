@@ -94,14 +94,16 @@ class ProgressReadback:
         return None
 
 
-def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
+def _original_summary(
+    journal: Mapping[str, object], key: str, *, kind: str = "validated_progress",
+) -> str | None:
     """Only the accepted Host field used for a normal managed Chat answer."""
     from ...control_plane.turn_driver.host_candidate import LOOPX_TURN_RESULT_SCHEMA, TEXT_LIMITS
     from ...control_plane.turn_driver.replan_successor import bounded_public_text
 
     host = journal.get("host_result")
     if (not isinstance(host, Mapping) or host.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA
-            or host.get("turn_key") != key or host.get("result_kind") != "validated_progress"):
+            or host.get("turn_key") != key or host.get("result_kind") != kind):
         return None
     summary = bounded_public_text(host, "summary", limit=TEXT_LIMITS["summary"], required=False, errors=[])
     if summary and all(ch.isprintable() or ch in "\r\n\t" for ch in summary):
@@ -111,11 +113,16 @@ def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
 
 def _original_journal(
     controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any] | None, *, kind: str, status: str,
+    include_completion: bool = False,
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
     """Match one original task, Turn, host and Goal lifetime before reading its answer."""
     request = turn["loopx_request"]
     actor = request["actor"]
-    if (turn.get("_automatic_continuation") is not True or turn.get("session_id") != actor.get("session_id")
+    # Manual tasks may supply a completed answer to history, never a progress candidate.
+    automatic = turn.get("_automatic_continuation") is True
+    completion_view = (include_completion and bool(request.get("todo_id")) and failure is not None
+                       and failure.get("status") == "failed")
+    if ((not automatic and not completion_view) or turn.get("session_id") != actor.get("session_id")
             or turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True):
         return None
     goal, agent = actor["goal_id"], actor["agent_id"]
@@ -126,7 +133,10 @@ def _original_journal(
     if not key:
         return None
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
-    if not journal or journal.get("status") != status or journal.get("result_kind") != kind:
+    if not journal or journal.get("status") != status:
+        return None
+    if not ((automatic and journal.get("result_kind") == kind)
+            or (completion_view and journal.get("result_kind") == "validated_completion")):
         return None
     plan = journal["plan"]
     if not isinstance(plan, Mapping) or not isinstance(journal.get("host"), Mapping):
@@ -202,9 +212,10 @@ def stopped_wait_reason(
 
 def _matching_journal(
     controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any] | None,
-    *, kind: str = "validated_progress",
+    *, kind: str = "validated_progress", include_completion: bool = False,
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
-    matched = _original_journal(controller, turn, failure, kind=kind, status="committed")
+    matched = _original_journal(controller, turn, failure, kind=kind, status="committed",
+                                include_completion=include_completion)
     if not matched:
         return None
     registry, root, identity, journal = matched
@@ -251,14 +262,14 @@ def _committed_no_spend_accounted(
 
 def _committed_progress(
     controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object] | None,
-    *, held: Mapping[str, object] | None = None,
+    *, held: Mapping[str, object] | None = None, include_completion: bool = False,
 ) -> ProgressReadback | None:
     """An independent repair needs both original effects in addition to the journal."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
     from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
     from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
 
-    matched = _matching_journal(controller, turn, failure)
+    matched = _matching_journal(controller, turn, failure, include_completion=include_completion)
     if not matched:
         return None
     registry, root, identity, journal = matched
@@ -278,9 +289,15 @@ def _committed_progress(
     # A pending Vision checkpoint still belongs to Quota. It needs no live
     # executor after a committed receipt and both original effects are proven.
     accounted = _accounted if held is not None else _settled
-    if accounted(evidence, identity) or (failure is not None and _committed_no_spend_accounted(evidence, identity, journal)):
-        return ProgressReadback(result, _original_summary(journal, journal["turn_key"]))
-    return None
+    if receipt.todo_completion is not None:
+        # A later review or a blocked no-spend closeout cannot prove completion.
+        if evidence.completion_event is None or not _settled(evidence, identity):
+            return None
+    elif not accounted(evidence, identity) and not (
+        failure is not None and _committed_no_spend_accounted(evidence, identity, journal)
+    ):
+        return None
+    return ProgressReadback(result, _original_summary(journal, journal["turn_key"], kind=journal["result_kind"]))
 
 
 def _lost_reply(
@@ -359,6 +376,7 @@ def recovered_progress(
 
 def recovered_progress_readback(
     store: ChatSessionStore, turn: Mapping[str, object], *, controller: ChatRuntimeController | None = None,
+    include_completion: bool = False,
 ) -> ProgressReadback | None:
     """Keep the original execution and any independently recovered answer separate."""
     failure = _failure(turn, read_committed=controller is not None)
@@ -407,7 +425,7 @@ def recovered_progress_readback(
         return None
     if controller is not None:
         try:
-            return _committed_progress(controller, turn, failure)
+            return _committed_progress(controller, turn, failure, include_completion=include_completion)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError):
             # Unavailable proof cannot substitute an ordinary Chat failure.
             return None

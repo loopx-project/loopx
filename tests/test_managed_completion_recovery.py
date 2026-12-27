@@ -4,11 +4,15 @@ import json
 import shlex
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
+from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_progress
 from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-from test_managed_progress_recovery import _repair_failed_turn
+from loopx.capabilities.native_chat.turn_feedback import project_native_turn_feedback
+from loopx.cli_commands import turn_settlement_probes as probes
+from test_managed_progress_recovery import _check_recovered_view, _repair_failed_turn
 from test_managed_replan_refresh import _due_review
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli
@@ -17,7 +21,8 @@ steward = steward_fixture
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_periodic_completion_recovers_only_missing_effects(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("automatic", [False, True])
+def test_periodic_completion_recovers_only_missing_effects(steward, tmp_path, monkeypatch, provider, automatic):
     service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     agent, goal = owner["agent_id"], owner["goal_id"]
@@ -58,7 +63,12 @@ def test_periodic_completion_recovers_only_missing_effects(steward, tmp_path, mo
         return {**reply, "message": json.dumps(result)}
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
-    pending, created = service.submit(sid, agent_id=agent, operation_id="selected", todo_id=task)
+    operation = "selected"
+    if automatic:
+        actor = service._request(sid, agent, "preview")["actor"]
+        row = next(t for t in continuation.native_agent_todos(runtime, actor) if t["todo_id"] == task)
+        operation = continuation.advancement_turn_id(row)
+    pending, created = service.submit(sid, agent_id=agent, operation_id=operation, todo_id=task, _automatic=automatic)
     assert created
     turn = finish(runtime, pending)
     failed = turn["response"]["native_loopx"]
@@ -85,6 +95,12 @@ def test_periodic_completion_recovers_only_missing_effects(steward, tmp_path, mo
     assert resume(1)["error_code"] == failed["error_code"]
     assert effects() == [("todo_complete", effect)]
 
+    def visible(original):
+        messages = store.messages(sid)
+        rows = project_native_turn_feedback(messages, sid, lambda *_: original, store=store, controller=runtime)
+        return next(row for row in rows if row.get("message_id") == f"managed.{turn['turn_id']}.completed")
+
+    assert not visible(turn).get("progress_recovered")
     successor = add_check("Verify the next independent readiness signal.")
     recovered = resume(0)
     assert recovered["status"] == "committed" and recovered["result_kind"] == "validated_completion"
@@ -95,4 +111,20 @@ def test_periodic_completion_recovers_only_missing_effects(steward, tmp_path, mo
     assert replay["replayed"] and not any(replay["effects"].values())
     assert effects() == [("todo_complete", effect), ("refresh_state", effect), ("quota_spend", effect)]
     assert cli(runtime, "todo", "list", *scope, "--todo-id", successor)["todo"]["status"] == "open"
+    assert capture.read_bytes() == saved
+
+    # A completed task is visible in history but must never reopen progress scheduling.
+    assert not managed_progress.recovered_progress(store, turn, controller=runtime)
+    request = turn["loopx_request"]
+    for change in ({"todo_id": successor}, {"todo_id": None}, {"turn_instance_id": "unrelated"},
+                   {"actor": {**request["actor"], "goal_instance_id": "unrelated"}}):
+        assert not visible({**turn, "loopx_request": {**request, **change}}).get("progress_recovered")
+    assert visible(turn)["progress_recovery_phase"] == "durable_writeback"
+    read = probes.read_original_settlement
+    for missing in ("completion_event", "writeback_run", "spend_run"):
+        with monkeypatch.context() as patch:
+            patch.setattr(probes, "read_original_settlement",
+                          lambda field=missing, **kw: replace(read(**kw), **{field: None}))
+            assert not visible(turn).get("progress_recovered")
+    _check_recovered_view(store, runtime, turn, independent=True, answer="The synthetic readiness source is ready.")
     assert capture.read_bytes() == saved
