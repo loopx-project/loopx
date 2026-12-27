@@ -647,6 +647,28 @@ def test_slow_failed_request_probe_does_not_hold_the_source_route(steward, monke
         assert capture.read_bytes() == before, "Unknown or changed state cannot create or resume model work"
 
 
+def test_history_batches_only_visible_collaboration_carriers(flow, monkeypatch):  # noqa: F811
+    from loopx.capabilities.manager_context.presentation import project_collaboration
+
+    root, registry, store, create = flow
+    session, _, _ = create(brief=_history_page_brief())
+    sid = session["session_id"]
+    calls = []
+
+    def batch(session_id, turn_ids):
+        calls.append((session_id, list(turn_ids)))
+        return {tid: {"response": {}} for tid in turn_ids}
+
+    monkeypatch.setattr(store, "collaboration_turns", batch)
+    history = [
+        {"turn_id": tid, "message_id": str(index), "role": "agent"}
+        for index, tid in enumerate(("hidden", "first", "second", "first"))
+    ]
+    project_collaboration(store, root, sid, history[1:], registry=registry, context_messages=history)
+    # The earlier answer for first is superseded. Read both visible carriers in one batch.
+    assert calls == [(sid, ["second", "first"])]
+
+
 def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch):  # noqa: F811
     from loopx.capabilities.manager_context.roundtrip import project_chat_session_snapshot
 
@@ -656,11 +678,15 @@ def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch
     for i in range(200 - len(store.messages(sid))):
         store.append_message(sid, role="user", text=f"Independent history row {i}")
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=tid)
-    load_turn, reads = store.load_turn, []
+    load_turn, collab_turns, reads = store.load_turn, store.collaboration_turns, []
     def observed(*args):
         reads.append(args)
         return load_turn(*args)
+    def observed_batch(session_id, turn_ids):
+        reads.extend((session_id, turn_id) for turn_id in turn_ids)
+        return collab_turns(session_id, turn_ids)
     monkeypatch.setattr(store, "load_turn", observed)
+    monkeypatch.setattr(store, "collaboration_turns", observed_batch)
     first = project_chat_session_snapshot(root, store, sid, registry=registry, message_limit=200)
     assert reads == [], "A page without the original carrier must not project off-page Turns"
     assert not any(row.get("collaboration") for row in first["messages"])
