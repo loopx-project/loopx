@@ -602,3 +602,51 @@ def test_compaction_acknowledges_pages_across_sessions_before_advancing(tmp_path
     monkeypatch.setattr(event_cache, "chat_store_transact", lambda *a, **kw: pages[0])
     with pytest.raises(ValueError, match="did not advance"):
         store.compact_completed_events()
+
+
+def test_quiet_stream_observes_replacement_without_loading_each_tick(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from loopx.chat import server as server_module
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+
+    path, _ = _write_completed_turn(tmp_path, with_events=False)
+    done = path.read_bytes()
+    path.write_text(json.dumps(dict(json.loads(done), status="running")))
+    store = ChatSessionStore(tmp_path, startup_maintenance=False, compact_on_init=False)
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    monkeypatch.setattr(runtime, "recover_exited_turn", lambda *_: None)
+    original, loads, ticks = store.load_turn, [], []
+
+    def load(*args):
+        turn = original(*args)
+        loads.append(turn["status"])
+        return turn
+
+    def events(*args, **kwargs):
+        ticks.append(kwargs["terminal_kind"])
+        if len(ticks) == 5:
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(done)
+            replacement.replace(path)
+        return []
+
+    clock = SimpleNamespace(monotonic=lambda: len(ticks) * 0.05, sleep=lambda _: None)
+    monkeypatch.setattr(server_module, "time", clock)
+    monkeypatch.setattr(store, "load_turn", load)
+    monkeypatch.setattr(store, "events_after", events)
+    with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
+        server.chat_store, server.runtime_controller, server.verbose = store, runtime, False
+        server.runtime_root, server.registry_path = tmp_path, None
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/api/chat/sessions/session/turns/turn/events"
+            with urlopen(url, timeout=5) as response:
+                assert response.read() == b""
+            assert loads == ["running", "completed"]
+            assert ticks == [None] * 5 + ["turn.completed"] * 2
+        finally:
+            server.shutdown()
+            serving.join(timeout=5)
+            runtime.close()

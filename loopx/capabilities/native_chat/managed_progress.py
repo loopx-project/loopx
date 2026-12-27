@@ -144,7 +144,10 @@ def _original_journal(
     return registry, root, identity, journal
 
 
-def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore, *, status: str = "completed") -> bool:
+def same_managed_session(
+    turn: Mapping[str, object], store: ChatSessionStore, *, status: str = "completed",
+    session: Mapping[str, object] | None = None,
+) -> bool:
     session_id = turn.get("session_id")
     request = turn.get("loopx_request")
     actor = request.get("actor") if isinstance(request, Mapping) else None
@@ -152,7 +155,8 @@ def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore, *,
             or not isinstance(session_id, str) or actor.get("session_id") != session_id):
         return False
     try:
-        session = store.load_session(session_id)
+        if session is None:
+            session = store.load_session(session_id)
         if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
             ("session_id", "session_id"), ("goal_id", "goal_id"),
             ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
@@ -165,13 +169,14 @@ def same_managed_session(turn: Mapping[str, object], store: ChatSessionStore, *,
 
 def stopped_wait_reason(
     controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, object], result: Mapping[str, object],
+    *, session: Mapping[str, object] | None = None,
 ) -> str | None:
     """Read the original unspent wait for both presentation and thread recovery."""
     from ...control_plane.turn_driver.host_candidate import stopped_result_reason
 
     if (result.get("schema_version") != "loopx_turn_execution_v0" or result.get("ok") is not True
             or result.get("result_kind") != "wait" or result.get("status") != "stopped"
-            or not same_managed_session(turn, store)):
+            or not same_managed_session(turn, store, session=session)):
         return None
     receipt, effects = result.get("receipt"), result.get("effects")
     if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
