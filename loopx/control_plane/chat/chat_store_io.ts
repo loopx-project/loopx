@@ -30,8 +30,10 @@ import {
   EffectRuntimeRequestError,
 } from "../effect_runtime_errors.ts";
 import {
+  acquireFileMutationLock,
   claimFileMutationLock,
   mutationLockOwner,
+  releaseFileMutationLock,
   releaseFileMutationLockClaim,
   withFileMutationLock,
   type FileMutationLockClaim,
@@ -966,6 +968,40 @@ export function parseHeldLocks(raw: unknown): HeldLockHandoff[] {
     }
     return { target: resolve(target), pid, token };
   });
+}
+
+// Upgrades exclude new admissions. Concurrent queue writers may share the
+// pending acquisition, but never a Session lock, payload or result. Close the
+// group before lock acquisition so late callers get their own wait budget.
+const pendingAdmissions = new Map<string, {
+  grant: ReturnType<typeof acquireFileMutationLock>;
+  writers: number;
+}>();
+
+export async function withQueueAdmission<T>(
+  paths: ChatStorePaths,
+  sessionId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const target = paths.runtimeActivationPath;
+  const session = sessionPath(paths, sessionId);
+  let batch = pendingAdmissions.get(target);
+  if (!batch) {
+    const grant = assertContainedNonSymlink(paths, target)
+      .finally(() => pendingAdmissions.delete(target))
+      .then(() => acquireFileMutationLock(target));
+    batch = { grant, writers: 0 };
+    pendingAdmissions.set(target, batch);
+  }
+  batch.writers++;
+  const lock = await batch.grant;
+  try {
+    return await withChatLocks(paths, [session], operation);
+  } finally {
+    if (--batch.writers === 0) {
+      await releaseFileMutationLock(target, lock.token, null, true);
+    }
+  }
 }
 
 function lockRank(path: string): number {
