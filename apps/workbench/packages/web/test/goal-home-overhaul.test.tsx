@@ -5,6 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import {
   A2UI_CATALOG_ID, A2UI_VERSION, bind, type A2UISurfaceSpec, type GoalSurfaceDataModel,
 } from '../src/a2ui/goal-surface';
+import { AcceptanceTreeAdaptiveCard } from '../src/components/GoalAcceptance';
 import { GoalOutcomesTree } from '../src/components/GoalOutcomesTree';
 import { GoalSurfaceCanvas } from '../src/components/GoalSurfaceCatalog';
 import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
@@ -13,6 +14,7 @@ import {
   outcomesForTodo, parseContract, parseObservation, prioritizeOutcomes,
   requirementVerificationLayer, summarizeGateCandidateScope, summarizeOutcomeRequirements,
 } from '../src/loopx/acceptance';
+import { deliveryChecks } from '../../daemon/src/adapters/loopx/goal-progress';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
 import { goalHome } from '../src/loopx/goal-home';
 import { executionNext, isStaleExecutionFailure } from '../src/loopx/goal-summary';
@@ -84,6 +86,26 @@ test('Stale two-week-old execution failure does not hijack Goal Home over valid 
   assert.equal(staleHome.directions[0].title, 'Run populated desktop and narrow viewport checks');
   assert.ok(staleHome.directions.slice(1).some(d => d.title.includes('Two-week-old failed probe')));
 
+  // A recent aggregate timestamp does not date an individual failure.
+  for (const updatedAt of ['', 'not-a-date']) {
+    const item = { ...staleData.executionTasks!.items[0], updatedAt, settledAt: null };
+    const tasks = { ...staleData.executionTasks!, focus: item, items: [item] };
+    const data = { ...staleData, executionTasks: tasks };
+    const home = goalHome(detail, { ...baseGoal, acceptance }, null, data, NOW);
+    assert.equal(home.directions[0].title, 'Run populated desktop and narrow viewport checks');
+    assert.equal(isStaleExecutionFailure(item, tasks, NOW), false);
+    assert.ok(home.directions.slice(1).some(d => d.title.includes(item.title)));
+    assert.notEqual(executionNext(tasks, NOW)?.title, t('loopx.delivery.fix', item.title));
+    const recent = { ...item, id: 'recent', settledAt: ONE_HOUR_AGO };
+    assert.equal(executionNext({ ...tasks, items: [item, recent] }, NOW)?.item.id, recent.id);
+    const running = { ...item, id: 'active', status: 'running' as const };
+    assert.equal(executionNext({ ...tasks, items: [running] }, NOW)?.item.id, running.id);
+    const withDecision = makeDetail({
+      user_todos: { items: [{ todo_id: 'decision', text: 'Choose scope', status: 'open' }] },
+    });
+    assert.equal(goalHome(withDecision, { ...baseGoal, acceptance }, null, data, NOW).directions[0].task?.role, 'user');
+  }
+
   // A fresh failure (<24h) must still surface ahead of general gaps.
   const freshData: GoalSurfaceDataModel = {
     ...staleData,
@@ -96,6 +118,25 @@ test('Stale two-week-old execution failure does not hijack Goal Home over valid 
   assert.equal(isStaleExecutionFailure(freshData.executionTasks!.items[0], freshData.executionTasks, NOW), false);
   const freshHome = goalHome(detail, { ...baseGoal, acceptance }, null, freshData, NOW);
   assert.ok(freshHome.directions[0].title.includes('Fresh CI break'));
+});
+
+test('a grouped Core blocker is not a failed run, and cannot replace an acceptance gap', () => {
+  const acceptance = parseObservation({
+    schema_version: 'goal_acceptance_observation_projection_v0', goal_id: baseGoal.goalId,
+    coverage: 'partial', acceptance_gaps: [{ reason: 'Missing evidence', resolution_hint: 'Review coverage' }],
+  });
+  for (const status of ['blocked', 'failed']) {
+    const todo = { todo_id: 't1', role: 'agent', status, text: 'Export preview' };
+    const detail = makeDetail({ agent_todos: { items: [todo] } });
+    const data = { goal: { id: baseGoal.goalId, title: baseGoal.title }, deliveryChecks: deliveryChecks([todo], []) };
+    assert.equal(data.deliveryChecks[0].group, 'failed');
+    const home = goalHome(detail, { ...baseGoal, acceptance }, null, data, NOW);
+    assert.equal(home.directions[0].title, 'Review coverage');
+    const fix = t('loopx.delivery.fix', todo.text);
+    assert.equal(home.directions.some(row => row.title === fix), status === 'failed');
+    const incomplete = goalHome(makeDetail(), baseGoal, null, data, NOW);
+    assert.ok(!incomplete.directions.some(row => row.title === fix));
+  }
 });
 
 test('Goal Home preserves priority for active user actions, handles no-user-action cleanly, and honors unavailable coverage', () => {
@@ -258,6 +299,76 @@ test('AcceptanceTree preserves gate candidate refs and basis mismatch, separatin
     assert.ok(renderer!.root.findByProps({ 'data-testid': 'goal-outcomes-tree' }));
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('Goal Home qualifies incomplete evidence only for the currently displayed goal', () => {
+  const data = { goal: { id: baseGoal.goalId, title: baseGoal.title } };
+  const attention = (extra: object) => {
+    const acceptance = parseObservation({ schema_version: 'goal_acceptance_observation_projection_v0',
+      goal_id: baseGoal.goalId, coverage: 'partial', ...extra });
+    const reader = { goal: { ...baseGoal, acceptance }, tree: null, onOpen: () => {}, agents: [],
+      onSelectConversation: () => {}, onNewConversation: () => {} };
+    const view = create(<GoalSurfaceOverview reader={reader} detail={makeDetail()} data={data}>{null}</GoalSurfaceOverview>);
+    try {
+      return view.root.findByProps({ className: 'gs-hero' }).findAllByProps({ role: 'status' }).map(node => node.children.join('')).join('');
+    } finally { view.unmount(); }
+  };
+  assert.ok(attention({ truncated: true }).includes(t('loopx.home.partialAcceptance')));
+  assert.ok(attention({ missing_sources: ['checks'] }).includes(t('loopx.home.partialAcceptance')));
+  assert.ok(attention({ coverage: 'unavailable', truncated: true }).includes(t('loopx.accept.unavailable')));
+  assert.ok(!attention({}).includes(t('loopx.home.partialAcceptance')));
+  assert.ok(!attention({ goal_id: 'different', truncated: true }).includes(t('loopx.home.partialAcceptance')));
+});
+
+test('technical pass counts identify a single candidate only when all passes agree', () => {
+  const first = 'abcd1234abcd1111';
+  const second = 'abcd1234abcd2222';
+  const gate = (id: string, ref: string | null, verdict = 'passed') => ({
+    id, title: id, tier: 'default_on', verdict, verified_candidate_ref: ref,
+    verified_basis_digest: 'basis', observed_basis_digest: 'basis', verified_at: ONE_HOUR_AGO,
+  });
+  for (const [gates, label] of [
+    [[gate('one', first), gate('two', second)], t('loopx.progress.dim.multiCandidate')],
+    [[gate('one', first), gate('two', 'git:' + first)], t('loopx.progress.dim.candidateScope', first.slice(0, 12))],
+    [[gate('one', second), gate('two', first)], t('loopx.progress.dim.multiCandidate')],
+    [[gate('one', first), gate('two', null)], t('loopx.progress.dim.unknownCandidate')],
+    [[gate('one', null), gate('two', null)], t('loopx.progress.dim.unknownCandidate')],
+    [[gate('one', second, 'failed'), gate('two', first)], t('loopx.progress.dim.candidateScope', first.slice(0, 12))],
+  ] as const) {
+    const contract = parseContract({
+      acceptance_tree: { schema_version: 'loopx_goal_acceptance_tree_v0', revision: 1,
+        objective: baseGoal.objective, gates, metrics: [] },
+      outcome_requirements: { outcomes: [{ id: 'open', objective: 'Work in progress',
+        requirements: [{ id: 'req', description: 'Open', status: 'unverified' }] }] },
+    });
+    assert.ok(contract?.acceptanceTree);
+    const tree = contract.acceptanceTree;
+    const acceptance = { goalId: baseGoal.goalId, coverage: 'partial' as const, missingSources: [],
+      truncated: false, gaps: [], guards: [], nextAction: null, historicalCount: 0, contract };
+    const reader = { goal: { ...baseGoal, acceptance }, tree, onOpen: () => {}, agents: [],
+      onSelectConversation: () => {}, onNewConversation: () => {} };
+    const data = { goal: { id: baseGoal.goalId, title: baseGoal.title }, acceptanceTree: tree };
+    const view = create(<>
+      <GoalSurfaceOverview reader={reader} detail={makeDetail()} data={data}>{null}</GoalSurfaceOverview>
+      <GoalSurfaceOverview reader={{ ...reader, goal: baseGoal }} detail={makeDetail()} data={data}>{null}</GoalSurfaceOverview>
+      <AcceptanceTreeAdaptiveCard tree={tree} />
+    </>);
+    try {
+      const card = view.root.findByProps({ 'data-dimension': 'technical' });
+      assert.equal(card.findByType('strong').children.join(''), gates[0].verdict === 'failed' ? '1/2' : '2/2');
+      assert.equal(card.findByProps({ className: 'gs-dim-meta' }).children.join('').split(' · ')[0], label);
+      assert.equal(view.root.findByProps({ className: 'gs-dim-candidate' }).children.join(''), label);
+      const acceptanceCard = view.root.findAllByType(AcceptanceTreeAdaptiveCard).find(card => !card.props.compact)!;
+      assert.equal(acceptanceCard.findByProps({ 'data-testid': 'acceptance-tree-candidate-scope' }).children.join(''), label);
+      for (const row of gates) {
+        if (row.verdict !== 'passed') continue;
+        const codes = acceptanceCard.findByProps({ 'data-gate-id': row.id }).findAllByType('code');
+        const details = codes.flatMap(code => code.children.filter(child => typeof child === 'string')).join('');
+        assert.ok(details.includes(row.verified_candidate_ref ?? t('loopx.progress.dim.unknownCandidate')));
+        assert.equal(acceptanceCard.findByProps({ 'data-gate-id': row.id }).findByType('time').props.dateTime, ONE_HOUR_AGO);
+      }
+    } finally { view.unmount(); }
   }
 });
 

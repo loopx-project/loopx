@@ -1101,6 +1101,16 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
   padding: 10px 12px; border: 1px solid var(--gs-line); border-radius: var(--radius-sm);
   background: var(--gs-panel);
 }
+@container gs (max-width: 639px) {
+  .gs-overview .gs-hero:has(.gs-dimensions) { padding: 16px; }
+  .gs-overview .gs-hero:has(.gs-dimensions) > p { max-width: 100%; }
+  .gs-dimensions { gap: 4px; }
+  .gs-dimension {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline;
+    gap: 2px 8px; padding: 6px 10px;
+  }
+  .gs-dim-meta { grid-column: 1 / -1; }
+}
 .gs-dimension[data-mismatch] { border-color: color-mix(in srgb, var(--warn) 45%, var(--gs-line)); }
 .gs-dim-label { font-size: 11.5px; font-weight: 600; color: var(--gs-ink-2); text-transform: uppercase; letter-spacing: .03em; }
 .gs-dim-value { font-size: 16px; font-weight: 650; color: var(--gs-ink); font-variant-numeric: tabular-nums; }

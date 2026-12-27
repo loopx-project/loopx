@@ -2,7 +2,7 @@ import { useContext, useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import type { GoalSurfaceDataModel } from '../a2ui/goal-surface';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
-import { goalDisplayTitle, isRedundantGoalSummary } from '../loopx/goal-summary';
+import { goalDisplayTitle, passedCandidateLabel, isRedundantGoalSummary } from '../loopx/goal-summary';
 import { DiscussItem, GoalItemActions } from './GoalItemActions';
 import { GoalDeliveryGraph } from './GoalDeliveryGraph';
 import { GoalOutcomesTree } from './GoalOutcomesTree';
@@ -465,6 +465,12 @@ function GateRow({
           <summary>{t('loopx.accept.tree.technicalDetails')}</summary>
           <div className="acceptance-tree-tech-body">
             <code>{gate.id} · {gate.tier} · {gate.addedBy}</code>
+            {gate.verdict === 'passed' && <code>
+              {gate.verifiedCandidateRef
+                ? t('loopx.progress.dim.candidateScope', gate.verifiedCandidateRef)
+                : t('loopx.progress.dim.unknownCandidate')}
+              {gate.verifiedAt && <time dateTime={gate.verifiedAt}> · {gate.verifiedAt}</time>}
+            </code>}
             {gate.externalPackId && <code>{gate.externalPackId}</code>}
             {gate.sealedHoldout && <span>{t('loopx.accept.tree.sealedHoldout')}</span>}
             {gate.addedBy === 'agent_tightening' && <span>{t('loopx.accept.tree.tightenedTag')}</span>}
@@ -564,13 +570,13 @@ export function AcceptanceTreeAdaptiveCard({
         <span className={`goal-accept-chip is-${gateSummaryStatus}`}>
           {total > 0 ? t('loopx.accept.tree.gatesSummary', passed, total) : t('loopx.accept.tree.metricChecks')}
         </span>
-        {gateScope.candidateRefs.length > 0 && (
+        {gateScope.passedCount > 0 && (
           <span
             className={`goal-accept-chip${gateScope.hasBasisMismatch ? ' is-stale' : ''}`}
             data-testid="acceptance-tree-candidate-scope"
             title={t('loopx.progress.dim.historicalOnly')}
           >
-            {t('loopx.progress.dim.candidateScope', gateScope.candidateRefs[0].slice(0, 12))}
+            {passedCandidateLabel(gateScope)}
             {gateScope.hasBasisMismatch ? ` · ${t('loopx.progress.dim.basisMismatch')}` : ''}
           </span>
         )}

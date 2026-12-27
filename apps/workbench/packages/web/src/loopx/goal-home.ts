@@ -6,7 +6,7 @@ import { t } from '../i18n';
 import { prioritizeOutcomes, summarizeGateCandidateScope, type AcceptanceTreeView, type Gap } from './acceptance';
 import type { LoopxGoalDetail, LoopxTodoItem } from './goal-detail';
 import type { GoalSection } from './goal-navigation';
-import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, repeatsCompletion } from './goal-summary';
+import { executionNext, isPlaceholderGoalText, isRedundantGoalSummary, passedCandidateLabel, repeatsCompletion } from './goal-summary';
 import type { LoopxGoal } from './status';
 import { isTaskDone, type TodoDetail } from './tasks';
 
@@ -251,21 +251,14 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
     : prioritizeOutcomes(acceptance?.contract?.outcomes ?? [], acceptance?.contract?.checks ?? null);
   const topUnmetOutcome = prioritizedOutcomes.find(outcome =>
     outcome.id !== 'goal-creation' && outcome.requirements.some(req => req.status !== 'accepted'));
-  if (delivery && !delivery.stale) {
+  if (delivery && !delivery.secondary) {
     const { item } = delivery;
     add('dispatch:' + item.id, delivery.title, item.errorMessage || item.resultSummary || progress || item.agent,
       'draft', taskLabel, item.title);
   }
-  if (!delivery || delivery.stale) {
-    const checkRow = data?.deliveryChecks?.find(row => row.source === 'core' && row.group !== 'other' && row.group !== 'completed' && row.group !== 'deferred');
-    if (checkRow) {
-      const action = checkRow.group === 'failed' ? 'fix' : checkRow.group === 'awaitingReview' ? 'verify' : 'follow';
-      add('todo:' + checkRow.id, t(`loopx.delivery.${action}`, checkRow.title), taskLabel, 'tasks', taskLabel, checkRow.title);
-    }
-  }
   if (gap?.reason) add('gap', gap.resolutionHint || t('loopx.home.gap'), gap.reason, 'acceptance', check, gap.reason, { table }, { acceptance: { gap } });
   if (gateScope?.hasBasisMismatch) {
-    const refText = gateScope.candidateRefs[0] ?? t('loopx.accept.unknown');
+    const refText = passedCandidateLabel(gateScope);
     add('candidate-mismatch', t('loopx.home.candidateMismatchTitle'), t('loopx.home.candidateMismatchReason', refText),
       'acceptance', check, refText);
   }
@@ -277,14 +270,28 @@ export function goalHome(detail: LoopxGoalDetail | null, goal: LoopxGoal | undef
         unmetReq.description || t('loopx.home.gap'), 'acceptance', check, unmetReq.description);
     }
   }
+  if (!delivery || delivery.secondary) {
+    const checkRow = data?.deliveryChecks?.find(row => {
+      if (row.source !== 'core') return false;
+      if (row.group !== 'failed') return row.group === 'running' || row.group === 'awaitingReview';
+      // Delivery groups combine blocked and failed. Only a matching Todo can establish failure.
+      const group = row.role === 'user' ? detail.userTodos : row.role === 'agent' ? detail.agentTodos : null;
+      return group?.items.some(todo => todo.id === row.id && todo.status === 'failed');
+    });
+    if (checkRow) {
+      const action = checkRow.group === 'failed' ? 'fix' : checkRow.group === 'awaitingReview' ? 'verify' : 'follow';
+      add('todo:' + checkRow.id, t(`loopx.delivery.${action}`, checkRow.title), taskLabel, 'tasks', taskLabel, checkRow.title);
+    }
+  }
   if (next && !isRedundantGoalSummary(agent?.text, next)) add('core', next, t('loopx.home.coreReason'), 'draft', t('loopx.home.core'), next);
   if (agent && !(initial(agent) && (tasks || progress || detail.agentTodos.done))) addTask('agent', agent, 'agent');
   if (unverified) add(`verify:${unverified.id}`, t('loopx.home.verify'), repeated && objective?.includes(completion) ? t('loopx.home.finishReason') : unverified.title,
     'acceptance', check, unverified.title, { table }, { acceptance: { gateId: unverified.id } });
-  if (delivery?.stale) {
+  if (delivery?.secondary) {
     const { item } = delivery;
-    add('dispatch-stale:' + item.id, t('loopx.home.staleFailureTitle', item.title),
-      t('loopx.home.staleFailureReason', item.errorMessage || item.resultSummary || item.agent),
+    add('dispatch-secondary:' + item.id, delivery.title,
+      t(delivery.stale ? 'loopx.home.staleFailureReason' : 'loopx.home.undatedFailureReason',
+        item.errorMessage || item.resultSummary || item.agent),
       'draft', taskLabel, item.title);
   }
 

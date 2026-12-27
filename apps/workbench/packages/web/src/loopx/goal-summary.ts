@@ -1,8 +1,15 @@
 import { compactGoalText, GOAL_SUMMARY_PREFIX } from '../../../daemon/src/adapters/loopx/goal-title';
 import type { GoalSurfaceProgress } from '../../../daemon/src/adapters/loopx/goal-progress';
+import type { GateCandidateScopeSummary } from './acceptance';
 import { t } from '../i18n';
 import { statusWord, type GoalState } from './launch';
 import { countHostTurnStates, type LoopxAttention, type LoopxGoal } from './status';
+
+export function passedCandidateLabel(scope: GateCandidateScopeSummary): string {
+  if (scope.missingCandidateCount || !scope.candidateRefs.length) return t('loopx.progress.dim.unknownCandidate');
+  if (scope.candidateRefs.length > 1) return t('loopx.progress.dim.multiCandidate');
+  return t('loopx.progress.dim.candidateScope', scope.candidateRefs[0].slice(0, 12));
+}
 
 export type GoalStatusTone = 'running' | 'pending' | 'attention' | 'paused' | 'deleted' | 'issue' | 'neutral';
 
@@ -115,6 +122,10 @@ function taskTimestamp(value: string | null | undefined): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function executionTime(item: { updatedAt?: string | null; settledAt?: string | null }) {
+  return taskTimestamp(item.updatedAt) ?? taskTimestamp(item.settledAt);
+}
+
 /**
  * A failed execution record is stale when it is older than 72h (relative to `now` or the latest
  * task activity), or older than 24h while strictly newer active/completed execution work exists.
@@ -126,32 +137,37 @@ export function isStaleExecutionFailure(
   now = Date.now(),
 ): boolean {
   if (item.status !== 'failed') return false;
-  const itemAt = taskTimestamp(item.updatedAt) ?? taskTimestamp(item.settledAt);
+  const itemAt = executionTime(item);
   if (itemAt === null) return false;
   const referenceNow = Math.max(now, taskTimestamp(tasks?.updatedAt) ?? 0);
   if (referenceNow - itemAt >= STALE_EXECUTION_FAILURE_MS) return true;
   const hasNewerNonFailed = (tasks?.items ?? []).some(row => {
     if (row.status === 'failed') return false;
     if (row.status !== 'running' && !row.awaitingReview && row.status !== 'completed') return false;
-    const rowAt = taskTimestamp(row.updatedAt) ?? taskTimestamp(row.settledAt);
+    const rowAt = executionTime(row);
     return rowAt !== null && rowAt > itemAt;
   });
   return hasNewerNonFailed && (referenceNow - itemAt >= SUPERSEDED_FAILURE_AGE_MS);
 }
 
 export function executionNext(tasks: GoalSurfaceProgress['executionTasks'], now = Date.now()) {
-  const focus = tasks?.focus;
-  const focusStale = focus ? isStaleExecutionFailure(focus, tasks, now) : false;
-  const freshFailed = tasks?.items.find(row => row.status === 'failed' && !isStaleExecutionFailure(row, tasks, now));
-  const awaiting = tasks?.items.find(row => row.awaitingReview);
-  const running = tasks?.items.find(row => row.status === 'running');
-  const staleFailed = (focus && focusStale ? focus : null)
-    ?? tasks?.items.find(row => row.status === 'failed');
-  const item = (focus && !focusStale ? focus : null) ?? freshFailed ?? awaiting ?? running ?? staleFailed;
+  if (!tasks) return null;
+  const { focus, items } = tasks;
+  // A refreshed list does not make an undated failure current.
+  const current = (row: typeof items[number]) => row.status !== 'failed'
+    || (executionTime(row) !== null && !isStaleExecutionFailure(row, tasks, now));
+  const item = (focus && current(focus) ? focus : null)
+    ?? items.find(row => row.status === 'failed' && current(row))
+    ?? items.find(row => row.awaitingReview && row.status !== 'failed')
+    ?? items.find(row => row.status === 'running')
+    ?? focus ?? items.find(row => row.status === 'failed');
   if (!item) return null;
   const stale = isStaleExecutionFailure(item, tasks, now);
+  const undated = item.status === 'failed' && executionTime(item) === null;
   const action = item.status === 'failed' ? 'fix' : item.awaitingReview ? 'verify' : 'follow';
-  return { item, title: t(`loopx.delivery.${action}`, item.title), stale };
+  const title = undated ? t('loopx.home.undatedFailureTitle', item.title)
+    : stale ? t('loopx.home.staleFailureTitle', item.title) : t(`loopx.delivery.${action}`, item.title);
+  return { item, title, stale, secondary: stale || undated };
 }
 
 export function progressSegments(done: number, total: number, limit: number) {

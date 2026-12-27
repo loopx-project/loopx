@@ -18,6 +18,7 @@ export interface GateNodeView {
 
 export interface GateCandidateScopeSummary {
   passedCount: number;
+  missingCandidateCount: number;
   candidateRefs: string[];
   hasBasisMismatch: boolean;
   hasCandidateMismatch: boolean;
@@ -25,7 +26,7 @@ export interface GateCandidateScopeSummary {
 
 function normalizeCandidateToken(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const trimmed = raw.trim().replace(/^git:/i, '');
+  const trimmed = raw.trim().replace(/^git:/i, '').trim();
   return trimmed || null;
 }
 
@@ -58,12 +59,15 @@ export function summarizeGateCandidateScope(
   const refs: string[] = [];
   const seen = new Set<string>();
   let passedCount = 0;
+  let missingCandidateCount = 0;
   let hasBasisMismatch = false;
   let hasCandidateMismatch = false;
   for (const gate of gates) {
-    if (gate.verdict === 'passed') passedCount += 1;
+    if (gate.verdict !== 'passed') continue;
+    passedCount += 1;
     const ref = normalizeCandidateToken(gate.verifiedCandidateRef);
-    if (ref && !seen.has(ref)) {
+    if (!ref) missingCandidateCount += 1;
+    else if (!seen.has(ref)) {
       seen.add(ref);
       refs.push(ref);
     }
@@ -71,7 +75,7 @@ export function summarizeGateCandidateScope(
     if (mismatch.basisMismatch) hasBasisMismatch = true;
     if (mismatch.candidateMismatch) hasCandidateMismatch = true;
   }
-  return { passedCount, candidateRefs: refs, hasBasisMismatch, hasCandidateMismatch };
+  return { passedCount, missingCandidateCount, candidateRefs: refs, hasBasisMismatch, hasCandidateMismatch };
 }
 
 export const PAIRED_ABBA_VARIANCE_THRESHOLD = 0.01;

@@ -1942,12 +1942,12 @@ test('the default reader pins progress above the synthesized layout, drafts a si
       total: 1, open: 1, done: 0, complete: true },
   });
   const make = (id: string, status: 'failed' | 'running' | 'idle' | 'completed') => ({
-    id, title: id, status, agent: 'dev', model: null, updatedAt: 'now', settledAt: null,
+    id, title: id, status, agent: 'dev', model: null, updatedAt: new Date().toISOString(), settledAt: null,
     errorMessage: status === 'failed' ? 'Export timed out' : null,
     resultSummary: status === 'idle' ? 'Screenshots ready' : null, awaitingReview: status === 'idle',
   });
   const items = [make('Sync', 'running'), make('Preview', 'idle'), make('Export', 'failed'), make('Index', 'completed')];
-  const executionTasks = { items, total: 4, completed: 1, awaitingReview: 1, failed: 1, running: 1, updatedAt: 'now' };
+  const executionTasks = { items, total: 4, completed: 1, awaitingReview: 1, failed: 1, running: 1, updatedAt: new Date().toISOString() };
   const model = { goal: { id: 'g', title: goal.title }, deliveryChecks: [], executionTasks,
     latestProgress: 'Testing export', ...projectSurfaceTrees('g', { acceptanceRead: true }) };
   const envelope = { ...stageEnvelope('g', 'explore', valid()), source: 'synthesized' };
@@ -1974,14 +1974,20 @@ test('the default reader pins progress above the synthesized layout, drafts a si
   await act(async () => discussion.props.onClick());
   assert.equal(drafts.length, 1);
   assert.match(drafts[0], /Preview.*待验收/);
-  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 2), total: 2, completed: 0, failed: 0 } };
+  // Without a usable failure time, keep the error in the tree but recommend the pending review.
+  data = { ...model, executionTasks: { ...executionTasks,
+    items: items.map(row => row.status === 'failed' ? { ...row, updatedAt: '' } : row) } };
   await act(async () => page.update(view(1)));
   assert.match(focus(), /验收.*Preview/);
-  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 1), total: 1, completed: 0, failed: 0, awaitingReview: 0 } };
+  assert.match(says(page.root.findByProps({ 'data-testid': 'goal-delivery' })), /Export timed out/);
+  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 2), total: 2, completed: 0, failed: 0 } };
   await act(async () => page.update(view(2)));
+  assert.match(focus(), /验收.*Preview/);
+  data = { ...model, executionTasks: { ...executionTasks, items: items.slice(0, 1), total: 1, completed: 0, failed: 0, awaitingReview: 0 } };
+  await act(async () => page.update(view(3)));
   assert.match(focus(), /跟进.*Sync/);
   data = { ...data, ...reviewTrees(), goal: model.goal };
-  await act(async () => page.update(view(3)));
+  await act(async () => page.update(view(4)));
   assert.equal(page.root.findByProps({ 'data-testid': 'acceptance-tree-gates' }).findAllByType('li').length, 7);
   assert.equal(page.root.findAllByProps({ 'data-testid': 'unified-verify-tree-explorer' }).length, 1);
   assert.match(focus(), new RegExp(t('loopx.home.owner')));
