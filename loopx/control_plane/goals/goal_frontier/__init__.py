@@ -41,7 +41,6 @@ from ..goal_vision_read_model import (
 )
 from ..goal_vision_state import goal_vision_state_is_closed
 from ..goal_vision_wait import build_goal_vision_wait_state
-from . import outcome_continuity
 from .acceptance import (
     GOAL_ACCEPTANCE_HOLD_TRIGGERS,
     VISION_PROFILE_MISSING_TRIGGER as VISION_PROFILE_MISSING_TRIGGER,
@@ -92,6 +91,7 @@ from .projection import (
     safe_non_negative_int as safe_non_negative_int,
 )
 from .replan_rules import (
+    project_outcome_continuity,
     AUTONOMOUS_REPLAN_OBLIGATION_SCHEMA_VERSION as AUTONOMOUS_REPLAN_OBLIGATION_SCHEMA_VERSION,
     FRONTIER_EXHAUSTED_MONITOR_TRIGGER as FRONTIER_EXHAUSTED_MONITOR_TRIGGER,
     TODO_SUCCESSION_GAP_TRIGGER as TODO_SUCCESSION_GAP_TRIGGER,
@@ -535,7 +535,7 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             # writeback. Reconstruct its source only for exact receipt validation;
             # this query never replaces the ordinary frontier decision.
             selectable_frontier_advancement=0 if vision_settlement_query else selectable_frontier_advancement,
-            outcome_checkpoint_replan_required=outcome_continuity.VISION_OUTCOME_CHECKPOINT_REQUIRED_TRIGGER in gap_kinds,
+            outcome_checkpoint_replan_required="vision_outcome_checkpoint_required" in gap_kinds,
             long_todo_chain_triggered=bool(
                 long_chain_observation is not None and long_chain_ack_decision is not None
                 and not long_chain_ack_decision.acknowledged
@@ -617,31 +617,27 @@ def _collect_source_acceptance_gaps(
     agent_profile: PayloadView | None, latest_agent_vision: Payload | None,
 ) -> list[Payload]:
     latest_missing_checkpoint = latest_missing_vision_checkpoint_from_status_payload(status_payload, goal_id=goal_id, agent_id=agent_id)
-    latest_vision_checkpoint = outcome_continuity.latest_outcome_vision_checkpoint_from_status_payload(status_payload, goal_id=goal_id, agent_id=agent_id)
-    execution_profile = _opt_dict(_as_dict(project_asset).get("execution_profile"))
-    completion_gaps = (
-        [] if _as_dict(execution_profile).get("replan_after_effective_turns") is not None
-        else outcome_continuity.acceptance_gaps_from_todo_completion_checkpoint(
-            latest_agent_vision, latest_vision_checkpoint,
-            agent_todo_summary=agent_todo_summary, agent_id=agent_id,
-            completed_todo_threshold=completed_todo_replan_threshold(execution_profile),
-        )
+    profile = _as_dict(_as_dict(project_asset).get("execution_profile"))
+    continuity = project_outcome_continuity(
+        status_payload=status_payload, goal_id=goal_id, agent_id=agent_id,
+        agent_vision=latest_agent_vision, missing_checkpoint=latest_missing_checkpoint,
+        agent_todo_summary=agent_todo_summary, completed_todo_threshold=(
+            completed_todo_replan_threshold(profile) if profile.get("replan_after_effective_turns") is None else None
+        ),
     )
     gaps = (
         acceptance_gaps_from_agent_profile_requirement(
             agent_profile, agent_id=agent_id, agent_vision=latest_agent_vision, missing_checkpoint=latest_missing_checkpoint,
         )
         + acceptance_gaps_from_agent_vision(latest_agent_vision, goal_status=goal_status)
-        + outcome_continuity.acceptance_gaps_from_vision_checkpoint(latest_missing_checkpoint)
-        + outcome_continuity.acceptance_gaps_from_outcome_checkpoint(latest_agent_vision, latest_vision_checkpoint)
-        + completion_gaps
+        + continuity["missing_gaps"] + continuity["outcome_gaps"] + continuity["completion_gaps"]
         + acceptance_gaps_from_outcomes(agent_todo_summary, agent_id=agent_id)
         + acceptance_gaps_from_held_goal_binding(agent_todo_summary, agent_todo_source_items, agent_id=agent_id)
     )
     if _terminal_no_followup_resolves_vision_checkpoint(
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary, checkpoint=latest_missing_checkpoint,
     ):
-        return [gap for gap in gaps if gap.get("kind") != outcome_continuity.VISION_CHECKPOINT_MISSING_TRIGGER]
+        return [gap for gap in gaps if gap.get("kind") != "vision_checkpoint_missing"]
     return gaps
 
 

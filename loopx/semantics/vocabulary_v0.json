@@ -1198,10 +1198,9 @@
           "surface_only"
         ],
         "owners": {
-          "python": "loopx/control_plane/goals/goal_frontier/outcome_continuity.py::VISION_OUTCOME_CHECKPOINT_MATERIAL_OUTCOMES",
           "typescript": "loopx/control_plane/work_items/delivery_outcome.ts::MATERIAL_DELIVERY_OUTCOMES"
         },
-        "note": "Identical set under two names across runtimes; a rename candidate."
+        "note": "Goal outcome continuity uses the material subset directly from the TypeScript delivery owner."
       },
       {
         "name": "task_lease_lifecycle_decision_operation",
