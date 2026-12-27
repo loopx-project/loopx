@@ -410,3 +410,165 @@ test('a binding change releases the old pending request without reissuing its dr
   assert.equal(ui.root.findByType('textarea').props.disabled, false);
   assert.equal(JSON.parse(sessionStorage.getItem(retryStorageKey)!).message, 'Pending');
 });
+
+test('hung send receipt times out cleanly and retries the exact same operation_id without duplicating', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const posts: Record<string, string>[] = [];
+  let firstSignal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({ ok: true, adapters: [] });
+    const body = JSON.parse(String(init.body));
+    posts.push(body);
+    if (posts.length === 1) {
+      firstSignal = init.signal!;
+      return new Promise<Response>((_, reject) => {
+        init.signal!.addEventListener('abort', () => reject(new DOMException('Timed out', 'AbortError')), { once: true });
+      });
+    }
+    return Response.json({
+      ok: true,
+      session_id: retryTarget.sessionId,
+      created: false,
+      client_turn_id: 'managed.input.' + body.operation_id,
+      turn_id: 'turn-timeout-1',
+      status: 'queued',
+    });
+  });
+  const onTurnStarted = ctx.mock.fn();
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: retryTarget, onHistory() {}, onTurnStarted, receiptTimeoutMs: 25,
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  await act(async () => {
+    ui.root.findByType('textarea').props.onChange({ target: { value: '补上 role 校验' } });
+  });
+  await act(async () => {
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await flushTicks(5);
+  });
+
+  assert.equal(firstSignal?.aborted, true, 'hung fetch is aborted when receiptTimeoutMs elapses');
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.receiptTimeout')));
+  assert.equal(ui.root.findByProps({ 'data-original-composer-submit': 'true' }).props.disabled, false);
+
+  await act(async () => {
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await flushTicks(5);
+  });
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1]!.operation_id, posts[0]!.operation_id, 'retry reuses identical operation_id');
+  assert.equal(posts[1]!.message, '补上 role 校验');
+  assert.equal(onTurnStarted.mock.calls.length, 1);
+  assert.equal(sessionStorage.getItem(retryStorageKey), null);
+});
+
+test('in-flight cancel releases stuck sending state immediately while keeping idempotent retry', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  let hungSignal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({ ok: true, adapters: [] });
+    hungSignal = init.signal!;
+    return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')), { once: true });
+    });
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: retryTarget, onHistory() {}, receiptTimeoutMs: 60_000,
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  await act(async () => {
+    ui.root.findByType('textarea').props.onChange({ target: { value: 'Cancel me cleanly' } });
+  });
+  await act(async () => {
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await flushTicks(4);
+  });
+
+  const cancelBtn = ui.root.findByProps({ 'data-original-composer-cancel-wait': 'true' });
+  await act(async () => {
+    cancelBtn.props.onClick();
+    await flushTicks(4);
+  });
+  assert.equal(hungSignal?.aborted, true);
+  assert.equal(ui.root.findAllByProps({ 'data-original-composer-cancel-wait': 'true' }).length, 0);
+  assert.equal(ui.root.findByProps({ 'data-original-composer-submit': 'true' }).props.disabled, false);
+  assert.equal(JSON.parse(sessionStorage.getItem(retryStorageKey)!).message, 'Cancel me cleanly');
+});
+
+test('steer against an unstarted active turn falls back to Core durable queue immediately', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const steerCalls: Record<string, unknown>[] = [];
+  const queueCalls: Record<string, unknown>[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith('/steer')) {
+      steerCalls.push(JSON.parse(String(init?.body ?? '{}')));
+      return Response.json({
+        ok: false,
+        error: '本轮追加指令未送达。',
+        error_code: 'live_steering_turn_not_started',
+        delivery_state: 'not_delivered',
+      }, { status: 409 });
+    }
+    if (path.endsWith('/native-turn')) {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      queueCalls.push(body);
+      return Response.json({
+        ok: true,
+        session_id: retryTarget.sessionId,
+        created: true,
+        client_turn_id: 'managed.input.' + body.operation_id,
+        turn_id: 'queued-after-unstarted-steer',
+        status: 'queued',
+      }, { status: 202 });
+    }
+    return Response.json({ ok: true, adapters: [] });
+  });
+
+  const activeTurn = { turnId: 'starting-turn-1', status: 'running', eventsPath: '/events', startedAt: null };
+  const onTurnQueued = ctx.mock.fn();
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: retryTarget,
+      activeTurn,
+      steering: { images: true },
+      onHistory() {},
+      onTurnQueued,
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+
+  await act(async () => {
+    ui.root.findByType('textarea').props.onChange({ target: { value: '先把消息存进队列异步执行' } });
+  });
+  // Switch split button to steer mode and submit while the active turn is not started yet.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'split-send-toggle' }).props.onClick();
+  });
+  await act(async () => {
+    ui.root.findByProps({ 'data-split-send-option': 'steer' }).props.onClick();
+  });
+  await act(async () => {
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await flushTicks(8);
+  });
+
+  assert.equal(steerCalls.length, 1);
+  assert.equal(queueCalls.length, 1, 'automatically falls back to durable queue ingress');
+  assert.equal(queueCalls[0]!.message, '先把消息存进队列异步执行');
+  assert.equal(queueCalls[0]!.operation_id, steerCalls[0]!.client_ingress_id);
+  assert.equal(onTurnQueued.mock.calls.length, 1);
+  assert.equal(onTurnQueued.mock.calls[0]!.arguments[0], 'queued-after-unstarted-steer');
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.queuedSent')));
+  assert.equal(sessionStorage.getItem(retryStorageKey), null);
+});

@@ -1565,7 +1565,12 @@ export async function reorderOriginalQueuedTurns(
 }
 
 export class OriginalReceiptUnknown extends Error {}
-export class OriginalSteerRefused extends Error {}
+export class OriginalSteerRefused extends Error {
+  constructor(message: string, readonly errorCode: string | null = null) {
+    super(message);
+    this.name = 'OriginalSteerRefused';
+  }
+}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
 export async function steerOriginalTurn(
@@ -1592,7 +1597,10 @@ export async function steerOriginalTurn(
     const err = object(payload) && typeof payload.error === 'string' && payload.error.trim()
       ? payload.error.trim()
       : 'Could not steer active turn';
-    if (object(payload) && payload.delivery_state === 'not_delivered') throw new OriginalSteerRefused(err);
+    const code = object(payload) && typeof payload.error_code === 'string' && payload.error_code.trim()
+      ? payload.error_code.trim()
+      : null;
+    if (object(payload) && payload.delivery_state === 'not_delivered') throw new OriginalSteerRefused(err, code);
     throw new Error(err);
   }
   if (payload.session_id !== target.sessionId || payload.turn_id !== turnId ||

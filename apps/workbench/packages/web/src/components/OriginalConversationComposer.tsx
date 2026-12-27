@@ -24,6 +24,7 @@ import {
   type NoteEditSession,
 } from './draft-notes';
 import {
+  canSendManagedInstruction,
   originalHistory,
   readOriginalHistory,
   OriginalSteerRefused,
@@ -138,6 +139,37 @@ type DraftChatImage = ChatImage & { id: string };
 
 const MAX_ORIGINAL_IMAGES = MAX_STEWARD_IMAGES;
 const MAX_ORIGINAL_IMAGE_BYTES = MAX_STEWARD_IMAGE_TOTAL_BYTES;
+export const ORIGINAL_SEND_RECEIPT_TIMEOUT_MS = 15_000;
+
+async function withReceiptTimeout<T>(
+  parentSignal: AbortSignal,
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (parentSignal.aborted) {
+    throw parentSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
+  const request = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => request.abort(parentSignal.reason);
+  parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    request.abort();
+  }, Math.max(1, timeoutMs));
+  (timer as unknown as { unref?: () => void }).unref?.();
+  try {
+    return await run(request.signal);
+  } catch (cause) {
+    if (timedOut && !parentSignal.aborted) {
+      throw new OriginalReceiptUnknown(t('loopx.original.receiptTimeout'));
+    }
+    throw cause;
+  } finally {
+    clearTimeout(timer);
+    parentSignal.removeEventListener('abort', onParentAbort);
+  }
+}
 
 function stripChatImageIds(entries: readonly DraftChatImage[]): ChatImage[] {
   return entries.map(({ name, data_url }) => ({ name, data_url }));
@@ -188,6 +220,8 @@ export interface OriginalConversationComposerProps {
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onTurnQueued?: (turnId: string, input: ManagerMessage) => void;
   onSteered?: (turnId: string, update: SteeringUpdate) => void;
+  /** Bounded receipt wait before releasing a hung send into idempotent retry (default 15s). */
+  receiptTimeoutMs?: number;
 }
 
 export function OriginalConversationComposer(props: OriginalConversationComposerProps) {
@@ -210,6 +244,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   onTurnStarted,
   onTurnQueued,
   onSteered,
+  receiptTimeoutMs = ORIGINAL_SEND_RECEIPT_TIMEOUT_MS,
   } = props;
 
   // Keep an owner's pending attempt private when the same browser opens a temporary link.
@@ -563,6 +598,15 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     clearComposer();
   }
 
+  function cancelWait() {
+    const current = controller.current;
+    if (!current) return;
+    controller.current = null;
+    current.abort();
+    setBusy(false);
+    setError(t('loopx.original.receiptTimeout'));
+  }
+
   function clearComposer() {
     updateImages([]);
     setNotePreviewIndex(null);
@@ -598,6 +642,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       const streamPath = (turnId: string) =>
         loopxApiPath('/api/loopx/api/chat/sessions/' + encodeURIComponent(target.sessionId) + '/turns/' + encodeURIComponent(turnId) + '/events');
 
+      let fallbackQueuedAttempt: Attempt | null = null;
       if (mode === 'steer') {
         const steerTarget = retry?.steerTarget ?? activeTurn?.turnId;
         if (!steerTarget) return;
@@ -609,22 +654,60 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         // A retry must resend the frozen attempt.message under the same id/operation_id, never a
         // recomputed draft/note payload that could drift.
         const steerMessage = attempt.message;
-        const receipt = await steerOriginalTurn(target, token, steerTarget, steerMessage, attempt.id, action.signal, plainImages);
-        if (action.signal.aborted) return;
-        forgetAttempt();
-        setSteeredNotice(steerTarget);
-        onSteered?.(steerTarget, { id: attempt.id, clientIngressId: receipt.clientIngressId,
-          ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
-          message: steerMessage, images: plainImages, turnId: steerTarget });
-        return;
+        try {
+          const receipt = await withReceiptTimeout(
+            action.signal,
+            receiptTimeoutMs,
+            sig => steerOriginalTurn(target, token, steerTarget, steerMessage, attempt.id, sig, plainImages),
+          ).catch(cause => {
+            if (cause instanceof OriginalReceiptUnknown || cause instanceof TypeError) {
+              throw new Error(t('loopx.original.receiptTimeout'));
+            }
+            throw cause;
+          });
+          if (action.signal.aborted) return;
+          forgetAttempt();
+          setSteeredNotice(steerTarget);
+          onSteered?.(steerTarget, { id: attempt.id, clientIngressId: receipt.clientIngressId,
+            ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
+            message: steerMessage, images: plainImages, turnId: steerTarget });
+          return;
+        } catch (steerCause) {
+          if (
+            steerCause instanceof OriginalSteerRefused
+            && steerCause.errorCode === 'live_steering_turn_not_started'
+            && canSendManagedInstruction(target)
+            && (plainImages.length === 0 || imagesEnabled)
+          ) {
+            // Core confirmed zero bytes were delivered because the active turn is still preparing.
+            // Store the message durably in Core's FIFO queue so background execution picks it up.
+            fallbackQueuedAttempt = {
+              message: steerMessage,
+              id: attempt.id,
+              imageKey: key,
+              queued: true,
+            };
+          } else {
+            throw steerCause;
+          }
+        }
       }
 
-      let attempt: Attempt = retry ?? {
+      let attempt: Attempt = fallbackQueuedAttempt ?? retry ?? {
         message, id: randomUuid(), imageKey: key, queued: mode === 'queue',
       };
       if (!attempt.turnId) {
         if (plainImages.length && !retry && !attempt.queued) {
-          const fresh = await readOriginalHistory(target, token, action.signal);
+          const fresh = await withReceiptTimeout(
+            action.signal,
+            receiptTimeoutMs,
+            sig => readOriginalHistory(target, token, sig),
+          ).catch(cause => {
+            if (cause instanceof OriginalReceiptUnknown || cause instanceof TypeError) {
+              throw new Error(t('loopx.original.receiptTimeout'));
+            }
+            throw cause;
+          });
           if (action.signal.aborted) return;
           if (!fresh?.imagesEnabled || fresh.activeTurn) {
             setError(t(fresh?.imagesEnabled ? 'loopx.original.waitForImages' : 'loopx.original.imagesUnavailable'));
@@ -636,11 +719,14 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         // Retry resends the exact frozen attempt.message (same operation_id); only a brand-new
         // attempt uses the freshly composed draft/notes `message`.
         const text = attempt.message || t('images.image');
-        const ack = await sendManagedInstruction(target, token, text, attempt.id, action.signal, plainImages)
-          .catch(cause => {
-            if (cause instanceof OriginalReceiptUnknown || cause instanceof TypeError) throw new Error(t('loopx.original.receiptTimeout'));
-            throw cause;
-          });
+        const ack = await withReceiptTimeout(
+          action.signal,
+          receiptTimeoutMs,
+          sig => sendManagedInstruction(target, token, text, attempt.id, sig, plainImages),
+        ).catch(cause => {
+          if (cause instanceof OriginalReceiptUnknown || cause instanceof TypeError) throw new Error(t('loopx.original.receiptTimeout'));
+          throw cause;
+        });
         if (action.signal.aborted) return;
         const createdAt = new Date().toISOString();
         const input: ManagerMessage = {
@@ -1029,6 +1115,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
             {retry ? primaryLabel : busy
               ? <span className="original-composer-spinner" aria-hidden="true" />
               : <IconSend size={17} />}
+          </button>}
+          {retry && busy && !accepted && <button type="button" className="ghost original-composer-discard"
+            data-original-composer-cancel-wait="true" onClick={cancelWait}>
+            {t('common.cancel')}
           </button>}
           {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
             {t('loopx.original.discardAttempt')}
