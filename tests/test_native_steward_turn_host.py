@@ -1104,10 +1104,12 @@ def test_managed_monitor_pins_one_runtime_revision_per_session(steward, tmp_path
         assert not pump_managed_session_monitors(runtime)
         assert all("session." + sid in runtime._steward_monitor_next_check for sid in ids)
         assert not runtime._steward_monitor_failure_state
-        assert resolve.call_count == len(ids)
-        # A second, throttled tick must not resolve a revision or start a host.
+        # The TS-backed session listing resolves once per tick, outside session scopes.
+        assert resolve.call_count == 1 + len(ids)
+        # Even on a throttled tick each session checks queued input before deferring.
+        # Keep the bound at one resolution per session and one for the list.
         assert not pump_managed_session_monitors(runtime)
-        assert resolve.call_count == len(ids)
+        assert resolve.call_count == 2 * (1 + len(ids))
     assert capture.read_bytes() == before
 
 

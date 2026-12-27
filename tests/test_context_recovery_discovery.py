@@ -127,14 +127,19 @@ def test_discovery_facts_do_not_cross_sessions(failed_source):
     store, _, _, transport, _, _, _, row = failed_source
     second = store.create_session(goal_id="separate-synthetic-goal", agent_id="codex", channel_id="separate-source",
         adapter_kind="codex_app_server", upstream_thread_id="separate-synthetic-thread")
+    active, started = store.create_turn(second["session_id"], client_turn_id="other-source-active",
+        message="Already admitted on the second source", origin="web")
+    assert started
     queued, created = store.create_queued_turn(second["session_id"], client_turn_id="other-source-input",
         message="Only the second source has queued input", origin="web")
     assert created
     reads = external_conversations._RecoveryDiscoveryReads(transport.core)
     assert not reads.queued(row["session_id"])
     assert reads.queued(second["session_id"])
-    assert {message["turn_id"] for message in reads.user_messages(second["session_id"])} == {queued["turn_id"]}
-    assert all(message["turn_id"] != queued["turn_id"] for message in reads.user_messages(row["session_id"]))
+    # Queued input is absent from history until dequeue. Check both per-session caches.
+    assert [message["turn_id"] for message in reads.user_messages(second["session_id"])] == [active["turn_id"]]
+    other_ids = {active["turn_id"], queued["turn_id"]}
+    assert other_ids.isdisjoint(message["turn_id"] for message in reads.user_messages(row["session_id"]))
 
 
 def test_lark_scanner_shares_only_one_pass_and_pins_one_code_revision(failed_source, monkeypatch):

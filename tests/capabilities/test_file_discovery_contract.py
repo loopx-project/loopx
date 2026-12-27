@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import hashlib
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import json
@@ -19,6 +20,7 @@ from loopx.capabilities.native_chat import (
     file_discovery_backlog as fd_backlog,
     file_discovery_media as fd_media,
 )
+from loopx.chat.attachments import CHAT_IMAGE_MAX_COUNT
 from loopx.chat.store import ChatSessionStore, _atomic_write_json
 
 _PNG_1X1 = base64.b64decode(
@@ -311,7 +313,10 @@ def test_reply_image_validation_and_malformed_inputs(tmp_path: Path) -> None:
 
     assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, []) == []
     assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, ["https://x.test/a.png"]) == []
-    assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, [str(ok_img)] * 5) == [None]
+    at_limit = [str(ok_img)] * CHAT_IMAGE_MAX_COUNT
+    pinned = {"name": "chart.png", "sha256": hashlib.sha256(_PNG_1X1).hexdigest()}
+    assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, at_limit) == [pinned] * CHAT_IMAGE_MAX_COUNT
+    assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, [*at_limit, str(ok_img)]) == [None]
 
     plan = fd.capture_reply_image_plan(
         tmp_path,

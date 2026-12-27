@@ -90,10 +90,12 @@ def _process_steward_binding(
     actor = _coerce_dict(actor_raw)
     session_id = str(actor["session_id"])
     parent_session = controller.store.load_session(session_id)
-    if not parent_session or parent_session.get("status") == "closed":
+    if parent_session is None:
+        raise ValueError("bound steward session unavailable")
+    if parent_session.get("status") == "closed":
         return
     active_fg_id = parent_session.get("active_turn_id")
-    queued_fg = controller.store.queued_turns(session_id)
+    queued_fg = controller.store.queued_turns(session_id, strict=True)
     human_idle = not active_fg_id and not queued_fg
     active_fg_turn = (
         controller.store.load_turn(session_id, str(active_fg_id))
@@ -115,7 +117,7 @@ def _process_steward_binding(
         bg_idle = False
         bg_active = False
     else:
-        bg_active = bool(bg_session is not None and (bg_session.get("active_turn_id") or controller.store.queued_turns(bg_session_id)))
+        bg_active = bool(bg_session is not None and (bg_session.get("active_turn_id") or controller.store.queued_turns(bg_session_id, strict=True)))
         bg_idle = not bg_active
     # Background monitor polls and foreground native turns share the same
     # steward Goal's runs/ ledger; serialize them against each other while
