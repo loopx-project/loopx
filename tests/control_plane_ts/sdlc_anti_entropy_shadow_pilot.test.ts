@@ -62,6 +62,18 @@ test("splits whole_pr, production_only, test_only, docs_only, and other_only sco
   assert.ok(notMeasured.includes("retirement_registry_manifest"));
   assert.ok(notMeasured.includes("python_oracle_evidence"));
   assert.ok(notMeasured.includes("semantic_reviewer"));
+
+  const telemetry = verdict.telemetry as Record<string, unknown>;
+  assert.equal("l1_latency_ms" in telemetry, false);
+});
+
+test("forwards overlap_observation_status so unobserved queries are not reported as observed", () => {
+  const verdict = evaluateSdlcAntiEntropyShadowPilot({
+    files: [{ path: "docs/a.md", additions: 1, deletions: 0 }],
+    overlap_observation_status: "unobserved_target_query",
+  });
+  const riskLane = verdict.risk_lane as Record<string, unknown>;
+  assert.equal(riskLane.overlap_observation_status, "unobserved_target_query");
 });
 
 test("P2 regression: rename out of redline path routes to slow_lane without double-counting files", () => {

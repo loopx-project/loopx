@@ -195,6 +195,10 @@ export function evaluateSdlcAntiEntropyShadowPilot(
     }
   }
 
+  const overlapObservationStatus =
+    typeof request.overlap_observation_status === "string"
+      ? request.overlap_observation_status
+      : undefined;
   const riskLane = classifyPrReviewRiskLane({
     changed_files: files.length,
     additions: diffScope.whole_pr.additions,
@@ -203,6 +207,9 @@ export function evaluateSdlcAntiEntropyShadowPilot(
     previous_paths: Array.from(previousPathSet),
     in_flight_overlaps: Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [],
     escalation_texts: Array.isArray(request.escalation_texts) ? request.escalation_texts : [],
+    ...(overlapObservationStatus !== undefined
+      ? { overlap_observation_status: overlapObservationStatus }
+      : {}),
   });
 
   const detectorResult = runFaultIsolatedDetectors(extraDetectors, {

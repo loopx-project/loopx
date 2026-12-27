@@ -106,6 +106,104 @@ def test_git_diff_shadow_marks_unresolved_base_unavailable(tmp_path: Path) -> No
     assert str(result["error"]).startswith("base_unresolved:")
 
 
+def test_git_diff_shadow_in_valid_repo_never_falls_back_to_head(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_rename_repo(repo)
+    (repo / "docs" / "note.md").write_text("doc line\ndoc extra\nuncommitted\n", encoding="utf-8")
+
+    bad_base = evaluate_anti_entropy_shadow_for_git_diff(
+        ["docs/note.md"],
+        base_ref="origin/missing-base",
+        repo_root=repo,
+    )
+    assert bad_base is not None
+    assert bad_base["blocking"] is False
+    assert bad_base["status"] == "unavailable"
+    assert str(bad_base["error"]).startswith("base_unresolved:")
+
+    outside = evaluate_anti_entropy_shadow_for_git_diff(
+        ["docs/untracked-note.md"],
+        base_ref="HEAD~1",
+        repo_root=repo,
+    )
+    assert outside is not None
+    assert outside["blocking"] is False
+    assert outside["status"] == "unavailable"
+    assert str(outside["error"]).startswith("diff_incomplete:")
+
+
+def test_normalize_pr_marks_missing_file_inventory_shadow_unavailable() -> None:
+    from datetime import datetime, timezone
+
+    from loopx import pr_review
+
+    with patch(
+        "loopx.capabilities.pr_review_queue.approval_closeout.evaluate_anti_entropy_shadow",
+        side_effect=AssertionError("incomplete inventory must not be evaluated"),
+    ):
+        item = pr_review._normalize_pr(
+            {
+                "number": 7,
+                "title": "incomplete detail row",
+                "state": "OPEN",
+                "headRefOid": "a" * 40,
+                "changedFiles": 3,
+                "additions": 10,
+                "deletions": 2,
+            },
+            reviewer_login="reviewer",
+            generated_at=datetime.now(timezone.utc),
+            fresh_audit_exact_heads=set(),
+            wait_for_ci=False,
+        )
+    shadow = item["anti_entropy_shadow"]
+    assert shadow["status"] == "unavailable"
+    assert shadow["blocking"] is False
+    assert shadow["error"] == "file_inventory_incomplete"
+
+
+def test_normalize_pr_forwards_overlap_observation_status_to_shadow() -> None:
+    from datetime import datetime, timezone
+
+    from loopx import pr_review
+
+    captured: dict[str, Any] = {}
+
+    def fake_shadow(request: dict[str, Any]) -> dict[str, Any]:
+        captured.update(request)
+        return {
+            "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
+            "mode": "observe",
+            "shadow": True,
+            "blocking": False,
+            "status": "unavailable",
+        }
+
+    with patch(
+        "loopx.capabilities.pr_review_queue.approval_closeout.evaluate_anti_entropy_shadow",
+        side_effect=fake_shadow,
+    ):
+        item = pr_review._normalize_pr(
+            {
+                "number": 8,
+                "title": "exact target row",
+                "state": "OPEN",
+                "headRefOid": "b" * 40,
+                "changedFiles": 1,
+                "additions": 1,
+                "deletions": 0,
+                "files": [{"path": "docs/a.md", "additions": 1, "deletions": 0}],
+            },
+            reviewer_login="reviewer",
+            generated_at=datetime.now(timezone.utc),
+            fresh_audit_exact_heads=set(),
+            wait_for_ci=False,
+            overlap_observation_status="unobserved_target_query",
+        )
+    assert captured["overlap_observation_status"] == "unobserved_target_query"
+    assert item["anti_entropy_shadow"]["blocking"] is False
+
+
 def test_premerge_shadow_advisory_never_blocks_gate(tmp_path: Path) -> None:
     fake_shadow: dict[str, Any] = {
         "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",

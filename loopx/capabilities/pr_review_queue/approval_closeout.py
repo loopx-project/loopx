@@ -102,6 +102,18 @@ def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], result)
 
 
+def unavailable_anti_entropy_shadow(error: str) -> dict[str, Any]:
+    """Explicit non-blocking unavailable shadow result for missing or unresolved evidence."""
+    return {
+        "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
+        "mode": "observe",
+        "shadow": True,
+        "blocking": False,
+        "status": "unavailable",
+        "error": error[:200],
+    }
+
+
 def evaluate_anti_entropy_shadow(request: dict[str, Any]) -> dict[str, Any]:
     """Run observe-only SDLC anti-entropy shadow evaluation via TypeScript owner.
 
@@ -123,14 +135,7 @@ def evaluate_anti_entropy_shadow(request: dict[str, Any]) -> dict[str, Any]:
             raise TypeError("typed anti-entropy shadow verdict mismatch")
         return cast(dict[str, Any], result)
     except Exception as error:
-        return {
-            "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
-            "mode": "observe",
-            "shadow": True,
-            "blocking": False,
-            "status": "unavailable",
-            "error": str(error)[:200],
-        }
+        return unavailable_anti_entropy_shadow(str(error))
 
 
 def _normalize_git_diff_path(raw: str) -> str:
@@ -188,9 +193,11 @@ def evaluate_anti_entropy_shadow_for_git_diff(
     deduped = list(dict.fromkeys(norm(p) for p in changed_files if norm(p)))
     allowed = set(deduped)
     per_file: dict[str, dict[str, Any]] = {}
-    if (root / ".git").exists():
-        base = (base_ref or "origin/main").strip() or "origin/main"
-        diff_target = f"{base}...HEAD"
+    base = (base_ref or "origin/main").strip() or "origin/main"
+    diff_target = f"{base}...HEAD"
+    try:
+        # No `.git` guard: git resolves the repository from any subdirectory too;
+        # a root git cannot resolve is unresolved evidence, never a zero diff.
         completed = subprocess.run(
             ["git", "diff", "--numstat", "-z", "-M", diff_target, "--"],
             cwd=root,
@@ -201,32 +208,31 @@ def evaluate_anti_entropy_shadow_for_git_diff(
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        if completed.returncode != 0:
-            # A missing base is unresolved evidence, never an empty diff.
-            return {
-                "schema_version": "sdlc_anti_entropy_shadow_verdict_v0",
-                "mode": "observe",
-                "shadow": True,
-                "blocking": False,
-                "status": "unavailable",
-                "error": f"base_unresolved:{base}",
-            }
-        for raw_add, raw_del, raw_prev, raw_path in _iter_numstat_entries(completed.stdout):
-            norm_path = norm(raw_path)
-            prev_path = norm(raw_prev) if raw_prev else None
-            prev_path = prev_path or None
-            if norm_path not in allowed:
-                continue
-            per_file[norm_path] = {
-                "path": norm_path,
-                **({"previous_path": prev_path} if prev_path else {}),
-                "additions": int(raw_add) if raw_add.isdigit() else 0,
-                "deletions": int(raw_del) if raw_del.isdigit() else 0,
-            }
-    shadow_files = [
-        per_file.get(path, {"path": path, "additions": 0, "deletions": 0})
-        for path in deduped
-    ]
+    except OSError:
+        return unavailable_anti_entropy_shadow("base_unresolved:git_unavailable")
+    if completed.returncode != 0:
+        # A missing base is unresolved evidence, never an empty diff.
+        return unavailable_anti_entropy_shadow(f"base_unresolved:{base}")
+    for raw_add, raw_del, raw_prev, raw_path in _iter_numstat_entries(completed.stdout):
+        norm_path = norm(raw_path)
+        prev_path = norm(raw_prev) if raw_prev else None
+        prev_path = prev_path or None
+        if norm_path not in allowed:
+            continue
+        per_file[norm_path] = {
+            "path": norm_path,
+            **({"previous_path": prev_path} if prev_path else {}),
+            "additions": int(raw_add) if raw_add.isdigit() else 0,
+            "deletions": int(raw_del) if raw_del.isdigit() else 0,
+        }
+    missing = [path for path in deduped if path not in per_file]
+    if missing:
+        # Paths outside `base...HEAD` (staged, unstaged, untracked, or a rename's
+        # old path) must not be zero-filled into a clean measurement.
+        return unavailable_anti_entropy_shadow(
+            f"diff_incomplete:{len(missing)}_paths_outside_base_range"
+        )
+    shadow_files = [per_file[path] for path in deduped]
     return evaluate_anti_entropy_shadow({"files": shadow_files})
 
 
