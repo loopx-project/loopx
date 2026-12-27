@@ -677,6 +677,16 @@
   color: color-mix(in srgb, var(--muted) 78%, transparent);
 }
 
+/* Separate the quiet mode tint from verified execution colors and motion. */
+.thread-mode-icon.is-managed.is-idle {
+  color: color-mix(in srgb, var(--wb-accent) 70%, var(--muted));
+}
+
+.thread-mode-icon.is-attached.is-idle[data-binding-status="attached_core"],
+.thread-mode-icon.is-attached.is-idle[data-binding-status="attached_workbench"] {
+  color: color-mix(in srgb, var(--wb-accent) 55%, var(--muted));
+}
+
 .thread-mode-icon.is-waiting {
   color: var(--wb-amber-dot);
 }

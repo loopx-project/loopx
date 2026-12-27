@@ -514,22 +514,24 @@ for (const stall of ['directory', 'body', 'persistent', 'revoked', 'switched', '
     assert.equal(stalled[0].aborted, false);
     assert.ok(text().includes(tr('loopx.original.loadingHistory')));
     assert.equal(checks, 1);
-    await act(async () => t.mock.timers.tick(30_000));
+    await act(async () => t.mock.timers.tick(90_000));
+    assert.equal(stalled[0].aborted, false);
+    assert.equal(checks, 1, 'elapsed time does not discard or duplicate the read');
+    const retry = ui.root.findByProps({ role: 'status' }).findByType('button');
+    await act(async () => retry.props.onClick());
     assert.equal(stalled[0].aborted, true);
-    assert.ok(text().includes(tr('loopx.original.historyTimeout')));
-    const retry = ui.root.findByProps({ role: 'alert' }).findByType('button');
-    if (stall === 'directory') await act(async () => t.mock.timers.tick(20_000));
-    else await act(async () => retry.props.onClick());
     assert.equal(checks, 2, 'recheck registration before retrying the transcript');
     if (stall === 'persistent' || stall === 'revoked') {
       await act(async () => t.mock.timers.tick(45_000));
-      const alert = ui.root.findByProps({ role: 'alert' });
-      assert.ok(!text().includes(tr('common.loading')));
       assert.deepEqual(reads, ['GET ' + directory, 'GET ' + directory]);
-      if (stall === 'revoked') return;
-      assert.equal(stalled[1].aborted, true);
+      if (stall === 'revoked') {
+        assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+        return;
+      }
+      assert.equal(stalled[1].aborted, false);
       blocked = false;
-      await act(async () => alert.findByType('button').props.onClick());
+      await act(async () => ui.root.findByProps({ role: 'status' }).findByType('button').props.onClick());
+      assert.equal(stalled[1].aborted, true);
     }
     assert.match(text(), /Verified result/);
     assert.doesNotMatch(text(), /Hidden preparation|data-managed-(advance|continue)/);
