@@ -532,8 +532,52 @@ type ReceiverAccess = NoteAccess & {
   operatorLinkId?: string;
   onOpenAccess?: () => void;
   replySlot?: HTMLDivElement | null;
+  recent?: { replies: RecentReplies; thread: string };
   todoDockMerge?: GoalTodoDockMergeSlot;
 };
+
+// A reading aid only. No credentials, controls, media, live events or optimistic inputs.
+type Reply = { question?: string; answer: string };
+export class RecentReplies {
+  private entries = new Map<string, { rows: Reply[]; expires: number; timer: ReturnType<typeof setTimeout> }>();
+
+  get(key: string) {
+    const entry = this.entries.get(key);
+    return entry && entry.expires > Date.now() ? entry : undefined;
+  }
+
+  forget(key: string) {
+    clearTimeout(this.entries.get(key)?.timer);
+    this.entries.delete(key);
+  }
+
+  clear() {
+    for (const key of this.entries.keys()) this.forget(key);
+  }
+
+  remember(key: string, messages: readonly ManagerMessage[], preparation: Set<string>) {
+    this.forget(key);
+    const rows: Reply[] = [];
+    let remaining = 32_768;
+    for (let i = messages.length - 1; i >= 0 && rows.length < 6; --i) {
+      const m = messages[i];
+      if (m.role !== 'agent' || m.waitReason || !m.text.trim() || (m.turnId && preparation.has(m.turnId))) continue;
+      if (m.text.length > remaining && rows.length) break;
+      const answer = m.text.length <= remaining ? m.text : '…' + m.text.slice(1 - remaining);
+      remaining -= answer.length;
+      const input = messages[i - 1];
+      const question = input?.role === 'user' && input.turnId && input.turnId === m.turnId
+        && input.origin !== 'native_loopx' && !input.queueInputCancelled && !input.clientIngressId
+        && input.text.length <= remaining ? splitUserQuote(splitNotes(input.text).body).body : undefined;
+      remaining -= question?.length ?? 0;
+      rows.unshift({ answer, question });
+    }
+    if (!rows.length) return;
+    if (this.entries.size >= 12) this.forget(this.entries.keys().next().value!);
+    const ttl = 300_000;
+    this.entries.set(key, { rows, expires: Date.now() + ttl, timer: setTimeout(() => this.forget(key), ttl) });
+  }
+}
 
 type ManagedHeaderAccess = {
   headerSlot?: HTMLElement | null;
@@ -827,7 +871,8 @@ function AgentConversations({
     }),
   });
   const stoppedDirectory = goalStopped && !selected;
-  const canInspect = canManage || Boolean(linked && initial && view.kind === 'history');
+  // On a bound switch give the history request the first connection.
+  const canInspect = initial ? view.kind === 'history' && (canManage || linked) : canManage;
   const observe = useContext(ObserveManagedActivity);
   useEffect(() => {
     if (!observe || !active || !canManage || !selected || view.kind !== 'history') return;
@@ -848,6 +893,20 @@ function AgentConversations({
     && h.source.agentId === agentId && h.source.goalInstanceId === selected.instance);
   const preparationIds = new Set(handoff?.priorPreparationTurnIds);
   if (handoff?.turnId) preparationIds.add(handoff.turnId);
+
+  const replies = !linked && !hostKey && !goalStopped && !binding?.goalMissing ? access?.recent?.replies : undefined;
+  const replyKey = replies && initial && selected && selected.instance !== undefined && selected.sessionId === initial.sessionId
+    ? JSON.stringify([access?.recent?.thread, goalId, selected.instance, agentId, selected.sessionId, handoff?.turnId]) : null;
+  const preview = active && view.kind === 'loading' && replyKey ? replies?.get(replyKey) : undefined;
+  const [, expirePreview] = useState(0);
+  useEffect(() => {
+    if (!preview) return;
+    const timer = setTimeout(() => expirePreview(n => n + 1), Math.max(0, preview.expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [preview]);
+  useLayoutEffect(() => {
+    if (replyKey && (handoffPending || view.kind === 'error')) replies?.forget(replyKey);
+  }, [replies, replyKey, handoffPending, view.kind]);
 
   // Main directory & idle-history polling effect (pauses automatically while SSE streams an active turn).
   useEffect(() => {
@@ -933,6 +992,7 @@ function AgentConversations({
           setRefreshError(false);
           loadedHistory = true;
           if (result) {
+            if (replyKey) replies?.remember(replyKey, result.messages, preparationIds);
             paged = !!result.historyPage;
             lastRevision = result.transcriptRevision;
             setView(prev => {
@@ -972,6 +1032,7 @@ function AgentConversations({
         }
       } catch (err) {
         if (controller.signal.aborted) return;
+        if (replyKey) replies?.forget(replyKey);
         const unavailable = err instanceof OriginalSessionUnavailableError
           || ((linked || initial) && err instanceof OriginalConversationReadError && [401, 403, 404, 409].includes(err.status));
         if (cursor && !unavailable) {
@@ -1040,7 +1101,9 @@ function AgentConversations({
       clearTimeout(timer);
       void read();
     };
-    if (!initial || activeRef.current) void read();
+    // Skip network fan-out for rows passed over in a rapid sequence of warm switches.
+    if (preview && !attempt) timer = setTimeout(() => void read(), 140);
+    else if (!initial || activeRef.current) void read();
     return () => {
       earlierRef.current = null;
       manualRefreshRef.current = null;
@@ -1049,7 +1112,7 @@ function AgentConversations({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey, handoffPending]);
+  }, [goalId, agentId, selected, token, attempt, directReader, showList, recoveryInstance, stoppedDirectory, linked, restoreKey, handoffPending, replies, replyKey]);
 
   // Live SSE streaming effect while an active Core turn is running.
   useEffect(() => {
@@ -2065,7 +2128,17 @@ function AgentConversations({
     {view.kind === 'history' && selected && canManage && activeControlError && activeControlError !== activeStartContinueError && (
       <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
-    {view.kind === 'loading' && (initial && !view.slow ? <ConversationSkeleton />
+    {view.kind === 'loading' && preview && <>
+      <ol className="original-messages original-preview">{preview.rows.map(({ answer, question }, i) =>
+        <Fragment key={i}>
+          {question && <li className="row user"><div className="bubble">{question}</div></li>}
+          <li className="row assistant"><div className="original-answer">{answer}</div></li>
+        </Fragment>)}</ol>
+      <div role="status" className="original-sync">{t('loopx.original.syncing')}
+        {view.slow && <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button>}
+      </div>
+    </>}
+    {view.kind === 'loading' && !preview && (initial && !view.slow ? <ConversationSkeleton />
       : <p role="status" className="goal-empty">{t(view.slow ? 'loopx.original.loadingHistory' : 'common.loading')}
         {view.slow && <button type="button" className="ghost" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button>}</p>)}
     {view.kind === 'error' && (stoppedDirectory && view.status === 409

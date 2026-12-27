@@ -4156,6 +4156,7 @@ export const zh = {
   'loopx.original.noAgents': '未找到已注册的 Agent',
   'loopx.original.empty': '暂无外部会话',
   'loopx.original.noMessages': '暂无文本消息',
+  'loopx.original.syncing': '上次查看 · 只读，同步中…',
   'loopx.original.loadingHistory': '正在读取会话记录…',
   'loopx.original.historyTimeout': '读取会话记录超时。',
   'loopx.original.error': '无法核对外部会话，请刷新后重试。',
