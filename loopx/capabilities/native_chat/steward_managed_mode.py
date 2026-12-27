@@ -965,11 +965,12 @@ class ManagedSessionTurn:
         return turn
 
     @guard_submission
-    def advance(self, session_id: str, *, agent_id: str, operation_id: str) -> tuple[dict[str, Any], bool]:
+    def advance(self, session_id: str, *, agent_id: str, operation_id: str, owner_wake: bool = False) -> tuple[dict[str, Any], bool]:
         """An enrolled Loop receives a wake, with the same plan and slot as a timer tick."""
         from .managed_goal_continuation import advance_idle_session
         from .managed_history import wake_turn
         from .managed_worktree import admit_idle_request
+        from .pump_witness import clear_steward_monitor_check_hints
 
         if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("invalid operation identity")
@@ -981,8 +982,12 @@ class ManagedSessionTurn:
         row = self.store.load_session(session_id) or {}
         if (row.get("continue_goal") is not True
                 or self.store.turn_for_client(session_id, "managed." + operation_id)):
+            # Recheck must never turn a concurrent pause into a manual submission.
+            if owner_wake:
+                raise ManagedContinuationPaused("recheck requires enabled continuation and a fresh operation")
             return self.submit(session_id, agent_id=agent_id, operation_id=operation_id)
         request = admit_idle_request(self, session_id, agent_id)
+        clear_steward_monitor_check_hints(self.controller, session_id)
         worker = ManagedSessionTurn(self.controller)
         worker._wake_id = operation_id
         turn = advance_idle_session(worker, request["actor"])
