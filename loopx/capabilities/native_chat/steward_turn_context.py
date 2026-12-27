@@ -301,6 +301,8 @@ def governance_replan_context(
                     if key in review_view} if "work_comparison" in review_view else {}),
                 **({} if staged else {"decision_followthrough": review_view.get("decision_followthrough")}),
                 **_review_deferred(review_view, actor.get("agent_id")),
+                **({"agent_todo_summary": review_view["agent_todo_summary"]}
+                   if "agent_todo_summary" in review_view else {}),
                 **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),
             }
         writeback_view = None if staged else _read_stage("writeback", packet.get("writeback"))
@@ -339,7 +341,18 @@ def governance_replan_context(
             limit=16, include_acceptance=False,
         )
         payload["open_agent_todos"] = [
-            {k: row.get(k) for k in ("todo_id", "task_class", "priority", "target_key", "title", "claimed_by")}
+            {
+                **{k: row.get(k) for k in ("todo_id", "task_class", "priority", "target_key", "title", "claimed_by")},
+                **(
+                    {
+                        k: row[k]
+                        for k in ("cadence", "next_due_at", "watch_only", "last_checked_at")
+                        if row.get(k) is not None
+                    }
+                    if row.get("task_class") == "continuous_monitor"
+                    else {}
+                ),
+            }
             for row in as_dict_list(member["todos"])
         ]
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):

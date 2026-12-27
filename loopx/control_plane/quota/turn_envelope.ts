@@ -84,7 +84,7 @@ import {
 } from "./turn_envelope_codec.ts";
 import {
   WORK_CONTEXT_GOAL_ACCEPTANCE_REF_PATTERN, WORK_CONTEXT_OUTCOME_REQUIREMENTS_REF_PATTERN,
-  type ReplanReadPrecision, bindReplanSuccessorContract, deferredReplanWriteback, inlineOutcomeRequirements,
+  type ReplanReadPrecision, bindReplanSuccessorContract, compactThinAgentTodoSummary, deferredReplanWriteback, inlineOutcomeRequirements,
   stagedHostReplanIndex, nativeReplanPresentation, referenceCurrentTaskTitle, referenceExploreGuidance, referenceGoalAcceptance,
   expandCliVisionAuditForRead, referenceReplanAuthoring, referenceVisionContinuation, replanActionPacket, replanAuthoringContract,
   replanCliView, replanGoalContext, replanReadCommands, replanReadPrecision, replanView, replanWorkContext,
@@ -1090,24 +1090,7 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     recordOffload(pointer, origAgentSummary);
     // Keep the Quota signal discoverable without copying peer records into
     // every prompt. A display sample may be shorter than the full count.
-    const watchCount = jsonObject(origAgentSummary.stale_peer_watches)?.count;
-    const deferred = jsonObject(origAgentSummary.deferred_work_counts);
-    const executableCount = typeof origAgentSummary.executable_count === "number"
-      ? origAgentSummary.executable_count
-      : (Array.isArray(origAgentSummary.first_executable_items) ? origAgentSummary.first_executable_items.length : 0);
-    const blockedCount = typeof origAgentSummary.blocked_count === "number"
-      ? origAgentSummary.blocked_count
-      : (typeof deferred?.blocked === "number" ? deferred.blocked : 0);
-    thin.agent_todo_summary = {
-      ...pickTyped(origAgentSummary, {schema_version: "string", open_count: "number", done_count: "number", total_count: "number"}),
-      executable_count: executableCount,
-      blocked_count: blockedCount,
-      ...(typeof watchCount === "number" && Number.isSafeInteger(watchCount) && watchCount > 0
-        ? {stale_peer_watches: {count: watchCount, diagnostic_only: true, pointer: `${pointer}/stale_peer_watches`}}
-        : {}),
-      offloaded: true,
-      pointer,
-    };
+    thin.agent_todo_summary = compactThinAgentTodoSummary(origAgentSummary, pointer, precision);
   }
   const origUserSummary = jsonObject(decision.user_todo_summary);
   if (origUserSummary && Object.hasOwn(thin, "user_todo_summary")) {

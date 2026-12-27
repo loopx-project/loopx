@@ -213,11 +213,15 @@ Nonempty lanes, counts, references, upstream truncation and unknown fields
 remain visible. Complete summaries are available through the original source
 reader when needed.
 
-When a captured Turn offloads the Agent summary, a positive Quota
-`stale_peer_watches` count stays visible with `diagnostic_only: true` and a
-pointer to the original diagnostic. Read that pointer to check which peers
-may need attention. Missing check evidence cannot establish readiness or
-authorize polling, reassignment or a quota debit.
+When a captured Turn offloads the Agent summary, positive Quota monitor counts
+(`monitor_due_count`, `watch_only_monitor_due_count`,
+`monitor_schedule_gap_count`), `overdue_monitor_turn`, and a positive
+`stale_peer_watches` count (with `diagnostic_only: true` and a pointer to the
+original diagnostic) stay visible in `agent_todo_summary` and staged
+`quota replan-view --replan-stage review` reads. Read `/agent_todo_summary` to
+inspect full due samples or check which peers may need attention. Missing check
+evidence cannot establish readiness or authorize polling, reassignment or a
+quota debit.
 
 内置模型 renderer 在校验 adapter 请求中的完整来源后派生
 `loopx_turn_model_context_v0`。`task_context` 保留任务事实、backlog、必需读取、
@@ -253,9 +257,12 @@ Goal acceptance 中识别独立后继；自定义 `todo_write_hint.rule` 文本�
 对于获准执行的普通任务，视图可以省去已知为空的 Todo 摘要列表。非空列表、计数、
 引用、来源截断信息和未知字段继续可见。需要完整摘要时，使用原有来源读取入口。
 
-当托管 Turn 将 Agent 摘要移至原始记录时，若 Quota 的 `stale_peer_watches` 计数为正，
-精简视图保留计数、`diagnostic_only: true` 和指向原始诊断的指针。可按指针核对哪些同伴
-可能需要关注。缺少巡检证据不能证明已就绪，也不授权巡检、转派或扣额。
+当托管 Turn 将 Agent 摘要移至原始记录时，正数的监控计数（`monitor_due_count`、
+`watch_only_monitor_due_count`、`monitor_schedule_gap_count`）、
+`overdue_monitor_turn` 以及为正的 `stale_peer_watches`（含计数、
+`diagnostic_only: true` 和指向原始诊断的指针）会在精简 `agent_todo_summary` 与分阶段
+`quota replan-view --replan-stage review` 视图中继续可见。可读取 `/agent_todo_summary`
+核对到期样本或需要关注的同伴。缺少巡检证据不能证明已就绪，也不授权巡检、转派或扣额。
 
 Use `loopx turn plan --include-transaction-detail --format markdown` to inspect
 `should_run`, the effective action, reason and selected work summary. Its **Full

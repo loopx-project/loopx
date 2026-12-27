@@ -243,6 +243,9 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   const preemptiveHead = !userMode
     ? ordinaryDue.find(row => sameLeadGroup(row) && monitorCanPreemptAdvancement(row.payload))
     : undefined;
+  const eligibleOrdinaryDueCount = preemptiveHead
+    ? ordinaryDue.filter(row => monitorCanPreemptAdvancement(row.payload)).length
+    : 0;
   const deliveredAt = timestamp(history.delivered_at);
   let catchUp: Row | undefined;
   if (agent && !userMode && first && first.priority > 0 && !first.missing.length &&
@@ -335,6 +338,7 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     watch_only_monitor_items: payloads(watchOnlyMonitors),
     watch_only_monitor_due_items: payloads(admittedDue.filter(row => row.watchOnly)),
     non_watch_only_monitor_due_items: payloads(ordinaryDue),
+    eligible_non_watch_only_monitor_due_count: eligibleOrdinaryDueCount,
     monitor_capability_blocked_due_items: due.filter(row => row.missing.length).map(row => ({...row.display, missing_capabilities: [...row.missing]})),
     claimed_open_items: payloads(blocking.filter(row => row.rawClaimed)),
     display_open_items: payloads(userMode ? [...open, ...actions] : open),
@@ -860,6 +864,9 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
     watch_only_monitor_due_count: lane("watch_only_monitor_due_items").length,
     watch_only_monitor_due_items: lane("watch_only_monitor_due_items").slice(0, 1),
     non_watch_only_monitor_due_items: lane("non_watch_only_monitor_due_items").slice(0, 1),
+    eligible_non_watch_only_monitor_due_count: typeof lanes.eligible_non_watch_only_monitor_due_count === "number"
+      ? lanes.eligible_non_watch_only_monitor_due_count
+      : lane("non_watch_only_monitor_due_items").filter(row => monitorCanPreemptAdvancement(row)).length,
     monitor_capability_blocked_due_count: lane("monitor_capability_blocked_due_items").length,
     monitor_capability_blocked_due_items: lanes.monitor_capability_blocked_due_items,
     ...(!legacy ? {monitor_schedule_gap_count: lane("monitor_schedule_gap_items").length,

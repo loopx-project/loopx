@@ -106,6 +106,11 @@ def test_replan_hints_stay_with_the_original_member_and_obligation(monkeypatch):
     assert set(governance_replan_context(host, managed, authority)) == {"review", "writeback"}
     packet["writeback"] = packet["review"]
     assert set(governance_replan_context(host, actor, authority)) == {"review"}
+    facts["agent_todo_summary"] = {"monitor_due_count": 9, "watch_only_monitor_due_count": 5}
+    with_monitors = governance_replan_context(host, actor, authority)
+    assert with_monitors["review"]["agent_todo_summary"] == {
+        "monitor_due_count": 9, "watch_only_monitor_due_count": 5,
+    }
     assert governance_replan_context(host, {**actor, "agent_id": " "}, authority) == {}
 
 
