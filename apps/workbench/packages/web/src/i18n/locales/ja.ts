@@ -4975,7 +4975,7 @@ export const ja: Messages = {
   'loopx.handoff.adaptive': '目標のスケジュールに従う',
   'loopx.handoff.minimum': (duration: string) => '最小間隔 ' + duration,
   'loopx.handoff.earliest': (time: string) => '次回実行可能日時 ' + time,
-  'loopx.handoff.nextWakePrefix': '次回',
+  'loopx.handoff.scheduledCheck': (when: string) => `${when}、継続条件を自動確認します`,
   'loopx.handoff.cadenceError': '目標の実行間隔を確認できません。再試行してください。',
   'loopx.handoff.activationError': '元のセッションは停止しました。引き継ぎを続けて自動再開の状態を確認してください。',
   'loopx.handoff.preparationError': '作業場所または継続条件を確認できません。目標のリポジトリを確認し、再試行してください。',

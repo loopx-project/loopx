@@ -4979,7 +4979,7 @@ export const en: Messages = {
   'loopx.handoff.adaptive': 'Use the Goal schedule',
   'loopx.handoff.minimum': (duration: string) => 'Minimum interval of ' + duration,
   'loopx.handoff.earliest': (time: string) => 'Eligible from ' + time,
-  'loopx.handoff.nextWakePrefix': 'Next',
+  'loopx.handoff.scheduledCheck': (when: string) => `Automatic check ${when}`,
   'loopx.handoff.cadenceError': 'Unable to verify the Goal schedule. Try again.',
   'loopx.handoff.activationError': 'The source is off. Resume the handoff to verify managed continuation.',
   'loopx.handoff.preparationError': 'Could not prepare the managed workspace or verify continuation. Check the Goal repository and retry.',
