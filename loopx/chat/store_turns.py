@@ -62,6 +62,20 @@ class ChatTurnCompletionMixin:
             number_source={"result": result, "completed_turn": completed_turn},
         )
 
+    def checkpoint_turn_progress(
+        self, session_id: str, turn_id: str, progress: dict[str, Any], *, force: bool,
+    ) -> bool:
+        result = chat_store_transact(
+            self.root.parent, "turn.checkpoint_progress",
+            {"session_id": session_id, "turn_id": turn_id, "force": force, "progress": progress},
+            held_lock_paths=(self._turn_path(session_id, turn_id), self._session_path(session_id)),
+        )
+        if result["deferred"] is True and not force:
+            return False
+        if result["deferred"] is not False:
+            raise ValueError("invalid Turn progress acknowledgement")
+        return True
+
     def update_turn(
         self, session_id: str, turn_id: str, *, expected_statuses: set[str] | None = None, **changes: Any,
     ) -> dict[str, Any] | None:

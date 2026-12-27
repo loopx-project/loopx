@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
 import type { JsonObject } from "../effect_program.ts";
+import { requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { appendEventsBatch } from "./chat_event_store.ts";
 import { updateSession } from "./chat_session_store.ts";
-import { CHAT_EVENT_SCHEMA_VERSION, isRecord, nodeErrCode, utcNowIso } from "./chat_store_io.ts";
+import { CHAT_EVENT_SCHEMA_VERSION, isRecord, nodeErrCode, throwChatValueError, utcNowIso } from "./chat_store_io.ts";
 import { loadTurn, updateTurn } from "./chat_turn_store.ts";
 
 export const DEFAULT_EVENT_FLUSH_INTERVAL_MS = 50;
@@ -23,20 +23,47 @@ export interface TurnEventBufferOptions {
   readonly clock?: () => number;
 }
 
+/** One progress projection for local and bridged streams. Only the start
+ * event can bind identity. A late snapshot cannot restart a stopped Turn. */
+export async function checkpointTurnProgress(params: JsonObject): Promise<JsonObject> {
+  const { runtime_root, session_id, turn_id, held_locks } = params;
+  const progress = requireJsonObject(params.progress, "progress");
+  const last_activity_at = requireNonEmptyString(progress.last_activity_at, "last_activity_at");
+  const { first_event_at, delta_count } = progress;
+  const starting = Object.hasOwn(progress, "upstream_turn_id");
+  if (typeof params.force !== "boolean" || typeof delta_count !== "number" || !Number.isSafeInteger(delta_count) || delta_count < 0 ||
+      (first_event_at != null && typeof first_event_at !== "string") ||
+      (starting && (!params.force || (progress.upstream_turn_id !== null && typeof progress.upstream_turn_id !== "string")))) {
+    throwChatValueError("invalid Turn progress checkpoint");
+  }
+  const target = { runtime_root, session_id, held_locks };
+  try {
+    const { turn } = await updateTurn({
+      ...target, turn_id, expected_statuses: ["starting", "running"],
+      changes: {
+        last_activity_at, delta_count, ...(first_event_at ? { first_event_at } : {}),
+        ...(starting ? { status: "running", upstream_turn_id: progress.upstream_turn_id } : {}),
+      },
+    });
+    if (turn) await updateSession({ ...target, changes: { last_activity_at } });
+    return { deferred: false };
+  } catch (error) {
+    if (params.force || nodeErrCode(error) !== "ENOSPC") throw error;
+    return { deferred: true };
+  }
+}
+
 /**
  * Buffer live Turn events in memory and flush them in ordered batches.
  *
- * Matches ``loopx/chat/runtime.py:_TurnEventBuffer``:
+ * Shares the durable checkpoint with ``loopx/chat/runtime.py:_TurnEventBuffer``:
  * - Serializes flushes per ``(sessionId, turnId)`` and preserves unsent rows on error.
- * - Checkpoints ``last_activity_at``, ``first_event_at``, ``delta_count``, ``status``,
- *   and ``upstream_turn_id`` on the configured cadence, forcing on ``turn.started`` and ``close()``.
+ * - Binds the upstream Turn at start and checkpoints activity through close.
  * - On ``ENOSPC`` during non-forced checkpoints, flushes the primary event journal
  *   and keeps ``metadataDirty`` set rather than abandoning a live turn.
  */
 export class TurnEventBuffer {
-  private readonly runtimeRoot: string;
-  private readonly sessionId: string;
-  private readonly turnId: string;
+  private readonly target: JsonObject;
   private readonly eventFlushIntervalMs: number;
   private readonly metadataCheckpointIntervalMs: number;
   private readonly clock: () => number;
@@ -50,10 +77,8 @@ export class TurnEventBuffer {
   private lastCheckpointAtMs: number;
   private progress: JsonObject;
 
-  private constructor(options: TurnEventBufferOptions, initialTurn: JsonObject | null) {
-    this.runtimeRoot = options.runtimeRoot;
-    this.sessionId = options.sessionId;
-    this.turnId = options.turnId;
+  private constructor(options: TurnEventBufferOptions, target: JsonObject, initialTurn: JsonObject | null) {
+    this.target = target;
     this.eventFlushIntervalMs =
       options.eventFlushIntervalMs ?? DEFAULT_EVENT_FLUSH_INTERVAL_MS;
     this.metadataCheckpointIntervalMs =
@@ -82,13 +107,14 @@ export class TurnEventBuffer {
   }
 
   static async create(options: TurnEventBufferOptions): Promise<TurnEventBuffer> {
-    const loaded = await loadTurn({
+    const target = {
       runtime_root: options.runtimeRoot,
       session_id: options.sessionId,
       turn_id: options.turnId,
-    }).catch(() => ({ turn: null }));
+    };
+    const loaded = await loadTurn(target).catch(() => ({ turn: null }));
     const turn = isRecord(loaded.turn) ? loaded.turn : null;
-    return new TurnEventBuffer(options, turn);
+    return new TurnEventBuffer(options, target, turn);
   }
 
   async emit(kind: string, payload: JsonObject): Promise<void> {
@@ -101,10 +127,6 @@ export class TurnEventBuffer {
     if (kind === "answer.delta" || kind === "assistant.delta") {
       this.progress.delta_count = Number(this.progress.delta_count ?? 0) + 1;
     }
-    if (kind === "turn.started") {
-      this.progress.status = "running";
-      this.progress.upstream_turn_id = payload.upstream_turn_id ?? null;
-    }
     this.metadataDirty = true;
     const event: JsonObject = {
       schema_version: CHAT_EVENT_SCHEMA_VERSION,
@@ -113,7 +135,8 @@ export class TurnEventBuffer {
       payload,
     };
     this.pending.push({ event, appendId: randomUUID().replaceAll("-", "") });
-    await this.checkpoint(kind === "turn.started" || kind === "native_goal.status");
+    await this.checkpoint(kind === "turn.started" || kind === "native_goal.status",
+      kind === "turn.started" ? payload.upstream_turn_id ?? null : undefined);
   }
 
   flush(): Promise<number> {
@@ -126,12 +149,7 @@ export class TurnEventBuffer {
           _append_id: appendId,
         }));
         try {
-          const res = await appendEventsBatch({
-            runtime_root: this.runtimeRoot,
-            session_id: this.sessionId,
-            turn_id: this.turnId,
-            events: wire,
-          });
+          const res = await appendEventsBatch({ ...this.target, events: wire });
           const committed = Array.isArray(res.events) ? res.events : [];
           const byId = new Map<string, JsonObject>();
           for (const row of committed) {
@@ -158,41 +176,18 @@ export class TurnEventBuffer {
     return next.then(() => flushedCount);
   }
 
-  async checkpoint(force = false): Promise<void> {
+  async checkpoint(force = false, upstreamTurnId?: unknown): Promise<void> {
     if (!this.metadataDirty) return;
     const now = this.clock();
     if (!force && now - this.lastCheckpointAtMs < this.metadataCheckpointIntervalMs) {
       return;
     }
-    const changes: JsonObject = { ...this.progress };
-    if (!changes.first_event_at) {
-      delete changes.first_event_at;
-    }
-    const expectedStatuses = Object.hasOwn(changes, "status")
-      ? ["starting", "running"]
-      : undefined;
-    try {
-      await updateTurn({
-        runtime_root: this.runtimeRoot,
-        session_id: this.sessionId,
-        turn_id: this.turnId,
-        ...(expectedStatuses ? { expected_statuses: expectedStatuses } : {}),
-        changes,
-      });
-      await updateSession({
-        runtime_root: this.runtimeRoot,
-        session_id: this.sessionId,
-        changes: { last_activity_at: String(changes.last_activity_at) },
-      });
-    } catch (error) {
-      if (force || nodeErrCode(error) !== "ENOSPC") {
-        throw error;
-      }
-      await this.flush();
-      this.lastCheckpointAtMs = now;
-      return;
-    }
-    this.metadataDirty = false;
+    const { deferred } = await checkpointTurnProgress({
+      ...this.target, force,
+      progress: upstreamTurnId === undefined ? this.progress : { ...this.progress, upstream_turn_id: upstreamTurnId },
+    });
+    if (deferred) await this.flush();
+    this.metadataDirty = deferred === true;
     this.lastCheckpointAtMs = now;
   }
 

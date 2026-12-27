@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import fs, { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -209,6 +210,46 @@ test("chat_context_usage parity: tokenCount, OAR & Codex extraction, recordConte
         }),
       (err: unknown) => (err as { code?: string }).code === "chat_value_error",
     );
+  });
+});
+
+test("only activity can wait for space, and a later checkpoint cannot rebind a Turn", async (t) => {
+  await withTempRuntime(async ({ root, workDir }) => {
+    const session = await createManagedSession(root, workDir);
+    const session_id = String(session.session_id);
+    const accepted = await acceptManagedTurn({ runtime_root: root, session_id,
+      client_turn_id: "progress", message: "Review", origin: "web" });
+    const turn_id = String((accepted.turn as JsonObject).turn_id);
+    const target = { runtime_root: root, session_id, turn_id };
+    await updateTurn({ ...target, changes: { status: "starting" } });
+    const paths = chatStorePaths(root);
+    const buffer = await TurnEventBuffer.create({ runtimeRoot: root, sessionId: session_id,
+      turnId: turn_id, metadataCheckpointIntervalMs: 0 });
+    const rename = fs.rename;
+    let blocked = "";
+    const hook = t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+      if (args[1] === blocked) throw Object.assign(new Error("full"), { code: "ENOSPC" });
+      return rename(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await buffer.emit("turn.started", { upstream_turn_id: "initial" });
+      await updateTurn({ ...target, changes: { upstream_turn_id: "current" } });
+      for (const file of [turnPath(paths, session_id, turn_id), sessionPath(paths, session_id)]) {
+        blocked = file;
+        await buffer.emit("answer.delta", { text: "step" });
+        await assert.rejects(buffer.checkpoint(true), { code: "ENOSPC" });
+      }
+      const events = await eventsAfter(paths, session_id, turn_id, null);
+      assert.equal(events.filter((event) => event.kind === "answer.delta").length, 2);
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+      await buffer.close();
+    }
+    const saved = (await loadTurn(target)).turn as JsonObject;
+    assert.equal(saved.upstream_turn_id, "current");
+    assert.equal(saved.delta_count, 2);
   });
 });
 

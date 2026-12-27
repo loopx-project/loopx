@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -37,6 +36,7 @@ from ..capabilities.native_chat.turn_release import (
     QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
+from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
 from ..capabilities.manager_runtime import load_bound_manager_runtime_profile
 from ..capabilities.manager_context.team_plan import (
     TeamPlanProjector,
@@ -190,38 +190,24 @@ class _TurnEventBuffer:
                 # Pending rows remain queued; retry after the normal flush interval.
                 continue
 
-    def _checkpoint_locked(self, *, force: bool = False) -> None:
+    def _checkpoint_locked(self, *, force: bool = False, start: dict[str, Any] | None = None) -> None:
         if not self.metadata_dirty:
             return
         now = time.monotonic()
         if not force and now - self.last_checkpoint_at < self.metadata_checkpoint_interval_sec:
             return
-        changes = dict(self.progress)
-        if not changes.get("first_event_at"):
-            changes.pop("first_event_at", None)
+        progress = self.progress if start is None else {**self.progress, "upstream_turn_id": start.get("upstream_turn_id")}
         try:
-            self.store.update_turn(
-                self.session_id,
-                self.turn_id,
-                expected_statuses={"starting", "running"} if "status" in changes else None,
-                **changes,
-            )
-            self.store.update_session(
-                self.session_id,
-                last_activity_at=str(changes["last_activity_at"]),
-            )
-        except OSError as exc:
-            if force or exc.errno != errno.ENOSPC:
+            saved = self.store.checkpoint_turn_progress(self.session_id, self.turn_id, progress, force=force)
+        except EffectRuntimeResponseAmbiguous:
+            if force:
                 raise
-            # An ancillary progress snapshot must not abandon a live provider.
-            # Continue only after its primary event journal is durable; a full
-            # journal must not accumulate an unbounded in-memory backlog.
+            # A missing progress acknowledgement cannot invalidate a host reply.
+            # Keep the snapshot dirty, never resend the upstream invocation.
+            saved = False
+        if not saved:
             self.store.flush_events(self.session_id, self.turn_id)
-            # Keep it dirty for the next normal checkpoint, without a hot retry
-            # or another model invocation. Start/close still require persistence.
-            self.last_checkpoint_at = now
-            return
-        self.metadata_dirty = False
+        self.metadata_dirty = not saved
         self.last_checkpoint_at = now
 
     def emit(self, kind: str, payload: dict[str, Any]) -> None:
@@ -234,9 +220,6 @@ class _TurnEventBuffer:
                 self.progress["first_event_at"] = now
             if kind in {"answer.delta", "assistant.delta"}:
                 self.progress["delta_count"] = int(self.progress.get("delta_count") or 0) + 1
-            if kind == "turn.started":
-                self.progress["status"] = "running"
-                self.progress["upstream_turn_id"] = payload.get("upstream_turn_id")
             self.metadata_dirty = True
             self.store.append_event(
                 self.session_id,
@@ -245,7 +228,8 @@ class _TurnEventBuffer:
                 payload=payload,
                 buffered=True,
             )
-            self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"})
+            self._checkpoint_locked(force=kind in {"turn.started", "native_goal.status"},
+                                    start=payload if kind == "turn.started" else None)
 
     def close(self) -> None:
         with self.lock:
