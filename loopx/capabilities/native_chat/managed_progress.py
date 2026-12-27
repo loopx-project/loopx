@@ -13,7 +13,7 @@ from ...control_plane.quota.settlement import QuotaSettlementReadback
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.journal_store import find_loopx_turn_key_by_instance, load_turn_journal, turn_journal_path
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
-from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, exclusive_file_lock
+from ...file_lock import exclusive_file_lock
 from .steward_commands import native_command, native_goal_source
 from .steward_turn_common import append_native_result, committed_steward_result_matches_request
 
@@ -40,7 +40,7 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
         return result
     phase = _resume_phase(result.get("journal_observation"))
     if phase == "durable_writeback" and (
-        read_committed or result.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
+        read_committed or result.get("status") is None or result.get("error_code") == StaleCanonicalQuotaSourceError.code
     ):
         return result
     return result if phase in ("quota_spend", "scheduler_apply") else None
@@ -502,9 +502,7 @@ def _settlement_facts(
         basis["original_receipt"] = receipt == journal.get("receipt")
         basis["receipt"] = _fields(receipt, "turn_key", "failed_phase", "settlement_effect_id", "lineage")
         basis["failure"].update(_fields(failure, "effects", "replayed", "quota_slot_spend_count"))
-    if post_write or repair_readback or later is not None or failure.get("error_code") in (
-        LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
-    ):
+    if post_write or repair_readback or later is not None or not lease_failure:
         # Observe only the original bound Quota execution. The Turn rechecks
         # its effects under the journal lock before any provider can run.
         from ...cli_commands.turn_settlement_probes import read_original_settlement
