@@ -16,7 +16,6 @@ import pytest
 from canonical_authority_fixture import (
     advance_canonical_fixture_authority,
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx import file_lock
 from loopx.cli import main as cli_main
@@ -34,11 +33,7 @@ from loopx.control_plane.todos.todo_summary import canonical_todo_read_record, s
 
 GOAL_ID = "goal-m1-digest"
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="peer-coordination-digest-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _canonical_record(**fields: object) -> dict[str, object]:

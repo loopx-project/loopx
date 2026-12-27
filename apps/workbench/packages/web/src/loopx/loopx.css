@@ -5414,6 +5414,17 @@ button.goal-distance-chip:hover {
 .goal-todo-dock.is-quiet-feedback {
   border-color: var(--border);
 }
+.goal-todo-dock.is-merged-panel {
+  width: 100%;
+  margin: 0 0 8px;
+  border-radius: var(--radius-md);
+}
+.goal-todo-dock.is-merged-panel .wb-sup-head {
+  padding: 8px 10px;
+}
+.goal-todo-dock.is-merged-panel .goal-todo-dock-body {
+  border-top: 1px solid var(--border);
+}
 .goal-todo-dock.is-subdued {
   margin-bottom: 2px;
   border-color: transparent;

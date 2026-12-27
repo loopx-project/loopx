@@ -27,14 +27,9 @@ from loopx.control_plane.turn_driver.todo_unit_settlement import (
     _HOST_WIRE_EXCLUDED_FOLD_TEXT_FIELDS,
 )
 from loopx.todos import add_goal_todo, complete_goal_todo
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.test_loopx_turn_driver import _write_live_fixture
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="semantic-unit-fold-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _write_source_file(path: Path, text: str) -> dict[str, str]:

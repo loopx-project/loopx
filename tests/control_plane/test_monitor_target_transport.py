@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 from test_monitor_followthrough_contract import AGENT_ID, GOAL_ID, _write_fixture
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -20,11 +20,7 @@ from loopx.control_plane.turn_driver.decision_capture import (
     read_context_read_reference,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="mon-target-tx-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _read_guard_capture(payload):
