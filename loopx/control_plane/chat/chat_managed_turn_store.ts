@@ -481,7 +481,7 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
       }
     }
     if (existing === null) {
-      for await (const parsed of scanChatTurns(paths, sessionId, "acceptance")) {
+      for await (const parsed of scanChatTurns(paths, sessionId, "acceptance", clientId)) {
         const turn = parsed.value;
         if (existing === null && turn.client_turn_id === clientId) {
           existing = turn;

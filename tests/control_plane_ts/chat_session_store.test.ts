@@ -762,6 +762,45 @@ test("review regressions: tokens on spread/read, validate_session snapshot, corr
   });
 });
 
+test("terminal observations cannot hide a replay, replacement, unreadable file or capacity", async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root);
+    const paths = chatStorePaths(root);
+    const input = { op: "queue.create", runtime_root: root, session_id: "sess-1",
+      client_turn_id: "first", origin: "web", message: "original", max_pending: 1 };
+    const queued = (await transactChatStore(input)).turn as JsonObject;
+    const path = turnPath(paths, input.session_id, String(queued.turn_id));
+    const done = { ...queued, status: "completed", response: { text: "finished" } };
+    await writeFile(path, JSON.stringify(done));
+    const list = () => transactChatStore({ ...input, op: "queue.list", strict: true });
+    const next = { ...input, client_turn_id: "next" };
+    assert.deepEqual((await list()).turns, []);
+    assert.deepEqual((await list()).turns, []);
+    const replay = await transactChatStore(input);
+    assert.equal(replay.created, false);
+    assert.deepEqual(replay.turn, done);
+    await assert.rejects(transactChatStore({ ...input, message: "changed" }), /different request/);
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      await chmod(path, 0);
+      try {
+        await assert.rejects(transactChatStore(next), { code: "chat_turn_acceptance_read_error" });
+      } finally {
+        await chmod(path, 0o600);
+      }
+    }
+    assert.deepEqual((await list()).turns, []);
+    await writeFile(path + ".new", JSON.stringify({ ...done, session_id: "sess-2" }));
+    await rename(path + ".new", path);
+    await assert.rejects(list(), { code: "chat_os_error" });
+    await assert.rejects(transactChatStore(next), { code: "chat_turn_acceptance_read_error" });
+    await writeFile(path, JSON.stringify(done));
+    assert.deepEqual((await list()).turns, []);
+    await writeFile(path, JSON.stringify(queued));
+    assert.deepEqual((await list()).turns, [queued]);
+    await assert.rejects(transactChatStore(next), /session_queue_full/);
+  });
+});
+
 test("unavailable Turn inventory never grants an empty queue or creates a duplicate", async () => {
   await withTempRuntime(async (root) => {
     const paths = chatStorePaths(root);

@@ -1242,7 +1242,7 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
     async () => {
       let existingParsed: { value: JsonObject; numbers: SourceNumbers } | null = null;
       const queuedCandidates: JsonObject[] = [];
-      for await (const parsed of scanChatTurns(paths, sessionId, "acceptance")) {
+      for await (const parsed of scanChatTurns(paths, sessionId, "acceptance", clientId)) {
         const row = parsed.value;
         if (row.client_turn_id === clientId) {
           existingParsed = parsed;
