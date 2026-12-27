@@ -5,6 +5,7 @@ from loopx.capabilities.native_chat.codex_adapter import failed_request_readback
 
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -2407,34 +2408,73 @@ def test_chat_provider_override_does_not_select_managed_goal_executor_provider(m
         assert "modelProvider" not in start["params"]
 
 
-@pytest.mark.parametrize("missing", [None, "threadId", "id", "status", "unknown", "compaction"])
+@pytest.mark.parametrize("missing", [
+    None, "threadId", "id", "status", "unknown", "compaction", "start", "superseded", "reentered", "rebound",
+])
 def test_native_task_only_confirms_a_bound_completion(monkeypatch, tmp_path, missing):
+    from loopx.capabilities.native_chat.codex_task_fold import prepare_codex_task_fold
+    from loopx.control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
+
     session = chat_agent.CodexChatAgentSession(
         process=_FakeAppServerProcess(), messages=queue.Queue(), thread_id="thread-fixture",
         work_dir=tmp_path, _launch_guard=contextlib.nullcontext,
     )
     params = {"threadId": session.thread_id, "turnId": "turn-fixture"}
     terminal = {"threadId": session.thread_id, "turn": {"id": "turn-fixture", "status": "completed"}}
-    events = []
+    sample = {"last": {"totalTokens": 90}, "total": {"totalTokens": 400}, "modelContextWindow": 120}
+    events = [{"method": "thread/tokenUsage/updated", "params": {**params, "tokenUsage": sample}}]
     if missing == "compaction":
         events.append({"method": "item/completed", "params": {**params, "item": {"type": "contextCompaction"}}})
     elif missing == "unknown":
         terminal["turn"]["status"] = "unknown"
-    elif missing:
+    elif missing == "start":
+        events.insert(0, {"method": "turn/started", "params": params})
+    elif missing in {"threadId", "id", "status"}:
         (terminal if missing == "threadId" else terminal["turn"]).pop(missing)
     events.extend([
         {"method": "item/agentMessage/delta", "params": {**params, "delta": "Result retained."}},
         {"method": "turn/completed", "params": terminal},
     ])
-    monkeypatch.setattr(session, "_request", lambda *a, **kw: {"turn": {"id": "turn-fixture"}})
-    monkeypatch.setattr(session, "_next_event", lambda **kw: events.pop(0))
+    def next_event(**kwargs):
+        event = events.pop(0)
+        if missing == "superseded" and event["method"] == "turn/completed":
+            session.current_turn_id = "other-turn"
+        return event
+
+    def publish(kind, payload):
+        if kind == "answer.final":
+            if missing == "reentered":
+                session.current_turn_id = "next-turn"
+            elif missing == "rebound":
+                session.thread_id = "other-thread"
+
+    start = {} if missing == "start" else {"turn": {"id": "turn-fixture"}}
+    monkeypatch.setattr(session, "_request", lambda *a, **kw: start)
+    monkeypatch.setattr(session, "_next_event", next_event)
+    anchors = []
+    request = NativeFoldRequest({}, fold={}, record_anchor=anchors.append, record_projection=pytest.fail)
+    prompt, observe = prepare_codex_task_fold(session, request, "Review the result.")
     confirmed = []
+
+    def confirm(turn, usage):
+        assert session.current_turn_id == ""
+        confirmed.append(turn)
+        observe(turn, usage)
+
     response = chat_runtime.CodexAppServerAdapter(session).start_native_task_turn(
-        "Review the result.", None, {"type": "readOnly", "networkAccess": False},
-        on_task_completed=lambda turn, usage: confirmed.append(turn),
+        prompt, publish, {"type": "readOnly", "networkAccess": False}, on_task_completed=confirm,
     )
     assert response["message"] == "Result retained."
+    expected_active = {"reentered": "next-turn", "superseded": "other-turn"}
+    assert session.current_turn_id == expected_active.get(missing, "")
     assert confirmed == (["turn-fixture"] if missing is None else [])
+    assert anchors == ([{
+        "before_turn_id": "turn-fixture",
+        "native_session_sha256": hashlib.sha256(b"thread-fixture").hexdigest(),
+        "native_input_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "context_tokens": 90,
+        "context_window": 120,
+    }] if missing is None else [])
 
 
 @pytest.mark.parametrize("commentary", ["I will read the context.", '{"answer":"not-final"}'])

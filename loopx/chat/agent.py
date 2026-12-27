@@ -1440,10 +1440,11 @@ class CodexChatAgentSession:
             # Publication may be uncertain. Every subsequent ordinary send
             # must narrow the sticky native policy, even after an exception.
             self._native_task_policy_used = True
+        start_thread_id = self.thread_id
         turn_result = self._request(
             "turn/start",
             {
-                "threadId": self.thread_id,
+                "threadId": start_thread_id,
                 "input": turn_input,
                 "cwd": str(self.work_dir),
                 **({"model": self.model} if self.model else {}),
@@ -1466,7 +1467,8 @@ class CodexChatAgentSession:
             deadline=start_deadline,
             **({"write_guard": turn_start_guard} if turn_start_guard is not None else {}),
         )
-        turn_id = _extract_id(turn_result, "turn", "turnId")
+        start_turn_id = _extract_id(turn_result, "turn", "turnId")
+        turn_id = start_turn_id
         task_usage: Mapping[str, object] | None = None
         self.current_turn_id = turn_id
         with self._command_items_lock:
@@ -1524,7 +1526,9 @@ class CodexChatAgentSession:
                 self.current_turn_id = turn_id
             elif message.get("method") == "turn/completed":
                 # Native input closes before usage, callbacks and Chat publication.
-                self.current_turn_id = ""
+                owned_terminal = self.current_turn_id == turn_id
+                if owned_terminal:
+                    self.current_turn_id = ""
             method = str(message.get("method") or "")
             params = message.get("params")
             if method == "thread/tokenUsage/updated":
@@ -1676,7 +1680,11 @@ class CodexChatAgentSession:
             on_event("answer.final", {"response": response})
         if not saw_context_compaction and output_schema is None and not _native_task and not self.read_only_review:
             self._primed_turn_prompt_mode = prompt_mode
-        if _native_task and on_task_completed is not None and completed and not saw_context_compaction:
+        # Attest the acknowledged launch after closing input, even if the answer
+        # was still usable without a provable native completion.
+        if (_native_task and on_task_completed is not None and completed and not saw_context_compaction
+                and owned_terminal and not self.current_turn_id and turn_id == start_turn_id
+                and self.thread_id == start_thread_id):
             on_task_completed(turn_id, task_usage)
         return response
 

@@ -111,7 +111,9 @@ def prepare_codex_task_fold(
     thread = session.thread_id
 
     def completed(turn: str, usage: Mapping[str, object] | None) -> None:
-        if not (thread and session.thread_id == thread and turn and turn == session.current_turn_id):
+        # send verifies turn ownership before closing native input. A new
+        # active turn would make this observation stale.
+        if not thread or session.thread_id != thread or not turn or session.current_turn_id:
             return
         proof: dict[str, object] = {
             "before_turn_id": turn,
