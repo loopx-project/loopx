@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
+import { GoalSurfaceOverview, CoreSummary } from '../src/components/GoalSurfaceOverview';
 import { GoalAutomationCadence } from '../src/components/GoalAutomationCadence';
 import { synthesizeLocalGoalSurface } from '../src/a2ui/goal-surface';
 import { t } from '../src/i18n';
 import { en } from '../src/i18n/locales/en';
+import { ja } from '../src/i18n/locales/ja';
+import { zh } from '../src/i18n/locales/zh';
 import { parseGoalDetail } from '../src/loopx/goal-detail';
 import { goalPulse, type GoalPulseSnapshot } from '../src/loopx/goal-home';
 import { formatWakeLabel } from '../src/loopx/next-wake';
@@ -407,5 +409,102 @@ test('cadence presets fill the existing guarded form without bypassing reduction
     await act(async () => view?.unmount());
     globalThis.fetch = savedFetch;
     setLoopxHostId(null);
+  }
+});
+
+test('CoreSummary and LongHorizonPulse show exact cumulative turn counts when certified and degrade honestly when truncated without a total', async () => {
+  assert.equal(zh['loopx.home.recentTurns'](4), '最近 4 轮');
+  assert.equal(en['loopx.home.recentTurns'](1), 'Recent 1 turn');
+  assert.equal(en['loopx.home.recentTurns'](4), 'Recent 4 turns');
+  assert.equal(ja['loopx.home.recentTurns'](4), '直近 4 回');
+
+  // 1. Truncated tail with Core-certified exact total (15 total, 4 in window #12..#15).
+  const certified: GoalPulseSnapshot = {
+    legacy: false,
+    turns: [12, 13, 14, 15].map(n => ({
+      id: `auto-${n}`, turnNumber: n, source: 'auto_turn', status: 'verified', title: `Auto ${n}`,
+    })),
+    budget: { autoTurnCount: 15 },
+    coverage: { truncated: true, turnsReturned: 4, bounded: true, autoCountExact: true, turnNumbersExact: true },
+  };
+  const { view: certifiedView, pulse: certifiedPulse } = await mountAutoPulse(certified);
+  let coreView!: ReactTestRenderer;
+  try {
+    assert.equal(certifiedPulse.autoCount, 15);
+    assert.equal(certifiedPulse.autoCountExact, true);
+    assert.equal(certifiedPulse.turnNumbersExact, true);
+    assert.equal(renderedAutoLabel(certifiedView), t('loopx.pulse.autoTurns', 15));
+    assert.match(JSON.stringify(certifiedView.toJSON()), /第 15 轮/);
+
+    await act(async () => {
+      coreView = create(React.createElement(CoreSummary, {
+        turns: { readFailed: false, turns: certified.turns, snapshot: certified } as unknown as
+          React.ComponentProps<typeof CoreSummary>['turns'],
+      }));
+    });
+    assert.match(JSON.stringify(coreView.toJSON()), /loopx turn · 第 15 轮/);
+  } finally {
+    await act(async () => certifiedView.unmount());
+    await act(async () => coreView?.unmount());
+  }
+
+  // 2. All auto turns pushed out of tail page, but Core certifies exact total = 15.
+  const zeroTailCertified: GoalPulseSnapshot = {
+    legacy: false,
+    turns: [],
+    budget: { autoTurnCount: 15 },
+    coverage: { truncated: true, turnsReturned: 0, bounded: true, autoCountExact: true, turnNumbersExact: true },
+  };
+  const { view: zeroView, pulse: zeroPulse } = await mountAutoPulse(zeroTailCertified);
+  let zeroCoreView!: ReactTestRenderer;
+  try {
+    assert.equal(zeroPulse.autoCount, 15);
+    assert.equal(zeroPulse.autoCountExact, true);
+    assert.equal(renderedAutoLabel(zeroView), t('loopx.pulse.autoTurns', 15));
+    assert.match(JSON.stringify(zeroView.toJSON()), /第 15 轮/);
+
+    await act(async () => {
+      zeroCoreView = create(React.createElement(CoreSummary, {
+        turns: { readFailed: false, turns: [], snapshot: zeroTailCertified } as unknown as
+          React.ComponentProps<typeof CoreSummary>['turns'],
+      }));
+    });
+    assert.match(JSON.stringify(zeroCoreView.toJSON()), /loopx turn · 第 15 轮/);
+  } finally {
+    await act(async () => zeroView.unmount());
+    await act(async () => zeroCoreView?.unmount());
+  }
+
+  // 3. Truncated without certified total (e.g. older Core / partial sessions): never fabricate 第 4 轮.
+  const truncatedLegacy: GoalPulseSnapshot = {
+    legacy: false,
+    turns: [1, 2, 3, 4].map(n => ({
+      id: `legacy-${n}`, turnNumber: n, source: 'auto_turn', status: 'verified', title: `Auto ${n}`,
+    })),
+    budget: { autoTurnCount: 4 },
+    coverage: { truncated: true, turnsReturned: 4, bounded: true },
+  };
+  const { view: legacyView, pulse: legacyPulse } = await mountAutoPulse(truncatedLegacy);
+  let legacyCoreView!: ReactTestRenderer;
+  try {
+    assert.equal(legacyPulse.autoCountExact, false);
+    assert.equal(legacyPulse.turnNumbersExact, false);
+    assert.equal(renderedAutoLabel(legacyView), t('loopx.pulse.autoTurnsAtLeast', 4));
+    const legacyPulseJson = JSON.stringify(legacyView.toJSON());
+    assert.match(legacyPulseJson, /最近 4 轮/);
+    assert.doesNotMatch(legacyPulseJson, /第 4 轮/);
+
+    await act(async () => {
+      legacyCoreView = create(React.createElement(CoreSummary, {
+        turns: { readFailed: false, turns: truncatedLegacy.turns, snapshot: truncatedLegacy } as unknown as
+          React.ComponentProps<typeof CoreSummary>['turns'],
+      }));
+    });
+    const legacyCoreJson = JSON.stringify(legacyCoreView.toJSON());
+    assert.match(legacyCoreJson, /loopx turn · 最近 4 轮/);
+    assert.doesNotMatch(legacyCoreJson, /第 4 轮/);
+  } finally {
+    await act(async () => legacyView.unmount());
+    await act(async () => legacyCoreView?.unmount());
   }
 });

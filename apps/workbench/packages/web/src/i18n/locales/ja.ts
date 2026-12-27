@@ -4002,6 +4002,7 @@ export const ja: Messages = {
   'loopx.pulse.addMonitor': '定期モニターを追加',
   'loopx.pulse.addMonitorPrompt': 'この Goal に定期モニターを追加してください。重要な進捗と停止要因を周期的に確認し、実質的な変化がなければ静かにしています。',
   'loopx.home.turn': (n: number) => `第 ${n} 回`,
+  'loopx.home.recentTurns': (n: number) => `直近 ${n} 回`,
   'loopx.home.remaining': (n: number) => `予算残り ${n}%`,
   'loopx.home.monitoring': '計測とワークサーフェスの操作',
   'loopx.home.more': (page: number, total: number) => `ほかを見る · ${page}/${total}`,

@@ -802,8 +802,11 @@ class ChatRequestHandler(
                                ("session_id", "goal_id", "goal_instance_id", "managed_agent_id", "session_mode"))):
                     raise ValueError("turn receipts require a managed conversation")
                 try:
-                    payload["terminal_turns"] = store.history_turns(
+                    terminal_turns, native_turn_total = store.history_turns_with_total(
                         session_id, payload["messages"], payload["session"].get("active_turn_id"))
+                    payload["terminal_turns"] = terminal_turns
+                    if native_turn_total is not None:
+                        payload["native_turn_total"] = native_turn_total
                 except RuntimeError:
                     return self._send_error("Chat history is temporarily unavailable", status=503)
             if managed_open is not None:

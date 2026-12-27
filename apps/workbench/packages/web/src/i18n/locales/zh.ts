@@ -4004,6 +4004,7 @@ export const zh = {
   'loopx.pulse.addMonitor': '添加定时巡检',
   'loopx.pulse.addMonitorPrompt': '为这个 Goal 添加一个定时巡检任务，定期检查关键进展和阻塞；没有实质变化时保持安静。',
   'loopx.home.turn': (n: number) => `第 ${n} 轮`,
+  'loopx.home.recentTurns': (n: number) => `最近 ${n} 轮`,
   'loopx.home.remaining': (n: number) => `预算余 ${n}%`,
   'loopx.home.monitoring': '遥测与视图操作',
   'loopx.home.more': (page: number, total: number) => `换一批 · ${page}/${total}`,

@@ -35,6 +35,8 @@ export interface GoalInlineTurnsCoverage {
   sessionsTotal: number;
   turnsReturned: number;
   truncated: boolean;
+  autoCountExact?: boolean;
+  turnNumbersExact?: boolean;
 }
 
 export interface GoalInlineTurnGate {
@@ -165,12 +167,21 @@ function nativeStatus(native: Row, goal: string, agent?: string): GoalInlineTurn
   return kind === 'wait' || !kind ? 'idle' : 'failed';
 }
 
-/** Keep the original turn identity when a run receipt and its managed transcript overlap. */
-export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals: Row[]): GoalInlineTurnItem[] {
+export interface CoreTurnsProjection {
+  turns: GoalInlineTurnItem[];
+  sessionTurnCounts: Map<string, number>;
+  hasUnlinkedRunTurns: boolean;
+}
+
+/** Project managed auto turns and track per-session membership for exact total calculation. */
+export function projectCoreTurns(goal: Row, attention: Row, snapshots: Row[], proposals: Row[]): CoreTurnsProjection {
   const todos = [...rows(attention.agent_todos?.items), ...rows(attention.user_todos?.items)];
   const result = new Map<string, GoalInlineTurnItem>();
   const byInstance = new Map<string, string>();
   const sessions = new Map<string, string>();
+  const inspectedSessionIds = new Set(
+    snapshots.map(s => text(s.session?.session_id)).filter((id): id is string => !!id),
+  );
   const nativeTerminals = new Set<string>();
   const proposalTurns = new Map<string, string>();
   // A recovery is a current Core history projection, never a terminal receipt or a run.
@@ -191,6 +202,9 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
       || !at || Date.parse(at) <= Date.parse(prior.updatedAt))) return;
     if (instance) byInstance.set(instance, turnId);
     if (sid) sessions.set(turnId, sid);
+    else if (!previousSession && text(row.session_id) && inspectedSessionIds.has(text(row.session_id)!)) {
+      sessions.set(turnId, text(row.session_id)!);
+    }
     for (const p of rows(row.response?.proposals)) {
       if (text(p.proposal_id)) proposalTurns.set(p.proposal_id, turnId);
     }
@@ -307,12 +321,61 @@ export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals
       item.status = 'needs_user';
     }
   }
-  return [...result.values()];
+  const sessionTurnCounts = new Map<string, number>();
+  let hasUnlinkedRunTurns = false;
+  for (const turnId of result.keys()) {
+    const sid = sessions.get(turnId);
+    if (sid) sessionTurnCounts.set(sid, (sessionTurnCounts.get(sid) ?? 0) + 1);
+    else hasUnlinkedRunTurns = true;
+  }
+  return { turns: [...result.values()], sessionTurnCounts, hasUnlinkedRunTurns };
 }
 
-export function mergeTurns(goal: Row, attention: Row, quotaRow: Row | undefined, auto: GoalInlineTurnItem[], co: GoalInlineTurnItem[]) {
+/** Keep the original turn identity when a run receipt and its managed transcript overlap. */
+export function coreTurns(goal: Row, attention: Row, snapshots: Row[], proposals: Row[]): GoalInlineTurnItem[] {
+  return projectCoreTurns(goal, attention, snapshots, proposals).turns;
+}
+
+/**
+ * Compute exact omitted native auto-turns outside the fetched tail window across all inspected sessions.
+ * Fails closed (returns null) whenever session coverage is incomplete, any inspected session lacks a
+ * verified Core native_turn_total, counts disagree with in-window rows, or unlinked run summaries exist.
+ */
+export function exactOmittedAutoTurns(
+  snapshots: Row[],
+  projection: Pick<CoreTurnsProjection, 'sessionTurnCounts' | 'hasUnlinkedRunTurns'>,
+  sessionsComplete: boolean,
+): number | null {
+  if (!sessionsComplete || projection.hasUnlinkedRunTurns) return null;
+  let omitted = 0;
+  for (const snap of snapshots) {
+    const total = count(snap.native_turn_total);
+    const sid = text(snap.session?.session_id);
+    if (total === null || !sid) return null;
+    const inWindow = projection.sessionTurnCounts.get(sid) ?? 0;
+    if (total < inWindow) return null;
+    omitted += total - inWindow;
+  }
+  return omitted;
+}
+
+export interface MergeTurnsOffsets {
+  autoTurnOffset?: number;
+  turnNumberOffset?: number;
+}
+
+export function mergeTurns(
+  goal: Row,
+  attention: Row,
+  quotaRow: Row | undefined,
+  auto: GoalInlineTurnItem[],
+  co: GoalInlineTurnItem[],
+  offsets?: MergeTurnsOffsets,
+) {
+  const turnNumberOffset = count(offsets?.turnNumberOffset) ?? 0;
+  const autoTurnOffset = count(offsets?.autoTurnOffset) ?? 0;
   const turns = [...auto, ...co].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.id.localeCompare(b.id))
-    .map((item, i) => ({ ...item, turnNumber: i + 1 }));
+    .map((item, i) => ({ ...item, turnNumber: turnNumberOffset + i + 1 }));
   const groups = [attention.agent_todos, attention.user_todos].filter(Boolean);
   const quota = quotaRow?.quota ?? attention.quota ?? goal.quota;
   const tokensUsed = tokens(quota ?? {}) ?? tokens(goal);
@@ -323,7 +386,7 @@ export function mergeTurns(goal: Row, attention: Row, quotaRow: Row | undefined,
   const budget: GoalQuotaBudgetSnapshot = {
     completedTodos: groups.reduce((n, g) => n + (count(g.done_count) ?? rows(g.items).filter(t => t.status === 'done').length), 0),
     totalTodos: groups.reduce((n, g) => n + (count(g.total_count) ?? rows(g.items).length), 0),
-    autoTurnCount: auto.length, coCreateRoundCount: co.length,
+    autoTurnCount: auto.length + autoTurnOffset, coCreateRoundCount: co.length,
     tokensUsed, tokenBudget, budgetRatio: tokenBudget && tokensUsed !== null ? tokensUsed / tokenBudget : null,
     stopConditions: [...new Set(stop.filter((s): s is string => !!text(s)))],
     quotaAvailable: !!quota && typeof quota === 'object' && !Array.isArray(quota),

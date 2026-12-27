@@ -262,3 +262,105 @@ test('recovery stays with the original native answer, session and lifetime', () 
   assert.equal(project(later).progressRecovered, undefined);
   assert.equal(project(later).evidenceSummary, run.evidence_summary);
 });
+
+test('truncated tail pages preserve exact cumulative turn numbers when Core certifies native_turn_total and fail closed otherwise', async () => {
+  const { ManagedGoals } = await import('../src/adapters/loopx/managed-goals.js');
+  const session = {
+    session_id: 'thread-long', managed_agent_id: 'writer', goal_id: 'g-long', goal_instance_id: 'edition',
+    session_mode: 'managed_runtime', channel_id: 'agent.writer', status: 'ready',
+  };
+  const goal = { id: 'g-long', goal_instance_id: 'edition', coordination: { registered_agents: ['writer'] } };
+  const tailTurns = [12, 13, 14, 15].map(n => ({
+    turn_id: `t-${n}`,
+    request: { turn_id: `t-${n}`, origin: 'native_loopx', role: 'user', created_at: `2026-03-02T04:${String(n).padStart(2, '0')}:00Z` },
+    receipt: {
+      turn_id: `t-${n}`, session_id: session.session_id, origin: 'native_loopx', status: 'completed',
+      updated_at: `2026-03-02T04:${String(n).padStart(2, '0')}:30Z`,
+      response: { native_loopx: { ok: true, status: 'committed', result_kind: 'validated_progress', validation: { summary: `Turn ${n} ok` } } },
+    },
+  }));
+
+  const bindings = new LoopxBindings(join(tmpdir(), randomUUID(), 'threads.json'));
+  const reader = new ManagedGoals(new URL('https://example.invalid'), { command: [] }, bindings);
+  reader.status = async () => ({ goal, attention: {}, agents: ['writer'] });
+  reader.quota = async () => undefined;
+  reader.sessions = async () => [session];
+
+  const saved = globalThis.fetch;
+  let mockPayload: Record<string, unknown> = {};
+  globalThis.fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/actions') return Response.json({});
+    return Response.json(mockPayload);
+  };
+
+  try {
+    // 1. Exact certified total across truncated tail page (11 older turns omitted, 4 in tail -> #12..#15, total 15).
+    mockPayload = {
+      ok: true, session, message_page: { prev_cursor: 'older-cursor' },
+      messages: tailTurns.map(row => row.request),
+      terminal_turns: tailTurns.map(row => row.receipt),
+      native_turn_total: 15,
+    };
+    const exact = await reader.read('g-long', {} as never);
+    assert.deepEqual(exact.turns.map(t => t.turnNumber), [12, 13, 14, 15]);
+    assert.equal(exact.budget.autoTurnCount, 15);
+    assert.equal(exact.coverage.truncated, true);
+    assert.equal(exact.coverage.autoCountExact, true);
+    assert.equal(exact.coverage.turnNumbersExact, true);
+
+    // 2. All native_loopx turns pushed out of the tail page by user chat -> turns=[], exact autoTurnCount=15.
+    mockPayload = {
+      ok: true, session, message_page: { prev_cursor: 'older-cursor' },
+      messages: [{ turn_id: 'chat-only', origin: 'web', role: 'user', created_at: '2026-03-02T05:00:00Z' }],
+      terminal_turns: [],
+      native_turn_total: 15,
+    };
+    const zeroTail = await reader.read('g-long', {} as never);
+    assert.deepEqual(zeroTail.turns, []);
+    assert.equal(zeroTail.budget.autoTurnCount, 15);
+    assert.equal(zeroTail.coverage.truncated, true);
+    assert.equal(zeroTail.coverage.autoCountExact, true);
+    assert.equal(zeroTail.coverage.turnNumbersExact, true);
+
+    // 3. Legacy Core omits native_turn_total -> fail closed (no exact flags, never fabricate offset).
+    mockPayload = {
+      ok: true, session, message_page: { prev_cursor: 'older-cursor' },
+      messages: tailTurns.map(row => row.request),
+      terminal_turns: tailTurns.map(row => row.receipt),
+    };
+    const legacy = await reader.read('g-long', {} as never);
+    assert.deepEqual(legacy.turns.map(t => t.turnNumber), [1, 2, 3, 4]);
+    assert.equal(legacy.budget.autoTurnCount, 4);
+    assert.equal(legacy.coverage.truncated, true);
+    assert.equal(legacy.coverage.autoCountExact, undefined);
+    assert.equal(legacy.coverage.turnNumbersExact, undefined);
+
+    // 4. Inconsistent native_turn_total smaller than in-window turns -> fail closed.
+    mockPayload = {
+      ok: true, session, message_page: { prev_cursor: 'older-cursor' },
+      messages: tailTurns.map(row => row.request),
+      terminal_turns: tailTurns.map(row => row.receipt),
+      native_turn_total: 2,
+    };
+    const inconsistent = await reader.read('g-long', {} as never);
+    assert.equal(inconsistent.budget.autoTurnCount, 4);
+    assert.equal(inconsistent.coverage.autoCountExact, undefined);
+    assert.equal(inconsistent.coverage.turnNumbersExact, undefined);
+
+    // 5. Missing receipt inside the tail drops turn #15 -> autoTurnCount stays 15, turnNumbersExact fails closed.
+    mockPayload = {
+      ok: true, session, message_page: { prev_cursor: 'older-cursor' },
+      messages: tailTurns.map(row => row.request),
+      terminal_turns: tailTurns.slice(0, 3).map(row => row.receipt),
+      native_turn_total: 15,
+    };
+    const missingReceipt = await reader.read('g-long', {} as never);
+    assert.equal(missingReceipt.budget.autoTurnCount, 15);
+    assert.equal(missingReceipt.coverage.autoCountExact, true);
+    assert.equal(missingReceipt.coverage.turnNumbersExact, undefined);
+    assert.deepEqual(missingReceipt.turns.map(t => t.turnNumber), [1, 2, 3]);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});

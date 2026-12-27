@@ -488,4 +488,89 @@ def test_bounded_native_history_reads_original_receipts_without_reconnecting(his
     assert row["turn_id"] == "failed" and row["session_id"] == sid and row["status"] == "completed"
     assert row["response"]["native_loopx"]["ok"] is False
     assert "private" not in json.dumps(row)
+    assert snapshot["native_turn_total"] == 5
     assert store.load_turn(sid, "failed")["sse_reconnect_count"] == 9
+
+
+def test_bounded_native_history_reports_exact_native_turn_total_and_fails_closed(history_server):  # noqa: F811
+    import json
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION
+
+    store, _, _, request, *_ = history_server
+    sid = store.create_session(goal_id="g", managed_agent_id="writer", agent_id="codex",
+        managed_workspace_path=str(store.root), adapter_kind="codex_app_server",
+        upstream_thread_id="thread", channel_id="agent.writer")["session_id"]
+
+    # Build a 257-message history: 11 older native_loopx turns interleaved with ordinary chat,
+    # followed by 4 native_loopx turns inside the tail 80 messages (total 15 native turns).
+    for idx in range(1, 12):
+        tid = f"native-{idx:02d}"
+        store.append_message(sid, turn_id=tid, role="user", text="auto", origin="native_loopx")
+        store.append_message(sid, turn_id=tid, role="agent", text="done", origin="native_loopx")
+        tpath = store._turn_path(sid, tid)
+        tpath.parent.mkdir(exist_ok=True)
+        tpath.write_text(json.dumps(dict(
+            schema_version=CHAT_TURN_SCHEMA_VERSION, session_id=sid, turn_id=tid,
+            origin="native_loopx", loopx_execution=True, status="completed",
+            response={"native_loopx": {"ok": True, "status": "committed", "result_kind": "validated_progress"}},
+        )))
+        for chat_idx in range(7):
+            ctid = f"chat-{idx:02d}-{chat_idx}"
+            store.append_message(sid, turn_id=ctid, role="user", text="hi", origin="web")
+            store.append_message(sid, turn_id=ctid, role="agent", text="reply", origin="web")
+
+    for idx in range(12, 16):
+        tid = f"native-{idx:02d}"
+        store.append_message(sid, turn_id=tid, role="user", text="auto", origin="native_loopx")
+        store.append_message(sid, turn_id=tid, role="agent", text="done", origin="native_loopx")
+        tpath = store._turn_path(sid, tid)
+        tpath.parent.mkdir(exist_ok=True)
+        tpath.write_text(json.dumps(dict(
+            schema_version=CHAT_TURN_SCHEMA_VERSION, session_id=sid, turn_id=tid,
+            origin="native_loopx", loopx_execution=True, status="completed",
+            response={"native_loopx": {"ok": True, "status": "committed", "result_kind": "validated_progress"}},
+        )))
+        for chat_idx in range(8):
+            ctid = f"tail-chat-{idx:02d}-{chat_idx}"
+            store.append_message(sid, turn_id=ctid, role="user", text="hi", origin="web")
+            store.append_message(sid, turn_id=ctid, role="agent", text="reply", origin="web")
+
+    # 11*(2+14) + 4*(2+16) = 176 + 72 = 248 messages; add 7 more web messages -> 255 total,
+    # keeping all 4 tail native_loopx turns (native-12..15) inside the last 80 messages (79 <= 80).
+    for extra in range(7):
+        store.append_message(sid, turn_id=f"extra-{extra}", role="user", text="ping", origin="web")
+
+    url = f"/api/chat/sessions/{sid}?message_limit=80&message_order=tail&turn_receipts=1"
+    status, snapshot = request(url)
+    assert status == 200, snapshot
+    assert snapshot["message_page"]["prev_cursor"]
+    assert len(snapshot["terminal_turns"]) == 4
+    assert snapshot["native_turn_total"] == 15
+
+    # Active native turn not yet in messages.jsonl is unioned into native_turn_total.
+    active_tid = "native-active-16"
+    active_path = store._turn_path(sid, active_tid)
+    active_path.write_text(json.dumps(dict(
+        schema_version=CHAT_TURN_SCHEMA_VERSION, session_id=sid, turn_id=active_tid,
+        origin="native_loopx", loopx_execution=True, status="running",
+    )))
+    turns_with_active, total_with_active = store.history_turns_with_total(sid, [], active_tid)
+    assert turns_with_active == []
+    assert total_with_active == 16
+
+    # Push all native_loopx messages completely out of the 80-message tail page.
+    for push in range(45):
+        store.append_message(sid, turn_id=f"push-{push}", role="user", text="chat", origin="web")
+        store.append_message(sid, turn_id=f"push-{push}", role="agent", text="ack", origin="web")
+    status_zero_tail, snapshot_zero_tail = request(url)
+    assert status_zero_tail == 200, snapshot_zero_tail
+    assert snapshot_zero_tail["terminal_turns"] == []
+    assert snapshot_zero_tail["native_turn_total"] == 15
+
+    # Malformed journal fails closed (omits native_turn_total instead of returning partial count).
+    msg_file = store._session_dir(sid) / "messages.jsonl"
+    with msg_file.open("a", encoding="utf-8") as fh:
+        fh.write("{not-valid-json\n")
+    turns_corrupt, total_corrupt = store.history_turns_with_total(sid, [], None)
+    assert turns_corrupt == []
+    assert total_corrupt is None

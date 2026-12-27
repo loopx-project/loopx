@@ -77,6 +77,8 @@ export interface GoalInlineTurnsCoverage {
   sessionsTotal: number;
   turnsReturned: number;
   truncated: boolean;
+  autoCountExact?: boolean;
+  turnNumbersExact?: boolean;
 }
 
 export interface GoalInlineTurnsResponse {

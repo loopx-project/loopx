@@ -4006,6 +4006,7 @@ export const en: Messages = {
   'loopx.pulse.addMonitor': 'Add a scheduled patrol',
   'loopx.pulse.addMonitorPrompt': 'Add a scheduled patrol to this Goal. Check key progress and blockers on a cadence, and stay quiet when nothing material changes.',
   'loopx.home.turn': (n: number) => `Turn ${n}`,
+  'loopx.home.recentTurns': (n: number) => n === 1 ? 'Recent 1 turn' : `Recent ${n} turns`,
   'loopx.home.remaining': (n: number) => `${n}% budget left`,
   'loopx.home.monitoring': 'Telemetry and surface actions',
   'loopx.home.more': (page: number, total: number) => `More · ${page}/${total}`,

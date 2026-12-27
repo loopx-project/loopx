@@ -20,6 +20,7 @@ import {
   loadTurnFromPath,
   messagesPath,
   nativeResultPath,
+  nodeErrCode,
   opaqueId,
   openRegularNoFollow,
   parseHeldLocks,
@@ -87,6 +88,67 @@ const NATIVE_CONTEXT_FIELDS = new Set([
 const PLANNED_METHODS = new Set(["thread/start", "thread/resume", "thread/fork"]);
 
 const TAIL_READ_BYTES = 512 * 1024;
+const MAX_NATIVE_TURN_COUNT_BYTES = 16 * 1024 * 1024;
+
+// Fail closed (return null) on unreadable, symlinked, corrupt, or oversized journals
+// so callers never fabricate an exact total from a partial read.
+async function countNativeSessionTurns(
+  paths: ChatStorePaths,
+  sessionId: string,
+  activeTurnId: string | null,
+): Promise<number | null> {
+  const mPath = messagesPath(paths, sessionId);
+  const turnIds = new Set<string>();
+  try {
+    await assertContainedNonSymlink(paths, mPath);
+    let handle;
+    try {
+      handle = await openRegularNoFollow(mPath);
+    } catch (error) {
+      if (nodeErrCode(error) !== "ENOENT") return null;
+      handle = null;
+    }
+    if (handle !== null) {
+      let buf: Buffer;
+      try {
+        const info = await handle.stat();
+        if (info.size > MAX_NATIVE_TURN_COUNT_BYTES) return null;
+        buf = await handle.readFile();
+      } finally {
+        await handle.close();
+      }
+      const { rows } = decodeChatJournalLines(buf, true);
+      for (const row of rows) {
+        if (
+          row.role === "user" &&
+          row.origin === "native_loopx" &&
+          (row.session_id === undefined || row.session_id === null || row.session_id === sessionId) &&
+          typeof row.turn_id === "string" &&
+          row.turn_id.trim()
+        ) {
+          turnIds.add(row.turn_id);
+        }
+      }
+    }
+    if (activeTurnId && !turnIds.has(activeTurnId)) {
+      const activePath = turnPath(paths, sessionId, activeTurnId);
+      await assertContainedNonSymlink(paths, activePath);
+      const activeTurn = (await loadTurnFromPath(activePath, paths))?.value;
+      if (
+        activeTurn &&
+        activeTurn.session_id === sessionId &&
+        activeTurn.turn_id === activeTurnId &&
+        (activeTurn.origin === "native_loopx" ||
+          (isRecord(activeTurn.loopx_request) && activeTurn.loopx_request.operation === "native_turn"))
+      ) {
+        turnIds.add(activeTurnId);
+      }
+    }
+    return turnIds.size;
+  } catch {
+    return null;
+  }
+}
 
 function scheduledTaskCompletionRequest(turn: JsonObject): JsonObject | null {
   const request = turn.loopx_request;
@@ -170,6 +232,10 @@ export async function historyTurns(params: JsonObject): Promise<JsonObject> {
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const ids = params.turn_ids;
   if (!Array.isArray(ids) || ids.length > 200) throwChatValueError("expected a bounded history page");
+  const activeTurnId =
+    typeof params.active_turn_id === "string" && params.active_turn_id.trim()
+      ? params.active_turn_id.trim()
+      : null;
   const turns: JsonObject[] = [];
   for (const id of new Set(ids)) {
     const turnId = requireNonEmptyString(id, "turn_id");
@@ -184,7 +250,8 @@ export async function historyTurns(params: JsonObject): Promise<JsonObject> {
       ...(isRecord(native) ? { response: { native_loopx: historyExecution(native) } } : {}),
     });
   }
-  return { turns };
+  const nativeTurnTotal = await countNativeSessionTurns(paths, sessionId, activeTurnId);
+  return nativeTurnTotal === null ? { turns } : { turns, native_turn_total: nativeTurnTotal };
 }
 
 export async function previousReplyTurns(params: JsonObject): Promise<JsonObject> {

@@ -27,6 +27,20 @@ class ChatTurnCompletionMixin:
         result = chat_store_transact(self.root.parent, "turn.history", {"session_id": session_id, "turn_ids": ids})
         return result["turns"]
 
+    def history_turns_with_total(
+        self, session_id: str, messages: list[dict], active_turn_id: str | None,
+    ) -> tuple[list[dict], int | None]:
+        ids = [row["turn_id"] for row in messages if row.get("role") == "user"
+               and row.get("origin") == "native_loopx" and row.get("session_id", session_id) == session_id
+               and row.get("turn_id") and row["turn_id"] != active_turn_id]
+        params: dict[str, Any] = {"session_id": session_id, "turn_ids": ids}
+        if active_turn_id:
+            params["active_turn_id"] = active_turn_id
+        result = chat_store_transact(self.root.parent, "turn.history", params)
+        raw_total = result.get("native_turn_total")
+        total = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0 else None
+        return result["turns"], total
+
     def previous_reply_turn(self, session_id: str, *, before_turn_id: str | None = None) -> dict[str, Any] | None:
         turns = chat_store_transact(
             self.root.parent, "turn.previous_replies",
