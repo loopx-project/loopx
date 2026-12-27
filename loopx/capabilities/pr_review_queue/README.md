@@ -257,6 +257,19 @@ metadata. Offline saved-packet checking proves consistency only. The bounded
 reader may retain recorded identity with `active_turn_verified=false` when the
 opening event is outside its window.
 
+For profiled public seats review-a and review-b, preserve the four opening
+lines from the actionable template. Replace MODEL and PROVIDER when self-reporting.
+The inline role describes the configured function. The next lines identify
+review capacity, public seat and exact commit. For example
+
+    Reviewer: model_agent · MODEL · PROVIDER · self_reported · role=ROLE
+    Reviewer-Role: review_agent
+    Review-Agent: review-b
+    Head: FULL_HEAD_OID
+
+The checker rejects missing, conflicting or repeated seat markers. Attribution
+does not prove independence or grant approval. Historical readback is unchanged.
+
 The same body validator is used for published review readback and merge readiness.
 Behavior-bearing reviews also fill the existing
 `observable_semantics.decision_text_assessment`: inspect agent-consumed prose
