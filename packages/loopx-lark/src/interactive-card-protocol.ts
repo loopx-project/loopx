@@ -428,6 +428,34 @@ export function buildResolvedApprovalCard(input: ResolvedApprovalCardInput): Ren
   return finalizeCard(card, `[LoopX] ${state.tag} · ${actionTitle}`, 0);
 }
 
+/** Clip from the tail so labels that share a long prefix stay distinguishable. */
+function tailClipRunes(text: string, max: number): string {
+  if (max <= 0) return '';
+  const runes = [...text];
+  if (runes.length <= max) return text;
+  if (max === 1) return '…';
+  return '…' + runes.slice(-(max - 1)).join('');
+}
+
+/**
+ * Visible option labels for one select at a given compression level. A level is
+ * usable only when every option keeps a distinct visible label: conflicting
+ * prefixes fall back to tail-preserving labels, and unresolvable conflicts mean
+ * the caller must fall back to web completion instead of shipping an ambiguous
+ * choice.
+ */
+function distinctOptionLabels(labels: readonly string[], maxRunes: number): string[] | null {
+  const normalized = labels.map(label => oneLine(maskFeishuEmails(label)));
+  const prefix = normalized.map(label => clipRunes(label, maxRunes));
+  if (new Set(prefix).size === prefix.length) return prefix;
+  const tail = normalized.map(label => tailClipRunes(label, maxRunes));
+  const counts = new Map<string, number>();
+  for (const label of prefix) counts.set(label, (counts.get(label) ?? 0) + 1);
+  const hybrid = prefix.map((label, idx) => ((counts.get(label) ?? 0) === 1 ? label : tail[idx]));
+  if (new Set(hybrid).size === hybrid.length) return hybrid;
+  return null;
+}
+
 export interface InputCardInput {
   inputId: string;
   threadId: string;
@@ -472,6 +500,7 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   let bodyElements: Array<Record<string, unknown>> = [];
   let bodyFallbackText = '';
   let isForm = false;
+  let formLabelsUnresolvable = false;
   // Question prompts (form branch) rendered inside the form so they survive compaction.
   let questionLines: string[] = [];
   const singleQuestionMd = single && !single.multiple && single.options.length > 0 && single.options.length <= 4
@@ -481,39 +510,45 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   // Parameterized form renderer: question prompts, option descriptions (full card only),
   // select/input controls and the submit button. labelMaxRunes / promptMaxRunes shrink
   // display text under budget pressure while opt.value and callbacks stay exact.
-  const buildFormElements = (opts: { includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }): Array<Record<string, unknown>> =>
-    normalized.flatMap((q, qIdx) => {
-      const els: Array<Record<string, unknown>> = [];
-      els.push(mdElement(clipRunes(questionLines[qIdx] ?? '', opts.promptMaxRunes)));
+  const buildFormElements = (opts: { includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }): Array<Record<string, unknown>> | null => {
+    const elements: Array<Record<string, unknown>> = [];
+    for (let qIdx = 0; qIdx < normalized.length; qIdx += 1) {
+      const q = normalized[qIdx];
+      elements.push(mdElement(clipRunes(questionLines[qIdx] ?? '', opts.promptMaxRunes)));
+      const optionLabels = q.options.length > 0
+        ? distinctOptionLabels(q.options.map(opt => opt.label), opts.labelMaxRunes)
+        : [];
+      if (optionLabels === null) return null;
       if (opts.includeDescriptions) {
         const descLines = q.options
           .filter(opt => opt.description)
           .map(opt => `- ${clipRunes(oneLine(maskFeishuEmails(opt.label)), opts.labelMaxRunes)}：${clipRunes(oneLine(maskFeishuEmails(opt.description ?? '')), 80)}`)
           .join('\n');
-        if (descLines) els.push(mdElement(descLines));
+        if (descLines) elements.push(mdElement(descLines));
       }
       if (q.options.length > 0) {
-        els.push({
+        elements.push({
           tag: q.multiple ? 'multi_select_static' : 'select_static',
           name: `q_${qIdx}`,
           placeholder: { tag: 'plain_text', content: q.multiple ? '选择一项或多项' : '请选择一项' },
           width: 'fill',
-          options: q.options.map(opt => ({
-            text: { tag: 'plain_text', content: clipRunes(oneLine(maskFeishuEmails(opt.label)), opts.labelMaxRunes) },
+          options: q.options.map((opt, idx) => ({
+            text: { tag: 'plain_text', content: optionLabels[idx] },
             value: opt.value,
           })),
         });
       }
       if (q.freeText || q.customFieldId || q.options.length === 0) {
-        els.push({
+        elements.push({
           tag: 'input',
           name: `c_${qIdx}`,
           placeholder: { tag: 'plain_text', content: q.options.length > 0 ? '或填写自定义回答（可选）' : '请输入回答…' },
           width: 'fill',
         });
       }
-      return els;
-    });
+    }
+    return elements;
+  };
 
   if (single && !single.multiple && single.options.length > 0 && single.options.length <= 4) {
     if (singleQuestionMd) {
@@ -571,23 +606,28 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
       return `**${prefix}${clipRunes(oneLine(maskFeishuEmails(q.question)), 240)}**`;
     });
 
-    actionElements.push({
-      tag: 'form',
-      name: `input_form_${input.inputId.slice(0, 8)}`,
-      vertical_spacing: '8px',
-      elements: [
-        ...buildFormElements({ includeDescriptions: true, labelMaxRunes: 60, promptMaxRunes: 240 }),
-        {
-          tag: 'button',
-          name: 'submit_form',
-          text: { tag: 'plain_text', content: '提交回答' },
-          type: 'primary_filled',
-          size: 'small',
-          form_action_type: 'submit',
-          value: { a: 'input_form', id: input.inputId },
-        },
-      ],
-    });
+    const initialFormElements = buildFormElements({ includeDescriptions: true, labelMaxRunes: 60, promptMaxRunes: 240 });
+    if (initialFormElements === null) {
+      formLabelsUnresolvable = true;
+    } else {
+      actionElements.push({
+        tag: 'form',
+        name: `input_form_${input.inputId.slice(0, 8)}`,
+        vertical_spacing: '8px',
+        elements: [
+          ...initialFormElements,
+          {
+            tag: 'button',
+            name: 'submit_form',
+            text: { tag: 'plain_text', content: '提交回答' },
+            type: 'primary_filled',
+            size: 'small',
+            form_action_type: 'submit',
+            value: { a: 'input_form', id: input.inputId },
+          },
+        ],
+      });
+    }
   } else {
     // More than 6 questions: the card cannot host a form for them all, so it lists the
     // questions and points at LoopX. The list is shrinkable body text, not an action surface.
@@ -628,6 +668,18 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   }
   fullBodyText += bodyFallbackText;
 
+  if (formLabelsUnresolvable) {
+    // Every compression level leaves confusable option labels, so never ship a
+    // form whose visible choices collapse into one; point at web completion and
+    // keep the cancel / open actions.
+    const webFallback = makeCard(title, 'action', [
+      ...leadElements,
+      mdElement('选项标签无法区分，请前往 LoopX 网页端完成提交。'),
+      ...actionElements,
+    ], { tag: '待回答', summary });
+    return finalizeCard(webFallback, inputFallbackLines(input, title, planText, single, normalized, url, hint), 3);
+  }
+
   const buildCard = (bodyEls: Array<Record<string, unknown>>): FeishuCardPayload =>
     makeCard(title, 'action', [
       ...leadElements,
@@ -666,30 +718,34 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
   if (isForm) {
     // Wrap the compacted form controls + submit button in the same form container the
     // full card uses, so degraded tiers stay answerable (submit_form never dropped).
-    const formCard = (planMd: string, formOpts: { includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }): FeishuCardPayload => makeCard(title, 'action', [
-      ...leadElements,
-      ...(planMd ? [mdElement(planMd)] : []),
-      {
-        tag: 'form',
-        name: `input_form_${input.inputId.slice(0, 8)}`,
-        vertical_spacing: '8px',
-        elements: [
-          ...buildFormElements(formOpts),
-          {
-            tag: 'button',
-            name: 'submit_form',
-            text: { tag: 'plain_text', content: '提交回答' },
-            type: 'primary_filled',
-            size: 'small',
-            form_action_type: 'submit',
-            value: { a: 'input_form', id: input.inputId },
-          },
-        ],
-      },
-      // The footer actions (cancel / open-in-LoopX) are part of every other tier;
-      // degraded form tiers must keep them answerable too.
-      ...actionElements.filter(el => el.tag !== 'form'),
-    ], { tag: '待回答', summary });
+    const formCard = (planMd: string, formOpts: { includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }): FeishuCardPayload | null => {
+      const formElements = buildFormElements(formOpts);
+      if (formElements === null) return null;
+      return makeCard(title, 'action', [
+        ...leadElements,
+        ...(planMd ? [mdElement(planMd)] : []),
+        {
+          tag: 'form',
+          name: `input_form_${input.inputId.slice(0, 8)}`,
+          vertical_spacing: '8px',
+          elements: [
+            ...formElements,
+            {
+              tag: 'button',
+              name: 'submit_form',
+              text: { tag: 'plain_text', content: '提交回答' },
+              type: 'primary_filled',
+              size: 'small',
+              form_action_type: 'submit',
+              value: { a: 'input_form', id: input.inputId },
+            },
+          ],
+        },
+        // The footer actions (cancel / open-in-LoopX) are part of every other tier;
+        // degraded form tiers must keep them answerable too.
+        ...actionElements.filter(el => el.tag !== 'form'),
+      ], { tag: '待回答', summary });
+    };
     const planSnippet = (maxRunes: number): string =>
       clipMarkdownSafe(planText || '', maxRunes, '\n…');
     const ladder: Array<{ includeDescriptions: boolean; labelMaxRunes: number; promptMaxRunes: number }> = [
@@ -704,15 +760,25 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
     for (let i = 0; i < ladder.length; i += 1) {
       const planMax = i < planCaps.length ? planCaps[i] : 80;
       const candidate = formCard(planSnippet(planMax), ladder[i]);
-      if (fitsFeishuCardBudget(candidate)) {
+      if (candidate !== null && fitsFeishuCardBudget(candidate)) {
         return finalizeCard(candidate, inputFallbackLines(input, title, planText, single, normalized, url, hint), 2);
       }
     }
     // Last resort: bare form with the smallest plan snippet.
     const bare = formCard(planSnippet(80), { includeDescriptions: false, labelMaxRunes: 4, promptMaxRunes: 40 });
-    if (fitsFeishuCardBudget(bare)) {
+    if (bare !== null && fitsFeishuCardBudget(bare)) {
       return finalizeCard(bare, inputFallbackLines(input, title, planText, single, normalized, url, hint), 3);
     }
+    // No distinguishable form fits: fall back to web completion with the
+    // cancel / open actions intact instead of shipping ambiguous choices.
+    const planTail = planSnippet(80);
+    const webFallback = makeCard(title, 'action', [
+      ...leadElements,
+      ...(planTail ? [mdElement(planTail)] : []),
+      mdElement('卡片内容超出飞书展示限制，请前往 LoopX 网页端完成提交。'),
+      ...actionElements.filter(el => el.tag !== 'form'),
+    ], { tag: '待回答', summary });
+    return finalizeCard(webFallback, inputFallbackLines(input, title, planText, single, normalized, url, hint), 3);
   }
 
   // Fallback 3: shrink the single body block through caps while actions stay pinned.

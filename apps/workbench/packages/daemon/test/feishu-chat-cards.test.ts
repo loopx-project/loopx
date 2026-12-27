@@ -1315,3 +1315,83 @@ test('oversize option lists keep the cancel and open-in-LoopX actions in the min
   assert.equal(fitsFeishuCardBudget(approval.card), true, `500-option approval must fit: ${cardByteLength(approval.card)} bytes`);
   assert.ok(approval.cardJson.includes('"type":"open_url"') && approval.cardJson.includes(threadUrl), 'the open-in-LoopX link survives the approval minimal fallback');
 });
+
+test('compressed form keeps every option label distinguishable for shared-prefix choices', () => {
+  const sharedPrefix = '华东区域生产服务发布目标环境'.repeat(2);
+  const options = Array.from({ length: 40 }, (_, idx) => ({
+    value: `v${idx}`,
+    label: `${sharedPrefix}-${idx}`,
+  }));
+  const card = buildInputCard({
+    inputId: 'inp-shared-prefix',
+    threadId: 't-1',
+    threadTitle: '环境发布',
+    title: '环境发布',
+    questions: Array.from({ length: 6 }, (_, qi) => ({
+      id: `sp${qi}`,
+      question: `第 ${qi + 1} 题：请选择目标环境`,
+      options,
+    })),
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true, `shared-prefix 6x40 form must fit: ${cardByteLength(card.card)} bytes`);
+  const callbacks = collectCallbackValues(card.card.body.elements);
+  assert.ok(callbacks.some(value => value.a === 'input_form'), 'submit_form survives');
+  assert.ok(callbacks.some(value => value.a === 'input_cancel'), 'cancel survives');
+
+  const selects: Array<Array<{ text: { content: string }; value: string }>> = [];
+  const walk = (els: readonly Record<string, unknown>[]): void => {
+    for (const el of els) {
+      if (Array.isArray(el.elements)) walk(el.elements as Record<string, unknown>[]);
+      if (Array.isArray(el.columns)) walk(el.columns as Record<string, unknown>[]);
+      if ((el.tag === 'select_static' || el.tag === 'multi_select_static') && Array.isArray(el.options)) {
+        selects.push(el.options as Array<{ text: { content: string }; value: string }>);
+      }
+    }
+  };
+  walk(card.card.body.elements);
+  assert.equal(selects.length, 6, 'all six select controls survive');
+  for (const select of selects) {
+    assert.equal(select.length, 40);
+    const contents = select.map(option => option.text.content);
+    assert.equal(new Set(contents).size, 40, `option labels must stay distinguishable: ${contents.join(' | ')}`);
+    for (const option of select) {
+      assert.ok(option.text.content.includes(option.value.slice(1)), `label ${option.text.content} must distinguish ${option.value}`);
+      assert.ok(option.value.startsWith('v'), 'exact callback value preserved');
+    }
+  }
+});
+
+test('identical option labels fall back to web completion with cancel instead of an ambiguous form', () => {
+  const card = buildInputCard({
+    inputId: 'inp-ambiguous',
+    threadId: 't-1',
+    threadTitle: '环境选择',
+    title: '环境选择',
+    questions: [
+      {
+        id: 'amb0',
+        question: '选择目标环境',
+        options: [
+          { value: 'prod', label: '目标环境' },
+          { value: 'staging', label: '目标环境' },
+        ],
+      },
+      {
+        id: 'amb1',
+        question: '选择区域',
+        options: [
+          { value: 'cn', label: '华东' },
+          { value: 'us', label: '美西' },
+        ],
+      },
+    ],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true, `web fallback must fit: ${cardByteLength(card.card)} bytes`);
+  const callbacks = collectCallbackValues(card.card.body.elements);
+  assert.ok(!callbacks.some(value => value.a === 'input_form'), 'ambiguous labels must not ship a submit button');
+  assert.ok(!card.cardJson.includes('"select_static"'), 'ambiguous labels must not ship a select control');
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('选项标签无法区分'), 'web completion notice explains the fallback');
+  assert.ok(text.includes('请前往 LoopX 网页端完成提交'), 'web completion guidance is visible');
+  assert.ok(callbacks.some(value => value.a === 'input_cancel'), 'cancel action stays on the web fallback');
+});
