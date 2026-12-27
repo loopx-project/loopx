@@ -1,39 +1,47 @@
 /**
- * Chrome-style composer collapse on conversation scroll.
+ * Chrome-style composer collapse while reading conversation history.
  *
- * Reading history upward should give the transcript the space the floating
- * composer occupies; scrolling toward new content collapses it until the
- * user reaches the composer or focuses the input. Pure decision logic keeps
- * the gesture thresholds testable without a DOM.
+ * Conversations begin anchored at the bottom (`nearBottom = true`), so scrolling
+ * away from the bottom to read earlier messages collapses the floating composer
+ * and gives the transcript the full bottom area. Reaching the bottom again,
+ * focusing/typing, opening a dock drawer/voice session, or tapping the restore
+ * button brings the composer back. Programmatic scrolls (streaming tokens,
+ * layout changes) preserve the current collapsed state instead of yanking the
+ * composer open mid-read.
  */
 
-export const COMPOSER_SCROLL_THRESHOLD_PX = 12;
+export const COMPOSER_SCROLL_THRESHOLD_PX = 16;
+export const COMPOSER_MIN_SCROLLABLE_PX = 160;
 
 export interface ComposerScrollState {
   collapsed: boolean;
   lastScrollTop: number;
 }
 
+export interface ComposerScrollOptions {
+  userInitiated: boolean;
+  keepOpen: boolean;
+  nearBottom: boolean;
+  maxScrollTop: number;
+}
+
 export function decideComposerCollapse(
   previous: ComposerScrollState,
   nextScrollTop: number,
-  options: { userInitiated: boolean; focused: boolean; nearBottom: boolean },
+  options: ComposerScrollOptions,
 ): ComposerScrollState {
-  if (!options.userInitiated || options.focused) {
-    return { collapsed: false, lastScrollTop: nextScrollTop };
+  const maxTop = Number.isFinite(options.maxScrollTop) ? Math.max(0, options.maxScrollTop) : 0;
+  const clamped = Number.isFinite(nextScrollTop) ? Math.max(0, Math.min(nextScrollTop, maxTop)) : 0;
+
+  if (options.keepOpen || options.nearBottom || maxTop < COMPOSER_MIN_SCROLLABLE_PX) {
+    return { collapsed: false, lastScrollTop: clamped };
   }
-  const delta = nextScrollTop - previous.lastScrollTop;
+  if (!options.userInitiated) {
+    return { collapsed: previous.collapsed, lastScrollTop: clamped };
+  }
+  const delta = clamped - previous.lastScrollTop;
   if (Math.abs(delta) < COMPOSER_SCROLL_THRESHOLD_PX) {
     return previous;
   }
-  if (delta > 0) {
-    // Scrolling toward newer content: collapse only once the thread can
-    // actually move; a bottom-anchored view has nowhere to scroll.
-    return {
-      collapsed: !options.nearBottom && nextScrollTop > COMPOSER_SCROLL_THRESHOLD_PX,
-      lastScrollTop: nextScrollTop,
-    };
-  }
-  // Scrolling back toward history always restores the composer.
-  return { collapsed: false, lastScrollTop: nextScrollTop };
+  return { collapsed: true, lastScrollTop: clamped };
 }

@@ -962,12 +962,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [permissionSignal, setPermissionSignal] = useState(0);
   const [modelSignal, setModelSignal] = useState(0);
   const [atBottom, setAtBottom] = useState(true);
-  // Chrome-style composer collapse while reading history: the floating composer
-  // slides away after scrolling toward newer content; a small restore button
-  // (or focusing the input) brings it back.
+  // Chrome-style composer collapse while reading history: scrolling away from the
+  // bottom slides the floating composer off-screen via GPU transform; returning to
+  // the bottom, focusing/typing, opening a dock/voice overlay, or tapping the
+  // floating keyboard button restores it.
   const [composerCollapsed, setComposerCollapsed] = useState(false);
-  const composerScrollRef = useRef<{ lastTop: number }>({ lastTop: 0 });
+  const composerSlotRef = useRef<HTMLDivElement>(null);
+  const composerScrollRef = useRef<{ collapsed: boolean; lastScrollTop: number }>({ collapsed: false, lastScrollTop: 0 });
   const composerFocusedRef = useRef(false);
+  const setComposerCollapsedState = useCallback((next: boolean) => {
+    composerScrollRef.current.collapsed = next;
+    setComposerCollapsed(prev => (prev === next ? prev : next));
+  }, []);
   // The thread has turns older than the ones loaded; they are fetched a page at a time.
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -2132,36 +2138,55 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     else if (byHand) stickToBottom.current = false;
     readingPosition.capture();
     setAtBottom(near);
-    const decision = decideComposerCollapse(
-      { collapsed: composerCollapsed, lastScrollTop: composerScrollRef.current.lastTop },
-      el.scrollTop,
-      { userInitiated: byHand, focused: composerFocusedRef.current, nearBottom: near },
+    const slot = composerSlotRef.current;
+    const hasDraft = Boolean(slot?.querySelector<HTMLTextAreaElement>('.composer textarea')?.value.trim());
+    const hasOpenOverlay = Boolean(
+      slot?.querySelector('[aria-expanded="true"], .wb-sup-card, .pop-panel, .command-menu, .coord-mention-menu, .action-sheet, [data-testid="goal-todo-dock-checklist"]')
+      || mainRef.current?.querySelector('.selection-menu.docked'),
     );
-    composerScrollRef.current.lastTop = decision.lastScrollTop;
+    const keepOpen = composerFocusedRef.current
+      || mainDockTab !== null
+      || voice.state.active
+      || Boolean(voice.state.error)
+      || hasDraft
+      || hasOpenOverlay
+      || goalTurns.turns.some(item => item.status === 'needs_user' && Boolean(item.gate));
+    const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const decision = decideComposerCollapse(
+      composerScrollRef.current,
+      el.scrollTop,
+      { userInitiated: byHand, keepOpen, nearBottom: near, maxScrollTop },
+    );
+    composerScrollRef.current = decision;
     setComposerCollapsed(prev => (prev === decision.collapsed ? prev : decision.collapsed));
   };
 
-  // Reset collapse per thread and react to composer focus (keyboard/tap).
+  // Reset collapse per thread and keep focus/inert state synchronized with the visible composer slot.
   useEffect(() => {
+    composerScrollRef.current = { collapsed: false, lastScrollTop: scrollerRef.current?.scrollTop ?? 0 };
     setComposerCollapsed(false);
-    composerScrollRef.current.lastTop = scrollerRef.current?.scrollTop ?? 0;
     composerFocusedRef.current = false;
-  }, [selectedId]);
+  }, [selectedId, onPage]);
+
+  useLayoutEffect(() => {
+    const slot = composerSlotRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (slot) slot.inert = composerCollapsed;
+  }, [composerCollapsed, selectedId, onPage, hostUp]);
 
   useEffect(() => {
-    const slot = mainRef.current?.querySelector<HTMLElement>(':scope > .composer-slot');
+    const slot = composerSlotRef.current;
     if (!slot) return;
-    const isComposerTarget = (target: EventTarget | null) =>
+    const isInputOrMenuFocus = (target: EventTarget | null) =>
       target instanceof HTMLElement && slot.contains(target)
-      && Boolean(target.closest('textarea, input, [contenteditable="true"], .command-menu, .action-sheet'));
+      && Boolean(target.closest('textarea, input, select, [contenteditable="true"], .command-menu, .coord-mention-menu, .action-sheet, .pop-panel'));
     const onFocusIn = (event: FocusEvent) => {
-      if (isComposerTarget(event.target)) {
+      if (isInputOrMenuFocus(event.target)) {
         composerFocusedRef.current = true;
-        setComposerCollapsed(false);
+        setComposerCollapsedState(false);
       }
     };
     const onFocusOut = (event: FocusEvent) => {
-      if (isComposerTarget(event.target) && !(event.relatedTarget instanceof Node && slot.contains(event.relatedTarget))) {
+      if (isInputOrMenuFocus(event.target) && !isInputOrMenuFocus(event.relatedTarget)) {
         composerFocusedRef.current = false;
       }
     };
@@ -2171,14 +2196,20 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', onFocusOut);
     };
-  }, [selectedId]);
+  }, [selectedId, onPage, hostUp, setComposerCollapsedState]);
 
   const expandComposer = useCallback(() => {
-    setComposerCollapsed(false);
-    composerFocusedRef.current = false;
-    const input = mainRef.current?.querySelector<HTMLTextAreaElement>('.composer-slot .composer textarea');
-    input?.focus({ preventScroll: true });
-  }, []);
+    setComposerCollapsedState(false);
+    const slot = composerSlotRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (slot) slot.inert = false;
+    requestAnimationFrame(() => {
+      const input = composerSlotRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea');
+      if (input) {
+        input.focus({ preventScroll: true });
+        composerFocusedRef.current = document.activeElement === input;
+      }
+    });
+  }, [setComposerCollapsedState]);
 
   // The turn a search led to: shown once it is on the page, which for an old turn means fetching back to it.
   useEffect(() => {
@@ -2209,6 +2240,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     if (!el) return;
     stickToBottom.current = true;
     setAtBottom(true);
+    setComposerCollapsedState(false);
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
@@ -4363,6 +4395,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   isGoalMainThreadRef.current = (thread) =>
     !dispatchedParentByChild.has(thread.id) && isGoalMainConversationThread(thread, goalMainThreadIds);
   const [mainDockTab, setMainDockTab] = useState<MainDockTab | null>(null);
+  useEffect(() => {
+    if (mainDockTab !== null || voice.state.active || voice.state.error) {
+      setComposerCollapsedState(false);
+    }
+  }, [mainDockTab, voice.state.active, voice.state.error, setComposerCollapsedState]);
   const [dispatchPresets, setDispatchPresets] = useState<DispatchPresetSettings>(EMPTY_DISPATCH_PRESET_SETTINGS);
   const [activeGoalTodos, setActiveGoalTodos] = useState<LoopxTodoTask[]>([]);
 
@@ -5718,21 +5755,21 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         </div>
         )}
 
-        <div className="jump-anchor">
+        <div className={`jump-anchor${composerCollapsed ? ' is-composer-collapsed' : ''}`}>
           {selected && !onPage && composerCollapsed && (
-            <button className="jump-btn composer-restore-btn" type="button" aria-label={t('app.composerShow')} title={t('app.composerShow')} onClick={expandComposer}>
+            <button className="jump-btn composer-restore-btn" data-testid="composer-restore-btn" type="button" aria-label={t('app.composerShow')} title={t('app.composerShow')} onClick={expandComposer}>
               <IconKeyboard size={17} />
             </button>
           )}
           {selected && !onPage && !atBottom && (
-            <button className="jump-btn" aria-label={t('app.toBottom')} onClick={jumpToBottom}>
+            <button className="jump-btn" data-testid="jump-to-bottom-btn" type="button" aria-label={t('app.toBottom')} onClick={jumpToBottom}>
               <IconArrowDown size={17} />
             </button>
           )}
         </div>
 
         {!onPage && !(host && !hostUp) && (
-        <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}${composerCollapsed ? ' is-collapsed' : ''}`}>
+        <div ref={composerSlotRef} aria-hidden={composerCollapsed || undefined} className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}${composerCollapsed ? ' is-collapsed' : ''}`}>
         {selected && selectedMainGoalId && !controllerSuppressed && !voice.state.active && !handoffActive && (
           <>
           <TurnFeedback control={goalTurns} />
