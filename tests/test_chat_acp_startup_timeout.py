@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from loopx.chat.acp import ACP_INITIALIZE_TIMEOUT_DEFAULT_SEC, ACPStdioAdapter
+from loopx.chat.acp import ACPStdioAdapter
 from loopx.chat.endpoints import AgentEndpointRegistry
 from loopx.chat.runtime import ChatRuntimeController
 from loopx.chat.store import ChatSessionStore
@@ -72,8 +72,8 @@ def _observe_startup(
     monkeypatch: pytest.MonkeyPatch,
     *,
     complete_initialize: bool,
-) -> tuple[list[tuple[str, float]], list[ACPStdioAdapter]]:
-    requests: list[tuple[str, float]] = []
+) -> tuple[list[tuple[str, float | None]], list[ACPStdioAdapter]]:
+    requests: list[tuple[str, float | None]] = []
     adapters: list[ACPStdioAdapter] = []
     original_request = ACPStdioAdapter._request
 
@@ -89,7 +89,7 @@ def _observe_startup(
         if complete_initialize and method == "initialize":
             # Isolate the session deadline from interpreter/coverage startup.
             # Record start's original limit; initialize still uses real RPC.
-            kwargs["timeout_sec"] = ACP_INITIALIZE_TIMEOUT_DEFAULT_SEC
+            kwargs["timeout_sec"] = None
         return original_request(adapter, method, params, **kwargs)
 
     monkeypatch.setattr(ACPStdioAdapter, "_request", observe)
@@ -154,7 +154,8 @@ def test_acp_explicit_short_startup_limit_rejects_and_reaps_peer(
     _assert_reaped(adapters)
 
 
-def test_chat_runtime_uses_default_acp_session_startup_window(tmp_path: Path) -> None:
+def test_chat_runtime_waits_for_acp_startup_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    requests, _ = _observe_startup(monkeypatch, complete_initialize=False)
     store = ChatSessionStore(tmp_path / "runtime")
     registry = AgentEndpointRegistry(store.root)
     command = _command(tmp_path, name="controller-default")
@@ -179,6 +180,7 @@ def test_chat_runtime_uses_default_acp_session_startup_window(tmp_path: Path) ->
         objective="Exercise the default ACP session startup window.",
         mode="new",
     )
+    assert requests[:2] == [("initialize", None), ("session/new", None)]
     assert was_resumed is False
     controller.close_session(str(session["session_id"]))
 

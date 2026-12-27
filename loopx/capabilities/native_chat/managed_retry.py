@@ -6,7 +6,6 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from functools import lru_cache
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -775,7 +774,7 @@ def quota_recovery_probe(
                 and prior.get("error_code") == "resume_failed"):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
-            tail = service.store.previous_reply_turns(sid, errors_only=True)
+            tail = service.store.previous_reply_turns(sid, errors_only=True, limit=2)
             if next(tail, None) != prior or not (first := next(tail, None)):
                 return None
             for failed in (first, prior):
@@ -1011,7 +1010,7 @@ def direct_progress_in_gap(
     else:
         # A failed choice has no settlement. Only its immediate successor
         # can bridge it; keep the original attempt if the tail is truncated.
-        adjacent = store.previous_reply_turns(sid, before_turn_id=before)
+        adjacent = store.previous_reply_turns(sid, before_turn_id=before, limit=2)
         direct = next(adjacent, None)
         if next(adjacent, None) != prior:
             return None
@@ -1424,7 +1423,7 @@ def _review_retry(
             # A lookup miss inspected the entire session. Only the contiguous
             # prefix just read is expected. Other suffixes imply a gap or fork.
             retries.difference_update(seen)
-            if retries or next(service.store.previous_reply_turns(sid, errors_only=native is None), None) != prior:
+            if retries or next(service.store.previous_reply_turns(sid, errors_only=native is None, limit=1), None) != prior:
                 break
             events = service.store.recovery_events(
                 sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
@@ -1575,8 +1574,7 @@ def recent_automatic_turns(
     if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
         return []
     history = []
-    before = {"before_turn_id": before_turn_id} if before_turn_id else {}
-    for turn in islice(store.previous_reply_turns(actor["session_id"], **before), 64):
+    for turn in store.previous_reply_turns(actor["session_id"], before_turn_id=before_turn_id or None, limit=64):
         if (not automatic_advancement(turn) or not isinstance(turn.get("loopx_request"), Mapping)
                 or not completed_native_execution(turn)):
             break

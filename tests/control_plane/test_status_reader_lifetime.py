@@ -284,3 +284,127 @@ def test_goal_overview_reopen_with_disconnected_leader(
             client.close()
         for slot in list(server._status_singleflight_slots.values()):
             slot.event.wait(8)
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_workspace_polls_share_only_the_next_fresh_read(status_server, monkeypatch, fail_first):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPConnection
+
+    from loopx.chat import status_api
+
+    server, _ = status_server
+    server.selected_goal_id = None
+    started, release = threading.Event(), threading.Event()
+    reads = []
+    revision = 1
+
+    def collect(**kwargs):
+        value = int(Path(kwargs["runtime_root_override"]).name)
+        reads.append(value)
+        if len(reads) == 1:
+            started.set()
+            assert release.wait(10)
+            if fail_first:
+                raise ValueError("unavailable")
+        return {"ok": True, "observed": value}
+
+    monkeypatch.setattr(status_api, "collect_status", collect)
+    monkeypatch.setattr(status_api, "goal_read_runtime_root", lambda _: str(server.runtime_root / str(revision)))
+
+    def fetch():
+        conn = HTTPConnection(*server.server_address, timeout=15)
+        try:
+            conn.request("GET", "/status.json")
+            with conn.getresponse() as result:
+                return result.status, json.load(result).get("observed")
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first = pool.submit(fetch)
+        try:
+            assert started.wait(5)
+            waiting = [pool.submit(fetch) for _ in range(3)]
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with status_api._STATUS_SLOTS_LOCK:
+                    slot, = server._status_singleflight_slots.values()
+                    if slot.pending and len(slot.readers) == 3:
+                        break
+                time.sleep(.01)
+            else:
+                pytest.fail("refreshes failed to join the next workspace read")
+            assert reads == [1]
+            revision = 2
+        finally:
+            release.set()
+        assert first.result() == ((500, None) if fail_first else (200, 1))
+        assert [item.result() for item in waiting] == [(200, 2)] * 3
+    revision = 3
+    assert fetch() == (200, 3)
+    assert reads == [1, 2, 3]
+
+
+def test_workspace_worker_reads_each_revision_and_scoped_reads_stay_local(status_server, monkeypatch):
+    from http.client import HTTPConnection
+    from loopx.chat import status_api
+
+    server, _ = status_server
+    server.selected_goal_id = None
+    reader = server.workspace_status_reader = status_api.WorkspaceStatusReader()
+    registry = json.loads(server.registry_path.read_text())
+
+    def fetch(query=""):
+        conn = HTTPConnection(*server.server_address, timeout=60)
+        try:
+            conn.request("GET", "/status.json" + query)
+            with conn.getresponse() as response:
+                assert response.status == 200
+                return json.load(response)
+        finally:
+            conn.close()
+
+    # A spawned reader imports the real collector. The scoped handler must
+    # remain independent even when a full-workspace worker already exists.
+    monkeypatch.setattr(status_api, "collect_status", lambda **kw: {"scope": kw["goal_id"]})
+    for name in ("First", "Updated"):
+        registry["goals"][0]["display_name"] = name
+        server.registry_path.write_text(json.dumps(registry))
+        answer = fetch()
+        assert [g["display_name"] for g in answer["run_history"]["goals"]] == [name]
+        assert str(server.runtime_root) not in json.dumps(answer)
+    assert fetch("?goal_id=goal-alpha")["scope"] == "goal-alpha"
+    reader.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        reader()
+
+
+def test_workspace_worker_does_not_transport_private_exceptions(monkeypatch):
+    from loopx.chat import status_api
+
+    def unavailable(**_):
+        raise status_api.LocalCoordinationAuthorityUnavailable(
+            "private", code="canonical_authority_required", payload={"private": True},
+        )
+
+    monkeypatch.setattr(status_api, "collect_status", unavailable)
+    assert status_api._workspace_projection({}) == (None, True)
+    monkeypatch.setattr(status_api, "collect_status", lambda **_: 1 / 0)
+    assert status_api._workspace_projection({}) == (None, False)
+
+
+def test_workspace_close_releases_inflight_reads_and_bounds_backlog():
+    from loopx.chat.status_api import WorkspaceStatusReader
+
+    reader = WorkspaceStatusReader()
+    try:
+        pipes = [reader._acquire(), reader._acquire()]
+        workers = list(reader._workers.values())
+        with pytest.raises(RuntimeError, match="busy"):
+            reader()
+        assert all(worker.is_alive() for worker in workers)
+    finally:
+        reader.close()
+    assert all(pipe.closed for pipe in pipes)
+    assert all(not worker.is_alive() for worker in workers)

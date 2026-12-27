@@ -14,6 +14,7 @@ import {
   claimFileMutationLock,
   mutationLockOwner,
   releaseFileMutationLock,
+  releaseFileMutationLockClaim,
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 
 async function workspace(t: TestContext): Promise<string> {
@@ -245,6 +246,22 @@ test("token-safe release cannot remove a replacement lock", async (t) => {
     token: replacement.token,
   });
   assert.equal(await releaseFileMutationLock(target, replacement.token), true);
+});
+
+test("claim cleanup leaves a replacement inode intact even when the owner bytes match", async t => {
+  const target = join(await workspace(t), "state");
+  const lock = await acquireFileMutationLock(target);
+  const claim = await claimFileMutationLock(target, lock.token);
+  assert.ok(claim);
+  const bytes = await readFile(claim.claimPath);
+  linkSync(claim.claimPath, target + ".held");
+  await rm(claim.claimPath);
+  await writeFile(claim.claimPath, bytes);
+  await releaseFileMutationLockClaim(claim);
+  assert.deepEqual(await readFile(claim.claimPath), bytes);
+  assert.equal(await claimFileMutationLock(target, lock.token), null);
+  await rm(claim.claimPath);
+  assert.equal(await releaseFileMutationLock(target, lock.token), true);
 });
 
 test("release cleans its claim when the lock owner is replaced", async (t) => {

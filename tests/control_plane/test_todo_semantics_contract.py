@@ -46,20 +46,11 @@ from loopx.control_plane.todos.todo_semantics import (
     todo_priority_rank,
     todo_projection_sort_key,
     todo_scoped_runnable_advancement_count,
+    read_todo_summary,
     todo_summary_claim_scope_agent_id,
-    todo_summary_first_executable_item,
-    todo_summary_has_only_future_scoped_monitor_work,
-    todo_summary_monitor_due_count,
-    todo_summary_monitor_due_items,
-    todo_summary_monitor_items,
-    todo_summary_monitor_schedule_gap_count,
-    todo_summary_monitor_schedule_gap_items,
     todo_summary_monitor_writeback_contract,
     todo_summary_monitor_writeback_supported,
-    todo_summary_non_watch_only_monitor_due_items,
     todo_summary_open_count,
-    todo_summary_open_task_counts,
-    todo_summary_watch_only_monitor_due_items,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -103,22 +94,12 @@ _PINNED_EXPORTS = (
     "todo_advancement_frontier_counts",
     "todo_item_has_removed_continuation_policy",
     "todo_item_excludes_agent",
+    "read_todo_summary",
     "todo_summary_claim_scope_agent_id",
     "todo_summary_monitor_writeback_contract",
     "todo_summary_monitor_writeback_supported",
-    "todo_summary_monitor_items",
-    "_summary_monitor_items",
-    "todo_summary_monitor_due_items",
-    "todo_summary_watch_only_monitor_due_items",
-    "todo_summary_non_watch_only_monitor_due_items",
-    "todo_summary_monitor_due_count",
-    "todo_summary_monitor_schedule_gap_items",
-    "todo_summary_monitor_schedule_gap_count",
     "todo_summary_open_count",
-    "todo_summary_open_task_counts",
-    "todo_summary_has_only_future_scoped_monitor_work",
     "_positive_int",
-    "todo_summary_first_executable_item",
 )
 
 
@@ -158,8 +139,8 @@ def test_todo_semantics_split_zero_any_ceilings_and_exports() -> None:
 
     assert todo_semantics.todo_priority_label is todo_item_semantics.todo_priority_label
     assert (
-        todo_semantics.todo_summary_open_task_counts
-        is todo_summary_semantics.todo_summary_open_task_counts
+        todo_semantics.read_todo_summary
+        is todo_summary_semantics.read_todo_summary
     )
     assert TODO_STATUS_BLOCKED == "blocked"
     assert TODO_STATUS_DEFERRED == "deferred"
@@ -292,10 +273,10 @@ def test_summary_writeback_precedence_and_work_count_validation() -> None:
         "source": "legacy_ro",
     }
     assert todo_summary_monitor_writeback_supported(disabled) is False
-    assert todo_summary_monitor_due_items(disabled) == []
-    assert todo_summary_monitor_due_count(disabled) == 0
-    assert todo_summary_monitor_schedule_gap_items(disabled) == []
-    assert todo_summary_monitor_schedule_gap_count(disabled) == 0
+    assert read_todo_summary(disabled).due == []
+    assert read_todo_summary(disabled).counts["monitor_due"] == 0
+    assert read_todo_summary(disabled).gaps == []
+    assert read_todo_summary(disabled).counts["monitor_schedule_gap"] == 0
 
     precedence: dict[str, object] = {
         "claim_scope": {"agent_id": "agent-a"},
@@ -303,30 +284,22 @@ def test_summary_writeback_precedence_and_work_count_validation() -> None:
         "monitor_schedule_gap_count": 9,
         "monitor_open_items": [due_monitor, gap_monitor],
     }
-    assert todo_summary_monitor_due_count(precedence) == 7
-    assert todo_summary_monitor_schedule_gap_count(precedence) == 1
-    assert todo_summary_watch_only_monitor_due_items(
-        {"monitor_open_items": [due_monitor, watch_due]}
-    ) == [watch_due]
-    assert todo_summary_non_watch_only_monitor_due_items(
-        {"monitor_open_items": [due_monitor, watch_due]}
-    ) == [due_monitor]
+    assert read_todo_summary(precedence).counts["monitor_due"] == 7
+    assert read_todo_summary(precedence).counts["monitor_schedule_gap"] == 1
+    assert read_todo_summary({"monitor_open_items": [due_monitor, watch_due]}).watch_due == [watch_due]
+    assert read_todo_summary({"monitor_open_items": [due_monitor, watch_due]}).ordinary_due == [due_monitor]
     assert todo_summary_open_count({"open_count": "-4"}) == 0
     assert todo_summary_open_count({"open_count": "15"}) == 15
-    assert todo_summary_first_executable_item(
-        {
+    assert read_todo_summary({
             "first_executable_items": [
                 due_monitor,
                 {"todo_id": "a1", "status": "open", "task_class": TODO_TASK_CLASS_ADVANCEMENT},
             ]
-        }
-    ) == {"todo_id": "a1", "status": "open", "task_class": TODO_TASK_CLASS_ADVANCEMENT}
+        }).first_executable == {"todo_id": "a1", "status": "open", "task_class": TODO_TASK_CLASS_ADVANCEMENT}
 
     assert todo_summary_claim_scope_agent_id(None) is None
     assert todo_summary_claim_scope_agent_id({"claim_scope": {"agent_id": " Agent A "}}) == "agent-a"
-    assert todo_summary_monitor_items(
-        {"monitor_due_items": [due_monitor], "monitor_open_items": [due_monitor, gap_monitor]}
-    ) == [due_monitor, gap_monitor]
+    assert read_todo_summary({"monitor_due_items": [due_monitor], "monitor_open_items": [due_monitor, gap_monitor]}).monitors == [due_monitor, gap_monitor]
     assert todo_advancement_frontier_items(None, agent_id="agent-a") == {
         "current_agent_claimed_items": [],
         "unclaimed_items": [],
@@ -363,7 +336,7 @@ def test_summary_writeback_precedence_and_work_count_validation() -> None:
         {"schema_version": "todo_work_counts_v0", "complete": False, "open": 1, "advancement": 1, "monitor": 1, "hidden": 0},
     ):
         with pytest.raises(ValueError, match="Todo work count"):
-            todo_summary_open_task_counts({"work_counts": bad_counts})
+            read_todo_summary({"work_counts": bad_counts}).counts
 
 
 def test_hot_path_avoids_sort_dict_allocations_and_duplicate_monitor_count_scans(
@@ -379,28 +352,14 @@ def test_hot_path_avoids_sort_dict_allocations_and_duplicate_monitor_count_scans
     ]
     assert [row["todo_id"] for row in sorted(rows, key=todo_presentation_sort_key)] == ["a", "b"]
 
-    due_calls = 0
-    gap_calls = 0
-    orig_due = todo_summary_semantics.todo_summary_monitor_due_count
-    orig_gap = todo_summary_semantics.todo_summary_monitor_schedule_gap_count
+    calls = []
+    project = todo_summary_semantics.effect_runtime_projection_result
 
-    def count_due(*args: object, **kwargs: object) -> int:
-        nonlocal due_calls
-        due_calls += 1
-        return orig_due(*cast(tuple[dict[str, object] | None], args))
+    def observe(method: str, params: dict[str, object]) -> object:
+        calls.append(method)
+        return project(method, params)
 
-    def count_gap(*args: object, **kwargs: object) -> int:
-        nonlocal gap_calls
-        gap_calls += 1
-        return orig_gap(*cast(tuple[dict[str, object] | None], args))
-
-    def fail_monitor_list(_summary: object) -> list[dict[str, object]]:
-        raise AssertionError("future-scoped check materialized full monitor list")
-
-    monkeypatch.setattr(todo_summary_semantics, "todo_summary_monitor_due_count", count_due)
-    monkeypatch.setattr(todo_summary_semantics, "todo_summary_monitor_schedule_gap_count", count_gap)
-    monkeypatch.setattr(todo_summary_semantics, "todo_summary_monitor_items", fail_monitor_list)
-
+    monkeypatch.setattr(todo_summary_semantics, "effect_runtime_projection_result", observe)
     future_monitor = {
         "todo_id": "m_future",
         "status": "open",
@@ -421,9 +380,8 @@ def test_hot_path_avoids_sort_dict_allocations_and_duplicate_monitor_count_scans
             "hidden": 0,
         },
     }
-    assert todo_summary_has_only_future_scoped_monitor_work(summary) is True
-    assert due_calls == 1
-    assert gap_calls == 1
+    assert read_todo_summary(summary).future_only is True
+    assert calls == ["todo.summary.read"]
 
 
 def test_paired_origin_main_behavioral_parity_across_item_frontier_and_summary(
@@ -453,6 +411,13 @@ from loopx.control_plane.todos import todo_semantics as head_mod
 spec_mod = types.ModuleType("baseline_todo_semantics")
 spec_mod.__package__ = "loopx.control_plane.todos"
 baseline_code = open(sys.argv[1], encoding="utf-8").read()
+# Compare the remaining frontier exports with their own summary dependency.
+import subprocess
+name = spec_mod.__package__ + ".todo_summary_semantics"
+base_summary = types.ModuleType(name)
+base_summary.__package__ = spec_mod.__package__
+sys.modules[name] = base_summary
+exec(subprocess.check_output(["git", "show", "origin/main:loopx/control_plane/todos/todo_summary_semantics.py"]), base_summary.__dict__)
 exec(compile(baseline_code, "origin_main_todo_semantics.py", "exec"), spec_mod.__dict__)
 
 future_m = {"todo_id": "m_future", "status": "open", "task_class": "continuous_monitor",
@@ -487,7 +452,7 @@ for item in items:
         assert getattr(head_mod, fn_name)(item) == getattr(spec_mod, fn_name)(item), (fn_name, item)
     assert head_mod.todo_item_claimed_by_agent_or_unclaimed(item, agent_id="agent-a") == spec_mod.todo_item_claimed_by_agent_or_unclaimed(item, agent_id="agent-a")
 for summary in summaries:
-    for fn_name in ("todo_summary_claim_scope_agent_id", "todo_summary_monitor_writeback_contract", "todo_summary_monitor_writeback_supported", "todo_summary_monitor_items", "todo_summary_monitor_due_items", "todo_summary_watch_only_monitor_due_items", "todo_summary_non_watch_only_monitor_due_items", "todo_summary_monitor_due_count", "todo_summary_monitor_schedule_gap_items", "todo_summary_monitor_schedule_gap_count", "todo_summary_open_count", "todo_summary_open_task_counts", "todo_summary_has_only_future_scoped_monitor_work", "todo_summary_first_executable_item"):
+    for fn_name in ("todo_summary_claim_scope_agent_id", "todo_summary_monitor_writeback_contract", "todo_summary_monitor_writeback_supported", "todo_summary_open_count"):
         assert getattr(head_mod, fn_name)(summary) == getattr(spec_mod, fn_name)(summary), (fn_name, summary)
     for agent in (None, "agent-a"):
         assert head_mod.todo_advancement_frontier_items(summary, agent_id=agent) == spec_mod.todo_advancement_frontier_items(summary, agent_id=agent)
@@ -506,3 +471,44 @@ print("PARITY_OK")
         check=True,
     )
     assert proc.stdout.strip() == "PARITY_OK"
+
+
+def test_scoped_monitor_handle_excludes_peer_only_fallback() -> None:
+    from loopx.control_plane.scheduler.external_evidence_observation import projected_monitor_handle
+
+    peer = {
+        "todo_id": "todo_peer", "target_key": "github:pr:42", "text": "Check external review",
+        "task_class": TODO_TASK_CLASS_MONITOR, "status": "open", "claimed_by": "agent-b",
+        "next_due_at": "2099-01-01T00:00:00Z",
+    }
+    assert projected_monitor_handle({"monitor_open_items": [peer]})
+    assert projected_monitor_handle({
+        "claim_scope": {"agent_id": "agent-a"}, "monitor_open_items": [peer],
+    }) is None
+
+
+def test_summary_reuse_expires_on_time_change_or_new_facts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+
+    clock = 10
+    monkeypatch.setattr(todo_summary_semantics.monitor_todo, "now_utc", lambda: datetime.fromtimestamp(clock, timezone.utc))
+    row = {
+        "task_class": TODO_TASK_CLASS_MONITOR, "status": "open", "text": "Observe",
+        "next_due_at": "1970-01-01T00:00:12Z", "expires_at": "1970-01-01T00:00:14Z",
+    }
+    source = {"monitor_open_items": [row], "open_count": 1}
+    first = read_todo_summary(source)
+    assert not first.due
+    first.counts["monitor_due"] = 500
+    copy = dict(row, text="Current")
+    clock = 11
+    second = read_todo_summary(dict(source, monitor_open_items=[copy]))
+    assert second.counts["monitor_due"] == 0 and second.monitors[0] is copy
+    clock = 12
+    assert read_todo_summary(source).due == [row]
+    clock = 14
+    assert not read_todo_summary(source).due
+    clock = 13
+    assert read_todo_summary(source).due == [row]
+    row["status"] = "blocked"
+    assert not read_todo_summary(source).due

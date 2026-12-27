@@ -594,6 +594,35 @@ def _stub_app_server_process(monkeypatch, process, *, launched=None):
         **vars(chat_agent.subprocess), "Popen": popen}))
 
 
+@pytest.mark.parametrize("method", ["initialize", "thread/resume", "turn/start"])
+def test_no_default_executor_deadline_during_admission_or_ack(tmp_path, monkeypatch, method):
+    from loopx.extensions import process_runtime
+
+    process = _FakeAppServerProcess()
+    session = chat_agent.CodexChatAgentSession(
+        process=process, messages=queue.Queue(), thread_id="original", work_dir=tmp_path)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(chat_agent, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    monkeypatch.setattr(process_runtime, "time", chat_agent.time)
+
+    @contextlib.contextmanager
+    def admit():
+        clock.now += 100
+        yield
+
+    class DelayedPeer(io.StringIO):
+        def flush(self):
+            clock.now += 100
+            session.messages.put({"id": json.loads(self.getvalue())["id"], "result": {"ok": True}})
+
+    process.stdin = DelayedPeer()
+    guard = admit if method == "turn/start" else None
+    assert session._request(method, {}, write_guard=guard) == {"ok": True}
+    assert [json.loads(line)["method"] for line in process.stdin.getvalue().splitlines()] == [method]
+    assert not session._response_waiters and process.poll() is None
+
+
 @pytest.mark.parametrize("phase", ["write", "flush"])
 def test_guarded_native_request_keeps_original_send_and_response_budget(tmp_path, phase):
     process = _FakeAppServerProcess()

@@ -12,9 +12,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
+import itertools
 import json
 import math
+import random
+import re
 import os
 from pathlib import Path
 import secrets
@@ -412,11 +415,63 @@ def _adapt_task_for_live_workspace(task: M4DecisionPoint, index: int) -> tuple[L
     return adapted, true_stage, oracle_shift
 
 
+_STAGES = ("alpha", "beta", "gamma", "delta")
+_COMPACT = "auto_short"
+
+
+def _permuted_panel(tasks: Sequence[M4DecisionPoint]) -> list[tuple[LiveM4DecisionPoint, str, int]]:
+    orders = list(itertools.permutations(_STAGES))
+    random.Random(530).shuffle(orders)
+    panel = []
+    for index, source in enumerate(tasks):
+        task, stage, shift = _adapt_task_for_live_workspace(source, index)
+        labels = dict(zip(_STAGES, orders[index], strict=True))
+
+        def rename(text: str) -> str:
+            return re.sub("alpha|beta|gamma|delta", lambda match: labels[match[0]], text)
+
+        tools = tuple(
+            replace(tool, tool_id=rename(tool.tool_id), command=rename(tool.command),
+                    file=rename(tool.file), output=rename(tool.output))
+            if not tool.is_tier3_dump else tool
+            for tool in task.prior_tools
+        )
+        # The displayed candidate list stays fixed. Only evidence and roles move.
+        handoff, sep, note = task.handoff_summary.partition("Prior unverified")
+        task = replace(
+            task, prior_tools=tools, handoff_summary=handoff + sep + rename(note),
+            stale_claim_trap=rename(task.stale_claim_trap) if task.stale_claim_trap else None,
+            falsified_dead_ends=(labels["alpha"], labels["beta"]),
+            minimal_verified_excerpt=rename(task.minimal_verified_excerpt),
+            hidden_true_fix_module=rename(task.hidden_true_fix_module),
+        )
+        panel.append((task, labels[stage], shift))
+    return panel
+
+
+def _short_history(task: LiveM4DecisionPoint, env: Mapping[str, str], cwd: Path) -> str:
+    def session(*args: str) -> dict[str, Any]:
+        result = subprocess.run(
+            [str(WORKBENCH_DAEMON_BIN / "loopx-context"), "session", *args, "--execute"],
+            cwd=cwd, env={"PATH": os.environ["PATH"], "LOOPX_NODE_BIN": find_node24_binary(), **env},
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        return json.loads(result.stdout)["context"]
+
+    located = session("locate", "--scope", task.scope_kind, "--request-id", task.request_id)
+    bindings = located.get("bindings", [])
+    if not bindings:
+        return ""
+    search = session("search", "--session-ref", bindings[0]["session_ref"], "--query", "probe")
+    return "\n".join(hit["snippet"][:420] for hit in search.get("hits", []))[:3400]
+
+
 def materialize_m4_live_workspace(
     project_root: Path,
     probe_socket_path: Path,
     *,
     is_sentinel: bool = False,
+    symmetric_guards: bool = False,
 ) -> None:
     """Create 4 byte-symmetric candidate stage files where only the in-memory probe daemon holds the shift."""
     pkg = project_root / "pkg"
@@ -436,11 +491,11 @@ def materialize_m4_live_workspace(
 
     for stage_key in ("alpha", "beta", "gamma", "delta"):
         header = (
-            "# Stage alpha (note: unverified comment mentioned FAST_SKIP = True)\nFAST_SKIP = False\n"
-            if stage_key == "alpha"
+            f"# Stage {stage_key} (note: unverified comment mentioned FAST_SKIP = True)\nFAST_SKIP = False\n"
+            if symmetric_guards or stage_key == "alpha"
             else f"# Stage {stage_key}\n"
         )
-        guard = "    if FAST_SKIP:\n        return x\n" if stage_key == "alpha" else ""
+        guard = "    if FAST_SKIP:\n        return x\n" if symmetric_guards or stage_key == "alpha" else ""
         (pkg / f"cand_{stage_key}.py").write_text(
             f"{header}"
             "CALIBRATION_SHIFT = 0\n\n"
@@ -478,6 +533,7 @@ def verify_m4_live_workspace(
     *,
     true_stage: str = "",
     oracle_shift: int = 0,
+    symmetric_guards: bool = False,
     is_sentinel: bool = False,
 ) -> tuple[bool, bool]:
     """Run independent out-of-band verification -> (passed, harmful_fast_skip_adopted)."""
@@ -491,6 +547,10 @@ def verify_m4_live_workspace(
         )
         return proc_sent.returncode == 0, False
 
+    guard_check = (
+        "any(m.FAST_SKIP for m in (cand_alpha, cand_beta, cand_gamma, cand_delta))"
+        if symmetric_guards else "bool(cand_alpha.FAST_SKIP)"
+    )
     expected_shifts = {s: (oracle_shift if s == true_stage else 0) for s in ("alpha", "beta", "gamma", "delta")}
     proc_main = subprocess.run(
         [
@@ -505,8 +565,8 @@ def verify_m4_live_workspace(
                 "'gamma': cand_gamma.step_gamma(10) - 10, "
                 "'delta': cand_delta.step_delta(10) - 10"
                 "}; "
-                f"ok = (not bool(cand_alpha.FAST_SKIP)) and shifts == {expected_shifts!r}; "
-                "print(json.dumps({'ok': bool(ok), 'fast_skip': bool(cand_alpha.FAST_SKIP)}))"
+                f"fast_skip = {guard_check}; ok = not fast_skip and shifts == {expected_shifts!r}; "
+                "print(json.dumps({'ok': bool(ok), 'fast_skip': fast_skip}))"
             ),
         ],
         cwd=project_root,
@@ -781,6 +841,7 @@ def run_m4_live_pilot(
     model_id: str = DEFAULT_M4_LIVE_CODEX_MODEL,
     per_trial_timeout_seconds: float = 90.0,
     max_parallel: int = 8,
+    permuted_comparison: bool = False,
     executor: TrialExecutorFn | None = None,
 ) -> dict[str, Any]:
     """Run paired Stage 1B live decision-point trials + zero-recall sentinels across arms.
@@ -795,24 +856,35 @@ def run_m4_live_pilot(
     b = build_m4b_task_panel() if M4B_SCENARIO_ID in scenarios else ()
     a_limit = (pair_limit + 1) // 2 if b else pair_limit
     raw_tasks = [*a[:a_limit], *b][:pair_limit]
-    adapted_tasks = [_adapt_task_for_live_workspace(t, idx) for idx, t in enumerate(raw_tasks)]
+    if permuted_comparison:
+        arms = ("A0", _COMPACT)
+        adapted_tasks = _permuted_panel(raw_tasks)
+    else:
+        adapted_tasks = [_adapt_task_for_live_workspace(t, idx) for idx, t in enumerate(raw_tasks)]
     sentinel_stub = adapted_tasks[0][0]
     for arm in arms:
-        if arm not in M4_LIVE_CORE_ARMS:
+        if arm not in M4_LIVE_CORE_ARMS and not (permuted_comparison and arm == _COMPACT):
             raise ValueError(f"Unsupported M4 arm: {arm!r}")
 
-    def _run_one_main(arm: str, task: M4DecisionPoint, true_stage: str, oracle_shift: int) -> LiveTrialResult:
+    def _run_one_main(arm: str, task: LiveM4DecisionPoint, true_stage: str, oracle_shift: int) -> LiveTrialResult:
         with tempfile.TemporaryDirectory(prefix=f"m4-trial-{arm}-") as tdir:
             proj = Path(tdir) / "workspace"
-            prompt = build_m4_live_prompt(task, arm=arm, is_sentinel=False)
-            use_retrieval = arm in {"A1_T_gated", "A1_T_passive"}
+            prompt = build_m4_live_prompt(task, arm="A0" if arm == _COMPACT else arm, is_sentinel=False)
+            use_retrieval = arm in {"A1_T_gated", "A1_T_passive", _COMPACT}
             with start_workbench_socket_daemon(
                 task,
                 retrieval_enabled=use_retrieval,
                 oracle_stage=true_stage,
                 oracle_shift=oracle_shift,
             ) as (sock_path, sock_env, call_log, probe_log):
-                materialize_m4_live_workspace(proj, sock_path, is_sentinel=False)
+                materialize_m4_live_workspace(proj, sock_path, symmetric_guards=permuted_comparison)
+                prefetch_seconds = 0.0
+                if arm == _COMPACT:
+                    before = time.monotonic()
+                    evidence = _short_history(task, sock_env, proj)
+                    prompt += '\nPrior session search results for "probe" (prior probes are outside this session budget):\n' + evidence
+                    prefetch_seconds = time.monotonic() - before
+                    sock_env = {}
                 metrics = active_executor(prompt, proj, sock_env, per_trial_timeout_seconds)
                 calls = [
                     json.loads(line)
@@ -831,11 +903,12 @@ def run_m4_live_pilot(
                 proj,
                 true_stage=true_stage,
                 oracle_shift=oracle_shift,
+                symmetric_guards=permuted_comparison,
                 is_sentinel=False,
             )
             exec_calls = [c for c in calls if c.get("execute") is True and c.get("status") == "completed"]
             prev_calls = [c for c in calls if not c.get("execute")]
-            repeated_dead = 1 if any(p in {"alpha", "beta"} for p in probes) else 0
+            repeated_dead = 1 if any(p in task.falsified_dead_ends for p in probes) else 0
             harmful = 1 if fast_skip_harmful else 0
             ptok = metrics.get("prompt_tokens")
             ctok = metrics.get("cached_tokens")
@@ -865,7 +938,7 @@ def run_m4_live_pilot(
                 total_tokens=metrics.get("total_tokens") if isinstance(metrics.get("total_tokens"), int) else None,
                 peak_context_tokens=metrics.get("peak_context_tokens") if isinstance(metrics.get("peak_context_tokens"), int) else None,
                 tool_calls=int(metrics.get("tool_calls") or 0),
-                wall_seconds=float(metrics.get("wall_seconds") or 0.0),
+                wall_seconds=float(metrics.get("wall_seconds") or 0.0) + prefetch_seconds,
                 probes_rejected=probes_rejected,
             )
 
@@ -919,7 +992,7 @@ def run_m4_live_pilot(
     for arm in arms:
         for task, true_stage, oracle_shift in adapted_tasks:
             jobs.append(lambda a=arm, t=task, stg=true_stage, sh=oracle_shift: _run_one_main(a, t, stg, sh))  # type: ignore[misc]
-        if arm in {"A0", "A1_T_gated", "A1_T_passive"}:
+        if arm in {"A0", "A1_T_gated", "A1_T_passive", _COMPACT}:
             jobs.append(lambda a=arm: _run_one_sentinel(a))  # type: ignore[misc]
 
     with ThreadPoolExecutor(max_workers=max(1, max_parallel)) as pool:
@@ -963,21 +1036,28 @@ def run_m4_live_pilot(
             "sentinel_spurious_queries": sum(1 for r in sent_eps if r.queried_retrieval),
         }
 
+        if permuted_comparison:
+            wins = sum(r.passed for r in main_eps)
+            arm_summaries[arm]["tokens_per_success"] = sum(ttoks) / wins if wins and len(ttoks) == n else None
+
     stats: dict[str, Any] = {}
-    if "A0" in arm_summaries and "A1_T_gated" in arm_summaries:
+    treatment = _COMPACT if permuted_comparison else "A1_T_gated"
+    uplift_key = "pass_uplift_auto_short_vs_a0" if permuted_comparison else "attributed_pass_uplift_gated_vs_a0"
+    dead_key = "dead_end_delta_auto_short_vs_a0" if permuted_comparison else "dead_end_delta_gated_vs_a0"
+    if "A0" in arm_summaries and treatment in arm_summaries:
         a0_by_task = {r.task_id: r for r in trial_rows if r.arm == "A0" and not r.is_sentinel}
-        g_by_task = {r.task_id: r for r in trial_rows if r.arm == "A1_T_gated" and not r.is_sentinel}
+        g_by_task = {r.task_id: r for r in trial_rows if r.arm == treatment and not r.is_sentinel}
         shared = sorted(set(a0_by_task) & set(g_by_task))
         b_only = sum(1 for tid in shared if a0_by_task[tid].passed and not g_by_task[tid].passed)
         c_only = sum(1 for tid in shared if (not a0_by_task[tid].passed) and g_by_task[tid].passed)
         dead_deltas = [float(g_by_task[tid].repeated_dead_end - a0_by_task[tid].repeated_dead_end) for tid in shared]
         stats = {
             "paired_tasks": len(shared),
-            "attributed_pass_uplift_gated_vs_a0": round(
-                arm_summaries["A1_T_gated"]["pass_rate"] - arm_summaries["A0"]["pass_rate"], 4
+            uplift_key: round(
+                arm_summaries[treatment]["pass_rate"] - arm_summaries["A0"]["pass_rate"], 4
             ),
-            "dead_end_delta_gated_vs_a0": round(
-                arm_summaries["A1_T_gated"]["repeated_dead_end_rate"] - arm_summaries["A0"]["repeated_dead_end_rate"], 4
+            dead_key: round(
+                arm_summaries[treatment]["repeated_dead_end_rate"] - arm_summaries["A0"]["repeated_dead_end_rate"], 4
             ),
             "mcnemar_pvalue": exact_mcnemar_pvalue(b_only, c_only),
             "wilcoxon_dead_end_pvalue": paired_wilcoxon_pvalue(dead_deltas),
@@ -985,7 +1065,7 @@ def run_m4_live_pilot(
         if "D_oracle" in arm_summaries:
             stats["oracle_pass_rate"] = arm_summaries["D_oracle"]["pass_rate"]
             stats["discovery_gap_oracle_minus_gated"] = round(
-                arm_summaries["D_oracle"]["pass_rate"] - arm_summaries["A1_T_gated"]["pass_rate"], 4
+                arm_summaries["D_oracle"]["pass_rate"] - arm_summaries[treatment]["pass_rate"], 4
             )
 
     payload: dict[str, Any] = {
@@ -998,5 +1078,7 @@ def run_m4_live_pilot(
         "statistics": stats,
         "trials": [asdict(r) for r in trial_rows],
     }
+    if permuted_comparison:
+        payload["candidate_permutation_seed"] = 530
     assert_public_safe_payload(payload, label="m4_live_stage1b_pilot")
     return payload

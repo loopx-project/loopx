@@ -275,6 +275,28 @@ def author_owned_review_title_matches(body: str, verdict: str | None) -> bool:
     return False
 
 
+def review_agent_header(agent: object, role: object, head: str, reviewer: object) -> str:
+    """Only copy public review aliases, never arbitrary Goal agent IDs."""
+    if agent not in ("review-a", "review-b") or not role or not isinstance(reviewer, dict):
+        return ""
+    if not isinstance(role, str) or not _REVIEWER_ROLE_TOKEN.fullmatch(role):
+        return ""
+    if reviewer.get("actor_kind") == "human_operator":
+        return ""
+    source = reviewer.get("declaration_source") or "self_reported"
+    fields = [
+        "model_agent", reviewer.get("declared_model") or "MODEL",
+        reviewer.get("declared_provider") or "PROVIDER", source,
+    ]
+    if source == "runtime_reported":
+        fields.append(reviewer.get("declared_reasoning_effort") or "effort_unavailable")
+    fields.append(f"role={role}")
+    return "  \n".join((
+        "Reviewer: " + " · ".join(map(str, fields)),
+        "Reviewer-Role: review_agent", f"Review-Agent: {agent}", f"Head: {head}",
+    ))
+
+
 def reviewer_declaration_lines(body: str) -> list[str]:
     # Same visibility rule as the English verdict: a comment or fenced block
     # cannot carry the declaration a reader is meant to see.

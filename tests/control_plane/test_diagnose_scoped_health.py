@@ -10,6 +10,7 @@ from types import MappingProxyType
 import pytest
 
 from loopx import diagnose
+from loopx.control_plane.status.diagnose_projection import plan_diagnosis, project_goals
 from loopx.cli import main
 from loopx.control_plane.goals.contract_health import (
     CONTRACT_ERROR_DIAGNOSTIC_SCHEMA_VERSION,
@@ -59,6 +60,16 @@ def _scoped_status_payload(
     }
 
 
+def _failures(status):
+    ids = plan_diagnosis(status, None, 5, 3)["failed_goals"]
+    return ids
+
+
+def _signal(*, status_payload, item, quota):
+    rows, _ = project_goals(status_payload["ok"], _failures(status_payload), [{"item": item, "quota": quota}])
+    return rows[0]["machine_signal"]
+
+
 def test_scoped_contract_failure_preserves_healthy_sibling_machine_signals() -> None:
     diag = contract_error_diagnostic(
         code="canonical_authority_required",
@@ -67,10 +78,10 @@ def test_scoped_contract_failure_preserves_healthy_sibling_machine_signals() -> 
     )
     status = MappingProxyType(_scoped_status_payload(failing_diagnostics=[diag]))
 
-    assert diagnose._scoped_contract_failed_goal_ids(status) == {"bad-goal"}
+    assert _failures(status) == ["bad-goal"]
 
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status,
             item={"goal_id": "loopx-contract", "source": "contract"},
             quota={"ok": False, "goal_id": "loopx-contract", "state": "blocked_health"},
@@ -78,7 +89,7 @@ def test_scoped_contract_failure_preserves_healthy_sibling_machine_signals() -> 
         == "status_health_attention"
     )
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status,
             item={"goal_id": "bad-goal", "status": "canonical_authority_required"},
             quota={"ok": False, "goal_id": "bad-goal", "state": "waiting"},
@@ -86,7 +97,7 @@ def test_scoped_contract_failure_preserves_healthy_sibling_machine_signals() -> 
         == "status_health_attention"
     )
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status,
             item={"goal_id": "gate-goal", "status": "active_state_user_gate"},
             quota={"ok": True, "goal_id": "gate-goal", "action_required": True, "open_count": 1},
@@ -94,7 +105,7 @@ def test_scoped_contract_failure_preserves_healthy_sibling_machine_signals() -> 
         == "user_or_controller_attention"
     )
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status,
             item={"goal_id": "work-goal", "status": "active_state_agent_todo"},
             quota={"ok": True, "goal_id": "work-goal", "should_run": True, "normal_delivery_allowed": True},
@@ -102,7 +113,7 @@ def test_scoped_contract_failure_preserves_healthy_sibling_machine_signals() -> 
         == "agent_work_attention"
     )
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status,
             item={"goal_id": "work-goal", "status": "active_state_agent_todo"},
             quota={"ok": True, "goal_id": "work-goal", "self_repair_allowed": True},
@@ -121,9 +132,9 @@ def test_scoped_contract_failure_supports_multi_goal_scope() -> None:
         failing_diagnostics=[diag],
         registered_ids=("bad-a", "bad-b", "healthy-goal"),
     )
-    assert diagnose._scoped_contract_failed_goal_ids(status) == {"bad-a", "bad-b"}
+    assert _failures(status) == ["bad-a", "bad-b"]
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status,
             item={"goal_id": "bad-b", "status": "contract_error"},
             quota={"ok": True, "goal_id": "bad-b", "should_run": True},
@@ -131,7 +142,7 @@ def test_scoped_contract_failure_supports_multi_goal_scope() -> None:
         == "status_health_attention"
     )
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status,
             item={"goal_id": "healthy-goal", "status": "active_state_agent_todo"},
             quota={"ok": True, "goal_id": "healthy-goal", "should_run": True},
@@ -243,9 +254,9 @@ def test_unscoped_or_malformed_contract_failures_fail_closed(
     case_name: str,
     status_payload: dict[str, object],
 ) -> None:
-    assert diagnose._scoped_contract_failed_goal_ids(status_payload) is None, case_name
+    assert _failures(status_payload) is None, case_name
     assert (
-        diagnose._machine_signal(
+        _signal(
             status_payload=status_payload,
             item={"goal_id": "work-goal", "status": "active_state_agent_todo"},
             quota={"ok": True, "goal_id": "work-goal", "should_run": True},
@@ -254,7 +265,7 @@ def test_unscoped_or_malformed_contract_failures_fail_closed(
     ), case_name
 
 
-def test_synthetic_contract_item_omits_goal_id_and_quota_commands(tmp_path: Path) -> None:
+def test_synthetic_contract_item_omits_goal_id_and_quota_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     registry = tmp_path / ".loopx" / "registry.json"
     status = {
         "ok": False,
@@ -268,14 +279,16 @@ def test_synthetic_contract_item_omits_goal_id_and_quota_commands(tmp_path: Path
         "severity": "high",
         "recommended_action": "fix contract errors before advancing goal adapters",
     }
-    packet = diagnose._build_goal_packet(
-        status_payload=status,
-        item=item,
-        quota={"ok": False, "goal_id": "loopx-contract", "state": "blocked_health"},
-        registry_path=registry,
-        limit=5,
-        agent_id=None,
-    )
+    status["attention_queue"] = {"items": [item]}
+    monkeypatch.setattr(diagnose, "collect_status", lambda **kw: status)
+    reads = []
+    monkeypatch.setattr(diagnose, "build_quota_should_run", lambda *a, **kw: reads.append(kw["goal_id"]) or {"ok": True})
+    def selected():
+        return diagnose.collect_diagnosis(
+            registry_path=registry, runtime_root_override=None, goal_id="loopx-contract", limit=5,
+        )["selected"]
+    packet = selected()
+    assert not reads
     commands = packet["agent_commands"]
     assert isinstance(commands, list)
     assert len(commands) == 2
@@ -286,7 +299,6 @@ def test_synthetic_contract_item_omits_goal_id_and_quota_commands(tmp_path: Path
     assert any("diagnose" in tokens for tokens in parsed)
     assert any("status" in tokens for tokens in parsed)
 
-    assert diagnose._is_synthetic_contract_item(item) is True
     assert packet["source"] == "contract"
 
     # A real registered goal literally named loopx-contract has a non-contract source
@@ -299,18 +311,9 @@ def test_synthetic_contract_item_omits_goal_id_and_quota_commands(tmp_path: Path
         "severity": "action",
         "recommended_action": "deliver next slice",
     }
-    assert diagnose._is_synthetic_contract_item(real_goal_item) is False
-    real_packet = diagnose._build_goal_packet(
-        status_payload={
-            "ok": True,
-            "run_history": {"goals": [{"id": "loopx-contract", "registry_member": True}]},
-        },
-        item=real_goal_item,
-        quota={"ok": True, "goal_id": "loopx-contract", "should_run": True},
-        registry_path=registry,
-        limit=5,
-        agent_id=None,
-    )
+    status.update(ok=True, attention_queue={"items": [item, real_goal_item]})
+    real_packet = selected()
+    assert reads == ["loopx-contract"]
     assert real_packet["source"] == "run_history"
     real_commands = real_packet["agent_commands"]
     assert isinstance(real_commands, list)

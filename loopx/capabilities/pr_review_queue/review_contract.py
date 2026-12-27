@@ -30,7 +30,7 @@ from .private_verify_tree import (
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
-REVIEW_POLICY_REVISION = 29
+REVIEW_POLICY_REVISION = 30
 
 TEST_OR_EXAMPLE_DIR_SEGMENTS = frozenset({
     "examples",
@@ -347,6 +347,8 @@ REVIEWER_DECLARATION = {
         "`role=<declared_review_role>` on that same `Reviewer:` line (for example, "
         "`Reviewer: model_agent · MODEL · PROVIDER · runtime_reported · EFFORT · role=ROLE`); "
         "standalone or non-profile callers omit it. "
+        "Keep the prefilled review_body header, including Reviewer-Role, Review-Agent and Head, "
+        "in order. Replace MODEL and PROVIDER placeholders with truthful self-reported names. "
         "declaration_source records whether the host runtime reported the "
         "identity or the reviewer stated it; a reviewer that cannot observe its exact "
         "build names the family it knows instead of inventing a version. The declaration "
