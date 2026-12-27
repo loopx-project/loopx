@@ -1,6 +1,6 @@
 import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
-import { GoalTodoDock } from './GoalTodoDock';
+import { GoalTodoDock, type GoalTodoDockMergeSlot } from './GoalTodoDock';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -533,6 +533,7 @@ type ReceiverAccess = NoteAccess & {
   onOpenAccess?: () => void;
   replySlot?: HTMLDivElement | null;
   recent?: { replies: RecentReplies; thread: string };
+  todoDockMerge?: GoalTodoDockMergeSlot;
 };
 
 // A reading aid only. No credentials, controls, media, live events or optimistic inputs.
@@ -2013,6 +2014,7 @@ function AgentConversations({
         writable={Boolean(canManage && !goalStopped)}
         activeTurn={Boolean(activeTurn)}
         queuedCount={queue.count}
+        mergeSlot={access?.todoDockMerge}
         onOpenTasks={onOpenGoalTasks}
         onAutoSupervise={handleAutoSuperviseInstruction}
         onChanged={onGoalChanged}
