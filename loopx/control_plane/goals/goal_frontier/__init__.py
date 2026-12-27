@@ -862,7 +862,8 @@ def build_goal_frontier_projection_context_from_status(
     if frontier_replan_obligation is None and replan_obligation is None:
         frontier_replan_obligation = resolve_active_unblocked_replan_fallback(
             status_payload, goal_status=goal_status, agent_id=agent_id, items=agent_todo_source_items,
-            user_open_count=_open_todo_count(user_todo_summary),
+            other_work_pending=bool(_open_todo_count(user_todo_summary)
+                                    or _ready_deferred_successor_count(agent_todo_summary, agent_id=agent_id)),
             blocking_user_open_count=_blocking_user_open_count(user_todo_summary),
             blocking_handoff_gate_count=_blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id),
             bypass_satisfied=lambda ob: obligation_satisfied_by_ack(

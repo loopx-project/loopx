@@ -501,6 +501,9 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
         def load_session(self, _sid):
             return {"continue_goal": True}
 
+        def previous_reply_turn(self, _sid):
+            return None
+
         def turn_for_client(self, _sid, client_id, *, observe_client=None):
             return {"turn_id": "retained_replan"} if client_id == "managed." + obligation_op else None
 
@@ -1416,7 +1419,7 @@ def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeyp
         op = continuation._next_advancement(
             store, actor, base=base, todo_ids=set(ids), max_turns=limit,
             decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append,
-            on_wait=lambda read_only, deadline: observed.append((read_only, deadline)),
+            on_wait=lambda read_only, window: observed.append((read_only, window)),
         )
         assert requests == ["progress_history"]
         return op, observed
