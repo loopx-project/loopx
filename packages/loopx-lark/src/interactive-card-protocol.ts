@@ -682,8 +682,10 @@ export function buildInputCard(input: InputCardInput): RenderedFeishuCard {
     // Every compression level leaves confusable option labels, so never ship a
     // form whose visible choices collapse into one; point at web completion and
     // keep the cancel / open actions.
+    const planSnippet = planText ? clipMarkdownSafe(planText, 800, '\n…') : '';
     const webFallback = makeCard(title, 'action', [
       ...leadElements,
+      ...(planSnippet ? [mdElement(planSnippet)] : []),
       mdElement('选项标签无法区分，请前往 LoopX 网页端完成提交。'),
       ...actionElements,
     ], { tag: '待回答', summary });
@@ -929,8 +931,17 @@ export function matchApprovalTextReply(
     const allow = findKind("allow_once") ?? findKind("allow_always") ?? options[0];
     if (allow) return { decision: { optionId: allow.optionId }, label: approvalOptionLabel(allow), outcome: "approved" };
   }
-  if (/^\d+$/.test(normalized)) {
-    const idx = Number(normalized) - 1;
+  const circledDigits = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
+  const numericText = (() => {
+    let candidate = normalized.replace(/^选\s*/, "").replace(/[.、:：)）．]+$/, "").trim();
+    if (candidate.length === 1) {
+      const circled = circledDigits.indexOf(candidate);
+      if (circled >= 0) candidate = String(circled + 1);
+    }
+    return candidate;
+  })();
+  if (/^\d+$/.test(numericText)) {
+    const idx = Number(numericText) - 1;
     if (idx >= 0 && idx < options.length) {
       const opt = options[idx]!;
       return { decision: { optionId: opt.optionId }, label: approvalOptionLabel(opt), outcome: (opt.kind || "").toLowerCase().startsWith("reject") ? "denied" : "approved" };
@@ -954,12 +965,37 @@ export function matchSingleQuestionTextReply(
 ): { selected: string[]; custom?: string; summary: string } | { error: string } | null {
   const text = rawText.trim();
   if (!text) return null;
+  const circledDigits = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
+  const normalizeToken = (rawToken: string): string => {
+    let candidate = rawToken.trim().replace(/^选\s*/, "").trim();
+    if (candidate.length === 1) {
+      const circled = circledDigits.indexOf(candidate);
+      if (circled >= 0) candidate = String(circled + 1);
+    }
+    return candidate;
+  };
   const findOption = (token: string) => {
-    const t = token.trim();
-    if (!t) return null;
-    if (/^\d+$/.test(t)) {
-      const idx = Number(t) - 1;
+    const raw = token.trim();
+    if (!raw) return null;
+    const rawLow = raw.toLowerCase();
+    const exact = q.options.find((opt) => opt.label.trim().toLowerCase() === rawLow || opt.value.trim().toLowerCase() === rawLow);
+    if (exact) return exact;
+    const t = normalizeToken(raw);
+    const numeric = t.replace(/[.、:：)）．]+$/, "").trim();
+    if (/^\d+$/.test(numeric)) {
+      const idx = Number(numeric) - 1;
       if (idx >= 0 && idx < q.options.length) return q.options[idx]!;
+    }
+    // Row-split cards show "1 label" / "选 1"; accept a leading ordinal when
+    // the remaining text matches that option's label or value.
+    const ordinal = /^(\d+)\s*[.、:：)）．-]?\s+(.+)$/.exec(t);
+    if (ordinal) {
+      const idx = Number(ordinal[1]) - 1;
+      if (idx >= 0 && idx < q.options.length) {
+        const opt = q.options[idx]!;
+        const rest = ordinal[2].trim().toLowerCase();
+        if (rest === opt.label.trim().toLowerCase() || rest === opt.value.trim().toLowerCase()) return opt;
+      }
     }
     const low = t.toLowerCase();
     return q.options.find((opt) => opt.label.trim().toLowerCase() === low || opt.value.trim().toLowerCase() === low) ?? null;

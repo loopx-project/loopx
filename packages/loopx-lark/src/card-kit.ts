@@ -420,7 +420,7 @@ export interface AdaptiveActionOption {
   rowSplitButtonLabel?: string;
 }
 
-const ROW_SPLIT_INDEX_LABELS = ["①", "②", "③", "④", "⑤", "⑥"] as const;
+const ROW_SPLIT_INDEX_LABELS = ["1", "2", "3", "4", "5", "6"] as const;
 
 /**
  * Renders action buttons using agent-lark-ui's 3-tier Desktop + Mobile adaptive layout
@@ -431,12 +431,19 @@ export function adaptiveActionButtons(options: readonly AdaptiveActionOption[]):
   const mode = resolveButtonLayoutMode(
     options.map((opt) => ({ label: opt.label, description: opt.description })),
   );
+  // Duplicate visible labels (for example two choices both named "是") cannot be
+  // told apart in button rows; prefix ordinals so every choice stays clickable
+  // and matches the numbered text-reply fallback. Row-split already shows ordinals.
+  const normalizedLabels = options.map((opt) => oneLine(opt.label).toLowerCase());
+  const hasDuplicateLabels = new Set(normalizedLabels).size < normalizedLabels.length;
+  const displayLabel = (opt: AdaptiveActionOption, idx: number): string =>
+    hasDuplicateLabels ? `${idx + 1}. ${opt.label}` : opt.label;
   if (mode === "horizontal") {
-    const row = buttonRow(options.map((opt) => callbackButton(opt.label, opt.value, opt.type, "default")));
+    const row = buttonRow(options.map((opt, idx) => callbackButton(displayLabel(opt, idx), opt.value, opt.type, "default")));
     return row ? [row] : [];
   }
   if (mode === "vertical") {
-    return options.map((opt) => callbackButton(opt.label, opt.value, opt.type, "fill"));
+    return options.map((opt, idx) => callbackButton(displayLabel(opt, idx), opt.value, opt.type, "fill"));
   }
   // Pattern A1 row_split: multi-line left description + compact right button, separated by native hr.
   const elements: Array<Record<string, unknown>> = [];
@@ -643,7 +650,13 @@ export function renderMarkdownElements(markdown: string): Array<Record<string, u
 
     // GFM Markdown table -> native Card 2.0 adaptive table elements.
     // 4-space-indented lines are code blocks, not top-level table rows.
-    if (!indentedCode && i + 2 < lines.length && !isIndentedCodeLine(lines[i + 1]!)) {
+    if (
+      !indentedCode &&
+      !containerContext.inList &&
+      !containerContext.inBlockquote &&
+      i + 2 < lines.length &&
+      !isIndentedCodeLine(lines[i + 1]!)
+    ) {
       const headerCells = parseGfmPipeRow(line);
       const aligns = headerCells ? parseGfmDelimiterRow(lines[i + 1]!, headerCells.length) : null;
       if (headerCells && aligns && headerCells.some((cell) => cell.trim() !== "")) {

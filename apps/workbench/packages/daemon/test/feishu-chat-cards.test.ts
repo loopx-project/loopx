@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { parseInputTextReply } from '@loopx/lark';
 import {
   FEISHU_CARD_MAX_BYTES,
   FEISHU_CARD_MAX_COMPONENTS,
@@ -1475,4 +1476,97 @@ test('form prompts clip the raw question before wrapping it in bold markers', ()
     if (!line.startsWith('**')) continue;
     assert.ok(/^\*\*[^*]+\*\*$/.test(line), `bold prompt stays well-formed: ${line}`);
   }
+});
+
+
+test('single-choice row-split ordinals match text replies and duplicate labels stay distinct', () => {
+  const described = buildInputCard({
+    inputId: 'inp-row-split-reply',
+    threadId: 't-1',
+    threadTitle: '方案选择',
+    title: '选择方案',
+    questions: [{
+      id: 'q1',
+      question: '选择方案',
+      options: [
+        { value: 'a', label: '方案甲', description: '详细说明甲' },
+        { value: 'b', label: '方案乙', description: '详细说明乙' },
+      ],
+    }],
+  });
+  assert.ok(described.cardJson.includes('"content":"选 1"'), 'row-split buttons use ASCII ordinals');
+  assert.ok(described.cardJson.includes('"content":"选 2"'));
+  assert.equal(described.cardJson.includes('①'), false, 'circled ordinals are gone');
+  const question = {
+    id: 'q1',
+    question: '选择方案',
+    freeText: true,
+    options: [
+      { value: 'a', label: '方案甲', description: '详细说明甲' },
+      { value: 'b', label: '方案乙', description: '详细说明乙' },
+    ],
+  };
+  for (const [reply, expected] of [
+    ['1', 'a'],
+    ['选 1', 'a'],
+    ['①', 'a'],
+    ['1 方案甲', 'a'],
+    ['选 2', 'b'],
+    ['②', 'b'],
+    ['2. 方案乙', 'b'],
+  ] as const) {
+    const parsed = parseInputTextReply(reply, [question], true);
+    assert.ok(parsed && !('cancelled' in parsed) && !('error' in parsed), `reply ${reply} must parse`);
+    assert.deepEqual(parsed.answers.q1, [expected], `reply ${reply}`);
+  }
+
+  const duplicate = buildInputCard({
+    inputId: 'inp-dup-labels',
+    threadId: 't-1',
+    threadTitle: '重复标签',
+    title: '重复标签',
+    questions: [{
+      id: 'qd',
+      question: '确认吗？',
+      options: [
+        { value: 'yes-a', label: '是' },
+        { value: 'yes-b', label: '是' },
+      ],
+    }],
+  });
+  assert.ok(duplicate.cardJson.includes('"content":"1. 是"'), 'duplicate labels get ordinals');
+  assert.ok(duplicate.cardJson.includes('"content":"2. 是"'));
+});
+
+test('renderMarkdownElements keeps tables inside list items as Markdown', () => {
+  const markdown = '- 列表项\n\n  | 名称 | 值 |\n  | --- | --- |\n  | a | 1 |';
+  const elements = renderMarkdownElements(markdown);
+  assert.equal(elements.some(el => el.tag === 'table'), false, 'list-nested table stays out of native tables');
+  assert.ok(elements.some(el => el.tag === 'markdown' && String(el.content).includes('| 名称 | 值 |')));
+});
+
+test('ambiguous option labels in a plan form keep a plan snippet in the web fallback', () => {
+  const plan = 'PLAN_AMBIG 迁移计划：先灰度，再全量。';
+  const card = buildInputCard({
+    inputId: 'inp-ambiguous-plan',
+    threadId: 't-1',
+    threadTitle: '计划歧义',
+    title: '计划歧义',
+    kind: 'plan',
+    plan,
+    questions: [{
+      id: 'qa',
+      question: '请选择方案',
+      multiple: true,
+      options: [
+        { value: 'a', label: '相同' },
+        { value: 'b', label: '相同' },
+      ],
+    }],
+  });
+  assert.equal(fitsFeishuCardBudget(card.card), true);
+  const text = collectMarkdownText(card.card.body.elements);
+  assert.ok(text.includes('PLAN_AMBIG'), 'the plan snippet survives the ambiguous-label fallback');
+  assert.ok(card.cardJson.includes('选项标签无法区分'));
+  assert.equal(card.cardJson.includes('select_static'), false);
 });
