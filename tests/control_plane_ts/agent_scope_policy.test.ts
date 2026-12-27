@@ -479,3 +479,25 @@ test("candidate and handoff-gate selector actions share single TS owner semantic
   assert.equal(routeCandidates[0]!.route_continuation_replan_required, true);
   assert.equal(routeCandidates[0]!.route_id, "route-a");
 });
+
+test("only a reviewed hold lets an owned same-priority successor pass ordinary nomination", () => {
+  const ready = todo({todo_id: "due", status: "deferred", priority: "P1", claimed_by: "peer-a", resume_ready: true});
+  const request = {
+    action: "agent_scope_no_candidate_frontier",
+    agent_identity: {agent_id: "peer-a", agent_model: "peer_v1"},
+    agent_lane_next_action: todo({priority: "P1", claimed_by: "peer-a"}),
+    candidate_should_run: true,
+    lane_context: {lane: "advancement_task", is_due_monitor_attempt: false, monitor_due_items: [],
+      requires_current_agent_attempt: true, has_advancement_contract: true, selected_todo_id: "todo_default"},
+    held_frontier_reviewed: true,
+  };
+  const check = (change = {}, item = {}) => evaluateAgentScopePolicy({
+    ...request, ...change, agent_todo_summary: {deferred_resume_candidates: [{...ready, ...item}]},
+  }).result;
+  assert.equal((check() as Record<string, unknown>).action, "successor_replan_required");
+  assert.equal(check({held_frontier_reviewed: false}), null);
+  assert.equal(check({candidate_should_run: false}), null);
+  assert.equal(check({agent_lane_next_action: {...request.agent_lane_next_action, selected_by: "agent_action_selection"}}), null);
+  for (const change of [{resume_ready: false}, {claimed_by: null}, {claimed_by: "peer-b"},
+    {excluded_agents: ["peer-a"]}, {priority: "P2"}]) assert.equal(check({}, change), null);
+});

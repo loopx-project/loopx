@@ -5,7 +5,7 @@ legal discharge outcomes; the canonical acceptance owner still guards execution.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
 from typing import cast
@@ -153,33 +153,6 @@ def held_frontier_bypass_replan_obligation(
             "(3) record an evidence-linked Vision path outcome only if 100% of remaining Goal outcomes strictly require owner input."
         ),
     )
-
-
-def resolve_active_unblocked_replan_fallback(
-    status: PayloadView,
-    *,
-    goal_status: str | None,
-    agent_id: str | None,
-    items: Sequence[PayloadView] | None,
-    other_work_pending: bool,
-    blocking_user_open_count: int,
-    blocking_handoff_gate_count: int,
-    bypass_satisfied: Callable[[Payload], bool],
-) -> Payload | None:
-    """Resolve post-handoff or held-frontier-bypass replan when the Goal is active and unblocked."""
-    if goal_status != "active" or not agent_id or blocking_user_open_count or blocking_handoff_gate_count:
-        return None
-    handoff = executor_handoff_replan_obligation(status, agent_id=agent_id)
-    if handoff is not None:
-        return handoff
-    # A ready successor deserves review even without an open User Todo.
-    # A lone question without independent work should stay quiet.
-    if not other_work_pending:
-        return None
-    bypass = held_frontier_bypass_replan_obligation(status, agent_id=agent_id, items=items)
-    if bypass is not None and not bypass_satisfied(bypass):
-        return bypass
-    return None
 
 
 def acceptance_gaps_from_agent_profile_requirement(
