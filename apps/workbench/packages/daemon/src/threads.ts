@@ -1315,7 +1315,9 @@ export class ThreadManager {
       try { cwdReal = realpathSync(thread.cwd); } catch { /* The directory may have been removed. */ }
       const changes = changedFiles(diffs, thread.cwd, cwdReal);
       return checkMissingFiles({
-        ...mentionedFiles(answers, thread.cwd, changes.files, cwdReal), seq,
+        ...mentionedFiles(answers, thread.cwd, changes.files, {
+          cwdReal, inputs: this.attachments.outputInputs(threadId),
+        }), seq,
         changes: { ...changes, files: changes.files.slice(0, MAX_OUTPUT_ITEMS).map(({ seq: _seq, ...file }) => file) },
       });
     };
