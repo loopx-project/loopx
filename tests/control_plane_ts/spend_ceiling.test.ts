@@ -223,6 +223,35 @@ test("unreadable measurement fails closed unless explicitly admitted with warnin
   assert.equal(warned.warning, "spend_measurement_unreadable");
 });
 
+test("a warning for missing usage cannot spend headroom occupied by holds", () => withRoot(async root => {
+  const scope = {runtime_root: root, goal_id: goal};
+  await manageSpendCeiling({...scope, operation: "configure", execute: true,
+    unit: "tokens", mode: "soft", window: "24h", amount: 100,
+    unknown_spend: "admit_with_warning", owner_reference: "owner", expected_revision: 0});
+  const launch = (id: string, amount: number) => manageSpendCeiling({...scope,
+    operation: "admit", request_id: id,
+    launch_bound: {unit: "tokens", amount, source: "host", readback_id: id}});
+  await launch("first", 60);
+  const second = await launch("second", 40);
+  assert.equal((second.decision as Record<string, unknown>).warning, "spend_measurement_unreadable");
+  const path = spendCeilingStorePath(root, goal);
+  const saved = await readFile(path);
+  for (const observations of [{}, {"": {unit: "tokens", observed: 0, coverage: "unreadable"}}]) {
+    for (const operation of ["preview", "admit"]) {
+      const result = await manageSpendCeiling({...scope, operation, observations, request_id: "third"});
+      const decision = result.decision as Record<string, unknown>;
+      assert.equal(decision.decision, "deny");
+      assert.equal(decision.reason_code, "spend_ceiling_exceeded");
+      assert.equal(decision.headroom_before, 0);
+      assert.equal(result.reservation, undefined);
+    }
+  }
+  assert.deepEqual(await readFile(path), saved);
+  await manageSpendCeiling({...scope, operation: "release", request_id: "first",
+    terminal_evidence: "host did not start"});
+  assert.equal(((await launch("third", 10)).decision as Record<string, unknown>).decision, "admit");
+}));
+
 test("usd ceiling with partial price coverage denies", () => {
   const decision = evaluateSpendDecision({
     goalId: goal, agentId: null, rules: [rule({ unit: "usd", amount: 5 })],

@@ -7,7 +7,7 @@ import { HttpError } from '../../errors.js';
 import type { AgentAdapter, ApprovalRequest } from '../types.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
 import type { ThreadManager, ThreadView } from '../../threads.js';
-import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
+import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, managedReceiver, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
 import { AttachmentStore, imagePathNote } from '../../attachments.js';
 import { MAX_FILE_BYTES, MAX_UPLOADS, MAX_VIDEO_BYTES } from '../../videos.js';
 import { goalContextBlock } from './context.js';
@@ -501,11 +501,7 @@ export class LoopxService implements LoopxHooks {
 
   private async readManagedActivity(manager: ThreadManager, duringScan: boolean) {
     for (const [id, binding] of this.bindings.entries()) {
-      const { handoff, managedLaunch, goalId, managedAgentId, goalInstanceId } = binding;
-      const receiver = handoff?.phase === 'completed' && handoff.sessionId ? handoff
-        : managedLaunch?.sessionId && managedAgentId ? {
-          sessionId: managedLaunch.sessionId, source: { goalId, agentId: managedAgentId, goalInstanceId },
-        } : null;
+      const receiver = managedReceiver(binding);
       if (!receiver) continue;
       const at = await this.sessions.activity(receiver, duringScan).catch(() => null);
       if (at && this.bindings.get(id) === binding) manager.observeActivity(id, at);

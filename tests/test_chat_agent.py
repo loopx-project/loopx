@@ -24,65 +24,43 @@ import loopx.chat.runtime as chat_runtime
 import pytest
 
 
-@pytest.mark.parametrize("surface", ["turn", "session"])
-@pytest.mark.parametrize("failure", ["transient-space", "full-at-close", "permission", "stop", "identity-space", "journal-space"])
-def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monkeypatch, surface, failure):
+@pytest.mark.parametrize("failure", [
+    "deferred", "lost-before", "lost-after", "lost-start", "lost-close",
+    "full-at-close", "permission", "stop", "identity-space", "journal-space",
+])
+def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monkeypatch, failure):
     from loopx.chat.store import ChatSessionStore
-    from loopx.chat import event_cache
+    from loopx.control_plane import effect_runtime
+
     store = ChatSessionStore(tmp_path / "runtime")
     sid = store.create_session(goal_id="fixture", agent_id="codex",
         adapter_kind="codex_app_server", upstream_thread_id="saved-thread")["session_id"]
     first, _ = store.create_queued_turn(sid, client_turn_id="original", message="Original request.")
     following, _ = store.create_queued_turn(sid, client_turn_id="following", message="Separate request.")
     runtime = chat_runtime.ChatRuntimeController(store=store, codex_bin="unused")
-    target = store._turn_path(sid, first["turn_id"]) if surface == "turn" else store._session_path(sid)
     initialize = chat_runtime._TurnEventBuffer.__init__
-    orig_update_turn = store.update_turn
-    orig_update_session = store.update_session
-    orig_event_transact = event_cache.chat_store_transact
-    orig_finalize = store.finalize_managed_turn_completion
+    execute = effect_runtime.effect_runtime_result
     pressure, calls, write_failures = [], [], []
 
-    def _raise_pressure() -> None:
-        write_failures.append(target.name)
-        raise OSError(errno.EACCES if failure == "permission" else errno.ENOSPC, "Synthetic storage failure")
-
-    def update_turn_with_pressure(session_id, turn_id, **fields):
-        if pressure and surface == "turn" and session_id == sid and turn_id == first["turn_id"]:
-            status = fields.get("status")
-            if status not in {"failed", "interrupted", "interrupting"} and fields.get("error_code") is None:
-                _raise_pressure()
-        return orig_update_turn(session_id, turn_id, **fields)
-
-    def update_session_with_pressure(session_id, **fields):
-        if pressure and surface == "session" and session_id == sid:
-            if (
-                fields.get("last_error_code") is None
-                and fields.get("active_turn_id", "keep") is not None
-                and (store.load_session(sid) or {}).get("active_turn_id") == first["turn_id"]
-            ):
-                _raise_pressure()
-        return orig_update_session(session_id, **fields)
-
-    def finalize_with_pressure(session_id, turn_id, *args, **kwargs):
-        if pressure and session_id == sid and turn_id == first["turn_id"]:
-            _raise_pressure()
-        return orig_finalize(session_id, turn_id, *args, **kwargs)
+    def with_pressure(method, params, **kwargs):
+        if (pressure and method == "chat.store.transact" and params["op"] == "turn.checkpoint_progress"
+                and params["turn_id"] == first["turn_id"]):
+            write_failures.append(params["force"])
+            if failure == "lost-close" and not params["force"]:
+                return {"deferred": True}
+            if failure.startswith("lost-"):
+                if failure != "lost-before":
+                    execute(method, params, **kwargs)
+                raise effect_runtime.EffectRuntimeResponseAmbiguous(method, timeout=10)
+            if failure == "permission" or params["force"]:
+                raise OSError(errno.EACCES if failure == "permission" else errno.ENOSPC, "Synthetic storage failure")
+            return {"deferred": True}
+        if pressure and failure == "journal-space" and method == "chat.store.transact" and params["op"] == "event.append_batch":
+            raise OSError(errno.ENOSPC, "Synthetic storage failure")
+        return execute(method, params, **kwargs)
 
     def initialize_immediately(self, **kwargs):
         initialize(self, **kwargs, metadata_checkpoint_interval_sec=0)
-
-    def append_with_pressure(runtime_root, op, params=None, *args, **kwargs):
-        if (
-            failure == "journal-space"
-            and pressure
-            and op == "event.append_batch"
-            and isinstance(params, dict)
-            and params.get("session_id") == sid
-            and params.get("turn_id") == first["turn_id"]
-        ):
-            raise OSError(errno.ENOSPC, "Synthetic storage failure")
-        return orig_event_transact(runtime_root, op, params, *args, **kwargs)
 
     class Adapter:
         upstream_thread_id = "saved-thread"
@@ -101,7 +79,7 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
 
         def start_turn(self, message, event_sink):
             calls.append(message)
-            if failure == "identity-space" and len(calls) == 1:
+            if failure in {"identity-space", "lost-start"} and len(calls) == 1:
                 pressure.append(True)
             try:
                 event_sink("turn.started", {"upstream_turn_id": "native-" + str(len(calls))})
@@ -115,15 +93,12 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
                     if failure == "stop":
                         store.begin_turn_interrupt(sid, first["turn_id"], expected_statuses={"running"})
                 finally:
-                    if failure != "full-at-close":
+                    if failure not in {"full-at-close", "lost-close"}:
                         pressure.clear()
             return {"message": "Full original answer." if len(calls) == 1 else "Separate answer."}
 
     adapter = Adapter()
-    monkeypatch.setattr(store, "update_turn", update_turn_with_pressure)
-    monkeypatch.setattr(store, "update_session", update_session_with_pressure)
-    monkeypatch.setattr(event_cache, "chat_store_transact", append_with_pressure)
-    monkeypatch.setattr(store, "finalize_managed_turn_completion", finalize_with_pressure)
+    monkeypatch.setattr(effect_runtime, "effect_runtime_result", with_pressure)
     monkeypatch.setattr(chat_runtime._TurnEventBuffer, "__init__", initialize_immediately)
     monkeypatch.setattr(runtime, "_ensure_adapter", lambda *args, **kwargs: adapter)
     try:
@@ -137,8 +112,9 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
         result = store.load_turn(sid, first["turn_id"])
         events = store.events_after(sid, first["turn_id"], None)
         assert write_failures
-        if failure == "transient-space":
-            assert len(write_failures) == 3
+        if failure in {"deferred", "lost-before", "lost-after"}:
+            assert write_failures == [False] * 3
+            assert result["upstream_turn_id"] == "native-1"
             assert result["status"] == "completed"
             assert result["response"]["message"] == "Full original answer."
             assert result["error"] is None
@@ -156,7 +132,11 @@ def test_progress_storage_failure_does_not_replay_or_discard_work(tmp_path, monk
             assert result["status"] == "failed"
             assert result["response"] is None
             assert result["error_code"] == "runtime_error"
-            assert "Synthetic storage failure" in result["error"]
+            if failure in {"lost-start", "lost-close"}:
+                assert write_failures[-1] is True
+                assert "no verifiable response" in result["error"]
+            else:
+                assert "Synthetic storage failure" in result["error"]
         if failure == "stop":
             assert calls == ["Original request."]
             assert store.load_turn(sid, following["turn_id"])["status"] == "queued"
@@ -2373,6 +2353,36 @@ def test_chat_provider_override_does_not_select_managed_goal_executor_provider(m
         packets = [json.loads(line) for line in process.stdin.getvalue().splitlines()]
         start = next(p for p in packets if p.get("method") == "thread/start")
         assert "modelProvider" not in start["params"]
+
+
+@pytest.mark.parametrize("missing", [None, "threadId", "id", "status", "unknown", "compaction"])
+def test_native_task_only_confirms_a_bound_completion(monkeypatch, tmp_path, missing):
+    session = chat_agent.CodexChatAgentSession(
+        process=_FakeAppServerProcess(), messages=queue.Queue(), thread_id="thread-fixture",
+        work_dir=tmp_path, _launch_guard=contextlib.nullcontext,
+    )
+    params = {"threadId": session.thread_id, "turnId": "turn-fixture"}
+    terminal = {"threadId": session.thread_id, "turn": {"id": "turn-fixture", "status": "completed"}}
+    events = []
+    if missing == "compaction":
+        events.append({"method": "item/completed", "params": {**params, "item": {"type": "contextCompaction"}}})
+    elif missing == "unknown":
+        terminal["turn"]["status"] = "unknown"
+    elif missing:
+        (terminal if missing == "threadId" else terminal["turn"]).pop(missing)
+    events.extend([
+        {"method": "item/agentMessage/delta", "params": {**params, "delta": "Result retained."}},
+        {"method": "turn/completed", "params": terminal},
+    ])
+    monkeypatch.setattr(session, "_request", lambda *a, **kw: {"turn": {"id": "turn-fixture"}})
+    monkeypatch.setattr(session, "_next_event", lambda **kw: events.pop(0))
+    confirmed = []
+    response = chat_runtime.CodexAppServerAdapter(session).start_native_task_turn(
+        "Review the result.", None, {"type": "readOnly", "networkAccess": False},
+        on_task_completed=lambda turn, usage: confirmed.append(turn),
+    )
+    assert response["message"] == "Result retained."
+    assert confirmed == (["turn-fixture"] if missing is None else [])
 
 
 @pytest.mark.parametrize("commentary", ["I will read the context.", '{"answer":"not-final"}'])

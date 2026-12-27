@@ -5,6 +5,12 @@ import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
 
+export function managedDirectoryPath(goalId: string, agentId: string, sessionId?: string) {
+  const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
+  if (sessionId) query.set('session_id', sessionId);
+  return '/api/chat/sessions?' + query;
+}
+
 export interface ManagedInitialAttachment {
   name?: string;
   data_url: string;
@@ -108,10 +114,8 @@ export class ManagedSessions {
   }
 
   protected async sessions(goalId: string, agentId: string, sessionId?: string) {
-    const query = new URLSearchParams({ goal_id: goalId, managed_agent_id: agentId });
-    if (sessionId) query.set('session_id', sessionId);
     const sessions = await this.request<{ schema_version: string; goal_id: string; managed_agent_id: string; goal_instance_id: string | null; sessions: ManagedSession[] }>(
-      '/api/chat/sessions?' + query, undefined, sessionId ? 5_000 : undefined);
+      managedDirectoryPath(goalId, agentId, sessionId), undefined, sessionId ? 5_000 : undefined);
     this.require(sessions.schema_version === 'loopx_chat_session_list_v1' && sessions.goal_id === goalId
       && sessions.managed_agent_id === agentId && (sessions.goal_instance_id === null || typeof sessions.goal_instance_id === 'string')
       && Array.isArray(sessions.sessions), 'incomplete');

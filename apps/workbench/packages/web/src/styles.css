@@ -7862,7 +7862,9 @@ div.file-card:hover { background: var(--surface); }
 
 @media (max-width: 640px) {
   .queue-summary {
-    min-height: 40px;
+    min-height: 32px;
+    padding: 0 10px;
+    font-size: 12.5px;
   }
 }
 

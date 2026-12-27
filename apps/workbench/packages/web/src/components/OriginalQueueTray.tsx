@@ -253,7 +253,7 @@ export function useOriginalQueue({
     messageForTurn={messageForTurn} onSteer={turn => { void change(turn, 'steer'); }}
     onEdit={(turn, text) => change(turn, 'edit', text)} onCancel={turn => { void change(turn, 'cancel'); }}
     onReorder={reorder} onClearError={clearError} />;
-  return { refresh, reload, tray, enqueue, inserted, observeSteer, visibleMessages, liveSteered, insertions, promoted };
+  return { refresh, reload, tray, count: turns.length, enqueue, inserted, observeSteer, visibleMessages, liveSteered, insertions, promoted };
 }
 
 

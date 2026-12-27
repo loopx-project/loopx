@@ -6,7 +6,13 @@ import { afterEach, test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { evaluateTodoSupervisionPlan } from '../../../../../loopx/control_plane/todos/supervise_plan.ts';
+import { A2UI_CATALOG_ID, A2UI_VERSION } from '../src/a2ui/goal-surface';
+import { Api } from '../src/api';
 import { GoalTodoDock } from '../src/components/GoalTodoDock';
+import { GoalPendingUserTodos, pendingUserTodosOf } from '../src/components/GoalSurfaceOverview';
+import GoalSurfaceRenderer from '../src/components/GoalSurfaceRenderer';
+import type { LoopxGoalDetail } from '../src/loopx/goal-detail';
+import type { LoopxGoal } from '../src/loopx/status';
 import { setLocale } from '../src/i18n';
 import { buildAutoSuperviseInstruction, supervisePlanSignature } from '../src/loopx/goal-supervise';
 import { LoopxStatusError } from '../src/loopx/status';
@@ -650,12 +656,217 @@ test('GoalTodoDock shows superviseAborted (never "0 failed") when follow-up onAu
   act(() => renderer.unmount());
 });
 
-test('App.tsx wires topbar detail badge with >0 visibility guard and 9+ cap', () => {
+test('App.tsx wires topbar detail badge with >0 visibility guard, 9+ cap, and tasks routing when todos are open', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const appSource = readFileSync(resolve(here, '../src/App.tsx'), 'utf8');
   assert.match(appSource, /data-testid="thread-goal-detail-badge"/);
   assert.match(appSource, /selectedBoundGoalUserTodoCount\s*>\s*0/);
   assert.match(appSource, /selectedBoundGoalUserTodoCount\s*>\s*9\s*\?\s*'9\+'\s*:\s*selectedBoundGoalUserTodoCount/);
+  assert.match(
+    appSource,
+    /openGoalDetailReader\(\s*selectedBoundGoalId,\s*selectedBoundGoalUserTodoCount\s*>\s*0\s*\?\s*'tasks'\s*:\s*'overview'/,
+  );
+});
+
+test('GoalPendingUserTodos renders actionable open user todos on Goal overview and stays quiet when 0 open', () => {
+  const detail: LoopxGoalDetail = {
+    goalId: 'goal-12-22',
+    title: '12-22 Stitch Goal',
+    activationState: 'active',
+    status: 'active_state_user_todo',
+    waitingOn: 'user',
+    recommendedAction: null,
+    hostTurns: null,
+    monitors: [],
+    channel: null,
+    userTodos: {
+      total: 6,
+      open: 4,
+      done: 1,
+      complete: true,
+      items: [
+        { id: 'u-done', text: 'Already merged slice', status: 'done', role: 'user' },
+        { id: 'u-deferred', text: 'Deferred follow-up', status: 'deferred', role: 'user' },
+        { id: 'u-1', text: '拍板 Solutions 视图布局方案', status: 'open', role: 'user' },
+        { id: 'u-2', text: '审阅并决定是否合入 PR #12157', status: 'open', role: 'user' },
+        { id: 'u-3', text: '审阅并决定是否合入 PR #12150', status: 'open', role: 'user' },
+        { id: 'u-4', text: '审阅并决定是否合入 PR #12145', status: 'open', role: 'user' },
+      ],
+    },
+    agentTodos: { total: 0, open: 0, done: 0, complete: true, items: [] },
+  };
+  const opened: Array<{ section: string; todoId?: string }> = [];
+  const renderer = create(
+    React.createElement(GoalPendingUserTodos, {
+      detail,
+      fallbackOpenCount: 9,
+      onOpen: (section, target) => {
+        opened.push({ section, todoId: target?.task?.todoId });
+      },
+    }),
+  );
+
+  // Shows authoritative count 4 and caps preview to 3 open items (excluding done/deferred).
+  const card = renderer.root.findByProps({ 'data-testid': 'goal-surface-user-todos' });
+  const text = textOf(card);
+  assert.ok(text.includes('4 项待你处理'), `Expected 4 pending user todos summary, got: ${text}`);
+  assert.ok(!text.includes('Already merged slice'));
+  assert.ok(!text.includes('Deferred follow-up'));
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-user-todo-u-1' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-user-todo-u-3' }).length, 1);
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-user-todo-u-4' }).length, 0);
+
+  // Clicking a specific row focuses that user todo in Tasks; clicking Tasks opens the full Tasks tab.
+  act(() => {
+    renderer.root.findByProps({ 'data-testid': 'goal-surface-user-todo-u-2' }).props.onClick();
+    renderer.root.findByProps({ 'data-testid': 'goal-surface-user-todos-open' }).props.onClick();
+  });
+  assert.deepEqual(opened, [
+    { section: 'tasks', todoId: 'u-2' },
+    { section: 'tasks', todoId: undefined },
+  ]);
+
+  // Authoritative detail.open=0 hides the card even when stale fallbackOpenCount > 0 and deferred items exist.
+  const quietDetail: LoopxGoalDetail = {
+    ...detail,
+    userTodos: {
+      total: 2,
+      open: 0,
+      done: 1,
+      complete: true,
+      items: [
+        { id: 'u-done', text: 'Done', status: 'done', role: 'user' },
+        { id: 'u-deferred', text: 'Deferred', status: 'deferred', role: 'user' },
+      ],
+    },
+  };
+  assert.deepEqual(pendingUserTodosOf(quietDetail, 4), { openCount: 0, items: [] });
+  act(() => {
+    renderer.update(React.createElement(GoalPendingUserTodos, {
+      detail: quietDetail,
+      fallbackOpenCount: 4,
+      onOpen: () => {},
+    }));
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-user-todos' }).length, 0);
+
+  // Before detail resolves, fallbackOpenCount still exposes the 1-tap Tasks entry cleanly without empty list rows.
+  act(() => {
+    renderer.update(React.createElement(GoalPendingUserTodos, {
+      detail: undefined,
+      fallbackOpenCount: 4,
+      onOpen: () => {},
+    }));
+  });
+  assert.equal(renderer.root.findAllByProps({ 'data-testid': 'goal-surface-user-todos' }).length, 1);
+  assert.equal(renderer.root.findAllByType('ul').length, 0);
+  act(() => renderer.unmount());
+});
+
+test('GoalSurfaceRenderer surfaces pending user todos on an agent_override layout that omits Checklist', async () => {
+  const goalId = 'goal-agent-surface';
+  const api = new Api('tok');
+  const opened: Array<{ section: string; todoId?: string }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/api/loopx/status.json')) {
+      return responseJson({
+        goal_filter: goalId,
+        attention_queue: {
+          items: [{
+            goal_id: goalId,
+            activation_state: 'active',
+            status: 'active_state_user_todo',
+            waiting_on: 'user',
+            goal_channel_projection: { display_name: 'Agent Surface Goal' },
+            user_todos: {
+              open_count: 2,
+              done_count: 1,
+              total_count: 3,
+              items: [
+                { todo_id: 'u-done', text: 'Closed item', status: 'done', role: 'user' },
+                { todo_id: 'u-1', text: 'Decide rollout option', status: 'open', role: 'user' },
+                { todo_id: 'u-2', text: 'Review slice PR', status: 'open', role: 'user' },
+              ],
+            },
+            agent_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+          }],
+        },
+        run_history: { goals: [] },
+      });
+    }
+    if (url.includes(`/api/loopx/goal-surfaces/${goalId}`)) {
+      return responseJson({
+        goalId,
+        stage: 'explore',
+        source: 'agent_override',
+        revision: 3,
+        authoredBy: 'agent',
+        surface: {
+          version: A2UI_VERSION,
+          surfaceId: `goal:${goalId}:explore:v3`,
+          catalogId: A2UI_CATALOG_ID,
+          rootId: 'r',
+          components: [
+            { id: 'r', type: 'Stack', children: ['b'] },
+            { id: 'b', type: 'StatusBanner', tone: 'warning', title: { $bind: '/goal/status' } },
+          ],
+        },
+        dataModel: {
+          goal: { id: goalId, title: 'Agent Surface Goal', status: '等你处理', stage: 'explore', kind: null, sinceDelta: null, recommendedAction: null, todoProgress: '1/3' },
+          checklist: [],
+        },
+      });
+    }
+    if (url.includes('/api/loopx/stitch-loops')) {
+      return responseJson({ loops: [] });
+    }
+    return responseJson({}, 404);
+  }) as typeof fetch;
+
+  const goal: LoopxGoal = {
+    goalId,
+    parentId: null,
+    title: 'Agent Surface Goal',
+    objective: 'Ship clean UI',
+    activationState: 'active',
+    status: 'active_state_user_todo',
+    lifecyclePhase: null,
+    agents: [],
+    updatedAt: null,
+  };
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(React.createElement(GoalSurfaceRenderer, {
+        api,
+        token: 'tok',
+        goalId,
+        goalTitle: goal.title,
+        onClassic: () => {},
+        reader: {
+          goal,
+          tree: null,
+          openUserTodoCount: 2,
+          agents: [],
+          conversations: [],
+          delegations: [],
+          onSelectConversation: () => {},
+          onOpen: (section, target) => { opened.push({ section, todoId: target?.task?.todoId }); },
+        },
+      }));
+    });
+    await flush();
+    const card = renderer!.root.findByProps({ 'data-testid': 'goal-surface-user-todos' });
+    assert.ok(textOf(card).includes('2 项待你处理'));
+    assert.ok(textOf(card).includes('Decide rollout option'));
+    act(() => {
+      renderer!.root.findByProps({ 'data-testid': 'goal-surface-user-todo-u-1' }).props.onClick();
+    });
+    assert.deepEqual(opened, [{ section: 'tasks', todoId: 'u-1' }]);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
 });
 
 test('fetchGoalSupervisePlan and GoalTodoDock surface truncated total metadata accurately', async () => {
@@ -888,5 +1099,86 @@ test('GoalTodoDock keeps mixed direct+agent plan queued after POST clears direct
   const retryBtn = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' });
   assert.equal(retryBtn.props.disabled, false);
   assert.equal(retryBtn.props['data-supervise-state'], 'ready');
+  act(() => renderer.unmount());
+});
+
+test('GoalTodoDock subdues collapsed chrome while activeTurn or queued and restores full panel on expand', async () => {
+  const todos = [
+    { todo_id: 'u-auto', role: 'user', title: 'Review draft', status: 'open', task_class: 'user_action' },
+  ];
+  globalThis.fetch = (async () => responseJson(coreEnvelope(todos))) as typeof fetch;
+
+  const renderer = renderDock({
+    attentionOpenCount: 1,
+    canReply: true,
+    activeTurn: true,
+    onAutoSupervise: async () => {},
+  });
+  await flush();
+
+  const dockSubdued = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' });
+  assert.equal(dockSubdued.props['data-subdued'], 'true');
+  assert.ok(String(dockSubdued.props.className).includes('is-subdued'));
+  const statusBtn = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-supervise-btn' });
+  assert.ok(String(statusBtn.props.className).includes('is-subdued-status'));
+  const chevronBtn = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-expand-btn' });
+  assert.equal(chevronBtn.props.className, 'goal-todo-dock-chevron-btn');
+
+  // Expanding lifts the subdued mode so the full checklist remains readable and actionable.
+  await act(async () => {
+    chevronBtn.props.onClick();
+    await tick();
+  });
+  const dockExpanded = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' });
+  assert.equal(dockExpanded.props['data-expanded'], 'true');
+  assert.equal(dockExpanded.props['data-subdued'], 'false');
+
+  // Collapsing back while activeTurn is false returns to crisp ready state (not subdued).
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-expand-btn' }).props.onClick();
+    await tick();
+  });
+  act(() => {
+    renderer.update(React.createElement(GoalTodoDock, {
+      goalId: 'goal-alpha',
+      token: 'secret-token-value',
+      hostId: 'host-1',
+      attentionOpenCount: 1,
+      canReply: true,
+      activeTurn: false,
+      onOpenTasks: () => {},
+      onAutoSupervise: async () => {},
+    }));
+  });
+  await flush();
+  const dockReady = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' });
+  assert.equal(dockReady.props['data-subdued'], 'false');
+  assert.equal(dockReady.props['data-mobile-hidden'], 'false');
+
+  // On compact mobile viewports, hide the collapsed dock when activeTurn or queuedCount > 0 so it never stacks over the queue tray.
+  act(() => {
+    renderer.update(React.createElement(GoalTodoDock, {
+      goalId: 'goal-alpha',
+      token: 'secret-token-value',
+      hostId: 'host-1',
+      attentionOpenCount: 1,
+      canReply: true,
+      activeTurn: false,
+      queuedCount: 3,
+      onOpenTasks: () => {},
+      onAutoSupervise: async () => {},
+    }));
+  });
+  await flush();
+  const dockQueued = renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' });
+  assert.equal(dockQueued.props['data-mobile-hidden'], 'true');
+  assert.ok(String(dockQueued.props.className).includes('is-mobile-hidden'));
+
+  // Expanding reveals the checklist even when messages are queued.
+  await act(async () => {
+    renderer.root.findByProps({ 'data-testid': 'goal-todo-dock-expand-btn' }).props.onClick();
+    await tick();
+  });
+  assert.equal(renderer.root.findByProps({ 'data-testid': 'goal-todo-dock' }).props['data-mobile-hidden'], 'false');
   act(() => renderer.unmount());
 });

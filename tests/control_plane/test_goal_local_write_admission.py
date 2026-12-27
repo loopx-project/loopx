@@ -3,7 +3,6 @@
 import json
 import subprocess
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 import pytest
 
 from loopx.control_plane.agents.workspace_guard import (
@@ -14,11 +13,7 @@ from loopx.control_plane.quota.settlement_workspace_causality import (
     project_goal_write_scopes,
 )
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "goal-local-write-admission"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def declaration():

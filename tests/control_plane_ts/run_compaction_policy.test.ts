@@ -246,3 +246,18 @@ test("runtime.run_compaction.project handler batches fields and fails closed on 
     EffectRuntimeRequestError,
   );
 });
+
+test("a partial run projection cannot derive lifecycle from missing evidence", () => {
+  const request = {
+    schema_version: RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+    operation: "compact_run_fields",
+    run: {agent_vision: {agent_id: "agent"}, human_reward: {decision: "approve"}},
+    lifecycle_priority: ["reward_judged", "run_recorded"],
+  };
+  assert.throws(() => evaluateRunCompactionPolicy({...request, include_fields: []}), EffectRuntimeRequestError);
+  assert.throws(() => evaluateRunCompactionPolicy({...request, lifecycle_priority: [1]}), EffectRuntimeRequestError);
+  assert.deepEqual(evaluateRunCompactionPolicy(request).result, {
+    lifecycle_phase: "reward_judged", lifecycle_flags: ["reward_judged", "run_recorded"],
+    human_reward: {decision: "approve"}, agent_vision: {agent_id: "agent"},
+  });
+});

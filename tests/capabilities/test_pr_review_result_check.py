@@ -1795,3 +1795,141 @@ def test_smoke_only_pr_retains_repeat_offender_escalation_and_pure_non_test_prs_
         packet, result = _review(area=non_test_area)
         assert "durable_smoke_value" not in result["evidence"]
         assert check_review_result(packet, result)["ok"]
+
+
+def test_goal_bound_reviewer_role_and_antigravity_cli_execution_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from loopx.capabilities.pr_review_queue.model_coverage import published_review_model
+    from loopx.hosts.agy.thread_activity import current_antigravity_execution_identity
+
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    monkeypatch.delenv("LOOPX_ANTIGRAVITY_BRAIN_ROOT", raising=False)
+
+    app_data = tmp_path / "antigravity-cli"
+    conv_dir = app_data / "brain" / "conv-review-a" / ".system_generated" / "logs"
+    conv_dir.mkdir(parents=True)
+    (conv_dir / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "created_at": "2026-12-27T05:00:00Z",
+                        "content": "review prompt",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-12-27T05:00:05Z",
+                        "model": "gemini-4-carbon-low",
+                        "tool_calls": [{"name": "run_command", "args": {}}],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_data))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-review-a")
+
+    observed = current_antigravity_execution_identity()
+    assert observed["status"] == "runtime_reported"
+    assert observed["model"] == "gemini-4-carbon-low"
+    assert observed["provider"] == "Google"
+    assert observed["reasoning_effort"] == "low"
+    assert observed["active_turn_verified"] is True
+
+    # Subsequent tool steps advancing last_event_at within the same Turn must keep observation_id stable
+    with (conv_dir / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-27T05:01:00Z",
+                }
+            )
+            + "\n"
+        )
+    observed_later = current_antigravity_execution_identity()
+    assert observed_later["observation_id"] == observed["observation_id"]
+
+    packet, result = _review()
+    packet["request"] = {
+        "source": "github_cli_exact_targets",
+        "goal_id": "g-maint",
+        "agent_id": "review-a",
+        "reviewer_role": "gemini-fast-lane-reviewer-and-router",
+    }
+    packet["reviewer_execution"] = observed
+    result["reviewer"] = {
+        "actor_kind": "model_agent",
+        "declaration_source": "runtime_reported",
+        "declared_model": observed["model"],
+        "declared_provider": observed["provider"],
+        "declared_reasoning_effort": observed["reasoning_effort"],
+        "execution_observation_id": observed["observation_id"],
+        "declared_review_role": "gemini-fast-lane-reviewer-and-router",
+    }
+    missing_role_body = result["review_body"].replace(
+        REVIEWER_LINE,
+        "Reviewer: model_agent · gemini-4-carbon-low · Google · runtime_reported · low",
+    )
+    result["review_body"] = missing_role_body
+    missing_check = check_review_result(packet, result, current_execution=observed_later)
+    assert "reviewer:review_role_not_published" in missing_check["errors"]
+    assert not missing_check["ok"]
+
+    with_role_line = (
+        "Reviewer: model_agent · gemini-4-carbon-low · Google · runtime_reported · low "
+        "· role=gemini-fast-lane-reviewer-and-router"
+    )
+    result["review_body"] = result["review_body"].replace(
+        "Reviewer: model_agent · gemini-4-carbon-low · Google · runtime_reported · low",
+        with_role_line,
+    )
+    ok_check = check_review_result(packet, result, current_execution=observed_later)
+    assert ok_check["ok"] is True, ok_check
+    assert ok_check["reviewer_execution_current_checked"] is True
+    assert published_review_model(result["review_body"]) == ("gemini", "runtime_reported")
+
+    # CLI end-to-end check-result rereads live Antigravity execution identity and validates role
+    packet_path = tmp_path / "packet.json"
+    result_path = tmp_path / "result.json"
+    packet_path.write_text(json.dumps(packet), encoding="utf-8")
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+    assert (
+        main(
+            [
+                "--format",
+                "json",
+                "pr-review",
+                "--check-result",
+                str(result_path),
+                "--packet",
+                str(packet_path),
+            ]
+        )
+        == 0
+    )
+    cli_checked = json.loads(capsys.readouterr().out)
+    assert cli_checked["ok"] is True
+    assert cli_checked["reviewer_execution_current_checked"] is True
+
+    # Dropping declared_review_role from result JSON fails closed when packet.request.reviewer_role is set
+    bad_result = copy.deepcopy(result)
+    del bad_result["reviewer"]["declared_review_role"]
+    bad_check = check_review_result(packet, bad_result, current_execution=observed_later)
+    assert "reviewer:missing_or_mismatched_review_role" in bad_check["errors"]

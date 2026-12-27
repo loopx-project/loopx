@@ -28,6 +28,7 @@ export interface GoalTodoDockProps {
   canReply: boolean;
   writable?: boolean;
   activeTurn?: boolean;
+  queuedCount?: number;
   refreshKey?: number;
   onOpenTasks: () => void;
   onAutoSupervise?: (instruction: string) => Promise<void>;
@@ -42,6 +43,7 @@ export function GoalTodoDock({
   canReply,
   writable,
   activeTurn = false,
+  queuedCount = 0,
   refreshKey = 0,
   onOpenTasks,
   onAutoSupervise,
@@ -187,6 +189,8 @@ export function GoalTodoDock({
   const planSignature = plan && canAgentSupervise ? supervisePlanSignature(plan, agentSuperviseIds) : null;
   const alreadySent = Boolean(canAgentSupervise && planSignature && sentSignature === planSignature);
   const superviseBlocked = busy || activeTurn || alreadySent;
+  const subdued = !expanded && (activeTurn || supervising || alreadySent);
+  const mobileHidden = !expanded && !visibleError && !notice && (activeTurn || queuedCount > 0);
   const superviseState = supervising
     ? 'sending'
     : activeTurn
@@ -395,9 +399,11 @@ export function GoalTodoDock({
 
   return (
     <section
-      className={`goal-todo-dock${expanded ? ' is-expanded' : ''}`}
+      className={`goal-todo-dock${expanded ? ' is-expanded' : ''}${subdued ? ' is-subdued' : ''}${mobileHidden ? ' is-mobile-hidden' : ''}`}
       data-testid="goal-todo-dock"
       data-expanded={expanded ? 'true' : 'false'}
+      data-subdued={subdued ? 'true' : 'false'}
+      data-mobile-hidden={mobileHidden ? 'true' : 'false'}
       aria-label={t('loopx.todoDock.ariaLabel')}
     >
       <div className="goal-todo-dock-bar">
@@ -410,7 +416,7 @@ export function GoalTodoDock({
         >
           <span className="goal-todo-dock-count" aria-hidden="true">{badgeLabel}</span>
           <span className="goal-todo-dock-summary">{t('loopx.todoDock.summary', openCount)}</span>
-          {!expanded && topTitle && (
+          {!expanded && !subdued && topTitle && (
             <span className="goal-todo-dock-preview" title={topTitle}>{topTitle}</span>
           )}
           {expanded && blockingCount > 0 && (
@@ -419,20 +425,10 @@ export function GoalTodoDock({
         </button>
 
         <div className="goal-todo-dock-head-actions">
-          <button
-            type="button"
-            className="goal-todo-dock-ghost"
-            data-testid="goal-todo-dock-expand-btn"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(prev => !prev)}
-          >
-            <span>{expanded ? t('loopx.todoDock.collapse') : t('loopx.todoDock.view')}</span>
-            <IconChevron size={12} open={expanded} />
-          </button>
           {!expanded && canSupervise && (
             <button
               type="button"
-              className="goal-todo-dock-primary"
+              className={`goal-todo-dock-primary${superviseBlocked ? ' is-subdued-status' : ''}`}
               data-testid="goal-todo-dock-supervise-btn"
               data-supervise-state={superviseState}
               title={t('loopx.todoDock.guardrail')}
@@ -443,6 +439,17 @@ export function GoalTodoDock({
               {superviseLabel(false)}
             </button>
           )}
+          <button
+            type="button"
+            className={expanded ? 'goal-todo-dock-ghost' : 'goal-todo-dock-chevron-btn'}
+            data-testid="goal-todo-dock-expand-btn"
+            aria-expanded={expanded}
+            aria-label={expanded ? t('loopx.todoDock.collapse') : t('loopx.todoDock.view')}
+            onClick={() => setExpanded(prev => !prev)}
+          >
+            {expanded && <span>{t('loopx.todoDock.collapse')}</span>}
+            <IconChevron size={12} open={expanded} />
+          </button>
         </div>
       </div>
 

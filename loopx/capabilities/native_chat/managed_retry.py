@@ -88,9 +88,9 @@ def quota_cooldown_due_ms(turn: Mapping[str, Any], *, quota_attempt: int = 1) ->
 
 
 def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
-    return (
-        execution.get("result_kind") in ("validation_failed", "writeback_failed")
-        or (execution.get("result_kind") == "host_failure" and _is_quota_exhausted_native(execution))
+    # Supply evidence only. The Turn controller decides whether a new review is due.
+    return execution.get("result_kind") in ("validation_failed", "writeback_failed") or (
+        execution.get("result_kind") == "host_failure" and isinstance(execution.get("resume_turn_key"), str)
     )
 
 
@@ -188,7 +188,9 @@ def retry_candidate(
 ) -> tuple[str | None, Mapping[str, Any]]:
     """Use the same stable suffix across polls and restarts, including after a successful retry."""
     native = (prior.get("response") or {}).get("native_loopx") or {}
-    preparing = prior.get("status") == "failed" and prior.get("error_code") == "model_auth_unavailable"
+    preparing = prior.get("status") == "failed" and prior.get("error_code") in {
+        "model_auth_unavailable", "runtime_error", "execution_worker_exited",
+    }
     selecting = _unbound_choice(operation, prior)
     if not preparing and not selecting and (prior.get("status") != "completed" or native.get("ok") is not False
             or not (native.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
@@ -306,6 +308,11 @@ def _zero_write_hook_rows(native: Mapping[str, Any]) -> bool:
     )
 
 
+def _intact_opening(events: list[Any]) -> bool:
+    return all(row.get("sequence") == i and row.get("event_id") == str(i)
+               and "step_outcomes" not in row for i, row in enumerate(events, 1))
+
+
 def _preparation_trace(events: list[Any], tail: list[str], result: Mapping[str, Any]) -> bool:
     """Require an intact Core opening or the complete persisted manager opening."""
     kinds = [row.get("kind") for row in events]
@@ -318,9 +325,7 @@ def _preparation_trace(events: list[Any], tail: list[str], result: Mapping[str, 
             return False
     else:
         return False
-    return (events[-2].get("payload") == result
-            and all(row.get("sequence") == i and row.get("event_id") == str(i)
-                    and "step_outcomes" not in row for i, row in enumerate(events, 1)))
+    return events[-2].get("payload") == result and _intact_opening(events)
 
 
 def _only_selection_or_preparation(
@@ -536,9 +541,27 @@ def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], turns:
     return result.get("unstarted") is True
 
 
+def _interruption_trace(prior: Mapping[str, Any], events: list[Any]) -> bool:
+    # Only a contiguous trace through terminalization can attest that Stop
+    # was absent. Match the native start to the durable Chat binding as well.
+    if (not events or events[0].get("kind") != "turn.queued" or not _intact_opening(events)
+            or events[-1].get("kind") != "turn." + str(prior.get("status"))):
+        return False
+    terminal = events[-1].get("payload")
+    if not isinstance(terminal, Mapping) or ("error_code" in terminal and terminal["error_code"] != prior.get("error_code")):
+        return False
+    upstream = prior.get("upstream_turn_id")
+    starts = [row.get("payload") for row in events if row.get("kind") == "turn.started"]
+    if upstream is None:
+        return not starts
+    return (isinstance(upstream, str) and bool(upstream) and len(starts) == 1
+            and isinstance(starts[0], Mapping) and starts[0].get("upstream_turn_id") == upstream)
+
+
 def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
-    return (prior.get("response") is None
+    return (prior.get("response") is None and "execution_dispatch" not in prior
             and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
+            and _intact_opening(events) and events[0].get("payload") == {}
             and isinstance(events[-1].get("payload"), Mapping)
             and events[-1]["payload"].get("error_code") == prior.get("error_code"))
 
@@ -716,37 +739,6 @@ def recovery_probe(
     return probe
 
 
-def _is_prehost_zero_effect_native(prior: Mapping[str, Any], native: Mapping[str, Any]) -> bool:
-    effects = native.get("effects")
-    if not (
-        prior.get("status") == "completed"
-        and prior.get("delta_count") == 0
-        and native.get("ok") is False
-        and native.get("schema_version") == "loopx_turn_execution_v0"
-        and native.get("mode") == "run_once"
-        and not _is_quota_exhausted_native(native)
-        and native.get("status") is None
-        and native.get("result_kind") is None
-        and native.get("receipt") is None
-        and isinstance(effects, Mapping)
-    ):
-        return False
-    if (
-        prior.get("upstream_turn_id") is None
-        and effects.get("host_invoked") is False
-        and effects.get("state_written") is False
-        and effects.get("quota_spent") is False
-        and effects.get("scheduler_acknowledged") is False
-    ):
-        return True
-    return (
-        native.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
-        and effects.get("state_written") is not True
-        and effects.get("quota_spent") is not True
-        and effects.get("scheduler_acknowledged") is not True
-    )
-
-
 def quota_recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None, choices: dict[str, str] | None = None,
 ) -> QuotaRecover:
@@ -764,13 +756,10 @@ def quota_recovery_probe(
         )
         pre_dispatch = not restart_probe and _is_zero_effect_pre_dispatch_failed_turn(prior)
         native = completed_native_execution(prior)
-        transient_prehost = bool(native and _is_prehost_zero_effect_native(prior, native))
-        selection_quota = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
-        selection_rejected = bool(choices and _selection_rejected_unbound_choice(operation, prior))
+        quota = bool(native and _is_quota_exhausted_native(native))
         if operation == slot and pre_dispatch:
             return None  # Initial preparation failures use the existing bounded retry.
-        if (not pre_dispatch and not restart_probe and not transient_prehost
-                and not selection_rejected and (not native or not _is_quota_exhausted_native(native))):
+        if not (pre_dispatch or restart_probe or (native and native.get("ok") is False)):
             return None
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if choices is not None:
@@ -796,7 +785,6 @@ def quota_recovery_probe(
                 if not _preparation_failure(failed, events):
                     return None
             source = _retry_observation(first)
-        selection_only = selection_quota or selection_rejected
         native = native or {}
         key = native.get("resume_turn_key")
         inspection = None
@@ -804,7 +792,7 @@ def quota_recovery_probe(
             events = service.store.recovery_events(
                 sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
             )
-            if not events or events[0].get("kind") != "turn.queued":
+            if not _interruption_trace(prior, events):
                 return None
             found_key = find_loopx_turn_key_by_instance(
                 root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_instance_id=request["turn_instance_id"],
@@ -825,7 +813,7 @@ def quota_recovery_probe(
                 primary_resume_keys=[key] if isinstance(key, str) and key else [],
                 replan_resume_keys=[], exact_attempt=True,
             )
-            if not pre_dispatch and not transient_prehost and not selection_only:
+            if quota and not choices:
                 if not isinstance(key, str) or not key or journal != "zero_write":
                     return None
                 inspection = inspect_loopx_turn_journal(
@@ -833,38 +821,31 @@ def quota_recovery_probe(
                 )
             elif journal != "absent":
                 return None
-        projected = _retry_result(native, quota_worker=not (selection_only or transient_prehost))
-        if not (pre_dispatch or restart_probe or transient_prehost):
+        projected = _retry_result(native, quota_worker=quota and not choices)
+        if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
             if reset is not None:
                 projected["quota_reset_seconds"] = reset
+        # Older providers reported exhaustion only in the error text. Keep it
+        # distinct from transient failures without forwarding provider prose.
+        if choices and quota:
+            if projected.get("error_code") not in (None, "quota_exhausted"):
+                return None
+            projected["error_code"] = "quota_exhausted"
         observed = _retry_observation(prior, None if (pre_dispatch or restart_probe) else projected)
         if restart_probe:
+            prepared = prior.get("native_context_preparation")
+            if isinstance(prepared, Mapping) and prepared.get("planned_method") == "thread/resume":
+                observed["source_thread_id"] = prepared.get("source_thread_id")
             observed["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
-        selection_facts = (
-            {"selection_event": projected, "selection_quota_exhausted": True}
-            if selection_quota
-            else {"selection_event": projected, "selection_rejected": True}
-            if selection_rejected
-            else {}
-        )
-        candidate, due = _delayed_retry(
+        candidate, due, reason = _delayed_retry(
             service, request, slot, observed, journal, now_ms=time.time_ns() // 1_000_000,
             pre_dispatch_recovery=pre_dispatch,
-            transient_prehost_recovery=transient_prehost,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
-            **selection_facts,
         )
         if due is not None:
-            wait_reason = (
-                "server_restarted" if restart_probe
-                else "transient_prehost" if transient_prehost
-                else "pre_dispatch_recovery" if pre_dispatch
-                else "selection_rejected" if selection_rejected
-                else "quota_exhausted"
-            )
-            record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due, reason=wait_reason)
+            record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due, reason=reason)
         return candidate
 
     return probe
@@ -873,7 +854,7 @@ def quota_recovery_probe(
 def _delayed_retry(
     service: Any, request: dict[str, Any], slot: str, observed: dict[str, Any], journal: str,
     *, now_ms: int, **facts: Any,
-) -> tuple[str | None, int | None]:
+) -> tuple[str | None, int | None, str | None]:
     result = service.admit(request, continuation_retry={
         "quota_recovery": True, "prior": observed, "journal": journal, "now_ms": now_ms, **facts,
     })
@@ -883,9 +864,9 @@ def _delayed_retry(
                  or candidate == slot + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
             and MANAGED_OPERATION_ID_RE.fullmatch(candidate)
             and service.store.turn_for_client(request["actor"]["session_id"], "managed." + candidate) is None):
-        return candidate, None
+        return candidate, None, None
     due = result.get("next_eligible_at_ms")
-    return None, due if type(due) is int else None
+    return None, due if type(due) is int else None, result.get("reason")
 
 
 def completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
@@ -1466,7 +1447,7 @@ def _review_retry(
             if source is not None:
                 parent = _retry_observation(source, _retry_result(completed_native_execution(source) or {}))
             observed = _retry_observation(prior, _retry_result(native) if native else None)
-            candidate, due = _delayed_retry(
+            candidate, due, _ = _delayed_retry(
                 service, request, slot, observed, journal,
                 now_ms=now_ms, obligation=obligation, pre_dispatch_recovery=True, preparation_source=parent,
             )

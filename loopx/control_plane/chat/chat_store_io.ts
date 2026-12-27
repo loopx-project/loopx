@@ -45,6 +45,9 @@ import {
 
 export const CHAT_SESSION_SCHEMA_VERSION = "loopx_chat_session_state_v1";
 export const CHAT_TURN_SCHEMA_VERSION = "loopx_chat_turn_state_v1";
+// A required stream write may outlast ordinary contention. Two sequential
+// writes at a forced checkpoint still fit the bridge's 45 s write budget.
+export const STREAM_WRITE_LOCK_MS = 15_000;
 export const CHAT_EVENT_SCHEMA_VERSION = "loopx_chat_event_v1";
 export const CHAT_MESSAGE_SCHEMA_VERSION = "loopx_chat_message_v1";
 export const CHAT_INGRESS_SCHEMA_VERSION = "loopx_chat_ingress_receipt_v1";

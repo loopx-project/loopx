@@ -1,5 +1,6 @@
 [
   "configuration.backup",
+  "agent.supervisor.policy",
   "presentation.report_review.project",
   "presentation.report_review.plan",
   "presentation.global_summary.project",

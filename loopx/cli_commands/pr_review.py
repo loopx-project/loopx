@@ -40,6 +40,7 @@ from ..capabilities.pr_review_queue.multirepo_scan import (
 )
 from ..file_lock import exclusive_file_lock
 from ..codex_app_thread_activity import current_codex_execution_identity
+from ..hosts.agy.thread_activity import current_antigravity_execution_identity
 from ..control_plane.projects.registry_codec import load_registry
 from ..pr_review import (
     build_pr_review_packet,
@@ -333,6 +334,43 @@ def _resolve_pr_review_state_filter(
     return normalize_pr_state_filter(raw_state)
 
 
+def _current_reviewer_execution_identity() -> dict[str, Any]:
+    """Read current host-recorded execution identity across supported CLI/App hosts."""
+    codex_execution = current_codex_execution_identity()
+    if codex_execution.get("status") == "runtime_reported":
+        return codex_execution
+    agy_execution = current_antigravity_execution_identity()
+    if agy_execution.get("status") == "runtime_reported":
+        return agy_execution
+    if codex_execution.get("reason") != "session_not_bound":
+        return codex_execution
+    if agy_execution.get("reason") != "session_not_bound":
+        return agy_execution
+    return codex_execution
+
+
+def _resolve_goal_reviewer_role(
+    goal: dict[str, Any] | None,
+    agent_id: str | None,
+) -> str | None:
+    if not isinstance(goal, dict) or not agent_id:
+        return None
+    coordination = goal.get("coordination")
+    if not isinstance(coordination, dict):
+        return None
+    profiles = coordination.get("agent_profiles")
+    if not isinstance(profiles, dict):
+        return None
+    profile = profiles.get(agent_id)
+    if not isinstance(profile, dict):
+        return None
+    raw_role = profile.get("profile_role")
+    if not isinstance(raw_role, str):
+        return None
+    role = raw_role.strip()
+    return role if role else None
+
+
 def handle_pr_review_command(
     args: argparse.Namespace,
     *,
@@ -368,15 +406,19 @@ def handle_pr_review_command(
         review_agent_id = getattr(args, "agent_id", None)
         if review_agent_id and goal is None:
             raise ValueError("--agent-id requires --goal-id")
-        thread = ambient_host_thread_id("codex-app")
-        if goal is not None and thread:
-            binding = resolve_thread_agent_binding(goal, host_surface="codex-app", thread_id=thread)
-            if binding["status"] == "conflict":
-                raise ValueError("PR review thread has conflicting Agent bindings")
-            if binding["status"] == "bound":
-                if review_agent_id and review_agent_id != binding["agent_id"]:
-                    raise ValueError("PR review --agent-id conflicts with the current thread binding")
-                review_agent_id = binding["agent_id"]
+        if goal is not None:
+            for surface in ("codex-app", "agy"):
+                thread = ambient_host_thread_id(surface)
+                if not thread:
+                    continue
+                binding = resolve_thread_agent_binding(goal, host_surface=surface, thread_id=thread)
+                if binding["status"] == "conflict":
+                    raise ValueError("PR review thread has conflicting Agent bindings")
+                if binding["status"] == "bound":
+                    if review_agent_id and review_agent_id != binding["agent_id"]:
+                        raise ValueError("PR review --agent-id conflicts with the current thread binding")
+                    review_agent_id = binding["agent_id"]
+        reviewer_role = _resolve_goal_reviewer_role(goal, review_agent_id)
         review_configuration = resolve_configuration(goal, machine_configuration, review_agent_id)
         configured_repositories = list(review_configuration.get("repositories") or [])
         wait_for_ci = review_configuration["wait_for_ci"]
@@ -488,7 +530,7 @@ def handle_pr_review_command(
                 saved_packet, saved_result,
                 current_execution=({"status": "unavailable", "reason": "fixture_mode"}
                                    if isinstance(packet_request, dict) and packet_request.get("source") == "fixture"
-                                   else current_codex_execution_identity()),
+                                   else _current_reviewer_execution_identity()),
             )
             print_payload(
                 payload, output_format(args), lambda value: json.dumps(value, indent=2)
@@ -716,7 +758,7 @@ def handle_pr_review_command(
             if explicit_family:
                 reviewer_model_family = explicit_family
             elif goal_id and review_agent_id and reviewer_login:
-                execution = current_codex_execution_identity()
+                execution = _current_reviewer_execution_identity()
                 reviewer_model_family = current_review_model_family(execution)
             scan_options = (
                 ci_options
@@ -842,6 +884,7 @@ def handle_pr_review_command(
         payload["request"]["goal_id"] = goal_id
         payload["request"]["review_configuration"] = review_configuration
         payload["request"]["agent_id"] = review_agent_id
+        payload["request"]["reviewer_role"] = reviewer_role
         payload["request"]["review_order"] = selected_order
         # Retained for readers of the old packet, while review_order is the
         # execution authority and reverses time/ties as well as author tiers.
@@ -956,9 +999,17 @@ def handle_pr_review_command(
             payload["ready"] = False
             payload["failed_repositories"] = list(exc.failed_repositories)
     # Publish execution provenance only on packets that ask for work.
+    resolved_role = payload.get("request", {}).get("reviewer_role") if isinstance(payload.get("request"), dict) else None
+    if resolved_role:
+        for item in payload.get("pull_requests", []):
+            plan = item.get("review_plan")
+            if isinstance(plan, dict) and isinstance(plan.get("result_template"), dict):
+                reviewer_tpl = plan["result_template"].get("reviewer")
+                if isinstance(reviewer_tpl, dict):
+                    reviewer_tpl["declared_review_role"] = resolved_role
     if not args.fixture and any(item.get("review_action_kind") for item in payload.get("pull_requests", [])):
         if execution is None:
-            execution = current_codex_execution_identity()
+            execution = _current_reviewer_execution_identity()
         payload["reviewer_execution"] = execution
         if execution["status"] == "runtime_reported":
             for item in payload["pull_requests"]:
@@ -969,6 +1020,7 @@ def handle_pr_review_command(
                         "declared_model": execution["model"], "declared_provider": execution["provider"],
                         "declared_reasoning_effort": execution["reasoning_effort"],
                         "execution_observation_id": execution["observation_id"],
+                        **({"declared_review_role": resolved_role} if resolved_role else {}),
                     }
     print_payload(payload, output_format(args), render_pr_review_markdown)
     return 0 if payload.get("ok") else 1

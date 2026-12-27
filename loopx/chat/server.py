@@ -767,13 +767,26 @@ class ChatRequestHandler(
         return payload
 
     @effect_runtime_request_scope()
-    def _session_snapshot(self, session_id: str, *, directory: ManagedSessionDirectory | None = None) -> None:
+    def _session_snapshot(self, session_id: str, *,
+                          managed_open: tuple[ManagedSessionDirectory, dict[str, Any]] | None = None) -> None:
+        directory, admitted = managed_open or (None, None)
         try:
             store = self.server.chat_store
             query = managed_history_query(self) if directory is not None else parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            receipts = query.pop("turn_receipts", None)
+            if receipts is not None and (receipts != ["1"] or "message_limit" not in query
+                                         or set(query) - {"message_limit", "message_order", "turn_id"}):
+                raise ValueError("turn receipts require a bounded history page")
             selection = parse_chat_history_selection(query, store=store, session_id=session_id)
-            session = prepare_chat_history_session(store, session_id, selection,
-                recover_turn=self.server.runtime_controller.recover_exited_turn)
+            # An exact managed open already read the receiver in this request.
+            # Only idle receivers have no Turn to reconcile. Always read the
+            # journal and recheck live membership and binding before returning.
+            if (admitted is not None and admitted.get("session_id") == session_id
+                    and admitted.get("status") == "ready" and admitted.get("active_turn_id") is None):
+                session = admitted
+            else:
+                session = prepare_chat_history_session(store, session_id, selection,
+                    recover_turn=self.server.runtime_controller.recover_exited_turn)
             bindings = getattr(getattr(self.server.runtime_controller, "project_contexts", None), "conversation_bindings", None)
             known = self.headers.get("X-LoopX-If-Manager-Tail")
             marker = manager_tail_marker(store, session_id, session, selection,
@@ -783,12 +796,25 @@ class ChatRequestHandler(
             if known and not marker and directory is None and session.get("steward_context"):
                 return self._send_error("Manager conversation changed.", status=409)
             payload = self._render_history(session_id, session, selection, bindings)
-            if directory is not None:
+            if receipts:
+                if (session.get("session_mode") != "managed_runtime" or not session.get("managed_agent_id")
+                        or any(session.get(k) != payload["session"].get(k) for k in
+                               ("session_id", "goal_id", "goal_instance_id", "managed_agent_id", "session_mode"))):
+                    raise ValueError("turn receipts require a managed conversation")
+                try:
+                    payload["terminal_turns"] = store.history_turns(
+                        session_id, payload["messages"], payload["session"].get("active_turn_id"))
+                except RuntimeError:
+                    return self._send_error("Chat history is temporarily unavailable", status=503)
+            if managed_open is not None:
+                directory, admitted = managed_open
                 # Recovery and projection may race with a new Goal lifetime or revocation.
                 from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
                 current = store.load_session(session_id)
                 expected = directory["sessions"][0]
                 if (not current or current.get("session_id") != session_id
+                        or any(current.get(key) != admitted.get(key) for key in
+                               ("agent_id", "executor_endpoint_id", "managed_subscription"))
                         or any(payload["session"].get(key) != expected.get(key) for key in
                                ("session_id", "goal_id", "managed_agent_id", "goal_instance_id", "channel_id",
                                 "session_mode", "agent_id", "executor_endpoint_id", "subscription_slot"))

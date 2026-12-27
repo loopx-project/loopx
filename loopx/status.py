@@ -127,10 +127,10 @@ from .control_plane.work_items.delivery_history import compact_delivery_binding,
 from .control_plane.runtime.run_compaction import (
     RUN_BASE_COMPACT_FIELDS,
     attach_run_summary_projections as _attach_run_summary_projections_read_model,
-    compact_controller_readiness,
-    compact_human_reward,
+    compact_controller_readiness as compact_controller_readiness,
+    compact_human_reward as compact_human_reward,
     compact_operator_gate,
-    compact_operator_gate_resume_contract,
+    compact_operator_gate_resume_contract as compact_operator_gate_resume_contract,
     compact_run_base as _compact_run_base_read_model,
 )
 from .control_plane.runtime.status_classifications import (
@@ -161,9 +161,6 @@ from .control_plane.goals.global_registry_shadow import (
 from .control_plane.goals.path_resolution import resolve_goal_local_path
 from .control_plane.goals.goal_channel import (
     attach_goal_channel_projection as _attach_goal_channel_projection_read_model,
-)
-from .control_plane.goals.goal_vision import (
-    compact_goal_vision_packet as _compact_goal_vision_packet_read_model,
 )
 from .control_plane.runtime.session_runtime import (
     compact_session_runtime_projection_from_run,
@@ -254,6 +251,9 @@ _PUBLIC_COMPAT_REEXPORTS = {
     # established names for callers that reach them as attributes of `loopx.status`.
     "CONNECTED_ADAPTER_STATUSES": "loopx.control_plane.status.adapter_status_vocabulary",
     "CONNECTED_DELIVERY_ADAPTER_STATUSES": "loopx.control_plane.status.adapter_status_vocabulary",
+    "compact_controller_readiness": "loopx.control_plane.runtime.run_compaction",
+    "compact_human_reward": "loopx.control_plane.runtime.run_compaction",
+    "compact_operator_gate_resume_contract": "loopx.control_plane.runtime.run_compaction",
 }
 
 
@@ -1156,20 +1156,18 @@ def build_attention_queue(
 
 
 def compact_run(run: dict[str, object]) -> dict[str, object]:
+    from .control_plane.status import lifecycle_projection
+
     compact = _compact_run_base_read_model(
         run,
         run_compact_fields=RUN_COMPACT_FIELDS,
+        lifecycle_priority=lifecycle_projection.LIFECYCLE_PRIORITY,
         run_lifecycle_flags=run_lifecycle_flags,
         primary_lifecycle_phase=primary_lifecycle_phase,
-        compact_human_reward=compact_human_reward,
-        compact_operator_gate=compact_operator_gate,
         compact_autonomous_replan_ack=compact_autonomous_replan_ack,
-        compact_operator_gate_resume_contract=compact_operator_gate_resume_contract,
-        compact_controller_readiness=compact_controller_readiness,
         public_safe_compact_text=public_safe_compact_text,
         compact_subagent_run=compact_subagent_run,
         max_subagent_activity_items=MAX_SUBAGENT_ACTIVITY_ITEMS,
-        compact_agent_vision=_compact_goal_vision_packet_read_model,
     )
     return _attach_run_summary_projections_read_model(
         compact,

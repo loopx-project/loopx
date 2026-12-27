@@ -2,6 +2,8 @@
 
 # LoopX 个人工作区使用指南
 
+> 本页仅介绍已弃用的 Personal Workspace。日常操作请打开 LoopX.app，或按[工作台指南](getting-started.md#open-workbench)启动 Workbench。以下命令仅用于应急回退。
+
 在 LoopX 工作区里，你可以交代任务、查看 Agent 的进展、处理需要你决定的事项，
 再检查交付结果。**Goal 是你想要的结果，Todo 是为实现它而推进的具体工作。**
 管家汇总多个 Goal；进入一个 Goal 后，再看它的任务、对话和成果。
@@ -21,7 +23,7 @@
 ```bash
 loopx doctor
 # 启动本地 Dashboard 控制台（默认自动打开浏览器）
-loopx dashboard
+loopx dashboard --legacy
 ```
 
 若 `doctor` 报告缺少依赖，先修复它指出的问题。若缺的是 Agent 登录或运行环境，
@@ -29,7 +31,7 @@ loopx dashboard
 
 安装版会在同一个进程中启动打包后的工作区、状态投影和 Agent Chat，不需要另开
 终端运行 `loopx serve-status`。命令默认自动打开浏览器；无界面启动可使用
-`loopx dashboard --no-open`，并访问命令实际打印的 URL。默认地址为
+`loopx dashboard --legacy --no-open`，并访问命令实际打印的 URL。默认地址为
 `http://127.0.0.1:8767/chat/`。
 
 普通 Codex / ACP 交互任务默认不设总时长截止；有持续进展的工作可以继续。
@@ -65,12 +67,6 @@ curl -fsS http://127.0.0.1:8767/status.json
 ```
 
 </details>
-
-> 💡 **两种入口可共存**：`loopx dashboard`（浏览器 / PWA）与 Tauri 原生桌面壳
-> 都会复用已经在运行且版本匹配的 LoopX Chat 服务。先开 dashboard 再开桌面壳，
-> 或先开桌面壳再执行 `loopx dashboard`，两种顺序都可以；当桌面壳已经启动时，
-> 也可以直接访问 `http://127.0.0.1:8767/chat/` 使用浏览器 / PWA，无需再启动一套
-> 服务。
 
 ### 第一次使用：完成一个小任务
 
@@ -370,7 +366,7 @@ loopx authority-archive upgrade --all-known --execute
 要管理多个项目，可在启动时一次配置多个目录，之后每次创建 Goal 时分别选择：
 
 ```bash
-loopx dashboard --scan-path ~/projects/app --scan-path ~/projects/docs-site
+loopx dashboard --legacy --scan-path ~/projects/app --scan-path ~/projects/docs-site
 ```
 
 不在列表中的目录无法在页面上直接输入；请用 `--scan-path` 重新启动 Dashboard，或先通过
@@ -396,7 +392,7 @@ read apart.
 To work on several projects, start the Dashboard once with each directory and pick one per Goal:
 
 ```bash
-loopx dashboard --scan-path ~/projects/app --scan-path ~/projects/docs-site
+loopx dashboard --legacy --scan-path ~/projects/app --scan-path ~/projects/docs-site
 ```
 
 Directories that are not listed cannot be typed into the page; restart the Dashboard with
@@ -742,7 +738,7 @@ model.
 Dashboard；不带此参数启动时，配置 API、状态字段和界面卡片都会保持缺失：
 
 ```bash
-loopx dashboard --enable-goal-subagent-configuration
+loopx dashboard --legacy --enable-goal-subagent-configuration
 ```
 
 然后要为一个 Goal 开启运行时能力：

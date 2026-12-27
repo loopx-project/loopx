@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { Dirent } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import {
@@ -48,6 +49,7 @@ import {
   throwChatValueError,
   turnPath,
   utcNowIso,
+  STREAM_WRITE_LOCK_MS,
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
@@ -968,7 +970,7 @@ export async function reserveLoopxOutcomeRequest(params: JsonObject): Promise<Js
   });
 }
 
-export async function updateSession(params: JsonObject): Promise<JsonObject> {
+export async function updateSession(params: JsonObject, timeoutMs = STREAM_WRITE_LOCK_MS): Promise<JsonObject> {
   const paths = chatStorePaths(String(params.runtime_root));
   const sessionId = String(params.session_id);
   const sPath = sessionPath(paths, sessionId);
@@ -1347,7 +1349,7 @@ export async function updateSession(params: JsonObject): Promise<JsonObject> {
       ...out,
       source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
     };
-  }, { heldLocks });
+  }, { heldLocks, timeoutMs });
 }
 
 export async function bindManagedWorktree(params: JsonObject): Promise<JsonObject> {
@@ -1578,6 +1580,44 @@ export async function releaseActiveTurn(params: JsonObject): Promise<JsonObject>
   }, { heldLocks });
 }
 
+// Keep file handles bounded even for long-lived installations. Consume each
+// batch in directory order so a slow file cannot reorder candidates or errors.
+async function* readSessionFiles(paths: ChatStorePaths, entries: readonly Dirent[], errors?: JsonObject[]) {
+  const files = entries.filter((entry) => entry.isDirectory())
+    .map((entry) => join(paths.sessionsRoot, entry.name, "session.json"));
+  const width = 16;
+  for (let offset = 0; offset < files.length; offset += width) {
+    const batch = files.slice(offset, offset + width);
+    const results = await Promise.allSettled(batch.map(async (file) => {
+      if (errors) {
+        // Metadata callers distinguish missing files from invalid file types.
+        await assertContainedNonSymlink(paths, file);
+        const info = await lstat(file).catch((error) => {
+          if (nodeErrCode(error) === "ENOENT") return null;
+          throw error;
+        });
+        if (!info) return null;
+        if (info.isSymbolicLink() || !info.isFile()) {
+          throwChatOsError("session metadata must be a regular file", [file]);
+        }
+      }
+      return readChatJsonParsed(file, paths);
+    }));
+    for (const [index, result] of results.entries()) {
+      const sPath = batch[index]!;
+      if (result.status === "rejected") {
+        if (!errors) throw result.reason;
+        const error: unknown = result.reason;
+        errors.push({ path: sPath, kind: "os", message: error instanceof Error ? error.message : String(error) });
+      } else if (result.value) {
+        yield { sPath, parsed: result.value };
+      } else {
+        errors?.push({ path: sPath, kind: "value", message: "unreadable or empty session metadata" });
+      }
+    }
+  }
+}
+
 export async function iterSessionMetadata(params: JsonObject): Promise<JsonObject> {
   const paths = chatStorePaths(String(params.runtime_root));
   const goalId = typeof params.goal_id === "string" && params.goal_id ? params.goal_id : null;
@@ -1608,25 +1648,8 @@ export async function iterSessionMetadata(params: JsonObject): Promise<JsonObjec
     });
     return { entries, errors };
   }
-  for (const entry of dirEntries) {
-    if (!entry.isDirectory()) continue;
-    const sPath = join(paths.sessionsRoot, entry.name, "session.json");
+  for await (const { sPath, parsed } of readSessionFiles(paths, dirEntries, errors)) {
     try {
-      await assertContainedNonSymlink(paths, sPath);
-      let info;
-      try {
-        info = await lstat(sPath);
-      } catch (error) {
-        if (nodeErrCode(error) === "ENOENT") {
-          errors.push({ path: sPath, kind: "value", message: "unreadable or empty session metadata" });
-          continue;
-        }
-        throw error;
-      }
-      if (info.isSymbolicLink() || !info.isFile()) {
-        throwChatOsError("session metadata must be a regular file", [sPath]);
-      }
-      const parsed = await readChatJsonParsed(sPath, paths);
       const payload = parsed.value;
       if (Object.keys(payload).length === 0) {
         errors.push({ path: sPath, kind: "value", message: "unreadable or empty session metadata" });
@@ -1673,10 +1696,7 @@ export async function sessionCandidates(params: JsonObject): Promise<JsonObject>
   const dirEntries = await listDirEntriesSafe(paths.sessionsRoot);
   const candidates: JsonObject[] = [];
   const numbers: SourceNumbers = new WeakMap();
-  for (const entry of dirEntries) {
-    if (!entry.isDirectory()) continue;
-    const sPath = join(paths.sessionsRoot, entry.name, "session.json");
-    const parsed = await readChatJsonParsed(sPath, paths);
+  for await (const { parsed } of readSessionFiles(paths, dirEntries)) {
     const payload = parsed.value;
     if (
       payload.schema_version === CHAT_SESSION_SCHEMA_VERSION &&

@@ -7,6 +7,7 @@ import {
   completeSourceHash,
 } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
+import { historyTurnResult } from "../../loopx/control_plane/turn_driver/turn_result.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
 import type { JsonObject } from "../../loopx/control_plane/runtime_decode.ts";
 
@@ -404,6 +405,31 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     {turn_start_capability_hook_dispatch: {...interruptedReview.turn_start_capability_hook_dispatch,
       results: [{...hook, external_writes_performed: true}]}}]) assert.deepEqual(review({}, invalid), [{}]);
 
+  // A fresh review on changed evidence is distinct from retrying a host
+  // with an unknown outcome. The old request remains terminal.
+  const lost = makeReplanCheck(legacyHostFailure, null);
+  const codex = {kind: "codex-app-server", executable: "built-in"};
+  const previousReview = {
+    ...lost.review_observation, host: codex, source: codex.kind,
+    context: "ctx-before", delivered: "ctx-before",
+  };
+  const reconsider = (changes: JsonObject = {}, execution: JsonObject = {}) =>
+    (controllerRequest({
+      operation: "scheduled_followup", decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation, wait_count: 1,
+      checks: [{...lost, execution: {...lost.execution, host: codex, ...execution},
+        review_observation: {...previousReview, ...changes}}],
+    }).value as JsonObject).followups;
+  assert.deepEqual(reconsider(), [{recheck_after_seconds: 0}]);
+  for (const patch of [{context: "ctx-1", delivered: "ctx-1"}, {delivered: "wrong"}, {automatic: false},
+    {request_instance: "wrong"}, {has_result: true}, {has_attempted_effect: true}, {settlement_matches: true},
+    {source: "another"}, {attempt: 2}, {recovery: {...previousReview.recovery, can_continue: false}}])
+    assert.deepEqual(reconsider(patch), [{}]);
+  for (const patch of [{error_code: "interrupted"}, {quota_slot_spend_count: 1}, {agent_selection: {}},
+    {effects: {...lost.execution.effects, state_written: true}}])
+    assert.deepEqual(reconsider({}, patch), [{}]);
+
   for (const check of [makeReplanCheck(hostFailure, "quota_exhausted"), makeReplanCheck(legacyHostFailure, "quota_exhausted")]) {
     const res = controllerRequest({
       operation: "scheduled_followup",
@@ -668,6 +694,15 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   const blockedProgress = {...blocked, result_kind: blockedProgressReceipt.result_kind, receipt: blockedProgressReceipt};
   const blockedProgressWindow = {...window, receipt: blockedProgressReceipt};
   checkNoSpendReceipt(blockedProgress);
+  const transcript = (run: JsonObject, key = receipt.turn_key) => historyTurnResult(
+    {...run, ok: true, validation: {ok: true}, resume_turn_key: key}, identity.goal_id, identity.agent_id);
+  const replay = {replayed: true, dry_run: false, effects: {...zero, host_invoked: false}};
+  assert.equal(transcript(blocked), "replan_required");
+  assert.equal(transcript(progress, "next"), "validated_progress");
+  assert.equal(transcript({...progress, ...replay, quota_slot_spend_count: 1}, "next"), "validated_progress");
+  assert.equal(transcript(blockedProgress), null);
+  assert.equal(transcript({...blockedProgress, ...replay}), null);
+  assert.equal(transcript({...progress, quota_slot_spend_count: 0}, "next"), null);
   assert.equal(history(blockedProgress).ok, false);
   assert.deepEqual(history(blockedProgress, blockedProgressWindow).value, {requires_window: true});
   assert.deepEqual(controllerRequest({

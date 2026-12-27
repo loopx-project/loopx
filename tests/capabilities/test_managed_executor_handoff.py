@@ -525,6 +525,7 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     check = managed_retry.recovery_probe(service, actor, choices=choices)
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     if failure == "interrupted":
+        assert prior["first_event_at"] is None
         assert prior["response"] is None and not check(operation, prior)
     if both_before:
         # Both selectors ran before cutover. Repeating a wake on that same
@@ -547,12 +548,13 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     if failure == "interrupted":
         events = store.recovery_events(sid, prior["turn_id"])
         event = events[-2]["payload"]
+        assert not check(operation, {**prior, "first_event_at": 123})
         with monkeypatch.context() as corrupt:
             corrupt.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
             assert not check(operation, prior)
             for change in ({"agent_selection": {"host_invoked": True, "todo_id": todo}},
                            {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}},
-                           {"error_code": "unknown_failure"}):
+                           {"error_code": "unknown_failure"}, {"error_code": None}):
                 mutated = [*events[:-2], {**events[-2], "payload": {**event, **change}}, events[-1]]
                 corrupt.setattr(store, "recovery_events", lambda *a, **kw: mutated)
                 assert not check(operation, prior)
@@ -998,6 +1000,62 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_automatic_opening_failure_rechecks_once_in_original_session(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.steward_monitor_pump import (
+        clear_steward_monitor_check_hints, pump_managed_session_monitors,
+    )
+    from loopx.chat import coordination
+    from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
+
+    store, runtime, *_ = steward
+    sid, _, _, service, _ = _source(steward, tmp_path, monkeypatch, provider)
+    agent = store.load_session(sid)["managed_agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    calls = []
+
+    def unavailable(*args, **kwargs):
+        calls.append(True)
+        raise EffectRuntimeResponseAmbiguous("chat.store.transact", timeout=10)
+
+    monkeypatch.setattr(coordination, "prepare_turn_context", unavailable)
+    first, = pump_managed_session_monitors(runtime)
+    finish(runtime, first)
+    prior = store.load_turn(sid, first["turn_id"])
+    assert prior["error_code"] == "runtime_error" and prior["started_at"] and len(calls) == 1
+    request = prior["loopx_request"]
+    op = prior["client_turn_id"].removeprefix("managed.")
+    check = managed_retry.recovery_probe(service, request["actor"], choices=request["advancement_choices"])
+    monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
+    assert check(op, prior)
+    for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
+                   {"first_event_at": prior["started_at"]}, {"response": {}}, {"execution_dispatch": "committed"}):
+        assert not check(op, {**prior, **change})
+    events = store.recovery_events(sid, prior["turn_id"])
+    for damaged in (
+        [events[0], {**events[1], "sequence": 3, "event_id": "3"}],
+        [events[0], {**events[1], "step_outcomes": []}],
+        *([events[0], {"kind": kind}, events[-1]] for kind in ("turn.interrupt_requested", "agent.phase", "turn.started")),
+    ):
+        with monkeypatch.context() as corrupt:
+            corrupt.setattr(store, "recovery_events", lambda *a, **k: damaged)
+            assert not check(op, prior)
+    for journal in ("unknown", "zero_write"):
+        with monkeypatch.context() as uncertain:
+            uncertain.setattr(managed_retry, "_inspect_turn_native_journals", lambda *a, **k: journal)
+            assert not check(op, prior)
+    clear_steward_monitor_check_hints(runtime, sid)
+    second, = pump_managed_session_monitors(runtime)
+    finish(runtime, second)
+    retried = store.load_turn(sid, second["turn_id"])
+    assert retried["client_turn_id"] == prior["client_turn_id"] + ".admission-retry"
+    assert retried["loopx_request"] == {**request, "turn_instance_id": request["turn_instance_id"] + ".admission-retry"}
+    clear_steward_monitor_check_hints(runtime, sid)
+    assert not pump_managed_session_monitors(runtime)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.native_chat import managed_retry as retry
 
@@ -1017,6 +1075,9 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         ).turn
         tid = turn["turn_id"]
         store.update_turn(sid, tid, status="starting")
+        if status == "failed":
+            store.update_turn(sid, tid, upstream_turn_id="original")
+            store.append_event(sid, tid, kind="turn.started", payload={"upstream_turn_id": "original"})
         if stopped:
             # A crash after recording Stop can still leave a server_restarted terminal.
             assert store.begin_turn_interrupt(sid, tid, expected_statuses={"starting"})
@@ -1028,6 +1089,29 @@ def test_restart_retry_respects_durable_stop_after_handoff(steward, tmp_path, mo
         probe = retry.quota_recovery_probe(service, request["actor"], todo_id=todo)
         assert probe(op, op, prior) == (None if stopped else op + ".precommit-retry")
         assert probe(op, op, {**prior, "event_compaction_revision": [-1, -1, -1]}) is None
+        events = store.recovery_events(sid, tid)
+        if stopped:
+            # A valid JSONL tail with the Stop row missing is still incomplete.
+            without_stop = [e for e in events if e["kind"] != "turn.interrupt_requested"]
+            assert len(without_stop) == len(events) - 1
+            with monkeypatch.context() as gap:
+                gap.setattr(store, "recovery_events", lambda *a, **kw: without_stop)
+                assert probe(op, op, prior) is None
+            continue
+        with monkeypatch.context() as gap:
+            gap.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
+            assert probe(op, op, prior) is None
+            wrong = {**events[-1], "payload": {"error_code": "other"}}
+            gap.setattr(store, "recovery_events", lambda *a, **kw: [*events[:-1], wrong])
+            assert probe(op, op, prior) is None
+        prepared = {"planned_method": "thread/resume",
+                    "source_thread_id": store.load_session(sid)["upstream_thread_id"]}
+        resumed = {**prior, "native_context_preparation": prepared}
+        assert probe(op, op, resumed) == op + ".precommit-retry"
+        for source in (None, "", "unrelated"):
+            prepared["source_thread_id"] = source
+            assert probe(op, op, resumed) is None
+        assert probe(op, op, {**prior, "upstream_turn_id": "other"}) is None
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -1555,6 +1639,7 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
     due_ms = int(completed.timestamp() + 60) * 1000
     monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
     assert offer() is None
+    assert runtime._managed_continuation_checks[sid]["reason"] == "transient_prehost"
     assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
     monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
     assert offer() == offer() == slot + ".precommit-retry"
