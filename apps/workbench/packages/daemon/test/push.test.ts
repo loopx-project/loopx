@@ -468,13 +468,13 @@ test('urgent pushes still go out once routine ones have used the whole hourly al
   const h = await setup(); try {
     h.push.putSettings({ enabled: true });
     for (let i = 0; i < 30; i++) h.push.brief('evening', { title: `晚报 ${i}`, lines: [], text: `第 ${i} 份` }, `flood-${i}`);
-    await wait(() => h.sent().length === 30);
+    await h.push.settle(); assert.equal(h.sent().length, 30);
     const over = h.push.brief('evening', { title: '晚报 30', lines: [], text: '第 30 份' }, 'flood-30')!;
     assert.equal(over.result, 'dropped'); assert.equal(over.reason, 'hourly_rate_limit');
     h.emit('turn.started', {}, 'urgent'); h.emit('turn.error', { message: 'private error' }, 'urgent');
     h.emit('turn.started', {}, 'ask'); h.emit('input.request', { inputId: 'q' }, 'ask');
     h.push.test();
-    await wait(() => h.sent().length === 33);
+    await h.push.settle(); assert.equal(h.sent().length, 33);
     assert.deepEqual((await records(h)).slice(0, 3).map(record => [record.kind, record.result]), [['test', 'sent'], ['question', 'sent'], ['failure', 'sent']]);
     assert.equal((await h.push.status()).dropped, 1);
     assert.ok(h.sent().slice(30).every(call => !call.input.includes('private error')));
@@ -874,10 +874,12 @@ test('a failure the chat gives up on long after is news, and costs a newer turn 
 test('a night of urgent pushes is not still the hour\'s count when the held digest goes out at dawn', async () => {
   const h = await setup({ start: night(23, 30) }); try {
     h.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
-    for (let i = 0; i < 20; i++) h.push.test(); await wait(() => h.sent().length === 20);
+    for (let i = 0; i < 20; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 20);
     h.manager.notice(h.thread.id, '夜里的一条通知'); await pause();
     assert.equal(h.push.listHeld().count, 1);
-    for (let i = 0; i < 10; i++) h.push.test(); await wait(() => h.sent().length === 30);
+    for (let i = 0; i < 10; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 30);
     // Nine hours on, the hour's allowance is whole again: last night's pushes are not counted against the digest.
     h.advance(night(8, 30, 9) - night(23, 30)); await h.push.settle();
     assert.equal(h.sent().length, 31, 'the digest goes out');
@@ -892,10 +894,12 @@ test('a night of urgent pushes is not still the hour\'s count when the held dige
 test('held pushes are released only by a digest that was queued: what a limit, or a push switched off, took is dropped and does not wait on', async () => {
   const h = await setup({ start: night(7, 45, 9) }); try {
     h.push.putSettings({ enabled: true, quietHours: { enabled: true, timeZone: 'UTC' } });
-    for (let i = 0; i < 20; i++) h.push.test(); await wait(() => h.sent().length === 20);
+    for (let i = 0; i < 20; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 20);
     h.manager.notice(h.thread.id, '黎明前的一条通知'); await pause();
     assert.deepEqual((({ result, reason }) => [result, reason])((await records(h))[0]), ['queued', 'held_quiet_hours']);
-    for (let i = 0; i < 10; i++) h.push.test(); await wait(() => h.sent().length === 30);
+    for (let i = 0; i < 10; i++) h.push.test();
+    await h.push.settle(); assert.equal(h.sent().length, 30);
     // Dawn: the hour's allowance is spent, and a digest is one routine message.
     h.advance(night(8, 30, 9) - night(7, 45, 9)); await h.push.settle();
     assert.equal(h.sent().length, 30, 'nothing more goes out');
@@ -992,7 +996,7 @@ test('every push a digest stands for is settled with it, the earliest ones it on
     j.push.putSettings({ enabled: true });
     for (let i = 0; i < 29; i++) j.push.brief('evening', { title: `晚报 ${i}`, lines: [], text: `第 ${i} 份` }, `flood-${i}`);
     for (let n = 0; n < 10; n++) { j.manager.notice(j.thread.id, `第 ${n} 条`); j.advance(MINUTE); }
-    await wait(() => j.sent().length === 30);
+    await j.push.settle(); assert.equal(j.sent().length, 30);
     j.advance(10 * MINUTE); await j.push.settle();
     assert.equal(j.sent().length, 30, 'one routine message more than the hour allows');
     assert.equal((await j.push.status()).dropped, 9, 'all nine, the one the lines leave out too');

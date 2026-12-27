@@ -1,7 +1,10 @@
 // Each test worker and its fake agents use an isolated home, never the developer's home.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+// macOS supplies a long, symlinked TMPDIR. Child processes canonicalize cwd,
+// and a fixture's socket can exceed sockaddr_un before the agent even starts.
+if (process.platform === 'darwin') process.env.TMPDIR = realpathSync('/tmp');
 const testHome = mkdtempSync(join(tmpdir(), 'loopx-workbench-test-home-'));
 process.env.HOME = testHome;
 // Tests may run inside an agent session; never let its gateway or credentials reach the fakes.
