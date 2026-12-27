@@ -3,7 +3,7 @@ import test, { type TestContext } from 'node:test';
 import React from 'react';
 import { act, create, type ReactTestInstance } from 'react-test-renderer';
 import { GoalSuggestionCards } from '../src/components/GoalSuggestionCards';
-import { isSafeInlineSvg, parseGoalSuggestionsPayload } from '../src/loopx/goal-suggestions';
+import { isSafeInlineSvg, parseGoalSuggestionsPayload, svgToDataUrl } from '../src/loopx/goal-suggestions';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 if (typeof globalThis.document === 'undefined') {
@@ -67,6 +67,9 @@ test('isSafeInlineSvg and parseGoalSuggestionsPayload fail closed on unsafe SVG,
   assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><use xlink:href="&#106;avascript:alert(1)"/></svg>'), false);
   assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><use href="//evil.example/x"/></svg>'), false);
   assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><rect style="fill:url(//evil.example/p)"/></svg>'), false);
+  assert.equal(isSafeInlineSvg('<svg viewBox="0 0 10 10"><rect style="background-image:\\75 rl(https://evil.example/p)"/></svg>'), false);
+  assert.equal(decodeURIComponent(svgToDataUrl('<svg viewBox="0 0 120 48"><rect width="120" height="48"/></svg>').split(',')[1]!), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 48"><rect width="120" height="48"/></svg>');
+  assert.equal((decodeURIComponent(svgToDataUrl('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>').split(',')[1]!).match(/xmlns=/g) ?? []).length, 1);
   assert.equal(isSafeInlineSvg('<svg><script>alert(1)</script></svg>'), false);
   assert.equal(isSafeInlineSvg('<svg><foreignObject><div>html</div></foreignObject></svg>'), false);
   assert.equal(isSafeInlineSvg('<svg><a href="https://evil.example"><text>x</text></a></svg>'), false);
@@ -127,11 +130,13 @@ test('GoalSuggestionCards renders gallery & focus layouts, opens single-layer dr
   });
 
   let readbackConfirmed = false;
+  let postNetworkDown = true;
   const postedOps: string[] = [];
   ctx.mock.method(globalThis, 'fetch', async (_url: string | URL, init?: RequestInit) => {
     if ((init?.method ?? 'GET') === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}'));
       postedOps.push(body.operation_id);
+      if (postNetworkDown) throw new TypeError('Failed to fetch');
       return Response.json({
         ok: true,
         proposal_status: 'adopted',
@@ -187,10 +192,18 @@ test('GoalSuggestionCards renders gallery & focus layouts, opens single-layer dr
   const drawer = ui.root.findByProps({ 'data-testid': 'goal-suggestion-drawer' });
   assert.ok(textOf(drawer).includes('Verify frozen revision renders on 390px and 1440px.'));
 
-  // Close drawer via Cancel button, then test fail-closed unconfirmed readback on adopt
+  // Close drawer via Cancel button, then test POST transport rejection and unconfirmed readback on adopt
   await act(async () => {
     ui.root.findByProps({ role: 'dialog' }).findAllByType('button')[0]!.props.onClick();
   });
+
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'sug-adopt-sug_1' }).props.onClick();
+    await flush(8);
+  });
+  assert.equal(adoptedIds.length, 0);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'goal-suggestions-action-notice' }).props.role, 'alert');
+  postNetworkDown = false;
 
   await act(async () => {
     ui.root.findByProps({ 'data-testid': 'sug-adopt-sug_1' }).props.onClick();
@@ -208,8 +221,9 @@ test('GoalSuggestionCards renders gallery & focus layouts, opens single-layer dr
     ui.root.findByProps({ 'data-testid': 'sug-adopt-sug_1' }).props.onClick();
     await flush(8);
   });
-  assert.equal(postedOps.length, 2);
-  assert.equal(postedOps[1], postedOps[0], 'retry preserves idempotent operation_id');
+  assert.equal(postedOps.length, 3);
+  assert.equal(postedOps[1], postedOps[0], 'retry after POST network failure preserves idempotent operation_id');
+  assert.equal(postedOps[2], postedOps[0], 'retry preserves idempotent operation_id');
   assert.deepEqual(adoptedIds, ['todo_sug_1']);
   assert.equal(ui.root.findAllByProps({ 'data-testid': 'sug-adopt-sug_1' }).length, 0);
   assert.equal(ui.root.findAllByProps({ 'data-testid': 'sug-adopt-sug_2' }).length, 1);

@@ -653,7 +653,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   function wrapOverview(canvas: ReactNode) {
     if (overview && liveData && ready && viewed === 'explore') {
       return <GoalSurfaceOverview reader={overview} token={token} detail={ready.detail} data={liveData} sinceChanges={sinceChanges}>
-        {!isDemoClient && <GoalSuggestionCards goalId={goalId} token={token} writable={!!ready?.writable} onAdopted={() => reload()} />}
+        {!isDemoClient && <GoalSuggestionCards goalId={goalId} token={token} writable={!!ready?.writable} onAdopted={() => { reload(); onChanged?.(); }} />}
         {canvas}
       </GoalSurfaceOverview>;
     }

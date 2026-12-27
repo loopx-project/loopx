@@ -203,7 +203,7 @@ function isSafeDecodedSvgAttr(attr: string, rawVal: string): boolean {
     if (trimmed.charCodeAt(i) > 32) compact += trimmed[i]!.toLowerCase();
   }
   if (
-    compact.includes('<') || compact.includes('>') || compact.includes('javascript:')
+    compact.includes('\\') || compact.includes('<') || compact.includes('>') || compact.includes('javascript:')
     || compact.includes('vbscript:') || compact.includes('data:') || compact.includes('file:')
     || compact.includes('http://') || compact.includes('https://') || compact.includes('//')
     || compact.includes('@import') || compact.includes('expression(')
@@ -229,7 +229,7 @@ function isSafeDecodedSvgAttr(attr: string, rawVal: string): boolean {
 /** Strict tag/attribute allowlist + entity-decoding SVG validator matching Core suggestions.ts without regexes. */
 export function isSafeInlineSvg(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 32_768 || trimmed.includes('\0')) return false;
+  if (!trimmed || [...trimmed].length > 16_384 || trimmed.includes('\0')) return false;
   const low = trimmed.toLowerCase();
   if (!low.startsWith('<svg') || !low.endsWith('</svg>')) return false;
   let pos = 0;
@@ -285,7 +285,22 @@ export function isSafeInlineSvg(raw: string): boolean {
 }
 
 export function svgToDataUrl(svg: string): string {
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg.trim())}`;
+  const trimmed = svg.trim();
+  const gt = trimmed.indexOf('>');
+  let normalized = trimmed;
+  if (gt > 3 && trimmed.slice(0, 4).toLowerCase() === '<svg') {
+    const openLower = trimmed.slice(4, gt).toLowerCase();
+    let hasXmlns = false;
+    for (let i = 0; i < openLower.length; i += 1) {
+      if (openLower.charCodeAt(i) <= 32 && openLower.startsWith('xmlns', i + 1)) {
+        let eq = i + 6;
+        while (eq < openLower.length && openLower.charCodeAt(eq) <= 32) eq += 1;
+        if (openLower[eq] === '=') { hasXmlns = true; break; }
+      }
+    }
+    if (!hasXmlns) normalized = `${trimmed.slice(0, 4)} xmlns="http://www.w3.org/2000/svg"${trimmed.slice(4)}`;
+  }
+  return `data:image/svg+xml;utf8,${encodeURIComponent(normalized)}`;
 }
 
 export function splitBeforeAfterSpec(payload: string): { before: string; after: string } {
@@ -398,32 +413,19 @@ export function parseGoalSuggestionsPayload(raw: unknown): GoalSuggestionsSnapsh
   const rawAll = hasAll ? (raw.proposals as unknown[]) : [];
   const rawActive = Array.isArray(raw.active_proposals) ? (raw.active_proposals as unknown[]) : null;
   const proposals: SuggestionProposal[] = [];
-  const rejectedIds = new Set<string>();
   let rejectedCount = 0;
   for (const item of rawAll) {
     const parsed = parseSuggestionProposal(item);
-    if (parsed) {
-      proposals.push(parsed);
-    } else {
-      rejectedCount += 1;
-      const badId = isRecord(item) ? nonEmptyText(item.proposal_id ?? item.proposalId) : null;
-      if (badId) rejectedIds.add(badId);
-    }
+    if (parsed) proposals.push(parsed);
+    else rejectedCount += 1;
   }
   let activeProposals: SuggestionProposal[];
   if (rawActive) {
     activeProposals = [];
     for (const item of rawActive) {
       const parsed = parseSuggestionProposal(item);
-      if (parsed && parsed.status === 'open') {
-        activeProposals.push(parsed);
-      } else if (!parsed && !hasAll) {
-        const badId = isRecord(item) ? nonEmptyText(item.proposal_id ?? item.proposalId) : null;
-        if (!badId || !rejectedIds.has(badId)) {
-          rejectedCount += 1;
-          if (badId) rejectedIds.add(badId);
-        }
-      }
+      if (parsed && parsed.status === 'open') activeProposals.push(parsed);
+      else if (!parsed && !hasAll) rejectedCount += 1;
     }
   } else {
     activeProposals = proposals.filter(item => item.status === 'open');
@@ -458,6 +460,16 @@ function suggestionsUrl(goalId: string): string {
   return loopxApiPath(`/api/loopx/api/chat/goals/${encodeURIComponent(goalId)}/suggestions`);
 }
 
+function extractSuggestionError(body: unknown, status: number): string {
+  if (isRecord(body)) {
+    for (const key of ['error', 'reason', 'reason_code', 'error_kind']) {
+      const val = nonEmptyText(body[key]);
+      if (val) return val;
+    }
+  }
+  return `HTTP ${status}`;
+}
+
 export async function fetchGoalSuggestions(
   goalId: string,
   token?: string,
@@ -466,40 +478,18 @@ export async function fetchGoalSuggestions(
   const url = suggestionsUrl(goalId);
   let res: Response;
   try {
-    res = await fetch(url, {
-      method: 'GET',
-      headers: authHeaders(token),
-      cache: 'no-store',
-      signal,
-    });
+    res = await fetch(url, { method: 'GET', headers: authHeaders(token), cache: 'no-store', signal });
   } catch (err) {
     if (typeof window === 'undefined' && url.startsWith('/') && err instanceof TypeError) {
-      return {
-        available: false,
-        providerRevision: null,
-        activeProposals: [],
-        proposals: [],
-        reflectMetrics: null,
-        rejectedCount: 0,
-      };
+      return { available: false, providerRevision: null, activeProposals: [], proposals: [], reflectMetrics: null, rejectedCount: 0 };
     }
     throw err;
   }
   if (res.status === 404) {
-    return {
-      available: false,
-      providerRevision: null,
-      activeProposals: [],
-      proposals: [],
-      reflectMetrics: null,
-      rejectedCount: 0,
-    };
+    return { available: false, providerRevision: null, activeProposals: [], proposals: [], reflectMetrics: null, rejectedCount: 0 };
   }
   const body = await res.json().catch(() => null);
-  if (!res.ok) {
-    const detail = isRecord(body) && typeof body.error === 'string' ? body.error : `HTTP ${res.status}`;
-    throw new Error(detail);
-  }
+  if (!res.ok) throw new Error(extractSuggestionError(body, res.status));
   return parseGoalSuggestionsPayload(body);
 }
 
@@ -520,29 +510,36 @@ export async function decideGoalSuggestion(params: {
   currentSnapshot: GoalSuggestionsSnapshot;
   signal?: AbortSignal;
 }): Promise<GoalSuggestionDecisionResult> {
-  const res = await fetch(suggestionsUrl(params.goalId), {
-    method: 'POST',
-    headers: authHeaders(params.token, true),
-    body: JSON.stringify({
-      operation: 'decide',
-      operation_id: params.operationId,
-      proposal_id: params.proposalId,
-      decision: params.decision,
-      ...(params.expectedProviderRevision ? { expected_provider_revision: params.expectedProviderRevision } : {}),
-      ...(params.reason?.trim() ? { reason: params.reason.trim() } : {}),
-    }),
-    signal: params.signal,
-  });
+  let res: Response;
+  try {
+    res = await fetch(suggestionsUrl(params.goalId), {
+      method: 'POST',
+      headers: authHeaders(params.token, true),
+      body: JSON.stringify({
+        operation: 'decide',
+        operation_id: params.operationId,
+        proposal_id: params.proposalId,
+        decision: params.decision,
+        ...(params.expectedProviderRevision ? { expected_provider_revision: params.expectedProviderRevision } : {}),
+        ...(params.reason?.trim() ? { reason: params.reason.trim() } : {}),
+      }),
+      signal: params.signal,
+    });
+  } catch (postErr) {
+    return {
+      confirmed: false,
+      proposalStatus: null,
+      adoptedTodoId: null,
+      snapshot: params.currentSnapshot,
+      error: postErr instanceof Error ? postErr.message : 'Suggestion request failed',
+    };
+  }
   const writeBody = await res.json().catch(() => null);
   if (!res.ok || !isRecord(writeBody) || writeBody.ok !== true) {
     const reasonCode = isRecord(writeBody) && typeof writeBody.reason_code === 'string'
       ? writeBody.reason_code
-      : isRecord(writeBody) && typeof writeBody.error_kind === 'string'
-        ? writeBody.error_kind
-        : '';
-    const msg = isRecord(writeBody) && typeof writeBody.error === 'string'
-      ? writeBody.error
-      : reasonCode || `HTTP ${res.status}`;
+      : isRecord(writeBody) && typeof writeBody.error_kind === 'string' ? writeBody.error_kind : '';
+    const msg = extractSuggestionError(writeBody, res.status);
     let fallbackSnapshot = params.currentSnapshot;
     if (res.status === 409 || reasonCode === 'suggestion_revision_conflict') {
       try {
@@ -551,13 +548,7 @@ export async function decideGoalSuggestion(params: {
         // Keep currentSnapshot if refresh also fails.
       }
     }
-    return {
-      confirmed: false,
-      proposalStatus: null,
-      adoptedTodoId: null,
-      snapshot: fallbackSnapshot,
-      error: msg,
-    };
+    return { confirmed: false, proposalStatus: null, adoptedTodoId: null, snapshot: fallbackSnapshot, error: msg };
   }
 
   // Fail-closed readback: verify Core persisted the transition (and adopted_todo_id on adopt) before receding the card.
