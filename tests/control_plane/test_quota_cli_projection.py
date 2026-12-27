@@ -5,7 +5,6 @@ from copy import deepcopy
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.quota.cli_projection import (
     QUOTA_CLI_GOAL_BOUNDARY_DETAIL_COMMAND,
     QUOTA_CLI_TODO_SUMMARY_DETAIL_COMMAND,
@@ -17,11 +16,7 @@ from loopx.presentation.renderers.quota_markdown import (
     render_quota_should_run_markdown,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="quota-cli-projection-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("variant", ["known", "future-schema", "future-field", "mismatch", "negative", "unsafe"])

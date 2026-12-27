@@ -6,6 +6,7 @@
  * strict reassembly/tamper validation.
  */
 
+import { projectAgentPacket } from "./project_agent_packet.ts";
 import { createHash } from "node:crypto";
 
 import type { JsonObject } from "../effect_program.ts";
@@ -926,6 +927,22 @@ export function evaluateHandoffFragments(params: JsonObject): JsonObject {
   }
   try {
     switch (operation) {
+      case "project_agent_packet": {
+        const result = projectAgentPacket(request);
+        const text = result.handoff.project_agent_handoff;
+        const budget = requireJsonObject(request.budget, "handoff budget");
+        const shards = splitHandoffText(text, {
+          max_lines: optionalNumber(budget.max_lines, "max_lines"),
+          max_chars: optionalNumber(budget.max_chars, "max_chars"),
+        });
+        if (shards.length > 1) {
+          Object.assign(result.handoff, {
+            project_agent_handoff_fragments: shards,
+            handoff_fragment_manifest: buildHandoffShardManifest(text, shards),
+          });
+        }
+        return { ok: true, ...result };
+      }
       case "split_handoff_text": {
         const shards = splitHandoffText(request.text, {
           max_lines: optionalNumber(request.max_lines, "max_lines"),

@@ -238,7 +238,8 @@ export class RelayClient {
       child.stderr.on('data', (c: Buffer) => (stderr = (stderr + c.toString('utf8')).slice(-4000)));
       child.stdin.on('error', () => undefined);
       child.on('error', (err) => finish({ stdout: '', stderr: err.message, code: 127 }));
-      child.on('exit', (code) => finish({ stdout: Buffer.concat(out).toString('base64'), stderr, code: code ?? 255 }));
+      // The shell may exit while its last pipe writer still has buffered data.
+      child.on('close', (code) => finish({ stdout: Buffer.concat(out).toString('base64'), stderr, code: code ?? 255 }));
       child.stdin.end(task.input);
     });
   }

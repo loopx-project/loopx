@@ -15,7 +15,6 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
     read_fixture_todos,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
@@ -24,11 +23,7 @@ from tests.control_plane.test_quota_settlement_cli import (
     _heartbeat_receipt_count, _run_cli, _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="work-context-host-delivery-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize('provider', ['file', 'sqlite'])

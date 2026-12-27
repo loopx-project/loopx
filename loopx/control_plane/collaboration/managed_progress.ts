@@ -1,4 +1,4 @@
-/** Resume only the remaining settlement of one already validated managed Turn.
+/** Resume only the remaining validation or settlement of one returned managed Turn.
  * Chat supplies observations. The native Turn journal owns the effect decision. */
 import {createHash} from "node:crypto";
 import {isDeepStrictEqual} from "node:util";
@@ -10,6 +10,17 @@ import {
   awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
+
+export function matchesReplanAttempt(automatic: unknown, request: JsonObject, attempt: string, obligation: unknown): boolean {
+  if (obligation == null) return !attempt.startsWith("replan.");
+  if (typeof obligation !== "string" || !obligation || request.todo_id != null) return false;
+  const replan = "replan." + createHash("sha256").update(obligation).digest("hex").slice(0, 40);
+  // Match the current Quota obligation, including later automatic reviews.
+  if (attempt === replan) return true;
+  const prefix = replan + ".review.", index = attempt.slice(prefix.length);
+  return automatic === true && attempt.startsWith(prefix)
+    && /^[1-9][0-9]*$/u.test(index) && Number.isSafeInteger(Number(index));
+}
 
 function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
@@ -105,20 +116,18 @@ export function recoverableProgress(
   const inspection = jsonObject(facts.inspection), recovery = jsonObject(inspection?.recovery_decision);
   const recorded = jsonObject(inspection?.recorded_effects), validation = jsonObject(journal?.task_validation);
   const todo = jsonObject(facts.todo), admitted = jsonObject(facts.admitted);
-  const key = failure?.resume_turn_key;
+  const invocation = jsonObject(facts.invocation);
+  const key = invocation ? invocation.turn_key : failure?.resume_turn_key;
   if (session.continue_goal !== true || session.active_turn_id || request.work_kind !== "native_turn"
       || request.registered_watch !== undefined || request.creation_request !== undefined
-      || prior?.status !== "completed" || prior.origin !== "native_loopx" || prior.loopx_execution !== true
+      || !prior || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.session_id !== actor.session_id || typeof prior.client_turn_id !== "string"
       || !prior.client_turn_id.startsWith("managed.")
       || request.turn_instance_id !== "managed-session." + prior.client_turn_id.slice("managed.".length)
-      || failure?.ok !== false || failure.schema_version !== "loopx_turn_execution_v0" || failure.mode !== "run_once"
       || typeof key !== "string" || !ENVELOPED_SHA256_PATTERN.test(key)
       || journal?.schema_version !== "loopx_turn_journal_v0" || journal.turn_key !== key
       || journal.goal_id !== actor.goal_id || journal.host_attempt_count !== 1
       || host?.kind !== request.host || host?.executable !== "built-in"
-      || journal.validation_stage !== "task_postcondition"
-      || validation?.ok !== true || validation.status !== "passed"
       || inspection?.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
       || inspection.goal_matches !== true || inspection.owner_matches !== true || inspection.turn_key_matches !== true
       || inspection.journal_consistent !== true || inspection.journal_status !== journal.status
@@ -127,12 +136,37 @@ export function recoverableProgress(
       || identity?.turn_instance_id !== request.turn_instance_id) return null;
   const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
   const replan = bound?.binding_kind === "autonomous_replan";
+  if (replan && (prior._automatic_continuation !== true || request.todo_id !== null
+      || request.advancement_choices !== undefined || facts.later !== undefined
+      || facts.obligation !== bound.replan_obligation_id || journal.host_result_kind !== "replan_required")) return null;
+  if (invocation) {
+    // Chat binds the invocation. Only Core can authorize continuing at validation without another host call.
+    const attempt = prior.client_turn_id.slice("managed.".length);
+    if (!replan || !matchesReplanAttempt(prior._automatic_continuation, request, attempt, facts.obligation)
+        || typeof session.upstream_thread_id !== "string" || !session.upstream_thread_id
+        || typeof prior.turn_id !== "string" || !prior.turn_id
+        || typeof prior.upstream_turn_id !== "string" || !prior.upstream_turn_id
+        || prior.status !== "failed" || prior.error_code !== "server_restarted" || prior.interrupt_requested !== false
+        || request.host !== "codex-app-server" || request.material_review_page_ref !== undefined
+        || request.idle_delegation !== undefined || request.held_frontier_bypass !== undefined
+        || invocation.session_id !== prior.session_id
+        || invocation.turn_id !== prior.turn_id || invocation.upstream_turn_id !== prior.upstream_turn_id
+        || invocation.upstream_thread_id !== session.upstream_thread_id
+        || facts.current_obligation !== facts.obligation
+        || typeof facts.context !== "string" || !facts.context || facts.context !== facts.current_context
+        || journal.status !== "in_progress"
+        || journal.result_kind !== journal.host_result_kind || inspection.last_recovery !== null
+        || recovery.action !== "continue" || recovery.can_continue !== true || recovery.resume_from !== "validation"
+        || recorded.state_written !== false || recorded.quota_spent !== false || recorded.scheduler_acknowledged !== false) return null;
+    return {};
+  }
+  if (prior.status !== "completed" || failure?.ok !== false || failure.schema_version !== "loopx_turn_execution_v0"
+      || failure.mode !== "run_once" || journal.validation_stage !== "task_postcondition"
+      || validation?.ok !== true || validation.status !== "passed") return null;
   if (replan) {
     const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
     const source = jsonObject(receipt?.lineage);
-    if (prior._automatic_continuation !== true || request.todo_id !== null || request.advancement_choices !== undefined
-        || facts.later !== undefined || facts.obligation !== bound.replan_obligation_id
-        || validation.validator_kind !== "callback" || journal.host_result_kind !== "replan_required"
+    if (validation.validator_kind !== "callback"
         || !spendConflict(failure.error_code)
         || failure.result_kind !== "quota_spend_failed"
         || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true

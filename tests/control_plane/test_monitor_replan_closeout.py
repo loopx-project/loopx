@@ -10,6 +10,8 @@ import pytest
 from loopx.control_plane.testing.quota_fixtures import quota_todo_item
 from test_replan_successor_guard_reentry import AGENT, GOAL, TURN, _fixture
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def _guard(call, turn: str = TURN):
     return call("quota", "should-run", "--goal-id", GOAL, "--agent-id", AGENT,

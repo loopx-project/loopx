@@ -125,7 +125,8 @@ test('new Goal chat stays open on refusal and retries readback without joining t
   })); });
   context.after(() => act(async () => renderer.unmount()));
   const root = renderer!.root;
-  assert.equal(root.findAllByType('dd').map(item => item.children.join('')).join(' '), 'Release review project');
+  assert.equal(root.findByType('h2').children.join(''), 'Release review');
+  assert.ok(root.findByProps({ className: 'bound-goal-meta' }).findAllByType('span').some(item => item.children.includes('project')));
   const editor = root.findByType(Composer).props;
   assert.equal(editor.draftKey, 'new:goal:g');
   assert.equal(editor.allowEmptySend, true);
@@ -135,7 +136,7 @@ test('new Goal chat stays open on refusal and retries readback without joining t
   const options = root.findByProps({ className: 'join-agents' }).findAllByType('button');
   assert.deepEqual(options.map(option => option.findByType('span').children[0]), ['CODEX', 'ACCOUNT']);
   assert.equal(options[1].props['aria-pressed'], true);
-  assert.equal(options[1].findByType('small').children[0], t('loopx.newChat.registered'));
+  assert.equal(options[1].findAllByType('small').length, 0);
   const submit = () => act(async () => { await root.findByProps({ className: 'send-btn' }).props.onClick(); });
   await submit();
   const key = requests[0]!.clientRequestId;
@@ -241,10 +242,10 @@ test('a receipt keeps the original agent, workspace and launch permission when o
   await act(async () => submit().props.onClick());
   await act(async () => ui.update(dialog([agents[0]!])));
   assert.ok(submit().props['aria-label'] === t('loopx.newChat.retryOpen'));
-  const details = ui.root.findAllByType('dd').map(cell => cell.children.join(''));
-  assert.ok(details.includes('approved'));
-  assert.ok(details.includes('ACCOUNT'));
-  assert.ok(details.includes(t('loopx.goal.perm.read_only')));
+  const metaText = ui.root.findByProps({ className: 'bound-goal-meta' }).findAllByType('span').map(cell => cell.children.join('')).join(' ');
+  assert.ok(metaText.includes('approved'));
+  assert.ok(metaText.includes('ACCOUNT'));
+  assert.ok(metaText.includes(t('loopx.goal.perm.read_only')));
   assert.equal(ui.root.findAllByProps({ 'aria-pressed': true }).length, 0);
   assert.equal(submit().props.disabled, false);
   await act(async () => submit().props.onClick());
@@ -566,7 +567,7 @@ test('existing Goal uses host-scoped choices and keeps one retry ID until model,
   })); });
   context.after(() => act(async () => ui.unmount()));
   assert.deepEqual(paths, ['/api/hosts/desk/proxy/loopx/capabilities?joinGoalId=g']);
-  assert.ok(ui.root.findAllByType('dd').some(d => d.props.title === '/current' && d.children.includes('current')));
+  assert.ok(ui.root.findByProps({ className: 'bound-goal-meta' }).findAllByType('span').some(d => d.props.title === '/current' && d.children.includes('current')));
   const { GoalPermissionPicker } = await import('../src/components/LoopxGoal');
   const { ModelPicker } = await import('../src/components/Pickers');
   const submit = () => act(async () => { await ui.root.findByProps({ className: 'send-btn' }).props.onClick(); });
@@ -636,4 +637,136 @@ test('a media draft sends only after reading the correct joined thread and does 
   assert.equal(posts.length, 1);
   assert.deepEqual(sends, [{ id: 'media', text: 'caption', images: [{ data: 'AA==', mimeType: 'image/png' }] }]);
   assert.deepEqual(opened, ['media']);
+});
+
+test('local owner Goal chat defaults to Core managed launch with auto-continue toggle and routes to join-managed', async context => {
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const opened: Array<{ id: string; managedAgentId?: string }> = [];
+  const permissions = (['read_only', 'workspace_auto', 'full_access'] as const).map(id => ({ id, available: true, isDefault: id === 'workspace_auto' }));
+  const managedCapabilities = [
+    { agent: 'codex', goalAgentId: 'codex', available: true, managedLaunch: { fullAccess: true }, permissions },
+    { agent: 'account', goalAgentId: 'claude-code', available: true, permissions: [{ id: 'read_only' as const, available: true, isDefault: true }] },
+  ];
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'GET') {
+      return Response.json({
+        joinGoalId: 'g',
+        workspace: '/repo',
+        agents: [{ agent: 'codex', goalAgentId: 'codex', available: true, permissions: [{ id: 'read_only', available: true, isDefault: true }] }],
+      });
+    }
+    const body = JSON.parse(String(init.body));
+    requests.push({ url, body });
+    if (requests.length === 1) throw new Error('temporary network error');
+    return Response.json({
+      goalId: 'g',
+      threadId: 'managed-thread-2',
+      managedAgentId: 'codex-2',
+      sessionId: '5'.repeat(32),
+      workspace: '/repo',
+      permission: body.permission,
+    });
+  });
+  const api = { thread: async (id: string) => ({ ...recent, id, agent: 'codex' }) };
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(h(GoalChatCanvas, {
+      api,
+      token: 'owner',
+      ownerView: true,
+      goal,
+      recent,
+      agents,
+      capabilities: managedCapabilities,
+      onCreated: (thread, joined) => opened.push({ id: thread.id, managedAgentId: joined.managedAgentId }),
+      onClose() {},
+    }));
+  });
+  context.after(() => act(async () => ui.unmount()));
+
+  // Defaults to the managed-capable agent (codex) even though `recent` was a local-only agent.
+  assert.equal(ui.root.findByProps({ 'data-bound-canvas': true }).props['data-managed-mode'], 'true');
+  assert.equal(ui.root.findByProps({ 'aria-pressed': true }).findByType('span').children[0], 'CODEX');
+  assert.ok(ui.root.findByProps({ className: 'bound-goal-meta' }).findAllByType('span').some(span => span.children.includes(t('loopx.newChat.managedAuto'))));
+
+  const { GoalPermissionPicker } = await import('../src/components/LoopxGoal');
+  const picker = () => ui.root.findByType(GoalPermissionPicker);
+  assert.equal(picker().props.autoContinue?.checked, true);
+  assert.equal(picker().props.value, 'workspace_auto');
+
+  const submit = () => act(async () => { await ui.root.findByProps({ className: 'send-btn' }).props.onClick(); });
+  await act(async () => ui.root.findByType('textarea').props.onChange({ target: { value: 'Audit mobile flow' } }));
+  await submit();
+  assert.equal(requests[0]!.url, '/api/loopx/launch/join-managed');
+  assert.equal(requests[0]!.body.permission, 'workspace_auto');
+  assert.equal(requests[0]!.body.continueGoal, undefined);
+
+  // Turning off auto-continue keeps managed mode (on-demand) and mints a fresh clientRequestId.
+  await act(async () => picker().props.autoContinue.onChange());
+  assert.ok(ui.root.findByProps({ className: 'bound-goal-meta' }).findAllByType('span').some(span => span.children.includes(t('loopx.newChat.managedManual'))));
+  await submit();
+  assert.equal(requests[1]!.url, '/api/loopx/launch/join-managed');
+  assert.equal(requests[1]!.body.continueGoal, false);
+  assert.notEqual(requests[1]!.body.clientRequestId, requests[0]!.body.clientRequestId);
+  assert.deepEqual(opened, [{ id: 'managed-thread-2', managedAgentId: 'codex-2' }]);
+});
+
+test('join-managed localizes daemon error codes in en and ja without leaking raw Chinese copy', async context => {
+  const { setLocale } = await import('../src/i18n');
+  const cases = [
+    { code: 'managed_member_limit', raw: '此 Goal 下该 Agent 的托管成员名额已满，请在 Goal 详情中手动新增成员', key: 'loopx.newChat.error.managedMemberLimit' as const },
+    { code: 'join_binding_changed', raw: '上次创建的会话绑定已变化，请重新查看会话列表', key: 'loopx.newChat.error.joinBindingChanged' as const },
+    { code: 'workspace_mismatch', raw: 'Goal 的工作目录已变化，请重新加入', key: 'loopx.newChat.error.workspaceMismatch' as const },
+    { code: 'goal_not_found', raw: 'LoopX 核心里没有这个 Goal', key: 'loopx.goal.stateUnavailable' as const },
+    { code: 'join_unconfirmed', raw: '无法确认上次创建结果，请先查看此 Goal 的会话列表', key: 'loopx.goal.checkManagedLaunch' as const },
+    { code: 'goal_not_active', raw: '这个 Goal 当前不是活跃状态（stopped）', key: 'loopx.newChat.error.goalNotActive' as const },
+    { code: 'goal_root_unknown', raw: 'registry 里读不到这个 Goal 的工作目录', key: 'loopx.goal.error.workspaceMissing' as const },
+    { code: 'workspace_not_allowed', raw: 'Goal 的工作目录不在允许的目录内', key: 'loopx.goal.error.workspaceOutside' as const },
+    { code: 'permission_mismatch', raw: '所选权限超过此 Goal 的权限上限', key: 'loopx.newChat.error.permissionMismatch' as const },
+    { code: 'agent_not_goal_capable', raw: '该 agent 还不能承载 LoopX Goal', key: 'loopx.newChat.noAgent' as const },
+  ];
+  let current = cases[0]!;
+  context.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: current.raw, code: current.code }, { status: 409 }),
+  );
+  try {
+    for (const locale of ['en', 'ja'] as const) {
+      setLocale(locale);
+      for (const entry of cases) {
+        current = entry;
+        await assert.rejects(
+          () => joinGoalConversation('owner', {
+            goalId: 'g',
+            agent: 'codex',
+            clientRequestId: 'req_1234567890123456',
+            permission: 'workspace_auto',
+            managed: true,
+          }),
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.equal(err.message, t(entry.key), `[${locale}] ${entry.code}`);
+            assert.notEqual(err.message, entry.raw, `[${locale}] ${entry.code} must not leak raw Chinese`);
+            if (locale === 'en') {
+              assert.equal(/[\u4e00-\u9fff]/.test(err.message), false, `[en] ${entry.code} leaked CJK: ${err.message}`);
+            }
+            return true;
+          },
+        );
+      }
+    }
+    // Legacy non-managed /launch/join preserves existing raw error pass-through.
+    setLocale('en');
+    current = cases[0]!;
+    await assert.rejects(
+      () => joinGoalConversation('owner', {
+        goalId: 'g',
+        agent: 'codex',
+        clientRequestId: 'req_1234567890123456',
+        permission: 'workspace_auto',
+      }),
+      (err: unknown) => err instanceof Error && err.message === current.raw,
+    );
+  } finally {
+    setLocale('zh');
+  }
 });

@@ -9,6 +9,8 @@
  * O(1) runtime crossing.
  */
 
+import { stripPythonWhitespace } from "../coordination/python_whitespace.ts";
+import { DELIVERY_OUTCOMES, isMaterialDeliveryOutcome, isProgressDeliveryOutcome } from "../work_items/delivery_outcome.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   requireJsonObject,
@@ -335,6 +337,234 @@ export function projectGlobalGoalLifecycleBoard(rawParams: JsonObject): JsonObje
   };
 }
 
+export const GUARD_KIND_OWNER_DECISION = "owner_decision";
+export const GUARD_KIND_EVIDENCE = "evidence_precondition";
+
+const TERMINAL_GOAL_STATUSES = new Set<string>([
+  "closed",
+  "retired",
+  "archived",
+  "done",
+  "complete",
+]);
+
+function isNonEmptyObject(value: unknown): value is JsonObject {
+  return isPlainObject(value) && Object.keys(value).length > 0;
+}
+
+function arrayOfNonEmptyObjects(value: unknown): JsonObject[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isNonEmptyObject);
+}
+
+function isClosedGoalStatus(status: unknown): boolean {
+  if (typeof status !== "string") return false;
+  return TERMINAL_GOAL_STATUSES.has(stripPythonWhitespace(status).toLowerCase());
+}
+
+export function projectEvidenceMilestones(runs: JsonObject[]): JsonObject[] {
+  const milestones: JsonObject[] = [];
+  const seen = new Set<string>();
+  for (const record of runs) {
+    const token = typeof record.delivery_outcome === "string"
+      ? stripPythonWhitespace(record.delivery_outcome) : null;
+    const outcome = DELIVERY_OUTCOMES.find(value => value === token) ?? null;
+    if (!isMaterialDeliveryOutcome(outcome)) {
+      continue;
+    }
+    const milestoneId = outcome;
+    if (seen.has(milestoneId)) {
+      continue;
+    }
+    seen.add(milestoneId);
+    const reference = nonEmptyString(record.evidence_ref);
+    milestones.push({
+      id: milestoneId,
+      label: nonEmptyString(record.recommended_action) ?? milestoneId,
+      reached: isProgressDeliveryOutcome(outcome),
+      reached_evidence_refs: reference !== null ? [reference] : [],
+      source: "evidence",
+    });
+  }
+  return milestones;
+}
+
+export function projectLifecycleGuards(
+  observation: JsonObject,
+  explicitGaps: JsonObject[] | null,
+  defaultAgentId: string | null,
+): JsonObject[] {
+  const guards: JsonObject[] = [];
+  for (const record of arrayOfNonEmptyObjects(observation.guards)) {
+    guards.push({
+      id: nonEmptyString(record.todo_id) ?? "operator_gate",
+      kind: GUARD_KIND_OWNER_DECISION,
+      blocked: true,
+      owner:
+        nonEmptyString(record.owner) ??
+        (record.kind === "user_gate" ? "user" : "controller"),
+      decision_scope: nonEmptyString(record.decision_scope),
+      evidence_required: record.evidence_required === true,
+      blocks_agent: nonEmptyString(record.blocks_agent),
+    });
+  }
+  const gapRows =
+    explicitGaps !== null
+      ? explicitGaps.filter(isNonEmptyObject)
+      : arrayOfNonEmptyObjects(observation.acceptance_gaps);
+  for (const record of gapRows) {
+    const gapAgentId = nonEmptyString(record.resolved_agent_id);
+    guards.push({
+      id: nonEmptyString(record.kind) ?? "acceptance_gap",
+      kind: GUARD_KIND_EVIDENCE,
+      blocked: true,
+      owner: "agent",
+      decision_scope: null,
+      evidence_required: true,
+      agent_id: gapAgentId ?? defaultAgentId,
+    });
+  }
+  return guards;
+}
+
+export function projectLifecyclePhase(
+  goalStatus: unknown,
+  guards: JsonObject[],
+  milestones: JsonObject[],
+  agentOpenCount: unknown,
+  workMustAttempt: boolean,
+): string {
+  if (isClosedGoalStatus(goalStatus)) {
+    return PHASE_CLOSED;
+  }
+  if (guards.some((guard) => guard.kind === GUARD_KIND_OWNER_DECISION)) {
+    return PHASE_WAITING_OWNER;
+  }
+  if (guards.length > 0 || workMustAttempt) {
+    return PHASE_QUALIFYING;
+  }
+  if (typeof agentOpenCount !== "number" || !Number.isInteger(agentOpenCount)) {
+    return milestones.length > 0 || guards.length > 0
+      ? PHASE_QUALIFYING
+      : PHASE_STARTING;
+  }
+  if (milestones.length === 0 && agentOpenCount === 0) {
+    return PHASE_STARTING;
+  }
+  const unreached = milestones.some((milestone) => milestone.reached !== true);
+  if (agentOpenCount === 0 && !unreached) {
+    return PHASE_CLOSING;
+  }
+  return PHASE_QUALIFYING;
+}
+
+export function projectNextTransitions(
+  goalStatus: unknown,
+  phase: string,
+  guards: JsonObject[],
+  milestones: JsonObject[],
+  workLane: string | null,
+  workNextAction: string | null,
+  observation: JsonObject,
+): JsonObject[] {
+  const blocking = guards.filter((guard) => guard.blocked === true);
+  if (isClosedGoalStatus(goalStatus)) {
+    return [];
+  }
+  if (blocking.length > 0) {
+    return [
+      {
+        target_phase: phase,
+        precondition: blocking.some(
+          (guard) => guard.kind === GUARD_KIND_OWNER_DECISION,
+        )
+          ? "resolve the open owner decision"
+          : "produce the required evidence",
+        reason_codes: ["guard_open"],
+      },
+    ];
+  }
+  if (workLane !== null) {
+    return [
+      {
+        target_phase: PHASE_QUALIFYING,
+        precondition: workNextAction ?? "advance the selected lane",
+        reason_codes: ["work_lane_selected"],
+      },
+    ];
+  }
+  if (milestones.some((milestone) => milestone.reached !== true)) {
+    return [
+      {
+        target_phase: PHASE_QUALIFYING,
+        precondition: "reach the unreached acceptance milestones with evidence",
+        reason_codes: ["milestone_unreached"],
+      },
+    ];
+  }
+  if (phase === PHASE_CLOSING) {
+    // v0 readout never recommends a terminal transition, even if a future
+    // producer marks acceptance_assessed=true or coverage="complete".
+    const rawMissing = Array.isArray(observation.missing_sources)
+      ? observation.missing_sources
+      : [];
+    const unobserved = rawMissing
+      .map((source) => nonEmptyString(source))
+      .filter((source): source is string => source !== null);
+    let precondition = "verify the declared acceptance with its existing owner";
+    if (unobserved.length > 0) {
+      precondition += `; this readout could not observe ${unobserved.join(", ")}`;
+    }
+    return [
+      {
+        target_phase: PHASE_CLOSING,
+        precondition,
+        reason_codes: ["no_open_agent_work", "acceptance_unverified"],
+      },
+    ];
+  }
+  return [];
+}
+
+export function projectGoalArtifactLifecycle(rawFacts: JsonObject): JsonObject {
+  const observation = requireJsonObject(rawFacts.observation, "lifecycle observation");
+  const explicitGaps = Array.isArray(rawFacts.explicit_acceptance_gaps)
+    ? arrayOfObjects(rawFacts.explicit_acceptance_gaps)
+    : null;
+  const defaultAgentId = nonEmptyString(rawFacts.agent_id);
+  const milestones = projectEvidenceMilestones(
+    arrayOfObjects(rawFacts.milestone_runs),
+  );
+  const guards = projectLifecycleGuards(observation, explicitGaps, defaultAgentId);
+  const workMustAttempt = rawFacts.work_must_attempt === true;
+  const workLane = nonEmptyString(rawFacts.work_lane);
+  const workNextAction = nonEmptyString(rawFacts.work_next_action);
+  const phase = projectLifecyclePhase(
+    rawFacts.goal_status,
+    guards,
+    milestones,
+    rawFacts.agent_open_count,
+    workMustAttempt,
+  );
+
+  return {
+    schema_version: GOAL_ARTIFACT_LIFECYCLE_PROJECTION_SCHEMA_VERSION,
+    goal_id: nonEmptyString(rawFacts.goal_id) ?? "unknown",
+    lifecycle_phase: phase,
+    milestones,
+    guards,
+    next_transitions: projectNextTransitions(
+      rawFacts.goal_status,
+      phase,
+      guards,
+      milestones,
+      workLane,
+      workNextAction,
+      observation,
+    ),
+  };
+}
+
 export function evaluateGoalLifecycleBoardPolicy(rawRequest: unknown): JsonObject {
   const request = requireJsonObject(
     rawRequest,
@@ -344,6 +574,16 @@ export function evaluateGoalLifecycleBoardPolicy(rawRequest: unknown): JsonObjec
     throw new EffectRuntimeRequestError(
       "Goal lifecycle board policy request schema mismatch",
     );
+  }
+  if ("artifact_inputs" in request) {
+    if (!Array.isArray(request.artifact_inputs) || "goals" in request) {
+      throw new EffectRuntimeRequestError("Expected an unambiguous lifecycle batch");
+    }
+    return {
+      schema_version: GOAL_LIFECYCLE_BOARD_POLICY_RESULT_SCHEMA,
+      projections: request.artifact_inputs.map(input =>
+        projectGoalArtifactLifecycle(requireJsonObject(input, "lifecycle input"))),
+    };
   }
   return {
     schema_version: GOAL_LIFECYCLE_BOARD_POLICY_RESULT_SCHEMA,

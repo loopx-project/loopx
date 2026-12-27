@@ -9,7 +9,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, IO, cast
@@ -74,14 +76,33 @@ def no_console_creationflags() -> int:
     return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
+_wait_check: ContextVar[Callable[[], None] | None] = ContextVar("executor_wait_check", default=None)
+
+
+@contextmanager
+def executor_wait_scope(check: Callable[[], None]) -> Iterator[None]:
+    """Bind the current caller's stop check, never a reusable Session's first Turn."""
+    token = _wait_check.set(check)
+    try:
+        yield
+    finally:
+        _wait_check.reset(token)
+
+
+def check_executor_wait() -> None:
+    check = _wait_check.get()
+    if check is not None:
+        check()
+
+
 def write_process_stdin_before_deadline(
-    process: subprocess.Popen[str], text: str, *, deadline: float,
+    process: subprocess.Popen[str], text: str, *, deadline: float | None,
     cancel_and_reap: Callable[[], None],
 ) -> None:
     """Finish one native frame, or cancel its peer before returning failure.
 
-    The caller owns the serialization and launch fence. A bounded wait keeps a
-    full pipe from stranding that fence; the same process is reaped and its
+    The caller owns the serialization and launch fence. On cancellation
+    or an explicit deadline, the same process is reaped and its
     writer joined before the caller releases it. Use the existing text stream
     so successful large/Unicode frames retain their original wire semantics on
     every supported Python platform, including Windows 3.11.
@@ -89,7 +110,7 @@ def write_process_stdin_before_deadline(
     stream = process.stdin
     if stream is None:
         raise BrokenPipeError("native input stream is closed")
-    if time.monotonic() >= deadline:
+    if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("native input dispatch deadline expired")
     finished = threading.Event()
     failures: list[BaseException] = []
@@ -97,14 +118,14 @@ def write_process_stdin_before_deadline(
     def write() -> None:
         try:
             # Starting a thread is not dispatch: it may first run after expiry.
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("native input dispatch deadline expired")
             if stream.write(text) != len(text):
                 raise OSError("incomplete native input frame")
             stream.flush()
             # A set Event can be observed after an expired wait. Qualify the
             # actual completion here, not when the caller is next scheduled.
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("native input dispatch deadline expired")
         except BaseException as exc:
             failures.append(exc)
@@ -114,11 +135,16 @@ def write_process_stdin_before_deadline(
     writer = threading.Thread(target=write, name="loopx-native-stdin-writer", daemon=True)
     writer.start()
     try:
-        if not finished.wait(max(0, deadline - time.monotonic())):
+        if deadline is None:
+            while not finished.wait(0.5):
+                check_executor_wait()
+                if process.poll() is not None:
+                    raise BrokenPipeError("native input receiver exited")
+        elif not finished.wait(max(0, deadline - time.monotonic())):
             raise TimeoutError("native input dispatch deadline expired")
         if failures:
             raise failures[0]
-        writer.join(timeout=max(0, deadline - time.monotonic()))
+        writer.join(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
         if writer.is_alive():
             raise TimeoutError("native input dispatch deadline expired")
     except BaseException:

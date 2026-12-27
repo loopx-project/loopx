@@ -166,11 +166,13 @@ def create_queued_turn(
     origin: str = "external", external_agent_target: Mapping[str, object] | None = None,
     collaboration_request: Mapping[str, object] | None = None,
     managed_instruction: Mapping[str, object] | None = None,
+    session_snapshot: Mapping[str, object] | None = None,
     validate_session: Callable[[Mapping[str, object]], None] | None = None,
     max_pending: int, lock_fn: LockFileFn,
 ) -> tuple[dict[str, object], bool]:
     """Persist one follow-up queued Turn via the TypeScript store transaction."""
     del lock_fn
+    from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
     from .steward_uploads import normalize_turn_uploads
 
     norm_uploads = normalize_turn_uploads(uploads, session_id)
@@ -183,6 +185,12 @@ def create_queued_turn(
     _flush_session_events(host, session_id)
     validated_session: dict[str, object] | None = None
     require_validated = validate_session is not None
+    # A new owner input has already read its binding. Reuse that witness to
+    # avoid a full inventory walk just to request validation. Core compares
+    # every field under lock and challenges again on any intervening change.
+    if session_snapshot is not None and validate_session is not None:
+        validate_session(session_snapshot)
+        validated_session = dict(session_snapshot)
     params: dict[str, object] = {
         "session_id": session_id, "client_turn_id": client_turn_id, "message": str(message),
         "attachments": norm_attachments, "uploads": norm_uploads, "goal_instance_id": goal_instance_id,
@@ -196,10 +204,23 @@ def create_queued_turn(
             "external_agent_target": ext_target, "collaboration_request": collab_req,
             "managed_instruction": managed_inst, "validated_session": validated_session,
         }
-        resp = chat_store_transact(
-            host.root.parent, "queue.create", {**params, "validated_session": validated_session},
-            number_source=num_src, drop_cache=store_cache_dropper(host),
-        )
+        try:
+            resp = chat_store_transact(
+                host.root.parent, "queue.create", {**params, "validated_session": validated_session},
+                number_source=num_src, drop_cache=store_cache_dropper(host),
+            )
+        except EffectRuntimeResponseAmbiguous:
+            if managed_inst is None or not require_validated or validated_session is None:
+                raise
+            # With validation required but no witness, Core can only verify
+            # an exact replay or return a challenge. Never answer that challenge
+            # on this path: an unknown outcome is not permission to write again.
+            resp = chat_store_transact(
+                host.root.parent, "queue.create", {**params, "validated_session": None},
+                number_source={**num_src, "validated_session": None}, drop_cache=store_cache_dropper(host),
+            )
+            if resp.get("created") is not False or not resp.get("turn"):
+                raise
         if resp.get("retry_validate_session") is True and validate_session is not None:
             refreshed = as_dict(resp.get("session"))
             validate_session(refreshed)

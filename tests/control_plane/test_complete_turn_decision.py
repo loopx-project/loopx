@@ -17,13 +17,8 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from tests.control_plane.test_quota_settlement_cli import (
     _run_cli, _spend_run_count, GOAL_ID, AGENT_ID,
 )
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, "complete-turn-decision"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _valid_interaction():
