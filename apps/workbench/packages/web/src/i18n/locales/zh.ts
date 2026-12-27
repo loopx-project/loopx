@@ -4284,6 +4284,7 @@ export const zh = {
   'loopx.original.queue': '排队',
   'loopx.original.queuePlaceholder': '补充消息，排队下一轮…',
   'loopx.original.steerPrimaryPlaceholder': '补充指令，插入当前回合…',
+  'loopx.original.steerPending': '插入中…',
   'loopx.original.queuePending': '排队中…',
   'loopx.original.steerQueuedNow': '立即插入',
   'loopx.original.steeredBadge': '已插入本轮',

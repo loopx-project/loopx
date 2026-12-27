@@ -2081,6 +2081,8 @@ function AgentConversations({
             ? prev : { ...prev, messages: [...prev.messages, input] });
           queue.enqueue(turnId, input);
         }}
+        steerEvents={insertions}
+        history={history}
         onSteered={queue.inserted}
       />
     }

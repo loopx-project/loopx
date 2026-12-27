@@ -448,36 +448,3 @@ def persist_session_initial_input(
             "created_at": now_iso,
         },
     )
-
-
-def read_unconsumed_session_initial_input(session_dir: Path, *, read_json: Any) -> dict[str, Any] | None:
-    path = session_dir / "initial_input.json"
-    if not path.is_file() or path.is_symlink():
-        return None
-    payload = read_json(path)
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != MANAGED_INITIAL_INPUT_SCHEMA
-        or payload.get("consumed_turn_id") is not None
-    ):
-        return None
-    text = str(payload.get("text") or "").strip()
-    raw_attachments = payload.get("attachments")
-    normalized = [row for row in raw_attachments if isinstance(row, dict)] if isinstance(raw_attachments, list) else []
-    return {"text": text, "attachments": normalized} if (text or normalized) else None
-
-
-def consume_session_initial_input(
-    session_dir: Path, turn_id: str, *, read_json: Any, atomic_write: Any, now_iso: str,
-) -> None:
-    path = session_dir / "initial_input.json"
-    if not path.is_file() or path.is_symlink():
-        return
-    payload = read_json(path)
-    if not isinstance(payload, dict) or payload.get("consumed_turn_id") is not None:
-        return
-    payload.pop("text", None)
-    payload.pop("attachments", None)
-    payload["consumed_turn_id"] = turn_id
-    payload["consumed_at"] = now_iso
-    atomic_write(path, payload, preserve_mode=True)
