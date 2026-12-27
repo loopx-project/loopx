@@ -234,15 +234,18 @@ not establish recovery. These are reviewer-executed counterfactuals, not semanti
 facts inferred by the checker.
 
 Save the exact final Markdown in the result's `review_body` before `--check-result`.
-Policy revision 16 also makes reviewer attribution observable. For actionable
-live packets invoked inside a bound Codex session, `reviewer_execution` reads
-only that exact thread in its selected `CODEX_HOME`, using read-only SQLite
-discovery and bounded host-record metadata. It never searches sibling homes or
+Policy revision 16 also makes reviewer attribution observable. For actionable live packets invoked inside a bound Codex or Antigravity session,
+`reviewer_execution` reads that exact thread/conversation (`CODEX_HOME` SQLite
+plus rollout metadata for Codex, or `ANTIGRAVITY_APP_DATA_DIR/brain` /
+`~/.gemini/antigravity/brain` transcript metadata for Antigravity). It never
 uses mutable model preferences as execution evidence. The result template
 preserves the recorded model, public provider, effort and opaque observation id.
-The published `Reviewer:` line names the model/provider plus `runtime_reported`
-and the effort; missing effort is `effort_unavailable`. No session id, transcript,
-path, endpoint or account enters this public attribution.
+When the invoking Goal Agent has a configured `agent_profiles[agent_id].profile_role`,
+`request.reviewer_role` and `result_template.reviewer.declared_review_role` also
+carry that functional role, and the published `Reviewer:` line includes
+`role=<declared_review_role>` alongside model/provider, `runtime_reported` (or
+`self_reported`) and the effort (`effort_unavailable` when absent). No session
+id, transcript, path, endpoint or account enters this public attribution.
 
 `loopx pr-review --check-result RESULT --packet PACKET` rereads the invoking
 session: stale model/effort declarations, an altered snapshot or a different
