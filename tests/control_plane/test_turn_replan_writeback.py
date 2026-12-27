@@ -447,6 +447,14 @@ def test_periodic_review_of_same_todo_cannot_borrow_sibling_delivery(tmp_path, m
                 assert _classification_count(runtime, "quota_slot_spent") == 4
                 assert _classification_count(runtime, "fixture_operation") == 3
                 review["evidence_refs"] = [refs[TODO_ID]]
+                # Older callers supply a full stride without an explicit periodic choice.
+                # Even a valid citation cannot quietly drop part of the acceptance scope.
+                changed = {**vision, "vision_patch": {"acceptance_summary": "Check only the sum."}}
+                path.write_text(json.dumps(changed))
+                rc, refused = cli(*commit)
+                assert rc == 1 and "changes durable fields acceptance_summary" in str(refused), refused
+                assert _classification_count(runtime, "quota_slot_spent") == 4
+                assert _classification_count(runtime, "fixture_operation") == 3
             path.write_text(json.dumps(vision))
             rc, result = cli(*commit)
         assert rc == 0, result

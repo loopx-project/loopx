@@ -335,9 +335,7 @@ def main() -> None:
                     "goal_id": GOAL_ID,
                     "agent_id": AGENT_ID,
                     "state": "active",
-                    "vision_patch": {
-                        "acceptance_summary": VISION_ACCEPTANCE,
-                    },
+                    "vision_patch": source_record["agent_vision"]["vision_patch"],
                     "path_delta": {
                         "schema_version": "goal_path_delta_v0",
                         "outcome": "no_change",
@@ -384,6 +382,9 @@ def main() -> None:
             cwd=project,
             shared_runtime=shared_runtime,
         )
+        kept = no_sync["agent_vision"]["vision_patch"]
+        assert kept == source_record["agent_vision"]["vision_patch"]
+        assert kept["acceptance_summary"] == VISION_ACCEPTANCE
         assert no_sync["runtime_projection_route"]["projection_enabled"] is False
         assert no_sync["global_sync"]["enabled"] is False
         assert no_sync["shared_runtime_projection"]["status"] == "disabled"

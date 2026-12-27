@@ -894,29 +894,26 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
     agentVision.fallback_declarations = fallbackDeclarations;
   }
 
-  if (
-    // Combined work can carry a periodic choice without the standalone replan flag.
-    (request.require_path_delta_for_durable_change || review !== null) &&
-    Object.keys(existing).length > 0
-  ) {
-    const existingPatch = typeof existing.vision_patch === "object" &&
-        existing.vision_patch !== null && !Array.isArray(existing.vision_patch)
-      ? existing.vision_patch as JsonObject
-      : {};
-    const changedFields = GOAL_VISION_DURABLE_FIELDS.filter(
-      (field) => existingPatch[field] !== visionPatch[field],
-    );
-    if (changedFields.length > 0 && pathDelta?.outcome !== "replan") {
-      throw new EffectRuntimeRequestError(
-        `autonomous agent vision replan changes durable fields ${changedFields.join(", ")}; provide path_delta with schema_version=goal_path_delta_v0 and outcome=replan so the mainline change is explicit`,
-      );
-    }
+  if (request.require_path_delta_for_durable_change) {
+    requireExplicitVisionReplan(existing, agentVision);
   }
 
   return {
     schema_version: VISION_REFRESH_PREPARED_SCHEMA_VERSION,
     agent_vision: agentVision,
   };
+}
+
+function requireExplicitVisionReplan(existing: JsonObject | null, vision: JsonObject | null): void {
+  if (!existing || !Object.keys(existing).length || !vision || jsonObject(vision.path_delta)?.outcome === "replan") return;
+  const previous = jsonObject(existing.vision_patch);
+  const current = jsonObject(vision.vision_patch);
+  const changedFields = GOAL_VISION_DURABLE_FIELDS.filter(field => previous?.[field] !== current?.[field]);
+  if (changedFields.length) {
+    throw new EffectRuntimeRequestError(
+      `autonomous agent vision replan changes durable fields ${changedFields.join(", ")}; provide path_delta with schema_version=goal_path_delta_v0 and outcome=replan so the mainline change is explicit`,
+    );
+  }
 }
 
 function existingVisionContinuityBasis(
@@ -1051,6 +1048,11 @@ export function buildVisionCheckpoint(value: unknown): JsonObject {
   }
   const request = decodeVisionCheckpointRequest(value);
   validateInFlightBoundary(request);
+  // Combined work is qualified after prepare. The effective review also covers
+  // older callers that send a full stride without an explicit periodic choice.
+  if (request.autonomous_replan_recorded) {
+    requireExplicitVisionReplan(request.existing_agent_vision, request.agent_vision);
+  }
   if (request.blocked_retry !== null && (
     request.delivery_outcome !== "outcome_gap" ||
     request.delivery_boundary !== "semantic_closeout" ||

@@ -80,21 +80,23 @@ test("authoring examples distinguish ordinary continuation from autonomous durab
   })), /changes durable fields acceptance_summary/);
 });
 
-test("either periodic choice requires an explicit replan to change durable fields", () => {
+test("a qualified review protects the current Vision even when prepare had no replan flag", () => {
   const existing = {vision_patch: {acceptance_summary: "Verify both outputs.", role_scope: "Check results."}};
-  for (const review of [false, true]) {
-    const periodic_review = {review, reference_context_id: "replan-context-" + "1".repeat(24),
-      reference_obligation_id: "replan-" + "2".repeat(16)};
-    const prepare = (vision_patch: Record<string, unknown>, replan = false) => buildVisionCheckpoint(prepareRequest({
-      existing_agent_vision: existing,
-      agent_vision_packet: {...(visionAuthoringContract(replan).minimal_example as Record<string, unknown>), vision_patch, periodic_review},
+  const finalize = (vision_patch: Record<string, unknown>, outcome = "continue", recorded = true) => {
+    const prepared = buildVisionCheckpoint(prepareRequest({
+      existing_agent_vision: existing, agent_vision_packet: {vision_patch, path_delta: {
+        outcome, prior_assumption: "Check both outputs.", observed_reality: "Verified one output.",
+        retained: ["Check results."], evidence_refs: ["artifact:first"]}},
     }));
-    assert.doesNotThrow(() => prepare(existing.vision_patch));
-    assert.throws(() => prepare({acceptance_summary: "Verify both outputs."}), /changes durable fields role_scope/);
-    const changed = {...existing.vision_patch, acceptance_summary: "Verify the first output."};
-    assert.throws(() => prepare(changed), /changes durable fields acceptance_summary/);
-    if (review) assert.doesNotThrow(() => prepare(changed, true));
-  }
+    return buildVisionCheckpoint(finalizeRequest({existing_agent_vision: existing,
+      agent_vision: prepared.agent_vision, autonomous_replan_recorded: recorded}));
+  };
+  assert.equal(finalize(existing.vision_patch).decision, "patched");
+  assert.throws(() => finalize({acceptance_summary: "Verify both outputs."}), /changes durable fields role_scope/);
+  const changed = {...existing.vision_patch, acceptance_summary: "Verify the first output."};
+  assert.throws(() => finalize(changed, "no_change"), /changes durable fields acceptance_summary/);
+  assert.equal(finalize(changed, "replan").decision, "patched");
+  assert.equal(finalize(changed, "continue", false).decision, "patched");
 });
 
 test("autonomous JSON authoring retains the complete current packet before changing evidence", () => {
