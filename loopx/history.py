@@ -600,6 +600,8 @@ workspace_history_sources: ContextVar[dict[Path, TurnHistorySource] | None] = Co
 
 
 def _retain_workspace_source(sources: dict[Path, TurnHistorySource], path: Path, source: TurnHistorySource) -> None:
+    # The source can already be retained and have grown on this read.
+    sources.pop(path, None)
     entry = source.entry
     if entry is None or entry.snapshot.source_revision is None:
         return
@@ -607,7 +609,6 @@ def _retain_workspace_source(sources: dict[Path, TurnHistorySource], path: Path,
     # Bound by encoded bytes and number of indexes. Oversize sources still read normally.
     if amount > 256 * 1024**2:
         return
-    sources.pop(path, None)
     while sources and (len(sources) >= 32 or amount + sum(
         row.entry.snapshot.source_revision[2] for row in sources.values()
         if row.entry and row.entry.snapshot.source_revision

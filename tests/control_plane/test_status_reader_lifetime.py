@@ -444,3 +444,16 @@ def test_workspace_index_reuse_requires_unchanged_bytes_and_detaches_results(sta
         assert fetch() == []
     finally:
         history.workspace_history_sources.reset(token)
+
+
+def test_workspace_reader_releases_an_index_that_outgrows_the_budget(tmp_path):
+    from loopx import history
+
+    path = tmp_path / "index.jsonl"
+    source = history.TurnHistorySource()
+    sources = {path: source}
+    source.entry = history.TurnHistoryEntry(path, history.RunIndexSnapshot(
+        records=[], raw_count=0, digest=None, source_revision=(1, 2, 257 * 1024**2, 3, 4),
+    ))
+    history._retain_workspace_source(sources, path, source)
+    assert not sources
