@@ -51,66 +51,22 @@ export interface RsiTurnClassifierInput {
 
 export type RsiTurnClassifier = (input: RsiTurnClassifierInput) => RsiTurnClassification;
 
-export interface RsiMinerBinding {
-  caller_agent_id: string;
-  goal_id: string;
-  unit_scope_id: string;
-  work_unit_id: string;
-  work_unit_kind: 'todo' | 'request';
-  allowlisted_providers: readonly string[];
-  allowlisted_source_classes?: readonly SessionSourceClass[];
-}
-
-export interface RsiMinerBudget {
-  max_provider_calls: number;
-  max_classified_chars: number;
-  max_latency_ms: number;
-}
-
+export interface RsiMinerBinding { caller_agent_id: string; goal_id: string; unit_scope_id: string; work_unit_id: string; work_unit_kind: 'todo' | 'request'; allowlisted_providers: readonly string[]; allowlisted_source_classes?: readonly SessionSourceClass[]; }
+export interface RsiMinerBudget { max_provider_calls: number; max_classified_chars: number; max_latency_ms: number; }
 export interface RsiRedactedObservation {
-  source_kind: 'trajectory_friction';
-  category: RsiFrictionCategory;
-  fingerprint: string;
-  observed_window: string;
-  frequency_count: number;
-  sample_denominator: {
-    human_or_turn_samples: number;
-    compensatory_turns: number;
-    decision_turns: number;
-  };
-  redacted_evidence: string[];
-  target_layer: 'root_cause_fix' | 'product_capability' | 'automated_check' | 'lesson_or_rule';
+  source_kind: 'trajectory_friction'; category: RsiFrictionCategory; fingerprint: string; observed_window: string;
+  frequency_count: number; sample_denominator: { human_or_turn_samples: number; compensatory_turns: number; decision_turns: number };
+  redacted_evidence: string[]; target_layer: 'root_cause_fix' | 'product_capability' | 'automated_check' | 'lesson_or_rule';
 }
-
 export interface RsiSuggestionCandidate {
-  proposal_id: string;
-  fingerprint: string;
-  source_kind: 'trajectory_friction';
-  evidence_level: 'observed';
-  frequency_count: number;
-  sample_human_turns: number;
-  title: string;
-  problem_summary: string;
-  root_cause: string;
-  proposed_solution: string;
+  proposal_id: string; fingerprint: string; source_kind: 'trajectory_friction'; evidence_level: 'observed';
+  frequency_count: number; sample_human_turns: number; title: string; problem_summary: string; root_cause: string; proposed_solution: string;
   target_layer: 'root_cause_fix' | 'product_capability' | 'automated_check' | 'lesson_or_rule';
-  draft: {
-    kind: 'workflow_change' | 'artifact_draft';
-    affected_artifacts: string[];
-    verification_plan: string;
-    falsification_criterion: string;
-  };
+  draft: { kind: 'workflow_change' | 'artifact_draft'; affected_artifacts: string[]; verification_plan: string; falsification_criterion: string };
 }
-
 export interface RsiCostReceipt {
   declared_budget: RsiMinerBudget;
-  measured: {
-    provider_calls: number;
-    classified_chars: number;
-    classifier_invocations: number;
-    latency_ms: number;
-    within_budget: boolean;
-  };
+  measured: { provider_calls: number; classified_chars: number; classifier_invocations: number; latency_ms: number; within_budget: boolean };
 }
 
 export interface RsiMineResult {
@@ -122,6 +78,7 @@ export interface RsiMineResult {
     | 'opt_in_required'
     | 'missing_binding'
     | 'cross_goal_denied'
+    | 'scope_violation'
     | 'unallowlisted_source'
     | 'retrieval_denied'
     | 'unverified_binding_denied'
@@ -141,59 +98,56 @@ const DEFAULT_BUDGET: RsiMinerBudget = {
 };
 
 const SAFE_ID_PUNCT = new Set(['_', '.', ':', '-']);
+const SAFE_SEG_PUNCT = new Set(['_', '.', '-']);
 const REASONING_TAGS = new Set(['thinking', 'thought', 'think', 'analysis', 'reasoning', 'antml:thinking']);
 const REASONING_LINE_MARKERS = ['reasoning.delta', 'internal_reasoning:'] as const;
 const LOCAL_ROOT_SEGMENTS = new Set(['users', 'home', 'private', 'tmp', 'volumes', 'etc', 'opt', 'root', 'mnt', 'srv']);
 const FILE_SCHEME_PREFIX = `${'file'}${':'}${'//'}`;
 const LEADING_WRAPPERS = new Set(['"', "'", '`', '(', '[', '{']);
-const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ']', '}', ',', ';', ':', '.']);
+const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ']', '}', ',', ';', ':', '.', '。', '，', '；', '：', '）', '】', '」', '》']);
+const SECRET_KEY_SUFFIXES = ['token', 'secret', 'password', 'passwd', 'api_key', 'apikey', 'private_key', 'access_key'];
 const DECISION_STATUSES = new Set(['approved', 'decided', 'pending_decision', 'owner_decision']);
 const ERROR_STATUSES = new Set(['failed', 'error', 'timed_out']);
 
-function isAsciiAlphaNum(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122)
-  );
-}
+function isAsciiAlphaNum(c: number): boolean { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+function isAsciiLetter(c: number): boolean { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+function isAsciiDigit(c: number): boolean { return c >= 48 && c <= 57; }
 
-function isAsciiLetter(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isAsciiDigit(code: number): boolean {
-  return code >= 48 && code <= 57;
-}
-
-function isSafeIdentifier(value: string): boolean {
-  if (!value || value.length > 200) return false;
-  if (!isAsciiAlphaNum(value.charCodeAt(0))) return false;
+function isSafeIdentifier(value: string, punct: ReadonlySet<string> = SAFE_ID_PUNCT): boolean {
+  if (!value || value.length > 200 || !isAsciiAlphaNum(value.charCodeAt(0))) return false;
   for (let i = 1; i < value.length; i += 1) {
-    const ch = value[i]!;
-    if (!isAsciiAlphaNum(value.charCodeAt(i)) && !SAFE_ID_PUNCT.has(ch)) return false;
+    if (!isAsciiAlphaNum(value.charCodeAt(i)) && !punct.has(value[i]!)) return false;
   }
   return true;
 }
 
-function parseReasoningTagAt(input: string, ltIndex: number): { name: string; closing: boolean; end: number } | null {
+export function parseRsiUnitScopeId(unit: string): { goalId: string; threadId?: string } | null {
+  const parts = unit.split(':');
+  if ((parts.length !== 2 && parts.length !== 3) || parts[0] !== 'goal') return null;
+  if (!isSafeIdentifier(parts[1] || '', SAFE_SEG_PUNCT)) return null;
+  if (parts.length === 3 && !isSafeIdentifier(parts[2] || '', SAFE_SEG_PUNCT)) return null;
+  return parts.length === 3 ? { goalId: parts[1]!, threadId: parts[2]! } : { goalId: parts[1]! };
+}
+
+function receiptWithinUnitScope(bindingUnit: string, receiptUnit: string): boolean {
+  return receiptUnit === bindingUnit || receiptUnit.startsWith(`${bindingUnit}:`);
+}
+
+function parseReasoningTagAt(input: string, ltIndex: number): { name: string; closing: boolean; selfClosing: boolean; end: number } | null {
   const gt = input.indexOf('>', ltIndex + 1);
   if (gt === -1 || gt - ltIndex > 64) return null;
   let inner = input.slice(ltIndex + 1, gt).trim().toLowerCase();
-  let closing = false;
-  if (inner.startsWith('/')) {
-    closing = true;
-    inner = inner.slice(1).trim();
-  }
-  const spaceIdx = inner.indexOf(' ');
-  const tabIdx = inner.indexOf('\t');
+  const closing = inner.startsWith('/');
+  if (closing) inner = inner.slice(1).trim();
+  const selfClosing = !closing && inner.endsWith('/');
+  if (selfClosing) inner = inner.slice(0, -1).trim();
   let cut = inner.length;
-  if (spaceIdx !== -1 && spaceIdx < cut) cut = spaceIdx;
-  if (tabIdx !== -1 && tabIdx < cut) cut = tabIdx;
-  const rawName = inner.slice(0, cut);
-  const tagName = rawName.endsWith('/') ? rawName.slice(0, -1).trim() : rawName;
-  if (!REASONING_TAGS.has(tagName)) return null;
-  return { name: tagName, closing, end: gt + 1 };
+  for (const sep of [' ', '\t']) {
+    const idx = inner.indexOf(sep);
+    if (idx !== -1 && idx < cut) cut = idx;
+  }
+  const tagName = inner.slice(0, cut);
+  return REASONING_TAGS.has(tagName) ? { name: tagName, closing, selfClosing, end: gt + 1 } : null;
 }
 
 /** Linear O(N) reasoning-tag and reasoning-marker stripper with zero regular expressions. */
@@ -202,35 +156,38 @@ function stripReasoningBlocks(raw: string): string {
     .split('\n')
     .map((line) => {
       const lower = line.toLowerCase();
+      let cut = -1;
       for (const marker of REASONING_LINE_MARKERS) {
         const pos = lower.indexOf(marker);
-        if (pos !== -1) return line.slice(0, pos);
+        if (pos !== -1 && (cut === -1 || pos < cut)) cut = pos;
       }
-      return line;
+      return cut === -1 ? line : line.slice(0, cut);
     })
     .join(' ');
-
   let out = '';
   let cursor = 0;
   let activeTag: string | null = null;
-
+  let depth = 0;
   while (cursor < filteredLines.length) {
     const lt = filteredLines.indexOf('<', cursor);
     if (lt === -1) {
-      if (activeTag === null) out += filteredLines.slice(cursor);
+      if (depth === 0) out += filteredLines.slice(cursor);
       break;
     }
     const parsed = parseReasoningTagAt(filteredLines, lt);
     if (!parsed) {
-      if (activeTag === null) out += filteredLines.slice(cursor, lt + 1);
+      if (depth === 0) out += filteredLines.slice(cursor, lt + 1);
       cursor = lt + 1;
       continue;
     }
-    if (activeTag === null) {
+    if (parsed.selfClosing) {
+      if (depth === 0) out += filteredLines.slice(cursor, lt) + ' ';
+    } else if (depth === 0) {
       out += filteredLines.slice(cursor, lt) + ' ';
-      if (!parsed.closing) activeTag = parsed.name;
-    } else if (parsed.closing && parsed.name === activeTag) {
-      activeTag = null;
+      if (!parsed.closing) { activeTag = parsed.name; depth = 1; }
+    } else if (parsed.name === activeTag) {
+      if (parsed.closing) { depth -= 1; if (depth === 0) activeTag = null; }
+      else depth += 1;
     }
     cursor = parsed.end;
   }
@@ -245,21 +202,14 @@ function isDataMountPath(lower: string): boolean {
 }
 
 function isWindowsDrivePath(token: string): boolean {
-  return (
-    token.length >= 3 &&
-    isAsciiLetter(token.charCodeAt(0)) &&
-    token[1] === ':' &&
-    token[2] === '\\'
-  );
+  return token.length >= 3 && isAsciiLetter(token.charCodeAt(0)) && token[1] === ':' && (token[2] === '\\' || token[2] === '/');
 }
 
 function isLocalPosixRootPath(lower: string): boolean {
   if (!lower.startsWith('/')) return false;
   const parts = lower.slice(1).split('/');
   if (parts.length < 2 || !parts[0]) return false;
-  if (LOCAL_ROOT_SEGMENTS.has(parts[0])) return true;
-  if (parts[0] === 'var' && parts[1] === 'folders') return true;
-  return isDataMountPath(lower);
+  return LOCAL_ROOT_SEGMENTS.has(parts[0]) || (parts[0] === 'var' && parts[1] === 'folders') || isDataMountPath(lower);
 }
 
 function isLocalMachinePathToken(token: string): boolean {
@@ -267,33 +217,87 @@ function isLocalMachinePathToken(token: string): boolean {
   if (token.startsWith('~') && token.indexOf('/') > 0) return true;
   if (token.startsWith('\\\\') && token.indexOf('\\', 2) > 2) return true;
   const lower = token.toLowerCase();
-  if (lower.startsWith(FILE_SCHEME_PREFIX)) return true;
-  if (isLocalPosixRootPath(lower)) return true;
-  return isWindowsDrivePath(token);
+  return lower.startsWith(FILE_SCHEME_PREFIX) || isLocalPosixRootPath(lower) || isWindowsDrivePath(token);
 }
 
-function splitOnWhitespace(input: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]!;
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
-      if (current) {
-        tokens.push(current);
-        current = '';
+function isSecretKeyName(rawKey: string): boolean {
+  const key = rawKey.toLowerCase();
+  return SECRET_KEY_SUFFIXES.some((s) => key === s || key.endsWith(`_${s}`));
+}
+
+function isKeyChar(code: number): boolean {
+  return isAsciiAlphaNum(code) || code === 95 || code === 45;
+}
+
+/** Linear O(N) redactor removing full credential assignments (key=val, key:'val', Bearer <tok>). */
+function scrubSecretAssignments(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    const prevCode = i > 0 ? text.charCodeAt(i - 1) : 32;
+    const atBoundary = !isKeyChar(prevCode);
+    if (atBoundary && text.slice(i, i + 7).toLowerCase() === 'bearer ' && i + 7 < text.length) {
+      let j = i + 7;
+      while (j < text.length && text[j] === ' ') j += 1;
+      let k = j;
+      while (k < text.length && text[k] !== ' ' && text[k] !== '\t' && text[k] !== '\n' && text[k] !== ',' && text[k] !== ';') k += 1;
+      if (k > j) { out += '[redacted-secret]'; i = k; continue; }
+    }
+    if (atBoundary && (isKeyChar(text.charCodeAt(i)) || ch === '"' || ch === "'")) {
+      const openQuote = ch === '"' || ch === "'" ? ch : '';
+      let kStart = openQuote ? i + 1 : i;
+      let kEnd = kStart;
+      while (kEnd < text.length && isKeyChar(text.charCodeAt(kEnd))) kEnd += 1;
+      if (kEnd > kStart && isSecretKeyName(text.slice(kStart, kEnd))) {
+        let pos = openQuote && text[kEnd] === openQuote ? kEnd + 1 : kEnd;
+        while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos += 1;
+        if (pos < text.length && (text[pos] === '=' || text[pos] === ':')) {
+          pos += 1;
+          while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos += 1;
+          const vq = text[pos] === '"' || text[pos] === "'" ? text[pos]! : '';
+          if (vq) {
+            pos += 1;
+            while (pos < text.length && text[pos] !== vq) pos += text[pos] === '\\' ? 2 : 1;
+            if (pos < text.length) pos += 1;
+          } else {
+            while (pos < text.length && !' \t\r\n,;)'.includes(text[pos]!)) pos += 1;
+          }
+          out += '[redacted-secret]';
+          i = pos;
+          continue;
+        }
       }
-    } else {
-      current += ch;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function stripOuterQuotes(value: string): string {
+  let s = 0;
+  let e = value.length;
+  while (s < e && (value[s] === '"' || value[s] === "'" || value[s] === '`')) s += 1;
+  while (e > s && (value[e - 1] === '"' || value[e - 1] === "'" || value[e - 1] === '`')) e -= 1;
+  return value.slice(s, e);
+}
+
+function scrubEmbeddedLocalPath(core: string): string | null {
+  for (let i = 0; i < core.length; i += 1) {
+    const prev = i > 0 ? core[i - 1]! : '';
+    const prevCode = i > 0 ? core.charCodeAt(i - 1) : 0;
+    const isStart = i === 0 || prev === ':' || prev === '：' || prevCode >= 0x2e80 || LEADING_WRAPPERS.has(prev);
+    if (isStart && isLocalMachinePathToken(core.slice(i))) {
+      return `${core.slice(0, i)}[REDACTED_PATH]`;
     }
   }
-  if (current) tokens.push(current);
-  return tokens;
+  return null;
 }
 
 function scrubLocalPathTokens(text: string): string {
-  const words = splitOnWhitespace(text);
   const cleaned: string[] = [];
-  for (const word of words) {
+  for (const word of text.split(/\s+/)) {
     if (!word) continue;
     let start = 0;
     let end = word.length;
@@ -301,41 +305,49 @@ function scrubLocalPathTokens(text: string): string {
     while (end > start && TRAILING_WRAPPERS.has(word[end - 1]!)) end -= 1;
     const core = word.slice(start, end);
     const eq = core.indexOf('=');
-    if (isLocalMachinePathToken(core)) {
-      cleaned.push(`${word.slice(0, start)}[REDACTED_PATH]${word.slice(end)}`);
-    } else if (eq > 0 && isLocalMachinePathToken(core.slice(eq + 1))) {
-      cleaned.push(`${word.slice(0, start)}${core.slice(0, eq + 1)}[REDACTED_PATH]${word.slice(end)}`);
-    } else {
-      cleaned.push(word);
-    }
+    const replaced =
+      eq > 0 && isLocalMachinePathToken(stripOuterQuotes(core.slice(eq + 1)))
+        ? `${core.slice(0, eq + 1)}[REDACTED_PATH]`
+        : scrubEmbeddedLocalPath(core);
+    cleaned.push(replaced !== null ? `${word.slice(0, start)}${replaced}${word.slice(end)}` : word);
   }
   return cleaned.join(' ');
 }
 
 export function sanitizeForRsiClassifier(raw: string): string {
-  const withoutReasoning = stripReasoningBlocks(raw);
-  const { text } = redactRetrievalText(withoutReasoning, 420);
+  const withoutSecrets = scrubSecretAssignments(stripReasoningBlocks(raw));
+  const { text } = redactRetrievalText(withoutSecrets, 420);
   return scrubLocalPathTokens(text).trim();
 }
 
+function safeRelativeArtifactPath(raw: string): string | null {
+  const p = raw.trim();
+  if (!p || p.length > 240 || p.startsWith('/') || p.includes('\\') || p.includes('~') || p.includes(':') || p.includes('?') || p.includes('#')) {
+    return null;
+  }
+  for (let i = 0; i < p.length; i += 1) {
+    const code = p.charCodeAt(i);
+    if (code <= 32 || code === 127 || p[i] === '"' || p[i] === "'" || p[i] === '`') return null;
+  }
+  if (p.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return null;
+  if (scrubLocalPathTokens(p) !== p || redactRetrievalText(p).redactions.length > 0) return null;
+  return p;
+}
+
 /**
- * Pure typed-state baseline classifier: inspects canonical WorkerSessionRetrieval
- * fields (`event_kind`, `status`, `has_error`) without substring/prose regexes.
+ * Pure typed-state baseline classifier aligned with WorkbenchSessionRetrievalProvider
+ * (`event_kind`, `status`: 'running' | 'error' | 'completed', `has_error`).
  */
 export const defaultRsiTurnClassifier: RsiTurnClassifier = ({ event_kind, status, has_error }) => {
   const normalizedStatus = (status ?? '').trim().toLowerCase();
-  if (DECISION_STATUSES.has(normalizedStatus)) {
-    return { kind: 'owner_decision' };
-  }
+  if (DECISION_STATUSES.has(normalizedStatus)) return { kind: 'owner_decision' };
   if (has_error || event_kind === 'tool_error' || ERROR_STATUSES.has(normalizedStatus)) {
     return { kind: 'compensatory_friction', category: 'ui_or_transport_error' };
   }
-  if (event_kind === 'state_handoff') {
+  if (event_kind === 'state_handoff' && normalizedStatus !== 'running') {
     return { kind: 'compensatory_friction', category: 'manual_handoff_relay' };
   }
-  if (event_kind === 'status_note') {
-    return { kind: 'compensatory_friction', category: 'status_polling' };
-  }
+  if (event_kind === 'status_note') return { kind: 'compensatory_friction', category: 'status_polling' };
   return { kind: 'routine_progress' };
 };
 
@@ -385,53 +397,42 @@ export function createStructuredRsiClassifier(
 
 const CATEGORY_CATALOG: Record<
   RsiFrictionCategory,
-  {
-    title: string;
-    root_cause: string;
-    proposed_solution: string;
-    target_layer: RsiSuggestionCandidate['target_layer'];
-    affected_artifacts: string[];
-    verification_plan: string;
-  }
+  { title: string; root_cause: string; proposed_solution: string; target_layer: RsiSuggestionCandidate['target_layer']; verification_plan: string }
 > = {
   status_polling: {
-    title: 'Surface live PR & turn progress changes in Goal overview without chat polling',
-    root_cause: 'Operators poll status in chat when Goal overview lacks compact delta and merge-readiness state.',
-    proposed_solution: 'Project verified PR readiness and turn deltas directly in the Goal status surface.',
+    title: 'Surface concise progress deltas in the workspace to reduce repeated status checks',
+    root_cause: 'Scoped timeline recorded status-note turns while tracking active work unit progress.',
+    proposed_solution: 'Project verified state and progress deltas directly on the active work surface.',
     target_layer: 'product_capability',
-    affected_artifacts: ['apps/workbench/packages/daemon/src/product-loops.ts'],
-    verification_plan: 'Verify Goal surface renders PR readiness and turn delta across 390px and 1440px.',
+    verification_plan: 'Confirm status-note polling turns decline across the next 7-day window.',
   },
   runtime_version_check: {
-    title: 'Expose frozen startup revision in Diagnostics to eliminate version-check turns',
-    root_cause: 'Running daemon revision was not visible in Diagnostics after merges or branch switches.',
-    proposed_solution: 'Display frozen startup git SHA and dirty state in Workbench Diagnostics.',
+    title: 'Expose active runtime version metadata to eliminate manual version checks',
+    root_cause: 'Manual turns were needed to verify which runtime revision handled recent work.',
+    proposed_solution: 'Report immutable runtime version metadata on the health or status surface.',
     target_layer: 'product_capability',
-    affected_artifacts: ['apps/workbench/packages/daemon/src/diagnostics.ts'],
-    verification_plan: 'Verify Diagnostics reports immutable startup revision matching /api/health.',
+    verification_plan: 'Confirm version-check turns decline once active runtime metadata is surfaced.',
   },
   manual_handoff_relay: {
-    title: 'Automate Author-Reviewer PR feedback polling via bounded continuous_monitor Todo',
-    root_cause: 'Manual copy-paste of PR review comments across sessions consumes human turns.',
-    proposed_solution: 'Use canonical continuous_monitor PR watch Todo to surface actionable review deltas.',
+    title: 'Replace manual handoff relays with structured work-unit state updates',
+    root_cause: 'Completed turns without a final summary left handoff state to be relayed manually.',
+    proposed_solution: 'Use structured state handoffs or bounded monitoring to route updates between participants.',
     target_layer: 'automated_check',
-    affected_artifacts: ['loopx/capabilities/pr_review_queue/core.py'],
-    verification_plan: 'Verify monitor Todo detects new review threads without duplicate quota spend.',
+    verification_plan: 'Confirm handoff turns complete with structured state transitions without manual relays.',
   },
   ui_or_transport_error: {
-    title: 'Decouple chat ingress acknowledgement from background turn startup and surface clear errors',
-    root_cause: 'Synchronous startup waits and uncaught UI transport errors stall interactive turns.',
-    proposed_solution: 'Persist queued ingress receipt immediately and isolate background turn startup.',
+    title: 'Investigate recurring execution errors recorded on this work unit',
+    root_cause: 'Scoped timeline recorded execution or tool errors; structured verdict review is needed for artifact-level root cause.',
+    proposed_solution: 'Inspect the referenced work-unit failures, reproduce the failing step, and apply a targeted fix.',
     target_layer: 'root_cause_fix',
-    affected_artifacts: ['loopx/chat/server.py'],
-    verification_plan: 'Verify message ingress returns durable receipt promptly while turn starts asynchronously.',
+    verification_plan: 'Add a regression check for the failing step and confirm error-turn share drops.',
   },
 };
 
 function validateBinding(binding: RsiMinerBinding): RsiMineResult['reason_code'] | null {
   if (
     !isSafeIdentifier(binding.caller_agent_id || '') ||
-    !isSafeIdentifier(binding.goal_id || '') ||
+    !isSafeIdentifier(binding.goal_id || '', SAFE_SEG_PUNCT) ||
     !isSafeIdentifier(binding.work_unit_id || '') ||
     (binding.work_unit_kind !== 'todo' && binding.work_unit_kind !== 'request') ||
     !Array.isArray(binding.allowlisted_providers) ||
@@ -442,9 +443,9 @@ function validateBinding(binding: RsiMinerBinding): RsiMineResult['reason_code']
   }
   const unit = (binding.unit_scope_id || '').trim();
   if (!unit) return 'missing_binding';
-  if (unit !== `goal:${binding.goal_id}` && !unit.startsWith(`goal:${binding.goal_id}:`)) {
-    return 'cross_goal_denied';
-  }
+  const parsed = parseRsiUnitScopeId(unit);
+  if (!parsed) return unit.startsWith(`goal:${binding.goal_id}`) ? 'scope_violation' : 'cross_goal_denied';
+  if (parsed.goalId !== binding.goal_id) return 'cross_goal_denied';
   return null;
 }
 
@@ -479,32 +480,20 @@ export function runManualScopedRsiMiner(options: {
   let classifiedChars = 0;
   let classifierInvocations = 0;
 
-  const abort = (
-    status: RsiMineResult['status'],
-    reason_code: RsiMineResult['reason_code'],
-  ): RsiMineResult => ({
-    schema_version: RSI_MINER_RESULT_SCHEMA,
-    ok: false,
-    status,
-    reason_code,
-    advisory_only: true,
-    scheduling_authorized: false,
-    raw_log_fallback_used: false,
-    observations: [],
-    proposal_candidates: [],
-    cost_receipt: {
+  const buildReceipt = (): RsiCostReceipt => {
+    const latency_ms = Math.max(0, clock() - startedAt);
+    return {
       declared_budget: budget,
       measured: {
-        provider_calls: providerCalls,
-        classified_chars: classifiedChars,
-        classifier_invocations: classifierInvocations,
-        latency_ms: Math.max(0, clock() - startedAt),
-        within_budget:
-          providerCalls <= budget.max_provider_calls &&
-          classifiedChars <= budget.max_classified_chars &&
-          clock() - startedAt <= budget.max_latency_ms,
+        provider_calls: providerCalls, classified_chars: classifiedChars, classifier_invocations: classifierInvocations, latency_ms,
+        within_budget: providerCalls <= budget.max_provider_calls && classifiedChars <= budget.max_classified_chars && latency_ms <= budget.max_latency_ms,
       },
-    },
+    };
+  };
+  const abort = (status: RsiMineResult['status'], reason_code: RsiMineResult['reason_code']): RsiMineResult => ({
+    schema_version: RSI_MINER_RESULT_SCHEMA, ok: false, status, reason_code,
+    advisory_only: true, scheduling_authorized: false, raw_log_fallback_used: false,
+    observations: [], proposal_candidates: [], cost_receipt: buildReceipt(),
   });
 
   if (options.optIn !== true) return abort('disabled', 'opt_in_required');
@@ -522,19 +511,24 @@ export function runManualScopedRsiMiner(options: {
   const workFilter =
     binding.work_unit_kind === 'todo' ? { todoId: binding.work_unit_id } : { requestId: binding.work_unit_id };
 
+  const bindingUnit = binding.unit_scope_id.trim();
+  const parsedScope = parseRsiUnitScopeId(bindingUnit);
+  const parentFilter = parsedScope?.threadId ? { parentThreadId: parsedScope.threadId } : {};
+
   // Step 1: Scoped locate before reading any session content.
   providerCalls += 1;
   const located = options.retrieve({
     operation: 'locate',
     scope: 'workers',
     goalId: binding.goal_id,
+    ...parentFilter,
     ...workFilter,
     execute: true,
   });
   const locReceipt = located.receipt;
   if (!locReceipt.goal_id || locReceipt.goal_id !== binding.goal_id) return abort('denied', 'cross_goal_denied');
-  if (!locReceipt.unit_scope_id || !locReceipt.unit_scope_id.startsWith(`goal:${binding.goal_id}`)) {
-    return abort('denied', 'cross_goal_denied');
+  if (!locReceipt.unit_scope_id || !receiptWithinUnitScope(bindingUnit, locReceipt.unit_scope_id.trim())) {
+    return abort('denied', 'scope_violation');
   }
   if (!locReceipt.ok || locReceipt.status !== 'completed') return abort('denied', 'retrieval_denied');
   if (!allowProviders.has(locReceipt.provider_id) || !allowSources.has(locReceipt.source_class)) {
@@ -560,18 +554,24 @@ export function runManualScopedRsiMiner(options: {
       operation: 'timeline',
       scope: 'workers',
       goalId: binding.goal_id,
+      ...parentFilter,
       ...workFilter,
       bindingRef: vb.binding_ref,
       sessionRef: vb.session_ref,
       limit: 20,
       execute: true,
     });
+    if (clock() - startedAt > budget.max_latency_ms) return abort('budget_exceeded', 'budget_exceeded');
     if (!tl.receipt.goal_id || tl.receipt.goal_id !== binding.goal_id) return abort('denied', 'cross_goal_denied');
+    if (!tl.receipt.unit_scope_id || !receiptWithinUnitScope(bindingUnit, tl.receipt.unit_scope_id.trim())) {
+      return abort('denied', 'scope_violation');
+    }
     if (!tl.receipt.ok || tl.receipt.status !== 'completed') return abort('denied', 'retrieval_denied');
     if (!allowProviders.has(tl.receipt.provider_id) || !allowSources.has(tl.receipt.source_class)) {
       return abort('denied', 'unallowlisted_source');
     }
     for (const item of tl.context.timeline ?? []) {
+      if (!item.source_class || !allowSources.has(item.source_class)) continue;
       const sanitized = sanitizeForRsiClassifier(item.compact_summary || '');
       if (!sanitized) continue;
       if (classifiedChars + sanitized.length > budget.max_classified_chars) {
@@ -588,10 +588,11 @@ export function runManualScopedRsiMiner(options: {
       });
     }
   }
+  if (clock() - startedAt > budget.max_latency_ms) return abort('budget_exceeded', 'budget_exceeded');
 
   let decisionTurns = 0;
   let compensatoryTurns = 0;
-  const grouped = new Map<RsiFrictionCategory, { count: number; evidence: string[] }>();
+  const grouped = new Map<RsiFrictionCategory, { count: number; evidence: string[]; artifacts: Set<string> }>();
 
   for (const entry of stagedItems) {
     classifierInvocations += 1;
@@ -600,9 +601,13 @@ export function runManualScopedRsiMiner(options: {
       decisionTurns += 1;
     } else if (verdict.kind === 'compensatory_friction') {
       compensatoryTurns += 1;
-      const bucket = grouped.get(verdict.category) ?? { count: 0, evidence: [] };
+      const bucket = grouped.get(verdict.category) ?? { count: 0, evidence: [], artifacts: new Set<string>() };
       bucket.count += 1;
       if (bucket.evidence.length < 3) bucket.evidence.push(entry.sanitized_summary.slice(0, 180));
+      for (const file of entry.touched_files ?? []) {
+        const safe = typeof file === 'string' ? safeRelativeArtifactPath(file) : null;
+        if (safe && bucket.artifacts.size < 10) bucket.artifacts.add(safe);
+      }
       grouped.set(verdict.category, bucket);
     }
   }
@@ -620,6 +625,7 @@ export function runManualScopedRsiMiner(options: {
       .update(`${binding.goal_id}:${fingerprint}:${windowLabel}`)
       .digest('hex')
       .slice(0, 12);
+    const rawSummary = `Observed ${info.count}/${totalSamples} compensatory ${category} turns in ${windowLabel} (decisions=${decisionTurns}).`;
     observations.push({
       source_kind: 'trajectory_friction',
       category,
@@ -642,81 +648,49 @@ export function runManualScopedRsiMiner(options: {
       frequency_count: info.count,
       sample_human_turns: totalSamples,
       title: spec.title,
-      problem_summary: `Observed ${info.count}/${totalSamples} compensatory ${category} turns in ${windowLabel} (decisions=${decisionTurns}).`,
+      problem_summary: rawSummary.length > 500 ? `${rawSummary.slice(0, 499)}…` : rawSummary,
       root_cause: spec.root_cause,
       proposed_solution: spec.proposed_solution,
       target_layer: spec.target_layer,
       draft: {
         kind: 'artifact_draft',
-        affected_artifacts: spec.affected_artifacts,
+        affected_artifacts: [...info.artifacts],
         verification_plan: spec.verification_plan,
         falsification_criterion: 'Halt surfacing if 7-day compensatory turn share or <30% adoption fails for 2 weeks.',
       },
     });
   }
 
-  const latencyMs = Math.max(0, clock() - startedAt);
+  const cost_receipt = buildReceipt();
+  if (cost_receipt.measured.latency_ms > budget.max_latency_ms) return abort('budget_exceeded', 'budget_exceeded');
   return {
-    schema_version: RSI_MINER_RESULT_SCHEMA,
-    ok: true,
-    status: 'completed',
-    reason_code: 'ok',
-    advisory_only: true,
-    scheduling_authorized: false,
-    raw_log_fallback_used: false,
-    observations,
-    proposal_candidates: candidates,
-    cost_receipt: {
-      declared_budget: budget,
-      measured: {
-        provider_calls: providerCalls,
-        classified_chars: classifiedChars,
-        classifier_invocations: classifierInvocations,
-        latency_ms: latencyMs,
-        within_budget:
-          providerCalls <= budget.max_provider_calls &&
-          classifiedChars <= budget.max_classified_chars &&
-          latencyMs <= budget.max_latency_ms,
-      },
-    },
+    schema_version: RSI_MINER_RESULT_SCHEMA, ok: true, status: 'completed', reason_code: 'ok',
+    advisory_only: true, scheduling_authorized: false, raw_log_fallback_used: false,
+    observations, proposal_candidates: candidates, cost_receipt,
   };
 }
 
 export interface RsiWeeklyWindowSample {
-  window_id: string;
-  human_turns: number;
-  compensatory_turns: number;
-  adopted_count: number;
-  dismissed_count: number;
-  deferred_count: number;
-  open_count: number;
-  subtractive_adopted_count: number;
-  seven_day_recurrence_count: number;
+  window_id: string; window_days?: number; human_turns: number; compensatory_turns: number;
+  adopted_count: number; dismissed_count: number; deferred_count: number; open_count: number;
+  subtractive_adopted_count: number; seven_day_recurrence_count: number;
+}
+export interface RsiSevenDayReflectReport {
+  schema_version: typeof RSI_REFLECT_REPORT_SCHEMA; goal_id: string; status: 'evaluated' | 'insufficient_data';
+  baseline_compensatory_share: number | null; current_compensatory_share: number | null; compensatory_share_delta: number | null;
+  seven_day_friction_recurrence: number; adoption_rate: number | null; decision_coverage: number | null; subtractive_ratio: number | null;
+  counts: { eligible: number; decided: number; adopted: number; dismissed: number; deferred: number; open: number };
+  qualified_window: boolean; halt_automatic_surfacing: boolean; halt_reasons: string[]; replaces_sessionbench: false;
 }
 
-export interface RsiSevenDayReflectReport {
-  schema_version: typeof RSI_REFLECT_REPORT_SCHEMA;
-  goal_id: string;
-  baseline_compensatory_share: number | null;
-  current_compensatory_share: number | null;
-  compensatory_share_delta: number | null;
-  seven_day_friction_recurrence: number;
-  adoption_rate: number | null;
-  decision_coverage: number | null;
-  subtractive_ratio: number | null;
-  counts: {
-    eligible: number;
-    decided: number;
-    adopted: number;
-    dismissed: number;
-    deferred: number;
-    open: number;
-  };
-  qualified_window: boolean;
-  halt_automatic_surfacing: boolean;
-  halt_reasons: string[];
-  replaces_sessionbench: false;
-}
+const isNonNegSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+const isValidWindowBase = (w: { window_days?: number; human_turns: number; compensatory_turns: number } | undefined): boolean =>
+  Boolean(w && isNonNegSafeInt(w.human_turns) && isNonNegSafeInt(w.compensatory_turns) && w.compensatory_turns <= w.human_turns &&
+    (w.window_days === undefined || (isNonNegSafeInt(w.window_days) && w.window_days >= 7)));
+const isValidWindowSample = (w: RsiWeeklyWindowSample | undefined): boolean =>
+  Boolean(w && isValidWindowBase(w) &&
+    [w.adopted_count, w.dismissed_count, w.deferred_count, w.open_count, w.subtractive_adopted_count, w.seven_day_recurrence_count].every(isNonNegSafeInt) &&
+    w.subtractive_adopted_count <= w.adopted_count);
 
 function ratioOrNull(num: number, den: number): number | null {
   return den > 0 ? num / den : null;
@@ -724,52 +698,55 @@ function ratioOrNull(num: number, den: number): number | null {
 
 export function evaluateRsiSevenDayReflect(params: {
   goal_id: string;
-  baseline: Pick<RsiWeeklyWindowSample, 'window_id' | 'human_turns' | 'compensatory_turns'>;
+  baseline: Pick<RsiWeeklyWindowSample, 'window_id' | 'window_days' | 'human_turns' | 'compensatory_turns'>;
   current: RsiWeeklyWindowSample;
   prior_week?: RsiWeeklyWindowSample;
 }): RsiSevenDayReflectReport {
   const { baseline, current, prior_week } = params;
-  const baseShare = ratioOrNull(baseline.compensatory_turns, baseline.human_turns);
-  const curShare = ratioOrNull(current.compensatory_turns, current.human_turns);
-  const decided = current.adopted_count + current.dismissed_count;
-  const eligible = decided + current.deferred_count + current.open_count;
-  const adoptionRate = ratioOrNull(current.adopted_count, decided);
-  const decisionCoverage = ratioOrNull(decided, eligible);
-  const subtractiveRatio = ratioOrNull(current.subtractive_adopted_count, current.adopted_count);
-
-  // Per RFC #12630 / #12679: zero-denominator weeks yield null (N/A) and never qualify or count toward streaks.
-  const qualifiedWindow = baseShare !== null && curShare !== null && adoptionRate !== null && decisionCoverage !== null;
+  const baseValid = isValidWindowBase(baseline);
+  const curValid = isValidWindowSample(current);
+  const priorValid = prior_week === undefined || isValidWindowSample(prior_week);
+  const insufficient = !baseValid || !curValid || !priorValid;
+  const baseShare = baseValid ? ratioOrNull(baseline.compensatory_turns, baseline.human_turns) : null;
+  const curShare = curValid ? ratioOrNull(current.compensatory_turns, current.human_turns) : null;
+  const decided = curValid ? current.adopted_count + current.dismissed_count : 0;
+  const eligible = curValid ? decided + current.deferred_count + current.open_count : 0;
+  const adoptionRate = curValid ? ratioOrNull(current.adopted_count, decided) : null;
+  const decisionCoverage = curValid ? ratioOrNull(decided, eligible) : null;
+  const subtractiveRatio = curValid ? ratioOrNull(current.subtractive_adopted_count, current.adopted_count) : null;
+  const qualifiedWindow = !insufficient && baseShare !== null && curShare !== null && adoptionRate !== null && decisionCoverage !== null;
   const haltReasons: string[] = [];
 
   if (qualifiedWindow && prior_week) {
     const priorDecided = prior_week.adopted_count + prior_week.dismissed_count;
+    const priorEligible = priorDecided + prior_week.deferred_count + prior_week.open_count;
     const priorAdoption = ratioOrNull(prior_week.adopted_count, priorDecided);
+    const priorCoverage = ratioOrNull(priorDecided, priorEligible);
     const priorShare = ratioOrNull(prior_week.compensatory_turns, prior_week.human_turns);
-    if (priorAdoption !== null && priorAdoption < 0.3 && adoptionRate < 0.3) {
-      haltReasons.push('two_consecutive_weeks_adoption_below_30pct');
-    }
-    if (priorShare !== null && priorShare >= baseShare && curShare >= baseShare) {
-      haltReasons.push('two_consecutive_weeks_no_compensatory_share_reduction');
+    if (priorShare !== null && priorAdoption !== null && priorCoverage !== null) {
+      if (priorAdoption < 0.3 && adoptionRate < 0.3) haltReasons.push('two_consecutive_weeks_adoption_below_30pct');
+      if (priorShare >= baseShare && curShare >= baseShare) haltReasons.push('two_consecutive_weeks_no_compensatory_share_reduction');
     }
   }
 
   return {
     schema_version: RSI_REFLECT_REPORT_SCHEMA,
     goal_id: params.goal_id,
+    status: insufficient ? 'insufficient_data' : 'evaluated',
     baseline_compensatory_share: baseShare,
     current_compensatory_share: curShare,
     compensatory_share_delta: baseShare !== null && curShare !== null ? curShare - baseShare : null,
-    seven_day_friction_recurrence: current.seven_day_recurrence_count,
+    seven_day_friction_recurrence: curValid ? current.seven_day_recurrence_count : 0,
     adoption_rate: adoptionRate,
     decision_coverage: decisionCoverage,
     subtractive_ratio: subtractiveRatio,
     counts: {
       eligible,
       decided,
-      adopted: current.adopted_count,
-      dismissed: current.dismissed_count,
-      deferred: current.deferred_count,
-      open: current.open_count,
+      adopted: curValid ? current.adopted_count : 0,
+      dismissed: curValid ? current.dismissed_count : 0,
+      deferred: curValid ? current.deferred_count : 0,
+      open: curValid ? current.open_count : 0,
     },
     qualified_window: qualifiedWindow,
     halt_automatic_surfacing: haltReasons.length > 0,

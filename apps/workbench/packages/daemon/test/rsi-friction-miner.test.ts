@@ -7,6 +7,7 @@ import test from 'node:test';
 import { AgentRegistry } from '../src/agents.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
+import { LinkTokens } from '../src/link-tokens.js';
 import {
   createStructuredRsiClassifier,
   defaultRsiTurnClassifier,
@@ -16,14 +17,18 @@ import {
   type RsiMinerBinding,
   type RsiTurnClassifier,
 } from '../src/rsi-friction-miner.js';
+import { StewardLedgerService } from '../src/steward-ledger.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
+import { dispatchAdmission } from '../src/worker-session-bindings.js';
 import {
   DisabledSessionRetrievalProvider,
   WORKER_SESSION_CONTEXT_SCHEMA,
   WORKER_SESSION_PROVIDER_ID,
   WORKER_SESSION_RECEIPT_SCHEMA,
+  WORKER_SESSION_RETRIEVAL_SETTING_KEY,
   WorkerSessionRetrieval,
+  type SessionSourceClass,
   type WorkerSessionRetrievalResponse,
 } from '../src/worker-session-retrieval.js';
 
@@ -39,95 +44,47 @@ const validBinding: RsiMinerBinding = {
 
 function makeScopedRetriever(opts?: {
   receiptGoalId?: string;
+  locateUnitScopeId?: string;
+  timelineUnitScopeId?: string;
   providerId?: string;
   includeBindingRef?: boolean;
+  onCall?: (params: Record<string, unknown>) => void;
   timelineSummaries?: Array<{
     turn_id: string;
     summary: string;
     has_error?: boolean;
     event_kind?: 'assistant_summary' | 'tool_call' | 'tool_error' | 'state_handoff' | 'status_note';
     status?: string;
+    source_class?: SessionSourceClass;
+    touched_files?: string[];
   }>;
 }): (params: Record<string, unknown>) => WorkerSessionRetrievalResponse {
   const goalId = opts?.receiptGoalId ?? 'goal-alpha';
   const providerId = opts?.providerId ?? WORKER_SESSION_PROVIDER_ID;
   const includeBindingRef = opts?.includeBindingRef ?? true;
   const rows = opts?.timelineSummaries ?? [];
-
   return (params) => {
+    opts?.onCall?.(params);
     const op = params.operation === 'timeline' ? 'timeline' : 'locate';
+    const unitScope = op === 'locate'
+      ? (opts?.locateUnitScopeId ?? `goal:${goalId}:thread_goal_main`)
+      : (opts?.timelineUnitScopeId ?? `goal:${goalId}:thread_goal_main`);
     return {
       context: {
-        schema_version: WORKER_SESSION_CONTEXT_SCHEMA,
-        advisory_only: true,
-        grants_new_action_authority: false,
-        replaces_independent_validator: false,
-        operation: op,
-        source_class: 'local_indexed_history',
-        coverage_state: includeBindingRef ? 'complete' : 'partial',
-        scope: {
-          unit_scope_id: `goal:${goalId}:thread_goal_main`,
-          goal_id: goalId,
-          caller_agent_id: 'thread_goal_main',
-          todo_id: 'todo_slice_3',
-        },
+        schema_version: WORKER_SESSION_CONTEXT_SCHEMA, advisory_only: true, grants_new_action_authority: false, replaces_independent_validator: false,
+        operation: op, source_class: 'local_indexed_history', coverage_state: includeBindingRef ? 'complete' : 'partial',
+        scope: { unit_scope_id: unitScope, goal_id: goalId, caller_agent_id: 'thread_goal_main', todo_id: 'todo_slice_3' },
         ...(op === 'locate'
-          ? {
-              bindings: [
-                {
-                  session_ref: 'sess_1122334455667788',
-                  ...(includeBindingRef ? { binding_ref: 'bind_verified_1' } : {}),
-                  target_agent_id: 'worker_1',
-                  target_name: 'Worker 1',
-                  role: 'worker',
-                  source_class: 'local_indexed_history',
-                  host_observed_state: 'idle',
-                  coverage_state: includeBindingRef ? 'complete' : 'partial',
-                  touched_files: [],
-                },
-              ],
-            }
-          : {
-              timeline: rows.map((r, idx) => ({
-                session_ref: 'sess_1122334455667788',
-                binding_ref: 'bind_verified_1',
-                turn_index: idx + 1,
-                turn_id: r.turn_id,
-                event_ref: `ev_${idx + 1}`,
-                event_kind: r.event_kind ?? (r.has_error ? 'tool_error' : 'assistant_summary'),
-                status: r.status ?? 'completed',
-                source_class: 'local_indexed_history',
-                compact_summary: r.summary,
-                touched_files: [],
-                has_error: Boolean(r.has_error),
-              })),
-            }),
+          ? { bindings: [{ session_ref: 'sess_1122334455667788', ...(includeBindingRef ? { binding_ref: 'bind_verified_1' } : {}), target_agent_id: 'worker_1', target_name: 'Worker 1', role: 'worker', source_class: 'local_indexed_history', host_observed_state: 'idle', coverage_state: includeBindingRef ? 'complete' : 'partial', touched_files: [] }] }
+          : { timeline: rows.map((r, idx) => ({ session_ref: 'sess_1122334455667788', binding_ref: 'bind_verified_1', turn_index: idx + 1, turn_id: r.turn_id, event_ref: `ev_${idx + 1}`, event_kind: r.event_kind ?? (r.has_error ? 'tool_error' : 'assistant_summary'), status: r.status ?? 'completed', source_class: r.source_class ?? 'local_indexed_history', compact_summary: r.summary, touched_files: r.touched_files ?? [], has_error: Boolean(r.has_error) })) }),
       },
       receipt: {
-        schema_version: WORKER_SESSION_RECEIPT_SCHEMA,
-        ok: true,
-        status: 'completed',
-        reason_code: 'ok',
-        operation: op,
-        provider_id: providerId,
-        source_class: 'local_indexed_history',
-        coverage_state: includeBindingRef ? 'complete' : 'partial',
-        unit_scope_id: `goal:${goalId}:thread_goal_main`,
-        goal_id: goalId,
-        caller_agent_id: 'thread_goal_main',
-        target_refs: { todo_id: 'todo_slice_3', session_ref: 'sess_1122334455667788' },
-        result_count: 1,
-        truncated: false,
-        redaction_categories: [],
-        provider_call_count: 1,
-        latency_ms: 1,
-        boundary: {
-          advisory_only: true,
-          grants_new_action_authority: false,
-          replaces_independent_validator: false,
-          persists_raw_transcripts_to_core_state: false,
-          other_agent_event_stream_expanded: false,
-        },
+        schema_version: WORKER_SESSION_RECEIPT_SCHEMA, ok: true, status: 'completed', reason_code: 'ok', operation: op,
+        provider_id: providerId, source_class: 'local_indexed_history', coverage_state: includeBindingRef ? 'complete' : 'partial',
+        unit_scope_id: unitScope, goal_id: goalId, caller_agent_id: 'thread_goal_main',
+        target_refs: { todo_id: 'todo_slice_3', session_ref: 'sess_1122334455667788' }, result_count: 1, truncated: false,
+        redaction_categories: [], provider_call_count: 1, latency_ms: 1,
+        boundary: { advisory_only: true, grants_new_action_authority: false, replaces_independent_validator: false, persists_raw_transcripts_to_core_state: false, other_agent_event_stream_expanded: false },
       },
     };
   };
@@ -222,15 +179,37 @@ test('denied reads across opt-in, missing binding, cross-Goal, unallowlisted sou
 
   // 6. Unverified thread lacking binding_ref
   const unverifiedRes = runManualScopedRsiMiner({
-    optIn: true,
-    binding: validBinding,
-    observedWindow: '2026-W52',
-    retrieve: makeScopedRetriever({ includeBindingRef: false }),
-    classifier: spyClassifier,
+    optIn: true, binding: validBinding, observedWindow: '2026-W52',
+    retrieve: makeScopedRetriever({ includeBindingRef: false }), classifier: spyClassifier,
   });
   assert.equal(unverifiedRes.reason_code, 'unverified_binding_denied');
 
-  // Zero content delivered across ALL denied paths!
+  // 7. Exact unit_scope_id boundary on locate & timeline receipts + mixed item source_class filtering
+  for (const opts of [
+    { locateUnitScopeId: 'goal:goal-alpha:thread_other' },
+    { locateUnitScopeId: 'goal:goal-alpha:thread_goal_main-2' },
+    { timelineUnitScopeId: 'goal:goal-alpha:thread_other' },
+  ]) {
+    const scopeFail = runManualScopedRsiMiner({
+      optIn: true, binding: validBinding, observedWindow: '2026-W52',
+      retrieve: makeScopedRetriever({ ...opts, timelineSummaries: [{ turn_id: 't1', summary: 'leak' }] }),
+      classifier: spyClassifier,
+    });
+    assert.equal(scopeFail.reason_code, 'scope_violation');
+  }
+  const seenOps: Array<unknown> = [];
+  const mixedRes = runManualScopedRsiMiner({
+    optIn: true, binding: validBinding, observedWindow: '2026-W52',
+    retrieve: makeScopedRetriever({
+      onCall: (p) => seenOps.push(p.parentThreadId),
+      timelineSummaries: [{ turn_id: 't-unauth', source_class: 'live_host_observation', summary: 'disallowed item' }],
+    }),
+    classifier: spyClassifier,
+  });
+  assert.equal(mixedRes.ok, true);
+  assert.deepEqual(seenOps, ['thread_goal_main', 'thread_goal_main']);
+
+  // Zero content delivered across ALL denied and disallowed-source paths!
   assert.equal(classifierCalls, 0);
   assert.equal(deliveredChars, 0);
 });
@@ -251,22 +230,12 @@ test('strips private reasoning and local paths/tokens before classification, sep
         {
           turn_id: 't2',
           summary:
-            'Which runtime revision is running after merge? Check ' +
-            ['', 'Users', 'alice', 'code', 'server.py'].join('/') +
-            ' with ' +
-            'gh' +
-            'p_' +
-            '1234567890abcdef1234',
+            'Which runtime revision is running? 路径:/Users/alice/a.py 在/home/bob/b.py C:/Users/alice/c.py file=\'/Users/alice/secret.txt\' api_key=\'' +
+            'sk' + '-' + '1234567890abcdef\' token="abc" ' +
+            'gh' + 'p_' + '1234567890abcdef1234 internal_reasoning: leakA reasoning.delta leakB\n<thinking>outer<thinking>inner</thinking>still</thinking><thinking/>ok',
         },
-        {
-          turn_id: 't3',
-          summary: '重启了吗？现在跑的是哪一版运行版本？',
-        },
-        {
-          turn_id: 't4',
-          summary: 'Message stuck sending timeout in ' + ['', 'data00', 'home', 'bob', 'chat.ts'].join('/'),
-          has_error: true,
-        },
+        { turn_id: 't3', summary: '重启了吗？现在跑的是哪一版运行版本？', touched_files: ['src/safe.ts', '../escape.ts', '/Users/alice/x', 'C:/win/y'] },
+        { turn_id: 't4', summary: 'Message stuck sending timeout in ' + ['', 'data00', 'home', 'bob', 'chat.ts'].join('/'), has_error: true },
       ],
     }),
     classifier: (item) => {
@@ -284,19 +253,40 @@ test('strips private reasoning and local paths/tokens before classification, sep
   for (const text of seenSummaries) {
     assert.equal(text.includes('private reasoning'), false);
     assert.equal(text.includes(['', 'Users', ''].join('/')), false);
-    assert.equal(text.includes(['', 'data00', ''].join('/')), false);
+    assert.equal(text.includes(['', 'home', 'bob'].join('/')), false);
+    assert.equal(text.includes('api_key='), false);
+    assert.equal(text.includes('token='), false);
+    assert.equal(text.includes('leakA'), false);
+    assert.equal(text.includes('still'), false);
     assert.equal(text.includes('gh' + 'p_'), false);
   }
+  assert.equal(seenSummaries[1]!.includes('ok'), true);
   assert.equal(res.observations.length, 2);
   assert.equal(res.observations[0]!.category, 'runtime_version_check');
   assert.equal(res.observations[0]!.frequency_count, 2);
-  assert.deepEqual(res.observations[0]!.sample_denominator, {
-    human_or_turn_samples: 4,
-    compensatory_turns: 3,
-    decision_turns: 1,
-  });
+  assert.deepEqual(res.observations[0]!.sample_denominator, { human_or_turn_samples: 4, compensatory_turns: 3, decision_turns: 1 });
   assert.equal(res.proposal_candidates.length, 2);
+  assert.deepEqual(res.proposal_candidates[0]!.draft.affected_artifacts, ['src/safe.ts']);
+  assert.deepEqual(res.proposal_candidates[1]!.draft.affected_artifacts, []);
+  assert.equal(JSON.stringify(res.proposal_candidates).includes('diagnostics.ts'), false);
+  assert.equal(JSON.stringify(res.proposal_candidates).includes('loopx/chat/server.py'), false);
   assert.equal(res.cost_receipt.measured.within_budget, true);
+
+  // Latency budget exceeded during timeline aborts BEFORE classify() (0 invocations)
+  let nowMs = 0;
+  let slowCalls = 0;
+  const slowRes = runManualScopedRsiMiner({
+    optIn: true, binding: validBinding, observedWindow: '2026-W52', budget: { max_latency_ms: 100 }, clockMs: () => nowMs,
+    retrieve: makeScopedRetriever({
+      onCall: (p) => { if (p.operation === 'timeline') nowMs = 500; },
+      timelineSummaries: [{ turn_id: 't-slow', summary: 'slow timeline payload' }],
+    }),
+    classifier: () => { slowCalls += 1; return { kind: 'routine_progress' }; },
+  });
+  assert.equal(slowRes.ok, false);
+  assert.equal(slowRes.status, 'budget_exceeded');
+  assert.deepEqual(slowRes.proposal_candidates, []);
+  assert.equal(slowCalls, 0);
 
   // Declared char budget exceeded aborts before classification
   let overBudgetCalls = 0;
@@ -362,6 +352,14 @@ test('strips private reasoning and local paths/tokens before classification, sep
     { kind: 'owner_decision' },
   );
 
+  assert.deepEqual(
+    defaultRsiTurnClassifier({ turn_id: 't-run-ho', event_kind: 'state_handoff', status: 'running', sanitized_summary: 'working', has_error: false }),
+    { kind: 'routine_progress' },
+  );
+  assert.deepEqual(
+    defaultRsiTurnClassifier({ turn_id: 't-err', event_kind: 'tool_error', status: 'error', sanitized_summary: 'exit 1', has_error: true }),
+    { kind: 'compensatory_friction', category: 'ui_or_transport_error' },
+  );
   // Structured JSON verdicts from an LLM/evaluation pass plug in without prose regexes.
   const verdicts = parseStructuredRsiVerdicts(
     JSON.stringify({
@@ -444,66 +442,102 @@ test('evaluateRsiSevenDayReflect reports adoption + coverage side-by-side, treat
     current: { ...priorBad, window_id: 'W52' },
   });
   assert.equal(halted.halt_automatic_surfacing, true);
-  assert.deepEqual(halted.halt_reasons, [
-    'two_consecutive_weeks_adoption_below_30pct',
-    'two_consecutive_weeks_no_compensatory_share_reduction',
-  ]);
+  assert.deepEqual(halted.halt_reasons, ['two_consecutive_weeks_adoption_below_30pct', 'two_consecutive_weeks_no_compensatory_share_reduction']);
+  const shortPrior = evaluateRsiSevenDayReflect({
+    goal_id: 'goal-alpha',
+    baseline: { window_id: 'W50', human_turns: 50, compensatory_turns: 20 },
+    prior_week: { ...priorBad, window_days: 5 },
+    current: { ...priorBad, window_id: 'W52' },
+  });
+  assert.equal(shortPrior.status, 'insufficient_data');
+  assert.equal(shortPrior.qualified_window, false);
+  assert.equal(shortPrior.halt_automatic_surfacing, false);
+  const zeroPrior = evaluateRsiSevenDayReflect({
+    goal_id: 'goal-alpha',
+    baseline: { window_id: 'W50', human_turns: 50, compensatory_turns: 20 },
+    prior_week: { ...priorBad, human_turns: 0, compensatory_turns: 0 },
+    current: { ...priorBad, window_id: 'W52' },
+  });
+  assert.equal(zeroPrior.halt_automatic_surfacing, false);
 });
 
-test('HTTP POST /api/loopx/rsi-mine and /api/loopx/rsi-reflect enforce owner auth and default-off Hub opt-in', async (t) => {
+test('HTTP POST /api/loopx/rsi-mine and /api/loopx/rsi-reflect enforce owner auth, strict validation, and real StewardLedgerService isolation', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'rsi-http-'));
   const store = new Store(dir);
   const registry = new AgentRegistry([], null);
   const manager = new ThreadManager(store, registry.adapters, [dir], new AttachmentStore(dir), () => registry.list());
+  const linkTokens = new LinkTokens(dir);
+  const readLink = await linkTokens.issue(1, 'read');
+  const ledger = new StewardLedgerService({ store, manager, adapters: registry.adapters, dataDir: dir });
   const token = 'permanent-owner-token-12345';
-  const fakeLedger = {
-    retrieveSession: (_caller: unknown, params: Record<string, unknown>) =>
-      makeScopedRetriever({
-        timelineSummaries: [{ turn_id: 't1', event_kind: 'status_note', summary: 'Status check snapshot recorded.' }],
-      })(params),
-  } as any;
-  const server = createHttpServer({ manager, registry, stewardLedger: fakeLedger, token, webDir: null, version: '0.1.0-test' });
+  const server = createHttpServer({ manager, registry, linkTokens, stewardLedger: ledger, token, webDir: null, version: '0.1.0-test' });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  t.after(async () => {
-    server.close();
-    await manager.shutdown();
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  t.after(async () => { server.close(); await manager.shutdown(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-
-  // Unauthenticated -> 401
-  const rUnauth = await fetch(`${base}/api/loopx/rsi-mine`, { method: 'POST', body: '{}' });
-  assert.equal(rUnauth.status, 401);
-
-  // Authenticated but Hub rsiFrictionMiner setting is default-off -> 403 opt_in_required
-  const rDefaultOff = await fetch(`${base}/api/loopx/rsi-mine`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      opt_in: true,
-      goal_id: 'goal-alpha',
-      unit_scope_id: 'goal:goal-alpha:thread_goal_main',
-      work_unit_id: 'todo_slice_3',
-    }),
+  const post = (p: string, body: unknown, tok = token) => fetch(`${base}${p}`, {
+    method: 'POST', headers: { ...(tok ? { Authorization: `Bearer ${tok}` } : {}), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
-  assert.equal(rDefaultOff.status, 403);
-  assert.equal((await rDefaultOff.json()).reason_code, 'opt_in_required');
 
-  // Enable Hub setting -> 200 completed with redacted candidate
+  // Seed real threads + tasks + verified dispatch admissions under two sibling parents in the same Goal
+  const now = new Date().toISOString();
+  store.db.prepare('INSERT INTO todos (id, text, done, parent_id, position, created_at, done_at) VALUES (?, ?, 0, NULL, 0, ?, NULL)').run('todo-shared', 'shared todo', now);
+  const seed = (taskId: string, parent: string, tid: string, output: string, file: string) => {
+    store.createThread({ id: parent, agent: 'pi', cwd: dir, title: parent, permissionMode: 'auto_edit', model: null, effort: null });
+    store.createThread({ id: tid, agent: 'pi', cwd: dir, title: tid, permissionMode: 'auto_edit', model: null, effort: null });
+    store.db.prepare(`INSERT INTO steward_tasks (
+      id, plan_id, title, objective, done_when_json, readonly, owner_step, agent, model, effort, permission_mode,
+      source_cwd, resolved_cwd, lock_dir, workspace_policy, workspace_resolved_json, thread_id, status,
+      last_turn_id, has_expected_last_turn_id, expected_last_turn_id, return_route_json, parent_goal_id, parent_thread_id,
+      client_request_id, result_summary, queue_seq, error_message, created_at, updated_at, started_at, settled_at, promoted_goal_id, promoted_at, supervision_fenced
+    ) VALUES (?, NULL, ?, ?, '[]', 0, NULL, 'pi', NULL, NULL, 'auto_edit', ?, ?, ?, 'shared', '{}', ?, 'failed', NULL, 0, NULL, '{}', 'goal-a', ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, 0)`)
+      .run(taskId, taskId, taskId, dir, dir, dir, tid, parent, taskId, now, now, now);
+    store.linkTodoThread('todo-shared', tid);
+    store.appendEvent(tid, 'turn-1', 'turn.started', { text: 'run check', userOrigin: 'person' });
+    store.appendEvent(tid, 'turn-1', 'tool.end', { id: 'tl1', name: 'bash', file, exit_code: 1, status: 'failed', output });
+    store.appendEvent(tid, 'turn-1', 'turn.done', { stopReason: 'end_turn' });
+    dispatchAdmission(store, ledger.dispatch.getTask(taskId)!, tid, 'run check', null)('turn-1');
+  };
+  seed('task-main', 'goal-a-main', 'worker-main', 'ERROR: main check failed', 'src/owned.ts');
+  seed('task-sib', 'goal-a-other', 'worker-sib', 'ERROR: sibling secret leaked', 'src/sibling.ts');
+
+  assert.equal((await post('/api/loopx/rsi-mine', {}, '')).status, 401);
+  assert.equal((await post('/api/loopx/rsi-mine', {}, readLink.token)).status, 403);
+  assert.equal((await post('/api/loopx/rsi-reflect', {}, '')).status, 401);
+  assert.equal((await post('/api/loopx/rsi-reflect', {}, readLink.token)).status, 403);
+
+  const reqBase = { opt_in: true, goal_id: 'goal-a', unit_scope_id: 'goal:goal-a:goal-a-main', work_unit_id: 'todo-shared' };
+  const rOff = await post('/api/loopx/rsi-mine', reqBase);
+  assert.equal(rOff.status, 403);
+  assert.equal((await rOff.json()).reason_code, 'opt_in_required');
+
+  store.saveHubSetting(WORKER_SESSION_RETRIEVAL_SETTING_KEY, { enabled: true });
   store.saveHubSetting('rsiFrictionMiner', { enabled: true });
-  const rEnabled = await fetch(`${base}/api/loopx/rsi-mine`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      opt_in: true,
-      goal_id: 'goal-alpha',
-      unit_scope_id: 'goal:goal-alpha:thread_goal_main',
-      work_unit_id: 'todo_slice_3',
-    }),
-  });
-  assert.equal(rEnabled.status, 200);
-  const mined = await rEnabled.json();
+  for (const bad of [
+    { ...reqBase, work_unit_kind: 'bogus' },
+    { ...reqBase, allowlisted_providers: 'raw' },
+    { ...reqBase, allowlisted_providers: [] },
+    { ...reqBase, allowlisted_source_classes: ['invalid_source'] },
+    { ...reqBase, unit_scope_id: 'goal:goal-a:t1:extra' },
+    { ...reqBase, unit_scope_id: 'goal:goal-a:' },
+  ]) assert.equal((await post('/api/loopx/rsi-mine', bad)).status, 400);
+
+  const rDeniedSrc = await post('/api/loopx/rsi-mine', { ...reqBase, allowlisted_source_classes: ['external_historical_recall'] });
+  assert.equal(rDeniedSrc.status, 403);
+  assert.equal((await rDeniedSrc.json()).reason_code, 'unallowlisted_source');
+
+  const rMined = await post('/api/loopx/rsi-mine', { ...reqBase, allowlisted_source_classes: ['local_indexed_history'] });
+  assert.equal(rMined.status, 200);
+  const mined = await rMined.json();
   assert.equal(mined.ok, true);
-  assert.equal(mined.proposal_candidates.length, 1);
+  assert.equal(JSON.stringify(mined).includes('sibling'), false);
+  assert.equal(JSON.stringify(mined).includes('loopx/chat/server.py'), false);
+  assert.deepEqual(mined.proposal_candidates[0].draft.affected_artifacts, ['src/owned.ts']);
+
+  const reflectBase = { window_id: 'W50', human_turns: 10, compensatory_turns: 4 };
+  const sample = { window_id: 'W51', human_turns: 10, compensatory_turns: 2, adopted_count: 1, dismissed_count: 1, deferred_count: 0, open_count: 0, subtractive_adopted_count: 1, seven_day_recurrence_count: 0 };
+  assert.equal((await post('/api/loopx/rsi-reflect', { goal_id: 'goal-a', baseline: { ...reflectBase, compensatory_turns: 11 }, current: sample })).status, 400);
+  assert.equal((await post('/api/loopx/rsi-reflect', { goal_id: 'goal-a', baseline: reflectBase, current: { ...sample, subtractive_adopted_count: 2 } })).status, 400);
+  const rRef = await post('/api/loopx/rsi-reflect', { goal_id: 'goal-a', baseline: reflectBase, current: sample });
+  assert.equal(rRef.status, 200);
+  assert.equal((await rRef.json()).qualified_window, true);
 });

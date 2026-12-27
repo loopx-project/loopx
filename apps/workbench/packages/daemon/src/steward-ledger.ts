@@ -732,7 +732,7 @@ export class StewardLedgerService {
       caller.role === 'main_conversation'
         ? `goal:${caller.goalId}:${caller.threadId}`
         : goalId
-          ? `goal:${goalId}`
+          ? `goal:${goalId}${parentThreadId ? `:${parentThreadId}` : ''}`
           : 'steward:supervisor';
     const callerAgentId = caller.role === 'main_conversation' ? caller.threadId : 'steward-supervisor';
 
