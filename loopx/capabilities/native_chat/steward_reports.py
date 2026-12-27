@@ -426,8 +426,9 @@ class _StewardReportsBase:
         subscription = self.subscription(binding_id)
         if subscription is None:
             return None, None
-        actor = as_mapping(self.selected(binding_id)["actor"])
-        goal_id = str(actor["goal_id"])
+        # The subscription already resolved the actor. A second selection
+        # could pair that subscription with a different Goal's journal.
+        goal_id = str(subscription["goal_id"])
         journal = as_optional_dict(read_cadence_journal(runtime_root=self.goal_runtime_root(goal_id), goal_id=goal_id))
         return subscription, as_dict(journal["window"]) if journal else None
 
@@ -627,6 +628,10 @@ class StewardReports(_StewardReportsBase):
         if subscription is None or subscription["effective_revision"] != window["subscription_revision"] or current != window:
             return False
         selected = self.selected(binding_id)
+        actor = as_mapping(selected["actor"])
+        if (actor["goal_id"] != subscription["goal_id"]
+                or self.route_ref(as_mapping(selected["binding"]), actor) != subscription["route_ref"]):
+            return False
         session = as_dict(selected["session"])
         folder = attempt_directory(self.root, window)
         expected = as_mapping(json.loads((folder / "editorial-request.json").read_text(encoding="utf-8")))

@@ -173,6 +173,39 @@ def test_report_publication_recovery(steward, tmp_path, monkeypatch, provider, r
             assert health["publication_verified"] and health["report_message_id"] == persisted["message"]
 
 
+def test_window_lookup_uses_the_goal_of_each_resolved_subscription(steward, monkeypatch):
+    from datetime import timezone
+    from loopx.capabilities.native_chat import steward_reports
+    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window
+
+    _, runtime, _, _, binding, _, _ = steward
+    reports = StewardReports(runtime)
+    owner = binding["binding_id"]
+    schedule = {"schema_version": "periodic_report_schedule_v0", "schedule_id": "daily-report",
+        "timezone": "UTC", "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "start_date": "2001-01-01"}
+    actor = {"goal_id": "first", "source_ref": "a" * 24}
+    config = {"enabled": True, "profile_preset": "portfolio-progress", "schedule": schedule,
+        "route_ref": reports.route_ref(binding, actor), "timezone": "UTC"}
+
+    # Simulate a different selection becoming visible during the registry read.
+    def load_and_rebind(_path, goal_id):
+        actor["goal_id"] = "second"
+        return {"id": goal_id, "control_plane": {"periodic_report": config}}
+
+    monkeypatch.setattr(reports, "selected", lambda _: {"binding": binding, "actor": dict(actor)})
+    monkeypatch.setattr(steward_reports, "load_goal_from_registry", load_and_rebind)
+    for goal_id in ("first", "second"):
+        actor["goal_id"] = goal_id
+        admit_cadence_window(runtime_root=reports.root, goal_id=goal_id, agent_id="reporter",
+            subscription=reports.subscription(owner), now=datetime.now(timezone.utc))
+
+    actor["goal_id"] = "first"
+    for expected in ("first", "second"):
+        subscription, window = reports.current_window(owner)
+        assert subscription["goal_id"] == window["goal_id"] == expected
+        assert subscription["effective_revision"] == window["subscription_revision"]
+
+
 def test_local_report_rejects_source_substitution_before_original_model(steward, tmp_path, monkeypatch):
     from datetime import timezone
 
@@ -954,6 +987,19 @@ def test_original_due_report_freezes_once_and_returns_full_body_after_native_set
     native_calls = [json.loads(line) for line in capture.read_bytes()[len(calls):].splitlines()]
     assert sum(call.get("method") == "turn/start" for call in native_calls) == 1
     assert not any(call.get("method") == "thread/start" for call in native_calls)
+    # A fresh selection before sending must still match both the Goal and the
+    # original source, even when the frozen window and read scope still match.
+    owner = binding["binding_id"]
+    pair = reports.current_window(owner)
+    selected = reports.selected(owner)
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "current_window", lambda _: pair)
+        for change in ({"source_ref": "b" * 24}, {"goal_id": "other"}):
+            replaced = {**selected, "actor": {**selected["actor"], **change}}
+            patch.setattr(reports, "selected", lambda _, row=replaced: row)
+            assert not reports.delivery_current(owner, window)
+    assert reports.delivery_current(owner, window)
+    assert bot.writes == writes
     assert transport.steward_reports.reconcile() == 1
     cursor = read_periodic_report_publication_cursor(runtime_root=reports.root, goal_id=actor["goal_id"], agent_id=actor["agent_id"])
     assert cursor["generation_id"] == generation["generation_id"] and cursor["covered_until"] == window["due_at"]
