@@ -82,6 +82,9 @@ def test_cumulative_refinement_guides_artifact_and_independent_check(acceptance_
     assert code == 0, first
     assert "enabled" not in first["goal_acceptance_contract"]
     assert cli(*first_args)[1]["status"] == "replayed"
+    (code, repeated), _ = record(project, cli, refinement([opening], "message:first"), "fresh-operation")
+    assert code == 0 and repeated["status"] == "no_change" and not repeated["changed"], repeated
+    assert repeated["provider_revision"] == first["provider_revision"]
     (code, second), _ = record(project, cli, refinement([order], "message:second"), "second")
     assert code == 0, second
     # Each CLI is a new caller process; this is recovered native state.
