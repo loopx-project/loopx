@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseInputTextReply } from '@loopx/lark';
+import { matchApprovalTextReply, parseInputTextReply } from '@loopx/lark';
 import {
   FEISHU_CARD_MAX_BYTES,
   FEISHU_CARD_MAX_COMPONENTS,
@@ -1520,6 +1520,35 @@ test('single-choice row-split ordinals match text replies and duplicate labels s
     assert.deepEqual(parsed.answers.q1, [expected], `reply ${reply}`);
   }
 
+  // Numeric internal values must never shadow the visible ordinal reply.
+  const numericValueQuestion = {
+    id: 'qv',
+    question: '选择',
+    freeText: true,
+    options: [
+      { value: 'alpha', label: 'Alpha' },
+      { value: '1', label: 'Beta' },
+    ],
+  };
+  for (const [reply, expected] of [['1', 'alpha'], ['2', '1'], ['1 Alpha', 'alpha'], ['2 Beta', '1']] as const) {
+    const parsed = parseInputTextReply(reply, [numericValueQuestion], true);
+    assert.ok(parsed && !('cancelled' in parsed) && !('error' in parsed), `numeric reply ${reply} must parse`);
+    assert.deepEqual(parsed.answers.qv, [expected], `numeric reply ${reply}`);
+  }
+
+  const multiQuestion = {
+    id: 'qm',
+    question: '多选',
+    multiple: true,
+    options: [
+      { value: 'a', label: 'Alpha' },
+      { value: 'b', label: 'Beta' },
+    ],
+  };
+  const multiParsed = parseInputTextReply('1. Beta', [multiQuestion], true);
+  assert.ok(multiParsed && !('cancelled' in multiParsed) && !('error' in multiParsed));
+  assert.deepEqual(multiParsed.answers.qm, ['b'], 'copied ordinal-label text resolves one option instead of two');
+
   const duplicate = buildInputCard({
     inputId: 'inp-dup-labels',
     threadId: 't-1',
@@ -1536,6 +1565,41 @@ test('single-choice row-split ordinals match text replies and duplicate labels s
   });
   assert.ok(duplicate.cardJson.includes('"content":"1. 是"'), 'duplicate labels get ordinals');
   assert.ok(duplicate.cardJson.includes('"content":"2. 是"'));
+
+  const masked = buildInputCard({
+    inputId: 'inp-masked-dup',
+    threadId: 't-1',
+    threadTitle: '邮箱标签',
+    title: '邮箱标签',
+    questions: [{
+      id: 'qem',
+      question: '选择联系人',
+      options: [
+        { value: 'alice', label: 'alice@example.com' },
+        { value: 'bob', label: 'bob@example.com' },
+      ],
+    }],
+  });
+  assert.ok(masked.cardJson.includes('"content":"1. [email]"'), 'labels identical after masking still get ordinals');
+  assert.ok(masked.cardJson.includes('"content":"2. [email]"'));
+
+  const approvalOptions = [
+    { optionId: 'opt-1', name: '是', kind: 'allow_once' },
+    { optionId: 'opt-2', name: '是', kind: 'reject_once' },
+  ];
+  const approvalCard = buildApprovalCard({
+    approvalId: 'appr-dup-label',
+    threadId: 't-1',
+    threadTitle: '重复审批',
+    title: '确认操作',
+    options: approvalOptions,
+  });
+  assert.ok(approvalCard.cardJson.includes('"content":"1. 是"'));
+  assert.ok(approvalCard.cardJson.includes('"content":"2. 是"'));
+  const first = matchApprovalTextReply('1. 是', approvalOptions, true);
+  const second = matchApprovalTextReply('2. 是', approvalOptions, true);
+  assert.deepEqual(first?.decision, { optionId: 'opt-1' });
+  assert.deepEqual(second?.decision, { optionId: 'opt-2' });
 });
 
 test('renderMarkdownElements keeps tables inside list items as Markdown', () => {

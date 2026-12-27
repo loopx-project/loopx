@@ -947,6 +947,18 @@ export function matchApprovalTextReply(
       return { decision: { optionId: opt.optionId }, label: approvalOptionLabel(opt), outcome: (opt.kind || "").toLowerCase().startsWith("reject") ? "denied" : "approved" };
     }
   }
+  const ordinalLabel = /^选?\s*(\d+)\s*[.、:：)）．-]?\s+(.+)$/.exec(normalized);
+  if (ordinalLabel) {
+    const idx = Number(ordinalLabel[1]) - 1;
+    const rest = ordinalLabel[2].trim();
+    if (idx >= 0 && idx < options.length) {
+      const opt = options[idx]!;
+      const visible = approvalOptionLabel(opt).trim().toLowerCase();
+      if (visible === rest || (opt.name || "").trim().toLowerCase() === rest || opt.optionId.toLowerCase() === rest) {
+        return { decision: { optionId: opt.optionId }, label: approvalOptionLabel(opt), outcome: (opt.kind || "").toLowerCase().startsWith("reject") ? "denied" : "approved" };
+      }
+    }
+  }
   if (explicitQuoted) {
     const exact = options.find(
       (opt) => approvalOptionLabel(opt).toLowerCase() === normalized || (opt.name || "").trim().toLowerCase() === normalized || opt.optionId.toLowerCase() === normalized,
@@ -977,31 +989,42 @@ export function matchSingleQuestionTextReply(
   const findOption = (token: string) => {
     const raw = token.trim();
     if (!raw) return null;
-    const rawLow = raw.toLowerCase();
-    const exact = q.options.find((opt) => opt.label.trim().toLowerCase() === rawLow || opt.value.trim().toLowerCase() === rawLow);
-    if (exact) return exact;
     const t = normalizeToken(raw);
     const numeric = t.replace(/[.、:：)）．]+$/, "").trim();
+    // Explicit ordinals win over internal values that happen to look numeric.
     if (/^\d+$/.test(numeric)) {
       const idx = Number(numeric) - 1;
       if (idx >= 0 && idx < q.options.length) return q.options[idx]!;
     }
+    const rawLow = raw.toLowerCase();
+    const labelExact = q.options.find((opt) =>
+      opt.label.trim().toLowerCase() === rawLow || opt.label.trim().toLowerCase() === t.toLowerCase()
+    );
+    if (labelExact) return labelExact;
     // Row-split cards show "1 label" / "选 1"; accept a leading ordinal when
     // the remaining text matches that option's label or value.
     const ordinal = /^(\d+)\s*[.、:：)）．-]?\s+(.+)$/.exec(t);
     if (ordinal) {
+      const rest = ordinal[2].trim().toLowerCase();
       const idx = Number(ordinal[1]) - 1;
       if (idx >= 0 && idx < q.options.length) {
         const opt = q.options[idx]!;
-        const rest = ordinal[2].trim().toLowerCase();
         if (rest === opt.label.trim().toLowerCase() || rest === opt.value.trim().toLowerCase()) return opt;
       }
+      // A copied "1. Label" whose ordinal and label disagree still names a
+      // unique visible label; resolve that option instead of splitting it.
+      const byLabel = q.options.find((opt) =>
+        opt.label.trim().toLowerCase() === rest || opt.value.trim().toLowerCase() === rest
+      );
+      if (byLabel) return byLabel;
     }
     const low = t.toLowerCase();
     return q.options.find((opt) => opt.label.trim().toLowerCase() === low || opt.value.trim().toLowerCase() === low) ?? null;
   };
   if (q.options.length > 0) {
     if (q.multiple) {
+      const whole = findOption(text);
+      if (whole) return { selected: [whole.value], summary: whole.label };
       const tokens = text.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean);
       const matched = tokens.map(findOption);
       if (tokens.length > 0 && matched.every(Boolean)) {

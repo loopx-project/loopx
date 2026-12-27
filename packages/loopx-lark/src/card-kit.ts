@@ -434,10 +434,10 @@ export function adaptiveActionButtons(options: readonly AdaptiveActionOption[]):
   // Duplicate visible labels (for example two choices both named "是") cannot be
   // told apart in button rows; prefix ordinals so every choice stays clickable
   // and matches the numbered text-reply fallback. Row-split already shows ordinals.
-  const normalizedLabels = options.map((opt) => oneLine(opt.label).toLowerCase());
-  const hasDuplicateLabels = new Set(normalizedLabels).size < normalizedLabels.length;
+  const displayedLabels = options.map((opt) => clipRunes(oneLine(maskFeishuEmails(opt.label)), 40));
+  const hasDuplicateLabels = new Set(displayedLabels.map((label) => label.toLowerCase())).size < displayedLabels.length;
   const displayLabel = (opt: AdaptiveActionOption, idx: number): string =>
-    hasDuplicateLabels ? `${idx + 1}. ${opt.label}` : opt.label;
+    hasDuplicateLabels ? `${idx + 1}. ${clipRunes(displayedLabels[idx]!, 35)}` : opt.label;
   if (mode === "horizontal") {
     const row = buttonRow(options.map((opt, idx) => callbackButton(displayLabel(opt, idx), opt.value, opt.type, "default")));
     return row ? [row] : [];
