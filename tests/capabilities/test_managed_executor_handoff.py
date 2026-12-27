@@ -1637,6 +1637,7 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
     due_ms = int(completed.timestamp() + 60) * 1000
     monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
     assert offer() is None
+    assert runtime._managed_continuation_checks[sid]["reason"] == "transient_prehost"
     assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
     monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
     assert offer() == offer() == slot + ".precommit-retry"
