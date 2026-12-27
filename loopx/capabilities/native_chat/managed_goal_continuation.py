@@ -824,21 +824,30 @@ def _unbound_advancement_choice(guard: Mapping[str, Any]) -> bool:
     )
 
 
-def _alternative_workspace_repair(
+def workspace_repair_decision(
     service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
-    routes: Sequence[str],
+    routes: Sequence[str], *, first: bool,
 ) -> Mapping[str, Any] | None:
-    """The recommended read and an eligible repository edit can need different checkouts."""
-    from ...control_plane.agents.workspace_guard import peer_candidate_requires_worktree
-
+    """Use the same repair selection before opening a thread and on continuation."""
+    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
+    if guard.get("should_run") is not True or eligibility.get("eligible_now") is False:
+        return None
+    if guard.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
+        return guard
+    # Only a real selection between peer tasks can replace the recommendation.
     peers = (guard.get("agent_identity") or {}).get("registered_agents")
     selected = guard.get("selected_todo") or {}
-    unbound_choice = _unbound_advancement_choice(guard)
-    if (session.get("managed_worktree") or not isinstance(peers, list) or len(peers) < 2
-            or (not unbound_choice and (
-                selected.get("task_class") != "advancement_task"
-                or selected.get("claimed_by") != actor["agent_id"]
+    if (not first or session.get("managed_worktree") or not isinstance(peers, list) or len(peers) < 2
+            or guard.get("effective_action") != EffectiveAction.NORMAL_RUN.value
+            or not action_portfolio_requires_explicit_selection(guard)
+            or not (_unbound_advancement_choice(guard) or (
+                selected.get("task_class") == "advancement_task" and selected.get("claimed_by") == actor["agent_id"]
             ))):
+        return None
+    from ...control_plane.agents.workspace_guard import peer_candidate_requires_worktree
+    from ...repository_identity import has_git_marker
+
+    if not has_git_marker(Path(actor["workspace_path"])):
         return None
     rows = native_agent_todos(service.controller, actor)
     snapshots: _BoundDecisionSnapshotCache = {}
@@ -858,21 +867,6 @@ def _alternative_workspace_repair(
                 and (preview.get("workspace_guard") or {}).get("current_workspace") == "canonical_checkout"
                 and eligibility.get("eligible_now") is not False):
             return preview
-    return None
-
-
-def workspace_repair_decision(
-    service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
-    routes: Sequence[str], *, first: bool,
-) -> Mapping[str, Any] | None:
-    """Use the same repair selection before opening a thread and on continuation."""
-    eligibility = (guard.get("automation_cadence_readback") or {}).get("eligibility") or {}
-    if guard.get("should_run") is not True or eligibility.get("eligible_now") is False:
-        return None
-    if guard.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value:
-        return guard
-    if first and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value:
-        return _alternative_workspace_repair(service, actor, session, guard, routes)
     return None
 
 
