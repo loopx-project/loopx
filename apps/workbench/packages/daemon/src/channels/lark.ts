@@ -70,7 +70,8 @@ export const summary = (v: unknown, max = 300) => [...String(v ?? '').replace(/\
 const object = (v: unknown): ObjectValue => v && typeof v === 'object' && !Array.isArray(v) ? v as ObjectValue : {};
 export const signalKey = (s: LarkSignal) => `${s.source.type === 'lark-flag' ? 'lark-message' : s.source.type}:${s.source.ref}`;
 export const timestamp = (v: unknown): string | undefined => {
-  const raw = object(v).timestamp ?? object(v).date ?? v;
+  // calendar +agenda emits datetime in its timed-event objects.
+  const raw = object(v).timestamp ?? object(v).date ?? object(v).datetime ?? v;
   if (!raw) return undefined;
   const number = Number(raw);
   const date = new Date(Number.isFinite(number) ? number * (number < 1e11 ? 1000 : 1) : String(raw));
@@ -158,7 +159,7 @@ export function executeLark(
 export const parseLarkOutput = parseLarkJsonOutput;
 
 export function calendarSignals(events: ObjectValue[], now: Date, settings?: LarkChannelSettings): LarkSignal[] {
-  const active = events.filter(e => e.status !== 'cancelled' && e.is_cancelled !== true && e.attendee_status !== 'declined');
+  const active = events.filter(e => e.status !== 'cancelled' && e.is_cancelled !== true && e.attendee_status !== 'declined' && e.self_rsvp_status !== 'decline');
   const range = (e: ObjectValue) => [Date.parse(timestamp(e.start_time ?? e.start) ?? ''), Date.parse(timestamp(e.end_time ?? e.end) ?? '')];
   return active.flatMap(row => {
     const [start, end] = range(row);

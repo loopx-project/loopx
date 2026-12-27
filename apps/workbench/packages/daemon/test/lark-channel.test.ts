@@ -9,6 +9,9 @@ import { Store, type TodoThread } from '../src/store.js';
 import { DatabaseSync } from 'node:sqlite';
 import { HttpError } from '../src/errors.js';
 import type { PersonalService } from '../src/personal.js';
+import { createHttpServer } from '../src/http.js';
+import type { ThreadManager } from '../src/threads.js';
+import type { AddressInfo } from 'node:net';
 
 const settings: LarkChannelSettings = { enabled: true, people: [{ id: 'ou_watch', name: '示例同事', role: 'pm' }], chats: [{ id: 'oc_watch', name: '示例项目群' }], intervalMin: 30, workHours: { start: 9, end: 21, timeZone: 'Asia/Shanghai' } };
 function setup(initial: object = {}, missing = false) {
@@ -131,6 +134,111 @@ test('scheduler waits at startup, observes working hours after sleep, single-fli
     h.time('2026-11-01T14:00:00Z'); await h.channel.tick(); assert.equal(h.calls().filter(a => a[1] === '+get-my-tasks').length, 1); assert.equal((await h.channel.status()).nextRunAt, '2026-11-02T01:00:00.000Z');
     assert.equal(nextLarkRun({ ...settings, enabled: false }, new Date()), null);
   } finally { await h.close(); }
+});
+
+test('calendar agenda datetime values retain the legacy timeline, signal times and overlap rules', () => {
+  const now = new Date('2026-11-01T02:00:00Z');
+  const events = [
+    { event_id: 'prepare', summary: 'Prepare review', start: '2026-11-01T11:00:00+08:00', end: '2026-11-01T12:00:00+08:00' },
+    { event_id: 'busy_a', summary: 'Sync A', start: '2026-11-01T05:00:00Z', end: '2026-11-01T06:00:00Z', self_rsvp_status: 'accept' },
+    { event_id: 'busy_b', summary: 'Sync B', start: '2026-11-01T00:30:00-05:00', end: '2026-11-01T01:30:00-05:00' },
+    { event_id: 'free', summary: 'Free', start: '2026-11-01T07:15:00Z', end: '2026-11-01T07:45:00Z', free_busy_status: 'free' },
+    { event_id: 'quiet', summary: 'Quiet', start: '2026-11-01T07:00:00Z', end: '2026-11-01T08:00:00Z' },
+    { event_id: 'past', summary: 'Prepare finished review', start: '2026-11-01T00:00:00Z', end: '2026-11-01T02:00:00Z' },
+    { event_id: 'cancelled', summary: 'Prepare cancelled review', start: '2026-11-01T09:00:00Z', end: '2026-11-01T10:00:00Z', status: 'cancelled' },
+    { event_id: 'declined_preparation', summary: 'Prepare interview', start: '2026-11-01T10:00:00Z', end: '2026-11-01T11:00:00Z', self_rsvp_status: 'decline' },
+    { event_id: 'declined_overlap', summary: 'Review', start: '2026-11-01T12:00:00Z', end: '2026-11-01T13:00:00Z', self_rsvp_status: 'decline' },
+    { event_id: 'accepted_quiet', summary: 'Sync C', start: '2026-11-01T12:30:00Z', end: '2026-11-01T13:30:00Z', self_rsvp_status: 'accept' },
+    { event_id: 'legacy_declined', summary: 'Prepare', start: '2026-11-01T14:00:00Z', end: '2026-11-01T15:00:00Z', attendee_status: 'declined' },
+  ];
+  const project = (encode: (time: string) => unknown) => calendarSignals(events.map(({ start, end, ...event }) => ({
+    ...event, start_time: encode(start), end_time: encode(end),
+  })), now);
+  const expected = project(time => time);
+  assert.deepEqual(expected.map(s => s.source.ref), ['prepare', 'busy_a', 'busy_b']);
+  assert.equal(expected[0].source.at, '2026-11-01T03:00:00.000Z');
+  assert.equal(expected[0].dueAt, '2026-11-01T03:00:00.000Z');
+  assert.equal(expected[0].urgentUntil, '2026-11-01T04:00:00.000Z');
+  assert.equal(expected[2].source.at, '2026-11-01T05:30:00.000Z');
+  assert.equal(expected[1].reason, '日程冲突，需要决定安排');
+  assert.equal(expected[0].reason, '会议需要提前准备');
+  assert.deepEqual(project(time => ({ timestamp: String(Date.parse(time) / 1000) })), expected);
+  assert.deepEqual(project(time => ({ timestamp: Date.parse(time) })), expected);
+  assert.deepEqual(project(time => ({ datetime: time })), expected);
+  assert.deepEqual(calendarSignals([
+    { event_id: 'invalid_start', summary: 'Prepare', start_time: { datetime: 'not a date' }, end_time: { datetime: '2026-11-01T04:00:00Z' } },
+    { event_id: 'invalid_end', summary: 'Prepare', start_time: { datetime: '2026-11-01T03:00:00Z' }, end_time: { datetime: '' } },
+  ], now), []);
+});
+
+test('calendar agenda preserves the legacy date-only shape and timestamp precedence', () => {
+  const now = new Date('2026-11-01T02:00:00Z');
+  const allDay = { event_id: 'day', summary: 'Prepare', start_time: { date: '2026-11-02' }, end_time: { date: '2026-11-03' } };
+  const expected = calendarSignals([allDay], now);
+  assert.equal(expected.length, 1);
+  assert.equal(expected[0].source.at, '2026-11-02T00:00:00.000Z');
+  assert.equal(expected[0].urgentUntil, '2026-11-03T00:00:00.000Z');
+  assert.deepEqual(calendarSignals([{ ...allDay, start_time: { ...allDay.start_time, datetime: '' }, end_time: { ...allDay.end_time, datetime: '' } }], now), expected);
+  assert.deepEqual(calendarSignals([{ ...allDay,
+    start_time: { timestamp: String(Date.parse('2026-11-02T00:00:00Z') / 1000), datetime: '2026-11-01T02:00:00Z' },
+    end_time: { timestamp: String(Date.parse('2026-11-03T00:00:00Z') / 1000), datetime: '2026-11-01T03:00:00Z' },
+  }], now), expected);
+});
+
+test('Lark HTTP calendar scan accepts CLI agenda datetime values and routes each signal once', async () => {
+  const agenda = [
+    { event_id: 'prepare', summary: 'Prepare review', start_time: { datetime: '2026-11-01T11:00:00+08:00' }, end_time: { datetime: '2026-11-01T12:00:00+08:00' } },
+    { event_id: 'busy_a', summary: 'Sync A', start_time: { datetime: '2026-11-01T05:00:00Z' }, end_time: { datetime: '2026-11-01T06:00:00Z' }, self_rsvp_status: 'accept' },
+    { event_id: 'busy_b', summary: 'Sync B', start_time: { datetime: '2026-11-01T00:30:00-05:00' }, end_time: { datetime: '2026-11-01T01:30:00-05:00' } },
+    { event_id: 'free', summary: 'Free', start_time: { datetime: '2026-11-01T05:15:00Z' }, end_time: { datetime: '2026-11-01T05:45:00Z' }, free_busy_status: 'free' },
+    { event_id: 'past', summary: 'Prepare finished review', start_time: { datetime: '2026-11-01T01:00:00Z' }, end_time: { datetime: '2026-11-01T02:00:00Z' } },
+    { event_id: 'declined_preparation', summary: 'Prepare interview', start_time: { datetime: '2026-11-01T10:00:00Z' }, end_time: { datetime: '2026-11-01T11:00:00Z' }, self_rsvp_status: 'decline' },
+    { event_id: 'declined_overlap', summary: 'Review', start_time: { datetime: '2026-11-01T12:00:00Z' }, end_time: { datetime: '2026-11-01T13:00:00Z' }, self_rsvp_status: 'decline' },
+    { event_id: 'accepted_quiet', summary: 'Sync C', start_time: { datetime: '2026-11-01T12:30:00Z' }, end_time: { datetime: '2026-11-01T13:30:00Z' }, self_rsvp_status: 'accept' },
+    { event_id: 'legacy_declined', summary: 'Prepare', start_time: { datetime: '2026-11-01T14:00:00Z' }, end_time: { datetime: '2026-11-01T15:00:00Z' }, attendee_status: 'declined' },
+    { event_id: 'cancelled', summary: 'Prepare', start_time: { datetime: '2026-11-01T15:00:00Z' }, end_time: { datetime: '2026-11-01T16:00:00Z' }, status: 'cancelled' },
+  ];
+  const h = setup({ tasks: [], agenda });
+  // The HTTP routes, channel, subprocess and receipt store are real. As in the
+  // other channel tests, the fixture receiver admits the batch without a model.
+  const manager = { lark: h.channel, personal: { ...h.personal, store: h.store } } as unknown as ThreadManager;
+  const server = createHttpServer({ manager, token: 'fixture', webDir: null, version: 'test' });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/personal`;
+    const request = async (path: string, method = 'GET', body?: unknown) => {
+      const response = await fetch(base + path, {
+        method, headers: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    await request('/channels/lark', 'PUT', { enabled: true });
+    const result = await request('/channels/lark/run', 'POST', {});
+    assert.equal(result.lastError, null);
+    assert.equal(result.lastSignals, 3);
+    const keys = ['lark-calendar:busy_a', 'lark-calendar:busy_b', 'lark-calendar:prepare'];
+    const archive = await request('/signals');
+    assert.deepEqual(archive.signals.map((signal: { key: string }) => signal.key).sort(), keys);
+    for (const key of keys) {
+      assert.equal(h.store.getSignal(key)?.disposition.outcome, 'router');
+      assert.equal(h.store.getSignal(key)?.disposition.threadId, 'router');
+    }
+    assert.equal(h.sent.length, 1);
+    assert.deepEqual(h.sent[0].split('\n').map(line => JSON.parse(line).source.ref).sort(), ['busy_a', 'busy_b', 'prepare']);
+    assert.equal(h.store.listEventsOfType('router', 'turn.started').length, 1);
+    assert.equal((await request('/channels/lark/run', 'POST', {})).lastSignals, 0);
+    assert.equal(h.store.listEventsOfType('router', 'turn.started').length, 1);
+    assert.equal(h.sent.length, 1);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await h.close();
+  }
 });
 
 test('calendar avoids past/free conflicts; malformed cursor stays visible', async () => {

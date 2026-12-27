@@ -69,7 +69,7 @@ if (key === 'task +get-my-tasks') {
   data = { messages: args.includes('--page-token') ? topic.page2 ?? [] : topic.messages ?? [],
     has_more: !args.includes('--page-token') && Boolean(topic.page2), page_token: 'topic-page-2' };
 } else if (key === 'im +flag-list') data = { flag_items: config.flags ?? [], messages: config.flagMessages ?? [], has_more: false };
-else if (key === 'calendar +agenda') data = { events: config.events ?? [] };
+else if (key === 'calendar +agenda') data = config.agenda ?? { events: config.events ?? [] };
 else if (key === 'contact +search-user') data = { users: [{ open_id: 'ou_fixture', localized_name: '示例同事', department: '示例团队' }] };
 else if (key === 'contact +get-user') {
   const id = optional('--user-id');
