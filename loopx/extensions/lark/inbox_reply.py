@@ -14,7 +14,7 @@ from pathlib import Path
 from time import monotonic, time
 from typing import Any, NamedTuple
 
-from ...chat.attachments import CHAT_IMAGE_MAX_COUNT
+from ...capabilities.native_chat.file_discovery_media import CHAT_IMAGE_MAX_COUNT
 from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
 from ..ts_runtime import invoke_ts_module_export
