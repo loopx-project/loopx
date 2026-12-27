@@ -525,6 +525,7 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     check = managed_retry.recovery_probe(service, actor, choices=choices)
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     if failure == "interrupted":
+        assert prior["first_event_at"] is None
         assert prior["response"] is None and not check(operation, prior)
     if both_before:
         # Both selectors ran before cutover. Repeating a wake on that same
@@ -547,12 +548,13 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     if failure == "interrupted":
         events = store.recovery_events(sid, prior["turn_id"])
         event = events[-2]["payload"]
+        assert not check(operation, {**prior, "first_event_at": 123})
         with monkeypatch.context() as corrupt:
             corrupt.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
             assert not check(operation, prior)
             for change in ({"agent_selection": {"host_invoked": True, "todo_id": todo}},
                            {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}},
-                           {"error_code": "unknown_failure"}):
+                           {"error_code": "unknown_failure"}, {"error_code": None}):
                 mutated = [*events[:-2], {**events[-2], "payload": {**event, **change}}, events[-1]]
                 corrupt.setattr(store, "recovery_events", lambda *a, **kw: mutated)
                 assert not check(operation, prior)
@@ -1637,6 +1639,7 @@ def test_choice_before_selection_uses_same_backoff_as_bound_work(steward, tmp_pa
     due_ms = int(completed.timestamp() + 60) * 1000
     monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
     assert offer() is None
+    assert runtime._managed_continuation_checks[sid]["reason"] == "transient_prehost"
     assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
     monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
     assert offer() == offer() == slot + ".precommit-retry"

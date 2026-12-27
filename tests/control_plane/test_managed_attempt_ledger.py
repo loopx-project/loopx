@@ -39,8 +39,8 @@ const mismatchChoice = ledger.parseManagedAttemptSlot("advancement.{digest}", {{
 const invalidReviewChoices = ledger.parseManagedAttemptSlot("replan.{digest}", {{review: true, choices: true}});
 
 const completedMicros = 1_700_000_000_000_000n;
-const early = ledger.evaluateManagedRetryDelay(completedMicros, 1_700_000_030_000, 60, "advancement.{digest}.quota-retry.1");
-const ready = ledger.evaluateManagedRetryDelay(completedMicros, 1_700_000_060_000, 60, "advancement.{digest}.quota-retry.1");
+const early = ledger.evaluateManagedRetryDelay(completedMicros, 1_700_000_030_000, 60, "advancement.{digest}.quota-retry.1", "server_restarted");
+const ready = ledger.evaluateManagedRetryDelay(completedMicros, 1_700_000_060_000, 60, "advancement.{digest}.quota-retry.1", "server_restarted");
 
 console.log(JSON.stringify({{
   boundPrimary,
@@ -86,7 +86,7 @@ console.log(JSON.stringify({{
     assert out["mismatchChoice"] is None
     assert out["invalidReviewChoices"] is None
     assert out["backoffs"] == [60, 120, 240, 480, 3600, 3600]
-    assert out["early"] == {"retry_allowed": False, "next_eligible_at_ms": 1_700_000_060_000}
+    assert out["early"] == {"retry_allowed": False, "next_eligible_at_ms": 1_700_000_060_000, "reason": "server_restarted"}
     assert out["ready"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.quota-retry.1"}
 
 
@@ -268,7 +268,6 @@ const prehostReady = admitManagedSessionTurn({{
   session, goal, goal_active: true, request, queued_turn_count: 0,
   continuation_retry: {{
     quota_recovery: true,
-    transient_prehost_recovery: true,
     prior: prehostPrior,
     journal: "absent",
     now_ms: nowReady,
@@ -278,7 +277,6 @@ const prehostRejectsQuota = admitManagedSessionTurn({{
   session, goal, goal_active: true, request, queued_turn_count: 0,
   continuation_retry: {{
     quota_recovery: true,
-    transient_prehost_recovery: true,
     prior: {{
       ...prehostPrior,
       response: {{
@@ -382,6 +380,7 @@ console.log(JSON.stringify({{
     out = _run_node(script)
     assert out["restartReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
     assert out["restartEarly"]["retry_allowed"] is False
+    assert out["restartEarly"]["reason"] == "server_restarted"
     assert isinstance(out["restartEarly"].get("next_eligible_at_ms"), int)
     assert out["unsafeRestarts"] == [{"retry_allowed": False}] * 7
     assert out["prehostReady"] == {"retry_allowed": True, "retry_operation": f"advancement.{digest}.progress.87.precommit-retry"}
