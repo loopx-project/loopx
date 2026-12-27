@@ -968,6 +968,15 @@ class LarkPrivateConversations(
 
     def _acknowledge_input(self, path: Path, record: Payload, selected: PayloadView) -> None:
         try:
+            # Provider reads can outlive a grant. Check the current local binding
+            # in the worker, including when a history probe waited for Core.
+            binding = self._binding_row(_str_field(record, "binding_id"))
+            source = _mapping(record["source"])
+            if (binding is None or binding != selected["binding"] or binding.get("enabled") is not True
+                    or binding.get("transport_ref") != record["profile"] or binding.get("context_kind") != "steward"
+                    or binding.get("audience", "owner") != "owner" or source.get("private_human_message") is not True
+                    or binding.get("operator_ref") != source["sender_ref"]):
+                return
             self._feedback(path, record, inbox=lambda: self._inbox(
                 record, observation=_mapping(selected["observation"])))
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):

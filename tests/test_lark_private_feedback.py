@@ -323,6 +323,25 @@ def test_steward_capture_feedback_has_no_admission_authority(steward, monkeypatc
         assert len(transport.core.pending()) == 1
 
 
+def test_steward_capture_rechecks_binding_after_source_read(steward, monkeypatch):  # noqa: F811
+    _, _, provider, transport, binding, _, _ = steward
+    event = provider.event('steward-app', 'revoked_receipt', 'Question')
+    read = transport._source_message
+    revoked = []
+
+    def revoke_after_read(*args, **kwargs):
+        message = read(*args, **kwargs)
+        if not revoked:
+            assert message is not None
+            transport.bindings.disconnect(binding['binding_id'], expected_revision=transport.bindings.read()['revision'])
+            revoked.append(True)
+        return message
+
+    monkeypatch.setattr(transport, '_source_message', revoke_after_read)
+    assert transport.admit('steward-app', event)['status'] != 'durably_accepted'
+    assert revoked and not provider.reaction_creates and not transport.core.pending()
+
+
 def test_slow_receipt_provider_does_not_delay_existing_execution_recovery(ordinary, monkeypatch):  # noqa: F811
     _, runtime, provider, transport = connect(ordinary)
     receipt_entered, recovered, release = threading.Event(), threading.Event(), threading.Event()
