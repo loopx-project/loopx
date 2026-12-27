@@ -408,9 +408,6 @@ def goal_quota_with_spend_ledger(
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
         unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
-        # A committed debit already happened even when its stamp is ahead of
-        # this observation clock. The rolling window only drops events older
-        # than window_hours; hiding a clock-ahead spend would reopen quota.
         if generated_at is None or generated_at < window_start:
             continue
         contribution, unreadable_reason = quota_slot_observation(
