@@ -16,13 +16,13 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 import test_quota_settlement_cli as fixture
 from loopx.control_plane.quota.effect_program import ReceiptBoundReplayPhase
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
 from loopx.goal_mode_mcp import GoalModeMCPConfig, GoalModeMCPControlPlane
 from tests.test_external_scheduler_worker import worker
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _vision(evidence: str) -> dict:

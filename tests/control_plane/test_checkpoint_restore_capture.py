@@ -5,10 +5,10 @@ import json
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
-
 from loopx.control_plane.effect_program import SettlementIdentity
 from loopx.control_plane.effect_runtime import EffectRuntimeRemoteError, effect_runtime_result
+
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def test_nonrestored_conversation_has_no_completed_checkpoint_review(tmp_path):
