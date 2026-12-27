@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
 import {existsSync} from "node:fs";
 import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
 import {join} from "node:path";
@@ -390,6 +391,33 @@ test("a periodic proof crossing the lease midpoint preserves the renewal window"
   assert.equal(result.outcome, "cancelled");
   assert.deepEqual(result.lease_failure, {reason: "renewal_rejected", boundary: "renewal"});
   assert.equal(await readFile(reads, "utf8"), "rr");
+});
+
+test("cooperative Host exit leaves no grace timer keeping the bridge alive", {skip: process.platform === "win32"}, () => {
+  // Isolate the event loop from test runner timers. A result can arrive promptly
+  // even though a losing timer still keeps the one-shot supervisor running.
+  const owner = new URL("../../loopx/control_plane/turn_driver/host_process.ts", import.meta.url);
+  const host = request(`
+    process.on("SIGINT", () => process.exit(0));
+    setInterval(() => {}, 1000);
+    console.log("ready");
+  `);
+  const script = `
+    import {runHostProcess} from ${JSON.stringify(owner.href)};
+    const observations = [];
+    for (const interrupt of [false, true]) {
+      const controller = new AbortController();
+      const request = ${JSON.stringify(host)};
+      if (interrupt) request.interrupt_before_terminate = true;
+      const result = await runHostProcess(request, async () => controller.abort(), controller.signal, 6000);
+      observations.push([result.outcome, result.interrupt_returned ?? false,
+        process.getActiveResourcesInfo().filter(kind => kind === "Timeout").length]);
+    }
+    console.log(JSON.stringify(observations));`;
+  const observed = execFileSync(process.execPath,
+    ["--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script],
+    {encoding: "utf8", timeout: 20_000});
+  assert.deepEqual(JSON.parse(observed), [["cancelled", false, 0], ["cancelled", true, 0]]);
 });
 
 test("cooperative SIGTERM group exits without waiting full 6s grace while SIGTERM-unwinding descendants keep their grace window", {skip: process.platform === "win32"}, async t => {

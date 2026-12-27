@@ -2,7 +2,6 @@
  * This is process supervision, not a task lease or a sandbox. */
 import {spawn, type ChildProcessWithoutNullStreams} from "node:child_process";
 import {performance} from "node:perf_hooks";
-import {setTimeout as delay} from "node:timers/promises";
 import {StringDecoder} from "node:string_decoder";
 import {waitForProcessGroupGraceStop, waitForProcessGroupStop} from "./host_process_group.ts";
 
@@ -56,6 +55,17 @@ function signalGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signa
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
 }
 
+// A losing grace timer must not keep the one-shot bridge alive after exit.
+function waitForExitOrGrace(exited: Promise<void>, graceMs: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, graceMs);
+    void exited.then(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 /** Optional caller hooks: record the spawned group, or keep stdin open for framed input. */
 export type HostProcessHooks = {
   spawned?: (item: HostProcessSpawned) => Promise<void>;
@@ -93,7 +103,7 @@ export async function runHostProcess(request: HostProcessRequest,
         child.exitCode === null && child.signalCode === null && child.kill("SIGINT")) {
       // Codex exec owns native commands that can run outside this process
       // group. Give the CLI's interrupt handler a bounded chance to close them.
-      await Promise.race([exited, delay(terminationGraceMs)]);
+      await waitForExitOrGrace(exited, terminationGraceMs);
       base.interrupt_returned = child.exitCode !== null;
     }
     // Always signal the owned group, including after the leader's exit.
@@ -101,7 +111,7 @@ export async function runHostProcess(request: HostProcessRequest,
     const sent = signalGroup(child, "SIGTERM");
     base.group_signal_sent ||= sent;
     if (sent) {
-      await Promise.race([exited, delay(Math.max(0, graceDeadline - performance.now()))]);
+      await waitForExitOrGrace(exited, Math.max(0, graceDeadline - performance.now()));
       const stoppedDuringGrace = await waitForProcessGroupGraceStop(
         child.pid!,
         Math.max(0, graceDeadline - performance.now()),
