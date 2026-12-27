@@ -32,10 +32,10 @@ class OarTurnDeadline:
             return None
         return remaining + max(0.0, grace_seconds)
 
-    def open(self, client: OarSessionClient, params: dict[str, object], *, startup_timeout: float) -> dict[str, object]:
+    def open(self, client: OarSessionClient, params: dict[str, object]) -> dict[str, object]:
         remaining = self.remaining()
         if remaining is None:
-            return client.open_session(params, timeout=startup_timeout)
+            return client.open_session(params, timeout=None)
         # The caller can release a newly allocated session even if it loses the
         # opening acknowledgement after the native handshake finishes.
         allocated_key = None if "sessionKey" in params or "session_key" in params else f"oar_{uuid.uuid4().hex}"
@@ -43,7 +43,7 @@ class OarTurnDeadline:
         if allocated_key is not None:
             options["sessionKey"] = allocated_key
         try:
-            return client.open_session(options, timeout=min(remaining, startup_timeout))
+            return client.open_session(options, timeout=remaining)
         except (OSError, OarHostError) as exc:
             if allocated_key is not None and (isinstance(exc, OSError) or exc.failure_kind == "transport_lost"):
                 with suppress(Exception):

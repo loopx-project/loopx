@@ -10,7 +10,6 @@ import sys
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.control_plane.coordination.runtime_shadow import (
@@ -22,12 +21,7 @@ from loopx.control_plane.testing.canary_harness import (
 )
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "goal-acceptance-cli-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

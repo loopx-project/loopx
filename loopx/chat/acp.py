@@ -33,6 +33,7 @@ from .agent import (
     _host_tool_gate,
     _reader,
 )
+from ..extensions.process_runtime import check_executor_wait
 from ..hosts.oar_deadline import OarTurnDeadline
 from ..hosts.oar_client import (
     OarHostError,
@@ -42,8 +43,6 @@ from ..hosts.oar_client import (
 
 EventSink = Callable[[str, dict[str, Any]], None]
 ACP_PROTOCOL_VERSION = 1
-ACP_INITIALIZE_TIMEOUT_DEFAULT_SEC = 30.0
-ACP_SESSION_STARTUP_TIMEOUT_DEFAULT_SEC = 45.0
 
 _OAR_NATIVE_ACP_BINARIES: dict[str, str] = {
     "kimi": "kimi",
@@ -87,7 +86,7 @@ class ACPStdioAdapter:
     agent_capabilities: dict[str, Any]
     session_config_options: dict[str, dict[str, Any]] = field(default_factory=dict)
     execution_mode: bool = False
-    startup_timeout_sec: float = 30.0
+    startup_timeout_sec: float | None = None
     idle_timeout_sec: float | None = None
     hard_timeout_sec: float | None = None
     _graceful_exit_timeout_sec: float = 5.0
@@ -252,7 +251,6 @@ class ACPStdioAdapter:
             kwargs={"eof_message": "ACP stdio stream closed"},
             daemon=True,
         ).start()
-        init_timeout = ACP_INITIALIZE_TIMEOUT_DEFAULT_SEC if startup_timeout_sec is None else startup_timeout_sec
         adapter = cls(
             process=process,
             messages=messages,
@@ -261,7 +259,7 @@ class ACPStdioAdapter:
             agent_work_dir=resolved_agent_work,
             agent_capabilities={},
             execution_mode=execution_mode,
-            startup_timeout_sec=init_timeout,
+            startup_timeout_sec=startup_timeout_sec,
             idle_timeout_sec=idle_timeout_sec,
             hard_timeout_sec=hard_timeout_sec,
         )
@@ -277,22 +275,21 @@ class ACPStdioAdapter:
                     "clientInfo": {"name": "loopx-chat", "title": "LoopX Chat", "version": "0.1.0"},
                 },
                 request_id=1,
-                timeout_sec=init_timeout,
+                timeout_sec=startup_timeout_sec,
             )
             if int(initialized.get("protocolVersion") or 0) != ACP_PROTOCOL_VERSION:
                 raise adapter._runtime_error("ACP Agent selected an unsupported protocol version.")
             caps = initialized.get("agentCapabilities")
             adapter.agent_capabilities = caps if isinstance(caps, dict) else {}
             adapter._notify("initialized", {})
-            sess_timeout = ACP_SESSION_STARTUP_TIMEOUT_DEFAULT_SEC if startup_timeout_sec is None else startup_timeout_sec
             session_params = {"cwd": str(adapter.agent_work_dir), "mcpServers": []}
             if resume_thread_id:
                 scaps = adapter.agent_capabilities.get("sessionCapabilities")
                 scaps = scaps if isinstance(scaps, dict) else {}
                 if isinstance(scaps.get("resume"), dict):
-                    result = adapter._request("session/resume", {**session_params, "sessionId": resume_thread_id}, request_id=2, timeout_sec=sess_timeout)
+                    result = adapter._request("session/resume", {**session_params, "sessionId": resume_thread_id}, request_id=2, timeout_sec=startup_timeout_sec)
                 elif bool(adapter.agent_capabilities.get("loadSession")):
-                    result = adapter._request("session/load", {**session_params, "sessionId": resume_thread_id}, request_id=2, timeout_sec=sess_timeout)
+                    result = adapter._request("session/load", {**session_params, "sessionId": resume_thread_id}, request_id=2, timeout_sec=startup_timeout_sec)
                 else:
                     raise adapter._runtime_error("ACP Agent does not support session recovery.")
                 selected = str(result.get("sessionId") or resume_thread_id)
@@ -300,7 +297,7 @@ class ACPStdioAdapter:
                     raise adapter._runtime_error("ACP Agent resumed an unexpected session.")
                 adapter.session_id = selected
             else:
-                result = adapter._request("session/new", session_params, request_id=2, timeout_sec=sess_timeout)
+                result = adapter._request("session/new", session_params, request_id=2, timeout_sec=startup_timeout_sec)
                 adapter.session_id = str(result.get("sessionId") or "")
                 if not adapter.session_id:
                     raise adapter._runtime_error("ACP Agent did not return a session id.")
@@ -483,6 +480,8 @@ class ACPStdioAdapter:
                         try:
                             message = self._next_message(min(0.5, remaining))
                         except TimeoutError:
+                            if timeout_sec is None and method != "session/prompt":
+                                check_executor_wait()
                             continue
                     if on_activity is not None:
                         on_activity()
@@ -761,7 +760,7 @@ class ACPStdioAdapter:
         scaps = scaps if isinstance(scaps, dict) else {}
         if self.session_id and isinstance(scaps.get("close"), dict) and self.process is not None and self.process.poll() is None:
             try:
-                self._request("session/close", {"sessionId": self.session_id}, timeout_sec=min(2.0, self.startup_timeout_sec))
+                self._request("session/close", {"sessionId": self.session_id}, timeout_sec=min(2.0, self.startup_timeout_sec or 2.0))
             except Exception:
                 pass
         self._terminate()

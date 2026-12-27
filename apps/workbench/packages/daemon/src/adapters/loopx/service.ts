@@ -582,7 +582,7 @@ export class LoopxService implements LoopxHooks {
     const adapter = typeof agent === 'string' ? this.deps.adapters.get(agent) : undefined;
     if (!adapter) throw new HttpError(400, `unknown agent: ${String(agent)}`);
     const goalAgentId = goalAgentFor(adapter.id);
-    if (!goalAgentId) throw new HttpError(400, '该 agent 还不能承载 LoopX Goal');
+    if (!goalAgentId) throw new HttpError(400, '该 agent 还不能承载 LoopX Goal', { code: 'agent_not_goal_capable' });
     if (!isLoopxPermission(permission)) throw new HttpError(400, 'invalid Goal permission');
     const allowed = permissionAvailable(adapter, permission);
     if (!allowed.ok) throw new HttpError(400, allowed.reason ?? 'permission unavailable');
@@ -957,50 +957,10 @@ export class LoopxService implements LoopxHooks {
       const managedAgentId = binding.managedAgentId ?? binding.goalAgentId;
       let resolvedGoalInstanceId: string | null;
       try {
-        const statusPayload = await coreJson<{
-          run_history?: {
-            goals?: Array<{
-              id?: string;
-              status?: string;
-              activation_state?: string;
-              registry_member?: boolean;
-              goal_instance_id?: string | null;
-              coordination?: { registered_agents?: unknown };
-              registered_agents?: unknown;
-              zcode_goal_eligible_agent_ids?: unknown;
-            }>;
-          };
-        }>(`/status.json?goal_id=${encodeURIComponent(binding.goalId)}`, { redirect: 'error', timeoutMs: 10_000 }, this.core);
-        const matches = (Array.isArray(statusPayload?.run_history?.goals) ? statusPayload.run_history.goals : [])
-          .filter(g => g && g.id === binding.goalId && g.registry_member !== false && g.status !== 'legacy-runtime');
-        if (matches.length !== 1) {
-          throw new HttpError(404, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
-        }
-        const goal = matches[0]!;
-        const activation = typeof goal.activation_state === 'string' ? goal.activation_state.trim().toLowerCase() : '';
-        const goalStatus = typeof goal.status === 'string' ? goal.status.trim().toLowerCase() : '';
-        if (activation !== 'active' && (activation || goalStatus !== 'active')) {
-          throw inactiveGoal(activation || goalStatus || 'unknown');
-        }
-        if (goalStatus && goalStatus !== 'active') {
-          throw inactiveGoal(goalStatus);
-        }
-        const rawRegistered = Array.isArray(goal.coordination?.registered_agents)
-          ? goal.coordination.registered_agents
-          : Array.isArray(goal.registered_agents)
-            ? goal.registered_agents
-            : Array.isArray(goal.zcode_goal_eligible_agent_ids)
-              ? goal.zcode_goal_eligible_agent_ids
-              : [];
-        const registeredAgents = rawRegistered
-          .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
-          .map(a => a.trim());
+        const { registeredAgents, statusInstanceId } = await this.readActiveGoalRoster(binding.goalId);
         if (!registeredAgents.includes(managedAgentId)) {
           throw new HttpError(409, `Agent ${managedAgentId} is not registered on this Goal`, { code: 'agent_not_registered' });
         }
-        const statusInstanceId = goal.goal_instance_id === undefined
-          ? undefined
-          : (typeof goal.goal_instance_id === 'string' && goal.goal_instance_id.trim() ? goal.goal_instance_id.trim() : null);
         if (binding.goalInstanceId !== null && statusInstanceId !== undefined && statusInstanceId !== binding.goalInstanceId) {
           throw new HttpError(409, 'Goal instance does not match this conversation', { code: 'managed_receiver' });
         }
@@ -1503,6 +1463,238 @@ export class LoopxService implements LoopxHooks {
       attempt?.complete(receipt);
       return { ...receipt, goalId, workspace, permission };
     } catch (err) { return this.fail(err); }
+  }
+
+  private async readActiveGoalRoster(goalId: string): Promise<{
+    registeredAgents: string[];
+    statusInstanceId: string | null | undefined;
+  }> {
+    const statusPayload = await coreJson<{
+      run_history?: {
+        goals?: Array<{
+          id?: string;
+          status?: string;
+          activation_state?: string;
+          registry_member?: boolean;
+          goal_instance_id?: string | null;
+          coordination?: { registered_agents?: unknown };
+          registered_agents?: unknown;
+          zcode_goal_eligible_agent_ids?: unknown;
+        }>;
+      };
+    }>(`/status.json?goal_id=${encodeURIComponent(goalId)}`, { redirect: 'error', timeoutMs: 10_000 }, this.core);
+    const matches = (Array.isArray(statusPayload?.run_history?.goals) ? statusPayload.run_history.goals : [])
+      .filter(g => g && g.id === goalId && g.registry_member !== false && g.status !== 'legacy-runtime');
+    if (matches.length !== 1) {
+      throw new HttpError(404, 'LoopX 核心里没有这个 Goal', { code: 'goal_not_found' });
+    }
+    const goal = matches[0]!;
+    const activation = typeof goal.activation_state === 'string' ? goal.activation_state.trim().toLowerCase() : '';
+    const goalStatus = typeof goal.status === 'string' ? goal.status.trim().toLowerCase() : '';
+    if (activation !== 'active' && (activation || goalStatus !== 'active')) {
+      throw inactiveGoal(activation || goalStatus || 'unknown');
+    }
+    if (goalStatus && goalStatus !== 'active') {
+      throw inactiveGoal(goalStatus);
+    }
+    const rawRegistered = Array.isArray(goal.coordination?.registered_agents)
+      ? goal.coordination.registered_agents
+      : Array.isArray(goal.registered_agents)
+        ? goal.registered_agents
+        : Array.isArray(goal.zcode_goal_eligible_agent_ids)
+          ? goal.zcode_goal_eligible_agent_ids
+          : [];
+    const registeredAgents = rawRegistered
+      .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+      .map(a => a.trim());
+    const statusInstanceId = goal.goal_instance_id === undefined
+      ? undefined
+      : (typeof goal.goal_instance_id === 'string' && goal.goal_instance_id.trim() ? goal.goal_instance_id.trim() : null);
+    return { registeredAgents, statusInstanceId };
+  }
+
+  private async resolveManagedJoinMember(
+    goalId: string,
+    baseAgentId: string,
+    registeredAgents: readonly string[],
+  ): Promise<{ managedAgentId: string; goalInstanceId?: string | null }> {
+    const base = baseAgentId.trim().toLowerCase();
+    const taken = new Set(registeredAgents.map(item => item.trim().toLowerCase()).filter(Boolean));
+    if (!taken.has(base)) {
+      const reg = await this.sessions.registerMember(goalId, base);
+      if (reg.registered) return { managedAgentId: base };
+      for (const id of reg.registeredAgents ?? []) taken.add(id.trim().toLowerCase());
+      taken.add(base);
+    } else {
+      const dir = await this.sessions.memberDirectory(goalId, base);
+      if (!dir.hasSessions) return { managedAgentId: base, goalInstanceId: dir.goalInstanceId };
+    }
+    for (let suffix = 2; suffix <= 50; suffix++) {
+      const candidate = `${base}-${suffix}`;
+      if (taken.has(candidate)) continue;
+      const reg = await this.sessions.registerMember(goalId, candidate);
+      if (reg.registered) return { managedAgentId: candidate };
+      for (const id of reg.registeredAgents ?? []) taken.add(id.trim().toLowerCase());
+      taken.add(candidate);
+    }
+    throw new HttpError(409, '此 Goal 下该 Agent 的托管成员名额已满，请在 Goal 详情中手动新增成员', { code: 'managed_member_limit' });
+  }
+
+  /**
+   * Open a Core `managed_runtime` conversation directly under an existing active Goal.
+   * Automatically reuses an idle registered base member or registers the next numbered member
+   * (e.g. `codex-2`) so users never need to invent internal member slugs by hand.
+   */
+  async joinManaged(input: any, owner = false) {
+    if (!owner) throw new HttpError(403, 'Owner access required');
+    if (!localCore(this.core)) throw new HttpError(409, 'local_only', { code: 'managed_local_only' });
+    const manager = this.manager;
+    if (!manager) throw new HttpError(503, 'loopx adapter is not attached');
+    validateManagedLaunchInput(input);
+    const goalId = asText(input.goalId, 'goalId', 200);
+    const requestedPermission = input.permission === undefined ? 'workspace_auto' : input.permission;
+    const { adapter, goalAgentId, permission } = this.pick(input.agent, requestedPermission);
+    const unrestrictedExecutor = this.resolveManagedExecutor(
+      input.agent, goalAgentId, permission, input.unrestrictedExecutor, true,
+    );
+    const continueGoal = input.continueGoal !== false;
+    const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    const effort = typeof input.effort === 'string' && input.effort.trim() ? input.effort.trim() : undefined;
+    const text = typeof input.text === 'string' ? launchText(input.text, 'text') : '';
+    const checkedImages = this.validateLaunchImages(manager, input.images);
+    const staged = this.parseStagedUploads(input.stagedUploads);
+    let state: GoalState;
+    try { state = await this.states.get(goalId, true); }
+    catch (err) {
+      this.releaseUploads(staged);
+      if (err instanceof GoalStatusUnavailable && err.stopped) throw inactiveGoal('stopped');
+      throw new HttpError(404, err instanceof Error && err.message === 'goal_not_found' ? 'LoopX 核心里没有这个 Goal' : `读不到这个 Goal：${err instanceof Error ? err.message : err}`, { code: 'goal_not_found' });
+    }
+    if (state.activation && state.activation !== 'active') {
+      this.releaseUploads(staged);
+      throw inactiveGoal(state.activation);
+    }
+    let workspace: string;
+    try {
+      workspace = await this.resolveGoalWorkspace(goalId, [input.cwd], { requireActive: true });
+      await this.sessions.executor(unrestrictedExecutor, permission === 'full_access');
+      if (model !== undefined || effort !== undefined) {
+        await manager.validateThreadModel(input.agent, { ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, !!unrestrictedExecutor);
+      }
+    } catch (err) {
+      this.releaseUploads(staged);
+      return this.fail(err);
+    }
+
+    const attempt = input.clientRequestId === undefined ? undefined : reserveJoin(this.deps.dataDir, input.clientRequestId, {
+      kind: 'managed', goalId, goalAgentId, workspace, permission,
+      unrestrictedExecutor: unrestrictedExecutor ?? null, continueGoal,
+      registry: this.cli.registry, agent: input.agent, model, effort, text,
+      images: checkedImages.length, videos: staged?.videoIds ?? [],
+    });
+    if (attempt?.receipt) {
+      this.releaseUploads(staged);
+      const { threadId } = attempt.receipt;
+      const current = this.bindings.get(threadId);
+      const thread = manager.threadView(threadId);
+      if (!current || current.goalMissing || current.goalId !== goalId || !current.managedLaunch
+        || current.goalAgentId !== goalAgentId || current.workspace !== workspace
+        || current.permission !== permission || thread.agent !== input.agent || thread.cwd !== workspace) {
+        throw new HttpError(409, '上次创建的会话绑定已变化，请重新查看会话列表', { code: 'join_binding_changed' });
+      }
+      return { ...attempt.receipt, goalId, workspace, permission };
+    }
+
+    let releaseReservation = attempt?.cancelBeforeCreate;
+    const threadId = randomUUID();
+    let discardFiles = Boolean(staged || checkedImages.length);
+    try {
+      const { registeredAgents, statusInstanceId } = await this.readActiveGoalRoster(goalId);
+      const resolvedMember = await this.resolveManagedJoinMember(goalId, goalAgentId, registeredAgents);
+      const managedAgentId = resolvedMember.managedAgentId;
+      const resolvedGoalInstanceId = resolvedMember.goalInstanceId !== undefined
+        ? resolvedMember.goalInstanceId
+        : statusInstanceId !== undefined
+          ? statusInstanceId
+          : await this.sessions.goalInstanceId(goalId, managedAgentId);
+
+      const initialInput = (text || checkedImages.length > 0 || staged)
+        ? await this.prepareManagedInitialInput(manager, threadId, input.agent, model ?? null, undefined, text, checkedImages, staged)
+        : undefined;
+      const title = text ? (boundedVisibleText(text, 80) || state.title || goalId) : (state.title || goalId);
+
+      const thread = await manager.createThread({
+        agent: input.agent,
+        cwd: workspace,
+        title,
+        ...threadMode(adapter, permission),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        beforePersist: () => {
+          if (this.allowedRealPath(workspace) !== workspace) {
+            throw new HttpError(409, 'Goal 的工作目录已变化，请重新加入', { code: 'workspace_mismatch' });
+          }
+          releaseReservation = undefined;
+          discardFiles = false;
+        },
+      }, undefined, undefined, threadId);
+
+      this.bindings.set(thread.id, {
+        goalId,
+        goalAgentId,
+        managedAgentId,
+        goalInstanceId: resolvedGoalInstanceId,
+        workspace,
+        permission,
+        managedLaunch: {},
+        goalTitle: state.title,
+        basis: 'workbench',
+        source: 'join',
+      });
+      this.releaseUploads(staged);
+      manager.announceLoopx(thread.id);
+      manager.autoHandover.setOverride(thread.id, false);
+
+      const started = await this.startManaged(
+        thread.id,
+        { goalId, agentId: managedAgentId, goalInstanceId: resolvedGoalInstanceId },
+        {
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(unrestrictedExecutor ? { unrestrictedExecutor } : { permissionMode: managedPermissionMode(permission) }),
+          continueGoal,
+          ...(continueGoal && initialInput ? { initialInput } : {}),
+        },
+      );
+      let delivery: 'uncertain' | undefined = 'delivery' in started ? started.delivery : undefined;
+      const openedSessionId = this.bindings.get(thread.id)?.managedLaunch?.sessionId;
+      let turnId: string | undefined;
+      if (!continueGoal && initialInput && openedSessionId && !delivery) {
+        try {
+          turnId = await this.sessions.submitInitialTurn(openedSessionId, initialInput, randomUUID().replaceAll('-', ''));
+        } catch {
+          delivery = 'uncertain';
+        }
+      }
+      this.inlineTurns.changed(goalId);
+      const receipt = {
+        threadId: thread.id,
+        managedAgentId,
+        ...(openedSessionId ? { sessionId: openedSessionId } : {}),
+        ...(turnId ? { turnId } : {}),
+        ...(delivery ? { delivery } : {}),
+      };
+      attempt?.complete(receipt);
+      return { ...receipt, goalId, workspace, permission };
+    } catch (err) {
+      releaseReservation?.();
+      return this.fail(err);
+    } finally {
+      if (discardFiles) {
+        this.releaseUploads(staged);
+        manager.attachments.removeThread(threadId);
+      }
+    }
   }
 
   /** Idempotently retry recording an existing Goal-bound Workbench thread into Core's registry. */
@@ -2257,6 +2449,7 @@ export class LoopxService implements LoopxHooks {
       return true;
     }
     if (path === '/api/loopx/launch/join' && method === 'POST') { send(res, 200, await this.join(await body(req))); return true; }
+    if (path === '/api/loopx/launch/join-managed' && method === 'POST') { send(res, 200, await this.joinManaged(await body(req, 32 * 1024 * 1024), owner)); return true; }
     if (path === '/api/loopx/launch/rebind' && method === 'POST') { send(res, 200, await this.rebindThread(await body(req, 4096))); return true; }
     const goalGit = /^\/api\/loopx\/goals\/([^/]+)\/git\/(worktrees|status|branch-diff|log|commit|diff|fetch|pull)$/.exec(path);
     if (goalGit) {

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority
 
 from loopx.contract import check_contract
 from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
@@ -20,12 +20,7 @@ from loopx.control_plane.coordination.local_authority_shadow_projection import c
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 from loopx.status import active_state_todo_fields
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "canonical-status-todos-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])
@@ -565,3 +560,45 @@ def test_global_status_never_uses_valid_shared_shadow_when_source_route_fails(
     assert error.value.payload["write_admitted"] is False
     assert error.value.payload["legacy_fallback_used"] is False
     assert state.read_bytes() == state_before
+
+
+def test_workspace_history_overlaps_one_todo_read_without_prefetching_scoped_status(
+    promoted_goal, tmp_path, monkeypatch,
+):
+    from threading import Barrier, current_thread
+
+    import loopx.status as status_module
+    from loopx.control_plane.coordination import local_authority
+    from loopx.control_plane.runtime.run_index_source import workspace_history_sources
+
+    goal, runtime, _ = promoted_goal
+    registry = tmp_path / 'registry.json'
+    registry.write_text(json.dumps({'goals': [goal], 'common_runtime_root': str(runtime)}))
+    arguments = dict(registry_path=registry, runtime_root_override=str(runtime), limit=5)
+    read = local_authority.read_canonical_todos_if_promoted
+    history = status_module.collect_status_history
+    overlap = Barrier(2, timeout=5)
+    caller = current_thread()
+    reads = []
+
+    def observe(**kwargs):
+        reads.append(current_thread())
+        if current_thread() is not caller:
+            overlap.wait()
+        return read(**kwargs)
+
+    def collect(**kwargs):
+        if kwargs["goal_id"] is None:
+            overlap.wait()
+        return history(**kwargs)
+
+    monkeypatch.setattr(local_authority, "read_canonical_todos_if_promoted", observe)
+    monkeypatch.setattr(status_module, "collect_status_history", collect)
+    token = workspace_history_sources.set({})
+    try:
+        status_module.collect_status(**arguments)
+        assert len(reads) == 1 and reads[0] is not caller
+        status_module.collect_status(**arguments, goal_id=goal["id"])
+        assert len(reads) == 2 and reads[1] is caller
+    finally:
+        workspace_history_sources.reset(token)

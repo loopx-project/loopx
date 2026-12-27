@@ -543,11 +543,12 @@ class ManagedSessionTurn:
         self.validation_unavailable = False
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
-                 todo_id: str | None = None) -> dict[str, Any]:
+                 todo_id: str | None = None, *, session: dict[str, Any] | None = None) -> dict[str, Any]:
         if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("operation_id must be a bounded public token")
-        session = self.store.load_session(session_id)
-        if not session:
+        if session is None:
+            session = self.store.load_session(session_id)
+        if not session or session.get("session_id") != session_id:
             raise KeyError("chat session was not found")
         goal = StewardManagedMode(self.controller, None)._goal(session.get("goal_id"))
         if not goal:
@@ -638,7 +639,7 @@ class ManagedSessionTurn:
                 steward_recovery_basis.update(steward_host.report_timeout_basis(request))
             elif request.get("work_kind") == "monitor":
                 steward_recovery_basis.update(steward_host.monitor_restart_basis(request))
-        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
+        admission: dict[str, Any] = {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
             **(repair or {}),
@@ -651,7 +652,13 @@ class ManagedSessionTurn:
             **({"report_frozen_contract_recovery": frozen_contract_recovery} if frozen_contract_recovery is not None else {}),
             **({"report_selection_recovery": selection_recovery} if selection_recovery is not None else {}),
             **steward_recovery_basis,
-            "queued_turn_count": len(self.store.queued_turns(actor["session_id"]))})
+        }
+        # Owner input can queue behind an active Turn. Core checks its binding
+        # directly; create_queued_turn alone checks capacity under the session lock.
+        kind = request.get("work_kind")
+        if kind != "owner_instruction" and (turn is None or kind != "native_turn"):
+            admission["queued_turn_count"] = len(self.store.queued_turns(actor["session_id"]))
+        result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", admission)
 
         if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
             renew_binding(self.store, session, checkout, renewal)
@@ -662,12 +669,12 @@ class ManagedSessionTurn:
                  if_permission_mode: str, goal_instance_id: str | None, message: str,
                  attachments: list[dict[str, Any]], work_dir: Path, objective: str) -> tuple[dict[str, Any], bool]:
         """Send local owner input to this exact Loop without selecting or creating work."""
-        request = self._request(session_id, agent_id, operation_id)
+        original = self.store.load_session(session_id) or {}
+        request = self._request(session_id, agent_id, operation_id, session=original)
         request.update(work_kind="owner_instruction", executor_id=if_executor_id, permission_mode=if_permission_mode)
         if request["actor"]["goal_instance_id"] != goal_instance_id:
             raise ValueError("the Goal lifetime changed before sending the instruction")
         client_id = "managed.input." + operation_id
-        original = self.store.load_session(session_id) or {}
 
         def validate(current: Mapping[str, object]) -> None:
             if (current.get("managed_agent_id") != agent_id or current.get("agent_id") != if_executor_id
@@ -677,11 +684,13 @@ class ManagedSessionTurn:
                     or any(current.get(key) != original.get(key) for key in (
                         "goal_id", "managed_worktree", "managed_permission_mode", "executor_endpoint_id", "adapter_kind"))):
                 raise ValueError("managed Session or permission changed before sending")
-        if self.store.turn_for_client(session_id, client_id) is None:
+        fresh = self.store.turn_for_client(session_id, client_id) is None
+        if fresh:
             self.admit(request)
         turn, created = self.store.create_queued_turn(
             session_id, client_turn_id=client_id, origin="web", message=message, attachments=attachments,
-            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate)
+            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate,
+            session_snapshot=original if fresh else None)
         if turn.get("status") == "queued":
             self.controller.resume_session_queue(session_id=session_id, work_dir=work_dir, objective=objective)
         return turn, created
@@ -706,8 +715,8 @@ class ManagedSessionTurn:
                 raise ValueError("the original managed executor binding is unavailable")
         owner = adapter.session if codex else adapter
         prior = owner._launch_guard
-        message = previous_context(self.store, session, adapter, turn["message"],
-            lane="native_loopx", runtime_root=self.controller.coordination_runtime_root)
+        # Direct owner input shares interactive context, not governed work acknowledgement.
+        message = previous_context(self.controller, session, adapter, turn["message"])
 
         @contextmanager
         def launch() -> Iterator[None]:
@@ -727,7 +736,7 @@ class ManagedSessionTurn:
         try:
             with observe_goal_execution(self.store.root.parent, session["goal_id"], host=session["agent_id"]):
                 result = adapter.start_native_task_turn(message, event_sink, policy, attachments=turn.get("attachments"))
-            delivered_context(adapter, lane="native_loopx")
+            delivered_context(adapter)
             return result
         finally:
             owner._launch_guard = prior

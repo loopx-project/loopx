@@ -21,13 +21,14 @@ import { commandExists } from '../util.js';
 import { sanitizeSessionTitle } from '../session-title.js';
 import { titlePlan } from './plans.js';
 import { CODEX_ICON } from './icons.js';
-import { codexCandidateHomes, configDirectory, findSessionFile, quoteArg } from './session-location.js';
+import { codexCandidateHomes, configDirectory, findSessionFile, quoteArg, type SessionFileLookup } from './session-location.js';
 import { codexSystemPromptMeta, scanJsonl } from './system-prompt.js';
 import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mcp-format.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
 import {
   CodexLiveSubagentStore,
   findCodexSubagentFromDisk,
+  locateCodexRolloutFile,
   mergeObservedCodexSubagents,
   observeCodexSubagentsFromDisk,
   projectCodexCollabEnd,
@@ -1281,10 +1282,26 @@ export class CodexAppServerAdapter implements AgentAdapter {
     return { configDir: primary, sessionPath: null, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(primary)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
   }
 
+  private async locateRolloutAcrossHomes(agentSessionId: string, cwd: string): Promise<{ configDir: string; located: SessionFileLookup }> {
+    const homes = await codexCandidateHomes(this.env, cwd);
+    let truncated = false;
+    let rejectedSymlink = false;
+    for (const configDir of homes) {
+      const located = await locateCodexRolloutFile(configDir, agentSessionId);
+      if (located.path) return { configDir, located };
+      truncated = truncated || located.truncated;
+      rejectedSymlink = rejectedSymlink || located.rejectedSymlink;
+    }
+    return {
+      configDir: homes[0] ?? configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd),
+      located: { path: null, truncated, rejectedSymlink },
+    };
+  }
+
   async observeSubagents(agentSessionId: string, cwd: string): Promise<SubagentObservation> {
-    const { configDir } = await this.sessionLocation(agentSessionId, cwd);
+    const { configDir, located } = await this.locateRolloutAcrossHomes(agentSessionId, cwd);
     const [diskRows, liveRows] = await Promise.all([
-      observeCodexSubagentsFromDisk(configDir, agentSessionId),
+      observeCodexSubagentsFromDisk(configDir, agentSessionId, located),
       this.liveSubagents.snapshot(agentSessionId),
     ]);
     // Live rows still identify those children during rotation. They cannot
@@ -1293,9 +1310,9 @@ export class CodexAppServerAdapter implements AgentAdapter {
   }
 
   async findSubagent(agentSessionId: string, cwd: string, conversationId: string) {
-    const { configDir } = await this.sessionLocation(agentSessionId, cwd);
+    const { configDir, located } = await this.locateRolloutAcrossHomes(agentSessionId, cwd);
     const [diskRow, liveRows] = await Promise.all([
-      findCodexSubagentFromDisk(configDir, agentSessionId, conversationId),
+      findCodexSubagentFromDisk(configDir, agentSessionId, conversationId, located),
       this.liveSubagents.snapshot(agentSessionId),
     ]);
     const liveRow = liveRows.find(row => row.conversationId === conversationId) ?? null;
@@ -1309,8 +1326,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
     opts?: { threadId?: string; maxEvents?: number; running?: boolean; parentSessionId?: string },
   ) {
     if (opts?.parentSessionId) {
-      const { configDir, sessionPath } = await this.sessionLocation(opts.parentSessionId, cwd);
-      if (sessionPath) {
+      const { configDir, located } = await this.locateRolloutAcrossHomes(opts.parentSessionId, cwd);
+      if (located.path) {
         return readCodexSubagentHistory(configDir, conversationId, opts);
       }
     }

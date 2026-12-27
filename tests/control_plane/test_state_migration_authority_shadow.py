@@ -11,14 +11,9 @@ from loopx.state_migration import migrate_legacy_state, render_state_migration_m
 from loopx.control_plane.coordination.legacy_writer_fence import LegacyCoordinationWriterFenced
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="state-migration-shadow-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 OLD_GOAL_ID = "legacy-goal"

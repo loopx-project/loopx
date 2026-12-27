@@ -12,7 +12,6 @@ import pytest
 
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.canonical_snapshot import read_canonical_snapshot
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -27,11 +26,7 @@ from loopx.control_plane.scheduler.state import (
 from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
 from loopx.rollout_event_log import load_rollout_events, rollout_event_log_path
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="scheduler-arbitration-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 GOAL = "scheduler-arbitration-cli-fixture"
 AGENT = "scheduler-arbitration-agent"

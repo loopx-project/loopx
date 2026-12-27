@@ -18,6 +18,7 @@ class ChatQueueRequestMixin:
     ) -> list[dict[str, Any]]:
         return rows
     def _managed_native_turn(self, session_id: str, *, execute: bool = False) -> None:
+        from ...control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
         from .steward_managed_mode import ManagedSessionTurn
         service = ManagedSessionTurn(self.server.runtime_controller)
         try:
@@ -92,6 +93,9 @@ class ChatQueueRequestMixin:
                 include_original_task=include_original_task))
         except KeyError:
             self._send_error("chat session was not found", status=404)
+        except EffectRuntimeResponseAmbiguous:
+            self._send_error("Could not verify the original request.", status=503,
+                             error_code="runtime_response_ambiguous")
         except (TypeError, ValueError, RuntimeError) as exc:
             self._send_error(str(exc), status=409, error_code="managed_turn_unavailable")
 
