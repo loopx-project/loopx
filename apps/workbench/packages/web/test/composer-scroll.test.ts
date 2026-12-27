@@ -2,13 +2,29 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  COMPOSER_DRAFT_NON_TEXT_SELECTOR,
   COMPOSER_MIN_SCROLLABLE_PX,
   COMPOSER_SCROLL_THRESHOLD_PX,
   decideComposerCollapse,
+  shouldForceComposerOpen,
+  shouldKeepComposerOpen,
+  type ComposerForceOpenOptions,
 } from '../src/composer-scroll.ts';
 
+const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
 const surfaceCss = readFileSync(new URL('../src/workbench-surface.css', import.meta.url), 'utf8');
 const LONG_THREAD = 1600;
+const NO_FORCE_OPEN: ComposerForceOpenOptions = {
+  mainDockOpen: false,
+  voiceActive: false,
+  voiceError: false,
+  waitingOnAction: false,
+  needsUserGate: false,
+  handoffActive: false,
+  pendingNote: false,
+  pendingReference: false,
+  pendingDiscussion: false,
+};
 
 test('scrolling up from bottom to read history collapses the composer past threshold', () => {
   const result = decideComposerCollapse(
@@ -121,7 +137,80 @@ test('iOS Safari overscroll bounce outside [0, maxScrollTop] is clamped and neve
   assert.equal(bottomBounce.lastScrollTop, LONG_THREAD);
 });
 
-test('CSS uses GPU transform collapse, blocks child pointer events, and keeps jump buttons side-by-side', () => {
+test('shouldForceComposerOpen unlocks the slot for approvals, Goal gates, handoffs, and incoming composer intents', () => {
+  assert.equal(shouldForceComposerOpen(NO_FORCE_OPEN), false);
+  for (const key of [
+    'mainDockOpen',
+    'voiceActive',
+    'voiceError',
+    'waitingOnAction',
+    'needsUserGate',
+    'handoffActive',
+    'pendingNote',
+    'pendingReference',
+    'pendingDiscussion',
+  ] as const) {
+    assert.equal(
+      shouldForceComposerOpen({ ...NO_FORCE_OPEN, [key]: true }),
+      true,
+      `${key} must force the composer slot open without waiting for scroll`,
+    );
+  }
+});
+
+test('shouldKeepComposerOpen combines forced-open states with focus, non-text/text draft, and open overlays', () => {
+  assert.equal(
+    shouldKeepComposerOpen({ ...NO_FORCE_OPEN, focused: false, hasDraft: false, hasOpenOverlay: false }),
+    false,
+  );
+  assert.equal(
+    shouldKeepComposerOpen({ ...NO_FORCE_OPEN, waitingOnAction: true, focused: false, hasDraft: false, hasOpenOverlay: false }),
+    true,
+  );
+  assert.equal(
+    shouldKeepComposerOpen({ ...NO_FORCE_OPEN, needsUserGate: true, focused: false, hasDraft: false, hasOpenOverlay: false }),
+    true,
+  );
+  assert.equal(
+    shouldKeepComposerOpen({ ...NO_FORCE_OPEN, handoffActive: true, focused: false, hasDraft: false, hasOpenOverlay: false }),
+    true,
+  );
+  assert.equal(
+    shouldKeepComposerOpen({ ...NO_FORCE_OPEN, focused: false, hasDraft: true, hasOpenOverlay: false }),
+    true,
+  );
+  assert.equal(
+    shouldKeepComposerOpen({ ...NO_FORCE_OPEN, focused: true, hasDraft: false, hasOpenOverlay: false }),
+    true,
+  );
+  assert.equal(
+    shouldKeepComposerOpen({ ...NO_FORCE_OPEN, focused: false, hasDraft: false, hasOpenOverlay: true }),
+    true,
+  );
+  assert.match(COMPOSER_DRAFT_NON_TEXT_SELECTOR, /\.composer \.attachments/);
+  assert.match(COMPOSER_DRAFT_NON_TEXT_SELECTOR, /\.composer \.context-references/);
+  assert.match(COMPOSER_DRAFT_NON_TEXT_SELECTOR, /\.composer \.notes/);
+});
+
+test('App wiring derives zero-frame unlock, checks document selection menu, clears gesture on jump, and avoids stale focus ref', () => {
+  assert.doesNotMatch(appSource, /composerFocusedRef/, 'stale focus ref must be replaced by document.activeElement check');
+  assert.doesNotMatch(appSource, /mainRef\.current\?\.querySelector\('\.selection-menu\.docked'\)/, 'SelectionMenu renders outside <main>');
+  assert.match(appSource, /document\.querySelector\('\.selection-menu\.docked'\)/, 'selection menu guard must query document');
+  assert.match(appSource, /if \(slot\) slot\.inert = effectiveComposerCollapsed;/, 'inert must track effectiveComposerCollapsed');
+  assert.match(appSource, /\[effectiveComposerCollapsed, selectedId, onPage, host, hostUp\]/, 'inert layout effect must track host alongside hostUp');
+  assert.match(appSource, /const jumpToBottom = \(\) => \{[\s\S]{0,200}gesture\.current = \{ held: false, at: 0 \};/, 'jumpToBottom must clear gesture grace window');
+  assert.match(appSource, /const expandComposer = useCallback\(\(\) => \{[\s\S]{0,200}if \(slot\) slot\.inert = false;/, 'expandComposer must clear inert synchronously before focusing');
+  assert.match(appSource, /const quoteImage = useCallback\(\(image: NoteImage\) => \{\s*expandComposer\(\);/, 'quoteImage must unlock composer before setting noteSignal');
+  assert.match(appSource, /onHandoff=\{[^}]*expandComposer\(\);/, 'onHandoff must unlock composer');
+  assert.match(appSource, /if \(targetDraftKey === composerDraftKey\) expandComposer\(\);/, 'SelectionMenu note targeting active composer must unlock it');
+});
+
+test('CSS uses GPU transform collapse without resting containing block, blocks child pointer events, and keeps jump buttons side-by-side', () => {
+  const baseRule = surfaceCss.match(/\.composer-slot\s*\{([^}]*)\}/);
+  assert.ok(baseRule, '.composer-slot base rule exists');
+  assert.doesNotMatch(baseRule![1]!, /\btransform\s*:/, 'expanded .composer-slot must not declare transform (breaks fixed non-portaled dialogs)');
+  assert.doesNotMatch(baseRule![1]!, /\bwill-change\s*:/, 'expanded .composer-slot must not hold permanent will-change containing block');
+
   const collapsedRule = surfaceCss.match(/\.composer-slot\.is-collapsed\s*\{([^}]*)\}/);
   assert.ok(collapsedRule, '.composer-slot.is-collapsed rule exists');
   assert.match(collapsedRule![1]!, /transform:\s*translateY\(/, 'collapsed composer must animate via GPU transform, not max-height reflow');

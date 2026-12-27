@@ -12,6 +12,8 @@
 
 export const COMPOSER_SCROLL_THRESHOLD_PX = 16;
 export const COMPOSER_MIN_SCROLLABLE_PX = 160;
+export const COMPOSER_FOCUS_SELECTOR = 'textarea, input, select, [contenteditable="true"], .command-menu, .coord-mention-menu, .action-sheet, .pop-panel';
+export const COMPOSER_DRAFT_NON_TEXT_SELECTOR = '.composer .attachments, .composer .context-references, .composer .notes';
 
 export interface ComposerScrollState {
   collapsed: boolean;
@@ -23,6 +25,47 @@ export interface ComposerScrollOptions {
   keepOpen: boolean;
   nearBottom: boolean;
   maxScrollTop: number;
+}
+
+export interface ComposerForceOpenOptions {
+  mainDockOpen: boolean;
+  voiceActive: boolean;
+  voiceError: boolean;
+  waitingOnAction: boolean;
+  needsUserGate: boolean;
+  handoffActive: boolean;
+  pendingNote: boolean;
+  pendingReference: boolean;
+  pendingDiscussion?: boolean;
+}
+
+export interface ComposerKeepOpenOptions extends ComposerForceOpenOptions {
+  focused: boolean;
+  hasDraft: boolean;
+  hasOpenOverlay: boolean;
+}
+
+export function shouldForceComposerOpen(options: ComposerForceOpenOptions): boolean {
+  return (
+    options.mainDockOpen
+    || options.voiceActive
+    || options.voiceError
+    || options.waitingOnAction
+    || options.needsUserGate
+    || options.handoffActive
+    || options.pendingNote
+    || options.pendingReference
+    || Boolean(options.pendingDiscussion)
+  );
+}
+
+export function shouldKeepComposerOpen(options: ComposerKeepOpenOptions): boolean {
+  return (
+    shouldForceComposerOpen(options)
+    || options.focused
+    || options.hasDraft
+    || options.hasOpenOverlay
+  );
 }
 
 export function decideComposerCollapse(
