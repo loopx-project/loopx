@@ -2116,9 +2116,14 @@ def test_private_steward_app_recovers_queued_steering_after_restart(tmp_path, mo
         attempt = dict(session_id=sid, queued_turn_id=qid, expected_turn_id=tid,
                        client_ingress_id="cold-ack")
         original_steer = CodexAppServerAdapter.steer_turn
+        closing = runtime.turn_event_buffers[sid, tid].stop_event
 
         def lose_response(adapter, *args):
             original_steer(adapter, *args)
+            # The host finishes before we can settle the lost acknowledgement.
+            # Keep the queue reservation live until the final flush starts.
+            if not closing.wait(5):
+                pytest.fail("the original Turn did not start closing during steering")
             raise RuntimeError("response lost after accepting the correction")
 
         monkeypatch.setattr(CodexAppServerAdapter, "steer_turn", lose_response)
@@ -2126,6 +2131,8 @@ def test_private_steward_app_recovers_queued_steering_after_restart(tmp_path, mo
             steer_queued_web_turn(runtime, **attempt)
         completed = runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=10)
         assert completed["status"] == "completed"
+        events = store.events_after(sid, tid, None)
+        assert completed["delta_count"] == sum(e["kind"] in {"answer.delta", "assistant.delta"} for e in events) > 0
         held = store.load_turn(sid, qid)
         assert held["_queue_steering"]["status"] == "pending"
         runtime.adapters.pop(sid).close_session()
