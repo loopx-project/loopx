@@ -541,3 +541,44 @@ def test_peer_observations_share_one_history_and_keep_separate_gaps(monkeypatch)
     )
     assert [gap["owner"] for gap in result["acceptance_gaps"] if gap.get("reason_code")] == [AGENT]
     assert count == [2]
+
+
+def test_outcome_transport_does_not_ship_unrelated_history(monkeypatch):
+    from loopx.control_plane.goals.goal_frontier import replan_rules
+
+    original = material_run()
+    irrelevant = "x" * (9 * 1024 * 1024)
+    run = {**original, "host_output": irrelevant}
+    goal = {"id": GOAL, "latest_runs": [run], "semantic_history": {"agents": [
+        {"agent_id": AGENT, "latest_vision_run": run, "latest_outcome_vision_checkpoint_run": run},
+    ]}}
+    expected = project_outcome_continuity(goal_id=GOAL, agent_id=AGENT, agent_vision=None, run=original)
+    evaluate = replan_rules._evaluate
+    sizes = []
+
+    def observe(operation, **payload):
+        sizes.append(len(json.dumps(payload)))
+        return evaluate(operation, **payload)
+
+    monkeypatch.setattr(replan_rules, "_evaluate", observe)
+
+    def project(*agents):
+        return replan_rules.project_goal_outcomes(
+            goal_id=GOAL, status_payload={"run_history": {"goals": [goal]}},
+            lanes=[{"agent_id": agent} for agent in agents],
+        )
+
+    assert expected["checkpoint"] is not None
+    assert project(AGENT) == [expected]
+    # Even an empty semantic index is authoritative for named lanes.
+    goal["semantic_history"] = {"agents": []}
+    assert project(AGENT)[0]["checkpoint"] is None
+    anonymous = deepcopy(original)
+    for section in (anonymous, anonymous["agent_vision"], anonymous["vision_checkpoint"]):
+        section.pop("agent_id")
+    goal["latest_runs"].append(anonymous)
+    named, unscoped = project(AGENT, None)
+    assert named["checkpoint"] is None and unscoped["checkpoint"] is not None
+    del goal["semantic_history"]
+    assert project(AGENT) == [expected]
+    assert max(sizes) < 16_384
