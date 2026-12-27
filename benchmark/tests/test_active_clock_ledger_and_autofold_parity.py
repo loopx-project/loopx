@@ -165,33 +165,18 @@ def test_ledger_fails_closed_on_overlap_private_paths_and_unknown_denominators(t
 
 
 def test_ts_owned_auto_fold_resume_readiness_matches_vliw_empirical_cases() -> None:
-    # 1. Early VLIW checkpoint (105,576 / 475,000 = 22.23% < 75%) -> TS KeepRaw below watermark
-    early = verify_auto_fold_resume_readiness(
-        occupied_tokens=105576,
-        context_window=475000,
-        high_watermark_ratio=0.75,
-        anchor_committed=True,
-    )
-    assert early["ts_decision"] == "keep_raw"
-    assert early["ts_fallback_reason"] == "context_below_high_watermark"
-    assert early["ready_for_auto_fold_ablation"] is False
+    def check(**kwargs):
+        return verify_auto_fold_resume_readiness(context_window=475000, high_watermark_ratio=0.75, **kwargs)
 
-    # 2. Mid VLIW checkpoint (337,231 / 475,000 = 71.00% < 75%) -> TS KeepRaw below watermark
-    mid = verify_auto_fold_resume_readiness(
-        occupied_tokens=337231,
-        context_window=475000,
-        high_watermark_ratio=0.75,
-        anchor_committed=True,
-    )
-    assert mid["ts_decision"] == "keep_raw"
-    assert mid["ts_fallback_reason"] == "context_below_high_watermark"
-    assert mid["ready_for_auto_fold_ablation"] is False
+    for occupied in (105576, 337231):  # Early and mid checkpoints below the watermark.
+        below = check(occupied_tokens=occupied, anchor_committed=True)
+        assert below["ts_decision"] == "keep_raw"
+        assert below["ts_fallback_reason"] == "context_below_high_watermark"
+        assert below["ready_for_auto_fold_ablation"] is False
 
     # 3. Deep VLIW turn 55 tool-schema stripped counterexample (345,745 / 475,000 = 72.79% < 75%)
-    stripped = verify_auto_fold_resume_readiness(
+    stripped = check(
         occupied_tokens=345745,
-        context_window=475000,
-        high_watermark_ratio=0.75,
         anchor_committed=True,
         checkpoint_tool_flags={"shell_tool": True, "unified_exec": True, "multi_agent": False},
         resume_tool_flags={"shell_tool": False, "unified_exec": False, "multi_agent": False},
@@ -204,10 +189,8 @@ def test_ts_owned_auto_fold_resume_readiness_matches_vliw_empirical_cases() -> N
     assert "tool_schema_stripped:shell_tool,unified_exec" in stripped["blocking_reasons"]
 
     # 4. Deep VLIW turn 54 sealed (368,048 / 475,000 = 77.48% >= 75%) without committed anchor -> missing_revert_anchor
-    uncommitted = verify_auto_fold_resume_readiness(
+    uncommitted = check(
         occupied_tokens=368048,
-        context_window=475000,
-        high_watermark_ratio=0.75,
         anchor_committed=False,
     )
     assert uncommitted["ts_decision"] == "keep_raw"
@@ -215,10 +198,8 @@ def test_ts_owned_auto_fold_resume_readiness_matches_vliw_empirical_cases() -> N
     assert uncommitted["ready_for_auto_fold_ablation"] is False
 
     # 5. Deep VLIW turn 54 sealed (368,048 / 475,000) with committed tool anchor + preserved tool schema -> FoldToReceipt
-    ready = verify_auto_fold_resume_readiness(
+    ready = check(
         occupied_tokens=368048,
-        context_window=475000,
-        high_watermark_ratio=0.75,
         anchor_committed=True,
         checkpoint_tool_flags={"shell_tool": True, "unified_exec": True, "multi_agent": False},
         resume_tool_flags={"shell_tool": True, "unified_exec": True, "multi_agent": False},
@@ -233,10 +214,8 @@ def test_ts_owned_auto_fold_resume_readiness_matches_vliw_empirical_cases() -> N
     assert ready["blocking_reasons"] == []
 
     # 6. Above watermark + committed anchor, but tool schema stripped -> still fail-closed!
-    above_but_stripped = verify_auto_fold_resume_readiness(
+    above_but_stripped = check(
         occupied_tokens=368048,
-        context_window=475000,
-        high_watermark_ratio=0.75,
         anchor_committed=True,
         checkpoint_tool_flags={"shell_tool": True, "unified_exec": True},
         resume_tool_flags={"shell_tool": True, "unified_exec": False},

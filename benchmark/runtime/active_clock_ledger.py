@@ -536,59 +536,33 @@ class ActiveClockLedger:
         active_compute_verified = (not open_span_active) and retry_splitting_verified and len(self._records) > 0
         active_budget_met = active_compute_verified and active_s >= float(min_active)
 
-        # 3-dimensional control-plane overhead (<5% strict ceiling). Never fabricate 0 on missing/zero denominators.
-        # Compute exact unrounded ratios for threshold comparison while preserving None when active_s == 0.
-        wall_denom = active_s + ctrl_s
-        raw_wall_ratio: float | None = (ctrl_s / wall_denom) if active_s > 0.0 and wall_denom > 0.0 else None
-        wall_ratio: float | None = round(raw_wall_ratio, 6) if raw_wall_ratio is not None else None
-        wall_within: bool | None = (raw_wall_ratio < max_ratio) if raw_wall_ratio is not None else None
+        def dimension(part: float | None, total: float | None) -> dict[str, Any]:
+            # Compare before rounding. Missing measurements have no verdict.
+            ratio = part / float(total) if part is not None and total else None
+            return {
+                "numerator": part,
+                "denominator": round(total, 6) if total is not None else None,
+                "ratio": round(ratio, 6) if ratio is not None else None,
+                "within_limit": ratio < max_ratio if ratio is not None else None,
+            }
 
-        tool_ratio: float | None = None
-        tool_within: bool | None = None
-        if control_plane_tool_calls is not None or total_tool_calls is not None:
-            if control_plane_tool_calls is not None:
-                cp_tools = _require_non_negative_int(control_plane_tool_calls, "control_plane_tool_calls")
-            else:
-                cp_tools = None
-            if total_tool_calls is not None:
-                tot_tools = _require_non_negative_int(total_tool_calls, "total_tool_calls")
-            else:
-                tot_tools = None
-            if cp_tools is not None and tot_tools is not None:
-                if cp_tools > tot_tools:
-                    raise ValueError("control_plane_tool_calls cannot exceed total_tool_calls")
-                if tot_tools > 0:
-                    raw_tool_ratio = cp_tools / float(tot_tools)
-                    tool_ratio = round(raw_tool_ratio, 6)
-                    tool_within = raw_tool_ratio < max_ratio
+        def counters(metric: str, part: int | None, total: int | None) -> dict[str, Any]:
+            if part is not None:
+                _require_non_negative_int(part, f"control_plane_{metric}")
+            if total is not None:
+                _require_non_negative_int(total, f"total_{metric}")
+            if part is not None and total is not None and part > total:
+                raise ValueError(f"control_plane_{metric} cannot exceed total_{metric}")
+            return dimension(part, total)
 
-        ctx_ratio: float | None = None
-        ctx_within: bool | None = None
-        if control_plane_context_tokens is not None or total_context_tokens is not None:
-            if control_plane_context_tokens is not None:
-                cp_ctx = _require_non_negative_int(control_plane_context_tokens, "control_plane_context_tokens")
-            else:
-                cp_ctx = None
-            if total_context_tokens is not None:
-                tot_ctx = _require_non_negative_int(total_context_tokens, "total_context_tokens")
-            else:
-                tot_ctx = None
-            if cp_ctx is not None and tot_ctx is not None:
-                if cp_ctx > tot_ctx:
-                    raise ValueError("control_plane_context_tokens cannot exceed total_context_tokens")
-                if tot_ctx > 0:
-                    raw_ctx_ratio = cp_ctx / float(tot_ctx)
-                    ctx_ratio = round(raw_ctx_ratio, 6)
-                    ctx_within = raw_ctx_ratio < max_ratio
-
-        dim_results = (wall_within, tool_within, ctx_within)
-        all_dims_known = all(flag is not None for flag in dim_results)
-        if any(flag is False for flag in dim_results):
-            all_dims_within: bool | None = False
-        elif all_dims_known:
-            all_dims_within = True
-        else:
-            all_dims_within = None
+        dimensions = {
+            "wall_seconds": dimension(ctrl_s, active_s + ctrl_s if active_s > 0 else None),
+            "tool_calls": counters("tool_calls", control_plane_tool_calls, total_tool_calls),
+            "context_tokens": counters("context_tokens", control_plane_context_tokens, total_context_tokens),
+        }
+        verdicts = [dim["within_limit"] for dim in dimensions.values()]
+        all_dims_known = None not in verdicts
+        all_dims_within = False if False in verdicts else (True if all_dims_known else None)
 
         return {
             "schema_version": SUMMARY_SCHEMA_VERSION,
@@ -612,24 +586,7 @@ class ActiveClockLedger:
             "active_budget_met": active_budget_met,
             "control_plane_overhead": {
                 "max_overhead_ratio": max_ratio,
-                "wall_seconds": {
-                    "numerator": ctrl_s,
-                    "denominator": round(wall_denom, 6) if active_s > 0.0 else None,
-                    "ratio": wall_ratio,
-                    "within_limit": wall_within,
-                },
-                "tool_calls": {
-                    "numerator": control_plane_tool_calls,
-                    "denominator": total_tool_calls,
-                    "ratio": tool_ratio,
-                    "within_limit": tool_within,
-                },
-                "context_tokens": {
-                    "numerator": control_plane_context_tokens,
-                    "denominator": total_context_tokens,
-                    "ratio": ctx_ratio,
-                    "within_limit": ctx_within,
-                },
+                **dimensions,
                 "all_dimensions_measured": all_dims_known,
                 "all_dimensions_within_limit": all_dims_within,
             },
