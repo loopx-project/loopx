@@ -117,7 +117,8 @@ function resumeTimestamp(value: unknown): ResumeTimestamp | null {
 
 function parsedResumeAt(value: string): ResumeTimestamp | null {
   if (!value.toLowerCase().startsWith("resume_at:")) return null;
-  return resumeTimestamp(value.slice("resume_at:".length));
+  const timestamp = value.slice("resume_at:".length);
+  return timestamp === timestamp.trimStart() ? resumeTimestamp(timestamp) : null;
 }
 
 interface TodoItem extends JsonObject {

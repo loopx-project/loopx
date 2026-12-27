@@ -2,7 +2,7 @@ import { EffectiveAction, type EffectiveActionValue } from "./effective_action.g
 import { createHash } from "node:crypto";
 import { basename, isAbsolute, join } from "node:path";
 
-import type { JsonObject } from "../effect_program.ts";
+import { settlementIdentityPayload, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   commitQuotaAccountingArtifactTransaction,
@@ -145,7 +145,7 @@ function stableValue(value: unknown): unknown {
   if (!object) return value;
   return Object.fromEntries(
     Object.entries(object)
-      .sort(([left], [right]) => left.localeCompare(right))
+      .sort(([left], [right]) => left.localeCompare(right, "en-US"))
       .map(([key, child]) => [key, stableValue(child)]),
   );
 }
@@ -679,14 +679,17 @@ function buildSpendRecord(
     );
     if (todoId) record.todo_id = todoId;
     const identity = jsonObject(request.preview.settlement_identity);
-    if (replanId) {
-      record.replan_obligation_id = replanId;
-      // The native settlement command has no explicit provider ref. Retain
-      // the same derived debit locator as the Turn driver for confirmation.
-      if (!effectRef && identity?.binding_kind === "autonomous_replan" &&
-          identity.goal_id === request.goal_id && identity.agent_id === request.resolved_agent_id &&
-          identity.replan_obligation_id === replanId && identity.turn_instance_id === turnInstanceId &&
-          typeof identity.effect_id === "string" && request.effect_id === `${identity.effect_id}#quota_spend`) {
+    if (replanId) record.replan_obligation_id = replanId;
+    // Native settlement has no provider ref. Delayed confirmation needs the
+    // debit locator, but only for the exact settlement that owns this Turn.
+    if (!effectRef && identity && request.resolved_agent_id && (todoId || replanId) &&
+        !(todoId && replanId) && !request.preview.work_lane_obligation_id) {
+      const expected = settlementIdentityPayload({
+        goal_id: request.goal_id, agent_id: request.resolved_agent_id,
+        turn_instance_id: turnInstanceId, todo_id: todoId, replan_obligation_id: replanId,
+      });
+      if (canonicalJson(identity) === canonicalJson(expected) &&
+          request.effect_id === `${expected.effect_id}#quota_spend`) {
         record.effect_ref = request.effect_id;
         quotaEvent.effect_ref = request.effect_id;
       }
