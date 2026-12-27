@@ -344,6 +344,21 @@ def governance_replan_context(
         ]
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
+    if actor.get("schema_version") == "loopx_steward_managed_actor_v0":
+        try:
+            from .steward_monitor_signals import observe_steward_delegations_for_planning
+            from .steward_turn_common import steward_monitor_for
+
+            monitor = steward_monitor_for(host.controller)
+            followthrough = observe_steward_delegations_for_planning(
+                monitor.controller,
+                actor=actor,
+                session_scope_for_actor=monitor._session_scope_for_actor,
+            )
+            if followthrough is not None:
+                payload["delegation_followthrough"] = followthrough
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError):
+            payload["delegation_followthrough"] = {"observation_incomplete": True}
     return payload
 
 

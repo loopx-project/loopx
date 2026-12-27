@@ -414,7 +414,7 @@ def test_http_steward_monitor_standard_presets_toggle_custom_isolation_and_legac
         code, applied = request(route, {**opt_in, "plan_id": preview["plan"]["plan_id"], "execute": True})
         assert code == 200 and applied["applied"] is True
         assert [p["enabled"] for p in applied["presets"]] == [True, True, True]
-        assert [p["cadence_minutes"] for p in applied["presets"]] == [120, 720, 1440]
+        assert [p["cadence_minutes"] for p in applied["presets"]] == [120, 120, 1440]
 
         # Verify persisted signal scopes for delegation & dynamic stalled-PR presets.
         deleg_scope = read_steward_monitor_scope(
@@ -523,3 +523,135 @@ def test_http_steward_monitor_standard_presets_toggle_custom_isolation_and_legac
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_governance_replan_context_surfaces_steward_delegations_without_extra_timer(
+    steward: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Managed Steward planning turns reuse evaluateDelegationObservation read-only."""
+    from tests.test_native_steward_managed_mode import original, storage
+
+    from loopx.capabilities.native_chat.steward_turn_context import governance_replan_context
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    _store, runtime, _, _transport, binding, _, _ = steward
+    sid, managed = original(steward)
+    storage(runtime, "sqlite")
+
+    reg = json.loads(runtime.registry_path.read_text(encoding="utf-8"))
+    reg["goals"].append(
+        {
+            "id": "planning-target-goal",
+            "status": "active",
+            "repo": str(tmp_path / "planning-target-goal"),
+            "coordination": {"registered_agents": ["worker-a"]},
+        }
+    )
+    runtime.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+
+    prep_preview = managed.prepare(binding["binding_id"], session_id=sid)["plan"]
+    actor = managed.prepare(
+        binding["binding_id"],
+        session_id=sid,
+        expected_plan_id=prep_preview["plan_id"],
+        execute=True,
+    )["actor"]
+    host = SimpleNamespace(controller=runtime)
+
+    current_time = datetime(2026, 12, 24, 15, 0, 0, tzinfo=timezone.utc)
+    rows_state: dict[str, Any] = {"rows": [], "fail": False}
+
+    def fake_query(
+        root: Any,
+        reg_path: Any,
+        *,
+        goal_ids: Any,
+        owner_scope: bool,
+        offset: int = 0,
+        limit: int = 12,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        del root, reg_path
+        assert isinstance(owner_scope, bool)
+        assert "planning-target-goal" in goal_ids
+        if rows_state["fail"]:
+            raise OSError("transient tracking store failure")
+        page = rows_state["rows"][offset : offset + limit]
+        return {
+            "observed_at": current_time.isoformat(),
+            "rows": [dict(row) for row in page],
+            "matched": len(rows_state["rows"]),
+            "coverage": {"scan_complete": True, "unreadable": 0},
+        }
+
+    monkeypatch.setattr(steward_monitor_signals, "now_utc", lambda: current_time)
+    monkeypatch.setattr("loopx.capabilities.manager_context.tracking.query", fake_query)
+
+    # 1. Idle (zero outgoing delegations) -> delegation_followthrough omitted to keep prompts lean.
+    idle_ctx = governance_replan_context(host, actor, {})
+    assert "delegation_followthrough" not in idle_ctx
+
+    # 2. Stalled unacknowledged + interim milestone with remaining_work -> both surfaced via shared TS observer.
+    stalled_req_id = "2" * 64
+    interim_req_id = "3" * 64
+    rows_state["rows"] = [
+        {
+            "request_id": stalled_req_id,
+            "goal_id": "planning-target-goal",
+            "agent_id": "worker-a",
+            "request_revision": 1,
+            "inbox_state": "pending",
+            "delivery": {"status": "delivered", "at": "2026-12-24T09:00:00Z"},
+            "read": {"status": "not_recorded", "at": None},
+            "decision": {"status": "not_recorded", "at": None},
+            "return_replies": [],
+            "linked_todos": [],
+            "warnings": [],
+        },
+        {
+            "request_id": interim_req_id,
+            "goal_id": "planning-target-goal",
+            "agent_id": "worker-a",
+            "request_revision": 1,
+            "inbox_state": "awaiting_conclusion",
+            "delivery": {"status": "delivered", "at": "2026-12-24T08:00:00Z"},
+            "read": {"status": "supplied_to_receiver", "at": "2026-12-24T08:05:00Z"},
+            "decision": {"status": "adopt", "at": "2026-12-24T08:10:00Z"},
+            "remaining_work": {"summary": "Await review", "resume_when": "Review posted"},
+            "return_replies": [
+                {
+                    "phase": "conclusion",
+                    "result_key": "conclusion-001",
+                    "request_revision": 1,
+                    "recorded_at": "2026-12-24T13:30:00Z",
+                    "remaining_work": {"summary": "Await review"},
+                }
+            ],
+            "linked_todos": [{"todo_id": "todo_open_plan", "status": "open"}],
+            "evidence_refs": ["pr-12330"],
+            "warnings": [],
+        },
+    ]
+
+    plan_ctx = governance_replan_context(host, actor, {})
+    ft = plan_ctx.get("delegation_followthrough")
+    assert isinstance(ft, dict)
+    assert ft["observation_incomplete"] is False
+    assert ft["summary"]["stalled_unacknowledged_count"] == 1
+    assert ft["summary"]["interim_conclusion_count"] == 1
+    assert ft["stalled_unacknowledged"][0]["request_id"] == stalled_req_id
+    assert ft["stalled_unacknowledged"][0]["auto_nudge_eligible"] is True
+    assert ft["stalled_unacknowledged"][0]["followup_key"] == f"{stalled_req_id}.1.unacknowledged"
+    assert len(ft["interim_conclusions"]) == 1
+    assert ft["interim_conclusions"][0]["request_id"] == interim_req_id
+    assert ft["interim_conclusions"][0]["open_linked_todo_ids"] == ["todo_open_plan"]
+    assert ft["interim_conclusions"][0]["evidence_refs"] == ["pr-12330"]
+
+    # 3. Non-steward managed actors stay untouched (default-off parity).
+    non_steward = {**actor, "schema_version": "loopx_managed_session_actor_v0"}
+    assert "delegation_followthrough" not in governance_replan_context(host, non_steward, {})
+
+    # 4. Transient read errors fail closed with observation_incomplete=True.
+    rows_state["fail"] = True
+    incomplete_ctx = governance_replan_context(host, actor, {})
+    assert incomplete_ctx["delegation_followthrough"] == {"observation_incomplete": True}

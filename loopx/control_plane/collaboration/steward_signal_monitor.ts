@@ -922,9 +922,14 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     && !includePortfolio
     && !includeInbox
     && hashedRepoItems === null;
-  // Healthy work and exhausted or owner-gated stalls update the cursor quietly.
+  // Healthy work and exhausted or owner-gated stalls update the cursor quietly,
+  // while newly delivered interim conclusions carrying remaining_work surface once.
+  const interimConclusions = Array.isArray(delegationEval?.hashedBuckets.interim_conclusions)
+    ? delegationEval.hashedBuckets.interim_conclusions
+    : [];
   const materialChange = previousHash !== resultHash && (!pureDelegation
     || delegationEval.buckets.newly_concluded.length > 0
+    || interimConclusions.length > 0
     || delegationEval.buckets.stalled_unacknowledged.some(row => row.auto_nudge_eligible)
     || delegationEval.buckets.stalled_in_flight.some(row => row.auto_nudge_eligible));
   return {

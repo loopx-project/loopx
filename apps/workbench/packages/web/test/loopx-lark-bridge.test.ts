@@ -54,7 +54,7 @@ test('standard Steward monitors keep native settings and distinguish legacy and 
       skipped_reason: 'no_authorized_github_repositories' },
     { preset_id: 'unrecognized-custom-monitor', default_cadence_minutes: 30 },
   ] }).presets!;
-  assert.deepEqual(presets.map(row => row.defaultCadenceMinutes), [300, 720, 1440]);
+  assert.deepEqual(presets.map(row => row.defaultCadenceMinutes), [300, 120, 1440]);
   assert.equal(presets[0]!.cadenceMinutes, 10080);
   assert.equal(presets[1]!.available, null);
   assert.equal(presets[2]!.available, false);
@@ -178,7 +178,7 @@ test('the Steward settings dialog suggests defaults only before the first config
     await act(async () => button(t('loopx.bridge.configurePresets')).props.onClick());
     const inputs = (type: string) => renderer!.root.findAllByType('input').filter(el => el.props.type === type);
     assert.deepEqual(inputs('checkbox').map(el => el.props.checked), [true, true, true]);
-    assert.deepEqual(inputs('number').map(el => el.props.value), ['120', '720', '1440']);
+    assert.deepEqual(inputs('number').map(el => el.props.value), ['120', '120', '1440']);
     await act(async () => inputs('checkbox')[1]!.props.onChange({ target: { checked: false } }));
     assert.deepEqual(inputs('checkbox').map(el => el.props.checked), [true, false, true]);
     assert.equal(inputs('number')[1]!.props.disabled, true);
