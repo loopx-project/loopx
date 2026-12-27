@@ -970,12 +970,13 @@ export function parseHeldLocks(raw: unknown): HeldLockHandoff[] {
   });
 }
 
-// Upgrades exclude new admissions. Concurrent queue writers may share the
-// pending acquisition, but never a Session lock, payload or result. Close the
-// group before lock acquisition so late callers get their own wait budget.
+// Share the activation fence across overlapping submissions. Only a fresh
+// acquisition can accept waiters (at most 1% of the lock budget is spent).
+// Once acquired, close on first exit so arrivals cannot starve an upgrade.
 const pendingAdmissions = new Map<string, {
   grant: ReturnType<typeof acquireFileMutationLock>;
   writers: number;
+  joinUntil: number;
 }>();
 
 export async function withQueueAdmission<T>(
@@ -986,19 +987,21 @@ export async function withQueueAdmission<T>(
   const target = paths.runtimeActivationPath;
   const session = sessionPath(paths, sessionId);
   let batch = pendingAdmissions.get(target);
-  if (!batch) {
+  if (!batch || performance.now() > batch.joinUntil) {
     const grant = assertContainedNonSymlink(paths, target)
-      .finally(() => pendingAdmissions.delete(target))
       .then(() => acquireFileMutationLock(target));
-    batch = { grant, writers: 0 };
+    batch = { grant, writers: 0, joinUntil: performance.now() + 50 };
     pendingAdmissions.set(target, batch);
   }
   batch.writers++;
-  const lock = await batch.grant;
+  let lock;
   try {
+    lock = await batch.grant;
+    batch.joinUntil = Infinity;
     return await withChatLocks(paths, [session], operation);
   } finally {
-    if (--batch.writers === 0) {
+    if (pendingAdmissions.get(target) === batch) pendingAdmissions.delete(target);
+    if (--batch.writers === 0 && lock) {
       await releaseFileMutationLock(target, lock.token, null, true);
     }
   }
