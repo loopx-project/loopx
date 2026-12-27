@@ -23,6 +23,7 @@ from ..capabilities.machine_configuration.builtins import (
 from ..capabilities.machine_configuration.store import read_machine_configuration
 from ..capabilities.pr_review_queue.model_coverage import current_review_model_family
 from ..capabilities.pr_review_queue.result_check import check_review_result
+from ..capabilities.pr_review_queue.review_body import review_agent_header
 from ..capabilities.pr_review_queue.readiness_observation import (
     observation_key,
     read_readiness_observations,
@@ -1000,13 +1001,6 @@ def handle_pr_review_command(
             payload["failed_repositories"] = list(exc.failed_repositories)
     # Publish execution provenance only on packets that ask for work.
     resolved_role = payload.get("request", {}).get("reviewer_role") if isinstance(payload.get("request"), dict) else None
-    if resolved_role:
-        for item in payload.get("pull_requests", []):
-            plan = item.get("review_plan")
-            if isinstance(plan, dict) and isinstance(plan.get("result_template"), dict):
-                reviewer_tpl = plan["result_template"].get("reviewer")
-                if isinstance(reviewer_tpl, dict):
-                    reviewer_tpl["declared_review_role"] = resolved_role
     if not args.fixture and any(item.get("review_action_kind") for item in payload.get("pull_requests", [])):
         if execution is None:
             execution = _current_reviewer_execution_identity()
@@ -1020,7 +1014,15 @@ def handle_pr_review_command(
                         "declared_model": execution["model"], "declared_provider": execution["provider"],
                         "declared_reasoning_effort": execution["reasoning_effort"],
                         "execution_observation_id": execution["observation_id"],
-                        **({"declared_review_role": resolved_role} if resolved_role else {}),
                     }
+    if resolved_role:
+        for item in payload.get("pull_requests", []):
+            template = (item.get("review_plan") or {}).get("result_template")
+            if template:
+                reviewer = template["reviewer"]
+                reviewer["declared_review_role"] = resolved_role
+                header = review_agent_header(review_agent_id, resolved_role, item["head_oid"], reviewer)
+                if header:
+                    template["review_body"] = header + "\n\n"
     print_payload(payload, output_format(args), render_pr_review_markdown)
     return 0 if payload.get("ok") else 1
