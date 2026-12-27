@@ -33,6 +33,7 @@ export interface Receipt { operationId: string; contractRevision: number; contra
 
 /** Checks the owner configured. Absent when only the default outcome requirements exist. */
 export interface Checks {
+  outcomeId?: string;
   revision: number;
   digest: string;
   objective: string;
@@ -187,39 +188,32 @@ function parseOutcomes(raw: unknown): Outcome[] {
 export function resolveAcceptanceTreeView(contract: Contract | null | undefined): AcceptanceTreeView | null {
   if (!contract) return null;
   if (contract.acceptanceTree) return contract.acceptanceTree;
-  const gates: GateNodeView[] = [];
-  const seen = new Set<string>();
-  if (contract.checks) {
-    for (const c of criterionStates(contract.checks)) {
-      seen.add(c.id);
-      gates.push({
-        id: c.id,
-        title: c.description || c.id,
-        tier: 'default_on',
-        verdict: c.state === 'accepted' ? 'passed' : c.state === 'failed' ? 'failed' : 'unverified',
-        thresholdLabel: null,
-        counterexampleRef: null,
-        sealedHoldout: false,
-        externalPackId: null,
-        addedBy: 'owner',
-      });
-    }
+  const checks = contract.checks;
+  const criteria = checks ? criterionStates(checks) : [];
+  const gates = criteria.map(c => fallbackGate(c.id, c.description || c.id, c.state, 'owner'));
+  const byId = new Map(criteria.map((c, i) => [c.id, { criterion: c, gate: gates[i] }]));
+  // Requirement ids are unique only within their outcome.
+  const counts = new Map<string, number>();
+  for (const out of contract.outcomes) {
+    for (const req of out.requirements) counts.set(req.id, (counts.get(req.id) ?? 0) + 1);
   }
   for (const out of contract.outcomes) {
     for (const req of out.requirements) {
-      if (seen.has(req.id)) continue;
-      seen.add(req.id);
-      gates.push({
-        id: req.id,
-        title: req.description || req.id,
-        tier: 'default_on',
-        verdict: req.status === 'accepted' ? 'passed' : req.status === 'failed' ? 'failed' : 'unverified',
-        thresholdLabel: null,
-        counterexampleRef: null,
-        sealedHoldout: false,
-        externalPackId: null,
-        addedBy: 'cold_start',
-      });
+      const match = byId.get(req.id);
+      const repeated = (counts.get(req.id) ?? 0) > 1;
+      const label = req.description || req.id;
+      if (match && checks?.outcomeId === out.id && req.description && match.criterion.description === req.description) {
+        // Keep stale/failed checks visible. A successful check alone cannot
+        // fill missing work coverage in the requirement projected by Core.
+        if (match.gate.verdict === 'passed') match.gate.verdict = gateVerdict(req.status);
+        if (repeated) match.gate.title = out.id + ' · ' + label;
+        continue;
+      }
+      // Native identifiers cannot contain '/', so a scoped display key cannot
+      // shadow an owner gate. Leave unambiguous legacy focus targets intact.
+      const scoped = repeated || !!match;
+      gates.push(fallbackGate(scoped ? out.id + '/' + req.id : req.id,
+        scoped ? out.id + ' · ' + label : label, req.status, 'cold_start'));
     }
   }
   if (gates.length === 0) return null;
@@ -238,6 +232,18 @@ export function resolveAcceptanceTreeView(contract: Contract | null | undefined)
   };
 }
 
+function gateVerdict(state: AcceptanceStatus): GateNodeView['verdict'] {
+  return state === 'accepted' ? 'passed' : state === 'failed' ? 'failed' : 'unverified';
+}
+
+function fallbackGate(id: string, title: string, state: AcceptanceStatus, addedBy: GateNodeView['addedBy']): GateNodeView {
+  return {
+    id, title, addedBy, tier: 'default_on',
+    verdict: gateVerdict(state),
+    thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null,
+  };
+}
+
 /** The contract as the owner supplies it; `{}` (nothing declared) is a contract with nothing in it, not an error. */
 export function parseContract(raw: unknown): Contract | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
@@ -248,7 +254,9 @@ export function parseContract(raw: unknown): Contract | null {
   if (Array.isArray(c.criteria)) {
     const v = record(c.verification);
     const scope = record(c.scope).kind;
+    const outcomeId = text(c.outcome_id);
     checks = {
+      ...(outcomeId ? { outcomeId } : {}),
       revision: Number(c.revision ?? 0), digest: String(c.digest ?? ''), objective: text(c.objective) ?? '', status: status(c.status),
       scope: scope === 'goal' || scope === 'all_advancement' || scope === 'selected_work' ? scope : null,
       criteria: c.criteria.map(item => {
