@@ -9,7 +9,9 @@ by ``reward_rendering_policy.ts`` under ``runtime.reward_rendering.project``.
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from enum import Enum
@@ -18,14 +20,11 @@ from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
 from .run_compaction import HUMAN_REWARD_LESSON_STRUCTURED_SCOPE_FIELDS
 
-REWARD_VALUES = {"positive", "negative", "mixed", "neutral"}
-LESSON_KINDS = {
-    "route",
-    "priority",
-    "benchmark_protocol",
-    "safety_boundary",
-    "operating_rule",
-}
+_CONTRACT = json.loads(
+    (Path(__file__).parent.parent / "human_reward_contract.json").read_text(encoding="utf-8")
+)
+REWARD_VALUES = tuple(_CONTRACT["values"])
+LESSON_KINDS = frozenset(_CONTRACT["lesson_kinds"])
 
 _POLICY_METHOD = "runtime.reward_rendering.project"
 _REQUEST_SCHEMA = "reward_rendering_policy_request_v0"

@@ -74,7 +74,7 @@ def register_project_lifecycle_commands(
 
     if command is None or command == "reward":
         from ..control_plane.actor_identity import OWNER_CONTROLLER_ACTOR_CHOICES
-        from ..feedback import LESSON_KINDS
+        from ..feedback import LESSON_KINDS, REWARD_VALUES
 
         reward_parser = subparsers.add_parser(
             "reward",
@@ -99,7 +99,7 @@ def register_project_lifecycle_commands(
         reward_parser.add_argument(
             "--reward",
             required=True,
-            choices=["positive", "negative", "mixed", "neutral"],
+            choices=REWARD_VALUES,
             help="Compact reward polarity.",
         )
         reward_parser.add_argument(

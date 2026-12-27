@@ -10,6 +10,7 @@
  * Markdown report rendering.
  */
 
+import contract from "../human_reward_contract.json" with {type: "json"};
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   requireJsonObject,
@@ -22,20 +23,8 @@ export const REWARD_RENDERING_POLICY_REQUEST_SCHEMA =
 export const REWARD_RENDERING_POLICY_RESULT_SCHEMA =
   "reward_rendering_policy_result_v0";
 
-export const REWARD_VALUES = new Set<string>([
-  "positive",
-  "negative",
-  "mixed",
-  "neutral",
-]);
-
-export const LESSON_KINDS = new Set<string>([
-  "route",
-  "priority",
-  "benchmark_protocol",
-  "safety_boundary",
-  "operating_rule",
-]);
+export const REWARD_VALUES = new Set(contract.values);
+export const LESSON_KINDS = new Set(contract.lesson_kinds);
 
 const POLICY_OPERATIONS = [
   "compact_reward",
