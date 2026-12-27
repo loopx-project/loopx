@@ -569,6 +569,57 @@ test('steer against an unstarted active turn falls back to Core durable queue im
   assert.equal(queueCalls[0]!.operation_id, steerCalls[0]!.client_ingress_id);
   assert.equal(onTurnQueued.mock.calls.length, 1);
   assert.equal(onTurnQueued.mock.calls[0]!.arguments[0], 'queued-after-unstarted-steer');
-  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.queuedSent')));
+  assert.equal(onTurnQueued.mock.calls[0]!.arguments[1].text, '先把消息存进队列异步执行');
+  assert.equal(ui.root.findAllByProps({ 'data-queue-pending': 'true' }).length, 0);
   assert.equal(sessionStorage.getItem(retryStorageKey), null);
+});
+
+test('queue click previews the frozen input before a receipt, restores on failure and retries once', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const posts: string[] = [];
+  let respond!: (response: Response) => void;
+  ctx.mock.method(globalThis, 'fetch', async (url: string | URL, init?: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({}, { status: 404 });
+    posts.push(JSON.parse(String(init?.body)).operation_id);
+    return new Promise<Response>(resolve => { respond = resolve; });
+  });
+  const queued = ctx.mock.fn();
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: retryTarget, onHistory: () => {}, onTurnQueued: queued,
+      activeTurn: { turnId: 'current', status: 'running', eventsPath: '/events', startedAt: null },
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  const input = () => ui.root.findByType('textarea');
+  const submit = () => ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+  const preview = () => ui.root.findAllByProps({ 'data-queue-pending': 'true' });
+  const message = 'Review the layout';
+  act(() => { input().props.onChange({ target: { value: message } }); });
+  act(() => { void submit(); void submit(); });
+  assert.equal(preview().length, 1);
+  assert.ok(textOf(preview()[0]).includes(message));
+  assert.equal(preview()[0]!.findAllByType('button').length, 0);
+  assert.equal(input().props.value, '');
+  await act(async () => { await flushTicks(); });
+  assert.equal(posts.length, 1);
+  assert.equal(queued.mock.calls.length, 0);
+  await act(async () => { respond(Response.json({ ok: false }, { status: 503 })); await flushTicks(); });
+  assert.equal(preview().length, 0);
+  assert.equal(input().props.value, message);
+  assert.ok(ui.root.findByProps({ role: 'alert' }));
+  await act(async () => { void submit(); await flushTicks(); });
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1], posts[0]);
+  assert.equal(preview().length, 1);
+  await act(async () => {
+    respond(Response.json({ ok: true, session_id: retryTarget.sessionId,
+      client_turn_id: 'managed.input.' + posts[0], turn_id: 'next', status: 'queued' }));
+    await flushTicks();
+  });
+  assert.equal(preview().length, 0);
+  assert.equal(queued.mock.calls.length, 1);
+  assert.equal(queued.mock.calls[0]!.arguments[0], 'next');
+  assert.equal(input().props.value, '');
 });

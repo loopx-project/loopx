@@ -54,7 +54,7 @@ from .control_plane.runtime.run_index_duplicates import (
 from .control_plane.runtime.json_clone import clone_json_value
 from .control_plane.runtime.run_index_source import (
     RunIndexObserver, RunIndexSnapshot, TurnHistoryEntry, TurnHistorySource, read_run_index_snapshot,
-    retain_workspace_source, workspace_history_sources,
+    concurrent_status_index, retain_workspace_source, workspace_history_sources,
 )
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
@@ -664,10 +664,17 @@ def collect_history(
         if index_snapshot is None:
             if source:
                 source.entry = None
-            index_snapshot = load_index_snapshot(
-                index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
-                observe_source_revision=index_observer is not None,
-            )
+
+            def decode() -> RunIndexSnapshot:
+                return load_index_snapshot(
+                    index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
+                    observe_source_revision=index_observer is not None,
+                )
+
+            # Only the strict status path detaches nested output after selection.
+            # Keep each Turn's semantic positions and clock checks private.
+            scoped = source is not None and index_observer is not None and workspace is None
+            index_snapshot = concurrent_status_index(index_path, decode) if scoped else decode()
             if source and index_snapshot.source_revision is not None:
                 source.entry = TurnHistoryEntry(index_path, index_snapshot)
                 if workspace is not None:
