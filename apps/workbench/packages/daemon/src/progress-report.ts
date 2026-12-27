@@ -38,7 +38,7 @@ export function parseProgress(answer: string): { stage: ProgressStage; note: str
 }
 
 /** Appended to what the person sent, the way collaboration appends its own; never shown to them. */
-const BLOCK = `${MARK}\n本轮结束时，在回复最后单独写一行进度：\n[进度] 进行中|待验收|需要你：一句话说明\n进行中：还有工作要做；待验收：你认为已经做完，请用户检查；需要你：没有用户就无法继续。是否完成由用户确认，不要说已完成。\n</loopx-context>`;
+const BLOCK = `${MARK}\n本轮结束时，在回复最后单独写一行进度：\n[进度] 进行中|待验收|需要你：一句话说明\n进行中：还有工作要做；待验收：你认为已经做完，请用户检查；需要你：没有用户就无法继续。是否完成由用户确认，不要说已完成。\n若用户已明确确认验收通过、或所属 Goal 已停止/结项，本轮不要再写 [进度] 行（特别是不要重复写待验收）；简短确认即可，若 Goal 仍为活跃态可提示用户在 Goal 页或对话底部点击「验收结项」。\n</loopx-context>`;
 
 /** `gate` leaves the block out when the agent has it in view already. */
 export function progressInstructions(text: string, gate?: InjectionGate): string {

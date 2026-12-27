@@ -95,6 +95,7 @@ export function StewardOverview({
   onOpenStewardNotify,
   onOpenGoalDetail,
   activeGoalDetailId,
+  readOnlySession = false,
 }: {
   workerReview?: { api: Api; matters: Todo[]; retry?: () => void };
   token: string | undefined;
@@ -121,6 +122,7 @@ export function StewardOverview({
   /** Opens full Goal details in the docked right sidebar instead of inline inside the 340px dock. */
   onOpenGoalDetail?: (goal: LoopxGoal, opts?: { section?: GoalSection | null; reportId?: string | null }) => void;
   activeGoalDetailId?: string | null;
+  readOnlySession?: boolean;
 }) {
   const [expandedGoalId, setExpandedGoalId] = useState(focusedGoal?.goalId ?? null);
   const [tierFilter, setTierFilter] = useState<LedgerFilter>('all');
@@ -218,6 +220,7 @@ export function StewardOverview({
       section={focusedGoal?.goalId === goal.goalId ? focusedGoal.section : null}
       expanded={inlineExpanded || sidebarActive}
       renderInlineDetails={!onOpenGoalDetail}
+      readOnlySession={readOnlySession}
       onToggle={() => {
         if (onOpenGoalDetail) {
           onOpenGoalDetail(goal, focusedGoal?.goalId === goal.goalId ? { section: focusedGoal.section ?? null, reportId: focusedGoal.reportId ?? null } : undefined);
@@ -960,9 +963,9 @@ function GoalGroup({ label, count, icon, waiting = false, initiallyOpen = true, 
   </section>;
 }
 
-function GoalRow({ api, token, goal, attention, waiting, onChanged, threads, onOpenThread, defaultAgent, pickDirectory, onBrowseFiles, expanded, renderInlineDetails = true, onToggle, focused, focusSignal, section }: {
+function GoalRow({ api, token, goal, attention, waiting, onChanged, threads, onOpenThread, defaultAgent, pickDirectory, onBrowseFiles, expanded, renderInlineDetails = true, readOnlySession = false, onToggle, focused, focusSignal, section }: {
   api?: Api; token: string | undefined; goal: LoopxGoal; attention?: LoopxAttention; waiting: boolean; onChanged: () => void;
-  threads: Thread[]; onOpenThread: (threadId: string) => void; defaultAgent: string; pickDirectory?: () => Promise<string | null>; onBrowseFiles?: (threadId: string) => void; expanded: boolean; renderInlineDetails?: boolean; onToggle: () => void; focused?: boolean; focusSignal?: GoalRequest; section?: GoalSection | null;
+  threads: Thread[]; onOpenThread: (threadId: string) => void; defaultAgent: string; pickDirectory?: () => Promise<string | null>; onBrowseFiles?: (threadId: string) => void; expanded: boolean; renderInlineDetails?: boolean; readOnlySession?: boolean; onToggle: () => void; focused?: boolean; focusSignal?: GoalRequest; section?: GoalSection | null;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
   useEffect(() => { if (focused && expanded) rowRef.current?.scrollIntoView({ block: 'nearest' }); }, [focused, expanded, focusSignal]);
@@ -1009,9 +1012,9 @@ function GoalRow({ api, token, goal, attention, waiting, onChanged, threads, onO
     <div className="overview-goal-actions">
       {goal.activationState !== 'stopped' && <button type="button" className="overview-more" disabled={join.busy || (!bound && (!api || (!defaultAgent && !join.receipt)))} aria-busy={join.busy} onClick={() => void open()}>{t('loopx.overview.openConversation')}</button>}
       <button type="button" className="overview-more" aria-expanded={expanded} onClick={onToggle}>{t(expanded ? 'loopx.panel.closeGoal' : 'loopx.panel.openGoal')}</button>
-      {(goal.activationState === 'active' || goal.activationState === 'stopped') && <GoalLifecycle token={token} goal={goal} onChanged={onChanged} />}
+      {!readOnlySession && (goal.activationState === 'active' || goal.activationState === 'stopped') && <GoalLifecycle token={token} goal={goal} onChanged={onChanged} />}
     </div>
-    {expanded && renderInlineDetails && <GoalDetails token={token} goalId={goal.goalId} goal={goal} threads={threads} section={section}
+    {expanded && renderInlineDetails && <GoalDetails token={token} goalId={goal.goalId} goal={goal} threads={threads} section={section} readOnlySession={readOnlySession}
       reportId={focused ? focusSignal?.reportId ?? null : null} onChanged={onChanged} onBrowseFiles={onBrowseFiles ?? (() => {})}
       onSelectConversation={thread => onOpenThread(thread.id)} onOpenConversation={bound ? () => onOpenThread(bound.id) : undefined} />}
     {error && <p className="overview-empty overview-attention" role="alert">{error}</p>}
