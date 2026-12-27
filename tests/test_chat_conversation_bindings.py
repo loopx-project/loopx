@@ -649,11 +649,15 @@ def test_history_page_keeps_one_original_collaboration_carrier(flow, monkeypatch
     for i in range(200 - len(store.messages(sid))):
         store.append_message(sid, role="user", text=f"Independent history row {i}")
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=tid)
-    load_turn, reads = store.load_turn, []
+    load_turn, collab_turns, reads = store.load_turn, store.collaboration_turns, []
     def observed(*args):
         reads.append(args)
         return load_turn(*args)
+    def observed_batch(session_id, turn_ids):
+        reads.extend((session_id, turn_id) for turn_id in turn_ids)
+        return collab_turns(session_id, turn_ids)
     monkeypatch.setattr(store, "load_turn", observed)
+    monkeypatch.setattr(store, "collaboration_turns", observed_batch)
     first = project_chat_session_snapshot(root, store, sid, registry=registry, message_limit=200)
     assert reads == [], "A page without the original carrier must not project off-page Turns"
     assert not any(row.get("collaboration") for row in first["messages"])
