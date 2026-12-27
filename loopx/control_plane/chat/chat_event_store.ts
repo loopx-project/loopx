@@ -33,6 +33,7 @@ import {
   replaceJsonlRows,
   throwChatValueError,
   turnPath,
+  STREAM_WRITE_LOCK_MS,
   withChatLocks,
   type ChatStorePaths,
   type FileRevision,
@@ -575,7 +576,7 @@ export async function appendEventsBatch(params: JsonObject): Promise<JsonObject>
         ),
       };
     },
-    { heldLocks },
+    { heldLocks, timeoutMs: STREAM_WRITE_LOCK_MS },
   );
 }
 
