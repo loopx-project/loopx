@@ -284,3 +284,63 @@ def test_goal_overview_reopen_with_disconnected_leader(
             client.close()
         for slot in list(server._status_singleflight_slots.values()):
             slot.event.wait(8)
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_workspace_polls_share_only_the_next_fresh_read(status_server, monkeypatch, fail_first):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPConnection
+
+    from loopx.chat import status_api
+
+    server, _ = status_server
+    server.selected_goal_id = None
+    started, release = threading.Event(), threading.Event()
+    reads = []
+    revision = 1
+
+    def collect(**kwargs):
+        value = int(Path(kwargs["runtime_root_override"]).name)
+        reads.append(value)
+        if len(reads) == 1:
+            started.set()
+            assert release.wait(10)
+            if fail_first:
+                raise ValueError("unavailable")
+        return {"ok": True, "observed": value}
+
+    monkeypatch.setattr(status_api, "collect_status", collect)
+    monkeypatch.setattr(status_api, "goal_read_runtime_root", lambda _: str(server.runtime_root / str(revision)))
+
+    def fetch():
+        conn = HTTPConnection(*server.server_address, timeout=15)
+        try:
+            conn.request("GET", "/status.json")
+            with conn.getresponse() as result:
+                return result.status, json.load(result).get("observed")
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first = pool.submit(fetch)
+        try:
+            assert started.wait(5)
+            waiting = [pool.submit(fetch) for _ in range(3)]
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with status_api._STATUS_SLOTS_LOCK:
+                    slot, = server._status_singleflight_slots.values()
+                    if slot.pending and len(slot.readers) == 3:
+                        break
+                time.sleep(.01)
+            else:
+                pytest.fail("refreshes failed to join the next workspace read")
+            assert reads == [1]
+            revision = 2
+        finally:
+            release.set()
+        assert first.result() == ((500, None) if fail_first else (200, 1))
+        assert [item.result() for item in waiting] == [(200, 2)] * 3
+    revision = 3
+    assert fetch() == (200, 3)
+    assert reads == [1, 2, 3]
