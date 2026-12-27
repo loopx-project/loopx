@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -189,7 +190,9 @@ def test_premature_closeout_and_overhead_regression_prevent_improved_verdict() -
     ]
 
     report = evaluate_paired_continuation_fairness(baseline, treatment)
-    assert report.verdict == "mixed"
+    assert report.verdict == "regressed"
+    assert report.improvement_signals == ()  # Missing acceptance is not a saving.
+    assert report.net_saved_wasted_active_ms is None
     assert set(report.regression_flags) == {
         "acceptance_rate_regressed",
         "premature_closeout_regressed",
@@ -440,165 +443,102 @@ def test_partial_arm_and_3d_effort_overhead_fail_closed() -> None:
 
 
 def test_dropping_zero_turn_peer_cannot_claim_starvation_reduction() -> None:
-    base_starved = [
-        _make_record(
-            case_id="starve_case",
-            arm_id="baseline",
-            total_turns=20,
-            first_acceptance_turn=12,
-            agent_turn_counts={"a": 20, "b": 0},
-        )
-    ]
-    # 1. Identical 20/0 control -> neutral.
-    treat_same = [
-        _make_record(
-            case_id="starve_case",
-            arm_id="treatment",
-            total_turns=20,
-            first_acceptance_turn=12,
-            agent_turn_counts={"a": 20, "b": 0},
-        )
-    ]
-    same_report = evaluate_paired_continuation_fairness(base_starved, treat_same)
-    assert same_report.verdict == "neutral"
-    assert same_report.improvement_signals == ()
-
-    # 2. Omitting the zero-turn peer key in treatment MUST fail closed (never credit peer_starvation_reduced).
-    treat_dropped_peer = [
-        _make_record(
-            case_id="starve_case",
-            arm_id="treatment",
-            total_turns=20,
-            first_acceptance_turn=12,
-            agent_turn_counts={"a": 20},
-        )
-    ]
+    base = _make_record(case_id="starve_case", arm_id="baseline", agent_turn_counts={"a": 20, "b": 0})
+    same = replace(base, arm_id="treatment")
+    report = evaluate_paired_continuation_fairness([base], [same])
+    assert report.verdict == "neutral"
+    assert report.improvement_signals == ()
     with pytest.raises(ValueError, match="agent_turn_counts peer set mismatch"):
-        evaluate_paired_continuation_fairness(base_starved, treat_dropped_peer)
+        evaluate_paired_continuation_fairness([base], [replace(same, agent_turn_counts={"a": 20})])
 
-    # 3. Real rebalance 20/0 -> 10/10 over identical peers -> improved (both Jain & starvation).
-    treat_balanced = [
-        _make_record(
-            case_id="starve_case",
-            arm_id="treatment",
-            total_turns=20,
-            first_acceptance_turn=12,
-            agent_turn_counts={"a": 10, "b": 10},
-        )
-    ]
-    improved_report = evaluate_paired_continuation_fairness(base_starved, treat_balanced)
-    assert improved_report.verdict == "improved"
-    assert set(improved_report.improvement_signals) == {
-        "jain_fairness_improved",
-        "peer_starvation_reduced",
-    }
+    balanced = replace(same, agent_turn_counts={"a": 10, "b": 10})
+    improved = evaluate_paired_continuation_fairness([base], [balanced])
+    assert improved.verdict == "improved"
+    assert set(improved.improvement_signals) == {"jain_fairness_improved", "peer_starvation_reduced"}
 
 
-def test_omitted_treatment_wasted_active_ms_cannot_claim_savings(tmp_path: Path) -> None:
-    common = {
-        "case_id": "waste_case",
-        "model_id": "gpt-5.4",
-        "budget_tier": "8h_active",
-        "total_turns": 10,
-        "acceptance_met": True,
-        "first_acceptance_turn": 5,
-        "closed_proactively": False,
-        "closeout_turn": None,
-        "active_compute_ms": 1000,
-        "excluded_non_active_ms": 0,
-        "agent_turn_counts": {"a": 5, "b": 5},
-        "priority_inversion_count": 0,
-        "control_plane_overhead_ratio": 0.01,
-    }
-    base_path = tmp_path / "base.json"
-    same_path = tmp_path / "treat_400.json"
-    missing_path = tmp_path / "treat_missing.json"
-    zero_path = tmp_path / "treat_0.json"
+@pytest.mark.parametrize(("metric", "value", "gain", "loss"), [
+    ("wasted_active_ms_after_acceptance", 400, "wasted_active_compute_saved", "wasted_active_compute_increased"),
+    ("priority_inversion_count", 2, "priority_inversions_reduced", "priority_inversion_regressed"),
+])
+def test_cli_paired_measurements(tmp_path: Path, metric: str, value: int, gain: str, loss: str) -> None:
+    common = dict(case_id="paired", model_id="fixed", budget_tier="8h_active", total_turns=10,
+                  acceptance_met=True, first_acceptance_turn=5, closed_proactively=False,
+                  active_compute_ms=1000, agent_turn_counts={"a": 5, "b": 5},
+                  control_plane_overhead_ratio=0.01, priority_inversion_count=0,
+                  wasted_active_ms_after_acceptance=200)
+    del common[metric]
 
-    base_path.write_text(
-        json.dumps({"arm_id": "baseline", "cases": [{**common, "wasted_active_ms_after_acceptance": 400}]}),
-        encoding="utf-8",
+    def run(before: int | None, after: int | None) -> subprocess.CompletedProcess[str]:
+        paths = [tmp_path / "baseline.json", tmp_path / "treatment.json"]
+        for path, count in zip(paths, (before, after), strict=True):
+            case = common if count is None else {**common, metric: count}
+            path.write_text(json.dumps({"arm_id": path.stem, "cases": [case]}), encoding="utf-8")
+        return _run_cli(*paths)
+
+    for before, after in [(value, None), (None, value)]:
+        missing = run(before, after)
+        assert missing.returncode != 0
+        assert f"{metric} measurement mismatch" in missing.stderr
+    for before, after, verdict, code in [
+        (value, value, "neutral", 0), (value, 0, "improved", 0), (0, value, "regressed", 2),
+    ]:
+        result = run(before, after)
+        assert result.returncode == code, result.stderr
+        report = json.loads(result.stdout)
+        assert report["verdict"] == verdict
+        assert report["improvement_signals"] == ([gain] if before > after else [])
+        assert report["regression_flags"] == ([loss] if before < after else [])
+
+
+def test_fairer_allocation_with_more_waste_is_a_tradeoff() -> None:
+    base = _make_record(case_id="same", arm_id="a", agent_turn_counts={"a": 16, "b": 4})
+    fair = replace(base, arm_id="b", agent_turn_counts={"a": 10, "b": 10},
+                   wasted_active_ms_after_acceptance=10_000)
+    report = evaluate_paired_continuation_fairness([base], [fair])
+    assert report.verdict == "mixed"
+    assert report.regression_flags == ("wasted_active_compute_increased",)
+    assert report.improvement_signals == ("jain_fairness_improved",)
+
+
+def test_post_acceptance_metrics_require_the_same_successful_cases() -> None:
+    passed = _make_record(case_id="one", arm_id="a", wasted_active_ms_after_acceptance=400)
+    failed = replace(passed, acceptance_met=False, first_acceptance_turn=None, wasted_active_ms_after_acceptance=0)
+    other = replace(failed, case_id="two")
+    base = [passed, other]
+    treatment = [replace(other, arm_id="b", acceptance_met=True, first_acceptance_turn=20),
+                 replace(failed, arm_id="b")]
+    report = evaluate_paired_continuation_fairness(base, treatment)
+    assert report.verdict == "neutral"
+    assert report.delta_mean_unnecessary_continuation_turns is None
+    assert report.net_saved_wasted_active_ms is None
+    assert all(d.net_saved_wasted_active_ms is None for d in report.case_deltas)
+
+    # Partial coverage must not turn a known saving on one case into a total saving.
+    unknown = replace(passed, case_id="three", wasted_active_ms_measured=False, wasted_active_ms_after_acceptance=0)
+    report = evaluate_paired_continuation_fairness(
+        [passed, unknown], [replace(passed, arm_id="b", wasted_active_ms_after_acceptance=0), replace(unknown, arm_id="b")]
     )
-    same_path.write_text(
-        json.dumps({"arm_id": "treatment", "cases": [{**common, "wasted_active_ms_after_acceptance": 400}]}),
-        encoding="utf-8",
-    )
-    missing_path.write_text(
-        json.dumps({"arm_id": "treatment", "cases": [dict(common)]}),
-        encoding="utf-8",
-    )
-    zero_path.write_text(
-        json.dumps({"arm_id": "treatment", "cases": [{**common, "wasted_active_ms_after_acceptance": 0}]}),
-        encoding="utf-8",
-    )
-
-    # 1. 400 vs 400 -> neutral (exit 0).
-    p_same = _run_cli(base_path, same_path)
-    assert p_same.returncode == 0, p_same.stderr
-    assert json.loads(p_same.stdout)["verdict"] == "neutral"
-
-    # 2. 400 vs omitted -> fail closed (non-zero exit, never credits wasted_active_compute_saved).
-    p_miss = _run_cli(base_path, missing_path)
-    assert p_miss.returncode != 0
-    assert "wasted_active_ms_after_acceptance measurement mismatch" in p_miss.stderr
-
-    # 3. 400 vs explicit 0 -> improved with wasted_active_compute_saved (exit 0).
-    p_zero = _run_cli(base_path, zero_path)
-    assert p_zero.returncode == 0, p_zero.stderr
-    parsed_zero = json.loads(p_zero.stdout)
-    assert parsed_zero["verdict"] == "improved"
-    assert "wasted_active_compute_saved" in parsed_zero["improvement_signals"]
+    assert report.verdict == "neutral"
+    assert report.baseline.wasted_active_ratio is None
+    assert report.net_saved_wasted_active_ms is None
+    assert report.case_deltas[0].net_saved_wasted_active_ms == 400
+    assert "n/a" in render_continuation_fairness_markdown(report)
 
 
-def test_omitted_priority_inversion_count_cannot_claim_improvement_or_regression(tmp_path: Path) -> None:
-    common = {
-        "case_id": "inversion_case",
-        "model_id": "gpt-5.4",
-        "budget_tier": "8h_active",
-        "total_turns": 10,
-        "acceptance_met": True,
-        "first_acceptance_turn": 5,
-        "closed_proactively": False,
-        "closeout_turn": None,
-        "active_compute_ms": 1000,
-        "excluded_non_active_ms": 0,
-        "wasted_active_ms_after_acceptance": 200,
-        "agent_turn_counts": {"a": 5, "b": 5},
-        "control_plane_overhead_ratio": 0.01,
-    }
-    base_2 = tmp_path / "base_2.json"
-    base_omit = tmp_path / "base_omit.json"
-    treat_2 = tmp_path / "treat_2.json"
-    treat_omit = tmp_path / "treat_omit.json"
-    treat_0 = tmp_path / "treat_0.json"
+def test_extra_turns_and_jain_compare_only_defined_pairs() -> None:
+    base = _make_record(case_id="one", arm_id="a")
+    later = replace(base, arm_id="b", first_acceptance_turn=11)
+    report = evaluate_paired_continuation_fairness([base], [later])
+    assert report.delta_mean_unnecessary_continuation_turns == 1
+    assert report.regression_flags == ("unnecessary_continuation_increased",)
 
-    base_2.write_text(json.dumps({"arm_id": "baseline", "cases": [{**common, "priority_inversion_count": 2}]}), encoding="utf-8")
-    base_omit.write_text(json.dumps({"arm_id": "baseline", "cases": [dict(common)]}), encoding="utf-8")
-    treat_2.write_text(json.dumps({"arm_id": "treatment", "cases": [{**common, "priority_inversion_count": 2}]}), encoding="utf-8")
-    treat_omit.write_text(json.dumps({"arm_id": "treatment", "cases": [dict(common)]}), encoding="utf-8")
-    treat_0.write_text(json.dumps({"arm_id": "treatment", "cases": [{**common, "priority_inversion_count": 0}]}), encoding="utf-8")
-
-    # 1. 2 vs 2 -> neutral (exit 0).
-    p_same = _run_cli(base_2, treat_2)
-    assert p_same.returncode == 0, p_same.stderr
-    assert json.loads(p_same.stdout)["verdict"] == "neutral"
-
-    # 2. 2 vs omitted treatment -> fail closed (never claims priority_inversions_reduced).
-    p_omit_treat = _run_cli(base_2, treat_omit)
-    assert p_omit_treat.returncode != 0
-    assert "priority_inversion_count measurement mismatch" in p_omit_treat.stderr
-
-    # 3. omitted baseline vs 2 -> fail closed (never falsely reports regression / exit 2 from regression).
-    p_omit_base = _run_cli(base_omit, treat_2)
-    assert p_omit_base.returncode != 0
-    assert "priority_inversion_count measurement mismatch" in p_omit_base.stderr
-
-    # 4. 2 vs explicit 0 -> improved with priority_inversions_reduced (exit 0).
-    p_zero = _run_cli(base_2, treat_0)
-    assert p_zero.returncode == 0, p_zero.stderr
-    parsed_zero = json.loads(p_zero.stdout)
-    assert parsed_zero["verdict"] == "improved"
-    assert "priority_inversions_reduced" in parsed_zero["improvement_signals"]
+    idle = replace(base, case_id="two", agent_turn_counts={"a": 0, "b": 0})
+    busy = replace(idle, arm_id="b", agent_turn_counts={"a": 20, "b": 0})
+    report = evaluate_paired_continuation_fairness([base, idle], [busy, replace(base, arm_id="b")])
+    assert report.delta_mean_jain_fairness_index == 0
+    assert report.improvement_signals == ("peer_starvation_reduced",)
+    assert report.regression_flags == ()
 
 
 def test_overhead_ratio_over_1_non_bool_measured_flags_and_non_str_agent_keys_fail_closed() -> None:

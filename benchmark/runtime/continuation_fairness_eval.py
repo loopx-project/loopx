@@ -11,7 +11,9 @@ Implements a deterministic, domain-neutral comparative benchmark evaluator for
 
 Enforces fail-closed comparability across paired arms (identical case IDs,
 model IDs, and budget tiers) and preserves ``None`` for unmeasured ratios
-instead of fabricating ``0.0``.
+instead of fabricating ``0.0``. Compare post-acceptance work only where both
+arms passed the same case. Any net increase in measured waste (ms) or mean
+extra turns on that cohort is a regression, even if allocation improved.
 """
 from __future__ import annotations
 
@@ -296,7 +298,7 @@ class ArmFairnessSummary:
     mean_closeout_latency_turns: float | None
     total_active_compute_ms: int
     total_excluded_non_active_ms: int
-    total_wasted_active_ms: int
+    total_wasted_active_ms: int | None
     wasted_active_ratio: float | None
     multi_agent_case_count: int
     mean_jain_fairness_index: float | None
@@ -321,7 +323,7 @@ class PairedCaseDelta:
     treatment_premature_closeout: bool
     delta_unnecessary_turns: int | None
     net_saved_active_ms: int
-    net_saved_wasted_active_ms: int
+    net_saved_wasted_active_ms: int | None
     delta_jain_fairness_index: float | None
     delta_starvation_agents: int
     delta_priority_inversions: int
@@ -340,7 +342,7 @@ class PairedContinuationFairnessReport:
     delta_premature_closeout_rate: float
     delta_mean_unnecessary_continuation_turns: float | None
     net_saved_active_ms: int
-    net_saved_wasted_active_ms: int
+    net_saved_wasted_active_ms: int | None
     delta_mean_jain_fairness_index: float | None
     delta_starvation_agent_instances: int
     delta_priority_inversions: int
@@ -408,8 +410,12 @@ def summarize_arm(records: Sequence[CaseTrajectoryRecord]) -> ArmFairnessSummary
 
     total_active_ms = sum(rec.active_compute_ms for rec in records)
     total_excluded_ms = sum(rec.excluded_non_active_ms for rec in records)
-    total_wasted_ms = sum(rec.wasted_active_ms_after_acceptance for rec in records)
-    wasted_ratio = (total_wasted_ms / total_active_ms) if total_active_ms > 0 else None
+    total_wasted_ms = (
+        sum(rec.wasted_active_ms_after_acceptance for rec in accepted_cases)
+        if accepted_cases and all(rec.wasted_active_ms_measured for rec in accepted_cases)
+        else None
+    )
+    wasted_ratio = total_wasted_ms / total_active_ms if total_wasted_ms is not None and total_active_ms else None
 
     jain_values: list[float] = []
     multi_agent_cases = 0
@@ -520,16 +526,16 @@ def evaluate_paired_continuation_fairness(
                 f"Comparability violation on {case_id}: agent_turn_counts peer set mismatch "
                 f"(baseline={sorted(b_peers)} vs treatment={sorted(t_peers)})"
             )
-        if b.wasted_active_ms_measured != t.wasted_active_ms_measured:
-            raise ValueError(
-                f"Comparability violation on {case_id}: wasted_active_ms_after_acceptance measurement mismatch "
-                f"(baseline_measured={b.wasted_active_ms_measured} vs treatment_measured={t.wasted_active_ms_measured})"
-            )
-        if b.priority_inversion_count_measured != t.priority_inversion_count_measured:
-            raise ValueError(
-                f"Comparability violation on {case_id}: priority_inversion_count measurement mismatch "
-                f"(baseline_measured={b.priority_inversion_count_measured} vs treatment_measured={t.priority_inversion_count_measured})"
-            )
+        for metric, measured in (
+            ("wasted_active_ms_after_acceptance", "wasted_active_ms_measured"),
+            ("priority_inversion_count", "priority_inversion_count_measured"),
+        ):
+            left, right = getattr(b, measured), getattr(t, measured)
+            if left != right:
+                raise ValueError(
+                    f"Comparability violation on {case_id}: {metric} measurement mismatch "
+                    f"(baseline_measured={left} vs treatment_measured={right})"
+                )
 
         delta_unnecessary: int | None = None
         if b.unnecessary_continuation_turns is not None and t.unnecessary_continuation_turns is not None:
@@ -555,6 +561,8 @@ def evaluate_paired_continuation_fairness(
                 net_saved_active_ms=b.active_compute_ms - t.active_compute_ms,
                 net_saved_wasted_active_ms=(
                     b.wasted_active_ms_after_acceptance - t.wasted_active_ms_after_acceptance
+                    if delta_unnecessary is not None and b.wasted_active_ms_measured
+                    else None
                 ),
                 delta_jain_fairness_index=delta_jain,
                 delta_starvation_agents=t_starved - b_starved,
@@ -569,31 +577,14 @@ def evaluate_paired_continuation_fairness(
     delta_premature = (
         treatment_summary.premature_closeout_rate - baseline_summary.premature_closeout_rate
     )
-    delta_unnecessary_mean = (
-        (
-            treatment_summary.mean_unnecessary_continuation_turns
-            - baseline_summary.mean_unnecessary_continuation_turns
-        )
-        if (
-            treatment_summary.mean_unnecessary_continuation_turns is not None
-            and baseline_summary.mean_unnecessary_continuation_turns is not None
-        )
-        else None
-    )
-    net_saved_active = (
-        baseline_summary.total_active_compute_ms - treatment_summary.total_active_compute_ms
-    )
-    net_saved_wasted = (
-        baseline_summary.total_wasted_active_ms - treatment_summary.total_wasted_active_ms
-    )
-    delta_jain_mean = (
-        (treatment_summary.mean_jain_fairness_index - baseline_summary.mean_jain_fairness_index)
-        if (
-            treatment_summary.mean_jain_fairness_index is not None
-            and baseline_summary.mean_jain_fairness_index is not None
-        )
-        else None
-    )
+    # Independent arm means may describe disjoint sets of successful cases.
+    turns = [d.delta_unnecessary_turns for d in case_deltas if d.delta_unnecessary_turns is not None]
+    waste = [d.net_saved_wasted_active_ms for d in case_deltas if d.net_saved_wasted_active_ms is not None]
+    fairness = [d.delta_jain_fairness_index for d in case_deltas if d.delta_jain_fairness_index is not None]
+    delta_unnecessary_mean = sum(turns) / len(turns) if turns else None
+    net_saved_wasted = sum(waste) if turns and len(waste) == len(turns) else None
+    net_saved_active = baseline_summary.total_active_compute_ms - treatment_summary.total_active_compute_ms
+    delta_jain_mean = sum(fairness) / len(fairness) if fairness else None
     delta_starvation = (
         treatment_summary.total_starvation_agent_instances
         - baseline_summary.total_starvation_agent_instances
@@ -607,6 +598,10 @@ def evaluate_paired_continuation_fairness(
         regressions.append("acceptance_rate_regressed")
     if net_saved_active < 0 and delta_acceptance <= 0:
         regressions.append("active_compute_increased")
+    if net_saved_wasted is not None and net_saved_wasted < 0:
+        regressions.append("wasted_active_compute_increased")
+    if delta_unnecessary_mean is not None and delta_unnecessary_mean > 0:
+        regressions.append("unnecessary_continuation_increased")
     if delta_premature > 0:
         regressions.append("premature_closeout_regressed")
     if delta_starvation > 0:
@@ -625,7 +620,7 @@ def evaluate_paired_continuation_fairness(
         improvements.append("premature_closeout_reduced")
     if delta_unnecessary_mean is not None and delta_unnecessary_mean < 0:
         improvements.append("unnecessary_continuation_reduced")
-    if net_saved_wasted > 0:
+    if net_saved_wasted is not None and net_saved_wasted > 0:
         improvements.append("wasted_active_compute_saved")
     if delta_jain_mean is not None and delta_jain_mean > FAIRNESS_REGRESSION_TOLERANCE:
         improvements.append("jain_fairness_improved")
@@ -682,7 +677,13 @@ def _fmt_opt_float(value: float | None, digits: int = 4) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
+def _ms(value: int | None, fmt: str = "d") -> str:
+    return "n/a" if value is None else format(value, fmt)
+
+
 def render_continuation_fairness_markdown(report: PairedContinuationFairnessReport) -> str:
+    saved = report.net_saved_wasted_active_ms
+    waste_delta = _ms(-saved if saved is not None else None, "+d")
     b = report.baseline
     t = report.treatment
     lines = [
@@ -696,7 +697,9 @@ def render_continuation_fairness_markdown(report: PairedContinuationFairnessRepo
         "",
         "## Arm Comparison",
         "",
-        "| Metric | Baseline | Treatment | Delta (T - B) |",
+        "Turn and waste deltas use jointly accepted cases. Jain deltas require two measured indices.",
+        "",
+        "| Metric | Baseline | Treatment | Paired delta (T - B) |",
         "| --- | ---: | ---: | ---: |",
         f"| Acceptance rate | {b.acceptance_rate:.4f} | {t.acceptance_rate:.4f} | {report.delta_acceptance_rate:+.4f} |",
         f"| Premature closeout rate | {b.premature_closeout_rate:.4f} | {t.premature_closeout_rate:.4f} | {report.delta_premature_closeout_rate:+.4f} |",
@@ -704,7 +707,7 @@ def render_continuation_fairness_markdown(report: PairedContinuationFairnessRepo
         f"| Proactive closeout recall | {_fmt_opt_float(b.proactive_closeout_recall)} | {_fmt_opt_float(t.proactive_closeout_recall)} | n/a |",
         f"| Mean unnecessary turns | {_fmt_opt_float(b.mean_unnecessary_continuation_turns, 2)} | {_fmt_opt_float(t.mean_unnecessary_continuation_turns, 2)} | {_fmt_opt_float(report.delta_mean_unnecessary_continuation_turns, 2)} |",
         f"| Total active compute (ms) | {b.total_active_compute_ms} | {t.total_active_compute_ms} | {-report.net_saved_active_ms:+d} |",
-        f"| Total wasted active (ms) | {b.total_wasted_active_ms} | {t.total_wasted_active_ms} | {-report.net_saved_wasted_active_ms:+d} |",
+        f"| Total wasted active (ms) | {_ms(b.total_wasted_active_ms)} | {_ms(t.total_wasted_active_ms)} | {waste_delta} |",
         f"| Mean Jain fairness index | {_fmt_opt_float(b.mean_jain_fairness_index)} | {_fmt_opt_float(t.mean_jain_fairness_index)} | {_fmt_opt_float(report.delta_mean_jain_fairness_index)} |",
         f"| Starved peer instances | {b.total_starvation_agent_instances} | {t.total_starvation_agent_instances} | {report.delta_starvation_agent_instances:+d} |",
         f"| Priority inversions | {b.total_priority_inversions} | {t.total_priority_inversions} | {report.delta_priority_inversions:+d} |",
@@ -719,7 +722,7 @@ def render_continuation_fairness_markdown(report: PairedContinuationFairnessRepo
         turns_text = "n/a" if item.delta_unnecessary_turns is None else f"{item.delta_unnecessary_turns:+d}"
         lines.append(
             f"| `{item.case_id}` | `{item.model_id}` | `{item.budget_tier}` | {turns_text} | "
-            f"{item.net_saved_wasted_active_ms:+d} | {_fmt_opt_float(item.delta_jain_fairness_index)} | "
+            f"{_ms(item.net_saved_wasted_active_ms, '+d')} | {_fmt_opt_float(item.delta_jain_fairness_index)} | "
             f"{item.delta_starvation_agents:+d} | {item.delta_priority_inversions:+d} |"
         )
     return "\n".join(lines).rstrip() + "\n"
