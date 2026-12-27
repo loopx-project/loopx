@@ -1255,22 +1255,36 @@ def _drain_app_projection(transport, predicate):
         time.sleep(.02)
 
 
-@pytest.mark.parametrize("fault", [
-    "truncated_json", "vanished_during_scan", "invalid_utf8",
-    {"deliveries": ["invalid"]}, {"deliveries": {"terminal": "invalid"}},
-    {"context_recovery": {"version": 1, "presentation_key": "new"},
-     "deliveries": {"terminal": {"verified": True}, "terminal.recovery.new": []}},
-    {"triage": False}, {"context_recovery": "invalid"}, {"answer_images": []},
+@pytest.mark.parametrize("faults", [
+    pytest.param(("truncated_json", "vanished_during_scan", "invalid_utf8"), id="discovery"),
+    pytest.param((
+        {"deliveries": ["invalid"]}, {"deliveries": {"terminal": "invalid"}},
+        {"context_recovery": {"version": 1, "presentation_key": "new"},
+         "deliveries": {"terminal": {"verified": True}, "terminal.recovery.new": []}},
+    ), id="receipt"),
+    pytest.param(({"triage": False}, {"context_recovery": "invalid"}, {"answer_images": []}), id="metadata"),
 ])
-def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_ordinary, monkeypatch, fault):
+def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_ordinary, monkeypatch, faults):
     from loopx.extensions.lark import private_delivery_discovery
 
     _store, runtime, provider, transport = connect(fast_ordinary)
-    originals = {}
-    with closing(runtime):
+    delivered = set()
+
+    def verify(path, event):
+        terminal = json.loads(path.read_text())["deliveries"]["terminal"]
+        assert terminal["verified"]
+        ref = terminal["attempt"]["message_ref"]
+        assert provider.messages[ref]["chat_id"] == event["chat_id"]
+        assert ref not in delivered
+        delivered.add(ref)
+
+    # Reuse the two conversations, but admit fresh requests and recover both
+    # replies before the next fault. Old receipts must stay out of both scans.
+    for index, fault in enumerate(faults):
+        originals = {}
         for profile in ("notes-app", "steward-app"):
-            event = provider.event(profile, f"independent-{profile}", f"Complete the original {profile} request")
-            transport.admit(profile, event)
+            event = provider.event(profile, f"independent-{profile}-{index}", f"Complete the original {profile} request")
+            assert transport.admit(profile, event)["status"] == "durably_accepted"
             request = identity_ref(transport._binding(profile)["provider_ref"], event["message_id"])
             native = transport.core.read_request(request)
             result = runtime.wait_for_turn(session_id=native["session_id"], turn_id=native["turn_id"], timeout_sec=10)
@@ -1302,27 +1316,25 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_o
                         claim(held)
                 assert held.read_bytes() == unchanged
             for discover in (transport.pending_body_paths, transport.pending_delivery_paths):
-                assert discover() == [healthy]
+                assert discover() == [healthy], fault
 
             requests = fast_ordinary[4].read_bytes()
             writes_before = len(provider.writes)
             transport.reconcile()
-            final = json.loads(healthy.read_text())["deliveries"]["terminal"]
-            assert final["verified"]
-            assert provider.messages[final["attempt"]["message_ref"]]["chat_id"] == healthy_event["chat_id"]
+            verify(healthy, healthy_event)
             assert held.read_bytes() == unchanged
             assert all(profile != "notes-app" for profile, _ in provider.writes[writes_before:])
 
         if fault != "vanished_during_scan":
             held.write_bytes(saved)
         transport.reconcile()
-        final = json.loads(held.read_text())["deliveries"]["terminal"]
-        assert final["verified"]
-        assert provider.messages[final["attempt"]["message_ref"]]["chat_id"] == held_event["chat_id"]
+        verify(held, held_event)
         sent = list(provider.writes)
         transport.reconcile()
         assert provider.writes == sent
         assert fast_ordinary[4].read_bytes() == requests
+
+    assert sum(json.loads(line)["method"] == "turn/start" for line in requests.splitlines()) == 2 * len(faults)
 
 
 def test_app_projection_recovers_original_receipt_and_revocation_blocks_remaining_messages(ordinary):  # noqa: F811
