@@ -348,7 +348,7 @@ class OriginalConversationRequests:
                 view = self._view(row)
                 if view["control_state"] == "cancelled":
                     raise ValueError("original conversation request is cancelled")
-                turn, created = self._enqueue(row)
+                turn, created = self._enqueue(row, replaying=plan["replayed"] is True)
         recovered = self._resume(session_id, turn, created)
         return {
             "ok": True,
@@ -361,10 +361,23 @@ class OriginalConversationRequests:
             "recovered_result": recovered,
         }
 
-    def _enqueue(self, row: BindingPayloadView) -> tuple[BindingPayload, bool]:
+    def _enqueue(
+        self, row: BindingPayloadView, *, replaying: bool = False
+    ) -> tuple[BindingPayload, bool]:
         queue = self._core("collaboration.project.continuation", {"entry": row})
         recipient = row["recipient"]
         assert isinstance(recipient, Mapping)
+        if replaying:
+            # An older first revision may already own this FIFO slot. Give Core
+            # only its identity fields, then let the locked queue verify the input.
+            existing = self.store.turn_for_client(
+                str(recipient["session_id"]), str(queue["client_turn_id"])
+            )
+            if existing is not None:
+                identity = {key: existing.get(key) for key in (
+                    "origin", "session_id", "client_turn_id", "collaboration_request",
+                )}
+                queue = self._core("collaboration.project.continuation", {"entry": row, "turn": identity})
         raw_request = queue["collaboration_request"]
         collaboration_request = (
             as_binding_payload(raw_request)
