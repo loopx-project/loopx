@@ -164,6 +164,7 @@ async function setup(config: Record<string, unknown> = {}, options: FeishuChatOp
   const chat = new FeishuChat(store, manager, {
     executable: resolve('test/fixtures/fake-lark-feishu.mjs'),
     timeoutMs: 1500,
+    leaseDir: dir,
     retryMs: 20,
     setupTimeoutMs: 3000,
     ...options,
@@ -1782,6 +1783,19 @@ test('a transient reply failure succeeds on the third attempt with one record', 
   }
 });
 
+test('a missing App holds both message and card listening until identity recovers', async () => {
+  const h = await setup({ configured: false });
+  try {
+    h.settings();
+    await wait(async () => ['live', 'unavailable'].includes((await h.chat.status()).realtime));
+    assert.equal(h.calls().some(call => call.args.includes('consume')), false);
+    h.changeConfig({ configured: true });
+    await wait(async () => (await h.chat.status()).realtime === 'live');
+    assert.equal(h.calls().filter(call => call.args.includes('im.message.receive_v1')
+      && call.args.includes('consume') && !call.args.includes('--dry-run')).length, 1);
+  } finally { await h.close(); }
+});
+
 test('unsupported card.action.trigger consumer does not degrade primary message realtime status', async () => {
   const h = await setup({ cardConsumerUnsupported: true });
   try {
@@ -1838,15 +1852,18 @@ test('identity distinguishes missing CLI, unconfigured profile and an unavailabl
 });
 
 test('QR setup returns a URL, adopts the authorized user and refuses replacing a configured bot', async () => {
-  const h = await setup({ configured: false, setupWait: true, openId: 'ou_authorized' });
+  const h = await setup({ configured: false, setupWait: true, openId: 'ou_authorized' }, { retryMs: 60_000 });
   try {
     assert.deepEqual((await h.chat.status()).setup, idleSetup);
+    h.settings({ owner: '' });
+    await wait(async () => (await h.chat.status()).realtime === 'unavailable');
     const waiting = await h.chat.startSetup();
     assert.deepEqual(waiting.setup, { state: 'waiting', url: createUrl, reason: null, kind: 'create' });
     await h.chat.startSetup();
     assert.equal(h.calls().filter(call => call.args[0] === 'config').length, 1);
     h.changeConfig({ setupFinish: true });
     await wait(async () => (await h.chat.status()).setup.state === 'done', 'setup completion');
+    await wait(async () => (await h.chat.status()).realtime === 'live', 'setup wakes the pending consumer');
     assert.equal(h.chat.getSettings().owner, 'ou_authorized');
     assert.equal((await h.chat.status()).configured, true);
     assert.deepEqual((await h.chat.status()).setup, { state: 'done', url: null, reason: null, kind: 'create' });
@@ -1973,6 +1990,8 @@ test('dispose stops the consumers, setup and in-flight sends and prevents reconn
   try {
     h.settings();
     assert.deepEqual((await h.chat.startSetup()).setup, { state: 'waiting', url: createUrl, reason: null, kind: 'create' });
+    // The CLI has written the profile but its setup process is still waiting.
+    h.changeConfig({ configured: true });
     await wait(async () => (await h.chat.status()).realtime === 'live');
     h.deliver(event('om_dispose'));
     await wait(() => h.replies().length === 1);
