@@ -701,7 +701,7 @@ test('single queued item hides the drag handle to stay quiet', async ctx => {
   assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
 });
 
-async function mountSteerTimelineConversation(ctx: import('node:test').TestContext) {
+async function mountSteerTimelineConversation(ctx: import('node:test').TestContext, onSteer?: (id: string) => Promise<Response>) {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { OriginalConversations } = await import('../src/components/OriginalConversations');
@@ -742,6 +742,7 @@ async function mountSteerTimelineConversation(ctx: import('node:test').TestConte
     const url = String(input);
     if ((init?.method ?? 'GET') === 'POST' && url.includes(`/turns/${activeTurnId}/steer`)) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (onSteer) return onSteer(String(body.client_ingress_id));
       return Response.json({ ok: true, session_id: 'second', turn_id: activeTurnId,
         client_ingress_id: body.client_ingress_id, message_id: 'steer-opt-1', status: 'delivered', created: true });
     }
@@ -804,7 +805,7 @@ async function mountSteerTimelineConversation(ctx: import('node:test').TestConte
     if (Array.isArray(el.children)) for (const child of el.children) walkTree(child, out);
     return out;
   };
-  return { ui, act, flush, emit, walkTree };
+  return { ui, act, flush, emit, walkTree, storage };
 }
 
 test('live turn.steered places pre-steer segment above steer bubble and post-steer work/reply below (single & consecutive double steer)', async ctx => {
@@ -856,6 +857,53 @@ test('live turn.steered places pre-steer segment above steer bubble and post-ste
   assert.match(nodes[steer2]!.text, /Second steer instruction/);
   assert.match(nodes[active]!.text, /After second steer\./);
 });
+
+for (const failureFirst of [false, true]) test(
+  'direct steer settles from its own event ' + (failureFirst ? 'after a lost receipt' : 'before a late response'), async ctx => {
+    let finish!: (response: Response) => void;
+    const gate = new Promise<Response>(resolve => { finish = resolve; });
+    const ids: string[] = [];
+    const env = await mountSteerTimelineConversation(ctx, id => { ids.push(id); return gate; });
+    const { ui, act, flush } = env;
+    const input = () => ui.root.findByType('textarea');
+    const message = 'Check the mobile layout';
+    const type = (value: string) => act(async () => { input().props.onChange({ target: { value } }); });
+    await type(message);
+    await act(async () => {
+      void input().props.onKeyDown({ key: 'Enter', metaKey: true, nativeEvent: {}, preventDefault() {} });
+      await flush();
+    });
+    assert.equal(ids.length, 1);
+    const retry = () => ui.root.findAllByProps({ 'aria-label': t('common.retry') });
+    const pending = () => ui.root.findAllByProps({ 'data-steer-pending': 'true' });
+    assert.equal(input().props.value, '');
+    assert.equal(retry().length, 0);
+    assert.ok(textOf(pending()[0]).includes(message));
+    const fail = () => act(async () => { finish(Response.json({ ok: false }, { status: 503 })); await flush(); });
+    if (failureFirst) {
+      await fail();
+      assert.equal(input().props.value, message);
+      assert.equal(retry().length, 1);
+    }
+    await env.emit('1', 'turn.steered', { client_ingress_id: 'other', message_id: 'steer-other', message });
+    assert.equal(input().props.disabled || input().props.readOnly, true);
+    assert.equal(env.storage.size, 1);
+    await env.emit('2', 'turn.steered', { client_ingress_id: ids[0], message_id: 'steer-mine' });
+    assert.equal(pending().length, 0);
+    assert.equal(input().props.disabled || input().props.readOnly, false);
+    assert.equal(input().props.value, '');
+    assert.equal(env.storage.size, 0);
+    assert.equal(retry().length, 0);
+    const mine = ui.root.findAllByProps({ 'data-steer-id': ids[0] });
+    assert.equal(mine.length, 1);
+    assert.ok(textOf(mine[0]).includes(message), 'a marker without text must retain the submitted words');
+    await type('Next draft');
+    if (!failureFirst) await fail();
+    assert.equal(input().props.value, 'Next draft');
+    assert.equal(ui.root.findAllByProps({ role: 'alert', className: 'goal-failure' }).length, 0);
+    assert.equal(ids.length, 1);
+  },
+);
 
 test('optimistic steer sits below active segment until SSE turn.steered claims it without duplication', async ctx => {
   const env = await mountSteerTimelineConversation(ctx);

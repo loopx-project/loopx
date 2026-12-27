@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { hash } from 'fast-sha256';
 import { flushSync } from 'react-dom';
 import { t } from '../i18n';
 import { randomUuid } from '../random-id';
@@ -35,6 +36,7 @@ import {
 import {
   MAX_STEWARD_IMAGES,
   MAX_STEWARD_IMAGE_TOTAL_BYTES,
+  matchesTurnSteerMarker,
   streamManagerEvents,
   type ChatImage,
   type ManagerActiveTurn,
@@ -124,14 +126,18 @@ export function ConversationImages({ images, remove }: {
 // Session storage keeps only a digest for retry, never a multi-megabyte image.
 const IMAGE_KEY_RE = /^[a-f\d]{64}$/;
 
+function hex(digest: Uint8Array): string {
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export async function imageKey(images: ChatImage[]): Promise<string | undefined> {
   if (!images.length) return undefined;
   const bytes = new TextEncoder().encode(JSON.stringify(images));
   // Plain HTTP on a LAN lacks SubtleCrypto. Keep the same SHA-256 key for saved retries.
   const digest = globalThis.crypto?.subtle
     ? new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
-    : (await import('fast-sha256')).default(bytes);
-  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+    : hash(bytes);
+  return hex(digest);
 }
 
 type DraftChatImage = ChatImage & { id: string };
@@ -187,6 +193,8 @@ export interface OriginalConversationComposerProps {
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onTurnQueued?: (turnId: string, input: ManagerMessage) => void;
+  steerEvents?: readonly SteeringUpdate[];
+  history?: readonly ManagerMessage[];
   onSteered?: (turnId: string, update: SteeringUpdate) => void;
 }
 
@@ -217,11 +225,12 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     target.executorId, target.requiredMode,
     ...(operatorLinkId ? [operatorLinkId] : [])]);
   const [draft, setDraft] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [submission, setSubmission] = useState<{ key: string; mode: ComposerSubmitMode; text: string } | null>(null);
+  const busy = !!submission;
+  const pending = submission?.key === storageKey && submission.mode !== 'send' ? submission : null;
   const [error, setError] = useState<string | null>(null);
-  const [steeredNotice, setSteeredNotice] = useState<string | null>(null);
-  const [queuePreview, setQueuePreview] = useState<{ key: string; text: string } | null>(null);
-  const pending = busy && queuePreview?.key === storageKey ? queuePreview : null;
+  const attemptKey = useRef(storageKey);
+  const submittedImages = useRef<ChatImage[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -436,6 +445,8 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   useEffect(() => {
     // A fresh storage key starts clean: a previous corrupt record must not keep the
     // composer locked after the target session/storage key changes.
+    attemptKey.current = storageKey;
+    submittedImages.current = [];
     setStorageFailed(false);
     try {
       setRetry(null);
@@ -455,8 +466,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
       // External permission changes can retain this editor across storage keys.
       controller.current?.abort();
       controller.current = null;
-      setBusy(false);
-      setQueuePreview(null);
+      setSubmission(null);
       setError(null);
       // Never turn a saved attempt into a new operation on another binding.
       if (savedAttempt.current) clearComposer();
@@ -529,7 +539,6 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     setError(preDropped ? t('composer.maxImagesDropped', MAX_ORIGINAL_IMAGES) : null);
     preparingCountRef.current += batch.length;
     setPreparingCount(preparingCountRef.current);
-    setSteeredNotice(null);
     try {
       const decoded = await Promise.all(batch.map(prepareChatImage));
       const freshRoom = Math.max(0, MAX_ORIGINAL_IMAGES - imagesRef.current.length);
@@ -555,7 +564,8 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   }
 
   function forgetAttempt() {
-    sessionStorage.removeItem(storageKey);
+    try { sessionStorage.removeItem(storageKey); } catch { setStorageFailed(true); }
+    submittedImages.current = [];
     setRetry(null);
     clearComposer();
   }
@@ -569,6 +579,29 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     updateNotes([]);
     setError(null);
   }
+
+  // A Core event can beat the POST response or arrive after the transport failed.
+  // Only a direct receipt for this binding, turn and ingress can retire the attempt.
+  useLayoutEffect(() => {
+    const turnId = retry?.steerTarget;
+    if (!turnId || !retry || attemptKey.current !== storageKey) return;
+    const event = props.steerEvents?.find(row => row.turnId === turnId && !row.queuedTurnId && row.id === retry.id);
+    // Core's steeringMessageId is also present on history-only restores without SSE.
+    const marker = { id: retry.id, clientIngressId: retry.id,
+      messageId: 'steer-' + hex(hash(new TextEncoder().encode(retry.id))) };
+    const stored = props.history?.some(row => !row.queueInputCancelled
+      && matchesTurnSteerMarker(row, turnId, marker));
+    if (!event && !stored) return;
+    controller.current?.abort();
+    controller.current = null;
+    setSubmission(null);
+    if (event && !stored) {
+      // Real event markers may omit the submitted text and attachments.
+      onSteered?.(turnId, { ...event, clientIngressId: retry.id, message: retry.message,
+        images: submittedImages.current });
+    }
+    forgetAttempt();
+  }, [retry, storageKey, props.steerEvents, props.history]);
 
   async function submit(requestedMode?: ComposerSubmitMode) {
     const mode: ComposerSubmitMode = retry ? primaryMode : (requestedMode ?? primaryMode);
@@ -584,13 +617,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     setPasteBlocked(false);
     const action = new AbortController();
     controller.current = action;
-    setBusy(true);
     setError(null);
-    setSteeredNotice(null);
-    // Show intent before the first await. Only a verified receipt can add a mutable queue row.
-    setQueuePreview(mode === 'queue' && !retry?.turnId
-      ? { key: storageKey, text: (retry?.message ?? message) || t('images.image') }
-      : null);
+    // Capture the actual shortcut or menu action before any asynchronous work.
+    setSubmission({ key: storageKey, mode: retry?.turnId ? 'send' : mode,
+      text: (retry?.message ?? message) || t('images.image') });
     try {
       const key = await imageKey(plainImages);
       if (action.signal.aborted) return;
@@ -609,10 +639,10 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         // A retry must resend the frozen attempt.message under the same id/operation_id, never a
         // recomputed draft/note payload that could drift.
         const steerMessage = attempt.message;
+        submittedImages.current = plainImages;
         const receipt = await steerOriginalTurn(target, token, steerTarget, steerMessage, attempt.id, action.signal, plainImages);
         if (action.signal.aborted) return;
         forgetAttempt();
-        setSteeredNotice(steerTarget);
         onSteered?.(steerTarget, { id: attempt.id, clientIngressId: receipt.clientIngressId,
           ...(receipt.messageId ? { messageId: receipt.messageId } : {}),
           message: steerMessage, images: plainImages, turnId: steerTarget });
@@ -690,8 +720,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     } finally {
       if (controller.current === action) {
         controller.current = null;
-        setBusy(false);
-        setQueuePreview(null);
+        setSubmission(null);
       }
     }
   }
@@ -739,9 +768,11 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   // never the running-turn Stop button, and the pill must not collapse on blur.
   const showStop = Boolean(activeTurn && !draft && images.length === 0 && notes.length === 0 && !retry && stopSlot);
   const showSplit = Boolean(!pending && !retry && activeTurn && hasDraftContent);
-  const preview = pending && <div className="queue original-queue-tray" role="status" data-queue-pending="true">
+  const preview = pending && <div className="queue original-queue-tray" role="status"
+    data-queue-pending={pending.mode === 'queue' ? 'true' : undefined}
+    data-steer-pending={pending.mode === 'steer' ? 'true' : undefined}>
     <div className="queue-item">
-      <span className="queue-badge">{t('loopx.original.queuePending')}</span>
+      <span className="queue-badge">{t(pending.mode === 'steer' ? 'loopx.original.steerPending' : 'loopx.original.queuePending')}</span>
       <span className="queue-text" title={pending.text}>{pending.text}</span>
       {images.length > 0 && <span className="queue-attachments">
         {t('loopx.original.queueAttachmentCount', images.length)}
@@ -963,7 +994,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
         placeholder={collapsed ? collapsedPlaceholder : placeholderText}
         value={pending ? '' : draft}
         readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
-        onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); }}
+        onChange={e => { setDraft(e.target.value); setPasteBlocked(false); }}
       />
       <div className="original-composer-bar">
         <div className="original-composer-tools">
@@ -1029,13 +1060,13 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
               'data-original-composer-steer': primaryMode === 'steer' ? 'true' : undefined,
             }}
           /> : <button type="submit"
-            className={`primary original-composer-submit${retry && !pending ? ' has-label' : ''}`}
+            className={`primary original-composer-submit${retry && !busy ? ' has-label' : ''}`}
             data-original-composer-submit="true"
             data-original-composer-queue={primaryMode === 'queue' ? 'true' : undefined}
             data-original-composer-steer={primaryMode === 'steer' ? 'true' : undefined}
             data-send-mode={primaryMode}
             title={primaryTitle ?? primaryLabel} aria-label={primaryLabel} disabled={disabled}>
-            {retry && !pending ? primaryLabel : busy
+            {retry && !busy ? primaryLabel : busy
               ? <span className="original-composer-spinner" aria-hidden="true" />
               : <IconSend size={17} />}
           </button>}
@@ -1050,7 +1081,6 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
     {pasteBlocked && imagesEnabled && <p role="status" className="original-steer-notice">{t('loopx.original.pasteAgain')}</p>}
     {missingImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.reselectImages')}</p>}
     {waitForImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.waitForImages')}</p>}
-    {steeredNotice && steeredNotice === activeTurn?.turnId && !error && <p role="status" className="original-steer-notice">{t('loopx.original.steerSent')}</p>}
     {(error || storageFailed) && <p role="alert" className="goal-failure">{error || t('loopx.original.sendError')}</p>}
   </form>;
   return <>{preview}{form}</>;

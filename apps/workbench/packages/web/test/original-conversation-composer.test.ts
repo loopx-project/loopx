@@ -460,3 +460,30 @@ test('queue click previews the frozen input before a receipt, restores on failur
   assert.equal(queued.mock.calls[0]!.arguments[0], 'next');
   assert.equal(input().props.value, '');
 });
+
+for (const storedId of [false, true]) test('restored insertion requires exact user history via ' + (storedId ? 'Core message ID' : 'ingress ID'), async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: false }, { status: 404 }));
+  sessionStorage.setItem(retryStorageKey, JSON.stringify({ message: 'note', id: 'direct', steerTarget: 'run' }));
+  const { createHash } = await import('node:crypto');
+  const identity = (id: string) => storedId
+    ? { id: 'steer-' + createHash('sha256').update(id).digest('hex') }
+    : { id: 'stored', clientIngressId: id };
+  const row = { ...identity('direct'), turnId: 'run', text: 'note', createdAt: null };
+  const editor = (match: boolean) => React.createElement(OriginalConversationComposer, {
+    target: retryTarget, onHistory() {},
+    steerEvents: [{ id: 'direct', message: 'note', turnId: 'run', queuedTurnId: 'queued' }],
+    history: [{ ...row, role: 'user', turnId: 'other' }, { ...row, role: 'user', queueInputCancelled: true },
+      { ...row, role: 'user', ...identity(match ? 'direct' : 'other') }],
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(editor(false)); });
+  const input = () => ui.root.findByType('textarea').props;
+  assert.equal(input().value, 'note');
+  assert.equal(input().readOnly, true);
+  await act(async () => { ui.update(editor(true)); });
+  assert.equal(input().value, '');
+  assert.equal(input().readOnly, false);
+  assert.equal(sessionStorage.getItem(retryStorageKey), null);
+  await act(async () => ui.unmount());
+});
