@@ -13,16 +13,11 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.cli import main as cli_main
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.control_plane.testing.canary_harness import import_fixture_authority
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="vision-budget-cli-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(scope="module", autouse=True)

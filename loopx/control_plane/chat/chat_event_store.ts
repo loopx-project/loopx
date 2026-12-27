@@ -33,6 +33,7 @@ import {
   replaceJsonlRows,
   throwChatValueError,
   turnPath,
+  STREAM_WRITE_LOCK_MS,
   withChatLocks,
   type ChatStorePaths,
   type FileRevision,
@@ -363,9 +364,34 @@ export async function compactCompletedEvents(params: JsonObject): Promise<JsonOb
   let compacted = 0;
   const droppedKeys: [string, string][] = [];
 
-  for (const sessionEntry of sessions) {
+  // Checkpoint only between turns. Cursor values are comparisons, never paths.
+  const { page_size: size, after } = params;
+  if (size !== undefined && (typeof size !== "number" || !Number.isSafeInteger(size) || size < 1 || size > 256)) {
+    throwChatValueError("invalid compaction page size");
+  }
+  if (after !== undefined && (size === undefined || !Array.isArray(after) || after.length !== 2 ||
+      !after.every(part => typeof part === "string"))) {
+    throwChatValueError("invalid compaction cursor");
+  }
+  const [startSession, startName] = Array.isArray(after) ? after : ["", ""];
+  let cursor: [string, string] | undefined;
+  const started = performance.now();
+  let scanned = 0;
+  let bytes = 0;
+  const full = () => typeof size === "number" && cursor !== undefined &&
+    (scanned >= size || droppedKeys.length >= 8 || bytes >= 4 * 1024 * 1024 || performance.now() - started >= 500);
+  const page = () => ({ compacted, dropped_keys: droppedKeys, next_after: cursor });
+  const byName = (a: { name: string }, b: { name: string }) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+
+  for (const sessionEntry of sessions.sort(byName)) {
     if (!sessionEntry.isDirectory() || sessionEntry.isSymbolicLink()) continue;
     const sessionId = sessionEntry.name;
+    if (sessionId < startSession) continue;
+    if (sessionId !== startSession) {
+      if (full()) return page();
+      cursor = [sessionId, ""];
+      scanned++;
+    }
     const turnsDir = join(paths.sessionsRoot, sessionId, "turns");
     try {
       await assertContainedNonSymlink(paths, turnsDir);
@@ -373,39 +399,20 @@ export async function compactCompletedEvents(params: JsonObject): Promise<JsonOb
       continue;
     }
     const entries = await listDirEntriesSafe(turnsDir);
-    if (entries.length === 0) continue;
-    const eventRevisions = new Map<string, FileRevision>();
-    const turnEntries: { turnId: string; path: string; size: number }[] = [];
-    for (const entry of entries) {
-      const name = entry.name;
-      if (name.endsWith(".events.jsonl")) {
-        try {
-          const rev = await readEventRevision(join(turnsDir, name));
-          if (rev) {
-            eventRevisions.set(name.slice(0, -".events.jsonl".length), rev);
-          }
-        } catch {
-          // skip unreadable
-        }
-      } else if (name.endsWith(".json")) {
-        try {
-          const info = await lstat(join(turnsDir, name));
-          if (!info.isFile() || info.isSymbolicLink()) continue;
-          turnEntries.push({
-            turnId: name.slice(0, -".json".length),
-            path: join(turnsDir, name),
-            size: info.size,
-          });
-        } catch {
-          // skip unreadable
-        }
-      }
-    }
-    for (const item of turnEntries) {
-      const revHint = eventRevisions.get(item.turnId) ?? null;
-      if (await turnAlreadyCompactedForRevision(item.path, item.size, revHint)) {
+    for (const entry of entries.sort(byName)) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      if (sessionId === startSession && entry.name <= startName) continue;
+      if (full()) return page();
+      cursor = [sessionId, entry.name];
+      scanned++;
+      const item = { turnId: entry.name.slice(0, -5), path: join(turnsDir, entry.name) };
+      const info = await lstat(item.path).catch(() => null);
+      if (!info?.isFile()) continue;
+      const revHint = await readEventRevision(join(turnsDir, item.turnId + ".events.jsonl"));
+      if (await turnAlreadyCompactedForRevision(item.path, info.size, revHint)) {
         continue;
       }
+      bytes += info.size;
       let turnParsed;
       try {
         turnParsed = await readChatJsonParsed(item.path, paths);
@@ -444,6 +451,7 @@ export async function compactCompletedEvents(params: JsonObject): Promise<JsonOb
         if (preserveSkip && preserveNativePreparation(freshTurn)) return;
         let revision = await readEventRevision(ePath);
         if (revisionsEqual(freshTurn.event_compaction_revision, freshTurnParsed.numbers, revision)) return;
+        bytes += Number(revision?.[1] ?? 0);
         const { rows, numbers } = await readJsonlParsed(ePath, { raiseOnError: false, paths });
         const retained = compactedEventRows(rows);
         if (retained.length !== rows.length) {
@@ -575,7 +583,7 @@ export async function appendEventsBatch(params: JsonObject): Promise<JsonObject>
         ),
       };
     },
-    { heldLocks },
+    { heldLocks, timeoutMs: STREAM_WRITE_LOCK_MS },
   );
 }
 

@@ -214,7 +214,8 @@ export async function claimFileMutationLock(
             JSON.stringify({ pid: process.pid, token }),
             "utf8",
           );
-          await handle.sync();
+          // Like the lock itself this claim only coordinates live processes.
+          // Closing publishes the owner. Only durable data needs a sync.
         } finally {
           await handle.close();
         }
@@ -240,13 +241,6 @@ export async function claimFileMutationLock(
 export async function releaseFileMutationLockClaim(
   claim: FileMutationLockClaim,
 ): Promise<void> {
-  const owner = await readMutationLockOwner(claim.claimPath);
-  if (owner?.pid === process.pid && owner.token === claim.token) {
-    // Even the apparently normal owner match is followed by an inode check;
-    // the pathname can be replaced between the JSON read and unlink.
-    await removeCreatedFile(claim.claimPath, claim.identity);
-    return;
-  }
   // The claim may have been partially published, replaced, or corrupted while
   // the lock owner changed.  Remove only the inode this caller created; never
   // unlink a later claim that reused the same path.
@@ -426,22 +420,18 @@ export async function releaseFileMutationLock(
     if (owner?.token !== token) return false;
     claim = existingClaim ?? await claimFileMutationLock(targetPath, token);
     if (!claim || claim.token !== token) return false;
+    const current = await readMutationLockOwner(lockPath);
+    if (current?.token !== token) return false;
+    if (!sameFileIdentity(lockIdentity, await readFileIdentity(lockPath))) return false;
     const retiredPath = `${lockPath}.released.${randomUUID()}`;
     try {
-      const current = await readMutationLockOwner(lockPath);
-      if (current?.token !== token) return false;
-      if (!sameFileIdentity(lockIdentity, await readFileIdentity(lockPath))) return false;
-      try {
-        await rename(lockPath, retiredPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-        throw error;
-      }
-      await rm(retiredPath, { force: true });
-      return true;
-    } finally {
-      await rm(retiredPath, { force: true });
+      await rename(lockPath, retiredPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
     }
+    await rm(retiredPath, { force: true });
+    return true;
   } catch (error) {
     if (suppressErrors) return false;
     throw error;

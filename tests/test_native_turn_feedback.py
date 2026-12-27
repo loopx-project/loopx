@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_chat_ordinary_project import ordinary as history_server  # noqa: F401
 
 from loopx.capabilities.native_chat.steward_turn_context import finalize_steward_execution_response
 from loopx.capabilities.native_chat.turn_feedback import (
@@ -444,3 +445,108 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
     path.unlink()
     assert not rotates()
     assert project() == row
+
+
+def test_bounded_native_history_reads_original_receipts_without_reconnecting(history_server, monkeypatch):  # noqa: F811
+    import json
+    from loopx.chat import store_turns
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION
+
+    store, _, _, request, *_ = history_server
+    sid = store.create_session(goal_id="g", managed_agent_id="writer", agent_id="codex",
+        managed_workspace_path=str(store.root), adapter_kind="codex_app_server",
+        upstream_thread_id="thread", channel_id="agent.writer")["session_id"]
+    for tid in ("older", "failed", "wrong", "live", "missing", "ordinary"):
+        store.append_message(sid, turn_id=tid, role="user", text="work",
+                             origin="web" if tid == "ordinary" else "native_loopx")
+        if tid == "missing":
+            continue
+        file = store._turn_path(sid, tid)
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(json.dumps(dict(schema_version=CHAT_TURN_SCHEMA_VERSION, session_id=sid,
+            turn_id="other" if tid == "wrong" else tid, origin="native_loopx", loopx_execution=True,
+            status="running" if tid == "live" else "completed", sse_reconnect_count=9,
+            loopx_request={"private": True}, response={"native_loopx": {"ok": False,
+                "status": "failed", "host_evidence": {"raw": "private"}}})))
+    original = store_turns.chat_store_transact
+    batches = []
+
+    def observed(root, op, params, **kwargs):
+        if op == "turn.history" and not params.get("collaboration"):
+            batches.append(params["turn_ids"])
+        return original(root, op, params, **kwargs)
+
+    monkeypatch.setattr(store_turns, "chat_store_transact", observed)
+    url = f"/api/chat/sessions/{sid}?message_limit=5&message_order=tail"
+    assert "terminal_turns" not in request(url)[1]
+    assert request(url + "&turn_receipts=0")[0] == 400
+    assert batches == []
+    status, snapshot = request(url + "&turn_receipts=1")
+    assert status == 200, snapshot
+    assert batches == [["failed", "wrong", "live", "missing"]]
+    [row] = snapshot["terminal_turns"]
+    assert row["turn_id"] == "failed" and row["session_id"] == sid and row["status"] == "completed"
+    assert row["response"]["native_loopx"]["ok"] is False
+    assert "private" not in json.dumps(row)
+    assert store.load_turn(sid, "failed")["sse_reconnect_count"] == 9
+
+
+def test_feedback_page_reads_only_generated_answers_and_keeps_identity(tmp_path, monkeypatch):
+    import json
+    from loopx.chat import store_turns
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+
+    store = ChatSessionStore(tmp_path, startup_maintenance=False)
+    session = store.create_session(session_id="s", goal_id="book", goal_instance_id="edition", agent_id="codex",
+                                   adapter_kind="codex_app_server", managed_agent_id="editor", channel_id="agent.editor",
+                                   upstream_thread_id="example", managed_workspace_path=str(tmp_path))
+    actor = {"session_id": "s", "goal_id": "book", "goal_instance_id": "edition", "agent_id": "editor"}
+    result = {"schema_version": "loopx_turn_execution_v0", "ok": False, "status": "failed", "usage": {"amount": 1.0}}
+    store._turn_path("s", "t0").parent.mkdir(exist_ok=True)
+    rows = []
+    for i in range(6):
+        tid = f"t{i}"
+        turn = {"schema_version": CHAT_TURN_SCHEMA_VERSION, "turn_id": tid,
+                "session_id": "s" if i != 3 else "other", "status": "completed",
+                "origin": "native_loopx", "loopx_execution": True, "loopx_request": {"actor": actor},
+                "response": {"message": LEGACY_FALLBACK, "native_loopx": result, "other": "unrelated"}}
+        if i != 2:
+            store._turn_path("s", tid).write_text(json.dumps(turn))
+        rows.append({"role": "agent", "message_id": f"managed.{tid}.completed", "turn_id": tid,
+                     "text": LEGACY_FALLBACK if i != 4 else "ordinary"})
+    rows.append(dict(rows[1]))
+    expected = project_native_turn_feedback(rows, "s", store.load_turn, store=store)
+    calls = []
+    transact = store_turns.chat_store_transact
+
+    def record(root, op, params):
+        calls.append((op, params["turn_ids"]))
+        return transact(root, op, params)
+
+    monkeypatch.setattr(store_turns, "chat_store_transact", record)
+    monkeypatch.setattr(store, "load_session", lambda *_: pytest.fail("already admitted"))
+    actual = project_native_turn_feedback(rows, "s", store=store, session=session)
+    assert calls == [("turn.history", ["t0", "t1", "t2", "t3", "t5"])]
+    assert actual == expected
+    assert actual[0]["text"] == incomplete_turn_feedback(result)
+    assert actual[2:5] == rows[2:5]
+    inputs = store.feedback_turns("s", ["t0"])["t0"]["response"]
+    assert "other" not in inputs and type(inputs["native_loopx"]["usage"]["amount"]) is float
+    assert "native_loopx" not in json.dumps(actual)
+
+
+def test_unreadable_feedback_batch_does_not_hide_other_answers():
+    def batch(*_):
+        raise ValueError("unreadable receipt")
+
+    def load(sid, tid):
+        if tid == "bad":
+            raise OSError()
+        return {"session_id": sid, "turn_id": tid, "origin": "native_loopx", "loopx_execution": True,
+                "response": {"message": LEGACY_FALLBACK, "native_loopx": result}}
+
+    result = {"schema_version": "loopx_turn_execution_v0", "status": "interval_wait"}
+    rows = [{"turn_id": tid, "role": "agent", "text": LEGACY_FALLBACK} for tid in ("bad", "good")]
+    store = SimpleNamespace(feedback_turns=batch, load_turn=load)
+    projected = project_native_turn_feedback(rows, "s", store=store)
+    assert projected == [rows[0], {**rows[1], "text": incomplete_turn_feedback(result)}]

@@ -35,13 +35,7 @@ def test_feedback_zero_any_budgets_and_exports() -> None:
         "public_safe_text_guidance",
         "validate_public_safe_text",
         "compact_reward",
-        "compact_reward_lesson",
-        "build_reward_coordination",
-        "build_active_state_entry",
-        "update_frontmatter_timestamp",
-        "insert_progress_ledger_entry",
-        "describe_active_state_effect",
-        "describe_run_overlay_effect",
+        "plan_reward",
         "render_reward_markdown",
     )
     listed_dir = set(dir(feedback))
@@ -111,7 +105,8 @@ def test_mapping_proxy_and_text_validation_contracts(tmp_path: Path) -> None:
     )
     assert feedback.select_run(runs, None)["classification"] == "c2"
 
-    coordination = feedback.build_reward_coordination(
+    coordination, text, entry, inserted = feedback.plan_reward(
+        state_text=None,
         goal_id="g-1",
         selected_run=MappingProxyType({"generated_at": "2026-10-02T00:00:00Z"}),
         reward=MappingProxyType(
@@ -124,6 +119,7 @@ def test_mapping_proxy_and_text_validation_contracts(tmp_path: Path) -> None:
         ),
         dry_run=True,
     )
+    assert text is entry is None and not inserted
     rendered = feedback.render_reward_markdown(
         MappingProxyType(
             {
@@ -245,12 +241,16 @@ def test_append_human_reward_error_boundaries_and_patched_loader(
             reason_summary="ok",
             follow_up=None,
         )
+    def with_lesson(lesson):
+        return feedback.compact_reward(recorded_at=None, decision="continue", reward="positive",
+            reason_summary="ok", follow_up=None, lesson=lesson)
+
     with pytest.raises(ValueError, match="lesson kind"):
-        feedback.compact_reward_lesson({"kind": "bad", "summary": "x"})
+        with_lesson({"kind": "bad", "summary": "x"})
     with pytest.raises(ValueError, match="lesson summary"):
-        feedback.compact_reward_lesson({"kind": "route", "summary": "   "})
+        with_lesson({"kind": "route", "summary": "   "})
     with pytest.raises(ValueError, match="must be iterable"):
-        feedback.compact_reward_lesson({"kind": "route", "summary": "x", "avoid": 123})
+        with_lesson({"kind": "route", "summary": "x", "avoid": 123})
     with pytest.raises(ValueError, match="no compact run records"):
         feedback.select_run([], None)
     with pytest.raises(ValueError, match="run not found"):
@@ -316,9 +316,7 @@ def test_append_human_reward_error_boundaries_and_patched_loader(
         )
 
 
-def test_reward_rendering_ts_bridge_preserves_enum_and_set_containers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_reward_preserves_enum_and_set_containers() -> None:
     from enum import Enum
 
     class RewardEnum(str, Enum):
@@ -326,15 +324,6 @@ def test_reward_rendering_ts_bridge_preserves_enum_and_set_containers(
 
     class KindEnum(str, Enum):
         ROUTE = "route"
-
-    calls: list[str] = []
-    real_rpc = reward_rendering.effect_runtime_projection_result
-
-    def spy_rpc(method: str, params: dict[str, object]) -> object:
-        calls.append(f"{method}:{params.get('operation')}")
-        return real_rpc(method, params)
-
-    monkeypatch.setattr(reward_rendering, "effect_runtime_projection_result", spy_rpc)
 
     compacted = reward_rendering.compact_reward(
         recorded_at="2026-10-01T00:00:00Z",
@@ -345,9 +334,7 @@ def test_reward_rendering_ts_bridge_preserves_enum_and_set_containers(
         lesson={"kind": KindEnum.ROUTE, "summary": "Keep narrow checks", "avoid": {"broad-run"}},
     )
     assert compacted["reward"] == "positive"
-    assert calls == ["runtime.reward_rendering.project:compact_reward"]
-
-    calls.clear()
+    assert compacted["lesson"]["avoid"] == ["broad-run"]
     markdown = reward_rendering.render_reward_markdown(
         MappingProxyType(
             {
@@ -361,14 +348,15 @@ def test_reward_rendering_ts_bridge_preserves_enum_and_set_containers(
             }
         )
     )
-    assert calls == ["runtime.reward_rendering.project:render_reward_markdown"]
     assert "- ok: `True`" in markdown
     assert "- artifacts: `True/False`" in markdown
 
-    scoped = reward_rendering._compact_reward_lesson_scope_value(
-        "target_surface", MappingProxyType({1: "skip", "lanes": ("cli", "cli", "status")})
-    )
-    assert scoped == {"lanes": ["cli", "status"]}
+    def scope(value):
+        return feedback.compact_reward(recorded_at=None, decision="continue", reward="positive",
+            reason_summary="ok", follow_up=None,
+            lesson={"kind": "route", "summary": "check", "target_scopes": value})["lesson"]["target_scopes"]
+
+    assert scope(MappingProxyType({1: "skip", "lanes": ("cli", "cli", "status")})) == {"lanes": ["cli", "status"]}
     secret = "Bear" + "er " + "x" * 24
     with pytest.raises(ValueError, match="private-looking value"):
-        reward_rendering._compact_reward_lesson_scope_value("target_surface", (secret,))
+        scope((secret,))

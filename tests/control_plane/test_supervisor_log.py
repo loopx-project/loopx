@@ -7,14 +7,8 @@ import pytest
 
 from loopx.control_plane.agents import supervisor_event_log as log
 from loopx.control_plane.agents.supervisor_events import record_supervisor_proposal, record_supervisor_receipt
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "supervisor-log-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 GOAL = "supervisor-log-fixture"
 SUPERVISOR = {"enabled": True, "agent_id": "agent-a", "supervised_agents": ["agent-b"]}
@@ -35,6 +29,29 @@ def _receipt(path: Path, receipt_id: str):
 def _proposal(path: Path, *, execute=True, goal_id=GOAL):
     return record_supervisor_proposal(log_path=path, goal_id=goal_id,
         supervisor=SUPERVISOR, decision=DECISION, execute=execute)
+
+def test_earlier_refusal_replays_without_reopening_executed_decision(tmp_path):
+    path = tmp_path / "supervisor-events.jsonl"
+    _proposal(path)
+    refusal = {"receipt_id": "refusal", "decision_id": "inject-1", "adapter_id": "fixture-host",
+               "outcome": "rejected", "evidence_refs": ["host:1"], "reason_codes": ["missing-capability"]}
+    args = dict(log_path=path, goal_id=GOAL, receipt=refusal)
+    first = record_supervisor_receipt(**args, execute=True)
+    assert first["event"]["append_sequence"] == 2
+    assert _receipt(path, "success") is True
+    before = path.read_bytes()
+    for execute in (False, True):
+        replay = record_supervisor_receipt(**args, execute=execute)
+        assert not replay["appended"] and not replay["would_append"]
+        assert replay["event"] == first["event"]
+        row = replay["projection"]["items"][0]
+        assert row["execution_status"] == "executed" and row["receipt_count"] == 2
+    with pytest.raises(log.SupervisorEventConflictError, match="event_id_conflict"):
+        record_supervisor_receipt(**{**args, "receipt": {**refusal, "adapter_id": "changed"}}, execute=True)
+    with pytest.raises(ValueError, match="already has an executed receipt"):
+        record_supervisor_receipt(**{**args, "receipt": {**refusal, "receipt_id": "new"}}, execute=True)
+    assert path.read_bytes() == before
+
 
 def test_competing_executed_receipts_are_serialized(tmp_path):
     path = tmp_path / "supervisor-events.jsonl"
@@ -84,9 +101,8 @@ def test_invalid_or_retired_schema_is_not_empty_history(tmp_path, row):
 @pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
 def test_unicode_separators_inside_json_are_not_record_boundaries(tmp_path, separator):
     path = tmp_path / "supervisor-events.jsonl"
-    event = log.make_supervisor_event(event_id="proposal-fixture", goal_id=GOAL,
-        event_type=log.SUPERVISOR_PROPOSED, refs={}, payload={"message": "before" + separator + "after"})
-    event["append_sequence"] = 1
+    event = _proposal(path, execute=False)["event"]
+    event["payload"]["decision"]["message"] = "before" + separator + "after"
     path.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
     before = path.read_bytes()
     assert log.SupervisorEventStore(path).load() == [event]

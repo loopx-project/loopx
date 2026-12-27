@@ -26,6 +26,7 @@ from .review_body import (
     normalized_review_prose,
     parse_model_reviewer_line,
     public_redaction_errors,
+    review_agent_header,
     review_section_text,
     reviewer_declaration_lines,
     visible_review_text,
@@ -257,7 +258,12 @@ def _published_as_token(reference: str, text: str) -> bool:
 
 
 def _reviewer_errors(
-    value: object, body: str, *, execution_present: bool = False, runtime_reported: bool = False,
+    value: object,
+    body: str,
+    *,
+    execution_present: bool = False,
+    runtime_reported: bool = False,
+    expected_review_role: str | None = None,
 ) -> list[str]:
     key = "reviewer"
     contract = REVIEWER_DECLARATION
@@ -270,6 +276,19 @@ def _reviewer_errors(
     source = value.get("declaration_source")
     if source not in contract["declaration_sources"]:
         errors.append(f"{key}:invalid_declaration_source")
+    raw_role = value.get("declared_review_role")
+    declared_role: str | None = None
+    if raw_role is not None:
+        if not isinstance(raw_role, str) or not raw_role.strip() or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", raw_role.strip()
+        ):
+            errors.append(f"{key}:invalid_review_role")
+        else:
+            declared_role = raw_role.strip()
+    if expected_review_role and (
+        declared_role is None or declared_role.casefold() != expected_review_role.strip().casefold()
+    ):
+        errors.append(f"{key}:missing_or_mismatched_review_role")
     if actor_kind == "model_agent":
         for field in contract["model_agent_fields"]:
             text = value.get(field)
@@ -294,6 +313,12 @@ def _reviewer_errors(
         or isinstance(provider, str) and published.provider.casefold() != provider.strip().casefold()
         or published.source is not None and published.source != source
     ):
+        errors.append(f"{key}:body_line_disagrees_with_declaration")
+    required_role = expected_review_role.strip() if expected_review_role else declared_role
+    if required_role:
+        if published is None or published.review_role is None or published.review_role.casefold() != required_role.casefold():
+            errors.append(f"{key}:review_role_not_published")
+    elif published is not None and published.review_role is not None:
         errors.append(f"{key}:body_line_disagrees_with_declaration")
     if execution_present or runtime_reported or source == "runtime_reported":
         expected_effort = value.get("declared_reasoning_effort") or "effort_unavailable"
@@ -691,8 +716,34 @@ def check_review_result(
     declaration = result.get("reviewer")
     observed = current_execution or execution
     runtime_reported = isinstance(observed, Mapping) and observed.get("status") == "runtime_reported"
+    packet_request = packet.get("request")
+    raw_expected_role = packet_request.get("reviewer_role") if isinstance(packet_request, Mapping) else None
+    expected_review_role = (
+        raw_expected_role.strip()
+        if isinstance(raw_expected_role, str) and raw_expected_role.strip()
+        else None
+    )
+    if isinstance(packet_request, Mapping):
+        header = review_agent_header(
+            packet_request.get("agent_id"), expected_review_role,
+            str(matches[0].get("head_oid") or ""), declaration,
+        )
+        if header:
+            visible = [line.rstrip() for line in visible_review_text(body_text).splitlines()]
+            expected = [line.rstrip() for line in header.splitlines()]
+            if declaration.get("declared_model") == "MODEL" or declaration.get("declared_provider") == "PROVIDER":
+                errors.append("reviewer:unfilled_agent_header")
+            if visible[:4] != expected or any(
+                re.match(r"(?i)^(reviewer-role|review-agent|head)\s*:", line.strip().replace("**", ""))
+                for line in visible[4:]
+            ):
+                errors.append("reviewer:invalid_agent_header")
     errors.extend(_reviewer_errors(
-        declaration, body_text, execution_present=execution is not None, runtime_reported=runtime_reported,
+        declaration,
+        body_text,
+        execution_present=execution is not None,
+        runtime_reported=runtime_reported,
+        expected_review_role=expected_review_role,
     ))
     if execution is not None or current_execution is not None or (
         isinstance(declaration, Mapping) and declaration.get("declaration_source") == "runtime_reported"

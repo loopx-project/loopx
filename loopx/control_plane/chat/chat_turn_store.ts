@@ -1,6 +1,8 @@
 import { resolveConversationScope } from "../collaboration/conversation_scope.ts";
 import {
   CHAT_SESSION_MODE_ATTACHED,
+  TERMINAL_TURN_STATES,
+  isValidTurnRecord,
   appendEventsUnderLock,
   appendMessageUnderLock,
   applySourceNumberTokens,
@@ -30,6 +32,7 @@ import {
   throwChatValueError,
   turnPath,
   utcNowIso,
+  STREAM_WRITE_LOCK_MS,
   withChatLocks,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
@@ -131,6 +134,104 @@ export async function loadTurn(params: JsonObject): Promise<JsonObject> {
     ...out,
     source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
   };
+}
+
+// Read immutable terminal facts for one bounded transcript page. Keep the
+// receipt inputs used by historyTurnResult, never the host request or raw logs.
+function historyExecution(native: JsonObject): JsonObject {
+  const fields = (value: unknown, ...keys: string[]) => isRecord(value)
+    ? Object.fromEntries(keys.filter(k => Object.hasOwn(value, k)).map(k => [k, value[k]])) : {};
+  const settlement = fields(native.settlement_result, "ok", "failure", "receipts");
+  if (Array.isArray(settlement.receipts)) {
+    settlement.receipts = settlement.receipts.map(row => fields(row, "step_kind", "effect_id", "status"));
+  }
+  return {
+    ...fields(native, "schema_version", "ok", "status", "result_kind", "dry_run", "replayed",
+      "resume_turn_key", "turn_instance_id", "phase", "elapsed_ms", "quota_slot_spend_count", "tokens_used"),
+    ...(Object.hasOwn(native, "host_failure") ? { host_failure: true } : {}),
+    receipt: fields(native.receipt, "schema_version", "ok", "status", "result_kind", "lineage",
+      "turn_key", "completed_phases", "settlement_effect_id", "closeout_kind", "commit_eligibility"),
+    settlement_result: settlement,
+    effects: fields(native.effects, "state_written", "quota_spent", "host_invoked"),
+    validation: fields(native.validation, "ok", "summary", "node_label"),
+    scheduler: fields(native.scheduler, "completed"),
+    todo_completion: fields(native.todo_completion, "todo_id", "continuation", "successor_todo_ids"),
+    route: fields(native.route, "selected_todo_id"),
+    usage: fields(native.usage, "total_tokens"),
+    token_usage: fields(native.token_usage, "total_tokens"),
+    host_evidence: fields(native.host_evidence, "validation_evidence", "work_evidence"),
+    ...(Array.isArray(native.artifacts)
+      ? { artifacts: native.artifacts.map(item => fields(item, "label", "href")) } : {}),
+  };
+}
+
+export async function historyTurns(params: JsonObject): Promise<JsonObject> {
+  const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
+  const sessionId = requireNonEmptyString(params.session_id, "session_id");
+  const ids = params.turn_ids;
+  if (!Array.isArray(ids) || ids.length > 200) throwChatValueError("expected a bounded history page");
+  const feedback = params.feedback === true;
+  if (feedback && (params.collaboration === true || ids.length > 16)) {
+    throwChatValueError("expected a bounded feedback page");
+  }
+  if (params.collaboration === true || feedback) {
+    // Both private readers require positional misses and exact receipt number tokens.
+    const turns: (JsonObject | null)[] = [];
+    const numbers: SourceNumbers = new WeakMap();
+    for (let i = 0; i < ids.length; i += 4) {
+      turns.push(...await Promise.all(ids.slice(i, i + 4).map(async id => {
+        const tid = requireNonEmptyString(id, "turn_id");
+        const path = turnPath(paths, sessionId, tid);
+        const parsed = await loadTurnFromPath(path, paths);
+        if (!parsed) return null;
+        const turn = parsed.value;
+        if (turn.session_id !== sessionId) {
+          if (feedback) return null;
+          throwChatValueError("collaboration Turn identity changed");
+        }
+        // A replaced Turn within this Session cannot supply a receipt for this slot.
+        if (turn.turn_id !== tid) return null;
+        if (feedback) {
+          if (turn.origin !== "native_loopx" || turn.loopx_execution !== true || !isRecord(turn.response)) return null;
+          const row = {
+            session_id: sessionId, turn_id: tid, status: turn.status, origin: turn.origin,
+            loopx_execution: true, _automatic_continuation: turn._automatic_continuation,
+            loopx_request: turn.loopx_request,
+            response: { message: turn.response.message, native_loopx: turn.response.native_loopx },
+          };
+          copySourceNumbersForTree(row, parsed.numbers, numbers);
+          return row;
+        }
+        let response: JsonObject | null = null;
+        if (isRecord(turn.response)) {
+          response = {};
+          for (const key of ["context_handoff_receipt", "context_handoff_receipts"]) {
+            if (Object.hasOwn(turn.response, key)) response[key] = turn.response[key];
+          }
+        }
+        const row = { turn_id: tid, status: turn.status, origin: turn.origin,
+          client_turn_id: turn.client_turn_id, response };
+        copySourceNumbersForTree(row, parsed.numbers, numbers);
+        return row;
+      })));
+    }
+    return { turns, source_number_tokens: collectOutputNumberTokens({ turns }, numbers) };
+  }
+  const turns: JsonObject[] = [];
+  for (const id of new Set(ids)) {
+    const turnId = requireNonEmptyString(id, "turn_id");
+    const turn = (await loadTurnFromPath(turnPath(paths, sessionId, turnId), paths))?.value;
+    if (!isValidTurnRecord(turn, { sessionId, turnId, validStatuses: TERMINAL_TURN_STATES })
+        || turn.origin !== "native_loopx" || turn.loopx_execution !== true) continue;
+    const native = isRecord(turn.response) && turn.response.native_loopx;
+    if (turn.status === "completed" && !isRecord(native)) continue;
+    turns.push({
+      session_id: sessionId, turn_id: turnId, status: turn.status, origin: turn.origin,
+      updated_at: turn.completed_at ?? turn.updated_at ?? turn.created_at,
+      ...(isRecord(native) ? { response: { native_loopx: historyExecution(native) } } : {}),
+    });
+  }
+  return { turns };
 }
 
 export async function previousReplyTurns(params: JsonObject): Promise<JsonObject> {
@@ -265,7 +366,7 @@ export async function retainNativeResult(params: JsonObject): Promise<JsonObject
   return { ok: true };
 }
 
-export async function updateTurn(params: JsonObject): Promise<JsonObject> {
+export async function updateTurn(params: JsonObject, timeoutMs = STREAM_WRITE_LOCK_MS): Promise<JsonObject> {
   const paths = chatStorePaths(requireNonEmptyString(params.runtime_root, "runtime_root"));
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const turnId = requireNonEmptyString(params.turn_id, "turn_id");
@@ -401,7 +502,7 @@ export async function updateTurn(params: JsonObject): Promise<JsonObject> {
         source_number_tokens: collectOutputNumberTokens(out, parsed.numbers),
       };
     },
-    { heldLocks },
+    { heldLocks, timeoutMs },
   );
 }
 

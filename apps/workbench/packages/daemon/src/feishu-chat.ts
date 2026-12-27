@@ -41,9 +41,8 @@ import {
   type TrackedApprovalCard,
   type TrackedInputCard,
   cardActionOf,
-  defaultBotEventBusLeaseDir,
   detectBotEventBusConflict,
-  leaseBlockingOwnerToBotConflict,
+  workbenchBotConsumer,
   matchApprovalTextReply,
   parseInputTextReply,
   readLarkAuthStatus,
@@ -436,16 +435,15 @@ export class FeishuChat {
   private dropped = 0;
   private realtime: FeishuRealtime = 'off';
   private botConflict: LarkBotEventConflict | null = null;
-  private cachedAppId: string | null = null;
   private pendingOwner: string | null = null;
   private readonly hinted = new Set<string>();
   private setup: FeishuSetup = { state: 'idle', url: null, reason: null, kind: null };
   private setupChild: ChildProcess | null = null;
+  private setupFlight?: Promise<Awaited<ReturnType<FeishuChat['identity']>>>;
   private readonly messageSupervisor: LarkEventConsumeSupervisor;
   private readonly cardSupervisor: LarkEventConsumeSupervisor;
   private stopped = false;
   private readonly abort = new AbortController();
-  private signature = '';
 
   constructor(private readonly store: Store, private readonly manager: ThreadManager, private readonly options: FeishuChatOptions = {}) {
     this.cards = new LarkInteractiveCardTracker({
@@ -514,7 +512,6 @@ export class FeishuChat {
         );
       },
     });
-    const leaseDir = this.options.leaseDir ?? defaultBotEventBusLeaseDir(this.options.env);
     this.cardSupervisor = new LarkEventConsumeSupervisor({
       executable: this.options.executable,
       env: this.options.env,
@@ -536,61 +533,27 @@ export class FeishuChat {
     });
     this.messageSupervisor = new LarkEventConsumeSupervisor({
       executable: this.options.executable,
-      env: this.options.env,
-      eventKey: 'im.message.receive_v1',
-      identity: 'bot',
-      profile: FEISHU_PROFILE,
       onMalformedJson: 'ignore',
       computeRetryDelayMs: (status, attempt) => {
         const slow = ['busy-elsewhere', 'console-off', 'unavailable'].includes(status);
         const delay = slow ? 300_000 : Math.min(300_000, 5_000 * 2 ** Math.min(attempt, 6));
         return this.options.retryMs ?? delay;
       },
-      beforeConnect: async () => {
-        if (this.stopped || !this.getSettings().enabled) {
-          return { proceed: false, retry: false };
-        }
-        this.cardSupervisor.resetDisabled();
-        if (this.options.botPeers) {
-          const [id, peers] = await Promise.all([
-            this.identity(),
-            Promise.resolve(this.options.botPeers()).catch(() => [] as LarkBotEventPeer[]),
-          ]);
-          if (this.stopped || !this.getSettings().enabled) {
-            return { proceed: false, retry: false };
-          }
-          const conflict = detectBotEventBusConflict({
-            selfOwner: 'workbench-feishu-chat',
-            eventKey: 'im.message.receive_v1',
-            identity: 'bot',
-            profile: FEISHU_PROFILE,
-            appId: id.appId,
-            peers,
-          });
-          this.botConflict = conflict;
-          if (conflict) {
-            return { proceed: false, status: 'busy-elsewhere' };
-          }
-          return { proceed: true, botAppId: id.appId };
-        }
-        this.botConflict = null;
-        const botAppId =
-          this.cachedAppId ?? (this.options.leaseDir ? (await this.identity()).appId : null);
-        return { proceed: true, botAppId };
-      },
-      lease: {
-        leaseDir,
-        ownerStack: 'workbench-daemon',
-        holderId: 'workbench-feishu-chat',
-        onLeaseConflict: (outcome) => {
-          this.botConflict = leaseBlockingOwnerToBotConflict(
-            outcome.blocking_owner,
-            'im.message.receive_v1',
-            'workbench-feishu-chat',
-          );
+      ...workbenchBotConsumer({
+        owner: 'workbench-feishu-chat',
+        eventKey: 'im.message.receive_v1',
+        profile: FEISHU_PROFILE,
+        env: this.options.env,
+        leaseDir: this.options.leaseDir,
+        peers: this.options.botPeers,
+        prepare: async () => {
+          const { botReady, appId } = await this.identity();
+          return { ready: botReady, appId };
         },
-      },
+        onConflict: conflict => { this.botConflict = conflict; },
+      }),
       onLiveProcessSpawned: () => {
+        this.cardSupervisor.resetDisabled();
         // Each live connection asks again so a transient probe failure is never permanent.
         this.quoteProbe = null;
         void this.quoteProbeOnce();
@@ -715,13 +678,11 @@ export class FeishuChat {
       const auth = readLarkAuthStatus(JSON.parse(await this.run(['auth', 'status'])));
       if (auth.reason === 'cli_failed') throw new Error('cli_failed');
       const { appId, userOpenId: user } = auth;
-      this.cachedAppId = appId;
       // This dedicated bot needs its own App, even when a user login exists.
       const configured = appId !== null;
       const botReady = configured && auth.botReady;
       return { cli: true, configured, appId, botReady, user, reason: !configured || botReady ? null : 'bot_not_ready' };
     } catch (e) {
-      this.cachedAppId = null;
       const reason = e instanceof SyntaxError ? 'invalid_status' : (e as Error).message;
       // A profile that does not exist yet answers with an error: the CLI is there, the bot is not.
       return { cli: reason !== 'cli_missing', configured: false, appId: null, botReady: false, user: '', reason: reason === 'cli_failed' ? null : reason };
@@ -737,7 +698,10 @@ export class FeishuChat {
   }
 
   async status(summary = false) {
-    const id = await this.identity();
+    return this.describe(await this.identity(), summary);
+  }
+
+  private async describe(id: Awaited<ReturnType<FeishuChat['identity']>>, summary = false) {
     let botConflict = this.botConflict;
     if (!botConflict && !this.getSettings().enabled && id.configured && this.options.botPeers) {
       try {
@@ -766,59 +730,86 @@ export class FeishuChat {
   // --- creating the bot ---
 
   /** `lark-cli config init --new` blocks until someone approves it in Feishu; its first URL is the way in. */
-  async startSetup() {
-    if (this.setupChild) return this.status();
-    const id = await this.identity();
-    if (!id.cli) throw new HttpError(409, 'lark-cli is not installed');
-    if (id.configured) throw new HttpError(409, 'the bot already exists');
-    return this.runSetup('create');
+  startSetup() { return this.beginSetup('create'); }
+  startLogin() { return this.beginSetup('login'); }
+
+  private async beginSetup(kind: 'create' | 'login') {
+    // Reserve the attempt before probing. Repeated clicks share the link and
+    // the preflight identity, never another login child or another CLI probe.
+    const flight: NonNullable<FeishuChat['setupFlight']> = this.setupFlight ??= Promise.resolve().then(() => this.runSetup(kind, flight));
+    try {
+      const id = await flight;
+      return this.setupFlight === flight ? this.describe(id) : this.status();
+    } finally {
+      if (this.setupFlight === flight && !this.setupChild) this.setupFlight = undefined;
+    }
   }
-  /** Signing in once tells us who the person is; their open_id then needs no typing. */
-  async startLogin() {
-    if (this.setupChild) return this.status();
+
+  private async runSetup(kind: 'create' | 'login', attempt: NonNullable<FeishuChat['setupFlight']>) {
     const id = await this.identity();
+    if (this.stopped || this.setupFlight !== attempt) return id;
     if (!id.cli) throw new HttpError(409, 'lark-cli is not installed');
-    if (!id.configured) throw new HttpError(409, 'create the bot first');
-    return this.runSetup('login');
-  }
-  private async runSetup(kind: 'create' | 'login') {
+    if (kind === 'create' && id.configured) throw new HttpError(409, 'the bot already exists');
+    if (kind === 'login' && !id.configured) throw new HttpError(409, 'create the bot first');
     const { executable, env } = this.process();
     this.setup = { state: 'waiting', url: null, reason: null, kind };
     const args = kind === 'create' ? ['config', 'init', '--new', '--name', FEISHU_PROFILE] : ['--profile', FEISHU_PROFILE, 'auth', 'login', '--domain', 'im'];
     const child = spawn(executable, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     this.setupChild = child;
+    let notify!: () => void;
+    const ready = new Promise<void>(resolve => { notify = resolve; });
     let text = '';
     const take = (chunk: Buffer) => {
+      if (this.setupChild !== child) return;
       text = (text + String(chunk)).slice(-16_000);
       if (!this.setup.url) {
         const url = /https:\/\/[^\s"'<>　]+/.exec(text)?.[0].replace(/[).,，。]+$/, '');
-        if (url) this.setup = { ...this.setup, url };
+        if (url) { this.setup = { ...this.setup, url }; notify(); }
       }
     };
     child.stdout!.on('data', take); child.stderr!.on('data', take);
     const timer = setTimeout(() => child.kill('SIGTERM'), this.options.setupTimeoutMs ?? SETUP_TIMEOUT_MS);
     timer.unref();
-    child.on('error', e => { this.setupChild = null; clearTimeout(timer); this.setup = { state: 'failed', url: null, reason: (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'cli_missing' : 'cli_failed', kind }; });
+    child.on('error', e => {
+      clearTimeout(timer);
+      notify();
+      if (this.setupChild !== child) return;
+      this.setupChild = null;
+      this.setupFlight = undefined;
+      this.setup = { state: 'failed', url: null, reason: (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'cli_missing' : 'cli_failed', kind };
+    });
     child.on('close', code => {
       clearTimeout(timer);
-      const cancelled = this.setupChild !== child;
-      this.setupChild = null;
-      if (cancelled || this.stopped) return;
-      if (code !== 0) { this.setup = { state: 'failed', url: null, reason: 'cli_failed', kind }; return; }
+      notify();
+      if (this.setupChild !== child || this.stopped) return;
+      if (code !== 0) {
+        this.setupChild = null;
+        this.setupFlight = undefined;
+        this.setup = { state: 'failed', url: null, reason: 'cli_failed', kind };
+        return;
+      }
       void this.identity().then(after => {
+        if (this.stopped || this.setupChild !== child) return;
+        this.setupChild = null;
+        this.setupFlight = undefined;
         if (!after.configured || kind === 'login' && !after.user) { this.setup = { state: 'failed', url: null, reason: 'cli_failed', kind }; return; }
         // The person who approved is the one the bot should listen to; signing in again is a deliberate change of owner.
         const settings = this.getSettings();
         if (after.user && (!settings.owner || kind === 'login')) this.store.saveHubSetting('feishu', { ...settings, owner: after.user });
         this.setup = { state: 'done', url: null, reason: null, kind };
+        // The newly created profile supersedes any in-flight probe or retry for the missing App.
+        if (kind === 'create') this.stopConsumer();
         void this.configure();
       });
     });
-    // The URL shows up a moment after launch; give the first status something to show.
-    for (let i = 0; i < 20 && !this.setup.url && this.setupChild === child; i++) await new Promise(r => setTimeout(r, 100));
-    return this.status();
+    // A CLI can wait for approval without printing a link. Preserve the
+    // previous initial response bound without polling or cancelling login.
+    const initial = setTimeout(notify, 2000);
+    try { await ready; } finally { clearTimeout(initial); }
+    return id;
   }
   async cancelSetup() {
+    this.setupFlight = undefined;
     const child = this.setupChild;
     this.setupChild = null;
     child?.kill('SIGTERM');
@@ -832,21 +823,12 @@ export class FeishuChat {
   async configure(): Promise<void> {
     if (this.stopped) return;
     const settings = this.getSettings();
-    const signature = JSON.stringify([settings.enabled]);
     if (!settings.enabled) {
       this.stopConsumer();
       this.botConflict = null;
       this.realtime = 'off';
-      this.signature = '';
       return;
     }
-    if (
-      this.messageSupervisor.isRunning()
-      || (signature === this.signature && this.realtime === 'unavailable')
-    ) {
-      return;
-    }
-    this.signature = signature;
     this.messageSupervisor.start();
   }
 
@@ -2251,6 +2233,7 @@ export class FeishuChat {
     this.cards.clear();
     for (const prog of this.progress.values()) this.stopProgressTimers(prog);
     this.progress.clear();
+    this.setupFlight = undefined;
     this.setupChild?.kill('SIGTERM'); this.setupChild = null;
     this.abort.abort();
   }
