@@ -1,6 +1,6 @@
 import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
-import { GoalTodoDock } from './GoalTodoDock';
+import { GoalTodoDock, type GoalTodoDockMergeSlot } from './GoalTodoDock';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -532,6 +532,7 @@ type ReceiverAccess = NoteAccess & {
   operatorLinkId?: string;
   onOpenAccess?: () => void;
   replySlot?: HTMLDivElement | null;
+  todoDockMerge?: GoalTodoDockMergeSlot;
 };
 
 type ManagedHeaderAccess = {
@@ -1946,6 +1947,7 @@ function AgentConversations({
         writable={Boolean(canManage && !goalStopped)}
         activeTurn={Boolean(activeTurn)}
         queuedCount={queue.count}
+        mergeSlot={access?.todoDockMerge}
         onOpenTasks={onOpenGoalTasks}
         onAutoSupervise={handleAutoSuperviseInstruction}
         onChanged={onGoalChanged}

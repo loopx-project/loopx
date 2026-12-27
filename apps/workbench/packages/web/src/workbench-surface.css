@@ -2347,17 +2347,30 @@
   flex: none;
 }
 
-/* Compact dual pills right above composer */
+/* Compact unified pill row right above composer (supervision status + merged pending todos). */
 .wb-sup-pills {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 2px 8px;
+  gap: 6px;
+  padding: 0 2px 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wb-sup-pills::-webkit-scrollbar {
+  display: none;
+}
+.wb-sup-merged-pills {
+  display: contents;
+}
+.wb-sup-merged-panel:empty {
+  display: none;
 }
 
 .wb-sup-pill {
+  flex: none;
   height: 28px;
-  padding: 0 12px;
+  padding: 0 11px;
   border: none;
   border-radius: 999px;
   font: inherit;
@@ -2365,10 +2378,90 @@
   font-weight: 550;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   white-space: nowrap;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease;
+}
+
+.wb-sup-pill.is-todo {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.wb-sup-pill.is-todo:hover {
+  background: var(--hover);
+}
+
+.wb-sup-pill.is-todo.is-subdued {
+  color: var(--muted);
+  border-color: transparent;
+  background: transparent;
+  padding: 0 6px;
+}
+
+.wb-sup-pill.is-todo.is-subdued:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.wb-sup-pill.is-todo.is-active {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+  font-weight: 600;
+}
+
+.wb-sup-todo-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text);
+  opacity: 0.7;
+  flex: none;
+}
+
+.wb-sup-pill.is-todo.is-subdued .wb-sup-todo-dot {
+  background: var(--muted);
+  opacity: 0.55;
+}
+
+.wb-sup-pill.is-todo.is-active .wb-sup-todo-dot {
+  background: currentColor;
+  opacity: 1;
+}
+
+.wb-sup-pill.is-todo-supervise {
+  margin-inline-start: auto;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 550;
+  padding: 0 11px;
+}
+
+.wb-sup-pill.is-todo-supervise:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.wb-sup-pill.is-todo-supervise:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.wb-sup-pill.is-todo-supervise.is-subdued-status {
+  background: transparent;
+  color: var(--muted);
+  font-weight: 450;
+  padding: 0 4px;
+  opacity: 1;
+}
+
+@media (max-width: 640px) {
+  .wb-sup-pill.is-mobile-hidden {
+    display: none;
+  }
 }
 
 .wb-sup-pill.is-needs {
