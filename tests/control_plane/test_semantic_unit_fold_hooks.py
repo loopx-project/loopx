@@ -3728,7 +3728,7 @@ def test_native_fold_from_validated_task_through_resume(tmp_path: Path, effect: 
             for text in messages:
                 yield {"turnId": tip, "item": {"type": "userMessage", "content": [{"type": "text", "text": text}]}}
 
-        def _request(self, method, params, *, deadline, write_guard=None):
+        def _request(self, method, params, *, deadline=None, write_guard=None):
             assert params["threadId"] == self.thread_id
             if method == "thread/turns/list":
                 assert params["sortDirection"] == "desc" and params["limit"] == 2
