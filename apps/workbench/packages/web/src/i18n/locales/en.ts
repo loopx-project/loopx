@@ -4286,8 +4286,6 @@ export const en: Messages = {
   'loopx.original.queue': 'Queue',
   'loopx.original.queuePlaceholder': 'Queue for next turn…',
   'loopx.original.steerPrimaryPlaceholder': 'Steer current turn…',
-  'loopx.original.steerPending': 'Steering…',
-  'loopx.original.queuePending': 'Queuing…',
   'loopx.original.steerQueuedNow': 'Steer now',
   'loopx.original.steeredBadge': 'Steered',
   'loopx.original.queueAttachmentCount': (n: number) => `${n} attachment${n === 1 ? '' : 's'}`,
