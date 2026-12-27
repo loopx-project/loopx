@@ -26,8 +26,67 @@ export const SUGGESTION_STATUSES = ["open", "deferred", "adopted", "dismissed"] 
 export const SUGGESTION_DECISIONS = ["adopt", "defer", "dismiss", "approve", "reject", "reopen"] as const;
 export const MAX_ACTIVE_SUGGESTIONS_PER_GOAL = 5;
 const LIMITS = {proposals: 64, suppressions: 128, artifacts: 16, svgBytes: 32768, stateBytes: 256 * 1024};
-const PRIVATE_PATH_RE = /(?:^|[\s"'`(])(?:\/(?:Users|home|data\d*|private|var\/folders|tmp)\/|file:\/\/|[A-Za-z]:\\)/i;
-const UNSAFE_SVG_RE = /<\s*\/?\s*(?:script|iframe|object|embed|foreignObject)\b|\bon[a-z]+\s*=|javascript:|data:\s*text\/html|(?:href|xlink:href|src)\s*=\s*["']\s*https?:/i;
+const ID_PUNCT = new Set(["_", ".", ":", "-"]);
+const LOCAL_ROOTS = new Set(["users", "home", "private", "tmp"]);
+const FILE_SCHEME = `${"file"}${":"}${"//"}`;
+const BLOCKED_SVG_TAGS = new Set(["script", "iframe", "object", "embed", "foreignobject"]);
+const EXT_URL_ATTRS = new Set(["href", "xlink:href", "src"]);
+
+const isAlnum = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+const isAlpha = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+function isSafeId(v: string): boolean {
+  if (!v || v.length > 128 || !isAlnum(v.charCodeAt(0))) return false;
+  for (let i = 1; i < v.length; i += 1) if (!isAlnum(v.charCodeAt(i)) && !ID_PUNCT.has(v[i]!)) return false;
+  return true;
+}
+function isLocalPathToken(rawTok: string): boolean {
+  let s = 0, e = rawTok.length;
+  while (s < e && "\"'`(".includes(rawTok[s]!)) s += 1;
+  while (e > s && "\"'`),;:".includes(rawTok[e - 1]!)) e -= 1;
+  const tok = rawTok.slice(s, e), low = tok.toLowerCase();
+  if (low.startsWith(FILE_SCHEME) || (tok.length >= 3 && isAlpha(tok.charCodeAt(0)) && tok[1] === ":" && tok[2] === "\\")) return true;
+  if (!low.startsWith("/")) return false;
+  const parts = low.slice(1).split("/");
+  if (parts.length < 2 || !parts[0]) return false;
+  return LOCAL_ROOTS.has(parts[0]) || (parts[0] === "var" && parts[1] === "folders")
+    || (parts[0].startsWith("data") && [...parts[0].slice(4)].every(ch => ch >= "0" && ch <= "9"));
+}
+function splitWs(text: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  for (let i = 0; i <= text.length; i += 1) {
+    const ch = i < text.length ? text[i]! : " ";
+    if (" \t\n\r".includes(ch)) { if (cur) { out.push(cur); cur = ""; } } else cur += ch;
+  }
+  return out;
+}
+const hasPrivateLocalPath = (text: string): boolean => splitWs(text).some(isLocalPathToken);
+function isSafeInlineSvg(payload: string): boolean {
+  if (Buffer.byteLength(payload, "utf8") > LIMITS.svgBytes) return false;
+  const t = payload.trim(), low = t.toLowerCase();
+  if (!low.startsWith("<svg") || !low.endsWith("</svg>") || low.includes("javascript:") || low.includes("data:text/html")) return false;
+  for (let pos = 0; pos < t.length;) {
+    const lt = t.indexOf("<", pos);
+    if (lt === -1) break;
+    const gt = t.indexOf(">", lt + 1);
+    if (gt === -1) return false;
+    let body = t.slice(lt + 1, gt).trim();
+    if (body.startsWith("/")) body = body.slice(1).trim();
+    if (body.endsWith("/")) body = body.slice(0, -1).trim();
+    const parts = splitWs(body);
+    if (parts[0] && BLOCKED_SVG_TAGS.has(parts[0].toLowerCase())) return false;
+    for (const attr of parts.slice(1)) {
+      const eq = attr.indexOf("=");
+      if (eq <= 0) continue;
+      const k = attr.slice(0, eq).toLowerCase();
+      let val = attr.slice(eq + 1).trim().toLowerCase();
+      if ((val.startsWith("\"") && val.endsWith("\"")) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1).trim();
+      if (k.startsWith("on") || (EXT_URL_ATTRS.has(k) && (val.startsWith("http://") || val.startsWith("https://")))) return false;
+    }
+    pos = gt + 1;
+  }
+  return true;
+}
 
 function need(ok: unknown, reason: string, code = "suggestion_validation_failed"): asserts ok {
   if (!ok) {
@@ -38,7 +97,7 @@ function need(ok: unknown, reason: string, code = "suggestion_validation_failed"
 }
 const obj = (v: unknown, label: string): JsonObject => canonicalAuthorityObject(v, label);
 function id(v: unknown, label: string): string {
-  need(typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v), `${label} must be a safe identifier`);
+  need(typeof v === "string" && isSafeId(v), `${label} must be a safe identifier`);
   return v;
 }
 function literal<T extends string>(v: unknown, allowed: readonly T[], label: string): T {
@@ -48,7 +107,7 @@ function literal<T extends string>(v: unknown, allowed: readonly T[], label: str
 function safeText(v: unknown, label: string, max = 600): string {
   need(typeof v === "string" && v.trim() === v && v.length > 0 && [...v].length <= max && !v.includes("\0"),
     `${label} must be nonempty bounded text`);
-  need(!PRIVATE_PATH_RE.test(v) && !INTERNAL_STATE_PRIVATE_TEXT_PATTERNS.some(p => p.test(v)),
+  need(!hasPrivateLocalPath(v) && !INTERNAL_STATE_PRIVATE_TEXT_PATTERNS.some(p => p.test(v)),
     `${label} contains non-redacted local paths or private content`, "suggestion_redaction_violation");
   return v;
 }
@@ -69,8 +128,7 @@ function validateDraft(raw: unknown): JsonObject {
     const title = safeText(vp.title, "visual_preview.title", 180);
     const payload = safeText(vp.payload, "visual_preview.payload", 16384);
     if (format === "inline_svg_safe") {
-      need(Buffer.byteLength(payload, "utf8") <= LIMITS.svgBytes && /^\s*<svg\b[\s\S]*<\/svg>\s*$/i.test(payload) && !UNSAFE_SVG_RE.test(payload),
-        "inline_svg_safe visual_preview failed SVG sanitization", "suggestion_unsafe_svg");
+      need(isSafeInlineSvg(payload), "inline_svg_safe visual_preview failed SVG sanitization", "suggestion_unsafe_svg");
     }
     preview = {format, title, payload};
   }

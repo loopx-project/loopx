@@ -42,30 +42,17 @@ for (const provider of ["file", "sqlite"] as const) {
     t.after(() => rm(dir, {recursive: true, force: true}));
 
     const five = [1, 2, 3, 4, 5].map(i => sampleCandidate(i));
-    const proposed = await executeGoalSuggestions(store, {
-      operation: "propose", goal_id: goalId, operation_id: "prop-batch-1", candidates: five,
-    });
-    assert.equal(proposed.ok, true);
-    assert.equal((proposed.accepted_proposal_ids as string[]).length, 5);
+    const proposed = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "prop-batch-1", candidates: five});
+    assert.equal(proposed.ok, true); assert.equal((proposed.accepted_proposal_ids as string[]).length, 5);
 
-    const overCap = await executeGoalSuggestions(store, {
-      operation: "propose", goal_id: goalId, operation_id: "prop-over", candidates: [sampleCandidate(6)],
-    });
-    assert.equal(overCap.ok, false);
-    assert.equal(overCap.reason_code, "suggestion_active_cap_reached");
+    const overCap = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "prop-over", candidates: [sampleCandidate(6)]});
+    assert.equal(overCap.ok, false); assert.equal(overCap.reason_code, "suggestion_active_cap_reached");
 
     // 1. Concurrent dual-surface approval (Card adopt vs Dreaming approve against same expected_provider_revision)
-    const snap1 = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId});
-    const rev1 = String(snap1.provider_revision);
+    const rev1 = String((await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId})).provider_revision);
     const [cardAdopt, dreamingApprove] = await Promise.all([
-      executeGoalSuggestions(store, {
-        operation: "decide", goal_id: goalId, operation_id: "op-card-adopt-1", proposal_id: "sug_1",
-        decision: "adopt", expected_provider_revision: rev1, registered_agents: ["agy-cli"], claimed_by: "agy-cli",
-      }),
-      executeGoalSuggestions(store, {
-        operation: "decide", goal_id: goalId, operation_id: "op-dream-approve-1", proposal_id: "sug_1",
-        decision: "approve", expected_provider_revision: rev1, registered_agents: ["agy-cli"],
-      }),
+      executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "op-card-adopt-1", proposal_id: "sug_1", decision: "adopt", expected_provider_revision: rev1, registered_agents: ["agy-cli"], claimed_by: "agy-cli"}),
+      executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "op-dream-approve-1", proposal_id: "sug_1", decision: "approve", expected_provider_revision: rev1, registered_agents: ["agy-cli"]}),
     ]);
     const winners = [cardAdopt, dreamingApprove].filter(r => r.ok === true);
     assert.equal(winners.length, 1);
@@ -75,10 +62,7 @@ for (const provider of ["file", "sqlite"] as const) {
     const winnerOp = winners[0] === cardAdopt ? "op-card-adopt-1" : "op-dream-approve-1";
     const receiptLookup = await executeGoalSuggestions(store, {operation: "receipt", goal_id: goalId, receipt_operation_id: winnerOp});
     assert.equal(receiptLookup.ok, true); assert.equal(receiptLookup.status, "found");
-    const replay = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: winnerOp, proposal_id: "sug_1",
-      decision: "adopt", registered_agents: ["agy-cli"], ...(winnerOp === "op-card-adopt-1" ? {claimed_by: "agy-cli"} : {}),
-    });
+    const replay = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: winnerOp, proposal_id: "sug_1", decision: "adopt", registered_agents: ["agy-cli"], ...(winnerOp === "op-card-adopt-1" ? {claimed_by: "agy-cli"} : {})});
     assert.equal(replay.status, "replayed"); assert.equal(replay.adopted_todo_id, todoId);
     const idempotent = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "op-idem-1", proposal_id: "sug_1", decision: "approve"});
     assert.equal(idempotent.status, "no_change"); assert.equal(idempotent.promoted_todo_id, todoId);
@@ -96,56 +80,33 @@ for (const provider of ["file", "sqlite"] as const) {
     const reopened = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "reopen-2", proposal_id: "sug_2", decision: "reopen"});
     assert.equal(reopened.ok, true);
     const revBeforeRace = String(reopened.provider_revision);
-    const dismissed = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: "dismiss-2", proposal_id: "sug_2",
-      decision: "reject", reason: "Low priority noise", expected_provider_revision: revBeforeRace,
-    });
+    const dismissed = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "dismiss-2", proposal_id: "sug_2", decision: "reject", reason: "Low priority noise", expected_provider_revision: revBeforeRace});
     assert.equal(dismissed.ok, true);
-    const staleAdopt = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: "stale-adopt-2", proposal_id: "sug_2", decision: "adopt", expected_provider_revision: revBeforeRace,
-    });
+    const staleAdopt = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "stale-adopt-2", proposal_id: "sug_2", decision: "adopt", expected_provider_revision: revBeforeRace});
     assert.equal(staleAdopt.ok, false); assert.equal(staleAdopt.reason_code, "suggestion_revision_conflict");
 
     // Raw count increase without exposure doubling stays suppressed; 2x rate lifts while keeping original rejection
-    const rawCountTry = await executeGoalSuggestions(store, {
-      operation: "propose", goal_id: goalId, operation_id: "resurface-raw",
-      candidates: [sampleCandidate(20, {fingerprint: "fp_issue_2", frequency_count: 12, sample_human_turns: null})],
-    });
+    const rawCountTry = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "resurface-raw", candidates: [sampleCandidate(20, {fingerprint: "fp_issue_2", frequency_count: 12, sample_human_turns: null})]});
     assert.deepEqual(rawCountTry.suppressed_proposal_ids, ["sug_20"]);
-    const doubledRateTry = await executeGoalSuggestions(store, {
-      operation: "propose", goal_id: goalId, operation_id: "resurface-doubled",
-      candidates: [sampleCandidate(21, {fingerprint: "fp_issue_2", frequency_count: 12, sample_human_turns: 30})],
-    });
+    const doubledRateTry = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "resurface-doubled", candidates: [sampleCandidate(21, {fingerprint: "fp_issue_2", frequency_count: 12, sample_human_turns: 30})]});
     assert.deepEqual(doubledRateTry.accepted_proposal_ids, ["sug_21"]);
 
     const loaded = await store.loadAuthority();
-    assert.equal(loaded.status, "loaded");
-    assert.equal((loaded.head.todos as unknown[]).length, 1);
+    assert.equal(loaded.status, "loaded"); assert.equal((loaded.head.todos as unknown[]).length, 1);
     assert.equal(((loaded.head.suggestion_queue as JsonObject).suppressions as unknown[]).length, 1);
   });
 
   test(`${provider}: rejects unsafe SVG, private local paths, and reports null metrics on empty denominator`, async t => {
     const {dir, store} = await seedStore(provider);
     t.after(() => rm(dir, {recursive: true, force: true}));
-
     const empty = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId});
-    assert.equal((empty.reflect_metrics as JsonObject).adoption_rate, null);
-    assert.equal((empty.reflect_metrics as JsonObject).decision_coverage, null);
+    assert.equal((empty.reflect_metrics as JsonObject).adoption_rate, null); assert.equal((empty.reflect_metrics as JsonObject).decision_coverage, null);
 
-    const xss = await executeGoalSuggestions(store, {
-      operation: "propose", goal_id: goalId, operation_id: "xss",
-      candidates: [sampleCandidate(1, {draft: {...(sampleCandidate(1).draft as JsonObject),
-        visual_preview: {format: "inline_svg_safe", title: "XSS", payload: "<svg onload=\"alert(1)\"></svg>"}}})],
-    });
-    assert.equal(xss.ok, false);
-    assert.equal(xss.reason_code, "suggestion_unsafe_svg");
+    const xss = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "xss", candidates: [sampleCandidate(1, {draft: {...(sampleCandidate(1).draft as JsonObject), visual_preview: {format: "inline_svg_safe", title: "XSS", payload: "<svg onload=\"alert(1)\"></svg>"}}})]});
+    assert.equal(xss.ok, false); assert.equal(xss.reason_code, "suggestion_unsafe_svg");
 
-    const leak = await executeGoalSuggestions(store, {
-      operation: "propose", goal_id: goalId, operation_id: "leak",
-      candidates: [sampleCandidate(2, {root_cause: "Failed reading " + "/" + "Users/alice/secret/chat.jsonl"})],
-    });
-    assert.equal(leak.ok, false);
-    assert.equal(leak.reason_code, "suggestion_redaction_violation");
+    const leak = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "leak", candidates: [sampleCandidate(2, {root_cause: "Failed reading " + "/" + "Users/alice/secret/chat.jsonl"})]});
+    assert.equal(leak.ok, false); assert.equal(leak.reason_code, "suggestion_redaction_violation");
   });
 
   test(`${provider}: imports historical Dreaming proposals and promoted_todo_id, and blocks ambiguous mappings`, async t => {
@@ -167,36 +128,22 @@ for (const provider of ["file", "sqlite"] as const) {
     const view = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId, imported_dreaming: imported});
     assert.equal(view.ok, true);
     const p1 = (view.proposals as JsonObject[]).find(p => p.proposal_id === "dreaming_hist_1")!;
-    assert.equal(p1.status, "adopted");
-    assert.equal(p1.adopted_todo_id, "todo_prior_42");
-    assert.equal(p1.promoted_todo_id, "todo_prior_42");
+    assert.equal(p1.status, "adopted"); assert.equal(p1.adopted_todo_id, "todo_prior_42"); assert.equal(p1.promoted_todo_id, "todo_prior_42");
     assert.equal((view.active_proposals as JsonObject[]).length, 1);
 
     // Committing a decision on dreaming_hist_2 persists imported Dreaming history atomically
-    const decided = await executeGoalSuggestions(store, {
-      operation: "decide", goal_id: goalId, operation_id: "decide-hist-2",
-      proposal_id: "dreaming_hist_2", decision: "dismiss", reason: "Obsolete exploration",
-      imported_dreaming: imported,
-    });
-    assert.equal(decided.ok, true);
-    assert.equal(decided.proposal_status, "dismissed");
+    const decided = await executeGoalSuggestions(store, {operation: "decide", goal_id: goalId, operation_id: "decide-hist-2", proposal_id: "dreaming_hist_2", decision: "dismiss", reason: "Obsolete exploration", imported_dreaming: imported});
+    assert.equal(decided.ok, true); assert.equal(decided.proposal_status, "dismissed");
 
     // Ambiguous mappings fail closed: missing promoted_todo_id, conflicting decisions, corrupt rows, or canonical vs history conflict
     for (const badImport of [
       {...imported, decisions: [{proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: null}]},
-      {...imported, decisions: [
-        {proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: "todo_prior_42"},
-        {proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: "todo_other_99"},
-      ]},
+      {...imported, decisions: [{proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: "todo_prior_42"}, {proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: "todo_other_99"}]},
       {...imported, corrupt_history_rows: 1},
-      {...imported, decisions: [
-        ...imported.decisions,
-        {proposal_id: "dreaming_hist_2", decision: "approve", promoted_todo_id: "todo_conflict_88"},
-      ]},
+      {...imported, decisions: [...imported.decisions, {proposal_id: "dreaming_hist_2", decision: "approve", promoted_todo_id: "todo_conflict_88"}]},
     ]) {
       const blocked = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId, imported_dreaming: badImport});
-      assert.equal(blocked.ok, false);
-      assert.equal(blocked.reason_code, "suggestion_ambiguous_dreaming_import");
+      assert.equal(blocked.ok, false); assert.equal(blocked.reason_code, "suggestion_ambiguous_dreaming_import");
     }
   });
 }
