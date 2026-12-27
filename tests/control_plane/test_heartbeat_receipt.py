@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from loopx.control_plane.quota.effect_program import SettlementIdentity
 from loopx.control_plane.quota.heartbeat_receipt import (
     bind_replan_successor_heartbeat_receipt,
+    ensure_turn_heartbeat_settlement_receipt,
     find_heartbeat_receipt,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
@@ -39,6 +41,43 @@ def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
         tmp_path_factory, "heartbeat-receipt-sqlite-runtime",
     ) as runtime_tmp:
         yield runtime_tmp
+
+
+@pytest.mark.parametrize("same_todo", [True, False])
+def test_binding_replaces_an_uncommitted_tail_once(tmp_path: Path, same_todo: bool) -> None:
+    def bind(todo: str) -> dict[str, object]:
+        return ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, SettlementIdentity(GOAL_ID, AGENT_ID, todo, TURN_ID),
+            semantic_replan_guard_scoped=True, semantic_replan_obligation_id=None,
+        )
+
+    def read() -> dict[str, object] | None:
+        return find_heartbeat_receipt(tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID)
+
+    bind(TODO_ID)
+    log = rollout_event_log_path(tmp_path, GOAL_ID)
+    log.write_bytes(log.read_bytes().removesuffix(b"\n"))
+    assert read() is None
+    chosen, other = (TODO_ID, "todo_sibling") if same_todo else ("todo_sibling", TODO_ID)
+    receipt = bind(chosen)
+    assert read() == receipt == bind(chosen)
+    with pytest.raises(HeartbeatReceiptIdentityConflictError):
+        bind(other)
+    assert load_rollout_events(log) == [receipt]
+
+
+def test_escaped_run_id_is_not_hidden_by_a_literal_in_another_record(tmp_path: Path) -> None:
+    receipt = ensure_turn_heartbeat_settlement_receipt(
+        tmp_path, SettlementIdentity(GOAL_ID, AGENT_ID, TODO_ID, TURN_ID),
+        semantic_replan_guard_scoped=True, semantic_replan_obligation_id=None,
+    )
+    log = rollout_event_log_path(tmp_path, GOAL_ID)
+    escaped = json.dumps(receipt).replace(TURN_ID, r"\u0074" + TURN_ID[1:])
+    unrelated = {**receipt, "run_id": TURN_ID + "-other", "event_id": "other"}
+    log.write_text(escaped + "\n" + json.dumps(unrelated) + "\n", encoding="utf-8")
+    assert find_heartbeat_receipt(
+        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID,
+    ) == receipt
 
 
 def test_receipt_reader_rejects_the_same_illegal_binding_as_settlement(

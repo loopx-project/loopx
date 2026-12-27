@@ -628,12 +628,17 @@ def iter_rollout_events(
     *,
     strict: bool = False,
     committed_only: bool = False,
+    run_id: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     for line_number, line in _iter_rollout_event_lines(
         log_path, strict=strict, committed_only=committed_only,
     ):
+        # Skip only impossible matches. Escaped strings and strict diagnostics
+        # still need the decoder. A literal hit never establishes identity.
+        if not strict and run_id and run_id not in line and "\\" not in line:
+            continue
         event = _parse_rollout_event_line(line, line_number=line_number, strict=strict)
-        if event is not None:
+        if event is not None and (run_id is None or event.get("run_id") == run_id):
             yield event
 
 
