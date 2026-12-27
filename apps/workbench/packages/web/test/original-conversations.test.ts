@@ -2289,16 +2289,18 @@ test('late links bypass stalled indexes and timestamp-only changes do not restar
   ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     if (url.includes('session_id=second')) {
       reads++;
+      if (reads > 1) return Response.json({ ...directory, sessions: [] });
       return Response.json({ ...directory, sessions: [{ ...session, continue_goal: true }] });
     }
     signals.push(init.signal!);
     return new Promise<Response>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
   });
   let state!: ReturnType<typeof useManagedSidebar>;
+  const refreshedGoals = goals.slice();
   function List({ tick }: { tick: number }) {
     const threads = tick ? [{ updatedAt: String(tick), loopx: { goalId: 'goal', goalInstanceId: 'lifetime',
       managedAgentId: 'writer', managedLaunch: { sessionId: 'second', confirmed: true } } }] : [];
-    state = useManagedSidebar('owner', goals, threads as unknown as Parameters<typeof useManagedSidebar>[2]);
+    state = useManagedSidebar('owner', tick === 3 ? refreshedGoals : goals, threads as unknown as Parameters<typeof useManagedSidebar>[2]);
     return null;
   }
   let ui!: ReturnType<typeof create>;
@@ -2309,6 +2311,9 @@ test('late links bypass stalled indexes and timestamp-only changes do not restar
   assert.equal(state.managedSessions?.get('second')?.continueGoal, true);
   await act(async () => ui.update(render(2)));
   assert.equal(reads, 1);
+  await act(async () => ui.update(render(3)));
+  assert.equal(reads, 2);
+  assert.equal(state.managedSessions?.size, 0);
   await act(async () => ui.unmount());
   assert.ok(signals.every(signal => signal.aborted));
 });

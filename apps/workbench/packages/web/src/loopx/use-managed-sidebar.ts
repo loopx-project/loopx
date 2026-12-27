@@ -82,7 +82,7 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
       verified.set(goalId, incoming);
       const group = incoming.map(row => withActivity(row, updates.get(row.sessionId)));
       setSnapshot(previous => {
-        const rows = new Map(previous?.token === token ? previous.rows : []);
+        const rows = new Map(previous && previous.token === token ? previous.rows : []);
         if (group.length) rows.set(goalId, group);
         else rows.delete(goalId);
         return { token: token!, rows };
@@ -106,7 +106,17 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
           const rows = await originalConversations(hint.goalId, hint.agentId, owner, signal, null, hint.sessionId).catch(() => []);
           const match = rows.find(row => row.sessionId === hint.sessionId && row.instance === hint.instance);
           const group = verified.get(hint.goalId) ?? [];
-          if (match && !group.some(row => row.sessionId === match.sessionId)) {
+          if (!match) {
+            if (signal.aborted) return;
+            setSnapshot(previous => {
+              if (!previous || previous.token !== token) return previous;
+              const current = previous.rows.get(hint.goalId);
+              if (!current?.some(row => row.sessionId === hint.sessionId && row.instance === hint.instance)) return previous;
+              const rows = new Map(previous.rows);
+              rows.set(hint.goalId, current.filter(row => row.sessionId !== hint.sessionId || row.instance !== hint.instance));
+              return { token: previous.token, rows };
+            });
+          } else if (!group.some(row => row.sessionId === match.sessionId)) {
             publish(hint.goalId, [...group, { ...match, goalTitle: goal.title }]);
           }
         }
