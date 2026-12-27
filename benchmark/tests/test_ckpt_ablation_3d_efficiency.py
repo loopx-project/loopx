@@ -155,6 +155,31 @@ def test_weakest_coverage_and_incomplete_schedule():
     ]
 
 
+@pytest.mark.parametrize("active", [7199, None, 0, True, float("nan")])
+def test_each_real_slot_must_meet_its_own_budget(active):
+    study = _study()
+    short, long = study["slot_results"][1:3]
+    long.update(total_wall_seconds=20000, active_compute_seconds=14400)
+    if active is None:
+        del short["active_compute_seconds"]  # Wall minus pause still includes evaluation.
+    else:
+        short["active_compute_seconds"] = active
+    summary = summarize_ablation_results(**study)
+    assert not summary["schedule_complete"]
+    assert not summary["abba_pairs"]
+    assert not summary["all_arms_three_dim_control_plane_verified"]
+    assert summary["arms"]["arm1_auto_fold"]["slot_count"] == 2
+    assert "Schedule complete**: `False`" in render_ablation_markdown(summary)
+
+
+def test_only_matching_slots_can_form_a_pair():
+    study = _study()
+    study["slot_results"][1]["arm_id"] = "arm0_baseline"
+    summary = summarize_ablation_results(**study)
+    assert not summary["schedule_complete"]
+    assert not summary["abba_pairs"]
+
+
 def test_budget_policy():
     with pytest.raises(ValueError, match="long_horizon_slot_budget_too_short"):
         SlotBudgetPolicy(active_compute_seconds=1800).validate_for_evidence_tier(

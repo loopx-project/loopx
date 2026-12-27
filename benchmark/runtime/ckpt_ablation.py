@@ -870,6 +870,22 @@ def summarize_ablation_results(
         }
 
     # ABBA paired comparisons per pair_id (mean(B1, B2) - mean(A1, A2)) in improvement direction
+    expected: dict[str, set[tuple[int, str, str]]] = {}
+    for slot in plan["slots"]:
+        expected.setdefault(slot["pair_id"], set()).add(
+            (slot["slot_index"], slot["abba_position"], slot["arm_id"])
+        )
+
+    def meets_budget(row: dict[str, Any]) -> bool:
+        if evidence_tier != "long_horizon_real_subscription":
+            return True
+        # Wall minus quota pauses may still include scoring and retries.
+        target = plan.get("slot_budget_policy", {}).get("active_compute_seconds")
+        if type(target) is not int or target <= 0 or "active_compute_seconds" not in row:
+            return False
+        active = _active_seconds([row], "full_control_plane_cli")
+        return active is not None and active >= target
+
     pairs_by_id: dict[str, list[dict[str, Any]]] = {}
     for entry in slot_results:
         pairs_by_id.setdefault(entry["pair_id"], []).append(entry)
@@ -877,6 +893,9 @@ def summarize_ablation_results(
     abba_pairs: list[dict[str, Any]] = []
     counterexamples: list[dict[str, Any]] = []
     for pair_id, rows in sorted(pairs_by_id.items()):
+        observed = {(r["slot_index"], r["abba_position"], r["arm_id"]) for r in rows}
+        if observed != expected.get(pair_id) or not all(map(meets_budget, rows)):
+            continue
         a_rows = [r for r in rows if r["abba_position"] in {"A1", "A2"}]
         b_rows = [r for r in rows if r["abba_position"] in {"B1", "B2"}]
         if sorted(row["abba_position"] for row in rows) != ["A1", "A2", "B1", "B2"]:
@@ -918,10 +937,11 @@ def summarize_ablation_results(
                 "note": "non_positive_post_ckpt_gain_retained",
             })
 
-    def slot_keys(entries):
-        return sorted((r["slot_index"], r["pair_id"], r["abba_position"], r["arm_id"]) for r in entries)
-
-    complete = bool(slot_results) and slot_keys(slot_results) == slot_keys(plan["slots"])
+    complete = (
+        bool(abba_pairs)
+        and len(abba_pairs) == len(expected)
+        and len(slot_results) == len(plan["slots"])
+    )
     all_under_5pct = complete and all(item["control_plane_under_5pct"] for item in arm_summaries.values())
     all_three_dim_verified = complete and all(
         item["three_dim_overhead_under_5pct"] for item in arm_summaries.values()
@@ -958,6 +978,7 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
         f"- **Driver**: `{summary.get('driver_name', 'unknown')}` (`{summary.get('driver_kind', 'unknown')}`)",
         f"- **Checkpoint SHA-256**: `{summary['checkpoint_sha256']}`",
         f"- **Checkpoint Score**: `{summary['checkpoint_score']}` (`{summary.get('score_direction', 'higher_is_better')}`)",
+        f"- **Schedule complete**: `{summary.get('schedule_complete', False)}`",
         f"- **Active Time Control-Plane < 5%**: `{summary['all_arms_control_plane_under_5pct']}`",
         f"- **Full 3D Control-Plane Overhead Verified (< 5% on Active Time + Tool-Steps + Token-Steps)**: `{summary.get('all_arms_three_dim_control_plane_verified', False)}`",
         "",
