@@ -4,7 +4,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 
 import pytest
@@ -13,45 +12,11 @@ from loopx.capabilities.content_ops.catalog_entry import (
     CONTENT_OPS_INSTALL_HINT,
     CONTENT_OPS_MODULES,
     CONTENT_OPS_RESOURCES,
-    VALUE_CONNECTORS_DOCS,
 )
-from tests.test_core_distribution import _environment, _prepare_module, _run, core_python as core_python
+from tests.test_core_distribution import _environment, _run, core_python as core_python
 
 DISTRIBUTION = "loopx-capability-content-ops"
 CONTENT_OPS_ENABLED = os.environ.get("LOOPX_CONTENT_OPS_TEST_ENABLED") == "1"
-REPOSITORY = Path(__file__).resolve().parents[1]
-
-
-def test_core_and_content_ops_bidirectional_staging_ownership(tmp_path):
-    prepare = _prepare_module()
-    tracked = prepare._tracked_loopx_sources(REPOSITORY)
-    content_ops_sources = {
-        path.as_posix()
-        for path in prepare._optional_capability_sources(tracked)[DISTRIBUTION]
-    }
-    expected_python = {f"{module.replace('.', '/')}.py" for module in CONTENT_OPS_MODULES}
-    assert content_ops_sources == expected_python | set(CONTENT_OPS_RESOURCES) | set(VALUE_CONNECTORS_DOCS)
-
-    core_staged = prepare.prepare_core_source(tmp_path / "core", repository=REPOSITORY)
-    ops_staged = prepare.prepare_capability_source(
-        tmp_path / "content-ops", DISTRIBUTION, repository=REPOSITORY,
-    )
-    core_files = {p.relative_to(core_staged).as_posix() for p in (core_staged / "loopx").rglob("*") if p.is_file()}
-    ops_files = {p.relative_to(ops_staged).as_posix() for p in (ops_staged / "loopx").rglob("*") if p.is_file()}
-    assert ops_files == content_ops_sources
-    assert ops_files.isdisjoint(core_files)
-    for retained in (
-        "loopx/capabilities/content_ops/__init__.py",
-        "loopx/capabilities/content_ops/catalog_entry.py",
-        "loopx/capabilities/content_ops/surface.py",
-        "loopx/capabilities/content_ops/README.md",
-        "loopx/capabilities/value_connectors/__init__.py",
-        "loopx/capabilities/value_connectors/catalog_entry.py",
-        "loopx/capabilities/value_connectors/README.md",
-    ):
-        assert retained in core_files and retained not in ops_files
-    for moved in content_ops_sources:
-        assert moved in ops_files and moved not in core_files
 
 
 def test_installed_core_content_ops_availability(core_python, tmp_path):

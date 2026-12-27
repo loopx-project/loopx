@@ -91,8 +91,75 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
-def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
-    staged = _prepare_module().prepare_core_source(tmp_path / "source")
+@pytest.fixture(scope="session")
+def staged_core(tmp_path_factory):
+    """Read-only source shared by package boundary checks in this pytest run."""
+    return _prepare_module().prepare_core_source(tmp_path_factory.mktemp("core") / "source")
+
+
+def _assert_companion_ownership(tmp_path, core, distribution, modules, resources, retained):
+    def files(root):
+        return {p.relative_to(root).as_posix() for p in (root / "loopx").rglob("*") if p.is_file()}
+
+    prepare = _prepare_module()
+    expected = {f"{module.replace('.', '/')}.py" for module in modules} | set(resources)
+    selected = prepare._optional_capability_sources(prepare._tracked_loopx_sources(REPOSITORY))
+    assert {p.as_posix() for p in selected[distribution]} == expected
+    companion = files(prepare.prepare_capability_source(tmp_path / distribution, distribution))
+    assert companion == expected
+    core_files = files(core)
+    assert companion.isdisjoint(core_files)
+    assert set(retained) <= core_files
+
+
+def test_core_and_material_lifecycle_bidirectional_staging_ownership(tmp_path, staged_core):
+    from loopx.capabilities.material_lifecycle.catalog_entry import (
+        MATERIAL_LIFECYCLE_MODULES,
+        MATERIAL_LIFECYCLE_RESOURCES,
+    )
+
+    _assert_companion_ownership(
+        tmp_path,
+        staged_core,
+        "loopx-capability-material-lifecycle",
+        MATERIAL_LIFECYCLE_MODULES,
+        MATERIAL_LIFECYCLE_RESOURCES,
+        (
+            "loopx/capabilities/material_lifecycle/__init__.py",
+            "loopx/capabilities/material_lifecycle/catalog_entry.py",
+            "loopx/capabilities/material_lifecycle/README.md",
+            "loopx/capabilities/material_lifecycle/README.zh-CN.md",
+        ),
+    )
+
+
+def test_core_and_content_ops_bidirectional_staging_ownership(tmp_path, staged_core):
+    from loopx.capabilities.content_ops.catalog_entry import (
+        CONTENT_OPS_MODULES,
+        CONTENT_OPS_RESOURCES,
+        VALUE_CONNECTORS_DOCS,
+    )
+
+    _assert_companion_ownership(
+        tmp_path,
+        staged_core,
+        "loopx-capability-content-ops",
+        CONTENT_OPS_MODULES,
+        (*CONTENT_OPS_RESOURCES, *VALUE_CONNECTORS_DOCS),
+        (
+            "loopx/capabilities/content_ops/__init__.py",
+            "loopx/capabilities/content_ops/catalog_entry.py",
+            "loopx/capabilities/content_ops/surface.py",
+            "loopx/capabilities/content_ops/README.md",
+            "loopx/capabilities/value_connectors/__init__.py",
+            "loopx/capabilities/value_connectors/catalog_entry.py",
+            "loopx/capabilities/value_connectors/README.md",
+        ),
+    )
+
+
+def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(staged_core):
+    staged = staged_core
     for name in (
         "chat", "web", "canary", "cli.py", "chat.py", "cli_commands/canary.py",
         "cli_commands/canary_release_qualification.py", "control_plane/testing",
@@ -145,9 +212,9 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert not (staged / "loopx/pr_review_merge_readiness.py").exists()
 
 
-def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
+def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path, staged_core):
     prepare = _prepare_module()
-    staged = prepare.prepare_core_source(tmp_path / "source")
+    staged = staged_core
     optional_sources = set().union(*prepare._optional_capability_sources(
         prepare._tracked_loopx_sources(REPOSITORY)
     ).values())

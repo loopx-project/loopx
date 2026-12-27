@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 
 import pytest
@@ -11,42 +10,11 @@ import pytest
 from loopx.capabilities.material_lifecycle.catalog_entry import (
     MATERIAL_LIFECYCLE_INSTALL_HINT,
     MATERIAL_LIFECYCLE_MODULES,
-    MATERIAL_LIFECYCLE_RESOURCES,
 )
-from tests.test_core_distribution import _environment, _prepare_module, _run, core_python as core_python
+from tests.test_core_distribution import _environment, _run, core_python as core_python
 
 DISTRIBUTION = "loopx-capability-material-lifecycle"
 MATERIAL_LIFECYCLE_ENABLED = os.environ.get("LOOPX_MATERIAL_LIFECYCLE_TEST_ENABLED") == "1"
-REPOSITORY = Path(__file__).resolve().parents[1]
-
-
-def test_core_and_material_lifecycle_bidirectional_staging_ownership(tmp_path):
-    prepare = _prepare_module()
-    tracked = prepare._tracked_loopx_sources(REPOSITORY)
-    material_sources = {
-        path.as_posix()
-        for path in prepare._optional_capability_sources(tracked)[DISTRIBUTION]
-    }
-    expected_python = {f"{module.replace('.', '/')}.py" for module in MATERIAL_LIFECYCLE_MODULES}
-    assert material_sources == expected_python | set(MATERIAL_LIFECYCLE_RESOURCES)
-
-    core_staged = prepare.prepare_core_source(tmp_path / "core", repository=REPOSITORY)
-    mat_staged = prepare.prepare_capability_source(
-        tmp_path / "material-lifecycle", DISTRIBUTION, repository=REPOSITORY,
-    )
-    core_files = {p.relative_to(core_staged).as_posix() for p in (core_staged / "loopx").rglob("*") if p.is_file()}
-    mat_files = {p.relative_to(mat_staged).as_posix() for p in (mat_staged / "loopx").rglob("*") if p.is_file()}
-    assert mat_files == material_sources
-    assert mat_files.isdisjoint(core_files)
-    for retained in (
-        "loopx/capabilities/material_lifecycle/__init__.py",
-        "loopx/capabilities/material_lifecycle/catalog_entry.py",
-        "loopx/capabilities/material_lifecycle/README.md",
-        "loopx/capabilities/material_lifecycle/README.zh-CN.md",
-    ):
-        assert retained in core_files and retained not in mat_files
-    for moved in material_sources:
-        assert moved in mat_files and moved not in core_files
 
 
 def test_missing_ts_resource_reports_not_ready(tmp_path, monkeypatch):
