@@ -200,8 +200,8 @@ class _CountingTurnLookupStore:
         loaded = self._inner.load_turn(session_id, turn_id)
         return dict(loaded) if loaded is not None else None
 
-    def queued_turns(self, session_id: str) -> list[dict[str, object]]:
-        return [dict(row) for row in self._inner.queued_turns(session_id)]
+    def queued_turns(self, session_id: str, *, strict: bool = False) -> list[dict[str, object]]:
+        return [dict(row) for row in self._inner.queued_turns(session_id, strict=strict)]
 
     def list_sessions(self) -> list[dict[str, object]]:
         return [dict(row) for row in self._inner.list_sessions()]
