@@ -166,6 +166,54 @@ def _evaluate(operation: str, **payload: object) -> Payload:
     return response
 
 
+def project_goal_outcomes(
+    *, goal_id: str, lanes: Sequence[PayloadView],
+    status_payload: PayloadView | None = None, run: PayloadView | None = None,
+) -> list[dict]:
+    """Share one Goal history across every observed agent, preserving lane order."""
+    from .semantic_history import _run_history_goal
+
+    if not lanes:
+        return []
+    status = None
+    if status_payload is not None:
+        goal = _run_history_goal(status_payload, goal_id=goal_id) or {}
+        status = {"run_history": {"goals": [{
+            key: goal.get(key) for key in ("id", "semantic_history", "latest_runs")
+        }]}}
+    result = _evaluate(
+        "outcome_continuity", goal_id=goal_id, status_payload=status,
+        run=_wire_mapping(run), lanes=_wire_sequence(lanes),
+    )
+    projections = result.get("projections")
+    if not isinstance(projections, list) or len(projections) != len(lanes):
+        raise RuntimeError("Invalid outcome continuity count")
+    for projection in projections:
+        for key in ("missing_gaps", "outcome_gaps", "completion_gaps"):
+            gaps = projection.get(key) if isinstance(projection, dict) else None
+            if not isinstance(gaps, list) or not all(isinstance(entry, dict) for entry in gaps):
+                raise RuntimeError("Invalid outcome continuity projection")
+    return projections
+
+
+def project_outcome_continuity(
+    *, goal_id: str, agent_id: str | None, agent_vision: PayloadView | None,
+    status_payload: PayloadView | None = None, run: PayloadView | None = None,
+    missing_checkpoint: PayloadView | None = None, agent_todo_summary: PayloadView | None = None,
+    completed_todo_threshold: int | None = None,
+) -> dict:
+    """Use the same evidence projection for writeback and frontier reads."""
+    return project_goal_outcomes(
+        goal_id=goal_id, status_payload=status_payload, run=run, lanes=[{
+            "agent_id": agent_id, "agent_vision": _wire_mapping(agent_vision),
+            "missing_checkpoint": _wire_mapping(missing_checkpoint),
+            "agent_todo_summary": {"recent_completed_advancement_items":
+                (agent_todo_summary or {}).get("recent_completed_advancement_items")},
+            "completed_todo_threshold": completed_todo_threshold,
+        }],
+    )[0]
+
+
 def _decode_decision(raw: object) -> GoalFrontierReplanRuleDecision:
     if not isinstance(raw, Mapping):
         raise RuntimeError("TypeScript goal-frontier replan rules decision missing")
