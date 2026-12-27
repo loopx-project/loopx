@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import cast
 
-from ...effect_runtime import effect_runtime_result
+from ...effect_runtime import effect_runtime_projection_result, effect_runtime_result
 from ...todos.succession_warning import TODO_SUCCESSION_WARNING_REASON_CODE
 from .long_todo_chain import LongTodoChainAckDecision, LongTodoChainObservation
 
@@ -157,13 +157,48 @@ def _wire_obligation_inputs(
 
 
 def _evaluate(operation: str, **payload: object) -> Payload:
-    response = effect_runtime_result(
+    invoke = effect_runtime_projection_result if operation == "outcome_continuity" else effect_runtime_result
+    response = invoke(
         _POLICY_METHOD,
         {"schema_version": _POLICY_REQUEST_SCHEMA, "operation": operation, **payload},
     )
     if not isinstance(response, dict) or response.get("schema_version") != _POLICY_RESULT_SCHEMA:
         raise RuntimeError("TypeScript goal-frontier replan rules result shape mismatch")
     return response
+
+
+def _checkpoint_wire(run: object) -> Payload | None:
+    """Transport checkpoint fields without the enclosing Run's artifacts."""
+    if not isinstance(run, Mapping):
+        return None
+    fields = ("goal_id", "agent_id", "generated_at", "vision_checkpoint", "agent_vision")
+    return {key: run[key] for key in fields if key in run}
+
+
+def _outcome_history_wire(goal: PayloadView, lanes: Sequence[PayloadView]) -> Payload:
+    # outcomeCheckpointRunsForGoal reads the index for every named lane,
+    # including index misses. Keep the raw source for mixed and legacy reads.
+    wire: Payload = {"id": goal.get("id")}
+    history = goal.get("semantic_history")
+    if isinstance(history, Mapping):
+        agents = history.get("agents")
+        wire["semantic_history"] = {"agents": [
+            {"agent_id": item.get("agent_id"), "latest_outcome_vision_checkpoint_run":
+                _checkpoint_wire(item.get("latest_outcome_vision_checkpoint_run"))}
+            for item in agents if isinstance(item, Mapping)
+        ] if isinstance(agents, list) else []}
+        if all(lane.get("agent_id") for lane in lanes):
+            return wire
+    runs = goal.get("latest_runs")
+    if isinstance(runs, list):
+        # Preserve all inputs to acceptedBlockedReplanHistoryIndexes in order.
+        evidence = ("todo_id", "turn_instance_id", "replan_obligation_id", "settlement_identity",
+                    "delivery_outcome", "progress_observation", "autonomous_replan_ack")
+        wire["latest_runs"] = [
+            {**(_checkpoint_wire(run) or {}), **{key: run[key] for key in evidence if key in run}}
+            for run in runs if isinstance(run, Mapping)
+        ]
+    return wire
 
 
 def project_goal_outcomes(
@@ -178,12 +213,10 @@ def project_goal_outcomes(
     status = None
     if status_payload is not None:
         goal = _run_history_goal(status_payload, goal_id=goal_id) or {}
-        status = {"run_history": {"goals": [{
-            key: goal.get(key) for key in ("id", "semantic_history", "latest_runs")
-        }]}}
+        status = {"run_history": {"goals": [_outcome_history_wire(goal, lanes)]}}
     result = _evaluate(
         "outcome_continuity", goal_id=goal_id, status_payload=status,
-        run=_wire_mapping(run), lanes=_wire_sequence(lanes),
+        run=_checkpoint_wire(run), lanes=_wire_sequence(lanes),
     )
     projections = result.get("projections")
     if not isinstance(projections, list) or len(projections) != len(lanes):

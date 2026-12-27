@@ -117,10 +117,11 @@ def _recovery_feedback(result: Mapping[str, object]) -> dict[str, object]:
 
 def _wait_feedback(
     turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController, store: ChatSessionStore,
+    session: Mapping[str, object] | None,
 ) -> dict[str, object]:
     from .managed_progress import stopped_wait_reason
 
-    reason = stopped_wait_reason(controller, store, turn, result)
+    reason = stopped_wait_reason(controller, store, turn, result, session=session)
     if reason is None:
         return {}
     if reason not in _WAIT_REASONS:
@@ -130,10 +131,11 @@ def _wait_feedback(
 
 def _recovered(
     turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
+    session: Mapping[str, object] | None,
 ) -> ProgressReadback | None:
     from .managed_progress import recovered_progress_readback, same_managed_session
 
-    if not same_managed_session(turn, store):
+    if not same_managed_session(turn, store, session=session):
         return None
     try:
         return recovered_progress_readback(store, turn, controller=controller)
@@ -153,6 +155,7 @@ def _settled_turn(row: Mapping[str, object], session_id: str) -> str | None:
 def _feedback(
     turn: Mapping[str, object], text: str, *, store: ChatSessionStore | None,
     controller: ChatRuntimeController | None, already_shown: Callable[[str], bool],
+    session: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     response = turn.get("response")
     if (turn.get("origin") != "native_loopx" or turn.get("loopx_execution") is not True
@@ -167,9 +170,9 @@ def _feedback(
     if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
         return {}
     if store is not None and controller is not None and result.get("result_kind") == "wait":
-        return _wait_feedback(turn, result, controller, store)
+        return _wait_feedback(turn, result, controller, store, session)
     if store is not None and result.get("ok") is False and not is_interval_wait:
-        progress = _recovered(turn, store, controller)
+        progress = _recovered(turn, store, controller, session)
         if progress:
             feedback = _recovery_feedback(result)
             tid = turn.get("turn_id")
@@ -185,9 +188,10 @@ def project_native_turn_feedback(
     rows: list[dict[str, object]], session_id: str,
     load_turn: Callable[[str, str], Mapping[str, object] | None] | None = None,
     *, store: ChatSessionStore | None = None, controller: ChatRuntimeController | None = None,
-    source: list[dict[str, object]] | None = None,
+    source: list[dict[str, object]] | None = None, session: Mapping[str, object] | None = None,
 ) -> list[dict[str, object]]:
     projected = []
+    candidates: list[tuple[int, str, str, bool]] = []
     settled: set[str] | None = None
 
     def already_shown(tid: str) -> bool:
@@ -214,20 +218,33 @@ def project_native_turn_feedback(
         original = row.get("message_id") == f"managed.{turn_id}.completed" and row.get("origin") is None
         if text != LEGACY_FALLBACK and not (original and text in _GENERATED_COPIES):
             continue
-        if load_turn is None:
-            load_turn = getattr(store, "load_turn", None)
-            if not callable(load_turn):
-                continue
+        candidates.append((len(projected) - 1, turn_id, text, original))
+
+    if not candidates:
+        return projected
+    batch = getattr(store, "feedback_turns", None) if load_turn is None else None
+    if load_turn is None:
+        load_turn = getattr(store, "load_turn", None)
+    if not callable(load_turn):
+        return projected
+    turns = {}
+    if callable(batch) and len(candidates) > 1:
         try:
-            turn = load_turn(session_id, turn_id)
+            turns = batch(session_id, list(dict.fromkeys(item[1] for item in candidates)))
+        except (OSError, RuntimeError, ValueError):
+            # Isolate unreadable or oversized receipts with the original individual reader.
+            pass
+    for index, turn_id, text, original in candidates:
+        try:
+            turn = turns[turn_id] if turn_id in turns else load_turn(session_id, turn_id)
         except (OSError, ValueError):
             continue
         if not turn or turn.get("session_id") != session_id or turn.get("turn_id") != turn_id:
             continue
         update = _feedback(turn, text, store=store if original else None, controller=controller,
-                           already_shown=already_shown)
+                           already_shown=already_shown, session=session)
         if update:
-            projected[-1] = {**row, **update}
+            projected[index] = {**projected[index], **update}
     return projected
 
 

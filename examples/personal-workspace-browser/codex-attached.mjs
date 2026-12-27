@@ -54,7 +54,8 @@ async function verifyReportFeedback(page) {
   assert.equal(await reader.getByRole('button', {name: '提出反馈'}).count(), 0);
   await reader.getByRole('button', {name: '返回成果目录'}).click();
   await reader.getByRole('button', {name: /Release review/}).click();
-  // The reader takes focus on the next frame after the detail request commits.
+  // The reader schedules focus after the report renders. Wait for that handoff
+  // so Enter reaches the feedback button even on a busy browser.
   await reader.locator('[data-result-reader]:focus').waitFor();
   await reader.getByRole('button', {name: '提出反馈'}).press('Enter');
   const owner = page.getByRole('region', {name: 'Agent 工作会话'});

@@ -70,3 +70,28 @@ test('closing one pi session leaves another session MCP running', { skip: proces
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const gone of [true, false]) {
+  test('Pi cleanup distinguishes a vanished group from a real denial at escalation: gone=' + gone,
+    { skip: process.platform !== 'darwin' }, async t => {
+      const session = await new PiRpcAdapter([process.execPath, fixture]).start({ cwd: tmpdir() });
+      const kill = process.kill.bind(process);
+      let group: number | undefined;
+      let checked = false;
+      t.mock.method(process, 'kill', (pid: number, signal: NodeJS.Signals | number) => {
+        if (pid < 0 && signal === 'SIGTERM') group = pid;
+        if (pid === group && signal === 'SIGKILL') {
+          throw Object.assign(new Error('denied on escalation'), { code: 'EPERM' });
+        }
+        if (pid === group && signal === 0) {
+          checked = true;
+          if (gone) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+          return true;
+        }
+        return kill(pid, signal);
+      });
+      if (gone) await session.close();
+      else await assert.rejects(session.close(), /denied on escalation/);
+      assert.equal(checked, true);
+    });
+}

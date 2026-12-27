@@ -329,6 +329,11 @@ test('managed Goal leaves expose running, automatic continuation, and neutral id
       assert.equal(badge(threadGoal).length, 1);
       assert.equal(autoIcon(leaf('thread-auto')).length, 1);
       await act(async () => renderer.update(createElement(Sidebar, { ...handoffProps, coreDirectory: {
+        ...coreDirectory, goals: [], pending: true,
+      } })));
+      assert.equal(autoIcon(leaf('thread-auto')).length, 0, 'continuation waits for the Goal pause state');
+      assert.equal(badge(threadGoal).length, 0);
+      await act(async () => renderer.update(createElement(Sidebar, { ...handoffProps, coreDirectory: {
         ...coreDirectory, goals: coreDirectory.goals.map(goal => ({ ...goal, status: 'stopped' })),
       } })));
       assert.equal(autoIcon(leaf('thread-auto')).length, 0);

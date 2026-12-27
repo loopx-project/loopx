@@ -9,69 +9,51 @@ TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION = "todo_supervise_recommendation_v0
 _SUPERVISE_REC_FIELDS = frozenset({"schema_version", "action", "summary", "reversible", "note"})
 
 
-def normalize_todo_supervise_recommendation(value: object) -> dict[str, object] | None:
-    """Thin Python transport validator for `supervise_recommendation_v0` (canonical rules in TS)."""
+_PRIVATE_SUPERVISE_PATH = re.compile(r"(?:^|[\s\"'`])(?:/(?:Users|home|data\d+|root|private/var)/|[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\)")
 
-    if value is None:
-        return None
-    candidate: object = value
+
+def normalize_todo_supervise_recommendation(value: object) -> dict[str, object] | None:
+    """Validate transport fields only. TypeScript decides supervision eligibility."""
     if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return None
         try:
-            candidate = json.loads(stripped)
+            value = json.loads(value.strip())
         except json.JSONDecodeError:
             return None
-    if not isinstance(candidate, dict):
+    if not isinstance(value, dict) or value.keys() - _SUPERVISE_REC_FIELDS:
         return None
-    if set(candidate) - _SUPERVISE_REC_FIELDS:
+    version = TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION
+    if value.get("schema_version", version) != version:
         return None
-    if "schema_version" in candidate and candidate.get("schema_version") != TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION:
+    action = str(value.get("action") or "").strip().lower()
+    reversible = value.get("reversible")
+    if action not in ("complete", "delegate") or not isinstance(reversible, bool):
         return None
-    action = str(candidate.get("action") or "").strip().lower()
-    if action not in ("complete", "delegate"):
-        return None
-    reversible = candidate.get("reversible")
-    if not isinstance(reversible, bool):
-        return None
-    raw_summary = candidate.get("summary")
-    if not isinstance(raw_summary, str):
-        return None
-    summary = " ".join(raw_summary.split())
-    if not summary or len(summary) > 240:
-        return None
-    private_pat = re.compile(r"(?:^|[\s\"'`])(?:/(?:Users|home|data\d+|root|private/var)/|[A-Za-z]:\\|\\\\[A-Za-z0-9._-]+\\)")
-    if private_pat.search(summary):
-        return None
-    out: dict[str, object] = {
-        "schema_version": TODO_SUPERVISE_RECOMMENDATION_SCHEMA_VERSION,
-        "action": action,
-        "summary": summary,
-        "reversible": reversible,
-    }
-    raw_note = candidate.get("note")
-    if raw_note is not None:
-        if not isinstance(raw_note, str):
+    out: dict[str, object] = {"schema_version": version, "action": action}
+    for key, limit in (("summary", 240), ("note", 400)):
+        raw = value.get(key)
+        if raw is None and key == "note":
+            continue
+        if not isinstance(raw, str):
             return None
-        note = " ".join(raw_note.split())
-        if len(note) > 400 or (note and private_pat.search(note)):
+        text = " ".join(raw.split())
+        if len(text) > limit or _PRIVATE_SUPERVISE_PATH.search(text):
             return None
-        if note:
-            out["note"] = note
+        if text:
+            out[key] = text
+        if key == "summary":
+            if not text:
+                return None
+            out["reversible"] = reversible
     return out
 
 
 def _normalize_optional_supervise_recommendation_for_write(value: object) -> dict[str, object] | None:
-    if value is None:
-        return None
     normalized = normalize_todo_supervise_recommendation(value)
-    if normalized is None:
+    if value is not None and normalized is None:
         raise ValueError("supervise_recommendation must be a valid todo_supervise_recommendation_v0 object")
     return normalized
 
 
 def supervise_recommendation_metadata_value(value: object) -> str | None:
-
     normalized = _normalize_optional_supervise_recommendation_for_write(value)
     return None if normalized is None else json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))

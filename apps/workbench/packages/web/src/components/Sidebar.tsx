@@ -646,7 +646,7 @@ export function Sidebar({
   const goalsById = new Map(coreDirectory?.goals.map(goal => [goal.goalId, goal]));
   const canContinue = (goalId: string) => {
     const goal = goalsById.get(goalId);
-    return !goal || !isGoalPaused(goal);
+    return goal && goal.activationState !== 'unknown' ? !isGoalPaused(goal) : !coreDirectory?.pending;
   };
   // A local thread can outlive its receiver. Check the same binding as the
   // reader, then match the member and lifetime from the verified directory.
@@ -1866,7 +1866,7 @@ export function Sidebar({
                   data-testid="sidebar-goals-entry"
                   aria-current={goalsEntryActive ? 'page' : undefined}
                   aria-label={
-                    directory.pending && goalsEntryTotal === 0
+                    directory.pending
                       ? t('loopx.goalsPage.entryAriaLoading')
                       : directory.failure && goalsEntryTotal === 0
                         ? t('loopx.goalsPage.entryAriaFailed')

@@ -311,8 +311,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.codex_home = Path(configured_home or "~/.codex").expanduser().resolve()
         self.implicit_codex_home = None if configured_home else self.codex_home
         self.claude_bin, self.kiro_cli_bin = claude_bin, kiro_cli_bin
-        self.acp_startup_timeout_sec = startup_timeout_sec
-        self.startup_timeout_sec = 30.0 if startup_timeout_sec is None else startup_timeout_sec
+        self.startup_timeout_sec = startup_timeout_sec
         self.idle_timeout_sec = idle_timeout_sec
         self.hard_timeout_sec = hard_timeout_sec
         self.endpoint_registry = endpoint_registry or AgentEndpointRegistry(store.root)
@@ -764,7 +763,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         ):
             fail_ingress("live_steering_session_not_attached")
         upstream_turn_id = ""
-        deadline = time.monotonic() + min(5.0, self.startup_timeout_sec)
+        deadline = time.monotonic() + min(5.0, self.startup_timeout_sec or 5.0)
         while time.monotonic() < deadline:
             turn = self.store.load_turn(session_id, active_turn_id)
             current_session = self.store.load_session(session_id) or {}
@@ -1058,8 +1057,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # Reuse one code revision across this worker's typed decisions.
                 # This caches no Session, Turn or authority facts: each checkpoint
                 # still reads current state, including after a long provider wait.
+                from ..extensions.process_runtime import executor_wait_scope
+
+                def check_stop() -> None:
+                    if self.closed.is_set() or key in self.cancelled_turns:
+                        raise CodexChatAgentError("Executor wait stopped.", error_code="interrupted", gate=None)
+
                 phase = "execute_or_finalize"
-                with effect_runtime_request_scope():
+                with effect_runtime_request_scope(), executor_wait_scope(check_stop):
                     retry_binding: dict[str, str] = {}
                     while self._run_started_turn(
                         session_id=session_id, turn_id=turn_id, message=message,
@@ -1416,7 +1421,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from ..managed_runtime import delivered_context, previous_context
 
-                        message = previous_context(self.store, session, adapter, message)
+                        message = previous_context(self, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)
@@ -1834,7 +1839,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if isinstance(adapter, CodexAppServerAdapter) and adapter.goal_driver is None:
                         # Never fall back to the preceding native Turn while a
                         # turn/start request is still binding the current one.
-                        deadline = time.monotonic() + adapter.session.response_timeout_sec
+                        deadline = time.monotonic() + (adapter.session.response_timeout_sec or 30.0)
                         while not upstream_turn_id and done_event is not None and not done_event.is_set():
                             if time.monotonic() >= deadline:
                                 raise TimeoutError("native Turn identity was not confirmed")
