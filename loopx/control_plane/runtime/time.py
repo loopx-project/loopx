@@ -140,10 +140,19 @@ def parse_timestamp(value: Any) -> datetime | None:
     return _parse_timestamp_text(text)
 
 
-def timestamp_age_at_least(value: object, duration_seconds: int, *, now: float | None) -> bool:
-    """Compare a retained timestamp with the wall clock without rounding it up."""
+def timestamp_deadline_us(value: object, duration_seconds: int) -> int | None:
+    """Keep retained timestamps exact through the eligibility check and wake projection."""
     started = parse_timestamp(value) if isinstance(value, str) else None
     if started is None:
+        return None
+    started_us = (started - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    return started_us + duration_seconds * 1_000_000
+
+
+def timestamp_age_at_least(value: object, duration_seconds: int, *, now: float | None) -> bool:
+    """Compare a retained timestamp with the wall clock without rounding it up."""
+    due = timestamp_deadline_us(value, duration_seconds)
+    if due is None:
         return False
     if now is None:
         observed_us = time.time_ns() // 1_000
@@ -152,8 +161,7 @@ def timestamp_age_at_least(value: object, duration_seconds: int, *, now: float |
         observed_us = numerator * 1_000_000 // denominator
     else:
         return False
-    started_us = (started - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
-    return observed_us - started_us >= duration_seconds * 1_000_000
+    return observed_us >= due
 
 
 def chronology_key(value: Any) -> tuple[int, datetime, str]:
