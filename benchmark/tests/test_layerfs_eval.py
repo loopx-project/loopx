@@ -197,6 +197,95 @@ def test_workspace_reuse_refuses_dirty_or_unknown_and_prevents_patch_leak_across
         assert provider.export_patch(base, c_c.commit) == {"c.txt": FileEntry(content=b"only-c")}
 
 
+def test_a2_and_a3_reject_interrupted_commits_and_reverted_empty_commits_while_keeping_mode_and_symlink_changes(
+    tmp_path: Path,
+) -> None:
+    mem = InMemorySnapshotProvider()
+    wt = LocalWorktreeProvider(tmp_path / "wt-a2a3")
+
+    for provider in (mem, wt):
+        base = provider.init_base(
+            {
+                "a": FileEntry(content=b"base", mode=0o644),
+                "link": FileEntry(content=b"", mode=0o755, symlink_target="target-v1"),
+            }
+        )
+
+        # 1) A3: partial write + mark_interrupted -> commit MUST fail before saving; history stays unchanged.
+        logical_before = provider.logical_history_bytes()
+        physical_before = provider.physical_store_bytes()
+        assert provider.fork(base, "w-int").status is OperationStatus.OK
+        assert provider.write_file("w-int", "a", FileEntry(content=b"partial")).status is OperationStatus.OK
+        provider.mark_interrupted("w-int")
+        res_int = provider.commit("w-int")
+        assert res_int.status is OperationStatus.REFUSED
+        assert res_int.commit is None
+        assert provider.logical_history_bytes() == logical_before
+        assert provider.physical_store_bytes() == physical_before
+        # Unchanged workspace marked interrupted must also reject commit BEFORE no-op fast path.
+        assert provider.fork(base, "w-int-clean").status is OperationStatus.OK
+        provider.mark_interrupted("w-int-clean")
+        res_int_clean = provider.commit("w-int-clean")
+        assert res_int_clean.status is OperationStatus.REFUSED
+        assert res_int_clean.commit is None
+        # Cannot refork over interrupted workspace without explicit discard().
+        assert provider.fork(base, "w-int").status is OperationStatus.REFUSED
+        provider.discard("w-int")
+        assert provider.fork(base, "w-int").status is OperationStatus.OK
+        assert provider.write_file("w-int", "a", FileEntry(content=b"clean-after-discard")).status is OperationStatus.OK
+        c_recovered = provider.commit("w-int")
+        assert c_recovered.status is OperationStatus.OK and c_recovered.commit is not None
+        assert provider.export_patch(base, c_recovered.commit) == {"a": FileEntry(content=b"clean-after-discard")}
+
+        # 2) A2: base -> partial -> base reverted edit MUST return original base CommitRef without empty commit.
+        logical_before_rev = provider.logical_history_bytes()
+        assert provider.fork(base, "w-rev").status is OperationStatus.OK
+        assert provider.write_file("w-rev", "a", FileEntry(content=b"partial")).status is OperationStatus.OK
+        assert provider.write_file("w-rev", "a", FileEntry(content=b"base")).status is OperationStatus.OK
+        c_rev = provider.commit("w-rev")
+        assert c_rev.status is OperationStatus.OK
+        assert c_rev.commit == base
+        assert provider.export_patch(base, c_rev.commit) == {}
+        assert provider.logical_history_bytes() == logical_before_rev
+
+        # 3) A2: permission-only (0o644 -> 0o755) and symlink-target-only edits DO create real commits.
+        assert provider.fork(base, "w-mode").status is OperationStatus.OK
+        assert provider.write_file("w-mode", "a", FileEntry(content=b"base", mode=0o755)).status is OperationStatus.OK
+        c_mode = provider.commit("w-mode")
+        assert c_mode.status is OperationStatus.OK and c_mode.commit is not None and c_mode.commit != base
+        assert provider.export_patch(base, c_mode.commit) == {"a": FileEntry(content=b"base", mode=0o755)}
+
+        assert provider.fork(base, "w-link").status is OperationStatus.OK
+        assert (
+            provider.write_file("w-link", "link", FileEntry(content=b"", mode=0o755, symlink_target="target-v2")).status
+            is OperationStatus.OK
+        )
+        c_link = provider.commit("w-link")
+        assert c_link.status is OperationStatus.OK and c_link.commit is not None and c_link.commit != base
+        assert provider.export_patch(base, c_link.commit) == {
+            "link": FileEntry(content=b"", mode=0o755, symlink_target="target-v2")
+        }
+
+    # 4) Verify run_conformance_suite directly surfaces A2 and A3 failure reasons on buggy providers.
+    class LeakyConformanceProvider(InMemorySnapshotProvider):
+        def commit(self, workspace_id: str, *, simulate_lost_reply: bool = False):  # type: ignore[override]
+            ws = self._workspaces[workspace_id]
+            if ws.unknown_pending:
+                return super().commit(workspace_id, simulate_lost_reply=simulate_lost_reply)
+            if simulate_lost_reply:
+                return super().commit(workspace_id, simulate_lost_reply=True)
+            # Simulate pre-fix bug: ignore ws.interrupted and fabricate empty commit whenever write_file ran.
+            new_ref = self._store_tree(ws.working, ws.base_commit.commit_id)
+            ws.base_commit = new_ref
+            return type(super().commit(workspace_id))(OperationStatus.OK, commit=new_ref, detail="buggy")
+
+    by_id = {r.claim_id: r for r in run_conformance_suite(LeakyConformanceProvider())}
+    assert by_id["A2"].passed is False
+    assert "empty_commit_on_reverted_edit" in by_id["A2"].detail
+    assert by_id["A3"].passed is False
+    assert "interrupted_workspace_commit_not_rejected" in by_id["A3"].detail
+
+
 def test_dod_attribution_distinguishes_positive_and_inconclusive() -> None:
     def make_set(gf_ok: bool, gw_ok: bool, nf_ok: bool, nw_ok: bool, seed: int) -> list[AttemptRecord]:
         mapping = [

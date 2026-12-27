@@ -27,6 +27,9 @@ class FileEntry:
     symlink_target: str | None = None
     ignored: bool = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mode", stat.S_IMODE(self.mode))
+
 
 @dataclass(frozen=True)
 class OpResult:
@@ -49,6 +52,7 @@ class WorkspaceProvider(Protocol):
     def list_entries(self, workspace_id: str) -> dict[str, FileEntry]: ...
     def commit(self, workspace_id: str, *, simulate_lost_reply: bool = False) -> OpResult: ...
     def merge(self, source_a: CommitRef, source_b: CommitRef, base: CommitRef, workspace_id: str) -> OpResult: ...
+    def mark_interrupted(self, workspace_id: str) -> None: ...
     def discard(self, workspace_id: str) -> None: ...
     def export_patch(self, base: CommitRef, target: CommitRef) -> dict[str, FileEntry | None]: ...
     def physical_store_bytes(self) -> int: ...
@@ -141,7 +145,7 @@ class InMemorySnapshotProvider:
         prev = ws.working.get(rel_path)
         if prev != entry:
             ws.working[rel_path] = entry
-            ws.dirty = True
+            ws.dirty = ws.working != self._commits[ws.base_commit.commit_id]
         return OpResult(OperationStatus.OK, detail="written")
 
     def read_file(self, workspace_id: str, rel_path: str) -> FileEntry | None:
@@ -160,8 +164,16 @@ class InMemorySnapshotProvider:
             return OpResult(OperationStatus.FAILED, detail=f"missing workspace: {workspace_id}")
         if ws.unknown_pending:
             return OpResult(OperationStatus.UNKNOWN, detail="prior reply lost; blind replay refused")
-        if not ws.dirty:
-            # RFC A2: do not fabricate a new Commit for unchanged state.
+        if ws.interrupted:
+            return OpResult(
+                OperationStatus.REFUSED,
+                detail="workspace interrupted; discard before commit",
+            )
+        base_tree = self._commits[ws.base_commit.commit_id]
+        if ws.working == base_tree:
+            ws.dirty = False
+            # RFC A2: compare final tree entries (content, mode, symlink target, ignored) against
+            # baseline so reverted edits never fabricate an empty commit.
             return OpResult(OperationStatus.OK, commit=ws.base_commit, detail="no-op unchanged")
         if simulate_lost_reply:
             ws.unknown_pending = True
@@ -332,14 +344,24 @@ class LocalWorktreeProvider:
         ws_path.parent.mkdir(parents=True, exist_ok=True)
         if entry.symlink_target is None:
             ws_path.write_bytes(entry.content)
+            try:
+                ws_path.chmod(entry.mode & 0o777)
+            except OSError:
+                pass
         else:
             ws_path.write_text(entry.symlink_target, encoding="utf-8")
-        # Keep tracked entry metadata alongside workspace state (outside tree).
+        # Keep tracked entry metadata alongside workspace state (outside tree) and compare against baseline.
+        base_entries = self._meta[self._ws_base[workspace_id].commit_id]
         cur = self._ws_entries(workspace_id)
         prev = cur.get(rel_path)
         if prev != entry:
-            self._meta[f"_ws:{workspace_id}"] = {**cur, rel_path: entry}
-            self._ws_dirty[workspace_id] = True
+            updated = {**cur, rel_path: entry}
+            if updated == base_entries:
+                self._meta.pop(f"_ws:{workspace_id}", None)
+                self._ws_dirty[workspace_id] = False
+            else:
+                self._meta[f"_ws:{workspace_id}"] = updated
+                self._ws_dirty[workspace_id] = True
         return OpResult(OperationStatus.OK, detail="written")
 
     def _ws_entries(self, workspace_id: str) -> dict[str, FileEntry]:
@@ -363,13 +385,22 @@ class LocalWorktreeProvider:
             return OpResult(OperationStatus.FAILED, detail=f"missing workspace: {workspace_id}")
         if self._ws_unknown.get(workspace_id):
             return OpResult(OperationStatus.UNKNOWN, detail="prior reply lost; blind replay refused")
-        if not self._ws_dirty.get(workspace_id):
-            return OpResult(OperationStatus.OK, commit=self._ws_base[workspace_id], detail="no-op unchanged")
+        if self._ws_interrupted.get(workspace_id):
+            return OpResult(
+                OperationStatus.REFUSED,
+                detail="workspace interrupted; discard before commit",
+            )
+        base_ref = self._ws_base[workspace_id]
+        base_entries = self._meta[base_ref.commit_id]
+        entries = self._ws_entries(workspace_id)
+        if entries == base_entries:
+            self._ws_dirty[workspace_id] = False
+            self._meta.pop(f"_ws:{workspace_id}", None)
+            return OpResult(OperationStatus.OK, commit=base_ref, detail="no-op unchanged")
         if simulate_lost_reply:
             self._ws_unknown[workspace_id] = True
             return OpResult(OperationStatus.UNKNOWN, detail="lost commit reply; reconcile before retry")
-        entries = self._ws_entries(workspace_id)
-        ref = self._store_snapshot(entries, self._ws_base[workspace_id].commit_id)
+        ref = self._store_snapshot(entries, base_ref.commit_id)
         self._ws_base[workspace_id] = ref
         self._ws_dirty[workspace_id] = False
         self._meta.pop(f"_ws:{workspace_id}", None)

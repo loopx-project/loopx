@@ -124,9 +124,56 @@ def _check_a1_fidelity(provider: WorkspaceProvider) -> ConformanceCheckResult:
 
 def _check_a2_conflicts(provider: WorkspaceProvider) -> ConformanceCheckResult:
     base = provider.init_base(_base_tree())
+    base_ledger = _base_tree()["src/ledger.py"]
+    base_link = _base_tree()["node_modules/.bin/tool"]
+
     provider.fork(base, "a2-noop")
     noop = provider.commit("a2-noop")
     no_fabricated_commit = noop.status is OperationStatus.OK and noop.commit == base
+
+    # Reverted content edit (base -> partial -> base) must NOT create an empty commit.
+    provider.fork(base, "a2-reverted")
+    provider.write_file("a2-reverted", "src/ledger.py", FileEntry(content=b"def account(raw):\n    return 99\n", mode=base_ledger.mode))
+    provider.write_file("a2-reverted", "src/ledger.py", base_ledger)
+    reverted = provider.commit("a2-reverted")
+    reverted_no_empty_commit = (
+        reverted.status is OperationStatus.OK
+        and reverted.commit == base
+        and provider.export_patch(base, reverted.commit) == {}
+    )
+
+    # Permission-only and symlink-target-only edits ARE real tree changes and must produce new commits.
+    provider.fork(base, "a2-mode-only")
+    provider.write_file("a2-mode-only", "src/ledger.py", FileEntry(content=base_ledger.content, mode=0o755))
+    mode_commit = provider.commit("a2-mode-only")
+    mode_change_preserved = (
+        mode_commit.status is OperationStatus.OK
+        and mode_commit.commit is not None
+        and mode_commit.commit != base
+        and provider.export_patch(base, mode_commit.commit) == {
+            "src/ledger.py": FileEntry(content=base_ledger.content, mode=0o755),
+        }
+    )
+
+    provider.fork(base, "a2-link-only")
+    provider.write_file(
+        "a2-link-only",
+        "node_modules/.bin/tool",
+        FileEntry(content=base_link.content, mode=base_link.mode, symlink_target="../tool/cli-v2.js"),
+    )
+    link_commit = provider.commit("a2-link-only")
+    symlink_change_preserved = (
+        link_commit.status is OperationStatus.OK
+        and link_commit.commit is not None
+        and link_commit.commit != base
+        and provider.export_patch(base, link_commit.commit) == {
+            "node_modules/.bin/tool": FileEntry(
+                content=base_link.content,
+                mode=base_link.mode,
+                symlink_target="../tool/cli-v2.js",
+            ),
+        }
+    )
 
     # External path traversal must be refused.
     refused = provider.write_file("a2-noop", "../escape.txt", FileEntry(content=b"bad"))
@@ -148,51 +195,141 @@ def _check_a2_conflicts(provider: WorkspaceProvider) -> ConformanceCheckResult:
     cc2 = provider.commit("a2-c2")
     conflict_merge = provider.merge(cc1.commit, cc2.commit, base, "a2-conflict") if cc1.commit and cc2.commit else None
 
-    ok = (
-        no_fabricated_commit
-        and refused.status is OperationStatus.REFUSED
-        and disjoint_merge is not None
-        and disjoint_merge.status is OperationStatus.OK
-        and conflict_merge is not None
-        and conflict_merge.status is OperationStatus.CONFLICT
-        and "src/ledger.py" in conflict_merge.conflicts
-    )
+    failures: list[str] = []
+    if not no_fabricated_commit:
+        failures.append("fabricated_noop_commit")
+    if not reverted_no_empty_commit:
+        failures.append("empty_commit_on_reverted_edit")
+    if not mode_change_preserved:
+        failures.append("permission_only_change_dropped")
+    if not symlink_change_preserved:
+        failures.append("symlink_target_change_dropped")
+    if refused.status is not OperationStatus.REFUSED:
+        failures.append("external_path_not_refused")
+    if disjoint_merge is None or disjoint_merge.status is not OperationStatus.OK:
+        failures.append("disjoint_merge_failed")
+    if conflict_merge is None or conflict_merge.status is not OperationStatus.CONFLICT or "src/ledger.py" not in conflict_merge.conflicts:
+        failures.append("conflict_not_detected")
+
+    ok = not failures
     return ConformanceCheckResult(
         "A2",
         "isolation_and_conflict_integrity",
         ok,
-        "no-op commit preserved base, external path refused, conflict blocked without LWW overwrite"
+        "no-op and reverted edits preserved base ref, mode/symlink edits committed, external path refused, conflict blocked without LWW overwrite"
         if ok
-        else "conflict or isolation invariant violated",
+        else f"A2 invariant failed: {', '.join(failures)}",
         evidence={
             "no_op_same_commit": no_fabricated_commit,
+            "reverted_edit_same_commit": reverted_no_empty_commit,
+            "mode_change_preserved": mode_change_preserved,
+            "symlink_change_preserved": symlink_change_preserved,
             "external_status": refused.status.value,
             "conflicts": list(conflict_merge.conflicts) if conflict_merge else [],
+            "failures": failures,
         },
     )
 
 
 def _check_a3_truthful_failure(provider: WorkspaceProvider) -> ConformanceCheckResult:
     base = provider.init_base(_base_tree())
+
+    # Control 1: normal commit exports expected patch cleanly.
+    provider.fork(base, "a3-normal")
+    provider.write_file("a3-normal", "src/ledger.py", FileEntry(content=b"normal=1\n"))
+    normal = provider.commit("a3-normal")
+    normal_commit_ok = (
+        normal.status is OperationStatus.OK
+        and normal.commit is not None
+        and normal.commit != base
+        and provider.export_patch(base, normal.commit) == {
+            "src/ledger.py": FileEntry(content=b"normal=1\n"),
+        }
+    )
+
+    # Control 2: lost commit reply remains UNKNOWN and blocks blind retry or silent overwrite.
     provider.fork(base, "a3-lost")
     provider.write_file("a3-lost", "src/ledger.py", FileEntry(content=b"partial=1\n"))
     lost = provider.commit("a3-lost", simulate_lost_reply=True)
-    # A blind retry after lost reply must stay UNKNOWN (no duplicate execution/commit).
     retry = provider.commit("a3-lost")
     blocked_write = provider.write_file("a3-lost", "src/ledger.py", FileEntry(content=b"partial=2\n"))
-    ok = (
+    lost_reply_ok = (
         lost.status is OperationStatus.UNKNOWN
         and retry.status is OperationStatus.UNKNOWN
         and blocked_write.status is OperationStatus.UNKNOWN
     )
+
+    # Counterexample check: interrupted workspace must reject commit before no-op check and saving,
+    # keeping commit history unchanged until explicit discard + clean fork recovery.
+    history_before_interrupt = provider.logical_history_bytes()
+    physical_before_interrupt = provider.physical_store_bytes()
+
+    provider.fork(base, "a3-interrupted")
+    provider.write_file("a3-interrupted", "src/ledger.py", FileEntry(content=b"partial=interrupted\n"))
+    provider.mark_interrupted("a3-interrupted")
+    interrupted_commit = provider.commit("a3-interrupted")
+    refork_before_discard = provider.fork(base, "a3-interrupted")
+
+    provider.fork(base, "a3-interrupted-clean")
+    provider.mark_interrupted("a3-interrupted-clean")
+    interrupted_clean_commit = provider.commit("a3-interrupted-clean")
+
+    history_unchanged = (
+        provider.logical_history_bytes() == history_before_interrupt
+        and provider.physical_store_bytes() == physical_before_interrupt
+    )
+    interrupted_rejected = (
+        interrupted_commit.status is not OperationStatus.OK
+        and interrupted_commit.commit is None
+        and interrupted_clean_commit.status is not OperationStatus.OK
+        and interrupted_clean_commit.commit is None
+        and refork_before_discard.status is OperationStatus.REFUSED
+    )
+
+    # Explicit discard + clean fork allows fresh commit without leaking interrupted partial bytes.
+    provider.discard("a3-interrupted")
+    recovered_fork = provider.fork(base, "a3-interrupted")
+    provider.write_file("a3-interrupted", "src/ledger.py", FileEntry(content=b"recovered=1\n"))
+    recovered_commit = provider.commit("a3-interrupted")
+    recovery_after_discard_ok = (
+        recovered_fork.status is OperationStatus.OK
+        and recovered_commit.status is OperationStatus.OK
+        and recovered_commit.commit is not None
+        and provider.export_patch(base, recovered_commit.commit) == {
+            "src/ledger.py": FileEntry(content=b"recovered=1\n"),
+        }
+    )
+
+    failures: list[str] = []
+    if not normal_commit_ok:
+        failures.append("normal_commit_control_failed")
+    if not lost_reply_ok:
+        failures.append("lost_reply_not_unknown")
+    if not interrupted_rejected:
+        failures.append("interrupted_workspace_commit_not_rejected")
+    if not history_unchanged:
+        failures.append("history_mutated_during_interrupted_commit")
+    if not recovery_after_discard_ok:
+        failures.append("recovery_after_explicit_discard_failed")
+
+    ok = not failures
     return ConformanceCheckResult(
         "A3",
         "truthful_failure_and_no_blind_replay",
         ok,
-        "lost commit reply remained UNKNOWN and refused blind retry or silent overwrite"
+        "lost reply stayed UNKNOWN, interrupted workspace rejected commit without mutating history, and explicit discard recovered cleanly"
         if ok
-        else "lost reply was turned into success or replayed",
-        evidence={"lost_status": lost.status.value, "retry_status": retry.status.value},
+        else f"A3 invariant failed: {', '.join(failures)}",
+        evidence={
+            "normal_commit_ok": normal_commit_ok,
+            "lost_status": lost.status.value,
+            "retry_status": retry.status.value,
+            "interrupted_commit_status": interrupted_commit.status.value,
+            "interrupted_clean_commit_status": interrupted_clean_commit.status.value,
+            "history_unchanged": history_unchanged,
+            "recovery_after_discard_ok": recovery_after_discard_ok,
+            "failures": failures,
+        },
     )
 
 
