@@ -173,4 +173,56 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal(leak.ok, false);
     assert.equal(leak.reason_code, "suggestion_redaction_violation");
   });
+
+  test(`${provider}: imports historical Dreaming proposals and promoted_todo_id, and blocks ambiguous mappings`, async t => {
+    const {dir, store} = await seedStore(provider);
+    t.after(() => rm(dir, {recursive: true, force: true}));
+
+    const imported = {
+      corrupt_history_rows: 0,
+      proposals: [
+        {...sampleCandidate(101, {proposal_id: "dreaming_hist_1", fingerprint: "dreaming.hist_1"}), created_at: "2026-12-26T00:00:00Z"},
+        {...sampleCandidate(102, {proposal_id: "dreaming_hist_2", fingerprint: "dreaming.hist_2"}), created_at: "2026-12-26T01:00:00Z"},
+      ],
+      decisions: [
+        {proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: "todo_prior_42", generated_at: "2026-12-26T02:00:00Z"},
+      ],
+    };
+
+    // Read-only inspect projects imported Dreaming history without mutating AuthorityStore
+    const view = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId, imported_dreaming: imported});
+    assert.equal(view.ok, true);
+    const p1 = (view.proposals as JsonObject[]).find(p => p.proposal_id === "dreaming_hist_1")!;
+    assert.equal(p1.status, "adopted");
+    assert.equal(p1.adopted_todo_id, "todo_prior_42");
+    assert.equal(p1.promoted_todo_id, "todo_prior_42");
+    assert.equal((view.active_proposals as JsonObject[]).length, 1);
+
+    // Committing a decision on dreaming_hist_2 persists imported Dreaming history atomically
+    const decided = await executeGoalSuggestions(store, {
+      operation: "decide", goal_id: goalId, operation_id: "decide-hist-2",
+      proposal_id: "dreaming_hist_2", decision: "dismiss", reason: "Obsolete exploration",
+      imported_dreaming: imported,
+    });
+    assert.equal(decided.ok, true);
+    assert.equal(decided.proposal_status, "dismissed");
+
+    // Ambiguous mappings fail closed: missing promoted_todo_id, conflicting decisions, corrupt rows, or canonical vs history conflict
+    for (const badImport of [
+      {...imported, decisions: [{proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: null}]},
+      {...imported, decisions: [
+        {proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: "todo_prior_42"},
+        {proposal_id: "dreaming_hist_1", decision: "approve", promoted_todo_id: "todo_other_99"},
+      ]},
+      {...imported, corrupt_history_rows: 1},
+      {...imported, decisions: [
+        ...imported.decisions,
+        {proposal_id: "dreaming_hist_2", decision: "approve", promoted_todo_id: "todo_conflict_88"},
+      ]},
+    ]) {
+      const blocked = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId, imported_dreaming: badImport});
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.reason_code, "suggestion_ambiguous_dreaming_import");
+    }
+  });
 }

@@ -1152,6 +1152,7 @@ class ChatRequestHandler(
             if op not in {"propose", "decide"}:
                 return self._send_error("operation must be propose or decide", status=400)
             dry_run = bool(body.pop("dry_run", False))
+            sync_global = (self.server.runtime_root_override is None) and not bool(body.pop("no_global_sync", False))
             payload = execute_goal_suggestions(
                 registry_path=self.server.registry_path,
                 runtime_root_override=runtime_root_arg,
@@ -1159,6 +1160,7 @@ class ChatRequestHandler(
                 operation=op,
                 parameters=body,
                 dry_run=dry_run,
+                sync_global=sync_global,
             )
             return self._send_json(payload, status=200 if payload.get("ok") is True else 409)
         except KeyError:

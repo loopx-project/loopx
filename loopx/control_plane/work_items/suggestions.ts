@@ -109,6 +109,174 @@ function shouldLiftSuppression(suppressions: readonly JsonObject[], fingerprint:
   return (freq / turns) >= 2 * (baseFreq / baseTurns);
 }
 
+function normalizeCandidate(rawItem: unknown, goalId: string): {normalized: JsonObject; contentDigest: string} {
+  const c = obj(rawItem, "candidate");
+  const pid = id(c.proposal_id, "proposal_id");
+  const fp = id(c.fingerprint, "fingerprint");
+  const freq = posInt(c.frequency_count, "frequency_count");
+  const turns = posInt(c.sample_human_turns, "sample_human_turns");
+  const normalized: JsonObject = {
+    proposal_id: pid, goal_id: goalId, fingerprint: fp,
+    source_kind: literal(c.source_kind, SUGGESTION_SOURCE_KINDS, "source_kind"),
+    evidence_level: literal(c.evidence_level, SUGGESTION_EVIDENCE_LEVELS, "evidence_level"),
+    ...(freq !== undefined ? {frequency_count: freq} : {}),
+    ...(turns !== undefined ? {sample_human_turns: turns} : {}),
+    title: safeText(c.title, "title", 200),
+    problem_summary: safeText(c.problem_summary, "problem_summary", 500),
+    root_cause: safeText(c.root_cause, "root_cause", 500),
+    proposed_solution: safeText(c.proposed_solution, "proposed_solution", 500),
+    target_layer: literal(c.target_layer, SUGGESTION_TARGET_LAYERS, "target_layer"),
+    draft: validateDraft(c.draft),
+  };
+  return {normalized, contentDigest: canonicalAuthoritySha256(normalized)};
+}
+
+interface ImportedDecisionSummary {
+  status: "adopted" | "deferred" | "dismissed";
+  promotedTodoId: string | null;
+  reason: string | null;
+  decidedAt: string;
+}
+
+function mergeImportedDreaming(queue: QueueState, goalId: string, rawImport: unknown, now: string): boolean {
+  if (rawImport === undefined || rawImport === null) return false;
+  const imp = obj(rawImport, "imported_dreaming");
+  const corruptRows = imp.corrupt_history_rows === undefined || imp.corrupt_history_rows === null ? 0 : Number(imp.corrupt_history_rows);
+  need(Number.isSafeInteger(corruptRows) && corruptRows === 0,
+    "Dreaming run history contains unreadable rows; blocking ambiguous decision import", "suggestion_ambiguous_dreaming_import");
+  const rawProposals = imp.proposals === undefined ? [] : (need(Array.isArray(imp.proposals), "imported_dreaming.proposals must be an array"), imp.proposals);
+  const rawDecisions = imp.decisions === undefined ? [] : (need(Array.isArray(imp.decisions), "imported_dreaming.decisions must be an array"), imp.decisions);
+
+  const importedById = new Map<string, {normalized: JsonObject; contentDigest: string; createdAt: string}>();
+  for (const item of rawProposals) {
+    const rec = obj(item, "imported_dreaming.proposal");
+    need(rec.goal_id === undefined || rec.goal_id === null || rec.goal_id === goalId,
+      "imported dreaming proposal goal_id mismatch", "suggestion_ambiguous_dreaming_import");
+    const {normalized, contentDigest} = normalizeCandidate(rec, goalId);
+    const pid = String(normalized.proposal_id);
+    const createdAt = typeof rec.created_at === "string" && Number.isFinite(Date.parse(rec.created_at)) ? rec.created_at : now;
+    const prev = importedById.get(pid);
+    if (prev) {
+      need(prev.contentDigest === contentDigest, `ambiguous imported dreaming proposal ${pid}`, "suggestion_ambiguous_dreaming_import");
+    } else {
+      importedById.set(pid, {normalized, contentDigest, createdAt});
+    }
+  }
+
+  const decisionsById = new Map<string, ImportedDecisionSummary[]>();
+  const fallbackById = new Map<string, {normalized: JsonObject; contentDigest: string; createdAt: string}>();
+  for (const item of rawDecisions) {
+    const rec = obj(item, "imported_dreaming.decision");
+    need(rec.goal_id === undefined || rec.goal_id === null || rec.goal_id === goalId,
+      "imported dreaming decision goal_id mismatch", "suggestion_ambiguous_dreaming_import");
+    const pid = id(rec.proposal_id, "imported_dreaming.decision.proposal_id");
+    const rawDec = literal(rec.decision, ["approve", "defer", "reject"] as const, "imported_dreaming.decision");
+    const status = rawDec === "approve" ? "adopted" : rawDec === "defer" ? "deferred" : "dismissed";
+    const rawTodo = rec.promoted_todo_id;
+    const promotedTodoId = rawTodo !== undefined && rawTodo !== null && String(rawTodo).trim() !== ""
+      ? id(String(rawTodo).trim(), "promoted_todo_id")
+      : null;
+    if (status === "adopted") {
+      need(promotedTodoId !== null, `historical dreaming approval for ${pid} lacks promoted_todo_id`, "suggestion_ambiguous_dreaming_import");
+    } else {
+      need(promotedTodoId === null, `non-approval dreaming decision for ${pid} carries promoted_todo_id`, "suggestion_ambiguous_dreaming_import");
+    }
+    const reason = rec.reason_summary !== undefined && rec.reason_summary !== null && String(rec.reason_summary).trim() !== ""
+      ? safeText(String(rec.reason_summary).trim(), "reason_summary", 260)
+      : null;
+    const decidedAt = typeof rec.generated_at === "string" && Number.isFinite(Date.parse(rec.generated_at)) ? rec.generated_at : now;
+    const seq = decisionsById.get(pid) ?? [];
+    seq.push({status, promotedTodoId, reason, decidedAt});
+    decisionsById.set(pid, seq);
+    if (!importedById.has(pid) && rec.fallback_proposal !== undefined && rec.fallback_proposal !== null) {
+      const fb = normalizeCandidate(rec.fallback_proposal, goalId);
+      need(String(fb.normalized.proposal_id) === pid, "fallback_proposal id mismatch", "suggestion_ambiguous_dreaming_import");
+      if (!fallbackById.has(pid)) fallbackById.set(pid, {...fb, createdAt: decidedAt});
+    }
+  }
+
+  const resolvedDecisions = new Map<string, ImportedDecisionSummary>();
+  for (const [pid, seq] of decisionsById.entries()) {
+    let terminal: ImportedDecisionSummary | null = null;
+    for (const step of seq) {
+      if (terminal) {
+        need(step.status === terminal.status && step.promotedTodoId === terminal.promotedTodoId,
+          `conflicting historical dreaming decisions for ${pid}`, "suggestion_ambiguous_dreaming_import");
+      } else if (step.status === "adopted" || step.status === "dismissed") {
+        terminal = step;
+      }
+    }
+    resolvedDecisions.set(pid, terminal ?? seq[seq.length - 1]!);
+  }
+
+  const orderedIds = [...new Set([...importedById.keys(), ...resolvedDecisions.keys()])];
+  let changed = false;
+  for (const pid of orderedIds) {
+    const histDec = resolvedDecisions.get(pid);
+    const existing = queue.proposals.find(p => p.proposal_id === pid);
+    if (existing) {
+      if (!histDec) continue;
+      const curStatus = String(existing.status);
+      const curRev = Number(existing.revision);
+      if (curStatus === histDec.status) {
+        if (histDec.status === "adopted") {
+          need(existing.adopted_todo_id === histDec.promotedTodoId,
+            `conflicting promoted_todo_id for ${pid}`, "suggestion_ambiguous_dreaming_import");
+        }
+      } else if (curStatus === "open" && curRev === 1) {
+        existing.status = histDec.status;
+        existing.adopted_todo_id = histDec.promotedTodoId;
+        existing.revision = 2;
+        existing.updated_at = histDec.decidedAt;
+        if (histDec.status === "dismissed" && !queue.suppressions.some(s => s.proposal_id === pid)) {
+          need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
+          queue.suppressions.push({fingerprint: existing.fingerprint, proposal_id: pid, reason: histDec.reason, dismissed_at: histDec.decidedAt});
+        }
+        changed = true;
+      } else if (histDec.status === "deferred" && curStatus === "open" && curRev >= 3) {
+        // Canonical AuthorityStore explicitly reopened this deferred proposal at revision >= 3.
+      } else {
+        need(false, `canonical state (${curStatus}@r${curRev}) conflicts with historical dreaming decision (${histDec.status}) for ${pid}`,
+          "suggestion_ambiguous_dreaming_import");
+      }
+      continue;
+    }
+
+    const src = importedById.get(pid) ?? fallbackById.get(pid);
+    need(src !== undefined, `historical dreaming decision for ${pid} has no source proposal metadata`, "suggestion_ambiguous_dreaming_import");
+    const fp = String(src.normalized.fingerprint);
+    const freq = typeof src.normalized.frequency_count === "number" ? src.normalized.frequency_count : undefined;
+    const turns = typeof src.normalized.sample_human_turns === "number" ? src.normalized.sample_human_turns : undefined;
+    if (!histDec) {
+      if (!shouldLiftSuppression(queue.suppressions, fp, freq, turns)) continue;
+      if (queue.proposals.some(p => p.status === "open" && p.fingerprint === fp)) continue;
+      if (queue.proposals.filter(p => p.status === "open").length >= MAX_ACTIVE_SUGGESTIONS_PER_GOAL) continue;
+      need(queue.proposals.length < LIMITS.proposals, "proposal capacity exceeded");
+      queue.proposals.push({
+        ...src.normalized, content_digest: src.contentDigest, status: "open", adopted_todo_id: null,
+        revision: 1, created_at: src.createdAt, updated_at: src.createdAt, imported_from_dreaming: true,
+      });
+      changed = true;
+    } else {
+      need(queue.proposals.length < LIMITS.proposals, "proposal capacity exceeded");
+      queue.proposals.push({
+        ...src.normalized, content_digest: src.contentDigest, status: histDec.status, adopted_todo_id: histDec.promotedTodoId,
+        revision: 2, created_at: src.createdAt, updated_at: histDec.decidedAt, imported_from_dreaming: true,
+      });
+      if (histDec.status === "dismissed" && !queue.suppressions.some(s => s.proposal_id === pid)) {
+        need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
+        queue.suppressions.push({
+          fingerprint: fp, proposal_id: pid, reason: histDec.reason, dismissed_at: histDec.decidedAt,
+          ...(freq !== undefined ? {baseline_frequency_count: freq} : {}),
+          ...(turns !== undefined ? {baseline_human_turns: turns} : {}),
+        });
+      }
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function projectView(queue: QueueState, providerRevision: string): JsonObject {
   const proposals: JsonObject[] = queue.proposals.map(p => ({...p, promoted_todo_id: p.adopted_todo_id ?? null}));
   const active = proposals.filter(p => p.status === "open").slice(0, MAX_ACTIVE_SUGGESTIONS_PER_GOAL);
@@ -176,7 +344,10 @@ export async function executeGoalSuggestions(
       const loaded = await store.loadAuthority();
       if (loaded.status !== "loaded") return {...failure("suggestion_authority_unavailable", "Canonical Goal authority is unavailable"), ...loaded, ...envelope};
       validateCoordinationTodoReadModel(loaded.head, goalId);
-      return {...projectView(readQueue(loaded.head, goalId), loaded.provider_revision), ...envelope};
+      const now = typeof req.observed_at === "string" && Number.isFinite(Date.parse(req.observed_at)) ? req.observed_at : new Date().toISOString();
+      const queue = readQueue(loaded.head, goalId);
+      mergeImportedDreaming(queue, goalId, req.imported_dreaming, now);
+      return {...projectView(queue, loaded.provider_revision), ...envelope};
     }
 
     const opId = id(req.operation_id, "operation_id");
@@ -201,6 +372,7 @@ export async function executeGoalSuggestions(
     }
 
     const queue = readQueue(loaded.head, goalId);
+    const importedChanged = mergeImportedDreaming(queue, goalId, req.imported_dreaming, now);
     let nextHead: JsonObject = structuredClone(loaded.head);
     let resultFields: JsonObject;
 
@@ -208,27 +380,13 @@ export async function executeGoalSuggestions(
       need(Array.isArray(req.candidates) && req.candidates.length >= 1 && req.candidates.length <= MAX_ACTIVE_SUGGESTIONS_PER_GOAL,
         "candidates must contain 1..5 items");
       const acceptedIds: string[] = [], suppressedIds: string[] = [];
-      let changed = false;
+      let changed = importedChanged;
       for (const rawItem of req.candidates) {
-        const c = obj(rawItem, "candidate");
-        const pid = id(c.proposal_id, "proposal_id");
-        const fp = id(c.fingerprint, "fingerprint");
-        const freq = posInt(c.frequency_count, "frequency_count");
-        const turns = posInt(c.sample_human_turns, "sample_human_turns");
-        const normalized: JsonObject = {
-          proposal_id: pid, goal_id: goalId, fingerprint: fp,
-          source_kind: literal(c.source_kind, SUGGESTION_SOURCE_KINDS, "source_kind"),
-          evidence_level: literal(c.evidence_level, SUGGESTION_EVIDENCE_LEVELS, "evidence_level"),
-          ...(freq !== undefined ? {frequency_count: freq} : {}),
-          ...(turns !== undefined ? {sample_human_turns: turns} : {}),
-          title: safeText(c.title, "title", 200),
-          problem_summary: safeText(c.problem_summary, "problem_summary", 500),
-          root_cause: safeText(c.root_cause, "root_cause", 500),
-          proposed_solution: safeText(c.proposed_solution, "proposed_solution", 500),
-          target_layer: literal(c.target_layer, SUGGESTION_TARGET_LAYERS, "target_layer"),
-          draft: validateDraft(c.draft),
-        };
-        const contentDigest = canonicalAuthoritySha256(normalized);
+        const {normalized, contentDigest} = normalizeCandidate(rawItem, goalId);
+        const pid = String(normalized.proposal_id);
+        const fp = String(normalized.fingerprint);
+        const freq = typeof normalized.frequency_count === "number" ? normalized.frequency_count : undefined;
+        const turns = typeof normalized.sample_human_turns === "number" ? normalized.sample_human_turns : undefined;
         const existing = queue.proposals.find(p => p.proposal_id === pid);
         if (existing) {
           need(existing.content_digest === contentDigest, `ambiguous proposal_id ${pid} with different content`, "suggestion_ambiguous_identity");
@@ -263,28 +421,32 @@ export async function executeGoalSuggestions(
         const sameIdempotent = (curStatus === "adopted" && decision === "adopt") || (curStatus === "dismissed" && decision === "dismiss");
         need(sameIdempotent && req.expected_provider_revision === undefined && req.expected_proposal_revision === undefined,
           `proposal ${pid} is already ${curStatus}`, "suggestion_already_decided");
-        return {schema_version: GOAL_SUGGESTION_RESULT_SCHEMA, ok: true, status: "no_change", changed: false,
-          goal_id: goalId, proposal_id: pid, decision, proposal_status: curStatus,
+        if (!importedChanged) {
+          return {schema_version: GOAL_SUGGESTION_RESULT_SCHEMA, ok: true, status: "no_change", changed: false,
+            goal_id: goalId, proposal_id: pid, decision, proposal_status: curStatus,
+            adopted_todo_id: proposal.adopted_todo_id ?? null, promoted_todo_id: proposal.adopted_todo_id ?? null,
+            provider_revision: loaded.provider_revision, queue_revision: queue.queue_revision,
+            execution_authority_granted: false, ...envelope};
+        }
+        queue.queue_revision++; nextHead.suggestion_queue = queue;
+        resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision, proposal_status: curStatus,
           adopted_todo_id: proposal.adopted_todo_id ?? null, promoted_todo_id: proposal.adopted_todo_id ?? null,
-          provider_revision: loaded.provider_revision, queue_revision: queue.queue_revision,
-          execution_authority_granted: false, ...envelope};
-      }
-      if (curStatus === "deferred" && decision !== "reopen") {
+          todo_added: false, queue_revision: queue.queue_revision};
+      } else if (curStatus === "deferred" && decision !== "reopen") {
         need(false, "deferred proposal must be reopened before a new decision", "suggestion_deferred_requires_reopen");
-      }
-      if (decision === "reopen") {
+      } else if (decision === "reopen") {
         need(curStatus === "deferred", "only a deferred proposal can be reopened", "suggestion_invalid_transition");
         need(queue.proposals.filter(p => p.status === "open").length < MAX_ACTIVE_SUGGESTIONS_PER_GOAL,
           "active SuggestionProposal cap (5) reached for this Goal", "suggestion_active_cap_reached");
         proposal.status = "open"; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;
         queue.queue_revision++; nextHead.suggestion_queue = queue;
         resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision, proposal_status: "open",
-          adopted_todo_id: null, promoted_todo_id: null, queue_revision: queue.queue_revision};
+          adopted_todo_id: null, promoted_todo_id: null, proposal_summary: proposal.problem_summary, queue_revision: queue.queue_revision};
       } else if (decision === "defer") {
         proposal.status = "deferred"; proposal.revision = Number(proposal.revision) + 1; proposal.updated_at = now;
         queue.queue_revision++; nextHead.suggestion_queue = queue;
         resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision, proposal_status: "deferred",
-          adopted_todo_id: null, promoted_todo_id: null, queue_revision: queue.queue_revision};
+          adopted_todo_id: null, promoted_todo_id: null, proposal_summary: proposal.problem_summary, queue_revision: queue.queue_revision};
       } else if (decision === "dismiss") {
         need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
         const reason = req.reason !== undefined && req.reason !== null ? safeText(req.reason, "reason", 260) : null;
@@ -296,7 +458,8 @@ export async function executeGoalSuggestions(
         });
         queue.queue_revision++; nextHead.suggestion_queue = queue;
         resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision, proposal_status: "dismissed",
-          adopted_todo_id: null, promoted_todo_id: null, suppressed_fingerprint: proposal.fingerprint, queue_revision: queue.queue_revision};
+          adopted_todo_id: null, promoted_todo_id: null, proposal_summary: proposal.problem_summary,
+          suppressed_fingerprint: proposal.fingerprint, queue_revision: queue.queue_revision};
       } else {
         const claimedBy = req.claimed_by !== undefined && req.claimed_by !== null ? id(req.claimed_by, "claimed_by") : undefined;
         if (claimedBy !== undefined) need(agents.includes(claimedBy), "claimed_by is not a registered Goal Agent");
@@ -323,7 +486,7 @@ export async function executeGoalSuggestions(
         nextHead = {...commit.next_projection, suggestion_queue: queue};
         resultFields = {changed: true, goal_id: goalId, proposal_id: pid, decision: "adopt", proposal_status: "adopted",
           adopted_todo_id: todoId, promoted_todo_id: todoId, todo_added: plan.status === "planned",
-          todo: plan.todo, queue_revision: queue.queue_revision};
+          todo: plan.todo, proposal_summary: proposal.problem_summary, queue_revision: queue.queue_revision};
       }
     }
 

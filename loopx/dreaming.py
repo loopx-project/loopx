@@ -39,6 +39,18 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "now_local": (".state_refresh", "now_local"),
     "add_goal_todo": (".control_plane.todos.mutation_api", "add_goal_todo"),
     "update_goal_todo": (".control_plane.todos.mutation_api", "update_goal_todo"),
+    "local_authority_is_promoted": (
+        ".control_plane.coordination.local_authority",
+        "local_authority_is_promoted",
+    ),
+    "execute_goal_suggestions": (
+        ".control_plane.work_items.suggestions_runtime",
+        "execute_goal_suggestions",
+    ),
+    "sync_project_registry_to_global": (
+        ".global_registry",
+        "sync_project_registry_to_global",
+    ),
 }
 
 
@@ -57,6 +69,8 @@ def __getattr__(name: str) -> Any:
 DREAMING_DRY_RUN_SCHEMA_VERSION = "dreaming_dry_run_proposal_v0"
 DREAMING_PROPOSAL_SCHEMA_VERSION = "dreaming_proposal_v0"
 DREAMING_PROPOSAL_DECISION_SCHEMA_VERSION = "dreaming_proposal_decision_v0"
+DREAMING_SUGGESTION_LIST_SCHEMA_VERSION = "dreaming_suggestion_list_v0"
+DREAMING_SUGGESTION_PROPOSE_SCHEMA_VERSION = "dreaming_suggestion_propose_v0"
 SERVER_PLANNING_CONTRACT_SCHEMA_VERSION = "server_managed_planning_contract_v0"
 MAX_DREAMING_EVIDENCE_ITEMS = 5
 DREAMING_PROPOSAL_DECISIONS = {"approve", "defer", "reject"}
@@ -469,6 +483,7 @@ def record_dreaming_proposal_decision(
     claimed_by: str | None,
     dry_run: bool,
     sync_global: bool = True,
+    _card_sync: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     validate_public_safe_text = _resolve("validate_public_safe_text")
     safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
@@ -477,7 +492,7 @@ def record_dreaming_proposal_decision(
     validate_public_safe_text("todo_text", todo_text)
     if decision not in DREAMING_PROPOSAL_DECISIONS:
         raise ValueError(f"decision must be one of: {', '.join(sorted(DREAMING_PROPOSAL_DECISIONS))}")
-    if decision == "approve" and not str(todo_text or "").strip():
+    if _card_sync is None and decision == "approve" and not str(todo_text or "").strip():
         raise ValueError("--todo-text is required when --decision approve")
     if decision != "approve" and todo_text:
         raise ValueError("--todo-text is only valid when --decision approve")
@@ -504,69 +519,45 @@ def record_dreaming_proposal_decision(
         include_runtime_goals=False,
     )
     source_run = _find_source_proposal(history_payload, goal_id=safe_goal_id, proposal_id=proposal_id)
-    from .control_plane.coordination.local_authority import local_authority_is_promoted
-    from .control_plane.work_items.suggestions_runtime import execute_goal_suggestions
+    promoted_authority = _resolve("local_authority_is_promoted")(runtime_root=runtime_root, goal_id=safe_goal_id)
+    execute_suggestions = _resolve("execute_goal_suggestions")
 
-    promoted_authority = local_authority_is_promoted(runtime_root=runtime_root, goal_id=safe_goal_id)
     canonical_card: dict[str, Any] | None = None
-    if promoted_authority:
-        inspected = execute_goal_suggestions(
-            registry_path=registry_path, runtime_root_override=runtime_root_override,
-            goal_id=safe_goal_id, operation="inspect",
+    if promoted_authority and _card_sync is None:
+        inspected = execute_suggestions(
+            registry_path=registry_path, runtime_root_override=runtime_root_override, goal_id=safe_goal_id, operation="inspect",
         )
+        if inspected.get("ok") is not True:
+            raise ValueError(str(inspected.get("reason") or "suggestion inspection rejected"))
         canonical_card = next(
-            (p for p in (inspected.get("proposals") or []) if isinstance(p, dict) and p.get("proposal_id") == proposal_id),
-            None,
+            (p for p in (inspected.get("proposals") or []) if isinstance(p, dict) and p.get("proposal_id") == proposal_id), None,
         )
-    if not source_run and not canonical_card:
+    if _card_sync is None and not source_run and not canonical_card:
         raise ValueError(f"dreaming proposal not found for goal_id={safe_goal_id} proposal_id={proposal_id}")
 
+    fallback_summary = str((_card_sync or {}).get("fallback_summary") or (canonical_card or {}).get("problem_summary") or "")
     source_proposal = _compact_source_proposal(source_run) if source_run else {
         "generated_at": canonical_card.get("created_at") if canonical_card else None,
-        "classification": "dreaming_exploration_proposal",
-        "proposal_id": proposal_id,
+        "classification": "dreaming_exploration_proposal", "proposal_id": proposal_id,
         "proposal_type": str((canonical_card or {}).get("source_kind") or "exploration"),
         "evidence_window": "canonical_suggestion_queue",
-        "summary": str((canonical_card or {}).get("problem_summary") or ""),
+        "summary": _resolve("public_safe_compact_text")(fallback_summary, limit=260) or f"Suggestion proposal {proposal_id}",
     }
     promoted_todo_id: str | None = None
     todo_result: dict[str, Any] | None = None
     todo_evidence_result: dict[str, Any] | None = None
     active_state_mutated = False
-    if promoted_authority:
-        if canonical_card is None and source_run is not None and not dry_run:
-            summary_text = str(source_proposal.get("summary") or f"Dreaming proposal {proposal_id}")
-            execute_goal_suggestions(
-                registry_path=registry_path, runtime_root_override=runtime_root_override,
-                goal_id=safe_goal_id, operation="propose",
-                parameters={
-                    "operation_id": f"dreaming-import:{safe_goal_id}:{proposal_id}",
-                    "candidates": [{
-                        "proposal_id": proposal_id,
-                        "fingerprint": f"dreaming.{proposal_id}",
-                        "source_kind": "trajectory_friction",
-                        "evidence_level": "observed",
-                        "title": summary_text[:200],
-                        "problem_summary": summary_text[:500],
-                        "root_cause": summary_text[:500],
-                        "proposed_solution": str(todo_text or reason_summary or summary_text)[:500],
-                        "target_layer": "root_cause_fix",
-                        "draft": {
-                            "kind": "workflow_change",
-                            "affected_artifacts": ["ACTIVE_GOAL_STATE.md"],
-                            "verification_plan": "Verify promoted canonical Todo outcome on current Goal.",
-                            "falsification_criterion": "Revert or close if repeated run signal does not decrease.",
-                        },
-                    }],
-                },
-            )
-        transition = execute_goal_suggestions(
-            registry_path=registry_path, runtime_root_override=runtime_root_override,
-            goal_id=safe_goal_id, operation="decide", dry_run=dry_run,
+    if _card_sync is not None:
+        promoted_todo_id = _card_sync.get("promoted_todo_id")
+        todo_added = bool(_card_sync.get("todo_added"))
+        todo_result = {"ok": True, "todo_id": promoted_todo_id, "added": todo_added} if decision == "approve" else None
+        active_state_mutated = bool(todo_added or decision == "approve")
+    elif promoted_authority:
+        transition = execute_suggestions(
+            registry_path=registry_path, runtime_root_override=runtime_root_override, goal_id=safe_goal_id,
+            operation="decide", dry_run=dry_run, record_dreaming_history=False,
             parameters={
-                "proposal_id": proposal_id,
-                "decision": decision,
-                "reason": reason_summary,
+                "proposal_id": proposal_id, "decision": decision, "reason": reason_summary,
                 **({"todo_text": str(todo_text)} if decision == "approve" and todo_text else {}),
                 **({"claimed_by": claimed_by} if claimed_by else {}),
             },
@@ -725,6 +716,128 @@ def record_dreaming_proposal_decision(
     return payload
 
 
+def append_dreaming_decision_history(
+    *, registry_path: Path, runtime_root_override: str | None, goal_id: str, proposal_id: str,
+    decision: str, reason_summary: str, promoted_todo_id: str | None, todo_added: bool,
+    claimed_by: str | None = None, fallback_summary: str = "", dry_run: bool = False, sync_global: bool = True,
+) -> dict[str, Any]:
+    return record_dreaming_proposal_decision(
+        registry_path=registry_path, runtime_root_override=runtime_root_override, goal_id=goal_id,
+        proposal_id=proposal_id, decision=decision, reason_summary=reason_summary, todo_text=None,
+        claimed_by=claimed_by, dry_run=dry_run, sync_global=sync_global,
+        _card_sync={"promoted_todo_id": promoted_todo_id, "todo_added": todo_added, "fallback_summary": fallback_summary},
+    )
+
+
+def list_dreaming_suggestions(*, registry_path: Path, runtime_root_override: str | None, goal_id: str) -> dict[str, Any]:
+    safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
+    inspected = _resolve("execute_goal_suggestions")(
+        registry_path=registry_path, runtime_root_override=runtime_root_override, goal_id=safe_goal_id, operation="inspect",
+    )
+    if inspected.get("ok") is not True:
+        raise ValueError(str(inspected.get("reason") or "suggestion inspection rejected"))
+    return {
+        **inspected, "schema_version": DREAMING_SUGGESTION_LIST_SCHEMA_VERSION, "dry_run": True,
+        "side_effects": {"project_files_mutated": False, "active_state_mutated": False, "runtime_history_appended": False, "quota_spent": False},
+    }
+
+
+def propose_dreaming_suggestions(
+    *, registry_path: Path, runtime_root_override: str | None, goal_id: str,
+    candidates: list[dict[str, Any]] | None = None, limit: int = 20, dry_run: bool = False, sync_global: bool = True,
+) -> dict[str, Any]:
+    safe_goal_id = _resolve("validate_goal_id_path_segment")(goal_id)
+    registry = _resolve("load_registry")(registry_path)
+    runtime_root = _resolve("resolve_runtime_root")(registry, runtime_root_override, registry_path=registry_path)
+    resolved_candidates = list(candidates) if candidates is not None else []
+    preview: dict[str, Any] | None = None
+    if not resolved_candidates:
+        history_payload = _resolve("collect_history")(
+            registry_path=registry_path, runtime_root=runtime_root, goal_id=safe_goal_id,
+            limit=max(1, min(int(limit), 50)), include_runtime_goals=False,
+        )
+        preview = build_dreaming_dry_run_proposal(history_payload, goal_id=safe_goal_id, limit=limit)
+        if not preview.get("ok"):
+            raise ValueError(str(preview.get("error") or f"unable to build dreaming proposal for {safe_goal_id}"))
+        pid, ptype = str(preview["proposal_id"]), str(preview.get("proposal_type") or "exploration")
+        summary_text = str(preview.get("summary") or f"Dreaming {ptype} proposal for {safe_goal_id}")
+        target_layer = {
+            "refactor_warning": "root_cause_fix", "memory_consolidation": "lesson_or_rule",
+            "archive_suggestion": "automated_check", "exploration": "product_capability",
+        }.get(ptype, "product_capability")
+        evidence_count = len(preview.get("recent_evidence") or [])
+        resolved_candidates = [{
+            "proposal_id": pid, "fingerprint": f"dreaming.{safe_goal_id}.{ptype}",
+            "source_kind": "trajectory_friction", "evidence_level": "observed",
+            **({"frequency_count": evidence_count} if evidence_count > 0 else {}),
+            "title": summary_text[:200], "problem_summary": summary_text[:500], "root_cause": summary_text[:500],
+            "proposed_solution": str(preview.get("operator_question") or summary_text)[:500], "target_layer": target_layer,
+            "draft": {
+                "kind": "workflow_change", "affected_artifacts": ["ACTIVE_GOAL_STATE.md"],
+                "verification_plan": "Verify promoted canonical Todo outcome on current Goal without quota inflation.",
+                "falsification_criterion": "Dismiss or revert if repeated run-history signal does not decrease.",
+            },
+        }]
+
+    propose_res = _resolve("execute_goal_suggestions")(
+        registry_path=registry_path, runtime_root_override=runtime_root_override,
+        goal_id=safe_goal_id, operation="propose", parameters={"candidates": resolved_candidates}, dry_run=dry_run,
+    )
+    if propose_res.get("ok") is not True:
+        raise ValueError(str(propose_res.get("reason") or "dreaming suggestion proposal rejected"))
+
+    accepted_ids = [str(x) for x in (propose_res.get("accepted_proposal_ids") or [])]
+    suppressed_ids = [str(x) for x in (propose_res.get("suppressed_proposal_ids") or [])]
+    runs_dir = runtime_root / "goals" / safe_goal_id / "runs"
+    history_appended = False
+    if not dry_run and accepted_ids:
+        contract = build_server_managed_planning_contract()
+        for cand in resolved_candidates:
+            pid = str(cand.get("proposal_id") or "")
+            if pid not in accepted_ids:
+                continue
+            generated_at = _resolve("now_local")()
+            ptype = str((preview or {}).get("proposal_type") or cand.get("source_kind") or "exploration")
+            rec = {
+                "generated_at": generated_at, "goal_id": safe_goal_id,
+                "classification": _classification_for_proposal_type(ptype),
+                "summary": str(cand.get("problem_summary") or ""),
+                "recommended_action": "Review this advisory dreaming suggestion card; adopt, defer, or dismiss before mutating delivery Todos.",
+                "operator_question": _operator_question(safe_goal_id, ptype),
+                "health_check": f"dreaming_propose proposal_id={pid}; accepted 1/1; quota_spent 0/1",
+                "dreaming": {
+                    "schema_version": DREAMING_PROPOSAL_SCHEMA_VERSION, "proposal_id": pid, "lane": "exploration",
+                    "evidence_window": str((preview or {}).get("run_record_preview", {}).get("dreaming", {}).get("evidence_window") or "suggestion_queue"),
+                    "proposal_type": ptype, "confidence": "medium", "requires_project_controller": True,
+                    "advisory": True, "promoted_to_delivery": False, "execution_allowed": False,
+                    "delivery_spend_allowed": False, "server_planning_contract": contract,
+                },
+                "suggestion_proposal": cand,
+            }
+            _resolve("write_reserved_run_artifacts")(
+                runs_dir=runs_dir, generated_at=generated_at, record=dict(rec), index_record=dict(rec),
+                payload={"goal_id": safe_goal_id, "ok": True, "dry_run": False, "accepted_proposal_ids": [pid],
+                         "suppressed_proposal_ids": [], "summary": str(cand.get("problem_summary") or "")},
+                render_markdown=render_dreaming_propose_markdown,
+            )
+            history_appended = True
+        if sync_global and history_appended:
+            _resolve("sync_project_registry_to_global")(
+                registry_path=registry_path, runtime_root_override=str(runtime_root), goal_id=safe_goal_id, dry_run=False,
+            )
+
+    return {
+        "ok": True, "schema_version": DREAMING_SUGGESTION_PROPOSE_SCHEMA_VERSION, "goal_id": safe_goal_id,
+        "dry_run": dry_run, "accepted_proposal_ids": accepted_ids, "suppressed_proposal_ids": suppressed_ids,
+        "queue_revision": propose_res.get("queue_revision"), "candidates": resolved_candidates,
+        "side_effects": {
+            "project_files_mutated": bool(not dry_run and (propose_res.get("changed") or history_appended)),
+            "active_state_mutated": False, "runtime_history_appended": history_appended, "quota_spent": False,
+        },
+        "execution_authority_granted": False,
+    }
+
+
 def render_dreaming_dry_run_markdown(payload: dict[str, Any]) -> str:
     lines = [
         "# Dreaming Dry-Run Proposal",
@@ -823,7 +936,54 @@ def render_dreaming_decision_markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_dreaming_list_markdown(payload: dict[str, Any]) -> str:
+    raw_metrics = payload.get("reflect_metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
+    lines = [
+        "# Dreaming & Suggestion Queue",
+        "",
+        f"- Goal: `{payload.get('goal_id')}`",
+        f"- OK: `{payload.get('ok')}`",
+        f"- Queue revision: `{payload.get('queue_revision')}`",
+        f"- Adoption rate: `{metrics.get('adoption_rate')}`",
+        f"- Decision coverage: `{metrics.get('decision_coverage')}`",
+        "",
+        "## Proposals",
+        "",
+    ]
+    raw_proposals = payload.get("proposals")
+    proposals = raw_proposals if isinstance(raw_proposals, list) else []
+    if not proposals:
+        lines.append("- No recorded Dreaming or Suggestion proposals.")
+    for item in proposals:
+        if isinstance(item, dict):
+            lines.append(
+                f"- `{item.get('proposal_id')}` (`{item.get('status')}`, todo=`{item.get('adopted_todo_id')}`): {item.get('title')}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def render_dreaming_propose_markdown(payload: dict[str, Any]) -> str:
+    lines = [
+        "# Dreaming Suggestion Proposal",
+        "",
+        f"- Goal: `{payload.get('goal_id')}`",
+        f"- OK: `{payload.get('ok')}`",
+        f"- Dry run: `{payload.get('dry_run')}`",
+        f"- Accepted: `{payload.get('accepted_proposal_ids')}`",
+        f"- Suppressed: `{payload.get('suppressed_proposal_ids')}`",
+    ]
+    if payload.get("summary"):
+        lines.append(f"- Summary: {payload.get('summary')}")
+    return "\n".join(lines) + "\n"
+
+
 def render_dreaming_markdown(payload: dict[str, Any]) -> str:
-    if payload.get("schema_version") == DREAMING_PROPOSAL_DECISION_SCHEMA_VERSION:
+    schema = payload.get("schema_version")
+    if schema == DREAMING_PROPOSAL_DECISION_SCHEMA_VERSION:
         return render_dreaming_decision_markdown(payload)
+    if schema == DREAMING_SUGGESTION_LIST_SCHEMA_VERSION:
+        return render_dreaming_list_markdown(payload)
+    if schema == DREAMING_SUGGESTION_PROPOSE_SCHEMA_VERSION:
+        return render_dreaming_propose_markdown(payload)
     return render_dreaming_dry_run_markdown(payload)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
@@ -9,6 +10,8 @@ from typing import Any
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "DREAMING_PROPOSAL_DECISIONS": ("..dreaming", "DREAMING_PROPOSAL_DECISIONS"),
     "build_dreaming_dry_run_proposal": ("..dreaming", "build_dreaming_dry_run_proposal"),
+    "list_dreaming_suggestions": ("..dreaming", "list_dreaming_suggestions"),
+    "propose_dreaming_suggestions": ("..dreaming", "propose_dreaming_suggestions"),
     "record_dreaming_proposal_decision": (
         "..dreaming",
         "record_dreaming_proposal_decision",
@@ -63,6 +66,18 @@ def register_dreaming_commands(
         default=20,
         help="Recent compact non-neutral runs to inspect. Defaults to 20; capped at 50.",
     )
+
+    list_parser = dreaming_sub.add_parser("list", help="Inspect the unified Dreaming & SuggestionProposal queue for a Goal.")
+    add_subcommand_format(list_parser)
+    list_parser.add_argument("--goal-id", required=True, help="Goal id whose suggestion queue to inspect.")
+
+    propose_parser = dreaming_sub.add_parser("propose", help="Promote a Dreaming exploration proposal or candidate into the Goal suggestion queue.")
+    add_subcommand_format(propose_parser)
+    propose_parser.add_argument("--goal-id", required=True, help="Goal id that receives the advisory suggestion card.")
+    propose_parser.add_argument("--limit", type=int, default=20, help="Recent compact non-neutral runs to inspect.")
+    propose_parser.add_argument("--proposal-json", help="Optional JSON object or array of SuggestionProposal candidates.")
+    propose_parser.add_argument("--dry-run", action="store_true", help="Preview proposal insertion without writing disk.")
+    propose_parser.add_argument("--no-global-sync", action="store_true", help="Skip syncing projection into global registry.")
 
     decide_parser = dreaming_sub.add_parser(
         "decide",
@@ -135,6 +150,31 @@ def handle_dreaming_command(
                 history_payload,
                 goal_id=safe_goal_id,
                 limit=args.limit,
+            )
+        elif args.dreaming_command == "list":
+            payload = _resolve("list_dreaming_suggestions")(
+                registry_path=registry_path,
+                runtime_root_override=runtime_root_arg,
+                goal_id=args.goal_id,
+            )
+        elif args.dreaming_command == "propose":
+            raw_candidates: list[dict[str, Any]] | None = None
+            if args.proposal_json:
+                decoded = json.loads(args.proposal_json)
+                if isinstance(decoded, dict):
+                    raw_candidates = [decoded]
+                elif isinstance(decoded, list) and all(isinstance(x, dict) for x in decoded):
+                    raw_candidates = list(decoded)
+                else:
+                    raise ValueError("--proposal-json must decode to a JSON object or array of objects")
+            payload = _resolve("propose_dreaming_suggestions")(
+                registry_path=registry_path,
+                runtime_root_override=runtime_root_arg,
+                goal_id=args.goal_id,
+                candidates=raw_candidates,
+                limit=args.limit,
+                dry_run=bool(args.dry_run),
+                sync_global=not bool(args.no_global_sync),
             )
         elif args.dreaming_command == "decide":
             payload = _resolve("record_dreaming_proposal_decision")(
