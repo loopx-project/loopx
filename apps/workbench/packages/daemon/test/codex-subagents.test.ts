@@ -5,6 +5,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { zstdCompressSync } from 'node:zlib';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { CodexAppServerAdapter, mapCodexItemEnd, mapCodexItemStart, turnsFromCodexHistory } from '../src/adapters/codex.js';
 import {
@@ -713,6 +714,89 @@ test('readCodexSubagentHistory parses rollout JSONL into StoredEvent[] and enfor
     if (server?.listening) await new Promise<void>(resolve => server!.close(() => resolve()));
     await manager.shutdown();
     store.close();
+    f.close();
+  }
+});
+
+test('Codex rollout observer and history reader decode .jsonl.zst archives, cache them, handle clean absence, and fail closed on corrupt .zst', async () => {
+  const f = fixture();
+  clearCodexSubagentObserverCache();
+  try {
+    const dayDir = join(f.configDir, 'sessions', '2026', '12', '16');
+    mkdirSync(dayDir, { recursive: true });
+    const zstParentId = 'synthetic-zst-parent-001';
+    const zstChildId = 'synthetic-zst-child-001';
+    const parentLines = [
+      { type: 'session_meta', payload: { id: zstParentId, cwd: f.workdir } },
+      {
+        timestamp: stamp(1),
+        type: 'response_item',
+        payload: {
+          type: 'collab_tool_call',
+          tool: 'spawn_agent',
+          call_id: 'call_zst_001',
+          sender_thread_id: zstParentId,
+          receiver_thread_ids: [zstChildId],
+          role: 'Compressed Worker',
+          agent_type: 'explorer',
+          phase: 'completed',
+        },
+      },
+      {
+        timestamp: stamp(2),
+        type: 'event_msg',
+        payload: {
+          type: 'agent_message',
+          message: `<subagent_notification>{"agent_id":"${zstChildId}","status":"completed"}</subagent_notification>`,
+        },
+      },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n';
+    writeFileSync(join(dayDir, `rollout-2026-12-16T14-47-28-${zstParentId}.jsonl.zst`), zstdCompressSync(Buffer.from(parentLines, 'utf8')));
+
+    const childLines = [
+      { timestamp: stamp(1), type: 'session_meta', payload: { id: zstChildId, cwd: f.workdir } },
+      { timestamp: stamp(2), type: 'event_msg', payload: { type: 'user_message', message: 'Check compressed history' } },
+      { timestamp: stamp(3), type: 'event_msg', payload: { type: 'agent_message', message: 'Compressed zst rollout decoded cleanly.' } },
+      { timestamp: stamp(4), type: 'event_msg', payload: { type: 'task_complete' } },
+    ].map(r => JSON.stringify(r)).join('\n') + '\n';
+    writeFileSync(join(dayDir, `rollout-2026-12-16T14-47-29-${zstChildId}.jsonl.zst`), zstdCompressSync(Buffer.from(childLines, 'utf8')));
+
+    const adapter = new CodexAppServerAdapter(['never-launched'], { CODEX_HOME: f.configDir });
+    const first = await adapter.observeSubagents(zstParentId, f.workdir);
+    assert.equal(first.complete, true);
+    assert.equal(first.rows.length, 1);
+    assert.equal(first.rows[0]?.conversationId, zstChildId);
+    assert.equal(first.rows[0]?.role, 'Compressed Worker');
+    assert.equal(first.rows[0]?.status, 'completed');
+
+    // Second observation hits rolloutCache without re-decompressing.
+    const parsesBefore = codexSubagentObserverCacheStats().parses;
+    const second = await adapter.observeSubagents(zstParentId, f.workdir);
+    assert.deepEqual(second, first);
+    assert.equal(codexSubagentObserverCacheStats().parses, parsesBefore);
+
+    // Compressed child rollout history decodes cleanly via adapter.
+    const history = await adapter.readSubagentHistory(zstChildId, f.workdir, { parentSessionId: zstParentId });
+    assert.equal(history.unavailable, undefined);
+    assert.ok(history.events.some(ev => String((ev.data as { text?: string }).text ?? '').includes('Compressed zst rollout decoded cleanly.')));
+
+    // Cleanly absent rollout (e.g. pruned old session) completes cleanly with empty disk rows.
+    const pruned = await adapter.observeSubagents('synthetic-pruned-session-001', f.workdir);
+    assert.deepEqual(pruned, { rows: [], complete: true });
+
+    // Corrupt and 0-byte .jsonl.zst files fail closed (complete: false / transcript_unreadable).
+    const corruptId = 'synthetic-corrupt-zst-001';
+    writeFileSync(join(dayDir, `rollout-2026-12-16T14-47-30-${corruptId}.jsonl.zst`), Buffer.from('not-valid-zstd-frame'));
+    assert.equal(await observeCodexSubagentsFromDisk(f.configDir, corruptId), null);
+    assert.equal((await adapter.observeSubagents(corruptId, f.workdir)).complete, false);
+    assert.equal((await readCodexSubagentHistory(f.configDir, corruptId)).unavailable, 'transcript_unreadable');
+
+    const emptyZstId = 'synthetic-empty-zst-001';
+    writeFileSync(join(dayDir, `rollout-2026-12-16T14-47-31-${emptyZstId}.jsonl.zst`), Buffer.alloc(0));
+    assert.equal(await observeCodexSubagentsFromDisk(f.configDir, emptyZstId), null);
+    assert.equal((await adapter.observeSubagents(emptyZstId, f.workdir)).complete, false);
+  } finally {
+    clearCodexSubagentObserverCache();
     f.close();
   }
 });
