@@ -1,7 +1,11 @@
 """Explicit outgoing checks distinguish blockers, advisories and unread scope."""
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +32,9 @@ def test_selected_examples_keep_locations_without_claiming_a_clean_scan(tmp_path
     }
     assert all(hit in checked["warnings"] for hit in checked["public_boundary_scan"]["warnings"])
     assert "request.txt:2: credential" not in checked["warnings"]
+    assert checked["public_boundary_scan"]["credential_reference_hits"] == [
+        "request.txt:2: credential",
+    ]
     assert "credential references downgraded: 1 non-literal hits" in checked["checks"]
     assert any("completed with warnings" in text for text in checked["checks"])
     assert not any("scan clean" in text for text in checked["checks"])
@@ -129,3 +136,79 @@ def test_explicit_check_keeps_outgoing_selection_options():
 
     selected = build_parser().parse_args(["check", "--scan-root", ".", "--scan-path", "outgoing.md"])
     assert selected.scan_path == ["outgoing.md"]
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run_check_cli_json(tmp_path: Path, outgoing: Path) -> tuple[int, dict]:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.cli",
+            "--format",
+            "json",
+            "--registry",
+            str(_registry(tmp_path)),
+            "--runtime-root",
+            str(tmp_path / "runtime"),
+            "check",
+            "--scan-path",
+            str(outgoing),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        check=False,
+    )
+    assert result.stdout, result.stderr
+    return result.returncode, json.loads(result.stdout)
+
+
+def test_json_check_keeps_downgraded_reference_locations(tmp_path):
+    outgoing = tmp_path / "request.txt"
+    outgoing.write_text(
+        'auth = "Authorization: Bearer ${SERVICE_TOKEN}"\n',
+        encoding="utf-8",
+    )
+
+    returncode, payload = _run_check_cli_json(tmp_path, outgoing)
+
+    assert returncode == 0
+    assert payload["ok"] is True
+    scan = payload["public_boundary_scan"]
+    assert scan["ok"] is True
+    assert scan["warnings"] == []
+    assert scan["credential_reference_hits"] == ["request.txt:1: credential"]
+
+
+def test_json_check_reports_clean_file_without_reference_locations(tmp_path):
+    outgoing = tmp_path / "request.txt"
+    outgoing.write_text('endpoint = "https://example.test"\n', encoding="utf-8")
+
+    returncode, payload = _run_check_cli_json(tmp_path, outgoing)
+
+    assert returncode == 0
+    assert payload["ok"] is True
+    scan = payload["public_boundary_scan"]
+    assert scan["warnings"] == []
+    assert scan["credential_reference_hits"] == []
+
+
+def test_json_check_separates_reference_locations_from_advisory_warnings(tmp_path):
+    outgoing = tmp_path / "request.txt"
+    outgoing.write_text(
+        'endpoint = "http://192.168.' + '10.10"\n'
+        'auth = "Authorization: Bearer ${SERVICE_TOKEN}"\n',
+        encoding="utf-8",
+    )
+
+    returncode, payload = _run_check_cli_json(tmp_path, outgoing)
+
+    assert returncode == 0
+    scan = payload["public_boundary_scan"]
+    assert scan["warnings"] == ["request.txt:1: private_ip"]
+    assert scan["credential_reference_hits"] == ["request.txt:2: credential"]

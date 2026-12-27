@@ -1873,11 +1873,15 @@ def check_contract(
             for key, _, _ in _BOUNDARY_FAILURE_FIELDS
         }
         boundary_warnings = [str(item) for item in boundary.get("warnings") or []]
+        credential_reference_hits = [
+            str(item) for item in boundary.get("credential_reference_hits") or []
+        ]
         public_boundary_scan = {
             "state": "completed",
             "ok": bool(boundary.get("ok")) and not any(boundary_lists.values()),
             "scanned_files": int(boundary.get("scanned_files") or 0),
             **boundary_lists,
+            "credential_reference_hits": credential_reference_hits,
             "warnings": boundary_warnings,
         }
         for key, code, prefix in _BOUNDARY_FAILURE_FIELDS:
