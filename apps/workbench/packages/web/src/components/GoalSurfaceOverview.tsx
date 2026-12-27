@@ -347,8 +347,10 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
     ? [reading.label, formatNumber(reading.current), reading.unit, reading.freshness === 'stale' && t('a2ui.metric.stale')].filter(Boolean).join(' ')
     : null;
   const caption = active ? metric : [data.goal.todoProgress, metric].filter(Boolean).join(' · ') || step?.reason;
+  const openAcceptance = !gate && !finished && step?.destination === 'acceptance';
   const open = () => {
     if (decision) onOpen('acceptance', { acceptance: { ownerId: decision.gateId } });
+    else if (openAcceptance) onOpen('acceptance', { acceptance: step.acceptance });
     else if (actions) actions.discuss(t('loopx.tasks.next', next));
     else onOpen('tasks', { task: step?.task });
   };
@@ -442,7 +444,8 @@ export function GoalSurfaceOverview({ reader, token, detail, data, sinceChanges,
       </div>}
       {basis && <p className="gs-proof">{proof}</p>}
       <button type="button" className="gs-continue" onClick={open}>
-        {decision ? t('loopx.home.decision') : !actions ? t('loopx.tabTasks') : gate ? t('loopx.home.respond') : t('loopx.home.continue')}
+        {decision ? t('loopx.home.decision') : openAcceptance ? t('loopx.accept.title')
+          : !actions ? t('loopx.tabTasks') : gate ? t('loopx.home.respond') : t('loopx.home.continue')}
         <IconArrowRight size={17} />
       </button>
     </section>

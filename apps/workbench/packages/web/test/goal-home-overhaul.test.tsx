@@ -9,6 +9,7 @@ import { AcceptanceTreeAdaptiveCard } from '../src/components/GoalAcceptance';
 import { GoalOutcomesTree } from '../src/components/GoalOutcomesTree';
 import { GoalSurfaceCanvas } from '../src/components/GoalSurfaceCatalog';
 import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
+import { GoalItemActions } from '../src/components/GoalItemActions';
 import { t } from '../src/i18n';
 import {
   outcomesForTodo, parseContract, parseObservation, prioritizeOutcomes,
@@ -459,5 +460,29 @@ test('Single-point TrendChart avoids misleading chart chrome and MetricCard fold
     assert.equal(techDisclosure.props.open, undefined);
   } finally {
     await act(async () => renderer?.unmount());
+  }
+});
+
+test('the primary gap action opens its acceptance target even when discussion is available', () => {
+  const acceptance = parseObservation({
+    schema_version: 'goal_acceptance_observation_projection_v0', goal_id: baseGoal.goalId,
+    coverage: 'partial', acceptance_gaps: [{ reason: 'Evidence expired', resolution_hint: 'Check the replacement' }],
+  })!;
+  for (const withDiscussion of [false, true]) {
+    const opened: unknown[] = [];
+    const reader = { goal: { ...baseGoal, acceptance }, tree: null, agents: [],
+      onOpen: (...args: unknown[]) => { opened.push(args); }, onSelectConversation: () => {}, onNewConversation: () => {} };
+    const actions = withDiscussion ? { discuss: () => assert.fail('unexpected draft') } : null;
+    const view = create(<GoalItemActions.Provider value={actions}>
+      <GoalSurfaceOverview reader={reader} detail={makeDetail()} data={{ goal: { id: baseGoal.goalId, title: baseGoal.title } }}>
+        {null}
+      </GoalSurfaceOverview>
+    </GoalItemActions.Provider>);
+    try {
+      const button = view.root.findByProps({ className: 'gs-continue' });
+      button.props.onClick();
+      assert.deepEqual(opened, [['acceptance', { acceptance: { gap: acceptance.gaps[0] } }]]);
+      assert.equal(button.children[0], t('loopx.accept.title'));
+    } finally { view.unmount(); }
   }
 });
