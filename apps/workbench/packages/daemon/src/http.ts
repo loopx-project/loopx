@@ -671,15 +671,34 @@ export function createHttpServer(deps: HttpDeps): Server {
       const body = await readJson(req);
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid request body');
       if (path === '/api/loopx/rsi-reflect') {
-        if (!body.goal_id || !body.baseline || !body.current) throw new HttpError(400, 'goal_id, baseline, and current are required');
+        const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+        const validBase = (w: unknown): boolean =>
+          Boolean(w && typeof w === 'object' && !Array.isArray(w) &&
+            typeof (w as Record<string, unknown>).window_id === 'string' &&
+            isNonNegInt((w as Record<string, unknown>).human_turns) &&
+            isNonNegInt((w as Record<string, unknown>).compensatory_turns));
+        const validSample = (w: unknown): boolean =>
+          validBase(w) &&
+          ['adopted_count', 'dismissed_count', 'deferred_count', 'open_count', 'subtractive_adopted_count', 'seven_day_recurrence_count']
+            .every(k => isNonNegInt((w as Record<string, unknown>)[k]));
+        if (
+          typeof body.goal_id !== 'string' || !body.goal_id.trim() ||
+          !validBase(body.baseline) || !validSample(body.current) ||
+          (body.prior_week !== undefined && body.prior_week !== null && !validSample(body.prior_week))
+        ) {
+          throw new HttpError(400, 'goal_id and integer baseline/current window counts are required');
+        }
         return sendJson(res, 200, evaluateRsiSevenDayReflect({
-          goal_id: String(body.goal_id),
+          goal_id: body.goal_id.trim(),
           baseline: body.baseline,
           current: body.current,
           ...(body.prior_week ? { prior_week: body.prior_week } : {}),
         }));
       }
       if (!deps.stewardLedger) throw new HttpError(503, 'steward session retrieval unavailable');
+      if (body.budget !== undefined && (typeof body.budget !== 'object' || body.budget === null || Array.isArray(body.budget))) {
+        throw new HttpError(400, 'budget must be a JSON object of positive integers');
+      }
       const hubOptIn = manager.rsiFrictionMinerEnabled();
       const result = runManualScopedRsiMiner({
         optIn: hubOptIn && body.opt_in === true,

@@ -317,6 +317,29 @@ test('strips private reasoning and local paths/tokens before classification, sep
   assert.equal(overBudget.reason_code, 'budget_exceeded');
   assert.equal(overBudgetCalls, 0);
 
+  // Malformed non-integer budget fields (string/boolean/zero) fail closed instead of bypassing numeric guards
+  for (const badBudget of [
+    { max_provider_calls: 'abc' as unknown as number },
+    { max_classified_chars: true as unknown as number },
+    { max_latency_ms: 0 },
+  ]) {
+    let badCalls = 0;
+    const rejectedBudget = runManualScopedRsiMiner({
+      optIn: true,
+      binding: validBinding,
+      observedWindow: '2026-W52',
+      retrieve: makeScopedRetriever({ timelineSummaries: [{ turn_id: 't1', summary: 'probe' }] }),
+      budget: badBudget,
+      classifier: () => {
+        badCalls += 1;
+        return { kind: 'routine_progress' };
+      },
+    });
+    assert.equal(rejectedBudget.ok, false);
+    assert.equal(rejectedBudget.reason_code, 'budget_exceeded');
+    assert.equal(badCalls, 0);
+  }
+
   // Default typed classifier relies strictly on typed event_kind/status/has_error, never prose keywords.
   assert.deepEqual(
     defaultRsiTurnClassifier({

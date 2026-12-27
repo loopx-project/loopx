@@ -141,12 +141,12 @@ const DEFAULT_BUDGET: RsiMinerBudget = {
 };
 
 const SAFE_ID_PUNCT = new Set(['_', '.', ':', '-']);
-const REASONING_TAGS = new Set(['thinking', 'thought', 'reasoning', 'antml:thinking']);
+const REASONING_TAGS = new Set(['thinking', 'thought', 'think', 'analysis', 'reasoning', 'antml:thinking']);
 const REASONING_LINE_MARKERS = ['reasoning.delta', 'internal_reasoning:'] as const;
-const LOCAL_ROOT_SEGMENTS = new Set(['users', 'home', 'private', 'tmp']);
+const LOCAL_ROOT_SEGMENTS = new Set(['users', 'home', 'private', 'tmp', 'volumes', 'etc', 'opt', 'root', 'mnt', 'srv']);
 const FILE_SCHEME_PREFIX = `${'file'}${':'}${'//'}`;
-const LEADING_WRAPPERS = new Set(['"', "'", '`', '(']);
-const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ',', ';', ':']);
+const LEADING_WRAPPERS = new Set(['"', "'", '`', '(', '[', '{']);
+const TRAILING_WRAPPERS = new Set(['"', "'", '`', ')', ']', '}', ',', ';', ':', '.']);
 const DECISION_STATUSES = new Set(['approved', 'decided', 'pending_decision', 'owner_decision']);
 const ERROR_STATUSES = new Set(['failed', 'error', 'timed_out']);
 
@@ -264,6 +264,8 @@ function isLocalPosixRootPath(lower: string): boolean {
 
 function isLocalMachinePathToken(token: string): boolean {
   if (!token) return false;
+  if (token.startsWith('~') && token.indexOf('/') > 0) return true;
+  if (token.startsWith('\\\\') && token.indexOf('\\', 2) > 2) return true;
   const lower = token.toLowerCase();
   if (lower.startsWith(FILE_SCHEME_PREFIX)) return true;
   if (isLocalPosixRootPath(lower)) return true;
@@ -298,8 +300,11 @@ function scrubLocalPathTokens(text: string): string {
     while (start < end && LEADING_WRAPPERS.has(word[start]!)) start += 1;
     while (end > start && TRAILING_WRAPPERS.has(word[end - 1]!)) end -= 1;
     const core = word.slice(start, end);
+    const eq = core.indexOf('=');
     if (isLocalMachinePathToken(core)) {
       cleaned.push(`${word.slice(0, start)}[REDACTED_PATH]${word.slice(end)}`);
+    } else if (eq > 0 && isLocalMachinePathToken(core.slice(eq + 1))) {
+      cleaned.push(`${word.slice(0, start)}${core.slice(0, eq + 1)}[REDACTED_PATH]${word.slice(end)}`);
     } else {
       cleaned.push(word);
     }
@@ -443,6 +448,10 @@ function validateBinding(binding: RsiMinerBinding): RsiMineResult['reason_code']
   return null;
 }
 
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 export function runManualScopedRsiMiner(options: {
   optIn: boolean;
   binding: RsiMinerBinding;
@@ -454,10 +463,17 @@ export function runManualScopedRsiMiner(options: {
 }): RsiMineResult {
   const clock = options.clockMs ?? (() => Date.now());
   const startedAt = clock();
+  const rawBudget = options.budget;
+  const invalidBudgetField = rawBudget !== undefined && (
+    typeof rawBudget !== 'object' || rawBudget === null || Array.isArray(rawBudget) ||
+    (rawBudget.max_provider_calls !== undefined && !isPositiveSafeInt(rawBudget.max_provider_calls)) ||
+    (rawBudget.max_classified_chars !== undefined && !isPositiveSafeInt(rawBudget.max_classified_chars)) ||
+    (rawBudget.max_latency_ms !== undefined && !isPositiveSafeInt(rawBudget.max_latency_ms))
+  );
   const budget: RsiMinerBudget = {
-    max_provider_calls: options.budget?.max_provider_calls ?? DEFAULT_BUDGET.max_provider_calls,
-    max_classified_chars: options.budget?.max_classified_chars ?? DEFAULT_BUDGET.max_classified_chars,
-    max_latency_ms: options.budget?.max_latency_ms ?? DEFAULT_BUDGET.max_latency_ms,
+    max_provider_calls: isPositiveSafeInt(rawBudget?.max_provider_calls) ? rawBudget!.max_provider_calls : DEFAULT_BUDGET.max_provider_calls,
+    max_classified_chars: isPositiveSafeInt(rawBudget?.max_classified_chars) ? rawBudget!.max_classified_chars : DEFAULT_BUDGET.max_classified_chars,
+    max_latency_ms: isPositiveSafeInt(rawBudget?.max_latency_ms) ? rawBudget!.max_latency_ms : DEFAULT_BUDGET.max_latency_ms,
   };
   let providerCalls = 0;
   let classifiedChars = 0;
@@ -494,7 +510,7 @@ export function runManualScopedRsiMiner(options: {
   if (options.optIn !== true) return abort('disabled', 'opt_in_required');
   const bindingErr = validateBinding(options.binding);
   if (bindingErr) return abort('denied', bindingErr);
-  if (budget.max_provider_calls < 2 || budget.max_classified_chars <= 0) {
+  if (invalidBudgetField || budget.max_provider_calls < 2 || budget.max_classified_chars <= 0 || budget.max_latency_ms <= 0) {
     return abort('budget_exceeded', 'budget_exceeded');
   }
 
@@ -516,8 +532,8 @@ export function runManualScopedRsiMiner(options: {
     execute: true,
   });
   const locReceipt = located.receipt;
-  if (locReceipt.goal_id && locReceipt.goal_id !== binding.goal_id) return abort('denied', 'cross_goal_denied');
-  if (locReceipt.unit_scope_id && !locReceipt.unit_scope_id.startsWith(`goal:${binding.goal_id}`)) {
+  if (!locReceipt.goal_id || locReceipt.goal_id !== binding.goal_id) return abort('denied', 'cross_goal_denied');
+  if (!locReceipt.unit_scope_id || !locReceipt.unit_scope_id.startsWith(`goal:${binding.goal_id}`)) {
     return abort('denied', 'cross_goal_denied');
   }
   if (!locReceipt.ok || locReceipt.status !== 'completed') return abort('denied', 'retrieval_denied');
@@ -550,7 +566,7 @@ export function runManualScopedRsiMiner(options: {
       limit: 20,
       execute: true,
     });
-    if (tl.receipt.goal_id && tl.receipt.goal_id !== binding.goal_id) return abort('denied', 'cross_goal_denied');
+    if (!tl.receipt.goal_id || tl.receipt.goal_id !== binding.goal_id) return abort('denied', 'cross_goal_denied');
     if (!tl.receipt.ok || tl.receipt.status !== 'completed') return abort('denied', 'retrieval_denied');
     if (!allowProviders.has(tl.receipt.provider_id) || !allowSources.has(tl.receipt.source_class)) {
       return abort('denied', 'unallowlisted_source');
