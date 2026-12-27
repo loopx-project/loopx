@@ -642,7 +642,7 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("obstruction", ["missing", "empty", "occupied"])
+@pytest.mark.parametrize("obstruction", ["missing", "empty", "occupied", "advanced"])
 def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
     steward, tmp_path, monkeypatch, provider, obstruction,
 ):
@@ -701,6 +701,17 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
         assert _legacy_branch_matches(service, request, repo, ref, head)
         assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
+    if obstruction == "advanced":
+        # Only a default-branch fast-forward may move the retained ref.
+        git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture", "-c", "commit.gpgSign=false",
+            "commit", "--allow-empty", "-m", "upstream")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "update-ref", ref, head)
+        with pytest.raises(ValueError, match="branch"):
+            restore_missing_worktree(service, enrolled)
+        assert not checkout.exists()
+        git(repo, "update-ref", "refs/remotes/origin/main", head)
+
     if obstruction != "missing":
         checkout.mkdir()
     if obstruction == "occupied":
@@ -745,6 +756,18 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
     assert original.read_text() == "local edit"
     assert not current.get("active_turn_id")
     assert before == capture.read_bytes()
+
+    if obstruction == "advanced":
+        git(repo, "worktree", "remove", str(checkout))
+        restore_missing_worktree(service, current)
+        current = store.load_session(sid)
+        assert observed_worktree(store, current) == checkout
+        git(repo, "worktree", "remove", str(checkout))
+        git(repo, "update-ref", ref, head + "^")
+        with pytest.raises(ValueError, match="branch"):
+            restore_missing_worktree(service, current)
+        assert not checkout.exists()
+        return
 
     # A replacement at the original path, even on the original branch, is not ours.
     git(repo, "worktree", "remove", str(checkout))
