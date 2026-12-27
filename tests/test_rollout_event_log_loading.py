@@ -135,10 +135,9 @@ def test_recent_rollout_read_does_not_scan_unneeded_history(
     assert observed["bytes"] < log.stat().st_size // 4
 
 
-@pytest.mark.parametrize("limit", [1, 2, 7, 100])
 @pytest.mark.parametrize("final_newline", [False, True])
 def test_recent_rollout_read_counts_valid_records_and_preserves_complete_rows(
-    tmp_path: Path, limit: int, final_newline: bool,
+    tmp_path: Path, final_newline: bool,
 ) -> None:
     log = tmp_path / "events.jsonl"
     records = [{"schema_version": rollout_event_log.ROLLOUT_EVENT_SCHEMA_VERSION,
@@ -151,8 +150,9 @@ def test_recent_rollout_read_counts_valid_records_and_preserves_complete_rows(
     contents += b"\n" if final_newline else b""
     log.write_bytes(contents)
 
-    assert load_rollout_events(log, limit=limit) == records[-limit:]
-    assert log.read_bytes() == contents
+    for limit in (*range(1, len(records) + 2), 100):
+        assert load_rollout_events(log, limit=limit) == records[-limit:], limit
+        assert log.read_bytes() == contents
 
 
 @pytest.mark.parametrize("limit", [None, 0, -1])
