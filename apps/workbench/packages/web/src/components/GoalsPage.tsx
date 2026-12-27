@@ -173,10 +173,13 @@ export function GoalsPage({
         <>
           <div className="goals-toolbar" role="status">{t('sidebar.goalPending')}</div>
           <ul className="goals-list" aria-busy="true">
-            {items.map(item => (
+            {requestedFilter === 'all' && visible.map(item => (
               <li key={item.goal.goalId} className="goals-row">
                 <button type="button" className="goals-row-trigger" onClick={() => (onOpenGoalDetail ?? onOpenGoal)(item)}>
-                  <span className="goals-row-head"><strong className="goals-row-title">{item.title}</strong></span>
+                  <span className="goals-row-head">
+                    <strong className="goals-row-title">{item.title}</strong>
+                    {duplicateSuffixes.has(item.goal.goalId) && <span className="goals-row-disambig">{item.goal.goalId}</span>}
+                  </span>
                 </button>
               </li>
             ))}
