@@ -132,7 +132,7 @@ from .control_plane.runtime.run_compaction import (
     compact_operator_gate,
     compact_operator_gate_resume_contract as compact_operator_gate_resume_contract,
     compact_run_base as _compact_run_base_read_model,
-    project_run_fields,
+    project_run_fields as _project_run_fields,
 )
 from .control_plane.runtime.status_classifications import (
     BLOCKING_CLASSIFICATIONS,
@@ -1160,7 +1160,7 @@ def compact_run(run: dict[str, object]) -> dict[str, object]:
 def _compact_runs(runs: list[dict[str, object]]) -> list[dict[str, object]]:
     from .control_plane.status import lifecycle_projection
 
-    projections = project_run_fields(runs, lifecycle_projection.LIFECYCLE_PRIORITY)
+    projections = _project_run_fields(runs, lifecycle_projection.LIFECYCLE_PRIORITY)
     return [_compact_projected_run(run, fields) for run, fields in zip(runs, projections, strict=True)]
 
 
