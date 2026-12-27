@@ -224,6 +224,11 @@ from .control_plane.todos.todo_semantics import (
 
 
 _PUBLIC_COMPAT_REEXPORTS = {
+    # Batched projections no longer call these individually. Existing callers
+    # still import the original functions from loopx.status.
+    "compact_controller_readiness": "loopx.control_plane.runtime.run_compaction",
+    "compact_human_reward": "loopx.control_plane.runtime.run_compaction",
+    "compact_operator_gate_resume_contract": "loopx.control_plane.runtime.run_compaction",
     "parse_active_state_todos": "loopx.control_plane.todos.active_state_todo_parser",
     "DREAMING_ADVISORY_CLASSIFICATIONS": "loopx.control_plane.runtime.status_classifications",
     "TODO_PROJECTION_DETAIL_POINTER_SCHEMA_VERSION": "loopx.control_plane.work_items.project_asset",
