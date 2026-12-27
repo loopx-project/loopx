@@ -1521,3 +1521,77 @@ test('retired authority aliases stay suppressed regardless of entry order or cap
   const beyondCap = evidenceFor([urlOnly, ...filler, bridge]);
   assert.equal(beyondCap.some(item => item.title === 'Old' || item.url === 'https://example.com/old-doc'), false);
 });
+
+test('authority coercion handles Core metadata fields, redaction boundaries, freshness=deprecated, and deprecated_sources', () => {
+  const h = harness();
+  const evidence = h.service.buildGoalSurfaceDataModel('goal-1', {
+    goal_id: 'goal-1',
+    authority_sources: {
+      sources: [
+        {
+          source_id: 'core-spec',
+          source_kind: 'doc_registry',
+          role: 'current_authority',
+          freshness: 'current',
+          boundary: 'private_redacted',
+          topics: ['arch', 'contracts'],
+          registered_at: '2026-12-27T10:00:00Z',
+          source_ref_kind: 'url',
+          source_ref_redacted: true,
+          source_ref: 'https://secret.example/must-not-leak',
+        },
+        {
+          id: 'redacted-str',
+          title: 'Redacted String Source',
+          source_ref_redacted: 'https://example.com/public-redacted',
+          source_ref: 'https://secret.example/raw',
+        },
+        {
+          id: 'dep-freshness',
+          title: 'Deprecated By Freshness',
+          freshness: 'deprecated',
+          url: 'https://example.com/deprecated-by-freshness',
+        },
+        {
+          title: 'Deprecated Alias Copy',
+          url: 'https://example.com/deprecated-by-freshness',
+        },
+        {
+          id: 'dep-list-item',
+          title: 'Deprecated By List',
+        },
+        {
+          id: 'dep-map-item',
+          title: 'Deprecated By Map',
+        },
+      ],
+      deprecated_sources: ['dep-list-item'],
+    },
+    doc_registry: {
+      items: [{ id: 'dep-map-copy', title: 'Deprecated Map Alias', url: 'https://example.com/dep-map' }],
+      deprecated_sources: { 'dep-map-item': { url: 'https://example.com/dep-map' } },
+    },
+  }).evidence;
+
+  const coreSpec = evidence.find(item => item.id === 'core-spec');
+  assert.ok(coreSpec);
+  assert.equal(coreSpec!.source, 'doc_registry');
+  assert.equal(coreSpec!.category, 'doc_registry');
+  assert.equal(coreSpec!.evidenceLevel, 'observed');
+  assert.equal(coreSpec!.title, 'core-spec');
+  assert.notEqual(coreSpec!.detail, coreSpec!.title);
+  assert.match(coreSpec!.detail, /current_authority/);
+  assert.match(coreSpec!.detail, /arch, contracts/);
+  assert.doesNotMatch(coreSpec!.detail, /secret\.example/);
+  assert.equal(coreSpec!.observedAt, '2026-12-27T10:00:00Z');
+  assert.equal(coreSpec!.url, undefined, 'source_ref_redacted=true must never leak raw source_ref');
+
+  const redactedStr = evidence.find(item => item.id === 'redacted-str');
+  assert.ok(redactedStr);
+  assert.equal(redactedStr!.url, 'https://example.com/public-redacted', 'string source_ref_redacted wins over source_ref');
+
+  for (const forbidden of ['dep-freshness', 'dep-list-item', 'dep-map-item', 'dep-map-copy']) {
+    assert.equal(evidence.some(item => item.id === forbidden), false, `${forbidden} must be filtered out`);
+  }
+  assert.equal(evidence.some(item => item.title === 'Deprecated Alias Copy'), false);
+});

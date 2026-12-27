@@ -1,11 +1,11 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer, type Server } from 'node:http';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -1640,60 +1640,119 @@ test('HTTP cross-stage A -> B -> A reactive re-authorization recovers on the sam
   assert.deepEqual(readReactiveDb(dataDir, 'recover-demo'), { grant: { agent: 'alpha', model: 'a' }, attempts: 1 });
 });
 
-test('production goalSurfaceDetail forwards Core authority_sources, doc_registry, and external_evidence into goal-surfaces evidence', async () => {
-  const goalId = 'goal-auth-prod';
-  const scratch = mkdtempSync(join(tmpdir(), 'loopx-stitch-auth-prod-'));
+function resolveLoopxPython(repoRoot: string): string {
+  const candidates: string[] = [];
+  if (process.env.LOOPX_TEST_PYTHON) candidates.push(process.env.LOOPX_TEST_PYTHON);
+  candidates.push(join(repoRoot, '.venv', 'bin', 'python'));
+  const commonDir = spawnSync('git', ['-C', repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' });
+  if (commonDir.status === 0 && commonDir.stdout.trim()) {
+    candidates.push(join(dirname(commonDir.stdout.trim()), '.venv', 'bin', 'python'));
+  }
+  candidates.push('python3');
+  for (const candidate of candidates) {
+    if (candidate.includes('/') && !existsSync(candidate)) continue;
+    const probe = spawnSync(candidate, ['-c', 'import loopx.entrypoint'], { cwd: repoRoot, encoding: 'utf8' });
+    if (probe.status === 0) return candidate;
+  }
+  throw new Error(`No Python interpreter can import loopx.entrypoint from ${repoRoot}`);
+}
+
+test('production goalSurfaceDetail reads real Core loopx authority-sources and filters deprecated updates', async () => {
+  const repoRoot = resolve(import.meta.dirname, '../../../../..');
+  const python = resolveLoopxPython(repoRoot);
+  const goalId = 'g1';
+  const scratchDir = mkdtempSync(join(tmpdir(), 'loopx-stitch-auth-prod-'));
+  const registry = join(scratchDir, 'reg.json');
+  const runtimeRoot = join(scratchDir, 'rt');
+  const goalDoc = join(scratchDir, 'GOAL.md');
+  writeFileSync(goalDoc, '# Test Goal\nObjective: verify real Core authority-sources projection.\nCompletion: spec-1 appears in evidence.\n');
+
+  const cliPrefix = [
+    python,
+    '-c',
+    'import sys; sys.path.insert(0, sys.argv[1]); from loopx.entrypoint import main; raise SystemExit(main(sys.argv[2:]))',
+    repoRoot,
+  ];
+  const runCli = (...args: string[]) => {
+    const out = execFileSync(
+      cliPrefix[0],
+      [...cliPrefix.slice(1), '--registry', registry, '--runtime-root', runtimeRoot, '--format', 'json', ...args],
+      { cwd: scratchDir, encoding: 'utf8', env: { ...process.env, LOOPX_USAGE_PING: '0' } },
+    );
+    return JSON.parse(out) as Record<string, unknown>;
+  };
+
   const core = createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: false }));
   });
   servers.push(core);
-  await new Promise<void>(resolve => core.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>(resolveListen => core.listen(0, '127.0.0.1', resolveListen));
 
-  const cliData = {
-    goal_filter: goalId,
-    run_history: {
-      goals: [{
-        id: goalId,
-        authority_sources: [
-          { title: 'Old', url: 'https://example.com/retired-doc' },
-          { id: 'doc-retired', title: 'Bridge', url: 'https://example.com/retired-doc' },
-          { id: 'doc-live', title: 'Live Spec', url: 'https://example.com/live-spec', primary: true },
-        ],
-        doc_registry: {
-          items: [
-            { id: 'doc-retired', title: 'Retired Spec', status: 'retired' },
-            { id: 'doc-reg', title: 'Registry Doc', url: 'https://example.com/registry-doc' },
-          ],
-        },
-        external_evidence: {
-          items: [{ id: 'ext-1', title: 'External Ref', url: 'https://example.com/ext-ref' }],
-        },
-      }],
-    },
-    attention_queue: {
-      items: [{
-        goal_id: goalId,
-        status: 'active',
-        goal_channel_projection: { display_name: 'Authority Prod Goal' },
-      }],
-    },
-  };
+  try {
+    runCli('bootstrap', '--goal-id', goalId, '--goal-doc', goalDoc);
+    runCli(
+      'register-authority-source',
+      '--goal-id', goalId,
+      '--source-id', 'spec-1',
+      '--source-ref', 'https://example.com/spec',
+      '--source-kind', 'doc_registry',
+      '--role', 'current_authority',
+      '--freshness', 'current',
+      '--topic', 'arch',
+      '--no-global-sync',
+    );
 
-  const service = new LoopxService({
-    dataDir: scratch,
-    dirs: new Workdirs([]),
-    adapters: new Map(),
-    core: new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`),
-    cli: { command: [process.execPath, '-e', `console.log(JSON.stringify(${JSON.stringify(cliData)}))`, '--'] },
-  });
+    const service = new LoopxService({
+      dataDir: scratchDir,
+      dirs: new Workdirs([]),
+      adapters: new Map(),
+      core: new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`),
+      cli: { command: cliPrefix, cwd: scratchDir, registry, runtimeRoot },
+    });
 
-  const { api } = await startApi(undefined, undefined, id => service.goalSurfaceDetail(id));
-  const res = await api(`/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=explore`);
-  const titles = (res.dataModel.evidence as Array<{ title: string }>).map(item => item.title);
-  assert.ok(titles.includes('Live Spec'), `expected Live Spec in ${JSON.stringify(titles)}`);
-  assert.ok(titles.includes('Registry Doc'), `expected Registry Doc in ${JSON.stringify(titles)}`);
-  assert.ok(titles.includes('External Ref'), `expected External Ref in ${JSON.stringify(titles)}`);
-  assert.equal(titles.includes('Old'), false, 'retired alias must not reappear in production evidence');
-  assert.equal(titles.includes('Bridge'), false, 'retired bridge must stay excluded');
+    const { api } = await startApi(undefined, undefined, id => service.goalSurfaceDetail(id));
+    const initial = await api(`/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=explore`);
+    const evidence = initial.dataModel.evidence as Array<{
+      id: string;
+      source: string;
+      category?: string;
+      evidenceLevel?: string;
+      title: string;
+      detail: string;
+      observedAt?: string;
+      url?: string;
+    }>;
+    const spec = evidence.find(item => item.id === 'spec-1');
+    assert.ok(spec, `expected spec-1 in real Core evidence: ${JSON.stringify(evidence)}`);
+    assert.equal(spec!.source, 'doc_registry');
+    assert.equal(spec!.category, 'doc_registry');
+    assert.equal(spec!.evidenceLevel, 'observed');
+    assert.equal(spec!.title, 'spec-1');
+    assert.notEqual(spec!.detail, 'spec-1', 'detail should present Core metadata instead of duplicating id');
+    assert.match(spec!.detail, /current_authority/);
+    assert.match(spec!.detail, /arch/);
+    assert.doesNotMatch(spec!.detail, /example\.com\/spec/, 'raw source_ref must stay redacted');
+    assert.ok(spec!.observedAt, 'registered_at should populate observedAt');
+    assert.equal(spec!.url, undefined, 'redacted Core source must not expose raw URL');
+
+    const updated = runCli(
+      'update-authority-source',
+      '--goal-id', goalId,
+      '--source-id', 'spec-1',
+      '--freshness', 'deprecated',
+      '--no-global-sync',
+    );
+    assert.equal((updated.entry as Record<string, unknown>)?.freshness, 'deprecated');
+    // Request `review` to bypass the 5s route detail cache and read fresh authority-sources via the same LoopxService.
+    const afterDeprecate = await api(`/api/loopx/goal-surfaces/${encodeURIComponent(goalId)}?stage=review`);
+    const afterEvidence = afterDeprecate.dataModel.evidence as Array<{ id: string }>;
+    assert.equal(
+      afterEvidence.some(item => item.id === 'spec-1'),
+      false,
+      `deprecated spec-1 must be filtered out: ${JSON.stringify(afterEvidence)}`,
+    );
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
 });

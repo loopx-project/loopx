@@ -2144,6 +2144,13 @@ test('EvidenceList renders Suggestions opportunity cards with source, category, 
   assert.equal(metricRow.findAllByType('a').length, 1);
 
   const communityRow = view.root.findByProps({ 'data-evidence-category': 'community', 'data-evidence-level': 'community' });
+  assert.notEqual(
+    t('a2ui.evidence.category.community'),
+    t('a2ui.evidence.level.community'),
+    'community category and level badges must stay distinct',
+  );
+  assert.match(says(communityRow), new RegExp(t('a2ui.evidence.category.community')));
+  assert.match(says(communityRow), new RegExp(t('a2ui.evidence.level.community')));
   assert.match(says(communityRow), new RegExp(t('a2ui.evidence.timeUnknown')));
   assert.equal(communityRow.findAllByType('a').length, 0, 'javascript: URLs must be stripped');
 

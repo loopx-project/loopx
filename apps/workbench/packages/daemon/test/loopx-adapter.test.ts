@@ -7,7 +7,7 @@ import { corePermission, fromCorePermission, goalAgentFor, goalThreadMode, Loopx
 import { goalContextBlock } from '../src/adapters/loopx/context.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import { boundedVisibleText, defaultGoalTitle, goalCreateRequest, goalLocale, workspaceRef } from '../src/adapters/loopx/core.js';
-import { cliFromEnv, cliSourceArgs, GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
+import { cliFromEnv, cliSourceArgs, GoalStateCache, GoalStatusUnavailable, oarRuntimeForAdapter, previewControllerProfile, projectGoalState, readAuthoritySources, readControllerTurn, readGoalState, roleArguments } from '../src/adapters/loopx/status.js';
 
 const payload = (over: Record<string, unknown> = {}) => ({
   goal_filter: 'g1',
@@ -418,4 +418,61 @@ test('cliFromEnv and readGoalState preserve explicit LOOPX_WORKBENCH_LOOPX_RUNTI
     ],
   });
   assert.equal(state.title, 'My goal');
+});
+
+test('projectGoalState skips empty authority arrays and merges fallback layers without short-circuiting', () => {
+  const state = projectGoalState({
+    goal_filter: 'g1',
+    run_history: {
+      goals: [{
+        id: 'g1',
+        authority_sources: [],
+        doc_registry: { items: [] },
+        external_evidence: [],
+      }],
+    },
+    attention_queue: {
+      items: [{
+        goal_id: 'g1',
+        status: 'active',
+        authority_sources: [{ id: 'row-1', title: 'Row Doc' }],
+        doc_registry: { items: [{ id: 'reg-1', title: 'Registry Doc' }] },
+        external_evidence: { items: [{ id: 'ext-1', title: 'External Doc' }] },
+        goal_channel_projection: {
+          display_name: 'My goal',
+          authority_sources: [{ id: 'ch-1', title: 'Channel Doc' }],
+        },
+      }],
+    },
+  }, 'g1');
+  assert.deepEqual(
+    (state.authoritySources as Array<{ id: string }>).map(item => item.id),
+    ['row-1', 'ch-1'],
+  );
+  assert.deepEqual((state.docRegistry as Array<{ id: string }>).map(item => item.id), ['reg-1']);
+  assert.deepEqual((state.externalEvidence as Array<{ id: string }>).map(item => item.id), ['ext-1']);
+});
+
+test('readAuthoritySources validates ok, goal_id, exit code, and forwards deprecated_sources', async () => {
+  const runFake = (script: string) => readAuthoritySources('g1', {
+    command: [process.execPath, '-e', script, '--'],
+  });
+  await assert.rejects(
+    runFake(`console.log(JSON.stringify({ ok: false, goal_id: 'g1', sources: [] }))`),
+    /invalid_authority_sources/,
+  );
+  await assert.rejects(
+    runFake(`console.log(JSON.stringify({ ok: true, goal_id: 'other', sources: [] }))`),
+    /invalid_authority_sources/,
+  );
+  await assert.rejects(
+    runFake(`console.log(JSON.stringify({ ok: true, goal_id: 'g1', sources: [] })); process.exit(1)`),
+    /invalid_authority_sources/,
+  );
+  const items = await runFake(
+    `console.log(JSON.stringify({ ok: true, goal_id: 'g1', sources: [{ id: 'spec-1' }], deprecated_sources: ['old-1'] }))`,
+  );
+  assert.deepEqual(items, [{ id: 'spec-1' }, { id: 'old-1', deprecated: true }]);
+  const empty = await runFake(`console.log(JSON.stringify({ ok: true, goal_id: 'g1', sources: [] }))`);
+  assert.equal(empty, undefined);
 });

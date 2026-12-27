@@ -19,7 +19,7 @@ import { ManagedSessions, type ManagedAddress, type ManagedInitialAttachment, ty
 import { AgentHandoff } from './agent-handoff.js';
 import { ManagedGoals } from './managed-goals.js';
 import { attachedHandoff, coreUrl, localCore } from './proxy.js';
-import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
+import { cliFromEnv, ControllerProfileContextConflict, GoalStateCache, GoalStatusUnavailable, mergeAuthorityCandidates, OAR_MANAGED_WORKBENCH_RUNTIMES, oarRuntimeForAdapter, previewControllerProfile, readAuthoritySources, readControllerLaunch, readControllerTurn, readGoalState, startControllerRole, submitControllerInput, type ControllerProfileInput, type ControllerTurnSubject, type GoalState, type LoopxCli } from './status.js';
 import { isSessionLoopxCleared, type LoopxLookup, type SessionLoopx } from '../../session-enrich.js';
 
 export interface LoopxDeps {
@@ -1866,18 +1866,27 @@ export class LoopxService implements LoopxHooks {
 
   /** Best-effort native Goal fields for the local A2UI surface; Core failure is not a UI error. */
   async goalSurfaceDetail(goalId: string): Promise<Record<string, unknown> | undefined> {
-    const [status, acceptance] = await Promise.allSettled([
+    const [status, acceptance, authority] = await Promise.allSettled([
       this.states.get(goalId),
       coreJson<Record<string, unknown>>(`/api/chat/goal-acceptance?goal_id=${encodeURIComponent(goalId)}`, { timeoutMs: 2000 }, this.core),
+      readAuthoritySources(goalId, this.cli),
     ]);
     const state = status.status === 'fulfilled' ? status.value : undefined;
     const reply = acceptance.status === 'fulfilled' ? acceptance.value : undefined;
+    const cliAuthority = authority.status === 'fulfilled' ? authority.value : undefined;
+    const authoritySources = mergeAuthorityCandidates(cliAuthority, state?.authoritySources);
     const trees = reply?.ok === true && reply.goal_id === goalId ? {
       acceptanceRead: true,
       goal_acceptance_contract: reply.goal_acceptance_contract,
       mounted_verify_tree: reply.mounted_verify_tree,
     } : undefined;
-    if (!state) return trees;
+    if (!state) {
+      if (!trees && !authoritySources) return undefined;
+      return {
+        ...(trees ?? {}),
+        ...(authoritySources !== undefined ? { authority_sources: authoritySources } : {}),
+      };
+    }
     return {
       title: state.title,
       status: state.status,
@@ -1887,7 +1896,7 @@ export class LoopxService implements LoopxHooks {
       agentTodos: state.agentTodos,
       ...(state.quota && { quota: state.quota }),
       acceptance_observation: state.acceptanceObservation,
-      ...(state.authoritySources !== undefined ? { authority_sources: state.authoritySources } : {}),
+      ...(authoritySources !== undefined ? { authority_sources: authoritySources } : {}),
       ...(state.docRegistry !== undefined ? { doc_registry: state.docRegistry } : {}),
       ...(state.externalEvidence !== undefined ? { external_evidence: state.externalEvidence } : {}),
       ...trees,

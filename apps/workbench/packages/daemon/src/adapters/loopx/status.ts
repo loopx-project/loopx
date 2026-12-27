@@ -383,6 +383,47 @@ export class GoalStatusUnavailable extends Error {
   constructor(readonly goalTitle?: string, readonly stopped = false) { super('goal_status_unavailable'); }
 }
 
+function isHttpUrlString(text: string): boolean {
+  try {
+    const parsed = new URL(text);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/** Collects authority entries across arrays and wrapper objects (`sources`, `items`, `deprecated_sources`). */
+export function collectAuthorityEntries(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (!raw || typeof raw !== 'object') return [];
+  const rec = raw as Record<string, unknown>;
+  const out: unknown[] = [];
+  if (Array.isArray(rec.sources)) out.push(...rec.sources);
+  if (Array.isArray(rec.items)) out.push(...rec.items);
+  const dep = Array.isArray(rec.deprecated_sources)
+    ? rec.deprecated_sources
+    : rec.deprecated_sources && typeof rec.deprecated_sources === 'object'
+      ? Object.entries(rec.deprecated_sources as Record<string, unknown>).map(([id, value]) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? { id: (value as Record<string, unknown>).id ?? id, ...(value as Record<string, unknown>) }
+          : id)
+      : [];
+  for (const item of dep) {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      out.push({ ...(item as Record<string, unknown>), deprecated: true });
+    } else if (typeof item === 'string') {
+      const text = item.trim().slice(0, 300);
+      if (text) out.push(isHttpUrlString(text) ? { url: text, deprecated: true } : { id: text, deprecated: true });
+    }
+  }
+  return out;
+}
+
+export function mergeAuthorityCandidates(...candidates: unknown[]): unknown[] | undefined {
+  const merged = candidates.flatMap(collectAuthorityEntries);
+  return merged.length ? merged : undefined;
+}
+
 /** Projects the `loopx status --goal-id` payload. A missing or foreign goal is an error, not a guess. */
 export function projectGoalState(payload: any, goalId: string): GoalState {
   if (payload?.goal_filter !== goalId || !Array.isArray(payload?.attention_queue?.items)) throw new Error('invalid_status_scope');
@@ -399,9 +440,9 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
   }
   const channel = row.goal_channel_projection;
   const quota = goalQuota(row.quota ?? goal?.quota);
-  const authoritySources = goal?.authority_sources ?? row.authority_sources ?? channel?.authority_sources;
-  const docRegistry = goal?.doc_registry ?? row.doc_registry ?? channel?.doc_registry;
-  const externalEvidence = goal?.external_evidence ?? row.external_evidence ?? channel?.external_evidence;
+  const authoritySources = mergeAuthorityCandidates(goal?.authority_sources, row.authority_sources, channel?.authority_sources);
+  const docRegistry = mergeAuthorityCandidates(goal?.doc_registry, row.doc_registry, channel?.doc_registry);
+  const externalEvidence = mergeAuthorityCandidates(goal?.external_evidence, row.external_evidence, channel?.external_evidence);
   return {
     goalId,
     title: channel?.display_name || goal?.display_name || goalId,
@@ -428,6 +469,28 @@ export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), time
       // status may exit nonzero for unrelated contract warnings; only a valid scoped payload counts.
       try { resolve(projectGoalState(JSON.parse(stdout), goalId)); }
       catch (parse) { reject(err && !stdout ? new Error(`loopx_unavailable: ${err.message}`) : parse); }
+    });
+  });
+}
+
+/** Read-only query against Core's authoritative `authority-sources` surface; never opens raw sources. */
+export function readAuthoritySources(goalId: string, cli: LoopxCli = cliFromEnv(), timeoutMs = 10000): Promise<unknown[] | undefined> {
+  const [exe, ...prefix] = cli.command;
+  const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'authority-sources', '--goal-id', goalId, '--limit', '100'];
+  return new Promise((resolve, reject) => {
+    execFile(exe, args, {
+      cwd: cli.cwd, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, LOOPX_USAGE_PING: '0' },
+    }, (err, stdout) => {
+      try {
+        const payload = JSON.parse(stdout);
+        if (err || payload?.ok !== true || payload?.goal_id !== goalId || !Array.isArray(payload?.sources)) {
+          throw new Error('invalid_authority_sources');
+        }
+        resolve(mergeAuthorityCandidates(payload));
+      } catch (parse) {
+        reject(err && !stdout ? new Error(`loopx_unavailable: ${err.message}`) : parse);
+      }
     });
   });
 }

@@ -29,6 +29,7 @@ import {
 } from './a2ui-goal-surface.js';
 import type { LoopxBindings } from './adapters/loopx/binding.js';
 import { deliveryChecks, goalQuota, GoalProgressReader, type GoalActivity } from './adapters/loopx/goal-progress.js';
+import { collectAuthorityEntries } from './adapters/loopx/status.js';
 import { projectSurfaceTrees } from './a2ui-verify-tree.js';
 import { HttpError } from './errors.js';
 import type { GoalSurfaceGenerator } from './goal-surface-generator.js';
@@ -2157,24 +2158,65 @@ function optionalHttpUrl(value: unknown): string | undefined {
   }
 }
 
-const INACTIVE_AUTHORITY_STATUSES = new Set(['retired', 'archived', 'deleted', 'inactive', 'disabled']);
+const INACTIVE_AUTHORITY_STATUSES = new Set(['retired', 'archived', 'deleted', 'inactive', 'disabled', 'deprecated']);
 
 function authoritySourceEntries(raw: unknown): unknown[] {
-  if (Array.isArray(raw)) return raw;
-  if (!isRecord(raw)) return [];
-  // Some payloads expose both aliases; an empty `sources` array must not hide `items`.
-  return [
-    ...(Array.isArray(raw.sources) ? raw.sources : []),
-    ...(Array.isArray(raw.items) ? raw.items : []),
-  ];
+  return collectAuthorityEntries(raw);
 }
 
 function authorityEntryIsInactive(entry: unknown): boolean {
   if (!isRecord(entry)) return false;
   const status = boundedString(entry.status ?? entry.state ?? entry.lifecycle_status, 80)?.toLowerCase();
   if (status && INACTIVE_AUTHORITY_STATUSES.has(status)) return true;
+  const freshness = boundedString(entry.freshness, 80)?.toLowerCase();
+  if (freshness && INACTIVE_AUTHORITY_STATUSES.has(freshness)) return true;
   return entry.retired === true || entry.archived === true || entry.deleted === true
-    || entry.inactive === true || entry.active === false || entry.enabled === false;
+    || entry.deprecated === true || entry.inactive === true || entry.active === false || entry.enabled === false;
+}
+
+function authorityEntryUrl(entry: Record<string, unknown>): string | undefined {
+  const redactedRef = typeof entry.source_ref_redacted === 'string' ? entry.source_ref_redacted : undefined;
+  const rawRefAllowed = entry.source_ref_redacted !== true
+    && entry.boundary !== 'private_redacted'
+    && entry.boundary !== 'local_private';
+  return optionalHttpUrl(redactedRef)
+    ?? optionalHttpUrl(entry.url ?? entry.uri ?? entry.href)
+    ?? (rawRefAllowed ? optionalHttpUrl(entry.source_ref) : undefined);
+}
+
+function authorityEntryDetail(entry: Record<string, unknown>, title: string, source: string, url?: string): string {
+  const explicit = boundedString(entry.summary ?? entry.detail ?? entry.description ?? entry.notes, 1000);
+  if (explicit) return explicit;
+  const parts: string[] = [];
+  const role = boundedString(entry.role, 120);
+  if (role) parts.push(role);
+  const sourceKind = boundedString(entry.source_kind ?? entry.kind, 80);
+  if (sourceKind && sourceKind !== source) parts.push(sourceKind);
+  const freshness = boundedString(entry.freshness, 80);
+  if (freshness) parts.push(`freshness: ${freshness}`);
+  const topics = Array.isArray(entry.topics)
+    ? entry.topics.map(item => boundedString(item, 60)).filter((item): item is string => Boolean(item))
+    : [];
+  if (topics.length) parts.push(`topics: ${topics.slice(0, 6).join(', ')}`);
+  const ownerStatus = boundedString(entry.owner_status, 80);
+  if (ownerStatus) parts.push(`owner: ${ownerStatus}`);
+  const gateStatus = boundedString(entry.gate_status, 80);
+  if (gateStatus) parts.push(`gate: ${gateStatus}`);
+  const revision = boundedString(entry.revision, 80);
+  if (revision) parts.push(`rev: ${revision}`);
+  const redactedRef = typeof entry.source_ref_redacted === 'string'
+    ? boundedString(entry.source_ref_redacted, 200)
+    : undefined;
+  if (redactedRef && redactedRef !== url) parts.push(redactedRef);
+  else if (entry.source_ref_redacted === true) {
+    const refKind = boundedString(entry.source_ref_kind, 40);
+    parts.push(refKind ? `redacted ${refKind}` : 'redacted ref');
+  }
+  const conflictRule = boundedString(entry.conflict_rule, 160);
+  if (conflictRule) parts.push(`conflict: ${conflictRule}`);
+  const boundary = boundedString(entry.boundary, 60);
+  if (boundary) parts.push(boundary);
+  return parts.length ? parts.join(' · ').slice(0, 1000) : title;
 }
 
 /** Stable identity aliases used to merge the same document across source collections. */
@@ -2189,12 +2231,12 @@ function authorityEntryKeys(entry: unknown): string[] {
   const keys: string[] = [];
   const id = boundedString(entry.id ?? entry.source_id, 120);
   if (id) keys.push(`id:${id}`);
-  const url = optionalHttpUrl(entry.url ?? entry.uri ?? entry.href);
+  const url = authorityEntryUrl(entry);
   if (url) keys.push(`url:${url}`);
   const path = boundedString(entry.path, 500);
   if (path) keys.push(`path:${path}`);
   if (!keys.length) {
-    const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id, 300);
+    const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id ?? entry.source_id, 300);
     if (title) keys.push(`title:${title.toLowerCase()}`);
   }
   return keys;
@@ -2217,13 +2259,17 @@ function coerceAuthoritySource(entry: unknown, index: number): GoalEvidence | nu
     };
   }
   if (!isRecord(entry) || authorityEntryIsInactive(entry)) return null;
-  const url = optionalHttpUrl(entry.url ?? entry.uri ?? entry.href);
-  const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id, 300)
+  const url = authorityEntryUrl(entry);
+  const title = boundedString(entry.title ?? entry.name ?? entry.label ?? entry.id ?? entry.source_id, 300)
     ?? (url ? new URL(url).hostname : undefined);
   if (!title) return null;
-  const source = boundedString(entry.source ?? entry.provider ?? entry.origin ?? entry.kind, 120) ?? 'doc-registry';
-  const detail = boundedString(entry.summary ?? entry.detail ?? entry.description ?? entry.notes, 1000) ?? title;
-  const observedAt = boundedString(entry.observedAt ?? entry.observed_at ?? entry.updated_at ?? entry.updatedAt ?? entry.verified_at, 80);
+  const source = boundedString(entry.source ?? entry.provider ?? entry.origin ?? entry.source_kind ?? entry.kind, 120) ?? 'doc-registry';
+  const detail = authorityEntryDetail(entry, title, source, url);
+  const observedAt = boundedString(
+    entry.observedAt ?? entry.observed_at ?? entry.updated_at ?? entry.updatedAt
+      ?? entry.verified_at ?? entry.registered_at ?? entry.registeredAt,
+    80,
+  );
   const evidenceLevel = coerceEvidenceLevel(entry.evidenceLevel ?? entry.evidence_level ?? entry.trust_level ?? entry.authority_tier)
     ?? (entry.primary === true || entry.verified === true ? 'verified' : 'observed');
   const category = coerceEvidenceCategory(entry.category ?? entry.source_kind ?? entry.kind) ?? 'doc_registry';

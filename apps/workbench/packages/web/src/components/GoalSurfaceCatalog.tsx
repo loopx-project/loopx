@@ -489,6 +489,8 @@ function EvidenceList({ component, resolve }: NodeProps<A2UIEvidenceList>) {
         const severity = oneOf(item.severity, ['high', 'medium', 'low'] as const) ?? 'low';
         const evidenceLevel = oneOf(item.evidenceLevel, EVIDENCE_LEVELS);
         const category = oneOf(item.category, EVIDENCE_CATEGORIES);
+        const categoryLabel = category ? t(`a2ui.evidence.category.${category}`) : null;
+        const levelLabel = evidenceLevel ? t(`a2ui.evidence.level.${evidenceLevel}`) : null;
         const url = safeSurfaceUrl(item.url);
         const observed = moment(item.observedAt);
         const sourceText = text(item.source);
@@ -500,8 +502,8 @@ function EvidenceList({ component, resolve }: NodeProps<A2UIEvidenceList>) {
           </div>
           {item.detail && <p className="gs-row-detail">{item.detail}</p>}
           <div className="gs-evidence-meta" data-testid="gs-evidence-meta">
-            {category && <span className="gs-evidence-tag" data-evidence-category={category}>{t(`a2ui.evidence.category.${category}`)}</span>}
-            {evidenceLevel && <span className="gs-evidence-tier" data-evidence-level={evidenceLevel}>{t(`a2ui.evidence.level.${evidenceLevel}`)}</span>}
+            {category && categoryLabel && <span className="gs-evidence-tag" data-evidence-category={category}>{categoryLabel}</span>}
+            {evidenceLevel && levelLabel && levelLabel !== categoryLabel && <span className="gs-evidence-tier" data-evidence-level={evidenceLevel}>{levelLabel}</span>}
             {sourceText && <span className="gs-evidence-source">{sourceText}</span>}
             {observed
               ? <span className="gs-evidence-time">{t('a2ui.metric.observedAt', observed)}</span>

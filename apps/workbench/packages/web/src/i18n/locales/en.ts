@@ -5775,7 +5775,7 @@ export const en: Messages = {
   'a2ui.evidence.level.community': 'Community',
   'a2ui.evidence.level.teardown': 'Teardown',
   'a2ui.evidence.category.metric': 'Metric',
-  'a2ui.evidence.category.community': 'Community',
+  'a2ui.evidence.category.community': 'Community feedback',
   'a2ui.evidence.category.oss_teardown': 'OSS teardown',
   'a2ui.evidence.category.doc_registry': 'Authority doc',
   'a2ui.evidence.category.acceptance': 'Acceptance',

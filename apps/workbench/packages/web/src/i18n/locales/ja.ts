@@ -5765,7 +5765,7 @@ export const ja: Messages = {
   'a2ui.evidence.level.community': 'コミュニティ',
   'a2ui.evidence.level.teardown': '分解分析',
   'a2ui.evidence.category.metric': '指標観測',
-  'a2ui.evidence.category.community': 'コミュニティ',
+  'a2ui.evidence.category.community': 'コミュニティの声',
   'a2ui.evidence.category.oss_teardown': 'OSS分解',
   'a2ui.evidence.category.doc_registry': '公式資料',
   'a2ui.evidence.category.acceptance': '受入基準',
