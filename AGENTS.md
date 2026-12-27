@@ -69,8 +69,7 @@ Agent 团队的长程效果和长程效率：在可比预算下取得更好的�
    wire allowlist/field-pruning shims, ad-hoc read-path caches/privilege bypasses,
    or hand-rolled parsers (e.g. `.git`/lexers) around an existing canonical owner;
    move loops to one owner side or reuse the single existing transport and delete
-   any superseded crossing in the same slice
-   ([optimization](docs/development/testing-and-quality.md#roadmap-aligned-optimization)).
+   any superseded crossing in the same slice.
 7. **Pre-work authority & in-flight PR dedup + slice budget:** Before writing
    code, search existing canonical owners (`loop_controller.ts`,
    `host_harness_capabilities.ts`, `turn_envelope.ts`, capability/package owners)
