@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-import re
 import subprocess
 from typing import Mapping, Protocol, Sequence
 
@@ -75,10 +74,6 @@ _AGENT_FAMILY_ROOTS: tuple[tuple[str, str], ...] = (
     ("codex", "codex"),
     ("claude", "claude-code"),
     ("kiro", KIRO_CLI_CHAT_AGENT_ID),
-)
-_MONITOR_CADENCE = re.compile(
-    r"^(?P<count>[1-9][0-9]{0,4})(?P<unit>s|m|h|d)$",
-    re.IGNORECASE,
 )
 
 
@@ -167,30 +162,6 @@ def goal_workspace_ref(root: Path) -> str:
     """The Goal-creation token for one server-configured workspace root."""
 
     return f"workspace-{hashlib.sha256(str(root).encode('utf-8')).hexdigest()[:12]}"
-
-
-def _normalize_cadence(value: object) -> str:
-    candidate = str(value or "").strip().lower().replace("-", "_")
-    aliases = {
-        "hourly": "1h",
-        "daily": "1d",
-        "every_hour": "1h",
-        "every_day": "1d",
-    }
-    if candidate in aliases:
-        return aliases[candidate]
-    verbose = re.fullmatch(
-        r"every_(?P<count>[1-9][0-9]{0,4})_(?P<unit>seconds?|minutes?|hours?|days?)",
-        candidate,
-    )
-    if verbose:
-        units = {"s": "s", "m": "m", "h": "h", "d": "d"}
-        return f"{verbose.group('count')}{units[verbose.group('unit')[0]]}"
-    compact = candidate.replace(" ", "")
-    match = _MONITOR_CADENCE.fullmatch(compact)
-    if match:
-        return f"{int(match.group('count'))}{match.group('unit').lower()}"
-    raise ValueError("cadence must look like 30m, 2h, 1d, hourly, or daily")
 
 
 def _monitor_metadata(parameters: Mapping[str, object], *, schedule: bool = True) -> dict[str, str]:

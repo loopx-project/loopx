@@ -23,7 +23,7 @@ from ...capabilities.native_chat.external_conversations import (
 )
 from ...capabilities.native_chat.file_discovery import FileChatDiscovery
 from ...chat.store import TERMINAL_TURN_STATES, ChatSessionStore, _atomic_write_json, _read_json
-from ...control_plane.effect_runtime import effect_runtime_request_scope
+from ...control_plane.effect_runtime import EffectRuntimeResponseAmbiguous, effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
 from . import private_mention_topics, private_steward_triage as triage
 from .cli_transport import CommandRunner
@@ -51,8 +51,8 @@ from .private_delivery_discovery import (
 )
 from .private_images import private_message_caption, private_message_images
 from .private_ingress import (
-    PrivateSourceUnavailable, private_source_text, project_private_reply_history as project_private_reply_history,
-    steward_source_preflight,
+    PrivateSourceUnavailable, history_post_text, private_source_text,
+    project_private_reply_history as project_private_reply_history, steward_source_preflight,
 )
 from .private_progress import (
     PROGRESS_EDIT_BUDGET as PROGRESS_EDIT_BUDGET, PrivateProgressMixin, presentation_phase, presentation_stream,
@@ -572,6 +572,16 @@ class LarkPrivateConversations(
         self, path: Path, record: Payload, selected: Payload, source_message: PayloadView,
         message_type: str, *, history_review: bool,
     ) -> tuple[str, list[Payload], dict[str, str] | None]:
+        if history_review and message_type != "text":
+            # Never download a resource or transcribe a historical input.
+            content = source_message.get("content")
+            plain = history_post_text(source_message) if message_type == "post" else None
+            if (not plain or plain.startswith("/") or _msg_type(source_message) != "post"
+                    or not isinstance(content, str) or not content.strip() or content.strip().startswith("/")
+                    or record.get("source_content", content) != content or record.get("attachments")):
+                return "", [], {"status": "history_answer_held"}
+            record.update(source_content=content, message=content.strip(), attachments=[])
+            return content.strip(), [], None
         if message_type == "text":
             if _msg_type(source_message) != "text":
                 return "", [], {"status": "source_conflict"}
@@ -621,7 +631,10 @@ class LarkPrivateConversations(
             body = value.get("body") if value else None
             if (value is None
                     or not _valid_user_sender(value, chat_id, event["sender_id"],
-                                               msg_type="text", not_deleted=True, message_id=message_id)
+                                               msg_type=event["message_type"], not_deleted=True, message_id=message_id)
+                    or (event["message_type"] == "post" and (not history_post_text(value)
+                        or body != source_message.get("body")
+                        or not _same_fields(value, event, "create_time", "root_id", "parent_id", "thread_id")))
                     or not str(value.get("create_time", "")).isdigit()
                     or not isinstance(body, Mapping) or not isinstance(body.get("content"), str)):
                 return None
@@ -700,19 +713,43 @@ class LarkPrivateConversations(
         with exclusive_file_lock(path, operation="capture_private_chat_request"):
             record_event_timing(profile, message_id, "capture_lock_acquired")
             fresh_capture = not path.exists()
-            source, auto_topic_lane = resolve_private_steward_lane(
-                controller=self.core.controller, binding=binding, base_source=base_source,
-                event=event, existing_record=None if fresh_capture else _read_json(path),
-                history_review=history_review, allow_auto_fork=False,
-            )
-            if (fresh_capture and binding.get("enabled") is True and binding.get("audience", "owner") == "owner"
-                    and source.get("private_human_message") is True and source["sender_ref"] == binding["operator_ref"]):
-                _atomic_write_json(path, new_capture(source, auto_topic_lane))
-            mention_capture = self.core.capture_native_mention(binding, source) if fresh_capture else None
-            if fresh_capture and path.exists():
-                captured_row = _read_json(path)
-                captured_row["mention_capture"] = mention_capture
-                _atomic_write_json(path, captured_row)
+            existing = None if fresh_capture else _read_json(path)
+            owner = (binding.get("enabled") is True and binding.get("audience", "owner") == "owner"
+                     and source.get("private_human_message") is True and source["sender_ref"] == binding["operator_ref"])
+            pending = existing is not None and existing.get("topic_lane_pending") is True
+            if existing is not None and pending:
+                if history_review:
+                    return {"status": "history_answer_held"}
+                if (not owner or binding.get("context_kind") != "steward" or existing.get("binding_id") != binding_id
+                        or existing.get("profile") != profile or existing.get("request_ref") != request
+                        or existing.get("event") != event or existing.get("status") != "captured"
+                        or existing.get("capture_origin") or (self.core.root / path.name).exists()):
+                    return {"status": "source_conflict"}
+
+            def retain_topic(topic: Payload) -> None:
+                # Session discovery is fallible. Keep the original live event
+                # before that read, but do not freeze a speculative lane.
+                _atomic_write_json(path, {**new_capture(topic, False), "topic_lane_pending": True})
+
+            try:
+                source, auto_topic_lane = resolve_private_steward_lane(
+                    controller=self.core.controller, binding=binding, base_source=base_source,
+                    event=event, existing_record=None if pending else existing,
+                    history_review=history_review, allow_auto_fork=False,
+                    before_lobby_probe=retain_topic if fresh_capture and owner else None,
+                )
+                if fresh_capture and owner and not path.exists():
+                    _atomic_write_json(path, new_capture(source, auto_topic_lane))
+                # Never retarget a delayed mention to a newly active Turn.
+                mention_capture = self.core.capture_native_mention(binding, source) if fresh_capture else None
+            except EffectRuntimeResponseAmbiguous:
+                # Only pre-admission reads. Leave the durable worker to retry
+                # under the original binding without disconnecting the stream.
+                if (fresh_capture or pending) and owner and path.exists():
+                    return {"status": "captured"}
+                raise
+            if (fresh_capture and owner) or pending:
+                _atomic_write_json(path, {**new_capture(source, auto_topic_lane), "mention_capture": mention_capture})
             try:
                 selected = None if control_root else self._resolve_binding(binding_id, source, include_observation=True)
             except LarkOwnerIdentityUnavailable as exc:
@@ -732,6 +769,7 @@ class LarkPrivateConversations(
                 record: Payload = _read_json(path)
                 if history_review and record.get("capture_origin") != "provider_history":
                     return {"status": "history_answer_held"}
+                history_review = record.get("capture_origin") == "provider_history"
                 saved_event = _mapping(record["event"])
                 omitted_private_thread = (
                     event["chat_type"] == "p2p" and not event.get("thread_id") and "reply_context_message" in record
@@ -804,7 +842,7 @@ class LarkPrivateConversations(
             try:
                 record_event_timing(profile, message_id, "core_admission_started")
                 if record.get("capture_origin") == "provider_history":
-                    if message_type != "text" or command is not None or attachments:
+                    if message_type not in {"text", "post"} or command is not None or attachments:
                         return {"status": "history_answer_held"}
                     return self._admit_history_answer(
                         path, record, binding, source, request, selected, source_message, text,
@@ -1404,7 +1442,9 @@ class LarkPrivateConversations(
                         row.update(**{key: native.get(key) for key in ("status", "session_id", "turn_id", "response", "response_code")})
                         _atomic_write_json(path, row)
         if row["status"] == "captured":
-            self.admit(_str_field(row, "profile"), _req_dict(row, "event"))
+            self.admit(_str_field(row, "profile"), _req_dict(row, "event"),
+                       history_review=row.get("capture_origin") == "provider_history",
+                       expected_binding_id=_str_field(row, "binding_id"))
             row = _read_json(path)
             if row["status"] == "captured" and row.get("response_code") == STEWARD_BINDING_ADOPTION_PENDING:
                 return row, 0

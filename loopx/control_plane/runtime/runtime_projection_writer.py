@@ -49,25 +49,6 @@ def _matches_projection_identity(
     )
 
 
-def _matches_complete_projection(
-    item: dict[str, Any],
-    *,
-    marker_field: str,
-    identity_fields: tuple[str, ...],
-    identity: tuple[Any, ...],
-) -> bool:
-    return (
-        _matches_projection_identity(
-            item,
-            marker_field=marker_field,
-            identity_fields=identity_fields,
-            identity=identity,
-        )
-        and item.get("json_exists") is True
-        and item.get("markdown_exists") is True
-    )
-
-
 def has_complete_runtime_projection(
     index_path: Path,
     *,

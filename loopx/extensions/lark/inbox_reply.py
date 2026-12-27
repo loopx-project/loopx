@@ -14,6 +14,7 @@ from pathlib import Path
 from time import monotonic, time
 from typing import Any, NamedTuple
 
+from ...chat.attachments import CHAT_IMAGE_MAX_COUNT
 from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
 from ..ts_runtime import invoke_ts_module_export
@@ -591,7 +592,7 @@ def _prepare_inbox_reply(
     if attachment_keys and (not markdown or len(attachment_keys) > 4
                             or any(not re.fullmatch(r"file_[A-Za-z0-9_-]{1,240}", key) for key in attachment_keys)):
         raise ValueError("result files require bounded post attachment keys")
-    if image_keys and (not markdown or len(image_keys) > 4
+    if image_keys and (not markdown or len(image_keys) > CHAT_IMAGE_MAX_COUNT
                        or any(not re.fullmatch(r"img_[A-Za-z0-9_-]{1,240}", key) for key in image_keys)):
         raise ValueError("App images require bounded post image keys")
     if not reply["text"]:

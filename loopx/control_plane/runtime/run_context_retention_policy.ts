@@ -188,6 +188,8 @@ export interface AgentSemanticSlotSelection {
 
 export interface SemanticHistorySelection {
   readonly latest_owner_correction_index: number | null;
+  /** Latest unsuperseded rows, including currently expired timers. */
+  readonly retry_candidate_indexes: readonly number[];
   readonly active_blocked_retry_indexes: readonly number[];
   readonly qualified_candidate_count: number;
   readonly agents: readonly AgentSemanticSlotSelection[];
@@ -429,6 +431,7 @@ export function selectGoalSemanticHistoryFromRuns(
 
   return {
     latest_owner_correction_index: latestOwnerCorrectionIndex,
+    retry_candidate_indexes: retryCandidates,
     active_blocked_retry_indexes: activeBlockedRetryIndexes,
     qualified_candidate_count: needed.size,
     agents,
@@ -580,6 +583,7 @@ export function evaluateRunContextRetentionPolicy(
         schema_version: RUN_CONTEXT_RETENTION_RESULT_SCHEMA,
         operation,
         latest_owner_correction_index: selection.latest_owner_correction_index,
+        retry_candidate_indexes: [...selection.retry_candidate_indexes],
         active_blocked_retry_indexes: [...selection.active_blocked_retry_indexes],
         qualified_candidate_count: selection.qualified_candidate_count,
         agents: selection.agents.map((entry) => ({

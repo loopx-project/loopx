@@ -177,6 +177,7 @@ def _workspace_source(path: Path) -> bool:
     return (
         path.as_posix() in WORKSPACE_MODULES
         or path.is_relative_to("loopx/chat")
+        or path.is_relative_to("loopx/managed_runtime")
         or (path.parent == Path("loopx") and path.name.startswith("chat_"))
     )
 

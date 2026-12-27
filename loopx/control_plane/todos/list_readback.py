@@ -90,10 +90,13 @@ def list_goal_todos(
     read_scope: Literal["active", "completed_history"] = "active",
     json_references: bool = False,
     include_acceptance: bool = True,
+    include_rollout_events: bool = True,
     execution_holds: set[str] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(include_acceptance, bool):
         raise ValueError("Todo include_acceptance must be a boolean")
+    if not isinstance(include_rollout_events, bool):
+        raise ValueError("Todo include_rollout_events must be a boolean")
     if full_text and (thin or json_references or summary):
         raise ValueError("Full Todo body reads cannot use compact presentation")
     if read_scope not in {"active", "completed_history"}:
@@ -118,7 +121,11 @@ def list_goal_todos(
         registry_path=registry_path, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
         project=project, state_file=state_file,
     )
-    rollout_events = TodoResumeRolloutEvents([], runtime_root=runtime_root, goal_id=goal_id)
+    rollout_events = (
+        TodoResumeRolloutEvents([], runtime_root=runtime_root, goal_id=goal_id)
+        if include_rollout_events
+        else None
+    )
 
     from .goal_todo_projection import project_todo_read
     from ..runtime.time import now_utc
@@ -126,7 +133,8 @@ def list_goal_todos(
     now = now_utc()
     params: dict[str, Any] = {"kind": "query",
         "source": {"runtime_root": str(runtime_root.expanduser().resolve(strict=False)), "goal_id": goal_id},
-        "rollout_events": list(rollout_events), "rollout_event_source": rollout_events.source,
+        "rollout_events": list(rollout_events) if rollout_events is not None else [],
+        **({"rollout_event_source": rollout_events.source} if rollout_events is not None else {}),
         "observed_at": now.timestamp(), "evaluated_at": now.isoformat(),
         "query": {"goal_id": goal_id, "role": role, "status": normalize_todo_status(status),
             "todo_id": normalized_todo_id, "agent_id": normalized_agent_id, "limit": limit,

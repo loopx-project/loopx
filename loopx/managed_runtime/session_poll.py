@@ -7,8 +7,13 @@ import logging
 import os
 from typing import Any
 
-from ...chat.store import scheduled_task_completion_request
-from ...control_plane.runtime.time import parse_timestamp
+from ..chat.store import scheduled_task_completion_request
+from ..control_plane.runtime.time import parse_timestamp
+from ..file_lock import (
+    LOCK_HOLDER_DEAD,
+    lock_holder_liveness,
+    lock_holder_matches_local_machine,
+)
 
 
 def prioritize_deferred(sessions: list[Mapping[str, object]], cache: Mapping[str, float]) -> None:
@@ -86,14 +91,14 @@ def reconcile_inbox(
     controller: Any, session_id: str, *, running: tuple[Mapping[str, Any], dict[str, Any]] | None = None,
 ) -> None:
     """Reconcile the original private reply routes for both idle and live Turns."""
-    from ...extensions.managed_delivery import managed_inbox_delivery
+    from ..extensions.managed_delivery import managed_inbox_delivery
 
     try:
         # list_sessions deliberately omits the private reply route.
         enrolled = controller.store.load_session(session_id) or {}
         managed_inbox_delivery().reconcile_pending_managed_inbox_deliveries(controller, session=enrolled)
         if running is not None:
-            from .steward_managed_mode import ManagedSessionTurn
+            from ..capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 
             turn, observations = running
             managed_inbox_delivery().steer_running_inbox(ManagedSessionTurn(controller), enrolled, turn, observations)
@@ -118,8 +123,8 @@ def poll_retiring_inbox(
     controller: Any, turns: tuple[tuple[str, str], ...], observations: dict[str, Any],
 ) -> None:
     """Keep the adapter and its authorized Inbox on the same side of the handoff."""
-    from ...chat.runtime import ChatTurnAcceptanceUnavailableError
-    from .turn_release import session_owner
+    from ..capabilities.native_chat.turn_release import session_owner
+    from ..chat.runtime import ChatTurnAcceptanceUnavailableError
 
     for sid, tid in turns:
         try:
@@ -137,9 +142,9 @@ def poll_retiring_inbox(
 def _draining_inbox(
     controller: Any, session_id: str, active: str, observations: dict[str, Any], *, queue_only: bool,
 ) -> None:
-    from ...chat.ingress_common import session_live_steering_supported
-    from ...extensions.managed_delivery import managed_inbox_delivery
-    from .steward_managed_mode import ManagedSessionTurn
+    from ..capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from ..chat.ingress_common import session_live_steering_supported
+    from ..extensions.managed_delivery import managed_inbox_delivery
 
     try:
         enrolled = controller.store.load_session(session_id) or {}
@@ -171,6 +176,21 @@ def _draining_inbox(
         logging.getLogger(__name__).debug("Draining Inbox deferred (%s)", type(exc).__name__)
 
 
+def _dead_local_execution_lock(controller: Any, session_id: str, turn_id: str) -> bool:
+    """Return True only when the turn's local `.execution.lock` belongs to a dead PID."""
+    lock_path_fn = getattr(controller.store, "turn_execution_lock_path", None)
+    if not callable(lock_path_fn):
+        return False
+    try:
+        lock_path = lock_path_fn(session_id, turn_id)
+        if not isinstance(lock_path, (str, os.PathLike)):
+            return False
+        state, observed = lock_holder_liveness(lock_path)
+    except (OSError, ValueError, TypeError):
+        return False
+    return state == LOCK_HOLDER_DEAD and lock_holder_matches_local_machine(observed)
+
+
 def idle_for_poll(
     controller: Any, session: Mapping[str, object], observations: dict[str, Any],
 ) -> bool:
@@ -180,11 +200,23 @@ def idle_for_poll(
     session_id, active = str(session["session_id"]), session.get("active_turn_id")
     if isinstance(active, str) and active:
         turn = controller.store.load_turn(session_id, active)
-        if turn is not None and scheduled_task_completion_request(turn) is not None:
-            controller.recover_exited_turn(session_id, active)
-        elif turn and session.get("continue_goal") is True:
-            reconcile_inbox(controller, session_id, running=(turn, observations))
-        return False
+        dead_native_orphan = (
+            turn is not None
+            and turn.get("origin") == "native_loopx"
+            and _dead_local_execution_lock(controller, session_id, active)
+        )
+        if turn is not None and (scheduled_task_completion_request(turn) is not None or dead_native_orphan):
+            recover_fn = getattr(controller, "recover_exited_turn", None)
+            if callable(recover_fn):
+                recover_fn(session_id, active)
+                refreshed = controller.store.load_session(session_id)
+                if isinstance(refreshed, Mapping) and not refreshed.get("active_turn_id"):
+                    session = refreshed
+                    active = None
+        if isinstance(active, str) and active:
+            if turn and session.get("continue_goal") is True:
+                reconcile_inbox(controller, session_id, running=(turn, observations))
+            return False
     if session.get("continue_goal") is True:
         reconcile_inbox(controller, session_id)
     return not controller.store.queued_turns(session_id)

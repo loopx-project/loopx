@@ -111,16 +111,6 @@ def build_blocked_transition_notice(
     )
 
 
-def blocked_transition_notice_owner_reason(notice: Mapping[str, Any]) -> str | None:
-    """Render one typed notice as the single sentence the owner reads."""
-    if not isinstance(notice, Mapping):
-        return None
-    return cast(
-        str | None,
-        _evaluate("owner_reason", notice=_wire_notice_reason_input(notice)).get("reason"),
-    )
-
-
 def blocked_priority_fallback_owner_reason(fallback: Mapping[str, Any]) -> str | None:
     """Render the owner-facing reason for a blocked-priority-fallback payload."""
     if not isinstance(fallback, Mapping):

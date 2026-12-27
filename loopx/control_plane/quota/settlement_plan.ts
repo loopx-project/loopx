@@ -10,6 +10,7 @@ import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {jsonObject, requireBoolean, requireJsonObject, requireNonEmptyString, requireStringArray, requireStringLiteral} from "../runtime_decode.ts";
 import {MATERIAL_DELIVERY_OUTCOMES} from "../work_items/delivery_outcome.ts";
 import {DELIVERY_BOUNDARIES} from "../turn_driver/delivery_continuity.ts";
+import {onlyPeriodic} from "../work_items/replan_semantics.ts";
 import {PROGRESS_RESULT_CLASSES} from "../work_items/replan_history.ts";
 import {HANDOFF_MODES} from "../coordination/handoff_mode_vocabulary.ts";
 import {decodeTaskLeaseProof} from "../coordination/task_lease_proof.ts";
@@ -69,13 +70,12 @@ function matchesPeriodicWriteback(payload: JsonObject, cli: JsonObject, todoId: 
   const binding = jsonObject(review?.settlement_binding);
   const obligation = jsonObject(review?.semantic_obligation);
   const source = jsonObject(payload.autonomous_replan_obligation);
-  const triggers = source?.triggers;
   const spends = steps.map(jsonObject).filter(step => step?.kind === "quota_spend");
   return binding?.kind === "todo" && binding.id === todoId && obligation?.discharge === "todo_bound_writeback"
     && typeof obligation.id === "string" && obligation.id === source?.obligation_id
     && obligation.id === jsonObject(payload.heartbeat_receipt)?.semantic_replan_obligation_id
     && obligation.id === jsonObject(payload.replan_action_packet)?.obligation_id
-    && Array.isArray(triggers) && triggers.length === 1 && jsonObject(triggers[0])?.kind === "periodic_review_due"
+    && onlyPeriodic(source)
     && spends.length === 1 && spends[0]?.owner === "agent" && spend === spends[0].command_template;
 }
 

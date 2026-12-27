@@ -184,6 +184,42 @@ def _python_paths_under(
     return sorted(root.rglob("*.py"))
 
 
+def _typescript_paths_under(
+    root: Path,
+    *,
+    tracked_paths: set[Path] | None,
+) -> list[Path]:
+    if not root.is_dir():
+        return []
+    if tracked_paths is not None:
+        symlink_dir_cache: dict[Path, bool] = {}
+        return sorted(
+            path
+            for path in tracked_paths
+            if path.name.endswith(".ts")
+            and not path.name.endswith(".generated.ts")
+            and path.is_relative_to(root)
+            and not _has_symlink_directory_under(path, root, cache=symlink_dir_cache)
+            and path.is_file()
+        )
+    return sorted(
+        path
+        for path in root.rglob("*.ts")
+        if not path.name.endswith(".generated.ts")
+    )
+
+
+def is_module_metric_ratchet_path(relative: str) -> bool:
+    return (
+        (relative.startswith("loopx/") and relative.endswith(".py"))
+        or (
+            relative.startswith("loopx/control_plane/")
+            and relative.endswith(".ts")
+            and not relative.endswith(".generated.ts")
+        )
+    )
+
+
 def _existing_submodule(
     module: str,
     imported_name: str,
@@ -330,7 +366,10 @@ def _finding_id(category: str, identity: str) -> str:
     return f"{category}:{identity}"
 
 
-def tracked_python_paths(repository_root: Path) -> set[Path]:
+def _tracked_paths_by_globs(
+    repository_root: Path,
+    globs: Sequence[str],
+) -> set[Path]:
     # `-z` frames each pathname on NUL, so a path carrying U+0085/U+2028/U+2029
     # stays one record even in a repository that sets `core.quotePath=false`,
     # where `git ls-files` emits it raw and `str.splitlines()` would tear it.
@@ -339,7 +378,7 @@ def tracked_python_paths(repository_root: Path) -> set[Path]:
     # into U+FFFD, and the rebuilt path would not name the tracked file, so
     # that module would silently leave the ratchet.
     completed = subprocess.run(
-        ["git", "ls-files", "-z", "*.py"],
+        ["git", "ls-files", "-z", *globs],
         cwd=repository_root,
         check=True,
         stdout=subprocess.PIPE,
@@ -352,6 +391,20 @@ def tracked_python_paths(repository_root: Path) -> set[Path]:
         if path.is_file():
             paths.add(path)
     return paths
+
+
+def tracked_python_paths(repository_root: Path) -> set[Path]:
+    return _tracked_paths_by_globs(repository_root, ("*.py",))
+
+
+def tracked_control_plane_typescript_paths(repository_root: Path) -> set[Path]:
+    return {
+        path
+        for path in _tracked_paths_by_globs(
+            repository_root, ("loopx/control_plane/*.ts",)
+        )
+        if not path.name.endswith(".generated.ts")
+    }
 
 
 def _dependency_finding(
@@ -828,6 +881,8 @@ def _metrics_from_source_and_tree(
 def module_metrics(path: Path) -> dict[str, int]:
     source = path.read_text(encoding="utf-8")
     lines = len(source.splitlines())
+    if path.suffix != ".py":
+        return {"lines": lines, "any_count": 0, "dict_any_count": 0}
     if "Any" not in source and source.isascii():
         return {"lines": lines, "any_count": 0, "dict_any_count": 0}
     try:
@@ -857,7 +912,13 @@ def _scan_repository_modules(
     from_import_paths = dependency_paths | {package_root / "status.py"}
     metric_paths = {
         path
-        for path in _python_paths_under(package_root, tracked_paths=tracked_paths)
+        for path in (
+            *_python_paths_under(package_root, tracked_paths=tracked_paths),
+            *_typescript_paths_under(
+                package_root / "control_plane",
+                tracked_paths=tracked_paths,
+            ),
+        )
         if not _is_benchmark_module_path(path)
     }
     all_paths = sorted(
@@ -871,7 +932,8 @@ def _scan_repository_modules(
         source = path.read_text(encoding="utf-8")
         tree: ast.Module | None = None
         syntax_error: SyntaxError | None = None
-        need_ast = (
+        is_python = path.suffix == ".py"
+        need_ast = is_python and (
             path in from_import_paths
             or path in decision_paths
             or path in facade_paths
@@ -934,7 +996,15 @@ def collect_module_metric_findings(
     baseline = module_metric_baseline(
         baseline_path or MODULE_METRIC_BASELINE_PATH
     )
-    paths = _python_paths_under(package_root, tracked_paths=tracked_paths)
+    paths = sorted(
+        {
+            *_python_paths_under(package_root, tracked_paths=tracked_paths),
+            *_typescript_paths_under(
+                package_root / "control_plane",
+                tracked_paths=tracked_paths,
+            ),
+        }
+    )
     findings: list[dict[str, Any]] = []
     for path in paths:
         if _is_benchmark_module_path(path):
@@ -1121,7 +1191,7 @@ def diff_scoped_module_ceiling_violations(
     violations: list[dict[str, Any]] = []
     for changed in changed_files:
         relative = str(changed)
-        if not relative.startswith("loopx/") or not relative.endswith(".py"):
+        if not is_module_metric_ratchet_path(relative):
             continue
         checkout_path = repository_root / relative
         if not checkout_path.is_file():
@@ -1255,7 +1325,10 @@ def build_control_plane_maintainability_report(
         str, Mapping[str, Any]
     ] = REVIEWED_MAINTAINABILITY_EXCEPTIONS,
 ) -> dict[str, Any]:
-    tracked_paths = tracked_python_paths(repository_root)
+    tracked_paths = (
+        tracked_python_paths(repository_root)
+        | tracked_control_plane_typescript_paths(repository_root)
+    )
     scan_cache = _scan_repository_modules(
         repository_root,
         tracked_paths=tracked_paths,

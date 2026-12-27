@@ -96,9 +96,11 @@ export function planUserCompletion(
   const resolved = scope ? requirements.filter(item => decisionScopeCovers(scope, item)) : [];
   const remaining = requirements.filter(item => !resolved.includes(item));
   const remainingOutcomes = scope ? outcomes.filter(item => !decisionScopeCovers(scope, item.decision_scope)) : outcomes;
+  if (resolved.length || remainingOutcomes.length !== outcomes.length) {
+    updates.decision_scope_outcomes = remainingOutcomes;
+  }
   if (resolved.length) {
     updates.required_decision_scopes = remaining;
-    updates.decision_scope_outcomes = remainingOutcomes;
     resolution = {schema_version: "todo_decision_scope_resolution_v0", state: "resolved",
       source_todo_id: source.todo_id, target_todo_id: id, decision_scope: scope,
       resolved_required_decision_scopes: resolved, remaining_required_decision_scopes: remaining,

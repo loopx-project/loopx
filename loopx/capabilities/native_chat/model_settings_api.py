@@ -26,7 +26,7 @@ def handle_managed_handoff(handler: ChatRequestHandler, session_id: str) -> None
     except KeyError:
         handler._send_error("chat session was not found", status=404)
     except (ManagedHandoffConflict, ChatTurnAcceptanceUnavailableError):
-        handler._send_error("Refresh the member and its checkout, then retry when idle.", status=409)
+        handler._send_error("Refresh the conversation and retry when the member is idle.", status=409)
     except CodexChatAgentError as exc:
         handler._send_error("The receiving executor could not confirm its configuration.",
                          status=424, error_code=exc.error_code)

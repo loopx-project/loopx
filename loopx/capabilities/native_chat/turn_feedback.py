@@ -26,6 +26,7 @@ _UNSUPPORTED_MODEL_NEXT_STEP = "请为该执行器换一个当前账户可用的
 def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     kind = result.get("result_kind")
     unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
+    quota_exhausted = result.get("error_code") == "quota_exhausted"
     refused = result.get("error_code") == "input_too_large"
     if result.get("error_code") == "agent_workspace_repair":
         return "任务需要匹配的独立工作树，本轮未启动任务执行。请检查任务仓库和工作目录。"
@@ -33,6 +34,10 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         return "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
     if result.get("status") == "stopped" and kind == "wait":
         return _WAIT_COPY
+    selection = result.get("agent_selection")
+    if (quota_exhausted and isinstance(selection, Mapping)
+            and selection.get("todo_id") is None and result.get("receipt") is None):
+        return "执行器上游额度已达限制，本轮未完成。未进入任务执行，冷却后将自动重试。"
     if result.get("status") == "stopped" and kind == "user_action_required":
         summary = "本轮已暂停，执行器请求协助。具体待办和负责人可在目标的任务列表中查看。"
     elif result.get("error_code") == "turn_todo_selection_deferred":
@@ -43,6 +48,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         summary = "本轮执行失败。无法将宿主请求绑定到目标、员工、任务和对应动作。"
     elif refused:
         summary = "请求超过执行器的输入上限，模型尚未启动。"
+    elif quota_exhausted:
+        summary = "执行器上游额度已达限制，本轮未完成。"
     elif unsupported_model:
         summary = "本轮执行失败。" + _UNSUPPORTED_MODEL_CAUSE
     elif result.get("ok") is False:
@@ -68,6 +75,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         summary += "原回合的执行日志不可用。"
     if not facts:
         summary += "无法确认任务写回情况。" if refused else "无法确认执行器调用和任务写回情况。"
+    if quota_exhausted:
+        return summary + "冷却后将自动重试。"
     return summary + (_UNSUPPORTED_MODEL_NEXT_STEP if unsupported_model else "")
 
 
@@ -106,52 +115,12 @@ def _recovery_feedback(result: Mapping[str, object]) -> dict[str, object]:
     return {"progress_recovered": True, "text": "本轮进展已恢复。"}
 
 
-def _same_session(turn: Mapping[str, object], store: ChatSessionStore) -> bool:
-    session_id = turn.get("session_id")
-    request = turn.get("loopx_request")
-    actor = request.get("actor") if isinstance(request, Mapping) else None
-    if (not isinstance(actor, Mapping) or turn.get("status") != "completed"
-            or not isinstance(session_id, str) or actor.get("session_id") != session_id):
-        return False
-    try:
-        session = store.load_session(session_id)
-        if not isinstance(session, Mapping) or any(session.get(field) != actor.get(key) for field, key in (
-            ("session_id", "session_id"), ("goal_id", "goal_id"),
-            ("managed_agent_id", "agent_id"), ("goal_instance_id", "goal_instance_id"),
-        )):
-            return False
-        return True
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return False
-
-
 def _wait_feedback(
-    turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController,
+    turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController, store: ChatSessionStore,
 ) -> dict[str, object]:
-    """Only display known diagnostics from this stopped attempt. Never echo host prose."""
-    from ...control_plane.turn_driver.host_candidate import stopped_result_reason
-    from .managed_progress import _original_journal
+    from .managed_progress import stopped_wait_reason
 
-    receipt, effects = result.get("receipt"), result.get("effects")
-    if (not isinstance(receipt, Mapping) or not isinstance(receipt.get("turn_key"), str)
-            or receipt.get("status") != "stopped"
-            or receipt.get("result_kind") != "wait" or receipt.get("turn_key") != result.get("resume_turn_key")
-            or not isinstance(effects, Mapping) or effects.get("quota_spent") is not False
-            or type(result.get("quota_slot_spend_count")) is not int or result["quota_slot_spend_count"] != 0):
-        return {}
-    try:
-        matched = _original_journal(controller, turn, result, kind="wait", status="stopped")
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
-        return {}
-    if not matched:
-        return {}
-    _, _, identity, journal = matched
-    lineage = receipt.get("lineage")
-    if (journal.get("receipt") != receipt or not isinstance(lineage, Mapping)
-            or any(lineage.get(k) != v for k, v in (
-                ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
-        return {}
-    reason = stopped_result_reason(journal, receipt)
+    reason = stopped_wait_reason(controller, store, turn, result)
     if reason is None:
         return {}
     if reason not in _WAIT_REASONS:
@@ -162,9 +131,9 @@ def _wait_feedback(
 def _recovered(
     turn: Mapping[str, object], store: ChatSessionStore, controller: ChatRuntimeController | None,
 ) -> ProgressReadback | None:
-    from .managed_progress import recovered_progress_readback
+    from .managed_progress import recovered_progress_readback, same_managed_session
 
-    if not _same_session(turn, store):
+    if not same_managed_session(turn, store):
         return None
     try:
         return recovered_progress_readback(store, turn, controller=controller)
@@ -197,10 +166,8 @@ def _feedback(
     is_interval_wait = result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait"
     if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
         return {}
-    if (store is not None and controller is not None and result.get("result_kind") == "wait"
-            and result.get("status") == "stopped"
-            and result.get("ok") is True and _same_session(turn, store)):
-        return _wait_feedback(turn, result, controller)
+    if store is not None and controller is not None and result.get("result_kind") == "wait":
+        return _wait_feedback(turn, result, controller, store)
     if store is not None and result.get("ok") is False and not is_interval_wait:
         progress = _recovered(turn, store, controller)
         if progress:

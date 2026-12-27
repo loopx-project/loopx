@@ -110,6 +110,11 @@ test("selectGoalSemanticHistoryFromRuns qualifies active blocked retries in-proc
 
   const expired = selectGoalSemanticHistoryFromRuns(runs, "2026-12-20T12:15:00Z");
   assert.deepEqual(expired.active_blocked_retry_indexes, []);
+  assert.deepEqual(expired.retry_candidate_indexes, [0]);
+  const superseded = selectGoalSemanticHistoryFromRuns(
+    [{agent_id: runs[0].agent_id, todo_id: runs[0].todo_id}, ...runs], "2026-12-20T12:05:00Z",
+  );
+  assert.deepEqual(superseded.retry_candidate_indexes, []);
   assert.equal(expired.qualified_candidate_count, 1);
 });
 

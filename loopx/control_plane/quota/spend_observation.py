@@ -8,6 +8,7 @@ which runs are in the window.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,36 +26,52 @@ _LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
 )
 
 
-def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bool:
-    """Require every run in the rule's window to carry the metric being bounded.
+def _usage_coverage(
+    records: list[dict[str, Any]],
+    window: str,
+    unit: str,
+    *,
+    now: Any = None,
+) -> tuple[bool, bool]:
+    """Require every subject run in the rule's window to carry the bounded metric.
 
+    Returns ``(complete, has_subject_runs)`` evaluated against one clock.
     Aggregates can be non-empty while another run in the same scope and window
     has no usage row, and a partial aggregate is not a measured upper bound.
     """
     from datetime import timedelta
 
-    cutoff = now_utc() - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+    current = now if now is not None else now_utc()
+    cutoff = current - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+    complete = True
+    has_subject_runs = False
     for record in records:
-        if str(record.get("classification") or "") in _LEDGER_RECEIPT_CLASSIFICATIONS:
-            # Slot spend and void receipts adjust the ledger; they are not
-            # measurement subjects and never carry usage. An unclassified run
-            # is still a subject: if it carries no usage row the metric is
-            # unmeasured and the window is partial.
-            continue
         generated_at = parse_timestamp(record.get("generated_at"))
         if generated_at is None:
-            return False
+            complete = False
+            continue
         if generated_at < cutoff:
             continue
+        is_ledger_receipt = (
+            str(record.get("classification") or "") in _LEDGER_RECEIPT_CLASSIFICATIONS
+        )
         try:
             sample = collect_usage_for_run(record)
         except UsageRowError:
-            return False
+            complete = False
+            continue
         if sample is None:
-            return False
+            if not is_ledger_receipt:
+                # Slot spend and void receipts adjust the ledger; without a
+                # usage block they are not measurement subjects. An unclassified
+                # or non-receipt run without usage makes the window partial.
+                has_subject_runs = True
+                complete = False
+            continue
+        has_subject_runs = True
         if unit == "usd" and sample.cost_usd is None:
-            return False
-    return True
+            complete = False
+    return complete, has_subject_runs
 
 
 _UNREADABLE_SNAPSHOT = object()
@@ -73,7 +90,7 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
     if not index_path.is_file():
         return None
     try:
-        return load_index_snapshot(
+        snapshot = load_index_snapshot(
             index_path,
             tolerate_undecodable=True,
             runs_dir=index_path.parent,
@@ -81,6 +98,14 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
         )
     except (OSError, ValueError):
         return _UNREADABLE_SNAPSHOT
+
+    # Legacy rows inherit the directory's Goal. An explicit mismatch is a
+    # hole in this index and cannot prove a pending settlement by run ID.
+    records = [row for row in snapshot.records if row.get("goal_id") in (None, "", goal_id)]
+    rejected = len(snapshot.records) - len(records)
+    if rejected:
+        return replace(snapshot, records=records, invalid_count=snapshot.invalid_count + rejected)
+    return snapshot
 
 
 def _observe_scope(
@@ -110,16 +135,19 @@ def _observe_scope(
         for record in snapshot.records
         if agent_id is None or record.get("agent_id") == agent_id
     ]
+    current = now_utc() if now is None else now
     partial = bool(snapshot.invalid_count)
     try:
         summary = build_usage_summary(
             {"runs": records}, parse_timestamp=parse_timestamp,
-            runtime_root=runtime_root, now=now,
+            runtime_root=runtime_root, now=current,
         )
     except (OSError, ValueError, UsageRowError):
         # A present but illegal usage row is an unmeasured row, never zero.
         return {"unit": unit, "observed": 0, "coverage": "partial"}
-    complete_usage = _usage_coverage(records, window, unit)
+    complete_usage, has_subject_runs = _usage_coverage(
+        records, window, unit, now=current,
+    )
     bucket = next(
         (row for row in summary.get("goals") or []
          if str(row.get("goal_id")) == goal_id),
@@ -139,14 +167,16 @@ def _observe_scope(
         inputs = bucket.get(f"input_tokens_{window}")
         outputs = bucket.get(f"output_tokens_{window}")
         if inputs is None and outputs is None:
-            # Runs exist but none carries a usage row: spend is unknown.
-            return {"unit": unit, "observed": 0, "coverage": "partial"}
+            # Subject runs exist without usage rows, or only ledger receipts fell in this window.
+            return {"unit": unit, "observed": 0,
+                    "coverage": "partial" if has_subject_runs else coverage}
         return {"unit": unit, "observed": int(inputs or 0) + int(outputs or 0),
                 "coverage": coverage}
     cost = bucket.get(f"cost_usd_{window}")
     if cost is None:
-        # No priced run in the window: there is no upper bound to compare.
-        return {"unit": unit, "observed": 0, "coverage": "partial"}
+        # Subject runs exist without pricing, or only ledger receipts fell in this window.
+        return {"unit": unit, "observed": 0,
+                "coverage": "partial" if has_subject_runs else coverage}
     return {"unit": unit, "observed": float(cost), "coverage": coverage}
 
 
@@ -173,6 +203,7 @@ def _observe_for_rules(
     now: Any = None,
 ) -> dict[str, dict[str, Any] | None]:
     """Derive every scope observation from one snapshot."""
+    current = now_utc() if now is None else now
     observations: dict[str, dict[str, Any] | None] = {}
     for rule in rules:
         agent_id = rule.get("agent_id")
@@ -181,7 +212,7 @@ def _observe_for_rules(
             continue
         observations[key] = _observe_scope(
             snapshot, runtime_root, goal_id, str(rule.get("unit")), str(rule.get("window")),
-            agent_id=str(agent_id) if agent_id is not None else None, now=now,
+            agent_id=str(agent_id) if agent_id is not None else None, now=current,
         )
     return observations
 

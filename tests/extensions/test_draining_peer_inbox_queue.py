@@ -300,7 +300,7 @@ def test_only_retiring_worker_steers_live_codex_inbox(
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from loopx.capabilities.native_chat.managed_session_poll import poll_retiring_inbox
+    from loopx.managed_runtime.session_poll import poll_retiring_inbox
     from loopx.chat.runtime import CodexAppServerAdapter
     from loopx.hosts import chat_generation
 

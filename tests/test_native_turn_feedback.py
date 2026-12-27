@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_chat_ordinary_project import ordinary as history_server  # noqa: F401
 
 from loopx.capabilities.native_chat.steward_turn_context import finalize_steward_execution_response
 from loopx.capabilities.native_chat.turn_feedback import (
@@ -54,6 +55,27 @@ def test_model_refusal_names_the_cause_and_the_repair():
     assert incomplete_turn_feedback({**result, "error_code": "host_gate"}) == "本轮执行失败。本次调用已调用执行器，未写回任务状态。"
     assert incomplete_turn_feedback({k: v for k, v in result.items() if k != "error_code"}) == (
         "本轮执行失败。本次调用已调用执行器，未写回任务状态。")
+
+
+def test_quota_exhausted_feedback_distinguishes_unbound_selection_and_bound_task():
+    unbound = {
+        "ok": False,
+        "error_code": "quota_exhausted",
+        "effects": {"host_invoked": True, "state_written": True},
+        "agent_selection": {"host_invoked": True, "todo_id": None},
+    }
+    feedback = incomplete_turn_feedback(unbound)
+    assert feedback == "执行器上游额度已达限制，本轮未完成。未进入任务执行，冷却后将自动重试。"
+    assert "已写回任务状态" not in feedback
+
+    bound = {
+        "ok": False,
+        "error_code": "quota_exhausted",
+        "effects": {"host_invoked": True, "state_written": False},
+        "agent_selection": {"host_invoked": True, "todo_id": "todo_1"},
+    }
+    bound_feedback = incomplete_turn_feedback(bound)
+    assert bound_feedback == "执行器上游额度已达限制，本轮未完成。本次调用已调用执行器，未写回任务状态。冷却后将自动重试。"
 
 
 def test_a_saved_model_refusal_reply_is_shown_as_recorded():
@@ -379,6 +401,24 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
         return project_native_turn_feedback([{**row, "wait_reason": "forged", **changes}], "s",
                                             lambda *_: turn, store=store, controller=object())[0]
 
+    # The runtime must use the same proof as the displayed reason, regardless
+    # of the saved message. A mid-size transcript alone cannot cause a reset.
+    from loopx.chat.oar_chat_adapter import should_rotate_bloated_agy_oar_thread
+
+    monkeypatch.setenv("LOOPX_AGY_BRAIN_ROOT", str(tmp_path))
+    monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "1000")
+    log = tmp_path / "thread-agy-001" / ".system_generated" / "logs" / "transcript.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text("x" * 400)
+    store.messages = lambda _: [row]
+    store.load_turn = lambda *_: turn
+
+    def rotates():
+        return should_rotate_bloated_agy_oar_thread(
+            SimpleNamespace(store=store), session=session, selected_agent="agy-cli", native_resume="thread-agy-001",
+        )
+
+    assert rotates() == (reason == "no_typed_host_result")
     view = project()
     assert view["wait_reason"] == ("wait" if phrase == "已暂停" else reason)
     assert phrase in view["text"] and "private" not in str(view)
@@ -389,6 +429,7 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
     assert "wait_reason" not in project(origin="native_loopx")
     assert "wait_reason" not in project(role="user")
     turn["response"]["message"] = "An actual answer"
+    assert rotates() == (reason == "no_typed_host_result")
     assert project(text="An actual answer")["text"] == "An actual answer"
     turn["response"]["message"] = message
     for obj, field, value in [(session, "managed_agent_id", "other"), (actor, "goal_instance_id", "new"),
@@ -399,6 +440,52 @@ def test_unspent_wait_uses_only_bound_public_receipt(tmp_path, monkeypatch, reas
         obj[field] = value
         path.write_text(json.dumps(journal))
         assert project() == row
+        assert not rotates()
         obj[field] = original
     path.unlink()
+    assert not rotates()
     assert project() == row
+
+
+def test_bounded_native_history_reads_original_receipts_without_reconnecting(history_server, monkeypatch):  # noqa: F811
+    import json
+    from loopx.chat import store_turns
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION
+
+    store, _, _, request, *_ = history_server
+    sid = store.create_session(goal_id="g", managed_agent_id="writer", agent_id="codex",
+        managed_workspace_path=str(store.root), adapter_kind="codex_app_server",
+        upstream_thread_id="thread", channel_id="agent.writer")["session_id"]
+    for tid in ("older", "failed", "wrong", "live", "missing", "ordinary"):
+        store.append_message(sid, turn_id=tid, role="user", text="work",
+                             origin="web" if tid == "ordinary" else "native_loopx")
+        if tid == "missing":
+            continue
+        file = store._turn_path(sid, tid)
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(json.dumps(dict(schema_version=CHAT_TURN_SCHEMA_VERSION, session_id=sid,
+            turn_id="other" if tid == "wrong" else tid, origin="native_loopx", loopx_execution=True,
+            status="running" if tid == "live" else "completed", sse_reconnect_count=9,
+            loopx_request={"private": True}, response={"native_loopx": {"ok": False,
+                "status": "failed", "host_evidence": {"raw": "private"}}})))
+    original = store_turns.chat_store_transact
+    batches = []
+
+    def observed(root, op, params, **kwargs):
+        if op == "turn.history":
+            batches.append(params["turn_ids"])
+        return original(root, op, params, **kwargs)
+
+    monkeypatch.setattr(store_turns, "chat_store_transact", observed)
+    url = f"/api/chat/sessions/{sid}?message_limit=5&message_order=tail"
+    assert "terminal_turns" not in request(url)[1]
+    assert request(url + "&turn_receipts=0")[0] == 400
+    assert batches == []
+    status, snapshot = request(url + "&turn_receipts=1")
+    assert status == 200, snapshot
+    assert batches == [["failed", "wrong", "live", "missing"]]
+    [row] = snapshot["terminal_turns"]
+    assert row["turn_id"] == "failed" and row["session_id"] == sid and row["status"] == "completed"
+    assert row["response"]["native_loopx"]["ok"] is False
+    assert "private" not in json.dumps(row)
+    assert store.load_turn(sid, "failed")["sse_reconnect_count"] == 9

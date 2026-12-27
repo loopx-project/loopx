@@ -88,27 +88,6 @@ def _load_committed_replan_settlement_journal(
     return journal
 
 
-def has_committed_replan_settlement_proof(
-    *,
-    runtime_root: Path,
-    registry_path: Path | None,
-    settlement_identity: SettlementIdentity,
-    turn_key: str,
-    goal_ref: Mapping[str, object] | None,
-) -> bool:
-    """Verify both Turn journal commit status and durable settlement receipts."""
-    return (
-        _load_committed_replan_settlement_journal(
-            runtime_root=runtime_root,
-            registry_path=registry_path,
-            settlement_identity=settlement_identity,
-            turn_key=turn_key,
-            goal_ref=goal_ref,
-        )
-        is not None
-    )
-
-
 def _source_runtime_root(
     *,
     registry_path: Path | None,
@@ -533,6 +512,7 @@ def _read_candidate_todo_with_revision(
         include_archived=include_archived,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     authority_read = listed.get("authority_read")
     provider_revision = (
@@ -951,6 +931,7 @@ def reconcile_settled_replan_successors(
         agent_id=agent_id,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     candidates_by_id: dict[str, Mapping[str, Any]] = {
         str(t["todo_id"]): t
@@ -1125,6 +1106,7 @@ def projected_settled_unpublished_selected_todo_context_result(
         todo_id=todo_id,
         read_scope="active",
         include_acceptance=False,
+        include_rollout_events=False,
     )
     raw = listed.get("todo")
     if not is_staged_deferred_candidate(raw):
