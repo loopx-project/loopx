@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {spawnSync} from "node:child_process";
+import { createHash } from "node:crypto";
 import { linkSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import test, { type TestContext } from "node:test";
 
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
+  MAX_MUTATION_LOCK_OWNER_BYTES,
   acquireFileMutationLock,
   appendJsonLine,
   appendJsonLineSync,
@@ -370,4 +372,195 @@ test("acquire rejects success when its lock inode is replaced before owner publi
     prototype.writeFile = writeFileToHandle;
     await rm(lockPath, { force: true });
   }
+});
+
+function assertUnsafeMutationLockRejected(error: unknown, reason: RegExp): void {
+  assert.ok(error instanceof EffectRuntimeRequestError);
+  assert.equal(error.code, "mutation_lock_path_unsafe");
+  assert.match(error.message, reason);
+}
+
+test("acquire fails closed on live symlink, dangling symlink, hard link, and directory lock paths", async (t) => {
+  const root = await workspace(t);
+
+  // Live symlink pointing to a stale victim file must not be followed or unlinked.
+  const targetLive = join(root, "live-link-state");
+  const lockLive = `${targetLive}.ts-effect.lock`;
+  const victim = join(root, "victim.json");
+  const victimBody = JSON.stringify({ pid: 999_999_999, token: "victim-token" });
+  await writeFile(victim, victimBody, "utf8");
+  const old = new Date(Date.now() - 60_000);
+  await utimes(victim, old, old);
+  await symlinkOrSkip(t, victim, lockLive);
+
+  assert.equal(await mutationLockOwner(targetLive), null);
+  await assert.rejects(
+    () => acquireFileMutationLock(targetLive, process.pid, 500),
+    (error: unknown) => {
+      assertUnsafeMutationLockRejected(error, /symbolic link/);
+      return true;
+    },
+  );
+  assert.equal((await lstat(lockLive)).isSymbolicLink(), true);
+  assert.equal(await readFile(victim, "utf8"), victimBody);
+  assert.equal(await releaseFileMutationLock(targetLive, "victim-token"), false);
+  assert.equal((await lstat(lockLive)).isSymbolicLink(), true);
+
+  // Dangling symlink must fail immediately instead of spinning until lock timeout.
+  const targetDangling = join(root, "dangling-link-state");
+  const lockDangling = `${targetDangling}.ts-effect.lock`;
+  await symlinkOrSkip(t, join(root, "missing-target"), lockDangling);
+  await assert.rejects(
+    () => acquireFileMutationLock(targetDangling, process.pid, 500),
+    (error: unknown) => {
+      assertUnsafeMutationLockRejected(error, /symbolic link/);
+      return true;
+    },
+  );
+  assert.equal((await lstat(lockDangling)).isSymbolicLink(), true);
+
+  // Hard-linked lock file must fail closed without touching the outside file.
+  const targetHard = join(root, "hard-link-state");
+  const lockHard = `${targetHard}.ts-effect.lock`;
+  const outside = join(root, "outside-hard.json");
+  await writeFile(outside, victimBody, "utf8");
+  await utimes(outside, old, old);
+  linkOrSkip(t, outside, lockHard);
+  assert.equal(await mutationLockOwner(targetHard), null);
+  await assert.rejects(
+    () => acquireFileMutationLock(targetHard, process.pid, 500),
+    (error: unknown) => {
+      assertUnsafeMutationLockRejected(error, /hard link/);
+      return true;
+    },
+  );
+  assert.equal(await readFile(outside, "utf8"), victimBody);
+  assert.equal((await lstat(lockHard)).nlink, 2);
+
+  // Directory at lock path must fail closed immediately and stay intact.
+  const targetDir = join(root, "dir-lock-state");
+  const lockDir = `${targetDir}.ts-effect.lock`;
+  await mkdir(lockDir);
+  await utimes(lockDir, old, old);
+  assert.equal(await mutationLockOwner(targetDir), null);
+  await assert.rejects(
+    () => acquireFileMutationLock(targetDir, process.pid, 500),
+    (error: unknown) => {
+      assertUnsafeMutationLockRejected(error, /exclusive regular file/);
+      return true;
+    },
+  );
+  assert.equal((await lstat(lockDir)).isDirectory(), true);
+});
+
+test("claimFileMutationLock fails closed on symlinked or hard-linked claim paths", async (t) => {
+  const root = await workspace(t);
+  const target = join(root, "claim-target");
+  const token = "claim-test-token";
+  const tokenDigest = createHash("sha256").update(token, "utf8").digest("hex");
+  const claimPath = `${target}.ts-effect.lock.claim.${tokenDigest}`;
+  const victim = join(root, "claim-victim.txt");
+  await writeFile(victim, "preserve-me\n", "utf8");
+
+  await symlinkOrSkip(t, victim, claimPath);
+  await assert.rejects(
+    () => claimFileMutationLock(target, token),
+    (error: unknown) => {
+      assertUnsafeMutationLockRejected(error, /symbolic link/);
+      return true;
+    },
+  );
+  assert.equal((await lstat(claimPath)).isSymbolicLink(), true);
+  assert.equal(await readFile(victim, "utf8"), "preserve-me\n");
+  await rm(claimPath);
+
+  linkOrSkip(t, victim, claimPath);
+  await assert.rejects(
+    () => claimFileMutationLock(target, token),
+    (error: unknown) => {
+      assertUnsafeMutationLockRejected(error, /hard link/);
+      return true;
+    },
+  );
+  assert.equal((await lstat(claimPath)).nlink, 2);
+  assert.equal(await readFile(victim, "utf8"), "preserve-me\n");
+});
+
+test("symlinked or hard-linked abandonment markers cannot steal a live mutation lock", async (t) => {
+  const root = await workspace(t);
+  const target = join(root, "abandon-target");
+  const lockPath = `${target}.ts-effect.lock`;
+  const held = await acquireFileMutationLock(target);
+  const digest = createHash("sha256").update(held.token, "utf8").digest("hex");
+  const abandonment = `${lockPath}.abandoned.${digest}`;
+  const victim = join(root, "abandon-victim.txt");
+  await writeFile(victim, "victim\n", "utf8");
+
+  try {
+    await symlinkOrSkip(t, victim, abandonment);
+    await assert.rejects(
+      acquireFileMutationLock(target, process.pid, 0),
+      { code: "mutation_lock_timeout" },
+    );
+    assert.deepEqual(await mutationLockOwner(target), {
+      pid: process.pid,
+      token: held.token,
+    });
+    assert.equal((await lstat(abandonment)).isSymbolicLink(), true);
+    assert.equal(await readFile(victim, "utf8"), "victim\n");
+    await rm(abandonment);
+
+    linkOrSkip(t, victim, abandonment);
+    await assert.rejects(
+      acquireFileMutationLock(target, process.pid, 0),
+      { code: "mutation_lock_timeout" },
+    );
+    assert.deepEqual(await mutationLockOwner(target), {
+      pid: process.pid,
+      token: held.token,
+    });
+    assert.equal((await lstat(abandonment)).nlink, 2);
+    await rm(abandonment);
+
+    // A genuine exclusive regular abandonment marker still allows reclaim.
+    await writeFile(abandonment, "", "utf8");
+    const reclaimed = await acquireFileMutationLock(target, process.pid, 0);
+    assert.notEqual(reclaimed.token, held.token);
+    await assert.rejects(lstat(abandonment), { code: "ENOENT" });
+    assert.equal(await releaseFileMutationLock(target, reclaimed.token), true);
+  } finally {
+    await releaseFileMutationLock(target, held.token, null, true);
+  }
+});
+
+test("oversized or non-positive-pid mutation lock owners are rejected safely", async (t) => {
+  const root = await workspace(t);
+  const target = join(root, "bounded-owner");
+  const lockPath = `${target}.ts-effect.lock`;
+
+  for (const invalidPid of [0, -1]) {
+    await writeFile(lockPath, JSON.stringify({ pid: invalidPid, token: "bad-pid" }), "utf8");
+    assert.equal(await mutationLockOwner(target), null);
+  }
+
+  const oversized = JSON.stringify({
+    pid: process.pid,
+    token: "valid-token",
+    padding: "x".repeat(MAX_MUTATION_LOCK_OWNER_BYTES + 64),
+  });
+  await writeFile(lockPath, oversized, "utf8");
+  assert.equal(await mutationLockOwner(target), null);
+  await assert.rejects(
+    acquireFileMutationLock(target, process.pid, 0),
+    { code: "mutation_lock_timeout" },
+  );
+
+  const old = new Date(Date.now() - 60_000);
+  await utimes(lockPath, old, old);
+  const acquired = await acquireFileMutationLock(target, process.pid, 0);
+  assert.deepEqual(await mutationLockOwner(target), {
+    pid: process.pid,
+    token: acquired.token,
+  });
+  assert.equal(await releaseFileMutationLock(target, acquired.token), true);
 });
