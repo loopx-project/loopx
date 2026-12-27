@@ -258,7 +258,7 @@ test('a stale review cannot submit, double click submits once and leaving ignore
   const submit = dialog().onConfirm;
   act(() => { void submit(); void submit(); });
   assert.equal(posts.length, 1);
-  assert.equal(dialog().cancelDisabled, true);
+  assert.ok(!dialog().cancelDisabled);
   act(() => ui.unmount());
   assert.equal(posts[0].aborted, true);
   await act(async () => { pending.resolve(Response.json({ ok: true, session })); });
@@ -275,11 +275,26 @@ for (const [status, key] of [[409, 'loopx.switch.changed'], [424, 'loopx.switch.
     });
     assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), t(key));
     assert.equal(dialog().confirmDisabled, true);
-    assert.equal(dialog().cancelDisabled, false);
+    assert.ok(!dialog().cancelDisabled);
     assert.equal(onRead.mock.callCount(), 0);
     act(() => ui.unmount());
   });
 }
+
+test('ending a pending wait preserves uncertainty and cannot replay a handoff', async ctx => {
+  const { ui, dialog, posts, pending, onRead } = await review(ctx);
+  act(() => { void dialog().onConfirm(); });
+  assert.ok(!dialog().cancelDisabled);
+  act(() => dialog().onCancel());
+  assert.equal(posts[0].aborted, true);
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), t('loopx.switch.unknown'));
+  assert.equal(dialog().confirmDisabled, true);
+  act(() => { void dialog().onConfirm(); });
+  assert.equal(posts.length, 1);
+  await act(async () => { pending.resolve(Response.json({ ok: true, session })); });
+  assert.equal(onRead.mock.callCount(), 0);
+  act(() => ui.unmount());
+});
 
 test('success reopens the verified session without its old subscription', async ctx => {
   const { ui, dialog, pending, onRead } = await review(ctx);
