@@ -681,8 +681,15 @@ def test_stopped_watch_recovery_preserves_unknown_effects_user_priority_and_one_
     if stopped_recovery is not None:
         assert store.load_turn(sid, stopped_recovery["turn_id"]) == stopped_recovery
     if background_recovered:
-        # The owning App conversation still mirrors the queued user input.
-        # The background observation must not add a provider message of its own.
+        # Editable input is private to the queue until the foreground host claims it.
+        assert queued_request is not None
+        assert all(row["turn_id"] != queued_request["turn_id"] for row in store.messages(foreground_sid))
+        transport._web_projection_scan_at = 0
+        transport.reconcile()
+        assert steward[2].writes == writes
+        claimed = store.claim_next_queued_turn(foreground_sid, host_claim_id="foreground")
+        assert claimed and claimed["turn_id"] == queued_request["turn_id"]
+        # Only the claimed user message is mirrored. Recovery adds no message of its own.
         transport._web_projection_scan_at = 0
         writes.append(("steward-app", "**你（App）**\n\n" + queued_request["message"]))
     transport.reconcile()
