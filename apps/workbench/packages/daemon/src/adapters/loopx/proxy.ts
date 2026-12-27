@@ -75,8 +75,15 @@ function isGoalResults(path: string | null): boolean {
   return path !== null && /^\/api\/chat\/goal-results(?:[;/]|$)/.test(path);
 }
 
-function isGoalOwnerMutationRoute(path: string | null): boolean {
-  return path !== null && /^\/api\/chat\/goals\/[^/]+\/(?:todo-supervise|suggestions)\/*(?:;[^/]*)?$/.test(path);
+function isGoalTodoSupervise(path: string | null): boolean {
+  return path !== null && /^\/api\/chat\/goals\/[^/]+\/todo-supervise\/*(?:;[^/]*)?$/.test(path);
+}
+
+export function isGoalSuggestions(path: string | null): boolean {
+  if (!path || !path.startsWith('/api/chat/goals/')) return false;
+  const parts = path.split('/').filter(Boolean);
+  if (parts.length !== 5 || parts[0] !== 'api' || parts[1] !== 'chat' || parts[2] !== 'goals' || !parts[3]) return false;
+  return parts[4]!.split(';')[0] === 'suggestions';
 }
 
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
@@ -247,10 +254,13 @@ export function proxyToCore(
     const taskReturns = path === '/api/chat/todo/returns';
     const invalidReturnRoute = path.startsWith('/api/chat/todo/returns') && (!taskReturns || !localCore(core));
     const report = isGoalResults(path);
-    const goalOwnerWrite = (req.method ?? '').toUpperCase() === 'POST' && isGoalOwnerMutationRoute(path);
-    if ((requiresLocalOwner(path) || goalOwnerWrite) && (options?.localOwner !== true || invalidReturnRoute || ((report || goalOwnerWrite) && !localCore(core)))) {
+    const method = (req.method ?? '').toUpperCase();
+    const superviseWrite = method === 'POST' && isGoalTodoSupervise(path);
+    const suggestionWrite = method !== 'GET' && method !== 'HEAD' && isGoalSuggestions(path);
+    const ownerGoalWrite = superviseWrite || suggestionWrite;
+    if ((requiresLocalOwner(path) || ownerGoalWrite) && (options?.localOwner !== true || invalidReturnRoute || ((report || ownerGoalWrite) && !localCore(core)))) {
       res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report || goalOwnerWrite ? 'owner_required' : 'handoff_owner' }));
+      res.end(JSON.stringify({ ok: false, error: 'Owner access required', code: report || ownerGoalWrite ? 'owner_required' : 'handoff_owner' }));
       resolve();
       return;
     }
@@ -268,7 +278,7 @@ export function proxyToCore(
     let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
     if ((canUseStewardUploads && attachmentRequest) ||
-        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || goalOwnerWrite))) headers['x-loopx-local-owner'] = '1';
+        (options?.localOwner === true && (path === '/api/chat/todo/handoff' || taskReturns || ownerGoalWrite))) headers['x-loopx-local-owner'] = '1';
     // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {

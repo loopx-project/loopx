@@ -27,13 +27,16 @@ export const SUGGESTION_DECISIONS = ["adopt", "defer", "dismiss", "approve", "re
 export const MAX_ACTIVE_SUGGESTIONS_PER_GOAL = 5;
 const LIMITS = {proposals: 64, suppressions: 128, artifacts: 16, svgBytes: 32768, stateBytes: 256 * 1024};
 const ID_PUNCT = new Set(["_", ".", ":", "-"]);
-const LOCAL_ROOTS = new Set(["users", "home", "private", "tmp"]);
+const LOCAL_ROOTS = new Set(["users", "home", "private", "tmp", "volumes", "etc", "opt", "root", "mnt", "srv"]);
 const FILE_SCHEME = `${"file"}${":"}${"//"}`;
-const BLOCKED_SVG_TAGS = new Set(["script", "iframe", "object", "embed", "foreignobject"]);
-const EXT_URL_ATTRS = new Set(["href", "xlink:href", "src"]);
+const SAFE_SVG_TAGS = new Set(["svg", "g", "defs", "lineargradient", "radialgradient", "stop", "clippath", "mask", "pattern", "marker", "symbol", "use", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "tspan", "title", "desc"]);
+const SAFE_SVG_ATTRS = new Set(["xmlns", "xmlns:xlink", "viewbox", "width", "height", "preserveaspectratio", "id", "class", "role", "aria-label", "aria-hidden", "transform", "opacity", "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset", "color", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "d", "points", "dx", "dy", "text-anchor", "dominant-baseline", "alignment-baseline", "font-size", "font-weight", "font-family", "font-style", "letter-spacing", "clip-path", "mask", "marker-start", "marker-mid", "marker-end", "offset", "stop-color", "stop-opacity", "gradientunits", "gradienttransform", "patternunits", "orient", "refx", "refy", "markerwidth", "markerheight", "href", "xlink:href", "style"]);
+const SVG_ENTITIES: Record<string, string> = {amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", colon: ":", tab: "\t", newline: "\n", sol: "/"};
 
 const isAlnum = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 const isAlpha = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+const isSvgIdent = (c: number): boolean => isAlnum(c) || c === 45 || c === 58 || c === 95;
+const isFragRef = (v: string): boolean => v.startsWith("#") && v.length >= 2 && v.length <= 128 && [...v.slice(1)].every(ch => isSvgIdent(ch.charCodeAt(0)) || ch === ".");
 function isSafeId(v: string): boolean {
   if (!v || v.length > 128 || !isAlnum(v.charCodeAt(0))) return false;
   for (let i = 1; i < v.length; i += 1) if (!isAlnum(v.charCodeAt(i)) && !ID_PUNCT.has(v[i]!)) return false;
@@ -41,10 +44,14 @@ function isSafeId(v: string): boolean {
 }
 function isLocalPathToken(rawTok: string): boolean {
   let s = 0, e = rawTok.length;
-  while (s < e && "\"'`(".includes(rawTok[s]!)) s += 1;
-  while (e > s && "\"'`),;:".includes(rawTok[e - 1]!)) e -= 1;
-  const tok = rawTok.slice(s, e), low = tok.toLowerCase();
-  if (low.startsWith(FILE_SCHEME) || (tok.length >= 3 && isAlpha(tok.charCodeAt(0)) && tok[1] === ":" && tok[2] === "\\")) return true;
+  while (s < e && "\"'`([".includes(rawTok[s]!)) s += 1;
+  while (e > s && "\"'`]),;:.".includes(rawTok[e - 1]!)) e -= 1;
+  let tok = rawTok.slice(s, e);
+  const eq = tok.indexOf("=");
+  if (eq > 0) tok = tok.slice(eq + 1);
+  const low = tok.toLowerCase();
+  if ((tok.startsWith("~") && tok.indexOf("/") > 0) || (tok.startsWith("\\\\") && tok.indexOf("\\", 2) > 2)) return true;
+  if (low.startsWith(FILE_SCHEME) || (tok.length >= 3 && isAlpha(tok.charCodeAt(0)) && tok[1] === ":" && (tok[2] === "\\" || tok[2] === "/"))) return true;
   if (!low.startsWith("/")) return false;
   const parts = low.slice(1).split("/");
   if (parts.length < 2 || !parts[0]) return false;
@@ -61,31 +68,101 @@ function splitWs(text: string): string[] {
   return out;
 }
 const hasPrivateLocalPath = (text: string): boolean => splitWs(text).some(isLocalPathToken);
+function decodeSvgEntities(raw: string): string | null {
+  let out = "";
+  for (let i = 0; i < raw.length;) {
+    if (raw[i] !== "&") { out += raw[i]!; i += 1; continue; }
+    let end = i + 1;
+    while (end < raw.length && end - i <= 12 && raw[end] !== ";" && raw[end] !== "&" && raw.charCodeAt(end) > 32) end += 1;
+    const tok = raw.slice(i + 1, end), next = raw[end] === ";" ? end + 1 : end;
+    if (!tok) return null;
+    if (tok.startsWith("#")) {
+      const hex = tok[1] === "x" || tok[1] === "X", digits = hex ? tok.slice(2) : tok.slice(1);
+      if (!digits || digits.length > 6) return null;
+      let cp = 0;
+      for (let j = 0; j < digits.length; j += 1) {
+        const c = digits.charCodeAt(j), d = c >= 48 && c <= 57 ? c - 48 : hex && c >= 65 && c <= 70 ? c - 55 : hex && c >= 97 && c <= 102 ? c - 87 : -1;
+        if (d < 0) return null;
+        cp = cp * (hex ? 16 : 10) + d;
+      }
+      if (cp <= 0 || cp > 0x10ffff) return null;
+      out += String.fromCodePoint(cp); i = next; continue;
+    }
+    const mapped = SVG_ENTITIES[tok.toLowerCase()];
+    if (!mapped) return null;
+    out += mapped; i = next;
+  }
+  return out;
+}
+function isSafeSvgAttr(attr: string, rawVal: string): boolean {
+  const dec = decodeSvgEntities(rawVal);
+  if (dec === null || hasPrivateLocalPath(dec)) return false;
+  const val = dec.trim();
+  if (attr === "xmlns") return val === "http://www.w3.org/2000/svg";
+  if (attr === "xmlns:xlink") return val === "http://www.w3.org/1999/xlink";
+  if (attr === "href" || attr === "xlink:href") return isFragRef(val);
+  let cmp = "";
+  for (let i = 0; i < val.length; i += 1) if (val.charCodeAt(i) > 32) cmp += val[i]!.toLowerCase();
+  if (["<", ">", "javascript:", "vbscript:", "data:", "file:", "http://", "https://", "//", "@import", "expression("].some(b => cmp.includes(b))) return false;
+  for (let at = 0;;) {
+    const idx = cmp.indexOf("url(", at);
+    if (idx < 0) break;
+    const close = cmp.indexOf(")", idx + 4);
+    if (close < 0) return false;
+    let ref = cmp.slice(idx + 4, close);
+    if ((ref.startsWith("\"") && ref.endsWith("\"")) || (ref.startsWith("'") && ref.endsWith("'"))) ref = ref.slice(1, -1);
+    if (!isFragRef(ref)) return false;
+    at = close + 1;
+  }
+  return true;
+}
 function isSafeInlineSvg(payload: string): boolean {
   if (Buffer.byteLength(payload, "utf8") > LIMITS.svgBytes) return false;
   const t = payload.trim(), low = t.toLowerCase();
-  if (!low.startsWith("<svg") || !low.endsWith("</svg>") || low.includes("javascript:") || low.includes("data:text/html")) return false;
-  for (let pos = 0; pos < t.length;) {
+  if (!low.startsWith("<svg") || !low.endsWith("</svg>")) return false;
+  let pos = 0;
+  while (pos < t.length) {
     const lt = t.indexOf("<", pos);
-    if (lt === -1) break;
-    const gt = t.indexOf(">", lt + 1);
-    if (gt === -1) return false;
-    let body = t.slice(lt + 1, gt).trim();
-    if (body.startsWith("/")) body = body.slice(1).trim();
-    if (body.endsWith("/")) body = body.slice(0, -1).trim();
-    const parts = splitWs(body);
-    if (parts[0] && BLOCKED_SVG_TAGS.has(parts[0].toLowerCase())) return false;
-    for (const attr of parts.slice(1)) {
-      const eq = attr.indexOf("=");
-      if (eq <= 0) continue;
-      const k = attr.slice(0, eq).toLowerCase();
-      let val = attr.slice(eq + 1).trim().toLowerCase();
-      if ((val.startsWith("\"") && val.endsWith("\"")) || (val.startsWith("'") && val.endsWith("'"))) val = val.slice(1, -1).trim();
-      if (k.startsWith("on") || (EXT_URL_ATTRS.has(k) && (val.startsWith("http://") || val.startsWith("https://")))) return false;
+    if (lt < 0) break;
+    const txt = decodeSvgEntities(t.slice(pos, lt)), gt = t.indexOf(">", lt + 1);
+    if (txt === null || hasPrivateLocalPath(txt) || gt < 0) return false;
+    let cur = lt + 1;
+    if (t[cur] === "!" || t[cur] === "?") return false;
+    const closing = t[cur] === "/";
+    if (closing) cur += 1;
+    if (cur >= gt || !isAlpha(t.charCodeAt(cur))) return false;
+    const ns = cur;
+    while (cur < gt && isSvgIdent(t.charCodeAt(cur))) cur += 1;
+    if (!SAFE_SVG_TAGS.has(t.slice(ns, cur).toLowerCase())) return false;
+    if (closing) {
+      while (cur < gt && t.charCodeAt(cur) <= 32) cur += 1;
+      if (cur !== gt) return false;
+      pos = gt + 1; continue;
+    }
+    while (cur < gt) {
+      const ws = cur;
+      while (cur < gt && t.charCodeAt(cur) <= 32) cur += 1;
+      if (cur >= gt) break;
+      if (t[cur] === "/") { if (cur !== gt - 1) return false; break; }
+      if (cur === ws || !isAlpha(t.charCodeAt(cur))) return false;
+      const as = cur;
+      while (cur < gt && isSvgIdent(t.charCodeAt(cur))) cur += 1;
+      const attr = t.slice(as, cur).toLowerCase();
+      if (attr.startsWith("on") || !SAFE_SVG_ATTRS.has(attr)) return false;
+      while (cur < gt && t.charCodeAt(cur) <= 32) cur += 1;
+      if (t[cur] !== "=") return false;
+      cur += 1;
+      while (cur < gt && t.charCodeAt(cur) <= 32) cur += 1;
+      const q = t[cur];
+      if (q !== "\"" && q !== "'") return false;
+      const eq = t.indexOf(q, cur + 1);
+      if (eq < 0 || eq >= gt || !isSafeSvgAttr(attr, t.slice(cur + 1, eq))) return false;
+      cur = eq + 1;
     }
     pos = gt + 1;
   }
-  return true;
+  const tail = decodeSvgEntities(t.slice(pos));
+  return tail !== null && !hasPrivateLocalPath(tail);
 }
 
 function need(ok: unknown, reason: string, code = "suggestion_validation_failed"): asserts ok {
@@ -274,60 +351,37 @@ function mergeImportedDreaming(queue: QueueState, goalId: string, rawImport: unk
     const existing = queue.proposals.find(p => p.proposal_id === pid);
     if (existing) {
       if (!histDec) continue;
-      const curStatus = String(existing.status);
-      const curRev = Number(existing.revision);
+      const curStatus = String(existing.status), curRev = Number(existing.revision);
       if (curStatus === histDec.status) {
-        if (histDec.status === "adopted") {
-          need(existing.adopted_todo_id === histDec.promotedTodoId,
-            `conflicting promoted_todo_id for ${pid}`, "suggestion_ambiguous_dreaming_import");
-        }
+        if (histDec.status === "adopted") need(existing.adopted_todo_id === histDec.promotedTodoId, `conflicting promoted_todo_id for ${pid}`, "suggestion_ambiguous_dreaming_import");
       } else if (curStatus === "open" && curRev === 1) {
-        existing.status = histDec.status;
-        existing.adopted_todo_id = histDec.promotedTodoId;
-        existing.revision = 2;
-        existing.updated_at = histDec.decidedAt;
+        existing.status = histDec.status; existing.adopted_todo_id = histDec.promotedTodoId; existing.revision = 2; existing.updated_at = histDec.decidedAt;
         if (histDec.status === "dismissed" && !queue.suppressions.some(s => s.proposal_id === pid)) {
           need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
           queue.suppressions.push({fingerprint: existing.fingerprint, proposal_id: pid, reason: histDec.reason, dismissed_at: histDec.decidedAt});
         }
         changed = true;
-      } else if (histDec.status === "deferred" && curStatus === "open" && curRev >= 3) {
-        // Canonical AuthorityStore explicitly reopened this deferred proposal at revision >= 3.
-      } else {
-        need(false, `canonical state (${curStatus}@r${curRev}) conflicts with historical dreaming decision (${histDec.status}) for ${pid}`,
-          "suggestion_ambiguous_dreaming_import");
+      } else if (!(histDec.status === "deferred" && curStatus === "open" && curRev >= 3)) {
+        need(false, `canonical state (${curStatus}@r${curRev}) conflicts with historical dreaming decision (${histDec.status}) for ${pid}`, "suggestion_ambiguous_dreaming_import");
       }
       continue;
     }
-
     const src = importedById.get(pid) ?? fallbackById.get(pid);
     need(src !== undefined, `historical dreaming decision for ${pid} has no source proposal metadata`, "suggestion_ambiguous_dreaming_import");
     const fp = String(src.normalized.fingerprint);
     const freq = typeof src.normalized.frequency_count === "number" ? src.normalized.frequency_count : undefined;
     const turns = typeof src.normalized.sample_human_turns === "number" ? src.normalized.sample_human_turns : undefined;
     if (!histDec) {
-      if (!shouldLiftSuppression(queue.suppressions, fp, freq, turns)) continue;
-      if (queue.proposals.some(p => p.status === "open" && p.fingerprint === fp)) continue;
-      if (queue.proposals.filter(p => p.status === "open").length >= MAX_ACTIVE_SUGGESTIONS_PER_GOAL) continue;
+      if (!shouldLiftSuppression(queue.suppressions, fp, freq, turns) || queue.proposals.some(p => p.status === "open" && p.fingerprint === fp) || queue.proposals.filter(p => p.status === "open").length >= MAX_ACTIVE_SUGGESTIONS_PER_GOAL) continue;
       need(queue.proposals.length < LIMITS.proposals, "proposal capacity exceeded");
-      queue.proposals.push({
-        ...src.normalized, content_digest: src.contentDigest, status: "open", adopted_todo_id: null,
-        revision: 1, created_at: src.createdAt, updated_at: src.createdAt, imported_from_dreaming: true,
-      });
+      queue.proposals.push({...src.normalized, content_digest: src.contentDigest, status: "open", adopted_todo_id: null, revision: 1, created_at: src.createdAt, updated_at: src.createdAt, imported_from_dreaming: true});
       changed = true;
     } else {
       need(queue.proposals.length < LIMITS.proposals, "proposal capacity exceeded");
-      queue.proposals.push({
-        ...src.normalized, content_digest: src.contentDigest, status: histDec.status, adopted_todo_id: histDec.promotedTodoId,
-        revision: 2, created_at: src.createdAt, updated_at: histDec.decidedAt, imported_from_dreaming: true,
-      });
+      queue.proposals.push({...src.normalized, content_digest: src.contentDigest, status: histDec.status, adopted_todo_id: histDec.promotedTodoId, revision: 2, created_at: src.createdAt, updated_at: histDec.decidedAt, imported_from_dreaming: true});
       if (histDec.status === "dismissed" && !queue.suppressions.some(s => s.proposal_id === pid)) {
         need(queue.suppressions.length < LIMITS.suppressions, "suppression capacity exceeded");
-        queue.suppressions.push({
-          fingerprint: fp, proposal_id: pid, reason: histDec.reason, dismissed_at: histDec.decidedAt,
-          ...(freq !== undefined ? {baseline_frequency_count: freq} : {}),
-          ...(turns !== undefined ? {baseline_human_turns: turns} : {}),
-        });
+        queue.suppressions.push({fingerprint: fp, proposal_id: pid, reason: histDec.reason, dismissed_at: histDec.decidedAt, ...(freq !== undefined ? {baseline_frequency_count: freq} : {}), ...(turns !== undefined ? {baseline_human_turns: turns} : {})});
       }
       changed = true;
     }

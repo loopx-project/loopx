@@ -102,8 +102,16 @@ for (const provider of ["file", "sqlite"] as const) {
     const empty = await executeGoalSuggestions(store, {operation: "inspect", goal_id: goalId});
     assert.equal((empty.reflect_metrics as JsonObject).adoption_rate, null); assert.equal((empty.reflect_metrics as JsonObject).decision_coverage, null);
 
-    const xss = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "xss", candidates: [sampleCandidate(1, {draft: {...(sampleCandidate(1).draft as JsonObject), visual_preview: {format: "inline_svg_safe", title: "XSS", payload: "<svg onload=\"alert(1)\"></svg>"}}})]});
-    assert.equal(xss.ok, false); assert.equal(xss.reason_code, "suggestion_unsafe_svg");
+    for (const [idx, badSvg] of [
+      "<svg onload=\"alert(1)\"></svg>",
+      "<svg viewBox=\"0 0 10 10\"><rect/onload=\"alert(1)\"/></svg>",
+      "<svg viewBox=\"0 0 10 10\"><animate attributeName=\"x\" onbegin=\"alert(1)\"/></svg>",
+      "<svg viewBox=\"0 0 10 10\"><a xlink:href=\"&#106;avascript:alert(1)\"><text>x</text></a></svg>",
+      "<svg viewBox=\"0 0 10 10\"><use href=\"//evil.example/x\"/></svg>",
+    ].entries()) {
+      const xss = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: `xss-${idx}`, candidates: [sampleCandidate(1, {draft: {...(sampleCandidate(1).draft as JsonObject), visual_preview: {format: "inline_svg_safe", title: "XSS", payload: badSvg}}})]});
+      assert.equal(xss.ok, false); assert.equal(xss.reason_code, "suggestion_unsafe_svg");
+    }
 
     const leak = await executeGoalSuggestions(store, {operation: "propose", goal_id: goalId, operation_id: "leak", candidates: [sampleCandidate(2, {root_cause: "Failed reading " + "/" + "Users/alice/secret/chat.jsonl"})]});
     assert.equal(leak.ok, false); assert.equal(leak.reason_code, "suggestion_redaction_violation");
