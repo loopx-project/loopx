@@ -540,7 +540,9 @@ def chat_store_transact(
     from ..control_plane.effect_runtime import (
         CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result,
     )
-    from ..control_plane.runtime.effect_client_errors import EffectRuntimeRemoteError
+    from ..control_plane.runtime.effect_client_errors import (
+        EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeResponseAmbiguous,
+    )
     from ..control_plane.runtime.tcp_pool import source_number_tokens
 
     payload: dict[str, object] = {
@@ -558,10 +560,19 @@ def chat_store_transact(
     try:
         # Keep the bridge connected through both required progress writes.
         stream_write = op in {"turn.update", "session.update", "event.append_batch", "turn.checkpoint_progress"}
-        raw: object = effect_runtime_result(
-            "chat.store.transact", payload, large_local_snapshot=True,
-            timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS if stream_write else None,
-        )
+        # The transport otherwise creates a private file for every small read.
+        # A reply over the frame limit closes the connection without a frame.
+        # Only pure reads can be repeated after such an ambiguous response.
+        inline = payload["op"] in ("session.load", "session.public", "session.snapshot", "turn.load")
+        try:
+            raw: object = effect_runtime_result(
+                "chat.store.transact", payload, large_local_snapshot=not inline,
+                timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS if stream_write else None,
+            )
+        except (EffectRuntimeResponseAmbiguous, EffectRuntimeRejected) as exc:
+            if not inline or (isinstance(exc, EffectRuntimeRejected) and exc.diagnostic_code != "request_too_large"):
+                raise
+            raw = effect_runtime_result("chat.store.transact", payload, large_local_snapshot=True)
     except EffectRuntimeRemoteError as exc:
         _raise_chat_store_error(exc, on_error_path=on_error_path)
         raise
