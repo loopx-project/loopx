@@ -413,14 +413,15 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     ...lost.review_observation, host: codex, source: codex.kind,
     context: "ctx-before", delivered: "ctx-before",
   };
-  const reconsider = (changes: JsonObject = {}, execution: JsonObject = {}) =>
-    (controllerRequest({
+  const reviewBatch = (checks: JsonObject[], wait_count = 1, host_failure_count = 0) =>
+    controllerRequest({
       operation: "scheduled_followup", decision: replanDecision,
       actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
-      obligation: replanObligation, wait_count: 1,
-      checks: [{...lost, execution: {...lost.execution, host: codex, ...execution},
-        review_observation: {...previousReview, ...changes}}],
-    }).value as JsonObject).followups;
+      obligation: replanObligation, wait_count, host_failure_count, checks,
+    }).value as JsonObject;
+  const reconsider = (changes: JsonObject = {}, execution: JsonObject = {}) =>
+    reviewBatch([{...lost, execution: {...lost.execution, host: codex, ...execution},
+      review_observation: {...previousReview, ...changes}}]).followups;
   assert.deepEqual(reconsider(), [{recheck_after_seconds: 0}]);
   for (const patch of [{context: "ctx-1", delivered: "ctx-1"}, {delivered: "wrong"}, {automatic: false},
     {request_instance: "wrong"}, {has_result: true}, {has_attempted_effect: true}, {settlement_matches: true},
@@ -429,6 +430,48 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   for (const patch of [{error_code: "interrupted"}, {quota_slot_spend_count: 1}, {agent_selection: {}},
     {effects: {...lost.execution.effects, state_written: true}}])
     assert.deepEqual(reconsider({}, patch), [{}]);
+
+  // Each automatic review has a new key. Its first host attempt can still
+  // exhaust the same obligation's budget, even across a transport page.
+  const timeout = {schema_version: "loopx_turn_host_failure_v0", kind: "executor_timeout", attempt: 1,
+    retryable: true, retry: {strategy: "same_configuration", max_attempts: 2, backoff_seconds: 5}};
+  const timedOut = (suffix: string, patch: JsonObject = {}, overrides: JsonObject = {}) => {
+    const instance = replanInstance + suffix;
+    const binding = settlementIdentityPayload({...replanReceipt.lineage, turn_instance_id: instance});
+    const receipt = {...replanReceipt, turn_key: replanReceipt.turn_key + suffix, settlement_effect_id: binding.effect_id};
+    return {
+      execution: {...lost.execution, host: codex, host_failure: timeout, receipt, resume_turn_key: receipt.turn_key,
+        ...overrides},
+      review_observation: {...previousReview, journal_host: codex.kind, host_failure: timeout, receipt,
+        request_instance: instance, identity: binding, turn_key: receipt.turn_key, ...patch},
+    };
+  };
+  const first = timedOut(".review.1"), second = timedOut(".review.2");
+  const cooldown = makeReplanCheck(hostFailure);
+  assert.deepEqual(reviewBatch([first, second]).followups, [{recheck_after_seconds: 0}, {}]);
+  assert.deepEqual(reviewBatch([cooldown, first, second]).followups,
+    [{recheck_after_seconds: 600}, {recheck_after_seconds: 120}, {}]);
+  const page = reviewBatch([first], 16);
+  assert.equal(page.host_failure_count, 1);
+  assert.deepEqual(reviewBatch([second], 17, Number(page.host_failure_count)).followups, [{}]);
+  const same = {context: "ctx-1", delivered: "ctx-1"};
+  assert.deepEqual(reviewBatch([timedOut("", same)]).followups, [{recheck_after_seconds: 60}]);
+  const transport = {...timeout, kind: "transport_lost", retry: {...timeout.retry, max_attempts: 3, backoff_seconds: 10}};
+  const disconnect = (slot: string) => timedOut(slot, {...same, host_failure: transport},
+    {host_failure: transport, error_code: "transport_disconnected"});
+  assert.deepEqual(reviewBatch([disconnect(""), disconnect(".review.1"), disconnect(".review.2")]).followups,
+    [{recheck_after_seconds: 60}, {recheck_after_seconds: 120}, {}]);
+  for (const patch of [{delivered: "another"},
+    {source: "another"}, {journal_host: "another"}, {delivered_obligation: "another"},
+    {has_attempted_effect: true}, {recovery: {...previousReview.recovery, can_continue: false}}])
+    assert.deepEqual(reviewBatch([timedOut("", patch)]).followups, [{}]);
+  for (const patch of [{error_code: "runtime_error"}, {error_code: "host_gate"}, {error_code: "transport_disconnected"},
+    {effects: {...first.execution.effects, state_written: true}},
+    {quota_slot_spend_count: 1}, {replayed: true}])
+    assert.deepEqual(reviewBatch([timedOut("", {}, patch)]).followups, [{}]);
+  for (const failure of [{...timeout, retryable: false}, {...timeout, attempt: 2},
+    {...timeout, retry: {...timeout.retry, max_attempts: 3}}])
+    assert.deepEqual(reviewBatch([timedOut("", {host_failure: failure}, {host_failure: failure})]).followups, [{}]);
 
   for (const check of [makeReplanCheck(hostFailure, "quota_exhausted"), makeReplanCheck(legacyHostFailure, "quota_exhausted")]) {
     const res = controllerRequest({
