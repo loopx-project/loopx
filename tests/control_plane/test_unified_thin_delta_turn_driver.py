@@ -877,28 +877,23 @@ def test_advance_idle_session_wakes_for_pending_delegation_when_multi_choice_exh
     monkeypatch.setattr(mgc, "_resolve_managed_advancement_operation_id", lambda *_a, **_kw: "advancement.ok")
     monkeypatch.setattr(mgc, "_next_advancement", lambda *_a, **_kw: None)
 
-    submitted: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        mgc,
-        "_submit_idle_replan",
-        lambda _svc, _act, *, observed=None, evidence=None: submitted.append(
-            {"observed": observed, "evidence": evidence}
-        )
-        or {"turn_id": "t_replan"},
-    )
+    from unittest.mock import create_autospec
+
+    submit = create_autospec(mgc._submit_idle_replan, return_value={"turn_id": "t_replan"})
+    monkeypatch.setattr(mgc, "_submit_idle_replan", submit)
 
     # Without a pending delegation, an exhausted multi-Todo choice still returns None cleanly.
     monkeypatch.setattr(ldtr, "pending_delegation_revision", lambda *_a, **_kw: None)
     assert mgc.advance_idle_session(service, dict(actor)) is None
-    assert submitted == []
+    submit.assert_not_called()
 
     # With a pending incoming delegation alongside a held wait, advance_idle_session dispatches intake replan.
     monkeypatch.setattr(ldtr, "pending_delegation_revision", lambda *_a, **_kw: "rev-123:1")
     result = mgc.advance_idle_session(service, dict(actor))
     assert result == {"turn_id": "t_replan"}
-    assert len(submitted) == 1
-    assert submitted[0]["observed"] == "2026-12-19T06:15:51Z"
-    evidence = submitted[0]["evidence"]
+    submit.assert_called_once()
+    assert submit.call_args.kwargs["observed"] == "2026-12-19T06:15:51Z"
+    evidence = submit.call_args.kwargs["review"]
     assert isinstance(evidence, dict) and evidence["frontier_revision"] == "rev-123:1"
     assert isinstance(evidence.get("held_advancement_digest"), str) and evidence["held_advancement_digest"]
 
