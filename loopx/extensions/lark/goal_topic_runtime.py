@@ -749,7 +749,10 @@ def _bound_topic_session(
     channel_id = str(route.get("manager_channel_id") or "") if manager else f"goal.{goal_id}"
     if (
         not isinstance(session, Mapping) or session.get("status") == "closed"
-        or (route.get("ingress_mode") == "live_steering" and not session_live_steering_supported(session))
+        or (
+            route.get("ingress_mode") == "live_steering"
+            and not session_live_steering_supported(session, controller=runtime_controller)
+        )
         or (not manager and session.get("goal_id") != goal_id)
         or session.get("agent_id") != agent_id or session.get("channel_id") != channel_id
     ):
