@@ -11,55 +11,20 @@ from loopx.capabilities.material_lifecycle.catalog_entry import (
     MATERIAL_LIFECYCLE_INSTALL_HINT,
     MATERIAL_LIFECYCLE_MODULES,
 )
-from tests.test_core_distribution import _environment, _run, core_python as core_python
+from tests.test_core_distribution import _check_companion_resources, _environment, _run, core_python as core_python
 
 DISTRIBUTION = "loopx-capability-material-lifecycle"
 MATERIAL_LIFECYCLE_ENABLED = os.environ.get("LOOPX_MATERIAL_LIFECYCLE_TEST_ENABLED") == "1"
 
 
 def test_missing_ts_resource_reports_not_ready(tmp_path, monkeypatch):
-    from importlib.machinery import ModuleSpec
-    from importlib.metadata import PathDistribution
-    import loopx.python_install_owner as install_owner
-    from loopx.capabilities.material_lifecycle.catalog_entry import (
+    from loopx.capabilities.material_lifecycle.catalog_entry import MATERIAL_LIFECYCLE_RESOURCES, inspect_material_lifecycle_distribution
+
+    assert "loopx/control_plane/capabilities/material_wave_ranking.ts" in MATERIAL_LIFECYCLE_RESOURCES
+    _check_companion_resources(
+        tmp_path, monkeypatch, DISTRIBUTION, MATERIAL_LIFECYCLE_MODULES, MATERIAL_LIFECYCLE_RESOURCES,
         inspect_material_lifecycle_distribution,
     )
-
-    dist_info = tmp_path / "loopx_capability_material_lifecycle-2.4.5.dist-info"
-    dist_info.mkdir()
-    (dist_info / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: loopx-capability-material-lifecycle\nVersion: 2.4.5\n"
-        "Requires-Dist: loopx-core==2.4.5\n",
-        encoding="utf-8",
-    )
-    record_lines = [
-        *[f"{module.replace('.', '/')}.py,,\n" for module in MATERIAL_LIFECYCLE_MODULES],
-        "loopx/control_plane/capabilities/material_wave_ranking.ts,,\n",
-    ]
-    (dist_info / "RECORD").write_text("".join(record_lines), encoding="utf-8")
-    core_info = tmp_path / "loopx_core-2.4.5.dist-info"
-    core_info.mkdir()
-    (core_info / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: loopx-core\nVersion: 2.4.5\n",
-        encoding="utf-8",
-    )
-    for module in MATERIAL_LIFECYCLE_MODULES:
-        target = tmp_path.joinpath(*module.split(".")).with_suffix(".py")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("", encoding="utf-8")
-    # Intentionally omit material_wave_ranking.ts to assert fail-closed readiness.
-    fake_dists = {"loopx-core": PathDistribution(core_info), DISTRIBUTION: PathDistribution(dist_info)}
-    monkeypatch.setattr(install_owner, "_lookup_distribution", lambda name: (fake_dists.get(name), False))
-    monkeypatch.setattr(install_owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
-    monkeypatch.setattr(
-        install_owner,
-        "find_spec",
-        lambda name: ModuleSpec(name, loader=None, origin=str(tmp_path.joinpath(*name.split(".")).with_suffix(".py"))),
-    )
-    state = inspect_material_lifecycle_distribution(builtin_cli_present=False)
-    assert state["installed"] is True
-    assert state["ready"] is False
-    assert "loopx/control_plane/capabilities/material_wave_ranking.ts" in state["missing_resources"]
 
 
 def test_installed_core_material_lifecycle_availability(core_python, tmp_path):

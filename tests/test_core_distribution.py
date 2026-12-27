@@ -158,6 +158,43 @@ def test_core_and_content_ops_bidirectional_staging_ownership(tmp_path, staged_c
     )
 
 
+def _check_companion_resources(tmp_path, monkeypatch, distribution, modules, resources, inspect):
+    from importlib.machinery import ModuleSpec
+    from importlib.metadata import PathDistribution
+    import loopx.python_install_owner as owner
+
+    def metadata(name, requires=""):
+        directory = tmp_path / f"{name.replace('-', '_')}-2.4.5.dist-info"
+        directory.mkdir()
+        (directory / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: 2.4.5\n{requires}", encoding="utf-8",
+        )
+        return directory
+
+    info = metadata(distribution, "Requires-Dist: loopx-core==2.4.5\n")
+    files = [*(module.replace(".", "/") + ".py" for module in modules), *resources]
+    (info / "RECORD").write_text("".join(f"{path},,\n" for path in files), encoding="utf-8")
+    for path in files:
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+    installed = {"loopx-core": PathDistribution(metadata("loopx-core")), distribution: PathDistribution(info)}
+    monkeypatch.setattr(owner, "_lookup_distribution", lambda name: (installed.get(name), False))
+    monkeypatch.setattr(owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
+    monkeypatch.setattr(owner, "find_spec", lambda name: ModuleSpec(
+        name, loader=None, origin=str(tmp_path.joinpath(*name.split(".")).with_suffix(".py")),
+    ))
+    assert inspect(builtin_cli_present=False)["ready"] is True
+    for resource in resources:
+        target = tmp_path / resource
+        target.unlink()
+        state = inspect(builtin_cli_present=False)
+        assert state["installed"] is True and state["ready"] is False, resource
+        assert list(state["missing_resources"]) == [resource]
+        target.touch()
+        assert inspect(builtin_cli_present=False)["ready"] is True, resource
+
+
 def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(staged_core):
     staged = staged_core
     for name in (

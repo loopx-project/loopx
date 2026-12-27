@@ -13,7 +13,7 @@ from loopx.capabilities.content_ops.catalog_entry import (
     CONTENT_OPS_MODULES,
     CONTENT_OPS_RESOURCES,
 )
-from tests.test_core_distribution import _environment, _run, core_python as core_python
+from tests.test_core_distribution import _check_companion_resources, _environment, _run, core_python as core_python
 
 DISTRIBUTION = "loopx-capability-content-ops"
 CONTENT_OPS_ENABLED = os.environ.get("LOOPX_CONTENT_OPS_TEST_ENABLED") == "1"
@@ -136,51 +136,13 @@ def test_inventory_rejects_importable_material_without_distribution(tmp_path, mo
 
 
 def test_missing_ts_resource_reports_not_ready(tmp_path, monkeypatch):
-    from importlib.machinery import ModuleSpec
-    from importlib.metadata import PathDistribution
-    import loopx.python_install_owner as install_owner
     from loopx.capabilities.content_ops.catalog_entry import inspect_content_ops_distribution
 
-    dist_info = tmp_path / "loopx_capability_content_ops-2.4.5.dist-info"
-    dist_info.mkdir()
-    (dist_info / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: loopx-capability-content-ops\nVersion: 2.4.5\n"
-        "Requires-Dist: loopx-core==2.4.5\n",
-        encoding="utf-8",
+    assert "loopx/control_plane/capabilities/content_reference.ts" in CONTENT_OPS_RESOURCES
+    _check_companion_resources(
+        tmp_path, monkeypatch, DISTRIBUTION, CONTENT_OPS_MODULES, CONTENT_OPS_RESOURCES,
+        inspect_content_ops_distribution,
     )
-    record_lines = [
-        *[f"{module.replace('.', '/')}.py,,\n" for module in CONTENT_OPS_MODULES],
-        *[f"{resource},,\n" for resource in CONTENT_OPS_RESOURCES],
-    ]
-    (dist_info / "RECORD").write_text("".join(record_lines), encoding="utf-8")
-    core_info = tmp_path / "loopx_core-2.4.5.dist-info"
-    core_info.mkdir()
-    (core_info / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: loopx-core\nVersion: 2.4.5\n",
-        encoding="utf-8",
-    )
-    for module in CONTENT_OPS_MODULES:
-        target = tmp_path.joinpath(*module.split(".")).with_suffix(".py")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("", encoding="utf-8")
-    for resource in CONTENT_OPS_RESOURCES:
-        # Intentionally omit content_reference.ts to assert fail-closed readiness.
-        if resource == "loopx/control_plane/capabilities/content_reference.ts":
-            continue
-        target = tmp_path / resource
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("", encoding="utf-8")
-    fake_dists = {"loopx-core": PathDistribution(core_info), DISTRIBUTION: PathDistribution(dist_info)}
-    monkeypatch.setattr(install_owner, "_lookup_distribution", lambda name: (fake_dists.get(name), False))
-    monkeypatch.setattr(install_owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
-    monkeypatch.setattr(
-        install_owner,
-        "find_spec",
-        lambda name: ModuleSpec(name, loader=None, origin=str(tmp_path.joinpath(*name.split(".")).with_suffix(".py"))),
-    )
-    state = inspect_content_ops_distribution(builtin_cli_present=False)
-    assert state["ready"] is False
-    assert "loopx/control_plane/capabilities/content_reference.ts" in state["missing_resources"]
 
 
 def test_optional_issue_fix_content_ops_cli_returns_none_when_module_missing(monkeypatch):
