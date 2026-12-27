@@ -17,8 +17,6 @@ def queue_input_body(action="edit", revision=0, operation="input-1", message="Co
 @pytest.mark.parametrize("delivery", [None, "queue"])
 @pytest.mark.parametrize("warm", [False, True])
 def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, delivery, warm):  # noqa: F811
-    import errno
-    from loopx.chat import ingress_discovery
     from loopx.chat.store import ChatSessionStore
 
     store, runtime, contexts, request, capture, *_ = ordinary
@@ -37,29 +35,36 @@ def test_http_replay_read_failure_preserves_one_dispatch(ordinary, monkeypatch, 
         if queue_worker is not None:
             queue_worker.join(timeout=10)
             assert not queue_worker.is_alive()
+        path, messages = store._turn_path(sid, first["turn_id"]), store.messages(sid)
         if warm:
             store.queued_turns(sid, strict=True)
         else:
-            store.__dict__.pop("_terminal_turn_discovery", None)
-        store._forget_client_turn_hint(sid, body["client_turn_id"])
-        path, messages = store._turn_path(sid, first["turn_id"]), store.messages(sid)
-        original_read, count = ingress_discovery.read_strict_turn_state, 0
-        # Hit the replay readback for a warm managed request; otherwise
-        # hit the first strict verification of the existing Turn.
-        fail_at = 2 if warm and delivery is None else 1
+            store._forget_client_turn_hint(sid, body["client_turn_id"])
+        # Only interrupt the store's replay read, after HTTP preflight. A
+        # directory in place of the file forces an I/O error even as root.
+        method = "create_queued_turn" if delivery else "accept_managed_turn"
+        accept = getattr(store, method)
+        backup = path.with_suffix(".saved")
 
-        def fail_once(candidate, *, session_id):
-            nonlocal count
-            if candidate == path:
-                count += 1
-                if count == fail_at:
-                    raise OSError(errno.EIO, "synthetic transient read failure")
-            return original_read(candidate, session_id=session_id)
+        attempts = 0
+
+        def unavailable(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts > 1:
+                return accept(*args, **kwargs)
+            path.rename(backup)
+            try:
+                path.mkdir()
+                return accept(*args, **kwargs)
+            finally:
+                path.rmdir()
+                backup.rename(path)
 
         with monkeypatch.context() as patch:
-            patch.setattr(ingress_discovery, "read_strict_turn_state", fail_once)
+            patch.setattr(store, method, unavailable)
             code, response = request(endpoint, body)
-            assert count == fail_at
+            assert attempts == 1
             assert code == 503, response
             assert response["error_code"] == "chat_turn_acceptance_unavailable"
             assert response["turn_replay_safe"] is True
@@ -113,23 +118,24 @@ def test_edit_cancel_and_admission_retries_keep_exact_input_history_and_active_t
     assert capture.read_bytes() == before  # edit/cancel never issue native I/O
 
 
-def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopening(ordinary, monkeypatch):  # noqa: F811
-    import loopx.chat.store as store_io
+def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopening(ordinary):  # noqa: F811
     from loopx.chat.store import ChatSessionStore
     store, runtime, contexts, request, capture, *_ = ordinary
     sid, active, queued, _ = held_queue(ordinary)
     path = f"/api/chat/sessions/{sid}/queue/{queued}/input"
     body = queue_input_body()
-    write = store_io._atomic_write_json
-
-    def fail_commit(path, value, **kwargs):
-        if value.get("_queue_operations") and not value.get("_queue_mutation"):
-            raise OSError("lost commit")
-        return write(path, value, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store_io, "_atomic_write_json", fail_commit)
+    # Link the event log so append fails after reservation, before publication.
+    events = store._event_path(sid, queued)
+    link = events.with_suffix(".linked")
+    before = events.read_bytes()
+    link.hardlink_to(events)
+    try:
         assert request(path, body)[0] == 503
+    finally:
+        link.unlink()
+    turn = store._turn_path(sid, queued)
+    reserved = turn.read_bytes()
+    assert events.read_bytes() == before
     reopened = ChatSessionStore(store.root.parent)
     assert reopened.queued_turns(sid) == []
     assert reopened.queued_turns(sid, include_reserved=True)[0]["_queue_mutation"]["operation_id"] == "input-1"
@@ -138,8 +144,17 @@ def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopenin
     assert request(path, queue_input_body(operation="replacement"))[1]["error_code"] == "queue_mutation_in_progress"
     assert request(f"/api/chat/sessions/{sid}/queue/{queued}/steer", {
         "target_turn_id": active, "client_ingress_id": "do-not-send"})[1]["error_code"] == "queue_mutation_in_progress"
-    assert request(path, body)[0] == 200
-    repaired = store.load_turn(sid, queued)
+    code, receipt = request(path, body)
+    assert code == 200
+    recorded = events.read_bytes()
+    assert recorded != before
+    # Reconstruct the later crash window with the actual reservation and
+    # committed event, but without the final Turn write. Replay must dedupe it.
+    turn.write_bytes(reserved)
+    assert request(path, body) == (code, receipt)
+    assert events.read_bytes() == recorded
+    repaired = reopened.load_turn(sid, queued)
+    assert "_queue_mutation" not in repaired
     assert repaired["message"] == body["message"] and repaired["input_revision"] == 1
     assert [op["operation_id"] for op in repaired["_queue_operations"]] == ["input-1"]
     assert not any(m.get("turn_id") == queued for m in store.messages(sid))
@@ -150,7 +165,7 @@ def test_partial_edit_is_reserved_and_recovers_the_same_operation_after_reopenin
 def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypatch, action):  # noqa: F811
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    import loopx.chat.store as store_io
+    from loopx.file_lock import _effect_mutation_lock_path
     store, runtime, contexts, request, capture, *_ = ordinary
     monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
     sid, active, queued, _ = held_queue(ordinary)
@@ -158,25 +173,36 @@ def test_input_change_and_queue_claim_have_both_serial_orders(ordinary, monkeypa
     # queue worker is installed, so the following claims have controlled order.
     runtime.interrupt_turn(session_id=sid, turn_id=active)
     runtime.wait_for_turn(session_id=sid, turn_id=active, timeout_sec=10)
-    entered, proceed = Event(), Event()
-    write = store_io._atomic_write_json
+    mutation_started, claiming_started = Event(), Event()
+    mutate = store.mutate_queued_input
 
-    def pause(path, value, **kwargs):
-        if value.get("_queue_mutation"):
-            entered.set()
-            assert proceed.wait(5)
-        return write(path, value, **kwargs)
+    def edit(*args, **kwargs):
+        mutation_started.set()
+        return mutate(*args, **kwargs)
 
-    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
-        patch.setattr(store_io, "_atomic_write_json", pause)
-        changing = pool.submit(request, f"/api/chat/sessions/{sid}/queue/{queued}/input", queue_input_body(action))
-        assert entered.wait(5)
-        claiming = pool.submit(store.claim_next_queued_turn, sid, host_claim_id="test-host")
-        assert not claiming.done()
-        proceed.set()
+    monkeypatch.setattr(store, "mutate_queued_input", edit)
+
+    def claim():
+        claiming_started.set()
+        return store.claim_next_queued_turn(sid, host_claim_id="test-host")
+
+    # Mutation acquires Session before Turn. Hold only the latter so the
+    # actual store transaction, not a test helper, must exclude the claim.
+    session_lock = _effect_mutation_lock_path(store._session_path(sid))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with store._locked_turn_path(sid, queued, "pause_queue_edit"):
+            changing = pool.submit(request, f"/api/chat/sessions/{sid}/queue/{queued}/input", queue_input_body(action))
+            assert mutation_started.wait(5)
+            deadline = time.monotonic() + 5
+            while not session_lock.exists() and not changing.done() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert session_lock.exists() and not changing.done()
+            claiming = pool.submit(claim)
+            assert claiming_started.wait(5) and not claiming.done()
         assert changing.result(timeout=10)[0] == 200
         claimed = claiming.result(timeout=10)
     if action == "edit":
+        assert claimed["turn_id"] == queued and claimed["input_revision"] == 1
         assert claimed["message"] == "Corrected queued input."
     else:
         assert claimed is None
