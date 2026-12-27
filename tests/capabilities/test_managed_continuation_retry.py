@@ -913,6 +913,8 @@ def test_pump_backs_off_idle_and_scheduled_sessions_and_resets_on_wake(monkeypat
 
 
 def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monkeypatch):
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
+
     stopped = "2026-01-01T00:00:00Z"
     end_ms = int(datetime.fromisoformat(stopped).timestamp() * 1000)
 
@@ -989,14 +991,7 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
             decision_for=dec_for,
             on_wait=observe,
             wake_decision={"selected_todo": {"todo_id": nominated}},
-            index=SimpleNamespace(
-                attempt_count=count,
-                prior_progress=lambda *_a: {},
-                has_later_attempt=lambda *_a: False,
-                missing_attempt_is_gap=lambda *_a: False,
-                unretried_progress=lambda *_a: False,
-                has_later_quota_retry=lambda *_a: False,
-            ),
+            index=ManagedHistory(attempt_count=count),
         )
         return op, rechecked, waits
 

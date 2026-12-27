@@ -16,6 +16,7 @@ from .managed_retry import (
     automatic_advancement, completed_native_execution,
 )
 from .steward_monitor_turns import (
+    ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
     ADVANCEMENT_ATTEMPT_SUFFIXES,
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     is_advancement_attempt_suffix,
@@ -184,6 +185,16 @@ class ManagedHistory:
         if operation in self.last_quota_ordinal:
             return None
         return self.progress.get("managed." + operation)
+
+    def retry_progress(self, operation: str, precommit: str) -> tuple[str, str, str, str, str] | None:
+        """Only hint at readback when the precommit slot is already occupied."""
+        if ("managed." + precommit not in self.progress
+                or "managed." + operation + ADVANCEMENT_ADMISSION_RETRY_SUFFIX in self.progress
+                or "managed." + precommit + ADVANCEMENT_ADMISSION_RETRY_SUFFIX in self.progress):
+            return None
+        quota = self.last_quota_ordinal.get(operation)
+        token = operation + ADVANCEMENT_QUOTA_RETRY_PREFIX + quota[1] if quota else precommit
+        return self.progress.get("managed." + token)
 
     def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
         """A later slot or an existing retry rules out a fresh dispatch."""
