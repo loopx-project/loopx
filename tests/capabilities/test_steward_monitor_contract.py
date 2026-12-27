@@ -1719,10 +1719,10 @@ def test_witness_backoff_stat_count_stays_o1_across_historical_turns(
         monkeypatch.setattr(store, "load_session", tracked_load)
         orig_queued = store.queued_turns
 
-        def tracked_queued(target_sid: str) -> list[dict[str, object]]:
+        def tracked_queued(target_sid: str, *, strict: bool = False) -> list[dict[str, object]]:
             if target_sid == sid and q_path.exists() and q_path.read_bytes() == b"\xff":
                 raise OSError(errno.EIO, "corrupt queued turn", str(q_path))
-            return cast("list[dict[str, object]]", orig_queued(target_sid))
+            return cast("list[dict[str, object]]", orig_queued(target_sid, strict=strict))
 
         monkeypatch.setattr(store, "queued_turns", tracked_queued)
 
