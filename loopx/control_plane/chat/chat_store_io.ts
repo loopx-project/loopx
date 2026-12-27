@@ -548,6 +548,7 @@ export function hasIntegralFloatToken(
 export async function readChatJsonParsed(
   path: string,
   paths: ChatStorePaths,
+  onReadError?: (error: unknown) => void,
 ): Promise<{ value: JsonObject; numbers: SourceNumbers }> {
   await assertContainedNonSymlink(paths, path);
   try {
@@ -567,7 +568,8 @@ export async function readChatJsonParsed(
       return { value: {}, numbers: new WeakMap() };
     }
     return { value: parsed.value, numbers: parsed.numbers };
-  } catch {
+  } catch (error) {
+    onReadError?.(error);
     return { value: {}, numbers: new WeakMap() };
   }
 }
@@ -1509,19 +1511,94 @@ export function isValidTurnRecord(
   return typeof payload.status === "string" && options.validStatuses.has(payload.status);
 }
 
+const validStatuses = new Set([...TERMINAL_TURN_STATES, ...NONTERMINAL_TURN_STATES]);
+
 export async function readStrictTurnState(
   path: string,
   sessionId: string,
   turnId: string,
   paths: ChatStorePaths,
 ): Promise<{ value: JsonObject; numbers: SourceNumbers }> {
-  const validStatuses = new Set<string>([
-    ...TERMINAL_TURN_STATES,
-    ...NONTERMINAL_TURN_STATES,
-  ]);
   const parsed = await readChatJsonStrictParsed(path, "Queued Turn state is unreadable", paths);
   if (!parsed || !isValidTurnRecord(parsed.value, { sessionId, turnId, validStatuses })) {
     throwChatOsError("Queued Turn state is invalid", [path]);
   }
   return parsed;
+}
+
+// As in FileChatDiscovery, only unchanged, fully validated terminal rows can
+// be ruled out by identity. Never retain a body or serve a replay from a hint.
+const terminalTurns = new Map<string, { revision: string; client: string; sessionId: string }>();
+
+async function turnRevision(path: string): Promise<string | undefined> {
+  try {
+    const s = await lstat(path, { bigint: true });
+    if (s.isFile() && s.ino && s.ctimeNs) {
+      return [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs, s.mode].join(":");
+    }
+  } catch {
+    // The ordinary reader owns removal, permission and strict error handling.
+  }
+  return undefined;
+}
+
+// Keep discovery, strict queue verification and locked acceptance in the same
+// directory order. Only a session without a turns directory starts empty.
+export async function* scanChatTurns(
+  paths: ChatStorePaths,
+  sessionId: string,
+  mode: "discovery" | "strict" | "acceptance",
+  clientId?: string,
+) {
+  const dir = join(sessionDir(paths, sessionId), "turns");
+  await assertContainedNonSymlink(paths, dir);
+  const unavailable = () => throwChatAcceptanceReadError(
+    "Existing Chat Turn state could not be verified; retry the same client_turn_id.",
+  );
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (nodeErrCode(error) === "ENOENT") return;
+    if (mode === "acceptance") unavailable();
+    throwChatOsError("Chat Turn directory is unreadable", [dir]);
+  }
+
+  // Drain a bounded group before releasing the caller's lock. A later error
+  // must not invalidate an earlier conclusive replay.
+  const files = names.filter(name => name.endsWith(".json") && !name.endsWith(".events.json"));
+  const width = 4;
+  for (let i = 0; i < files.length; i += width) {
+    const group = await Promise.allSettled(files.slice(i, i + width).map(async name => {
+      const path = join(dir, name);
+      const turnId = name.slice(0, -".json".length);
+      const before = await turnRevision(path);
+      const hint = terminalTurns.get(path);
+      if (hint?.sessionId === sessionId && before === hint.revision && hint.client !== clientId &&
+          (mode !== "acceptance" || clientId !== undefined)) return null;
+
+      const parsed = mode !== "discovery"
+        ? await readStrictTurnState(path, sessionId, turnId, paths)
+        : await readChatJsonParsed(path, paths, error => {
+          if (error instanceof Error && "syscall" in error && nodeErrCode(error) !== "ENOENT") {
+            throwChatOsError("Chat Turn file is unreadable", [path]);
+          }
+        });
+      const row = parsed.value;
+      if (before && isValidTurnRecord(row, { sessionId, turnId, validStatuses: TERMINAL_TURN_STATES }) &&
+          !Object.hasOwn(row, "_acceptance") && typeof row.client_turn_id === "string" &&
+          row.client_turn_id.length <= 256 && before === await turnRevision(path)) {
+        if (terminalTurns.size >= 8192) terminalTurns.delete(terminalTurns.keys().next().value!);
+        terminalTurns.set(path, { revision: before, client: row.client_turn_id, sessionId });
+      }
+      return parsed;
+    }));
+    for (const result of group) {
+      if (result.status === "rejected") {
+        if (mode === "acceptance") unavailable();
+        throw result.reason;
+      }
+      if (result.value) yield result.value;
+    }
+  }
 }
