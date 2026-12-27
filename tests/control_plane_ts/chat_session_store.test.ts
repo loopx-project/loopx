@@ -22,6 +22,7 @@ import {
   sessionPath,
   turnPath,
   withChatLocks,
+  withQueueAdmission,
 } from "../../loopx/control_plane/chat/chat_store_io.ts";
 import { transactChatStore } from "../../loopx/control_plane/chat/chat_store_handler.ts";
 import {
@@ -759,6 +760,66 @@ test("review regressions: tokens on spread/read, validate_session snapshot, corr
         }),
       /immutable queued-Turn observation/,
     );
+  });
+});
+
+test("concurrent queue writers share only the upgrade fence through the last exit", { timeout: 15000 }, async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root, "left");
+    await seedSession(root, "right");
+    const paths = chatStorePaths(root);
+    let entered!: () => void;
+    let leave!: () => void;
+    const inside = new Promise<void>(resolve => { entered = resolve; });
+    const exit = new Promise<void>(resolve => { leave = resolve; });
+    const left = withQueueAdmission(paths, "left", async () => {
+      entered();
+      await exit;
+      return "saved";
+    });
+    const right = withQueueAdmission(paths, "right", async () => {
+      await inside;
+      throw new Error("right rejected");
+    });
+    try {
+      await assert.rejects(right, /right rejected/);
+      // Despite the other writer's failure, both exclusion boundaries are live.
+      for (const path of [paths.runtimeActivationPath, sessionPath(paths, "left")]) {
+        await assert.rejects(acquireFileMutationLock(path, process.pid, 0), { code: "mutation_lock_timeout" });
+      }
+    } finally {
+      leave();
+      assert.equal(await left, "saved");
+    }
+    const upgrade = await acquireFileMutationLock(paths.runtimeActivationPath, process.pid, 0);
+    await releaseFileMutationLock(upgrade.targetPath, upgrade.token);
+  });
+});
+
+test("failed admission preflight never runs a writer or poisons a retry", { skip: process.platform === "win32" }, async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root);
+    const paths = chatStorePaths(root);
+    let calls = 0;
+    const write = () => withQueueAdmission(paths, "sess-1", async () => ++calls);
+    await symlink(sessionPath(paths, "sess-1"), paths.runtimeActivationPath);
+    const denied = await Promise.allSettled([write(), write()]);
+    assert.deepEqual(denied.map(r => r.status), ["rejected", "rejected"]);
+    assert.equal(calls, 0);
+    await rm(paths.runtimeActivationPath);
+    assert.equal(await write(), 1);
+  });
+});
+
+test("simultaneous submissions retain per-session replay identity and capacity", async () => {
+  await withTempRuntime(async root => {
+    await seedSession(root);
+    const send = (id: string) => transactChatStore({ runtime_root: root, session_id: "sess-1",
+      op: "queue.create", client_turn_id: id, origin: "web", message: "first", max_pending: 1 });
+    const pair = await Promise.all([send("same"), send("same")]);
+    assert.equal(pair.filter(r => r.created).length, 1);
+    assert.deepEqual(pair[0].turn, pair[1].turn);
+    await assert.rejects(send("other"), /session_queue_full/);
   });
 });
 

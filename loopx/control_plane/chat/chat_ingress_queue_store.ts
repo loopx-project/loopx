@@ -58,6 +58,7 @@ import {
   validateRecoverableAttachments,
   validateTurnEnvelope,
   withChatLocks,
+  withQueueAdmission,
   type ChatStorePaths,
 } from "./chat_store_io.ts";
 import { requireNonEmptyString, type SourceNumbers } from "../runtime_decode.ts";
@@ -1235,10 +1236,9 @@ export async function createQueuedTurn(params: JsonObject): Promise<JsonObject> 
   }
 
   const sPath = sessionPath(paths, sessionId);
-  await assertContainedNonSymlink(paths, sPath);
-  return await withChatLocks(
+  return await withQueueAdmission(
     paths,
-    [paths.runtimeActivationPath, sPath],
+    sessionId,
     async () => {
       let existingParsed: { value: JsonObject; numbers: SourceNumbers } | null = null;
       const queuedCandidates: JsonObject[] = [];
