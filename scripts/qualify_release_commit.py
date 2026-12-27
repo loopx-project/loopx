@@ -45,8 +45,8 @@ from loopx.file_lock import LockAcquireTimeoutError, exclusive_file_lock, write_
 
 PYTEST_SUMMARY_SCHEMA_VERSION = EXPECTED_RESULT_SCHEMA_BY_QUALIFICATION["pytest"]
 _STRIPPED_ENV_PREFIXES = ("CODEX_", "LOOPX_", "ANTIGRAVITY_")
-# Local options and plugins can silently deselect tests in both preflight and shards.
-_PYTEST_SELECTION_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
+# Local options can deselect tests or strip assertions from imported helpers.
+_PYTEST_EXCLUDED_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONOPTIMIZE")
 _MAX_DEFAULT_SHARDS = 12
 _MAX_DARWIN_DEFAULT_SHARDS = 8
 _MAX_SHARD_TEMP_BASE_DIR_LEN = 32
@@ -377,7 +377,7 @@ def _isolated_env(
         key: value
         for key, value in os.environ.items()
         if key != "PYTHONHOME"
-        and key not in _PYTEST_SELECTION_ENV
+        and key not in _PYTEST_EXCLUDED_ENV
         and not key.startswith(_STRIPPED_ENV_PREFIXES)
     }
     path_parts = [str(python_bin.parent), *(str(item) for item in extra_bin_dirs)]
@@ -486,8 +486,8 @@ def shard_selection_fingerprint(
             "split_algorithm": split_algorithm,
             "durations_sha256": hashlib.sha256(seed).hexdigest() if seed is not None else None,
             "extra_pytest_args": list(extra_pytest_args),
-            # Earlier shards could have run with unrecorded operator filters.
-            "excluded_pytest_env": _PYTEST_SELECTION_ENV,
+            # Invalidate shards run before the current isolation rules.
+            "excluded_pytest_env": _PYTEST_EXCLUDED_ENV,
             "plugin_autoload_disabled": bool(os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD")),
         }
     )

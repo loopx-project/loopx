@@ -660,7 +660,9 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
     ]
 
 
-def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(tmp_path: Path) -> None:
+def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from scripts import qualify_release_commit as runner
 
     summary_path = tmp_path / "pytest-shard-1-process-summary.json"
@@ -673,6 +675,7 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
         encoding="utf-8",
     )
     expected = _source()
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
     selection_fp = runner.shard_selection_fingerprint(
         shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[]
     )
@@ -700,6 +703,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     # Same inputs on the former runner, which inherited untracked pytest filters.
     legacy = "sha256:d20055c1a5d3cc234fe0c59c20667b2e5fee83c47687d2f7b69ca3f3f756e8e8"
     assert reuse(fingerprint=legacy) is None
+    # The next runner stripped pytest filters but still inherited PYTHONOPTIMIZE.
+    assert reuse(fingerprint="sha256:3da1a6e5549b3e46bcaa95d9406393e8f9a72068694906a0fa60337a80dfc503") is None
     assert reuse(groups=6) is None
     assert reuse(group=2) is None
     assert reuse(_source(commit="9" * 40)) is None
@@ -792,6 +797,7 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
             "import loopx\n"
             "import pytest\n"
             "def test_candidate_import():\n"
+            "    if not __debug__: pytest.fail('assertions disabled')\n"
             "    assert Path(loopx.__file__).resolve().parent.parent == Path.cwd()\n"
             "def test_skip_b(): pytest.skip('ok')\n"
         ),
@@ -816,7 +822,7 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
         cwd=REPO_ROOT,
         env={
             **os.environ, "PYTHONPATH": str(stale.parent), "PYTHONSAFEPATH": "1",
-            "PYTEST_ADDOPTS": "-k candidate_import",
+            "PYTEST_ADDOPTS": "-k candidate_import", "PYTHONOPTIMIZE": "2",
         },
         check=False,
         capture_output=True,
@@ -831,14 +837,19 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
 
 @pytest.mark.parametrize("fault", ["test_failure", "masked_failure", "missing_report"])
 def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fault: str) -> None:
-    repo = _clean_release_repo(tmp_path, {"test_base.py": "def test_base(): pass\n"})
+    repo = _clean_release_repo(tmp_path, {
+        "test_base.py": "def test_base(): pass\n",
+        # Imported helpers are outside pytest's assertion rewriting.
+        "release_check.py": "def verify(ok): assert ok\n",
+    })
     changed = "tests/test_changed.py"
     (repo / changed).write_text(
         "from pathlib import Path\n"
+        "from release_check import verify\n"
         "def test_visible(): pass\n"
         "def test_regression():\n"
         "    Path('../namespace').write_text(str(Path.home().parent))\n"
-        f"    assert {fault == 'missing_report'}\n", encoding="utf-8"
+        f"    verify({fault == 'missing_report'})\n", encoding="utf-8"
     )
     if fault != "test_failure":
         hook = (
@@ -860,7 +871,7 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fa
             "--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
             "--shards", "1", "--no-pytest-split", "--resume", "--no-keep-failed-namespaces",
         ],
-        cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible"},
+        cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible", "PYTHONOPTIMIZE": "1"},
         capture_output=True, text=True,
     )
     assert result.returncode == 1, result.stdout + result.stderr
