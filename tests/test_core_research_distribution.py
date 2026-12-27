@@ -24,7 +24,6 @@ from tests.test_core_distribution import (
     _run,
     _spends,
     core_python as core_python,
-    staged_core as staged_core,
 )
 
 

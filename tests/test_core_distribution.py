@@ -91,12 +91,6 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
-@pytest.fixture(scope="session")
-def staged_core(tmp_path_factory):
-    """Read-only source shared by package boundary checks in this pytest run."""
-    return _prepare_module().prepare_core_source(tmp_path_factory.mktemp("core") / "source")
-
-
 def _assert_companion_ownership(tmp_path, core, distribution, modules, resources, retained):
     def files(root):
         return {p.relative_to(root).as_posix() for p in (root / "loopx").rglob("*") if p.is_file()}
