@@ -3576,6 +3576,13 @@ export class ThreadManager {
     return { available: true, branch: plan.checkout.branch, changes: await countChanges(plan.checkout.top).catch(() => 0) };
   }
 
+  /** Check the actual message after reference validation, not its browser display envelope. */
+  private messageVideos(threadId: string, ids: unknown, commandText: string): StoredVideo[] {
+    const videos = this.attachments.videos(threadId, ids);
+    if (videos.length && /^\/\S+/.test(commandText)) throw new HttpError(400, '视频和文件请随普通消息发送，不能附在斜杠命令后');
+    return videos;
+  }
+
   /**
    * Edits an earlier user message and sends it again from that point, in this same thread.
    *
@@ -3630,6 +3637,8 @@ export class ThreadManager {
       throw new HttpError(409, 'this message was not sent from the hub, so it cannot be edited here');
     }
 
+    // Refuse an invalid upload combination before changing the active history or edit receipt.
+    const videos = this.messageVideos(threadId, videoIds, preparedReferences.text);
     if (!previous) {
       this.store.messageEdits.reserve({ threadId, requestId, turnId, revision, fingerprint, sourceSession: thread.agentSessionId });
     }
@@ -3680,7 +3689,6 @@ export class ThreadManager {
       if (!found) throw new HttpError(404, 'an image of this message is no longer available');
       return found;
     });
-    const videos = this.attachments.videos(threadId, videoIds);
     try {
       await this.startTurn(
         threadId,
@@ -3816,9 +3824,8 @@ export class ThreadManager {
     if ((mentions || input.collaboration) && !this.coordination) throw new HttpError(400, '协作不可用');
     let rawText = await this.coordination?.previewMentions(threadId, originalText, mentions, input.collaboration) ?? originalText;
     const rawImages = Array.isArray(input.images) ? input.images : [];
-    const storedVideos = this.attachments.videos(threadId, input.videos);
+    const storedVideos = this.messageVideos(threadId, input.videos, reference.text);
     const videoIds = storedVideos.map(v => v.id);
-    if (storedVideos.length && /^\/\S+/.test(rawText)) throw new HttpError(400, '视频和文件请随普通消息发送，不能附在斜杠命令后');
     if (!rawText && !reference.references.length && rawImages.length === 0 && !storedVideos.length) throw new HttpError(400, 'text is empty');
     personalControl?.authorize?.();
     this.assertExpectedLastTurn(threadId, input.expectedLastTurnId);

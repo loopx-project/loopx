@@ -3773,6 +3773,168 @@ test('edit a message: the current history starts there, the old turns are hidden
   }
 });
 
+test('editing a message refuses a slash command with retained uploads before replacing history', async () => {
+  const messagesFile = join(dataDir, 'pi-edit-upload-messages.json');
+  process.env.FAKE_PI_MESSAGES_FILE = messagesFile;
+  try {
+    const thread = await newThread({ agent: 'pi', model: 'fake/plain' });
+    const path = `/api/threads/${thread.id}`;
+    const original = Buffer.from('reference material');
+    const uploaded = await api(`${path}/files`, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': 'draft.txt' }, body: original,
+    });
+    assert.equal(uploaded.status, 201);
+    const file = await uploaded.json();
+    const ask = async (body: unknown) => {
+      assert.equal((await post(`${path}/turns`, body)).status, 202);
+      await untilIdle(thread.id);
+    };
+    await ask({ text: 'prior' });
+    await ask({ text: 'compare the attached draft', videos: [file.id] });
+    await ask({ text: 'later' });
+    const starts = store.listEventsOfType(thread.id, 'turn.started');
+    assert.equal(starts.length, 3);
+    const session = store.getThread(thread.id)!.agentSessionId!;
+    writeFileSync(messagesFile, JSON.stringify({
+      [session]: starts.flatMap(ev => [
+        { role: 'user', content: ev.data.text },
+        { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+      ]),
+    }));
+    const revision = (await (await api(`${path}/history?head=1`)).json()).snapshotSeq;
+    const edit = `${path}/turns/${starts[1].turnId}/edit`;
+    const text = '/reports/index.md is the reference. Compare with my draft.';
+    const requestId = 'edit-upload-request';
+    const rejected = await post(edit, { text, images: [], videos: [file.id], revision, requestId });
+    assert.equal(rejected.status, 400);
+    assert.match((await rejected.json()).error, /斜杠命令/);
+    assert.deepEqual(store.listEventsOfType(thread.id, 'turn.started'), starts);
+    assert.equal(store.getThread(thread.id)!.agentSessionId, session);
+    assert.equal(store.listEventsOfType(thread.id, 'thread.historyChanged').length, 0);
+    assert.equal(store.messageEdits.get(thread.id, requestId), null);
+    assert.equal(store.history.latest(thread.id), revision);
+    assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM edited_events WHERE thread_id=?').get(thread.id) as { n: number }).n, 0);
+    const corrected = await post(edit, { text, images: [], videos: [], revision, requestId: 'edit-upload-remove' });
+    assert.equal(corrected.status, 202);
+    await untilIdle(thread.id);
+    const replacement = store.listEventsOfType(thread.id, 'turn.started');
+    assert.equal(replacement.length, 2);
+    assert.equal(replacement[0].turnId, starts[0].turnId);
+    assert.equal(replacement[1].data.displayText ?? replacement[1].data.text, text);
+    assert.deepEqual(replacement[1].data.videos ?? [], []);
+    const downloaded = await api(`${path}/attachments/${file.id}`);
+    assert.equal(downloaded.status, 200);
+    assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), original);
+  } finally {
+    delete process.env.FAKE_PI_MESSAGES_FILE;
+  }
+});
+
+test('retained uploads use the authorized reference body for slash validation on send and edit', async () => {
+  const messagesFile = join(dataDir, 'pi-edit-references.json');
+  process.env.FAKE_PI_MESSAGES_FILE = messagesFile;
+  try {
+    const thread = await newThread({ agent: 'pi', model: 'fake/plain' });
+    const other = await newThread({ agent: 'pi', model: 'fake/plain' });
+    const path = `/api/threads/${thread.id}`;
+    const makeRef = async (title: string) => {
+      const res = await post('/api/context-references', { kind: 'message', title, path: 'note', text: 'Reference contents' });
+      assert.equal(res.status, 201);
+      return res.json();
+    };
+    const reference = await makeRef('Review note');
+    const ungranted = await makeRef('Another note');
+    const wire = (text: string, ref = reference) => `<loopx-context kind="references">\n${JSON.stringify([ref])}\n</loopx-context>\n\n${text}`;
+    const original = Buffer.from('original reference input');
+    const uploaded = await api(`${path}/files`, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': 'draft.txt' }, body: original,
+    });
+    assert.equal(uploaded.status, 201);
+    const file = await uploaded.json();
+    const ask = async (body: unknown) => {
+      assert.equal((await post(`${path}/turns`, body)).status, 202);
+      await untilIdle(thread.id);
+    };
+    await ask({ text: 'prior' });
+    await ask({ text: wire('compare the draft'), references: [reference.id], videos: [file.id] });
+    await ask({ text: 'later decision' });
+    const starts = store.listEventsOfType(thread.id, 'turn.started');
+    assert.equal(starts.length, 3);
+    const saveNativeHistory = () => {
+      const session = store.getThread(thread.id)!.agentSessionId!;
+      writeFileSync(messagesFile, JSON.stringify({
+        [session]: store.listEventsOfType(thread.id, 'turn.started').flatMap(ev => [
+          { role: 'user', content: ev.data.text },
+          { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+        ]),
+      }));
+      return session;
+    };
+    const session = saveNativeHistory();
+    const revision = store.history.latest(thread.id);
+    const edit = `${path}/turns/${starts[1].turnId}/edit`;
+    const request = { text: wire('/session'), images: [], videos: [file.id], revision, requestId: 'edit-reference-slash' };
+    const unchanged = () => {
+      assert.deepEqual(store.listEventsOfType(thread.id, 'turn.started'), starts);
+      assert.equal(store.history.latest(thread.id), revision);
+      assert.equal(store.getThread(thread.id)!.agentSessionId, session);
+      assert.equal(store.listEventsOfType(thread.id, 'thread.historyChanged').length, 0);
+      assert.equal((store.db.prepare('SELECT COUNT(*) AS n FROM edited_events WHERE thread_id=?').get(thread.id) as { n: number }).n, 0);
+    };
+    for (const body of [
+      { text: '/session', references: [reference.id] },
+      { text: wire('/session'), references: [reference.id] },
+      { text: wire('/session') },
+      { text: wire('/session', ungranted), references: [ungranted.id] },
+    ]) {
+      const res = await post(`${path}/turns`, { ...body, videos: [file.id] });
+      assert.equal(res.status, 400);
+      assert.match((await res.json()).error, /斜杠命令/);
+      unchanged();
+    }
+    assert.equal(manager.references.granted(thread.id, ungranted.id), false);
+    for (const [text, status] of [
+      [wire('/session', ungranted), 403],
+      ['<loopx-context kind="references">\nnot-json\n</loopx-context>\n\n/session', 400],
+      [request.text, 400],
+    ] as const) {
+      const res = await post(edit, { ...request, text });
+      assert.equal(res.status, status);
+      if (text === request.text) assert.match((await res.json()).error, /斜杠命令/);
+      assert.equal(store.messageEdits.get(thread.id, request.requestId), null);
+      unchanged();
+    }
+    assert.equal((await post(`/api/threads/${other.id}/turns`, { text: wire('/session'), videos: [file.id] })).status, 403);
+    const prose = await post(edit, { ...request, text: wire('Compare /reports/index.md with my draft.'), requestId: 'edit-reference-prose' });
+    assert.equal(prose.status, 202);
+    const { turnId } = await prose.json();
+    await untilIdle(thread.id);
+    const replacement = store.listEventsOfType(thread.id, 'turn.started');
+    assert.deepEqual(replacement.map(ev => ev.turnId), [starts[0].turnId, turnId]);
+    assert.deepEqual(replacement[1].data.videos, [file]);
+    const answer = store.listEventsOfType(thread.id, 'message.delta').filter(ev => ev.turnId === turnId).map(ev => ev.data.text).join('');
+    assert.ok(answer.includes(file.id) && answer.includes(reference.id), 'the Pi reply echoes both authorized inputs');
+    saveNativeHistory();
+    const corrected = { ...request, videos: [], revision: store.history.latest(thread.id), requestId: 'edit-reference-remove' };
+    const nextEdit = `${path}/turns/${turnId}/edit`;
+    const sent = await post(nextEdit, corrected);
+    assert.equal(sent.status, 202);
+    const receipt = await sent.json();
+    await untilIdle(thread.id);
+    const retry = await post(nextEdit, corrected);
+    assert.equal(retry.status, 202);
+    assert.equal((await retry.json()).turnId, receipt.turnId);
+    await ask({ text: wire('/'), videos: [file.id], references: [reference.id] });
+    const latest = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+    assert.deepEqual(latest.data.videos, [file]);
+    const download = await api(`${path}/attachments/${file.id}`);
+    assert.equal(download.status, 200);
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), original);
+  } finally {
+    delete process.env.FAKE_PI_MESSAGES_FILE;
+  }
+});
+
 test('edit refuses a stale page, a running turn, and an agent with no way to copy a prefix', async () => {
   const thread = await newThread({ agent: 'pi' });
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
