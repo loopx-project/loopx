@@ -332,9 +332,10 @@ HTTP requests and IM messages cannot select factory code.
 The builder accepts only the `chat` command and has no server-start, replacement,
 listener or grant effects. The CLI retains ownership of its explicit
 replacement operation. It preserves workspace grants, filesystem restrictions,
-reaction settings, registry selection and scan paths. An omitted startup timeout
-remains `None` for the native adapter defaults; an explicit timeout retains its
-existing lower clamp and upper-bound meaning.
+reaction settings, registry selection and scan paths. An omitted or zero startup timeout
+leaves native executor startup and response waits unbounded. A positive value
+sets an explicit limit. Stop, process exit and transport failure still end waits.
+Health probes and cleanup have separate budgets.
 
 After an upgrade, check the supervised process and `/healthz`, then verify the
 configured transport's listener, original Session and actual message return.

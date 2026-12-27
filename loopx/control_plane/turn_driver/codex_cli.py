@@ -863,7 +863,7 @@ def _run_codex_via_oar(
             with launch_guard():
                 if verify_oar_binary:
                     _prepare_local_codex_launch(resolved, runtime_id, deadline, oar_client)
-                opened = deadline.open(oar_client, open_params, startup_timeout=65.0)
+                opened = deadline.open(oar_client, open_params)
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code in {
                 "oar_prompt_timeout",
