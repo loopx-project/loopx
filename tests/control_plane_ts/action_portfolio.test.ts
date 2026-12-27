@@ -139,6 +139,14 @@ test("automatic choices fill three slots from runnable work without relaxing bin
     assert.deepEqual(offers.map(item => item.todo_id), available.slice(0, 3));
     const horizon = packet.planning_horizon as Record<string, unknown>;
     const items = horizon.work_items as {todo_id: string; planning_state: string}[];
+    // Session scope includes runnable work beyond the three suggestions.
+    // A retained row must not resurface as an alternative or attention item.
+    const visible = items.filter(item => ["selected", "runnable"].includes(item.planning_state));
+    assert.deepEqual(visible.map(item => item.todo_id).sort(), [...available].sort());
+    const attention = horizon.attention_todo_ids as string[];
+    assert.ok(rows.every(row => available.includes(row.todo_id) || !attention.includes(row.todo_id)));
+    assert.equal((horizon.completeness as Record<string, unknown>).omitted_candidate_todo_count,
+      rows.length - available.length);
     if (available.includes(rows[0].todo_id)) {
       assert.equal(horizon.selected_todo_id, rows[0].todo_id);
     } else {
@@ -156,9 +164,14 @@ test("automatic choices fill three slots from runnable work without relaxing bin
 
 test("a session with no matching work cannot inherit the only runnable task", () => {
   const primary = candidate("todo_hidden001", "Verify a separate change.", "P1");
-  const packet = projectQuotaActionPortfolio(planningPacketRequest(primary, [], [], {
+  const request = planningPacketRequest(primary, [], [], {
     automatic_todo_ids: ["todo_other001"],
-  }))!;
+    acceptance_gaps: [{kind: "vision_acceptance_gap", acceptance_summary: "Verify another segment."}],
+  });
+  // The selected anchor is supplied separately from the bounded runnable lane.
+  request.planning_inventory_request.runnable_candidates = [];
+  const packet = projectQuotaActionPortfolio(request)!;
+  assert.deepEqual((packet.planning_horizon as Record<string, unknown>).work_items, []);
   const portfolio = packet.action_portfolio as Record<string, unknown>;
   assert.deepEqual(portfolio.suggested_actions, []);
   assert.ok(!("primary" in portfolio));

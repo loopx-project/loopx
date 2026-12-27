@@ -145,6 +145,11 @@ function unavailableProjection(candidate: ActionCandidate): JsonObject {
   return projected;
 }
 
+function automaticScope(request: JsonObject): ReadonlySet<string> | null {
+  return request.automatic_todo_ids === undefined ? null
+    : new Set(requireStringArray(request.automatic_todo_ids, "automatic_todo_ids"));
+}
+
 /**
  * Build the bounded, model-facing action set for one quota decision.
  *
@@ -155,6 +160,7 @@ function unavailableProjection(candidate: ActionCandidate): JsonObject {
  */
 function projectQuotaActionPortfolioV1(
   request: JsonObject,
+  automatic: ReadonlySet<string> | null,
   requirePlanningChoice = false,
 ): JsonObject | null {
   if (request.schema_version !== ACTION_PORTFOLIO_REQUEST_SCHEMA_VERSION) {
@@ -199,8 +205,6 @@ function projectQuotaActionPortfolioV1(
   const seen = new Set<string>([candidateIdentity(primary)]);
   // A session may retain attempts that are still runnable globally. Apply its
   // display restriction before the cap, without changing inventory or binding.
-  const automatic = request.automatic_todo_ids === undefined ? null
-    : new Set(requireStringArray(request.automatic_todo_ids, "automatic_todo_ids"));
   const showPrimary = !automatic || automatic.has(primary.todo_id);
   const alternativeLimit = showPrimary ? maximum : Math.min(maximum + 1, MAX_ALTERNATIVE_ACTIONS);
   const alternatives: ActionCandidate[] = [];
@@ -325,13 +329,13 @@ function projectQuotaPlanningPacket(request: JsonObject): JsonObject {
     schema_version: QUOTA_PLANNING_PACKET_SCHEMA_VERSION,
   };
   if (projectionEnabled || requirePlanningChoice) {
+    const automatic = automaticScope(request);
     const portfolio = projectQuotaActionPortfolioV1({
       schema_version: ACTION_PORTFOLIO_REQUEST_SCHEMA_VERSION,
       planning_inventory: inventory,
       advancement_choice: request.advancement_choice,
-      automatic_todo_ids: request.automatic_todo_ids,
       max_alternative_actions: DEFAULT_MAX_ALTERNATIVE_ACTIONS,
-    }, requirePlanningChoice);
+    }, automatic, requirePlanningChoice);
     if (portfolio !== null) projected.action_portfolio = portfolio;
     const neutral = portfolio && (portfolio.selection_policy as JsonObject).recommendation_role === "none";
     const horizon = projectQuotaPlanningHorizon({
@@ -340,7 +344,7 @@ function projectQuotaPlanningPacket(request: JsonObject): JsonObject {
       planning_inventory: inventory,
       acceptance_gaps: request.acceptance_gaps,
       ...(request.goal_facts === undefined ? {} : {goal_facts: request.goal_facts}),
-    });
+    }, automatic);
     if (horizon !== null) projected.planning_horizon = horizon;
   }
   if (includeDetail) {
@@ -359,7 +363,7 @@ export function projectQuotaActionPortfolio(value: unknown): JsonObject | null {
   if (request.schema_version === QUOTA_PLANNING_PACKET_REQUEST_SCHEMA_VERSION) {
     return projectQuotaPlanningPacket(request);
   }
-  return projectQuotaActionPortfolioV1(request);
+  return projectQuotaActionPortfolioV1(request, automaticScope(request));
 }
 
 /**
