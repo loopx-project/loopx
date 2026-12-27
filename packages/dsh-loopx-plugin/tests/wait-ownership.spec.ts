@@ -507,4 +507,139 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
     expect(done2.shouldRun).toBe(true)
     expect(registry.liveBlockingJobs('s1', 't1', 'r1')).toEqual([])
   })
+
+  it.each([64, 65])(
+    'preserves live wait against generation-less t1/r1 replay after %i prior settlements while keeping first-registration simplicity',
+    priorSettlements => {
+      const registry = new BackgroundJobWaitRegistry()
+
+      // First registration of a fresh jobId still accepts simplified notification without generation.
+      registry.register({ sessionId: 's1', todoId: 't-first', receiptId: 'r-first', jobId: 'j-fresh' })
+      const freshDone = registry.evaluateContinuationAdmission({
+        sessionId: 's1',
+        selectedTodoId: 't-first',
+        receiptId: 'r-first',
+        ownerStop: false,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: false,
+        source: 'native_completion',
+        wakeupJobId: 'j-fresh',
+      })
+      expect(freshDone.action).toBe('run_now')
+
+      // Settle jobId 'j' N times (N=64 retains 1st entry; N=65 evicts 1st entry from bounded 64-slot history).
+      const firstGen = registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j' }).generation
+      expect(
+        registry.evaluateContinuationAdmission({
+          sessionId: 's1',
+          selectedTodoId: 't1',
+          receiptId: 'r1',
+          ownerStop: false,
+          hasIndependentExecutableTodo: false,
+          hasOwedSettlementOrReplan: false,
+          source: 'native_completion',
+          wakeupJobId: 'j',
+        }).action,
+      ).toBe('run_now')
+
+      for (let i = 2; i <= priorSettlements; i += 1) {
+        const reg = registry.register({ sessionId: 's1', todoId: `t-${i}`, receiptId: `r-${i}`, jobId: 'j' })
+        const settled = registry.evaluateContinuationAdmission({
+          sessionId: 's1',
+          selectedTodoId: `t-${i}`,
+          receiptId: `r-${i}`,
+          ownerStop: false,
+          hasIndependentExecutableTodo: false,
+          hasOwedSettlementOrReplan: false,
+          source: 'native_completion',
+          wakeupJobId: 'j',
+          wakeupGeneration: reg.generation,
+        })
+        expect(settled.action).toBe('run_now')
+      }
+
+      // Another session settling 'j' 70 times must not pollute a brand-new session's first registration of 'j'.
+      for (let k = 1; k <= 70; k += 1) {
+        const s2Reg = registry.register({ sessionId: 's-other', todoId: `ot-${k}`, receiptId: `or-${k}`, jobId: 'j' })
+        expect(registry.settleJob('j', 'settled', { sessionId: 's-other', generation: s2Reg.generation })?.status).toBe('settled')
+      }
+      registry.register({ sessionId: 's-brand-new', todoId: 't-new', receiptId: 'r-new', jobId: 'j' })
+      expect(
+        registry.evaluateContinuationAdmission({
+          sessionId: 's-brand-new',
+          selectedTodoId: 't-new',
+          receiptId: 'r-new',
+          ownerStop: false,
+          hasIndependentExecutableTodo: false,
+          hasOwedSettlementOrReplan: false,
+          source: 'native_completion',
+          wakeupJobId: 'j',
+        }).action,
+      ).toBe('run_now')
+
+      // Re-bind 'j' in 's1' back to t1/r1 (65th or 66th registration).
+      const currentBinding = registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j' })
+
+      // Replaying the 1st generation-less t1/r1 notification (or direct settleJob without generation) MUST NOT clear the live wait.
+      const generationLessReplay = registry.evaluateContinuationAdmission({
+        sessionId: 's1',
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+        ownerStop: false,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: false,
+        source: 'native_completion',
+        wakeupJobId: 'j',
+      })
+      expect(generationLessReplay.action).toBe('skip_duplicate_wakeup')
+      expect(generationLessReplay.shouldRun).toBe(false)
+      expect(generationLessReplay.blockingJobIds).toEqual(['j'])
+      expect(registry.settleJob('j', 'settled', { sessionId: 's1', todoId: 't1', receiptId: 'r1' })).toBeNull()
+
+      // Explicit stale generation 1 also never wakes or clears the live wait.
+      const staleGenReplay = registry.evaluateContinuationAdmission({
+        sessionId: 's1',
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+        ownerStop: false,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: false,
+        source: 'native_completion',
+        wakeupJobId: 'j',
+        wakeupGeneration: firstGen,
+      })
+      expect(staleGenReplay.shouldRun).toBe(false)
+      expect(staleGenReplay.blockingJobIds).toEqual(['j'])
+
+      // Subsequent driver admission query still holds wait_for_owned_job.
+      const driverPoll = registry.evaluateContinuationAdmission({
+        sessionId: 's1',
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+        ownerStop: false,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: false,
+        source: 'driver',
+      })
+      expect(driverPoll.action).toBe('wait_for_owned_job')
+      expect(driverPoll.shouldRun).toBe(false)
+      expect(driverPoll.blockingJobIds).toEqual(['j'])
+
+      // Only the exact current generation releases the wait.
+      const currentDone = registry.evaluateContinuationAdmission({
+        sessionId: 's1',
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+        ownerStop: false,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: false,
+        source: 'native_completion',
+        wakeupJobId: 'j',
+        wakeupGeneration: currentBinding.generation,
+      })
+      expect(currentDone.action).toBe('run_now')
+      expect(currentDone.shouldRun).toBe(true)
+      expect(currentDone.blockingJobIds).toEqual([])
+    },
+  )
 })

@@ -74,12 +74,27 @@ function normalizeOwnerFilter(expected?: string | ExpectedWaitOwner): ExpectedWa
   return expected ?? {}
 }
 
+const MAX_SETTLED_HISTORY_PER_JOB = 64
+const MAX_TRACKED_JOBS_PER_SESSION = 4096
+
+interface BoundedJobSettlementHistory {
+  readonly entries: BackgroundJobWaitBinding[]
+  historyEvicted: boolean
+}
+
+interface SessionSettlementHistory {
+  readonly jobs: Map<string, BoundedJobSettlementHistory>
+  evictedJobBuckets: boolean
+}
+
 function matchesOwner(binding: BackgroundJobWaitBinding, expected: ExpectedWaitOwner): boolean {
   if (expected.sessionId !== undefined && binding.sessionId !== expected.sessionId) {
     return false
   }
-  if (expected.generation !== undefined && expected.generation !== null && binding.generation !== expected.generation) {
-    return false
+  if (expected.generation !== undefined && expected.generation !== null) {
+    if (!Number.isInteger(expected.generation) || binding.generation !== expected.generation) {
+      return false
+    }
   }
   if (expected.todoId !== undefined && expected.todoId !== null && binding.todoId !== expected.todoId) {
     return false
@@ -97,7 +112,7 @@ function matchesOwner(binding: BackgroundJobWaitBinding, expected: ExpectedWaitO
 export class BackgroundJobWaitRegistry {
   private readonly bindingsByJob = new Map<string, BackgroundJobWaitBinding>()
   private readonly jobsByWork = new Map<string, Set<string>>()
-  private readonly settledHistoryByJob = new Map<string, BackgroundJobWaitBinding[]>()
+  private readonly historyBySession = new Map<string, SessionSettlementHistory>()
   private nextGeneration = 0
 
   register(input: RegisterWaitInput): BackgroundJobWaitBinding {
@@ -149,13 +164,15 @@ export class BackgroundJobWaitRegistry {
     if (!matchesOwner(binding, filter)) {
       return null
     }
-    const prior = this.matchingHistory(jobId, {
+    const hasExplicitGeneration = filter.generation !== undefined && filter.generation !== null
+    const ownerSessionId = filter.sessionId ?? binding.sessionId
+    const prior = this.matchingHistory(ownerSessionId, jobId, {
       ...filter,
-      sessionId: filter.sessionId ?? binding.sessionId,
+      sessionId: ownerSessionId,
     })
-    if (prior.length > 0) {
-      // Ambiguous bare/replayed notification after jobId reuse: require explicit
-      // generation or distinguishing (todoId, receiptId) before clearing the new binding.
+    if (prior.length > 0 || (!hasExplicitGeneration && this.hasEvictedHistory(ownerSessionId, jobId))) {
+      // Ambiguous bare/replayed notification after jobId reuse or bounded-history
+      // eviction: require explicit generation when history cannot exclude replay.
       return null
     }
     binding.status = outcome
@@ -175,14 +192,7 @@ export class BackgroundJobWaitRegistry {
         removed += 1
       }
     }
-    for (const [jobId, entries] of this.settledHistoryByJob.entries()) {
-      const kept = entries.filter((entry) => entry.sessionId !== oldSessionId)
-      if (kept.length === 0) {
-        this.settledHistoryByJob.delete(jobId)
-      } else if (kept.length !== entries.length) {
-        this.settledHistoryByJob.set(jobId, kept)
-      }
-    }
+    this.historyBySession.delete(oldSessionId)
     return removed
   }
 
@@ -245,19 +255,27 @@ export class BackgroundJobWaitRegistry {
         receiptId: req.receiptId,
         generation: req.wakeupGeneration,
       }
+      const hasExplicitGeneration = req.wakeupGeneration !== undefined && req.wakeupGeneration !== null
       const matchesLive = wakeupBound !== undefined && matchesOwner(wakeupBound, ownerFilter)
-      const priorMatches = this.matchingHistory(req.wakeupJobId, ownerFilter)
+      const priorMatches = this.matchingHistory(req.sessionId, req.wakeupJobId, ownerFilter)
+      const historyCannotExcludeReplay = !hasExplicitGeneration
+        && this.hasEvictedHistory(req.sessionId, req.wakeupJobId)
 
-      if (matchesLive && wakeupBound && priorMatches.length === 0) {
+      if (matchesLive && wakeupBound && priorMatches.length === 0 && !historyCannotExcludeReplay) {
         const outcome = req.wakeupOutcome ?? 'settled'
         ownedSettledBinding = this.settleJob(req.wakeupJobId, outcome, {
           sessionId: req.sessionId,
           generation: wakeupBound.generation,
         })
         remainingAfterWakeup = this.liveBlockingJobs(wakeupBound.sessionId, wakeupBound.todoId, wakeupBound.receiptId)
-      } else if (priorMatches.length > 0) {
+      } else if (priorMatches.length > 0 || historyCannotExcludeReplay) {
         duplicateWakeup = true
-        remainingAfterWakeup = this.liveBlockingJobs(req.sessionId, req.selectedTodoId, req.receiptId ?? null)
+        const blockingTodoId = req.selectedTodoId
+          ?? (wakeupBound?.sessionId === req.sessionId ? wakeupBound.todoId : null)
+        const blockingReceiptId = req.selectedTodoId !== null
+          ? (req.receiptId ?? null)
+          : (wakeupBound?.sessionId === req.sessionId ? wakeupBound.receiptId : null)
+        remainingAfterWakeup = this.liveBlockingJobs(req.sessionId, blockingTodoId, blockingReceiptId)
       }
     }
 
@@ -327,7 +345,7 @@ export class BackgroundJobWaitRegistry {
       }
     }
 
-    if (req.source === 'native_completion' && req.wakeupJobId) {
+    if (req.wakeupJobId) {
       if (wakeupBound && wakeupBound.sessionId === req.sessionId && wakeupBound.status === 'running') {
         return {
           action: 'wait_for_owned_job',
@@ -353,21 +371,44 @@ export class BackgroundJobWaitRegistry {
   }
 
   private recordSettledHistory(binding: BackgroundJobWaitBinding): void {
-    let history = this.settledHistoryByJob.get(binding.jobId)
-    if (!history) {
-      history = []
-      this.settledHistoryByJob.set(binding.jobId, history)
+    let sessionHistory = this.historyBySession.get(binding.sessionId)
+    if (!sessionHistory) {
+      sessionHistory = { jobs: new Map(), evictedJobBuckets: false }
+      this.historyBySession.set(binding.sessionId, sessionHistory)
     }
-    if (history.length >= 64) {
-      history.shift()
+    let jobHistory = sessionHistory.jobs.get(binding.jobId)
+    if (!jobHistory) {
+      if (sessionHistory.jobs.size >= MAX_TRACKED_JOBS_PER_SESSION) {
+        for (const candidateJobId of sessionHistory.jobs.keys()) {
+          const live = this.bindingsByJob.get(candidateJobId)
+          if (!live || live.sessionId !== binding.sessionId) {
+            sessionHistory.jobs.delete(candidateJobId)
+            sessionHistory.evictedJobBuckets = true
+            break
+          }
+        }
+      }
+      jobHistory = { entries: [], historyEvicted: false }
+      sessionHistory.jobs.set(binding.jobId, jobHistory)
     }
-    history.push({ ...binding })
+    if (jobHistory.entries.length >= MAX_SETTLED_HISTORY_PER_JOB) {
+      jobHistory.entries.shift()
+      jobHistory.historyEvicted = true
+    }
+    jobHistory.entries.push({ ...binding })
   }
 
-  private matchingHistory(jobId: string, filter: ExpectedWaitOwner): BackgroundJobWaitBinding[] {
-    const history = this.settledHistoryByJob.get(jobId)
-    if (!history) return []
-    return history.filter((entry) => matchesOwner(entry, filter))
+  private hasEvictedHistory(sessionId: string, jobId: string): boolean {
+    const sessionHistory = this.historyBySession.get(sessionId)
+    if (!sessionHistory) return false
+    if (sessionHistory.evictedJobBuckets) return true
+    return sessionHistory.jobs.get(jobId)?.historyEvicted === true
+  }
+
+  private matchingHistory(sessionId: string, jobId: string, filter: ExpectedWaitOwner): BackgroundJobWaitBinding[] {
+    const jobHistory = this.historyBySession.get(sessionId)?.jobs.get(jobId)
+    if (!jobHistory) return []
+    return jobHistory.entries.filter((entry) => matchesOwner(entry, filter))
   }
 
   private removeWorkIndex(binding: BackgroundJobWaitBinding): void {

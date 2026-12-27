@@ -3774,6 +3774,103 @@ describe('driver background-job wait ownership across jobId reuse (Issue #8532)'
       await driver.dispose()
     }
   })
+
+  it.each([64, 65])(
+    'keeps live t1/r1 wait blocked against generation-less replay after %i settlements on the same session and jobId',
+    async priorSettlements => {
+      const fixture = runnerFixture()
+      const host = fakeAgent()
+      const driver = makeDriver(fixture)
+      try {
+        observeActivated(driver, host)
+        await waitFor(() => host.nextTurn.length === 1)
+        driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+
+        const firstBinding = driver.registerBackgroundJobWait(host.agent, {
+          todoId: 't1',
+          receiptId: 'r1',
+          jobId: 'j',
+        })
+        expect(
+          driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+            selectedTodoId: 't1',
+            receiptId: 'r1',
+          }).action,
+        ).toBe('run_now')
+        await waitFor(() => host.nextTurn.length === 1)
+        driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+
+        for (let i = 2; i <= priorSettlements; i += 1) {
+          driver.registerBackgroundJobWait(host.agent, {
+            todoId: `t-${i}`,
+            receiptId: `r-${i}`,
+            jobId: 'j',
+          })
+          // Note: settlements 2..65 use distinct todoId/receiptId BEFORE eviction occurs (history has <= 64 entries prior to shift on 65th),
+          // exercising simplified generation-less notifications all the way through the 65th settlement!
+          expect(
+            driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+              selectedTodoId: `t-${i}`,
+              receiptId: `r-${i}`,
+            }).action,
+          ).toBe('run_now')
+          await waitFor(() => host.nextTurn.length === 1)
+          driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+        }
+
+        const quotaBeforeLiveBind = fixture.quotaCalls.length
+        const liveBinding = driver.registerBackgroundJobWait(host.agent, {
+          todoId: 't1',
+          receiptId: 'r1',
+          jobId: 'j',
+        })
+
+        // Replaying the initial generation-less t1/r1 completion must NOT release or schedule the live wait.
+        const replayNoGen = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+          selectedTodoId: 't1',
+          receiptId: 'r1',
+        })
+        expect(replayNoGen.action).toBe('skip_duplicate_wakeup')
+        expect(replayNoGen.shouldRun).toBe(false)
+        expect(replayNoGen.blockingJobIds).toEqual(['j'])
+
+        // Explicit stale generation 1 must also not wake or clear the live wait.
+        const replayGen1 = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+          selectedTodoId: 't1',
+          receiptId: 'r1',
+          generation: firstBinding.generation,
+        })
+        expect(replayGen1.shouldRun).toBe(false)
+        expect(replayGen1.blockingJobIds).toEqual(['j'])
+
+        expect(driver.evaluateBackgroundJobWait(host.agent, 't1', 'r1')).toMatchObject({
+          action: 'wait_for_owned_job',
+          shouldRun: false,
+          blockingJobIds: ['j'],
+        })
+        await new Promise<void>(resolve => setTimeout(resolve, 10))
+        expect(fixture.quotaCalls.length).toBe(quotaBeforeLiveBind)
+        expect(host.nextTurn).toHaveLength(0)
+
+        // Exact current generation settles and schedules exactly once.
+        const currentSettled = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+          selectedTodoId: 't1',
+          receiptId: 'r1',
+          generation: liveBinding.generation,
+        })
+        expect(currentSettled).toMatchObject({
+          action: 'run_now',
+          shouldRun: true,
+          blockingJobIds: [],
+        })
+        await waitFor(() => host.nextTurn.length === 1)
+        driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+        expect(fixture.quotaCalls.length).toBeGreaterThan(quotaBeforeLiveBind)
+      } finally {
+        await driver.dispose()
+      }
+    },
+  )
 })
 
 describe.skipIf(process.platform === 'win32')(
