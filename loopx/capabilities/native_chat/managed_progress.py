@@ -376,7 +376,7 @@ def recovered_progress(
 
 def recovered_progress_readback(
     store: ChatSessionStore, turn: Mapping[str, object], *, controller: ChatRuntimeController | None = None,
-    include_completion: bool = False,
+    history: bool = False,
 ) -> ProgressReadback | None:
     """Keep the original execution and any independently recovered answer separate."""
     failure = _failure(turn, read_committed=controller is not None)
@@ -391,6 +391,17 @@ def recovered_progress_readback(
     actor = request.get("actor")
     if not isinstance(actor, dict):
         return None
+    # An autonomous review can restore an answer without granting progress
+    # or renewing any scheduling target. Skip the event scan on this path.
+    client = turn.get("client_turn_id")
+    if history and controller is not None and isinstance(client, str) and client.startswith("managed.replan."):
+        from .managed_route import settled_review
+
+        review = settled_review(controller, actor, turn)
+        if not review:
+            return None
+        _, execution, journal = review
+        return ProgressReadback(execution, _original_summary(journal, journal["turn_key"], kind="replan_required"))
     for event in reversed(store.events_after(sid, tid, None)):
         if event["kind"] != "native_loopx.result":
             continue
@@ -425,7 +436,7 @@ def recovered_progress_readback(
         return None
     if controller is not None:
         try:
-            return _committed_progress(controller, turn, failure, include_completion=include_completion)
+            return _committed_progress(controller, turn, failure, include_completion=history)
         except (KeyError, OSError, TypeError, ValueError, RuntimeError):
             # Unavailable proof cannot substitute an ordinary Chat failure.
             return None

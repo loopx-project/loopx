@@ -138,7 +138,7 @@ def _recovered(
     if not same_managed_session(turn, store, session=session):
         return None
     try:
-        return recovered_progress_readback(store, turn, controller=controller, include_completion=True)
+        return recovered_progress_readback(store, turn, controller=controller, history=True)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         # A missing or temporarily unavailable proof leaves the old answer visible.
         return None

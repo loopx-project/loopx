@@ -1,4 +1,4 @@
-"""A completed Todo can still owe periodic review writeback on its original Turn."""
+"""Periodic reviews settle on their original Turn, with or without a selected task."""
 
 import json
 import shlex
@@ -127,4 +127,74 @@ def test_periodic_completion_recovers_only_missing_effects(steward, tmp_path, mo
                           lambda field=missing, **kw: replace(read(**kw), **{field: None}))
             assert not visible(turn).get("progress_recovered")
     _check_recovered_view(store, runtime, turn, independent=True, answer="The synthetic readiness source is ready.")
+    assert capture.read_bytes() == saved
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_independent_review_recovers_without_granting_work(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_route
+    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+    from test_managed_replan_refresh import _decision
+
+    service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    agent = owner["agent_id"]
+    cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--text", "Check the follow-up.", "--claimed-by", agent, "--action-kind", "validate", "--execute")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    send = CodexAppServerAdapter.start_native_task_turn
+    refresh = turn_run_once.refresh_state_run
+    replies = []
+
+    def answer(adapter, message, sink, policy, **kwargs):
+        reply = send(adapter, message, sink, policy, **kwargs)
+        assert policy["type"] == "readOnly"
+        context, _ = json.JSONDecoder().raw_decode(message.split("Steward governance replan context (data):\n", 1)[1])
+        decision = _decision(context)
+        assert "todo_delta" not in json.loads(decision["agent_vision_json"])
+        replies.append(decision["summary"])
+        return {**reply, "message": json.dumps(decision)}
+
+    def conflict(*args, **kwargs):
+        if not kwargs.get("dry_run"):
+            raise StaleCanonicalQuotaSourceError("another writer advanced the snapshot")
+        return refresh(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
+        patch.setattr(turn_run_once, "refresh_state_run", conflict)
+        turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    failure = turn["response"]["native_loopx"]
+    assert failure["result_kind"] == "writeback_failed" and failure["quota_slot_spend_count"] == 0
+    saved = capture.read_bytes()
+    request = turn["loopx_request"]
+
+    def visible(original):
+        rows = project_native_turn_feedback(store.messages(sid), sid, lambda *_: original, store=store, controller=runtime)
+        return next(row for row in rows if row.get("message_id") == f"managed.{turn['turn_id']}.completed")
+
+    assert not visible(turn).get("progress_recovered")
+    result = _repair_failed_turn(runtime.registry_path, runtime.coordination_runtime_root, request, failure)
+    assert result["result_kind"] == "replan_required" and result["quota_slot_spend_count"] == 1
+    assert result["receipt"]["settlement_effect_id"] == failure["receipt"]["settlement_effect_id"]
+    assert visible(turn).get("progress_recovered") is True
+    assert not managed_route._reviewed_work(runtime, actor, turn)
+    assert not managed_progress.recovered_progress(store, turn, controller=runtime)
+    assert not visible({**turn, "_automatic_continuation": False}).get("progress_recovered")
+    other = {**request, "turn_instance_id": request["turn_instance_id"] + ".review.2"}
+    sibling = {**turn, "loopx_request": other, "client_turn_id": turn["client_turn_id"] + ".review.2"}
+    assert not visible(sibling).get("progress_recovered")
+    altered = {**failure, "quota_slot_spend_count": 1}
+    forged = {**turn, "response": {**turn["response"], "native_loopx": altered}}
+    assert not visible(forged).get("progress_recovered")
+    read = probes.read_original_settlement
+    for missing in ("writeback_run", "spend_run"):
+        with monkeypatch.context() as patch:
+            patch.setattr(probes, "read_original_settlement",
+                          lambda field=missing, **kw: replace(read(**kw), **{field: None}))
+            assert not visible(turn).get("progress_recovered")
+    summary, = replies
+    _check_recovered_view(store, runtime, turn, independent=True, answer=summary)
     assert capture.read_bytes() == saved

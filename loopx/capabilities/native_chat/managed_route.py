@@ -22,7 +22,7 @@ def _legacy_last() -> str:
     return f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{_LEGACY_LENGTH - 1}"
 
 
-def owns_replan(actor: dict[str, Any], turn: dict[str, Any], obligation: str) -> bool:
+def owns_replan(actor: dict[str, Any], turn: Mapping[str, Any], obligation: str) -> bool:
     from .managed_retry import _owned_execution, replan_operation
 
     client = turn.get("client_turn_id")
@@ -39,84 +39,92 @@ def owns_replan(actor: dict[str, Any], turn: dict[str, Any], obligation: str) ->
     return bool(_owned_execution(actor, turn, operation, None))
 
 
-def _reviewed_work(
-    controller: Any, actor: dict[str, Any], turn: dict[str, Any], *, target: str | None = None,
-) -> set[str]:
+def settled_review(
+    controller: Any, actor: dict[str, Any], turn: Mapping[str, Any], *, target: str | None = None,
+) -> tuple[set[str], Mapping[str, Any], Mapping[str, Any]] | None:
     """Read the original, settled replan. A Chat reply alone has no planning authority."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
-    from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+    from ...control_plane.effect_program import SettlementIdentity
     from ...control_plane.goals.goal_vision_read_model import parse_vision_todo_delta_entries
     from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
     from ...control_plane.turn_driver.loop_controller import reviewed_work
     from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
     from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
+    from .managed_progress import _settled
     from .managed_retry import completed_native_execution
     from .project_context import native_goal_source
 
     request = turn["loopx_request"]
     execution = completed_native_execution(turn)
     if not execution or not isinstance(execution.get("resume_turn_key"), str):
-        return set()
+        return None
     interrupted = execution if execution.get("ok") is False else None
     if not interrupted and (execution.get("result_kind") != "replan_required" or execution.get("status") != "committed"):
-        return set()
+        return None
     goal, agent, key = actor["goal_id"], actor["agent_id"], execution["resume_turn_key"]
     registry, root = native_goal_source(controller, goal)
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
     if not journal or journal.get("status") != "committed" or journal.get("result_kind") != "replan_required":
-        return set()
+        return None
     receipt = journal["receipt"]
     obligation = receipt["lineage"].get("replan_obligation_id")
     if not isinstance(obligation, str):
-        return set()
+        return None
     if key != receipt.get("turn_key") or not owns_replan(actor, turn, obligation):
-        return set()
+        return None
     if interrupted:
         from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
 
         if (turn.get("_automatic_continuation") is not True or journal["host"]["kind"] != request.get("host")
                 or (journal["plan"].get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
-            return set()
+            return None
         execution = execution_payload(journal["plan"], journal, execute=True, replayed=True, effects=empty_turn_effects())
     elif execution.get("receipt") != receipt or journal.get("settlement_result") != execution.get("settlement_result"):
-        return set()
+        return None
     proposed = journal["host_result"]["agent_vision"]
     if not isinstance(proposed, Mapping):
-        return set()
+        return None
     # Eliminate unrelated journals before the more expensive settlement read.
     # A match is only a hint. The typed decision and durable proof still apply.
     if target is not None and all(
         item != target for _, item in parse_vision_todo_delta_entries(proposed.get("todo_delta"))
     ):
-        return set()
+        return None
     proof = interpret_turn_journal_projection(journal, goal_id=goal, agent_id=agent, turn_key=key)
     if proof["journal_status"] != "committed" or not all(proof[k] is True for k in (
         "journal_consistent", "turn_key_matches", "goal_matches", "owner_matches",
     )):
-        return set()
+        return None
     plan = journal["plan"]
     identity = SettlementIdentity(goal, agent, None, request["turn_instance_id"], replan_obligation_id=obligation)
     if plan["transaction"]["settlement_plan"]["identity"] != identity.as_dict():
-        return set()
+        return None
     admitted, _ = admitted_replan_obligation_and_packet(plan)
     if admitted["obligation_id"] != obligation:
-        return set()
+        return None
     settled = read_original_settlement(
         runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"), settlement_identity=identity,
     )
     row = settled.writeback_run
-    if (settled.replay_phase != ReceiptBoundReplayPhase.SETTLED or settled.delivery.failure is not None
-            or not settled.spend_run or not row or row.get("settlement_identity") != identity.as_dict()):
-        return set()
+    if not row or not _settled(settled, identity):
+        return None
     saved = row["agent_vision"]
     if not isinstance(saved, Mapping):
-        return set()
+        return None
     if any(proposed.get(k) != saved.get(k) for k in ("path_delta", "stride_decision", "todo_delta")):
-        return set()
-    return reviewed_work(
+        return None
+    targets = reviewed_work(
         execution, row, actor=actor, turn_instance_id=request["turn_instance_id"],
         context=admitted["replan_context"]["context_id"], interrupted=interrupted,
     )
+    return None if targets is None else (targets, execution, journal)
+
+
+def _reviewed_work(
+    controller: Any, actor: dict[str, Any], turn: dict[str, Any], *, target: str | None = None,
+) -> set[str]:
+    review = settled_review(controller, actor, turn, target=target)
+    return review[0] if review else set()
 
 
 def _indexed_turn(store: Any, sid: str, ref: Mapping[str, Any]) -> tuple[dict[str, Any], datetime]:

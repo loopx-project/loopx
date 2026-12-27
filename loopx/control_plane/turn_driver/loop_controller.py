@@ -301,20 +301,22 @@ def reviewed_work(
     execution: Mapping[str, Any], writeback: Mapping[str, Any], *,
     actor: Mapping[str, Any], turn_instance_id: str, context: str,
     interrupted: Mapping[str, Any] | None = None,
-) -> set[str]:
+) -> set[str] | None:
     """Qualify one original review receipt and its settled decision with the shared owners."""
     from ..work_items.replan_context_codec import replan_evidence_rows
 
     lane = {key: actor[key] for key in ("goal_id", "agent_id")}
     rows = replan_evidence_rows([writeback], **lane, include_decisions=True)
     if len(rows) != 1:
-        return set()
+        return None
     result = _controller_result(
         "reviewed_work", execution=_execution_facts(execution), actor=lane, row=rows[0],
         turn_instance_id=turn_instance_id, context=context,
         **_interrupted_facts(interrupted),
     )
-    return set(result["todo_ids"])
+    # An authenticated review may have no actionable work. An unproven
+    # invocation cannot supply either a history answer or scheduling targets.
+    return set(result["todo_ids"]) if result.get("settled") is True else None
 
 
 def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) -> dict[str, Any]:
