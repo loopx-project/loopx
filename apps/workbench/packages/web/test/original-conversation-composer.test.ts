@@ -322,3 +322,21 @@ test('retrying resends the exact frozen attempt.message under the same operation
     'the exact frozen attempt.message is resent, not a recomputed/empty draft');
   assert.equal(onTurnStarted.mock.calls.length, 1);
 });
+
+test('pending permission keeps the draft editable but prevents sending under the old mode', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const composer = (handoffPending: boolean) => React.createElement(OriginalConversationComposer, {
+    target, handoffPending, onHistory() {},
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(composer(true)); });
+  ctx.after(() => act(() => ui.unmount()));
+  const input = () => ui.root.findByType('textarea');
+  const send = () => ui.root.findByProps({ 'data-original-composer-submit': 'true' });
+  assert.equal(input().props.disabled, false);
+  await act(async () => { input().props.onChange({ target: { value: 'Keep this draft' } }); });
+  assert.equal(send().props.disabled, true);
+  await act(async () => { ui.update(composer(false)); });
+  assert.equal(input().props.value, 'Keep this draft');
+  assert.equal(send().props.disabled, false);
+});

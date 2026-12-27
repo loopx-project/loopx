@@ -726,7 +726,7 @@ function AgentConversations({
   );
   const actionControllerRef = useRef<AbortController | null>(null);
   const actionGenRef = useRef(0);
-  const controlBusy = Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
+  const controlBusy = handoffPending || Boolean(selected && controlBusyOp && controlBusyOp.sessionId === selected.sessionId);
   // Older hosts only acknowledge configuration writes. Do not replace their receipt with a stale read.
   const suspendObservation = handoffPending || (controlBusy && !!(initial || control?.canPrepare || control?.continuation));
   // Core admits a new enrollment only when idle. Pausing does not interrupt a live turn.
@@ -1981,10 +1981,11 @@ function AgentConversations({
             select(row);
           },
         } : undefined}
+        handoffPending={handoffPending}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}
-            blocked={controlBusy || refreshError || handoffPending}
+            blocked={controlBusy || refreshError}
             onRead={row => {
               // Mark this route retained so the polling effect keeps the mounted composer
               // (unsent draft, images and selection notes) instead of reloading to a blank canvas.

@@ -163,6 +163,7 @@ export interface OriginalConversationComposerProps {
   /** Whether this receiver surface is the visible one. Inactive (hidden) receivers must not consume notes. */
   active?: boolean;
   permissionControl?: React.ReactNode;
+  handoffPending?: boolean;
   /** Occasional managed controls, rendered inside the + menu. */
   toolsMenu?: ReactNode | ((close: () => void) => ReactNode);
   /** Quick stop button supplied by the managed header logic. */
@@ -486,7 +487,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
   // A saved retry carries its own exact message; even if the editable draft is empty (locked
   // readOnly box / cleared state), the retry must remain submittable and resend that message.
   const retryHasMessage = Boolean(retry?.message);
-  const baseDisabled = needsPermission || busy || storageFailed || preparing || missingImages
+  const baseDisabled = props.handoffPending || needsPermission || busy || storageFailed || preparing || missingImages
     || (!accepted && !draft.trim() && !images.length && notes.length === 0 && !retryHasMessage)
     || (images.length > 0 && !imagesEnabled);
   const canSubmitMode = (mode: ComposerSubmitMode): boolean => {
