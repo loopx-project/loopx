@@ -1852,15 +1852,18 @@ test('identity distinguishes missing CLI, unconfigured profile and an unavailabl
 });
 
 test('QR setup returns a URL, adopts the authorized user and refuses replacing a configured bot', async () => {
-  const h = await setup({ configured: false, setupWait: true, openId: 'ou_authorized' });
+  const h = await setup({ configured: false, setupWait: true, openId: 'ou_authorized' }, { retryMs: 60_000 });
   try {
     assert.deepEqual((await h.chat.status()).setup, idleSetup);
+    h.settings({ owner: '' });
+    await wait(async () => (await h.chat.status()).realtime === 'unavailable');
     const waiting = await h.chat.startSetup();
     assert.deepEqual(waiting.setup, { state: 'waiting', url: createUrl, reason: null, kind: 'create' });
     await h.chat.startSetup();
     assert.equal(h.calls().filter(call => call.args[0] === 'config').length, 1);
     h.changeConfig({ setupFinish: true });
     await wait(async () => (await h.chat.status()).setup.state === 'done', 'setup completion');
+    await wait(async () => (await h.chat.status()).realtime === 'live', 'setup wakes the pending consumer');
     assert.equal(h.chat.getSettings().owner, 'ou_authorized');
     assert.equal((await h.chat.status()).configured, true);
     assert.deepEqual((await h.chat.status()).setup, { state: 'done', url: null, reason: null, kind: 'create' });
@@ -1987,6 +1990,8 @@ test('dispose stops the consumers, setup and in-flight sends and prevents reconn
   try {
     h.settings();
     assert.deepEqual((await h.chat.startSetup()).setup, { state: 'waiting', url: createUrl, reason: null, kind: 'create' });
+    // The CLI has written the profile but its setup process is still waiting.
+    h.changeConfig({ configured: true });
     await wait(async () => (await h.chat.status()).realtime === 'live');
     h.deliver(event('om_dispose'));
     await wait(() => h.replies().length === 1);

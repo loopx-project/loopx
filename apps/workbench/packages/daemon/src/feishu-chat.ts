@@ -766,11 +766,14 @@ export class FeishuChat {
       if (cancelled || this.stopped) return;
       if (code !== 0) { this.setup = { state: 'failed', url: null, reason: 'cli_failed', kind }; return; }
       void this.identity().then(after => {
+        if (this.stopped) return;
         if (!after.configured || kind === 'login' && !after.user) { this.setup = { state: 'failed', url: null, reason: 'cli_failed', kind }; return; }
         // The person who approved is the one the bot should listen to; signing in again is a deliberate change of owner.
         const settings = this.getSettings();
         if (after.user && (!settings.owner || kind === 'login')) this.store.saveHubSetting('feishu', { ...settings, owner: after.user });
         this.setup = { state: 'done', url: null, reason: null, kind };
+        // The newly created profile supersedes any in-flight probe or retry for the missing App.
+        if (kind === 'create') this.stopConsumer();
         void this.configure();
       });
     });
