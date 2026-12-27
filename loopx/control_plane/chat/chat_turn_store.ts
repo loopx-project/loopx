@@ -232,9 +232,12 @@ export async function historyTurns(params: JsonObject): Promise<JsonObject> {
   const sessionId = requireNonEmptyString(params.session_id, "session_id");
   const ids = params.turn_ids;
   if (!Array.isArray(ids) || ids.length > 200) throwChatValueError("expected a bounded history page");
-  if (params.collaboration === true) {
-    // Preserve positional misses and receipt number tokens. Keep message bodies,
-    // executor results and launch inputs out of this projection.
+  const feedback = params.feedback === true;
+  if (feedback && (params.collaboration === true || ids.length > 16)) {
+    throwChatValueError("expected a bounded feedback page");
+  }
+  if (params.collaboration === true || feedback) {
+    // Both private readers require positional misses and exact receipt number tokens.
     const turns: (JsonObject | null)[] = [];
     const numbers: SourceNumbers = new WeakMap();
     for (let i = 0; i < ids.length; i += 4) {
@@ -244,8 +247,22 @@ export async function historyTurns(params: JsonObject): Promise<JsonObject> {
         const parsed = await loadTurnFromPath(path, paths);
         if (!parsed) return null;
         const turn = parsed.value;
-        if (turn.session_id !== sessionId || turn.turn_id !== tid) {
+        if (turn.session_id !== sessionId) {
+          if (feedback) return null;
           throwChatValueError("collaboration Turn identity changed");
+        }
+        // A replaced Turn within this Session cannot supply a receipt for this slot.
+        if (turn.turn_id !== tid) return null;
+        if (feedback) {
+          if (turn.origin !== "native_loopx" || turn.loopx_execution !== true || !isRecord(turn.response)) return null;
+          const row = {
+            session_id: sessionId, turn_id: tid, status: turn.status, origin: turn.origin,
+            loopx_execution: true, _automatic_continuation: turn._automatic_continuation,
+            loopx_request: turn.loopx_request,
+            response: { message: turn.response.message, native_loopx: turn.response.native_loopx },
+          };
+          copySourceNumbersForTree(row, parsed.numbers, numbers);
+          return row;
         }
         let response: JsonObject | null = null;
         if (isRecord(turn.response)) {

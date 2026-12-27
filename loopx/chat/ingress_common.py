@@ -564,7 +564,7 @@ def chat_store_transact(
         # The transport otherwise creates a private file for every small read.
         # A reply over the frame limit closes the connection without a frame.
         # Only pure reads can be repeated after such an ambiguous response.
-        inline = payload["op"] in ("session.load", "session.public", "session.snapshot", "turn.load")
+        inline = payload["op"] in ("session.load", "session.public", "session.snapshot", "turn.load", "turn.history")
         try:
             raw: object = effect_runtime_result(
                 "chat.store.transact", payload, large_local_snapshot=not inline,

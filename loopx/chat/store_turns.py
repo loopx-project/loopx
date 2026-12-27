@@ -20,17 +20,25 @@ class ChatTurnCompletionMixin:
 
     def collaboration_turns(self, session_id: str, turn_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Fetch only the carrier fields needed for collaboration readback."""
+        return self._page_turns(session_id, turn_ids, feedback=False)
+
+    def feedback_turns(self, session_id: str, turn_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Private proof inputs for generated answers, never a public history payload."""
+        return self._page_turns(session_id, turn_ids, feedback=True)
+
+    def _page_turns(self, session_id: str, turn_ids: list[str], *, feedback: bool) -> dict[str, dict[str, Any]]:
+        size = 16 if feedback else 200
         found = {}
-        for start in range(0, len(turn_ids), 200):
-            keys = turn_ids[start:start + 200]
+        for start in range(0, len(turn_ids), size):
+            keys = turn_ids[start:start + size]
             rows = chat_store_transact(self.root.parent, "turn.history", {
-                "session_id": session_id, "turn_ids": keys, "collaboration": True,
+                "session_id": session_id, "turn_ids": keys, ("feedback" if feedback else "collaboration"): True,
             }).get("turns")
             if not isinstance(rows, list) or len(rows) != len(keys):
-                raise ValueError("incomplete collaboration history")
+                raise ValueError("incomplete Turn history")
             for key, row in zip(keys, rows, strict=True):
                 if row is not None and (not isinstance(row, dict) or row.get("turn_id") != key):
-                    raise ValueError("invalid collaboration history")
+                    raise ValueError("invalid Turn history")
                 found[key] = row or {}
         return found
 
