@@ -111,6 +111,11 @@ def _process_steward_binding(
     if bg_session is not None and bg_session.get("active_turn_id") and callable(recover_fn):
         recover_fn(bg_session_id)
         bg_session = controller.store.load_session(bg_session_id)
+    if (not fg_native_active and bg_session is not None and bg_session.get("status") == "busy"
+            and bg_session.get("active_turn_id") and bg_session.get("steward_background_context")):
+        resumed = StewardTurnHost(controller).resume_queued_watch(binding, bg_session)
+        if resumed is not None:
+            changed.append(resumed)
     if bg_session is not None and bg_session.get("status") == "closed":
         bg_idle = False
         bg_active = False

@@ -32,50 +32,6 @@ if TYPE_CHECKING:
 
 MONITOR_RECOVERY_RETRY_COOLDOWN_SECONDS = 300
 SAVED_REPORT_CANDIDATE_SUFFIX = ".saved-candidate"
-_WORKER_EXITED_ERROR = (
-    "The LoopX Chat execution worker exited before this turn finished. "
-    "Your conversation is saved; execution may have occurred. This turn was not retried automatically."
-)
-_POST_CONTEXT_WATCH_ERRORS = frozenset({
-    "steward monitor external signal source temporarily unavailable",
-    "the selected App identity could not be verified",
-    # Allow correlation of an old failed recovery carrier. Core still checks
-    # the original journal, lease and native receipts before any observation.
-    "the native steward operation was not committed: monitor_poll_admission_rejected: "
-    "monitor-poll requires monitor_quiet_skip, due monitor todo, external monitor observation, or exact blocked successor wait",
-    "the portfolio scope changed after observation",
-    "disk I/O error",
-    _WORKER_EXITED_ERROR,
-})
-_FILE_LOCK_TIMEOUT_ERROR_RE = re.compile(
-    r"^file lock acquisition timed out \((?:recorded holder pid [1-9]\d*|lock busy, current holder unknown)\)$"
-)
-_READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_RE = re.compile(
-    r"^TypeScript Effect runtime (?:"
-    r"returned no verifiable response for collaboration\.steward\.managed_turn\.admit "
-    r"\(request budget \d+(?:\.\d+)?(?:e[+-]?\d+)?s\); the operation may have committed\. "
-    r"Read its exact durable receipt before any retry"
-    r"|did not connect for collaboration\.steward\.managed_turn\.admit within \d+(?:\.\d+)?(?:e[+-]?\d+)?s"
-    r")$"
-)
-
-
-def is_post_context_watch_error(
-    error_code: object,
-    message: object,
-    *,
-    lock_timeout_code: str = "lock_acquire_timeout",
-) -> bool:
-    """Return True when a failed watch carries a recoverable post-context error."""
-    if error_code in {"runtime_unavailable", lock_timeout_code}:
-        return True
-    if error_code != "runtime_error" or not isinstance(message, str):
-        return False
-    return (
-        message in _POST_CONTEXT_WATCH_ERRORS
-        or _FILE_LOCK_TIMEOUT_ERROR_RE.fullmatch(message) is not None
-        or _READONLY_STEWARD_ADMIT_TIMEOUT_ERROR_RE.fullmatch(message) is not None
-    )
 _USER_ACTION_DEDUPE_KEY = re.compile(r"^[a-z0-9][a-z0-9._:@/-]{0,119}$")
 _REPORT_VALIDATOR_PREFIX = (
     "from pathlib import Path; from loopx.capabilities.periodic_report.private_generation import validate_private_generation; "
@@ -158,6 +114,7 @@ class StewardStoreProtocol(Protocol):
         loopx_request: dict[str, object] | None = None,
         automatic_continuation: bool | None = None,
         expected_updated_at: str | None = None,
+        resume_queued_turn_id: str | None = None,
     ) -> AcceptedTurnProtocol: ...
 
     def append_event(
