@@ -154,6 +154,7 @@ def _submit_replan(
 def _submit_idle_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], *, evidence: dict[str, str] | None = None,
     bypass_digest: str | None = None, observed: str | None = None,
+    intake: dict[str, str] | None = None,
     cancelled: Callable[[], bool] = lambda: False,
 ) -> dict[str, Any] | None:
     from ...control_plane.quota.live_decision_turn_reads import (
@@ -168,7 +169,7 @@ def _submit_idle_replan(
         root = native_goal_source(service.controller, goal)[1]
         review_scope = (
             idle_delegation_review(root, goal, agent, evidence) if evidence
-            else held_frontier_bypass_review(root, goal, agent, bypass_digest or "")
+            else held_frontier_bypass_review(root, goal, agent, bypass_digest or "", intake)
         )
     else:
         review_scope = nullcontext()
@@ -1146,7 +1147,7 @@ def advance_idle_session(
     observed = activity if isinstance(activity, str) else None
     choices: dict[str, str] | None = None
     bound: str | None = None
-    from .managed_history import managed_history
+    from .managed_history import latest_intake, managed_history
     from .managed_progress import settle_displaced_progress
     from .managed_route import persisted_revisions
     revisions = {str(row["todo_id"]): advancement_turn_id(row) for row in rows}
@@ -1210,18 +1211,20 @@ def advance_idle_session(
             review = material_review(guard)
             if review is not None:
                 return review
-            if (
-                not _after_reopen and has_frontier_hold and had_open_rows
-                and getattr(service.controller, "registry_path", None) is not None
-                and guard.get("should_run") is True
-                and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
-            ):
-                bypass_digest = advancement_snapshot_digest(all_todos, agent)
-                if bypass_digest:
-                    return _submit_idle_replan(service, actor, bypass_digest=bypass_digest, observed=observed,
-                                               cancelled=cancelled)
-            return None
-        return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+        if (
+            not _after_reopen and has_frontier_hold and had_open_rows
+            and getattr(service.controller, "registry_path", None) is not None
+            and guard.get("should_run") is True
+            and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+        ):
+            digest = digest or advancement_snapshot_digest(all_todos, agent)
+            intake = latest_intake(history, digest, revision) if digest else None
+            if digest and (not evidence or intake):
+                return _submit_idle_replan(service, actor, bypass_digest=digest, observed=observed,
+                                           cancelled=cancelled, **({"intake": intake} if intake else {}))
+        if evidence:
+            return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+        return None
 
     # Resolve each slot once. A narrower choice reuses these exact offers.
     offers: dict[str, str] = {}

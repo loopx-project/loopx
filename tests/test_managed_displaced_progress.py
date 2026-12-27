@@ -981,10 +981,12 @@ def test_managed_result_requests_evidence_once_and_derives_redundant_fields():
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_repeated_wait_offers_replan_for_due_peer_task(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("intake", ["none", "before", "after"])
+def test_repeated_wait_offers_replan_for_due_peer_task(steward, tmp_path, monkeypatch, provider, intake):
     import time
     from types import SimpleNamespace
     from loopx.capabilities.native_chat import managed_retry
+    from tests.capabilities.test_managed_turn_operator_inbox import _deliver
     from test_managed_progress_recovery import _managed_progress
     from test_native_steward_private import finish
 
@@ -1007,13 +1009,26 @@ def test_repeated_wait_offers_replan_for_due_peer_task(steward, tmp_path, monkey
         cli(runtime, "todo", "update", "--goal-id", actor["goal_id"], "--todo-id", sibling, "--agent-id", actor["agent_id"],
             "--status", "deferred", "--resume-when", "resume_at:2025-01-01T00:00:00Z",
             "--reason", "Check after delivery.", "--execute")
+        incoming = _deliver(runtime, actor) if intake == "before" else None
         offered = continuation.advance_idle_session(service, actor)
-        assert offered and offered["loopx_request"]["held_frontier_bypass"]
+        assert offered
+        if incoming:
+            assert offered["loopx_request"]["idle_delegation"]["frontier_revision"] == incoming["request_id"] + ":1"
+        else:
+            assert offered["loopx_request"]["held_frontier_bypass"]
         assert not offered["loopx_request"].get("todo_id")
         assert any(t["todo_id"] == sibling and t["status"] == "deferred"
                    for t in continuation.native_agent_todos(runtime, actor))
         review = finish(runtime, offered)["response"]["native_loopx"]
         assert review["result_kind"] == "replan_required" and review["quota_slot_spend_count"] == 1, review
+        if intake == "after":
+            incoming = _deliver(runtime, actor)
+            second = continuation.advance_idle_session(service, actor)
+            assert second and second["loopx_request"]["idle_delegation"]["frontier_revision"] == incoming["request_id"] + ":1"
+            review = finish(runtime, second)["response"]["native_loopx"]
+            assert review["result_kind"] == "replan_required" and review["quota_slot_spend_count"] == 1, review
+            cli(runtime, "manager-inbox", "read", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
+                "--request-id", incoming["request_id"])
     next_turn = continuation.advance_idle_session(service, actor)
     assert next_turn and next_turn["loopx_request"].get("todo_id") == sibling
     result = finish(runtime, next_turn)["response"]["native_loopx"]

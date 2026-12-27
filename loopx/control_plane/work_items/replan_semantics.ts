@@ -895,8 +895,17 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
   const acknowledged = ack.recorded === true && delta.accepted === true &&
     outcomes.some(outcome => VISION_OUTCOMES.some(known => known === outcome)) &&
     acknowledgedAt !== null && gaps.length > 0 && gaps.every(covered => covered);
+  // Intake and waiting-work reviews share a snapshot, not an obligation.
+  // An intake receipt covers that snapshot only for its own accepted revision.
+  const intake = object(request.held_intake);
+  const revision = readDelegationReviewFrontierRevision(INCOMING_DELEGATION_REVIEW_KIND, intake.frontier_revision);
+  const heldIntakeReviewed = revision !== null && formalObligation && intake.obligation_id === delta.obligation_id &&
+    ack.recorded === true && delta.accepted === true && acknowledgedAt !== null &&
+    outcomes.some(outcome => VISION_OUTCOMES.some(known => known === outcome) && satisfying.includes(outcome)) &&
+    checkpoints.some(c => c.kind === INCOMING_DELEGATION_REVIEW_KIND && c.frontier_revision === revision);
   const result: JsonObject = {
     acknowledged,
+    ...(heldIntakeReviewed ? {held_intake_reviewed: true} : {}),
     ...(cooldownExpired ? {cooldown_expired: true, cooldown_seconds: cooldownSeconds} : {}),
     ...(cooldownActive && !cooldownExpired ? {cooldown_active: true, cooldown_seconds: cooldownSeconds} : {}),
   };
