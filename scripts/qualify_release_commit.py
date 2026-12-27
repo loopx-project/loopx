@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if sys.path[0] != str(REPO_ROOT):
@@ -495,28 +495,41 @@ def shard_selection_fingerprint(
     )
 
 
+class _JUnitReport(NamedTuple):
+    sha256: str
+    counts: dict[str, int]
+    cases_sha256: str
+
+
 def _junit_report(
     path: Path, *, publish_to: Path | None = None,
-) -> tuple[str, dict[str, int]] | None:
+) -> _JUnitReport | None:
     """Hash and count the same pytest report, including skip-only shards."""
     try:
         raw = path.read_bytes()
         root = ET.fromstring(raw)
         suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+        cases: list[tuple[str, str, bool]] = []
         passed = failed = skipped = 0
         for suite in suites:
             tests, failures, errors, skips = (
                 int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
             )
+            records = suite.findall("testcase")
             # Check pytest's totals against the same case records on fresh runs and resume.
             if (
                 tests < failures + errors + skips
-                or tests != len(suite.findall("testcase"))
+                or tests != len(records)
                 or failures != len(suite.findall("testcase/failure"))
                 or errors != len(suite.findall("testcase/error"))
                 or skips != len(suite.findall("testcase/skipped"))
             ):
                 return None
+            # Keep duplicates and skip outcomes, ignoring report order and timings.
+            cases.extend(
+                (case.get("classname", ""), case.get("name", ""), case.find("skipped") is not None)
+                for case in records
+            )
             passed += tests - failures - errors - skips
             failed += failures + errors
             skipped += skips
@@ -526,9 +539,12 @@ def _junit_report(
         return None
     if publish_to is not None:
         write_bytes_atomic(publish_to, raw)
-    return hashlib.sha256(raw).hexdigest(), {
+    counts = {
         "passed_count": passed, "failed_count": failed, "skipped_count": skipped,
     }
+    return _JUnitReport(
+        hashlib.sha256(raw).hexdigest(), counts, hashlib.sha256(json.dumps(sorted(cases)).encode()).hexdigest(),
+    )
 
 
 def _reusable_shard(
@@ -558,19 +574,22 @@ def _reusable_shard(
         if not isinstance(source, dict) or source.get("git_dirty") is not False or source != expected_source:
             return None
     report = _junit_report(xml_path)
-    if not report or report[0] != data.get("junit_sha256") or report[1]["failed_count"]:
+    if not report or report.sha256 != data.get("junit_sha256") or report.counts["failed_count"]:
         return None
-    row = {**data, "resumed": True, "counts": report[1]}
+    row = {**data, "resumed": True, "counts": report.counts, "junit_cases_sha256": report.cases_sha256}
     return row if _valid_partition(row) else None
 
 
-def _partition_matches_junit(part: Mapping[str, Any], counts: Mapping[str, int]) -> bool:
+def _partition_matches_junit(
+    part: Mapping[str, Any], counts: Mapping[str, int], cases_sha256: str,
+) -> bool:
     """Each completed item contributes one parent case, even with successful subtests."""
     if not isinstance(part.get("completed"), list):
         return False
     collected, skipped = part.get("collection_skips"), part.get("item_skips")
     return (
-        type(collected) is int and collected >= 0
+        part.get("cases_sha256") == cases_sha256
+        and type(collected) is int and collected >= 0
         and type(skipped) is int and 0 <= skipped <= len(part["completed"])
         and counts.get("skipped_count") == collected + skipped
         and counts.get("passed_count") == len(part["completed"]) - skipped
@@ -579,7 +598,9 @@ def _partition_matches_junit(part: Mapping[str, Any], counts: Mapping[str, int])
 
 def _valid_partition(row: Mapping[str, Any]) -> bool:
     part = row.get("partition")
-    if not isinstance(part, dict) or not _partition_matches_junit(part, row["counts"]):
+    if not isinstance(part, dict) or not _partition_matches_junit(
+        part, row["counts"], row["junit_cases_sha256"],
+    ):
         return False
     size, completed = part.get("size"), part["completed"]
     return (
@@ -760,7 +781,7 @@ def run_preflight(
             attempt.shutdown(runtime_stopper)
         report = _junit_report(root / "report.xml", publish_to=published)
         exit_code = result.returncode
-        if exit_code == 0 and (report is None or report[1]["failed_count"]):
+        if exit_code == 0 and (report is None or report.counts["failed_count"]):
             reason = "is missing or invalid" if report is None else "contains failures or errors"
             print(f"Release preflight JUnit report {reason}. See preflight.log.", file=sys.stderr)
             exit_code = 1
@@ -868,15 +889,18 @@ def _run_shard(
         if measured is not None:
             write_bytes_atomic(timing_cache, measured)
         # Keep the originals until the shard's evidence has been published.
-        if (result.returncode == 0 and report is not None and not report[1]["failed_count"]
-                and isinstance(partition, dict) and _partition_matches_junit(partition, report[1])):
+        if (
+            result.returncode == 0 and report is not None and not report.counts["failed_count"]
+            and isinstance(partition, dict)
+            and _partition_matches_junit(partition, report.counts, report.cases_sha256)
+        ):
             attempt.remove = True
         cleanup = "removed_after_runtime_shutdown" if attempt.remove else "retained_for_diagnosis"
     receipt: dict[str, Any] = {
         "source": dict(source),
         "current_source": current_source,
         "selection_fingerprint": selection_fingerprint,
-        "junit_sha256": report[0] if report else None,
+        "junit_sha256": report.sha256 if report else None,
         "group": group,
         "groups": shards,
         "exit_code": result.returncode,
@@ -893,7 +917,10 @@ def _run_shard(
     if measured is not None:
         receipt["timings_sha256"] = hashlib.sha256(measured).hexdigest()
     write_bytes_atomic(summary_path, (json.dumps(receipt, indent=2) + "\n").encode())
-    return {**receipt, "counts": report[1] if report else {}}, measured
+    return {
+        **receipt, "counts": report.counts if report else {},
+        "junit_cases_sha256": report.cases_sha256 if report else None,
+    }, measured
 
 
 def _load_durations_mapping(raw: bytes) -> dict[str, float]:
@@ -1155,7 +1182,7 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     counts, all_ok = _reduce_shards(output_dir, results)
     if all_ok and not _complete_partition(results):
         print(
-            "Pytest partition is incomplete, overlaps or disagrees with JUnit counts. "
+            "Pytest partition is incomplete, overlaps or disagrees with JUnit cases. "
             "Check shard reports and rerun without --resume if collection changed.",
             file=sys.stderr,
         )

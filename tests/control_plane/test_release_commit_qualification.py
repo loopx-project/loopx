@@ -673,7 +673,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     xml_path.write_text(
         '<?xml version="1.0" encoding="utf-8"?><testsuites>'
         '<testsuite name="pytest" tests="10" errors="0" failures="0" skipped="2" time="1.0">'
-        + "<testcase/>" * 8 + "<testcase><skipped/></testcase>" * 2
+        + '<testcase classname="sample" name="a"/>' * 8
+        + '<testcase classname="sample" name="b"><skipped/></testcase>' * 2
         + "</testsuite></testsuites>\n",
         encoding="utf-8",
     )
@@ -690,9 +691,12 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     }
 
     def with_partition(row, indices, collection="a" * 64, **changes):
+        passed, skipped = (8, 2) if row["group"] == 1 else (4, 1)
+        cases = [("sample", "a", False)] * passed + [("sample", "b", True)] * skipped
         part = {
+            "cases_sha256": hashlib.sha256(json.dumps(cases).encode()).hexdigest(),
             "size": 15, "collection_sha256": collection, "completed": list(indices),
-            "collection_skips": 0, "item_skips": 2 if row["group"] == 1 else 1, **changes,
+            "collection_skips": 0, "item_skips": skipped, **changes,
         }
         return {**row, "partition": part,
                 "partition_digest": "sha256:" + digest([row["junit_sha256"], part])}
@@ -733,6 +737,7 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
         with_partition(receipt, range(10), collection_skips=False),
         with_partition(receipt, range(10), item_skips=1),
         with_partition(receipt, range(11)),
+        with_partition(receipt, range(10), cases_sha256="0" * 64),
     ):
         summary_path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
         assert reuse() is None
@@ -745,7 +750,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
     xml_two = tmp_path / "pytest-shard-2.xml"
     xml_two.write_text(
         '<testsuite name="pytest" tests="5" errors="0" failures="0" skipped="1" time="0.5">'
-        + "<testcase/>" * 4 + "<testcase><skipped/></testcase></testsuite>\n",
+        + '<testcase classname="sample" name="a"/>' * 4
+        + '<testcase classname="sample" name="b"><skipped/></testcase></testsuite>\n',
         encoding="utf-8",
     )
     second = {**receipt, "group": 2, "junit_sha256": hashlib.sha256(xml_two.read_bytes()).hexdigest()}
@@ -822,7 +828,8 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
             "def test_candidate_import():\n"
             "    if not __debug__: pytest.fail('assertions disabled')\n"
             "    assert Path(loopx.__file__).resolve().parent.parent == Path.cwd()\n"
-            "def test_skip_b(): pytest.skip('ok')\n"
+            "@pytest.mark.parametrize('value', [1], ids=['nested::[a&b]'])\n"
+            "def test_skip_b(value): pytest.skip('ok')\n"
         ),
     })
 
@@ -1286,7 +1293,7 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
 def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("DROP_RELEASE_CASE", raising=False)
+    monkeypatch.delenv("RELEASE_CASE_FAULT", raising=False)
     monkeypatch.delenv("REVERSE_CASES", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 6)
     qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
@@ -1308,11 +1315,15 @@ def pytest_collection_modifyitems(config, items):
         items.reverse()
 
 def pytest_unconfigure(config):
-    if config.option.group == 2 and os.environ.get("DROP_RELEASE_CASE"):
+    if config.option.group == 2 and os.environ.get("RELEASE_CASE_FAULT"):
         report = ET.parse(config.option.xmlpath)
         suite = report.find("testsuite")
-        suite.remove(next(case for case in suite.findall("testcase") if case.find("skipped") is None))
-        suite.set("tests", str(int(suite.get("tests")) - 1))
+        case = next(case for case in suite.findall("testcase") if case.find("skipped") is None)
+        if os.environ["RELEASE_CASE_FAULT"] == "drop":
+            suite.remove(case)
+            suite.set("tests", str(int(suite.get("tests")) - 1))
+        else:
+            case.set("name", "test_a")
         report.write(config.option.xmlpath)
 """,
     })
@@ -1340,12 +1351,14 @@ def pytest_unconfigure(config):
     second.write_text('{"unrelated": 999}')
     # A skipped module leaves a nonempty, internally consistent report even
     # when the writer drops the only executed case and updates its total.
-    monkeypatch.setenv("DROP_RELEASE_CASE", "1")
-    assert run(expected=1) == [True, False]
-    assert "partition" in capsys.readouterr().err
-    assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
-    assert json.loads(merged.read_text()) == original
-    monkeypatch.delenv("DROP_RELEASE_CASE")
+    # Substituting the other shard's test even preserves all the counts.
+    for fault in ("drop", "substitute"):
+        monkeypatch.setenv("RELEASE_CASE_FAULT", fault)
+        assert run(expected=1) == [True, False]
+        assert "partition" in capsys.readouterr().err
+        assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
+        assert json.loads(merged.read_text()) == original
+    monkeypatch.delenv("RELEASE_CASE_FAULT")
     assert run() == [True, False]
     wave = json.loads((out / "pytest-shards-process-summary.json").read_text())
     assert wave["summary"] == {"passed_count": 2, "skipped_count": 2, "failed_count": 0}
