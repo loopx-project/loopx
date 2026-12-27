@@ -9,6 +9,7 @@
  * `other_agent_frontier_v0` selection, and O(1) batch ledger assembly.
  */
 
+import { stripPythonWhitespace } from "../coordination/python_whitespace.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   requireJsonObject,
@@ -95,13 +96,13 @@ function unicodeCompare(left: string, right: string): number {
 
 export function normalizeEventKind(value: unknown): string {
   if (typeof value !== "string") return "";
-  return value.trim().toLowerCase().replaceAll("-", "_");
+  return stripPythonWhitespace(value).toLowerCase().replaceAll("-", "_");
 }
 
 /** Parse ISO timestamps matching Python's `datetime` UTC representable range. */
 export function parseChronologyMicros(value: unknown): bigint | null {
   if (typeof value !== "string") return null;
-  const trimmed = value.trim();
+  const trimmed = stripPythonWhitespace(value);
   if (!trimmed) return null;
   const parsed = parseTodoTimestampMicros(trimmed);
   if (
@@ -153,7 +154,7 @@ export function projectEvidenceLogReadReceipt(event: JsonObject): JsonObject | n
   if (normalizeEventKind(event.event_kind) !== "evidence_log_read") {
     return null;
   }
-  const status = typeof event.status === "string" ? event.status.trim() : "";
+  const status = typeof event.status === "string" ? stripPythonWhitespace(event.status) : "";
   if (status !== "completed" && status !== "failed") {
     return null;
   }
@@ -280,18 +281,28 @@ function eventMatches(
   return true;
 }
 
+function needleMentionsTodo(needle: unknown, todoId: string): boolean {
+  if (normalizeTodoId(needle) === todoId) return true;
+  if (Array.isArray(needle)) {
+    for (const item of needle) {
+      if (needleMentionsTodo(item, todoId)) return true;
+    }
+    return false;
+  }
+  return extractTodoIds(needle).includes(todoId);
+}
+
 function runMentionsTodo(run: JsonObject, todoId: string): boolean {
-  const structured = String(run.raw_todo_id ?? run.todo_id ?? "").trim();
+  const structured = stripPythonWhitespace(
+    String(run.raw_todo_id ?? run.todo_id ?? ""),
+  );
   if (structured) return structured === todoId;
   for (const needle of [
     run.raw_classification ?? run.classification,
     run.raw_recommended_action ?? run.recommended_action,
     run.raw_health_check ?? run.health_check,
   ]) {
-    if (
-      normalizeTodoId(needle) === todoId ||
-      extractTodoIds(needle).includes(todoId)
-    ) {
+    if (needleMentionsTodo(needle, todoId)) {
       return true;
     }
   }

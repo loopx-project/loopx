@@ -233,3 +233,74 @@ test("runtime.agent_evidence_history.project handler dispatches and fails closed
     /events must be an array/,
   );
 });
+
+test("uppercase Todo IDs in list fields match while structured todo_id takes precedence, and receipt status uses Python strip", async () => {
+  const batchResp = (await dispatchEffectRuntimeMethod(
+    handlers,
+    "runtime.agent_evidence_history.project",
+    {
+      schema_version: AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA,
+      operation: "build_evidence_logs_batch",
+      goal_id: "goal-list",
+      agent_ids: ["agent-1"],
+      todo_id: "todo_abcdef123456",
+      limit: 6,
+      rollout_events: [],
+      history_runs: [
+        {
+          goal_id: "goal-list",
+          agent_id: "agent-1",
+          generated_at: "2026-08-18T02:00:00Z",
+          recommended_action: ["TODO_ABCDEF123456"],
+        },
+        {
+          goal_id: "goal-list",
+          agent_id: "agent-1",
+          todo_id: "todo_other9999999",
+          generated_at: "2026-08-18T03:00:00Z",
+          recommended_action: ["TODO_ABCDEF123456"],
+        },
+      ],
+    },
+  )) as Record<string, unknown>;
+  const logsByAgent = batchResp.logs_by_agent as Record<string, Record<string, unknown>>;
+  assert.equal(logsByAgent["agent-1"].run_history_ref_count, 1);
+
+  const bomReceipt = (await dispatchEffectRuntimeMethod(
+    handlers,
+    "runtime.agent_evidence_history.project",
+    {
+      schema_version: AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA,
+      operation: "read_receipt",
+      event: {
+        event_kind: "evidence_log_read",
+        status: "\ufeffcompleted",
+        goal_id: "goal-list",
+        agent_id: "agent-1",
+        event_id: "ev-bom",
+        recorded_at: "2026-08-18T02:00:00Z",
+        details: { command: "loopx evidence-log" },
+      },
+    },
+  )) as Record<string, unknown>;
+  assert.equal(bomReceipt.receipt, null);
+
+  const nelReceipt = (await dispatchEffectRuntimeMethod(
+    handlers,
+    "runtime.agent_evidence_history.project",
+    {
+      schema_version: AGENT_EVIDENCE_HISTORY_POLICY_REQUEST_SCHEMA,
+      operation: "read_receipt",
+      event: {
+        event_kind: "evidence_log_read",
+        status: "\u0085completed",
+        goal_id: "goal-list",
+        agent_id: "agent-1",
+        event_id: "ev-nel",
+        recorded_at: "2026-08-18T02:00:00Z",
+        details: { command: "loopx evidence-log" },
+      },
+    },
+  )) as Record<string, unknown>;
+  assert.equal((nelReceipt.receipt as Record<string, unknown>).status, "completed");
+});

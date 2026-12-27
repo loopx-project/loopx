@@ -534,3 +534,59 @@ def test_build_agent_scoped_evidence_logs_batch_and_uppercase_todo_normalization
     )
     assert calls == [("runtime.agent_evidence_history.project", "build_evidence_logs_batch")]
     assert all(log["matched_count"] == 0 and log["other_agent_frontier"]["item_count"] == 0 for log in empty_batch.values())
+
+
+def test_uppercase_todo_id_in_list_and_receipt_python_whitespace_parity() -> None:
+    from loopx.control_plane.runtime.agent_evidence_history import (
+        build_agent_scoped_evidence_logs_batch,
+        evidence_log_read_receipt,
+    )
+
+    history_runs = [
+        {
+            "goal_id": "goal-list",
+            "agent_id": "agent-1",
+            "generated_at": "2026-08-18T02:00:00Z",
+            "recommended_action": ["TODO_ABCDEF123456"],
+        },
+        {
+            "goal_id": "goal-list",
+            "agent_id": "agent-1",
+            "todo_id": "todo_other9999999",
+            "generated_at": "2026-08-18T03:00:00Z",
+            "recommended_action": ["TODO_ABCDEF123456"],
+        },
+    ]
+
+    single = build_agent_scoped_evidence_log(
+        goal_id="goal-list",
+        agent_id="agent-1",
+        todo_id="todo_abcdef123456",
+        rollout_events=[],
+        history_runs=history_runs,
+        limit=6,
+    )
+    batched = build_agent_scoped_evidence_logs_batch(
+        goal_id="goal-list",
+        agent_ids=["agent-1"],
+        todo_id="todo_abcdef123456",
+        rollout_events=[],
+        history_runs=history_runs,
+        limit=6,
+    )["agent-1"]
+    assert len(single["ledger"]) == 1
+    assert single["ledger"][0]["recorded_at"] == "2026-08-18T02:00:00Z"
+    assert batched == single
+
+    base_event = {
+        "event_kind": "evidence_log_read",
+        "goal_id": "goal-list",
+        "agent_id": "agent-1",
+        "event_id": "ev-1",
+        "recorded_at": "2026-08-18T02:00:00Z",
+        "details": {"command": "loopx evidence-log"},
+    }
+    assert evidence_log_read_receipt({**base_event, "status": "\ufeffcompleted"}) is None
+    nel_receipt = evidence_log_read_receipt({**base_event, "status": "\u0085completed"})
+    assert nel_receipt is not None
+    assert nel_receipt["status"] == "completed"
