@@ -2,6 +2,7 @@
  * The CLI includes Host execution and independent Turn validation. */
 import {canonicalTaskLease} from "../coordination/task_lease_state.ts";
 import {leaseEpoch, leaseIsActive, leaseVersion, normalizeTtl, type LeaseRecord} from "../work_items/task_lease_acquire.ts";
+import {leaseRenewalWindowMs} from "../work_items/task_lease_record.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {runHostProcess, type HostProcessRequest, type HostProcessResult, type HostProcessOutput,
@@ -155,8 +156,9 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
     // Do not spend half the remaining recovery window waiting again. After
     // renewal keep the bounded cadence even for second-rounded short leases.
     const maxProofIntervalMs = context.max_proof_interval_ms ?? DEFAULT_MAX_LEASE_PROOF_INTERVAL_MS;
+    const renewalWindowMs = leaseRenewalWindowMs(context.ttl_seconds);
     const halfRemaining = Math.floor(remaining / 2);
-    const untilMidpoint = Math.ceil(remaining - context.ttl_seconds * 500);
+    const untilMidpoint = Math.ceil(remaining - renewalWindowMs);
     renewalTimer = setTimeout(() => {
       pending = (async () => {
         try {
@@ -164,7 +166,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
           // long-lived lease on every observation. Renew in its latter half;
           // this leaves the same retry/deadline supervision for short leases.
           const remaining = (provedExpiry ?? 0) - timeBeforeExpiry();
-          const renew = remaining <= context.ttl_seconds * 500;
+          const renew = remaining <= renewalWindowMs;
           if (renew) {
             const argv = [...context.renew_argv, "--expected-version", String(leaseVersion(lease)),
               "--ttl-seconds", String(context.ttl_seconds)];

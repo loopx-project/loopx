@@ -1,7 +1,12 @@
 import type {JsonObject} from "../effect_program.ts";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {requireJsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 
 export const TASK_LEASE_SCHEMA_VERSION = "task_lease_v0";
+export const TASK_LEASE_RENEWAL_SCHEDULE_SCHEMA_VERSION = "task_lease_renewal_schedule_v0";
+export const TASK_LEASE_RENEWAL_SCHEDULE_REQUEST_SCHEMA =
+  "loopx_task_lease_renewal_schedule_request_v0";
 export const DEFAULT_TASK_LEASE_TTL_SECONDS = 3 * 60 * 60;
 export const LEASE_WORKSPACE_DIVERGENCE = {
   code: "lease_workspace_divergence",
@@ -102,4 +107,100 @@ export function leaseIsActive(lease: LeaseRecord | null, at: Date): boolean {
     );
   }
   return expiresAt.valueOf() > at.valueOf();
+}
+
+export interface TaskLeaseRenewalSchedule extends JsonObject {
+  schema_version: typeof TASK_LEASE_RENEWAL_SCHEDULE_SCHEMA_VERSION;
+  status: "not_active" | "renew_now" | "wait";
+  ttl_seconds: number | null;
+  remaining_ms: number | null;
+  renew_in_ms: number | null;
+  midpoint_ms: number | null;
+}
+
+/** Renew in the latter half of the lease TTL (shared by leased Host supervision
+ * and in-process Turn lease keepalive). */
+export function leaseRenewalWindowMs(ttlSeconds: number): number {
+  return ttlSeconds * 500;
+}
+
+export function evaluateTaskLeaseRenewalSchedule(
+  lease: LeaseRecord | null,
+  at: Date,
+  ttlOverrideSeconds?: number | null,
+): TaskLeaseRenewalSchedule {
+  if (!leaseIsActive(lease, at)) {
+    return {
+      schema_version: TASK_LEASE_RENEWAL_SCHEDULE_SCHEMA_VERSION,
+      status: "not_active",
+      ttl_seconds: null,
+      remaining_ms: null,
+      renew_in_ms: null,
+      midpoint_ms: null,
+    };
+  }
+  const ttl =
+    ttlOverrideSeconds ??
+    leaseInteger(lease, "acquire_ttl_seconds") ??
+    DEFAULT_TASK_LEASE_TTL_SECONDS;
+  if (!Number.isSafeInteger(ttl) || ttl < 1) {
+    throw new EffectRuntimeRequestError("ttl_override_seconds must be a positive integer");
+  }
+  const expiresAt = parseIsoTimestamp(String(lease!.expires_at))!;
+  const remainingMs = Math.max(0, expiresAt.valueOf() - at.valueOf());
+  const midpointMs = leaseRenewalWindowMs(ttl);
+  if (remainingMs <= midpointMs) {
+    return {
+      schema_version: TASK_LEASE_RENEWAL_SCHEDULE_SCHEMA_VERSION,
+      status: "renew_now",
+      ttl_seconds: ttl,
+      remaining_ms: remainingMs,
+      renew_in_ms: 0,
+      midpoint_ms: midpointMs,
+    };
+  }
+  return {
+    schema_version: TASK_LEASE_RENEWAL_SCHEDULE_SCHEMA_VERSION,
+    status: "wait",
+    ttl_seconds: ttl,
+    remaining_ms: remainingMs,
+    renew_in_ms: Math.max(1, remainingMs - midpointMs),
+    midpoint_ms: midpointMs,
+  };
+}
+
+export function handleEvaluateTaskLeaseRenewalSchedule(
+  value: unknown,
+): TaskLeaseRenewalSchedule {
+  const input = requireJsonObject(value, "task lease renewal schedule request");
+  if (input.schema_version !== TASK_LEASE_RENEWAL_SCHEDULE_REQUEST_SCHEMA) {
+    throw new EffectRuntimeRequestError(
+      `schema_version must be ${TASK_LEASE_RENEWAL_SCHEDULE_REQUEST_SCHEMA}`,
+    );
+  }
+  const rawLease = input.lease;
+  const lease =
+    rawLease === null || rawLease === undefined
+      ? null
+      : (requireJsonObject(rawLease, "lease") as LeaseRecord);
+  let at = new Date();
+  if (input.now !== undefined && input.now !== null) {
+    if (typeof input.now !== "string") {
+      throw new EffectRuntimeRequestError("now must be an ISO timestamp string");
+    }
+    const parsed = parseIsoTimestamp(input.now);
+    if (parsed === null) {
+      throw new EffectRuntimeRequestError("now must be a valid ISO timestamp");
+    }
+    at = parsed;
+  }
+  let ttlOverride: number | null = null;
+  if (input.ttl_override_seconds !== undefined && input.ttl_override_seconds !== null) {
+    const rawTtl = input.ttl_override_seconds;
+    if (typeof rawTtl !== "number" || !Number.isSafeInteger(rawTtl) || rawTtl < 1) {
+      throw new EffectRuntimeRequestError("ttl_override_seconds must be a positive integer");
+    }
+    ttlOverride = rawTtl;
+  }
+  return evaluateTaskLeaseRenewalSchedule(lease, at, ttlOverride);
 }
