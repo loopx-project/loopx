@@ -392,6 +392,7 @@ export function createEffectRuntimeHandlers(
     ["work_item.delivery_claim.validate", lazyHandler(() => import("./work_items/delivery_outcome.ts"), ({validateDeliveryClaim}) => validateDeliveryClaim)],
     ["work_item.autonomous_replan_ack_history.project", lazyHandler(() => import("./work_items/autonomous_replan_ack_history_policy.ts"), ({evaluateAutonomousReplanAckHistoryPolicy}) => evaluateAutonomousReplanAckHistoryPolicy)],
     ["work_item.goal_route_hint.project", lazyHandler(() => import("./work_items/goal_route_hint_policy.ts"), ({projectGoalRouteHint}) => projectGoalRouteHint)],
+    ["work_item.attention_routing.evaluate", lazyHandler(() => import("./work_items/attention_routing_policy.ts"), ({evaluateAttentionRoutingPolicy}) => evaluateAttentionRoutingPolicy)],
     ["goal.vision_checkpoint.evaluate", lazyHandler(() => import("./goals/vision_checkpoint.ts"), ({buildVisionCheckpoint}) => buildVisionCheckpoint)],
     ["goal.checkpoint_read_context.resolve", lazyHandler(() => import("./goals/checkpoint_authority.ts"), ({resolveCheckpointReadContext}) => resolveCheckpointReadContext)],
     ["goal.checkpoint_read_context.commit", lazyHandler(() => import("./goals/checkpoint_commit.ts"), ({commitCheckpoint}) => commitCheckpoint)],
