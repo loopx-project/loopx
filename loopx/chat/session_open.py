@@ -34,7 +34,7 @@ from ..attached_session import (
 from ..capabilities.manager_context.chat_history import StewardPageChanged
 from ..capabilities.manager_runtime import manager_runtime_session_fields
 from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
-from ..capabilities.native_chat.startup_timing import slow_startup
+from ..control_plane.runtime.startup_timing import slow_startup
 from ..capabilities.native_chat.conversation_binding_contracts import ProjectStewardPage
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter,

@@ -19,8 +19,10 @@ def _automatic_review(steward, tmp_path, monkeypatch, provider):
     store, runtime, *_ = steward
     service, sid, owner, _ = _due_review(steward, tmp_path, monkeypatch, provider)
     agent, goal = owner["agent_id"], owner["goal_id"]
-    cli(runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--text", "Check the follow-up.",
-        "--claimed-by", agent, "--action-kind", "validate", "--execute")
+    followup = cli(
+        runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--text", "Check the follow-up.",
+        "--claimed-by", agent, "--action-kind", "validate", "--execute",
+    )["todo_id"]
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
     actor = service._request(sid, agent, "preview")["actor"]
     send = CodexAppServerAdapter.start_native_task_turn
@@ -30,14 +32,81 @@ def _automatic_review(steward, tmp_path, monkeypatch, provider):
         calls.append(policy["type"])
         send(adapter, prompt, sink, policy, **kwargs)
         data = prompt.split("Steward governance replan context (data):\n", 1)[1]
-        return {"message": json.dumps(_decision(json.JSONDecoder().raw_decode(data)[0]))}
+        decision = _decision(json.JSONDecoder().raw_decode(data)[0])
+        vision = json.loads(decision["agent_vision_json"])
+        vision.setdefault("todo_delta", []).append(f"retain:{followup}")
+        return {"message": json.dumps({**decision, "agent_vision_json": json.dumps(vision)})}
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
     return service, sid, actor, calls
 
 
+def _change_registry_before_write(patch, runtime, goal):
+    from loopx.authority import register_authority_source
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+
+    lifetime = FirstPartyHostGoalAdmission.running_lifetime
+
+    def publish_material(admission, *, operation):
+        if operation == "turn_settlement_prepare":
+            register_authority_source(
+                registry_path=runtime.registry_path, goal_id=goal, source_id="candidate", source_ref=None,
+                source_kind="doc", role="proposed_design", freshness="current", owner_status="proposed",
+                gate_status="owner_review_pending", boundary="private_redacted", revision="1",
+                conflict_rule=None, topic="draft", dry_run=False,
+            )
+        return lifetime(admission, operation=operation)
+
+    patch.setattr(FirstPartyHostGoalAdmission, "running_lifetime", publish_material)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_contended_review_finishes_original_write_once(steward, tmp_path, monkeypatch, provider):
+def test_registry_change_after_selection_recovers_only_original_answer(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat import managed_progress as progress
+    from loopx.capabilities.native_chat.managed_retry import choice_operation
+    from test_managed_displaced_progress import _active, _add_sibling, _select_task
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    store, runtime, *_ = steward
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    root, goal = runtime.coordination_runtime_root, actor["goal_id"]
+    sibling = _add_sibling(runtime, actor)
+    choices = _active(service, actor)
+    calls = _select_task(monkeypatch, tid)
+    with monkeypatch.context() as patch:
+        _change_registry_before_write(patch, runtime, goal)
+        accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id=choice_operation(choices),
+                                           _automatic=True, _advancement_choices=choices)
+        assert created
+        turn = finish(runtime, accepted)
+    failure, request = turn["response"]["native_loopx"], turn["loopx_request"]
+    assert failure["error_code"] == "stale_goal_authority" and failure["agent_selection"]["todo_id"] == tid
+    facts = progress._settlement_facts(service, turn, failure, root)
+    assert facts["lease"]["status"] == "released" and facts["writeback_attempt"] is None
+    for key, patch in (("failure", {"agent_selection": {"host_invoked": True, "todo_id": sibling}}),
+                       ("lease", {"lease_epoch": facts["lease"]["lease_epoch"] + 1}),
+                       ("todo", {"content_revision": "sha256:" + "0" * 64}),
+                       ("observed_effects", {"recorded": True}), ("failure", {"replayed": False})):
+        altered = {**facts, key: {**facts[key], **patch}}
+        assert not service.admit(request, progress_settlement=altered)["resume_progress"]
+    saved = capture.read_bytes()
+    assert progress.settle_idle_progress(service, request["actor"])
+    assert not progress.settle_idle_progress(service, request["actor"])
+    result = progress.recovered_progress(store, turn)
+    assert result and result["receipt"]["lineage"]["todo_id"] == tid
+    assert result["resume_turn_key"] == failure["resume_turn_key"]
+    assert calls == ["readOnly", "workspaceWrite"] and capture.read_bytes() == saved
+    index = root / "goals" / goal / "runs" / "index.jsonl"
+    rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == facts["identity"]]
+    assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("error", ["lock_acquire_timeout", "stale_goal_authority"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_interrupted_review_finishes_original_write_once(steward, tmp_path, monkeypatch, provider, error, changed):
+    from loopx.capabilities.native_chat.managed_route import _reviewed_work
     from loopx.capabilities.native_chat import managed_progress as progress
     from loopx.cli_commands import turn_run_once
     from loopx.file_lock import exclusive_file_lock
@@ -56,18 +125,59 @@ def test_contended_review_finishes_original_write_once(steward, tmp_path, monkey
             pytest.fail("concurrent writer admitted")
 
     with monkeypatch.context() as patch:
-        patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
+        if error == "lock_acquire_timeout":
+            patch.setattr(turn_run_once, "refresh_turn_candidate", contend)
+        else:
+            _change_registry_before_write(patch, runtime, goal)
         turn = finish(runtime, continuation.advance_idle_session(service, actor))
     failure = turn["response"]["native_loopx"]
-    assert failure["error_code"] == "lock_acquire_timeout"
+    assert failure["error_code"] == error
     path = turn_journal_path(root, goal_id=goal, turn_key=failure["resume_turn_key"])
     original = load_turn_journal(path)
     assert original["task_validation"]["ok"] and original["status"] == "in_progress"
+    if changed:
+        due = cli(runtime, "todo", "add", "--goal-id", goal, "--role", "agent", "--text", "Review a new dependency.",
+                  "--claimed-by", actor["agent_id"], "--action-kind", "validate", "--status", "deferred",
+                  "--resume-when", "resume_at:2000-01-01T00:00:00Z", "--execute")["todo_id"]
     guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
     packet = guard["replan_action_packet"]
     facts = progress._settlement_facts(service, turn, failure, root, review=packet)
+    assert (facts["writeback_attempt"] is None) == (error == "stale_goal_authority")
+    if changed:
+        assert facts["current_context"] != facts["context"] and facts["current_obligation"] == facts["obligation"]
+        assert not service.admit(turn["loopx_request"], progress_settlement=facts)["resume_progress"]
+        from loopx.capabilities.native_chat.managed_retry import _journal_observation
+        from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
+
+        proof = _journal_observation(runtime, actor, turn, failure, review=True)
+        checks = [ScheduledTurnCheck(failure, review_observation={**proof, **change}) for change in (
+            {"pending_writeback": False}, {"observed_effects": {**proof["observed_effects"], "recorded": True}},
+            {"cited": facts["current_context"]}, {"request_instance": "other"}, {"host_failure": {}},
+            {"journal_result_kind": "wait"}, {"route": {**proof["route"], "selected_todo": {}}},
+        )]
+        checks.append(ScheduledTurnCheck({**failure, "effects": {**failure["effects"], "quota_spent": True}},
+                                         review_observation=proof))
+        assert not any(scheduled_turn_followups(guard, checks, actor=actor, obligation=facts["obligation"], wait_count=1))
+        updated = finish(runtime, continuation.advance_idle_session(service, actor))
+        answer = updated["response"]["native_loopx"]
+        assert answer["ok"] and updated["client_turn_id"] == turn["client_turn_id"] + ".review.1"
+        assert calls == ["readOnly", "readOnly"] and load_turn_journal(path) == original
+        assert due in _reviewed_work(runtime, actor, updated)
+        rows = [r for r in map(json.loads, index.read_text().splitlines())
+                if (r.get("settlement_identity") or {}).get("replan_obligation_id") == facts["obligation"]]
+        assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
+        assert all(r["settlement_identity"] != facts["identity"] for r in rows)
+        return
+    assert not _reviewed_work(runtime, actor, turn)
+    if error == "stale_goal_authority":
+        for change in ({"effects": {**failure["effects"], "quota_spent": True}}, {"replayed": False},
+                       {"turn_start_capability_hook_dispatch": None}, {"agent_selection": {}}):
+            altered = {**facts, "failure": {**facts["failure"], **change}}
+            assert not service.admit(turn["loopx_request"], progress_settlement=altered)["resume_progress"]
     for change in ({"current_context": "stale"}, {"current_obligation": "different"}, {"pending_writeback": False},
-                   {"writeback_attempt": {**facts["writeback_attempt"], "effect_ref": "other"}},
+                   {"writeback_attempt": {"status": "prepared", "effect_ref": "other"}},
+                   {"inspection": {**facts["inspection"], "recorded_effects": {}}},
+                   {"failure": {**facts["failure"], "error_code": "goal_stopped"}},
                    {"observed_effects": {**facts["observed_effects"], "recorded": True}},
                    {"observed_effects": {}}, {"later": []}):
         assert not service.admit(turn["loopx_request"], progress_settlement={**facts, **change})["resume_progress"]
@@ -80,6 +190,8 @@ def test_contended_review_finishes_original_write_once(steward, tmp_path, monkey
     identity = original["plan"]["transaction"]["settlement_plan"]["identity"]
     rows = [r for r in map(json.loads, index.read_text().splitlines()) if r.get("settlement_identity") == identity]
     assert len(rows) == 2 and rows[-1]["classification"] == "quota_slot_spent"
+    retained, = saved["host_result"]["agent_vision"]["todo_delta"]
+    assert _reviewed_work(runtime, actor, turn) == {retained.removeprefix("retain:")}
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

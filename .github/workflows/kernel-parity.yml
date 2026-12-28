@@ -26,6 +26,8 @@ on:
       - "tests/control_plane/turn_interruption_driver.py"
       - "tests/control_plane/test_verify_tree_release_invariants.py"
       - "tests/control_plane/test_turn_interruption_recovery.py"
+      - "tests/control_plane_ts/quota_spend_commit.test.ts"
+      - "tests/control_plane_ts/quota_void_commit.test.ts"
       - "package-lock.json"
   workflow_dispatch:
 permissions:
@@ -55,6 +57,10 @@ jobs:
           node regression/SettlementParity.mjs
           node regression/LifetimeParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
+      - name: Exercise native quota recovery across interrupted appends
+        run: >-
+          node --test tests/control_plane_ts/quota_spend_commit.test.ts
+          tests/control_plane_ts/quota_void_commit.test.ts
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"

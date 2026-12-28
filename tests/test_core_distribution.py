@@ -237,6 +237,9 @@ for name in (
     "loopx.control_plane.status.goal_source",
 ):
     importlib.import_module(name)
+from loopx.control_plane.chat_turn_acceptance import CHAT_IMAGE_MAX_COUNT
+from loopx.extensions.lark import private_answer_images
+assert private_answer_images.CHAT_IMAGE_MAX_COUNT == CHAT_IMAGE_MAX_COUNT
 from loopx.cli_commands.update_artifact import standalone_source
 assert "REPOSITORY_PATTERN = " in standalone_source()
 '''

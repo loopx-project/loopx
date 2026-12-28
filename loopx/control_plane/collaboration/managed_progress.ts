@@ -7,7 +7,8 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
+  awaitingScheduler, interruptedSchedulerRead, pendingReviewWrite, recoverableWrite, unpreparedWrite,
+  matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -107,19 +108,6 @@ function independentReplies(
   return true;
 }
 
-function recoverableWrite(facts: JsonObject, effectId: string, {stale = false, allowReceipt = false} = {}): boolean {
-  // Core restores a missing refresh event from the original run. A run alone
-  // never authorizes another write, a different binding or a second debit.
-  const receiptOnly = allowReceipt && facts.pending_writeback === false;
-  const attempt = jsonObject(facts.writeback_attempt);
-  return (stale || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
-    && isDeepStrictEqual(facts.observed_effects, {
-      writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
-      phase: receiptOnly ? "settlement_pending" : "open",
-      run: receiptOnly ? {settlement_identity: facts.identity} : null,
-    });
-}
-
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
 ): {lease_key?: string; retry_spend?: true} | null {
@@ -187,11 +175,10 @@ export function recoverableProgress(
   // observations, the bound effect and durable readback must agree below.
   const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
     || failure.error_code === "request_too_large");
-  if (replan && lockTimeout && interruptedWrite) {
+  if (replan && interrupted) {
     return currentReview && validation.validator_kind === "callback"
-      && journal.result_kind === journal.host_result_kind && preparedWriteback(inspection)
-      && facts.pending_writeback === true && recoverableWrite(facts, bound.effect_id)
-      ? {retry_spend: true} : null;
+      && journal.result_kind === journal.host_result_kind
+      && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
   }
   if (replan) {
     const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
@@ -218,10 +205,11 @@ export function recoverableProgress(
     && rejectedSettlement(failure, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
   const debitRace = retry && retryableDebit(facts, failure, inspection, spendRef);
-  const staleWrite = retry && inspection.last_recovery === null
-    && failure.error_code === "quota_canonical_source_changed"
-    && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
-    && facts.pending_writeback === true && facts.later === undefined;
+  const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
+    (interrupted && unpreparedWrite(failure, inspection, facts) && prior._automatic_continuation === true && journal.result_kind === "validated_progress"
+      && journal.host_result_kind === journal.result_kind)
+    || (retry && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
+      && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null));
   // A repair is a validated request for further work, never a completed task.
   // Expiry alone says nothing about delivery. Require the same original prepared
   // effect as a lock timeout, but retain the expired-generation lease check below.
@@ -282,7 +270,7 @@ export function recoverableProgress(
     return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
   if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
-    stale: staleWrite,
+    unprepared: staleWrite,
     allowReceipt: prepared && !repair && !displaced && prior._automatic_continuation === true,
   })) return null;
   if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))

@@ -418,12 +418,29 @@ def _fields(source: Mapping[str, Any], *names: str) -> dict[str, Any]:
     return {name: source[name] for name in names if name in source}
 
 
+def writeback_facts(readback: QuotaSettlementReadback, bound: SettlementIdentity, attempts: Mapping[str, Any]) -> dict[str, Any]:
+    basis: dict[str, Any] = {}
+    basis["writeback_attempt"] = attempts.get("durable_writeback")
+    basis["pending_writeback"] = readback.pending_writeback_for(bound)
+    basis["observed_effects"] = {
+        "writeback": readback.writeback.failure.kind.value if readback.writeback.failure else None,
+        "spend": readback.spend.failure.kind.value if readback.spend.failure else None,
+        "phase": readback.replay_phase.value,
+        "run": None if readback.writeback_run is None else _fields(readback.writeback_run, "settlement_identity"),
+        "recorded": any(row is not None for row in (
+            readback.writeback_event, readback.spend_run, readback.spend_event,
+            readback.completion_event, readback.supersede_event,
+        )),
+    }
+    return basis
+
+
 def _settlement_facts(
     service: Any, turn: dict[str, Any], failure: dict[str, Any], root: Path,
     *, later: list[dict[str, Any]] | None = None,
     review: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    from ...control_plane.turn_driver.loop_controller import selection_facts
+    from ...control_plane.turn_driver.loop_controller import interrupted_execution_facts, selection_facts
 
     request = turn["loopx_request"]
     actor = request["actor"]
@@ -481,7 +498,10 @@ def _settlement_facts(
         basis["prior"]["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
         basis["invocation"] = failure
         return basis
-    basis["failure"].update(selection_facts(failure))
+    if "status" not in failure:
+        basis["failure"] = interrupted_execution_facts(failure)
+    else:
+        basis["failure"].update(selection_facts(failure))
     lease_failure = failure.get("error_code") == "refresh_task_lease_unavailable"
     repair_readback = lease_failure and basis["journal"]["host_result_kind"] == "repair_required"
     if not lease_failure or repair_readback:
@@ -528,18 +548,7 @@ def _settlement_facts(
                 basis["pending_spend"] = readback.pending_spend_for(bound)
             basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
             return basis
-        basis["writeback_attempt"] = attempts.get("durable_writeback")
-        basis["pending_writeback"] = readback.pending_writeback_for(bound)
-        basis["observed_effects"] = {
-            "writeback": readback.writeback.failure.kind.value if readback.writeback.failure else None,
-            "spend": readback.spend.failure.kind.value if readback.spend.failure else None,
-            "phase": readback.replay_phase.value,
-            "run": None if readback.writeback_run is None else _fields(readback.writeback_run, "settlement_identity"),
-            "recorded": any(row is not None for row in (
-                readback.writeback_event, readback.spend_run, readback.spend_event,
-                readback.completion_event, readback.supersede_event,
-            )),
-        }
+        basis.update(writeback_facts(readback, bound, attempts))
     if obligation:
         return basis
     from ...control_plane.quota.execution_preparation import progress_writeback_source

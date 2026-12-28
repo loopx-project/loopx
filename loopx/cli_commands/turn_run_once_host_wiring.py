@@ -16,6 +16,7 @@ from ..control_plane.goals.first_party_host_admission import (
 )
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
 from ..control_plane.quota.settlement import (
+    QuotaSettlementReadback,
     SettlementIdentity,
     SettlementStepKind,
     read_heartbeat_settlement,
@@ -719,15 +720,32 @@ def build_turn_settlement_callbacks(
             ),
         )
 
+    def original_settlement() -> QuotaSettlementReadback:
+        from .turn_settlement_probes import read_original_settlement
+
+        return read_original_settlement(
+            runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
+        )
+
     def spend_once(effect_ref: str) -> dict[str, object]:
         require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
+        debit_source = source or "adapter"
+        # A CLI refresh can settle the original Turn before its adapter resumes.
+        # Replay that exact debit with the host source, preserving fresh adapter writes.
+        if not source and getattr(args, "resume_turn_key", None):
+            original = original_settlement()
+            host_source = quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
+            if (original.spend_run and original.spend_run.get("turn_instance_id") == work.turn_instance_id
+                    and original.spend_run.get("effect_ref") == effect_ref
+                    and (original.progress or {}).get("quota_spend_source") == host_source):
+                debit_source = host_source
         spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
             **publication_constraints(),
             goal_id=args.goal_id,
             slots=1,
             execute=True,
-            source=source or "adapter",
+            source=debit_source,
             agent_id=args.agent_id,
             workspace_path=workspace.delivery_path,
             todo_id=todo,
@@ -755,11 +773,7 @@ def build_turn_settlement_callbacks(
             if (not todo or not timeout.waited_for("quota_spend_commit")
                     or effect_ref != work.effect_id + "#quota_spend"):
                 raise
-            from .turn_settlement_probes import read_original_settlement
-
-            original = read_original_settlement(
-                runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
-            )
+            original = original_settlement()
             if not original.pending_spend_for(work):
                 raise
             retry = True
