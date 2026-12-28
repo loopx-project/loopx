@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .turn_action_selection import NativeTaskSelector
 
+from ..control_plane.runtime.startup_timing import turn_stage, turn_timing
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
@@ -69,7 +70,7 @@ def handle_turn_command(
 ) -> int | None:
     if args.command != "turn":
         return None
-    with effect_runtime_request_scope():
+    with turn_timing(), effect_runtime_request_scope():
         return _handle_turn_command_scoped(
             args,
             registry_path=registry_path,
@@ -568,7 +569,8 @@ def _handle_turn_command_scoped(
                 decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
                 resume_requested, session_binding = resolve_turn_resume_session_binding(args)
                 if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
-                    prepared_todo = execution_preparer(decision)
+                    with turn_stage("prepare"):
+                        prepared_todo = execution_preparer(decision)
                     if preparation_admission is not None and preparation_admission.get("admitted") is not True:
                         from ..control_plane.turn_driver.execution_readback import execution_payload
                         waiting_plan = build_loopx_turn_plan(
