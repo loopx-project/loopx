@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -292,4 +292,65 @@ test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before rec
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
+});
+
+test("sealed leaf requires its manifest even when a previous gate pass is retained", async t => {
+  const {freezeOutOfTreeSealedHoldout} = await import("../../loopx/control_plane/verify_tree/leaf_runner.ts");
+  const root = await mkdtemp(join(tmpdir(), "loopx-holdout-"));
+  const workspaceRoot = join(root, "candidate");
+  const sourceRoot = join(root, "fixtures");
+  await mkdir(workspaceRoot);
+  await mkdir(sourceRoot);
+  await writeFile(join(sourceRoot, "example"), "sample");
+  const manifest = freezeOutOfTreeSealedHoldout({
+    sealId: "sample", sourceRoot, relativePaths: ["example"],
+    sealDestinationRoot: join(root, "fixed"), solverWritableRoot: workspaceRoot,
+  });
+  t.after(async () => {
+    await chmod(manifest.sealed_root, 0o755);
+    await rm(root, {recursive: true, force: true});
+  });
+  const marker = join(workspaceRoot, "ran");
+  const command = [process.execPath, "-e",
+    "require('node:fs').writeFileSync('ran','1'); console.log(4)"];
+  const tree = bootstrapAcceptanceTree({
+    goal_id: "holdout", objective: "Measure latency on a fixed sample",
+    gates: [{id: "gate.fixed", title: "Fixed sample", sealed_holdout_ref: manifest.seal_digest, check_argv: command}],
+    metrics: [{id: "metric.time", metric: "latency", unit: "ms", higher_is_better: false, measure_argv: command}],
+  });
+  const options = {workspaceRoot, tree, candidateRef: "a"};
+  const run = await runAcceptanceTreeLeaves({...options, sealedHoldoutManifests: {"gate.fixed": manifest}});
+  const prior = evaluateAcceptanceTree(tree, run);
+  assert.equal(prior.metrics[0]!.ratchet.best_value, 4);
+  await rm(marker);
+  for (const gateIds of [undefined, []]) {
+    await assert.rejects(runAcceptanceTreeLeaves({...options, tree: prior, gateIds}), /missing.*gate.fixed/i);
+    await assert.rejects(readFile(marker), {code: "ENOENT"});
+  }
+  const metricOnly = {...options, tree: prior, gateIds: [], metricIds: ["metric.time"]};
+  const fresh = await runAcceptanceTreeLeaves({...metricOnly, sealedHoldoutManifests: {[manifest.seal_digest]: manifest}});
+  assert.equal(fresh.metric_readings.length, 1);
+  await rm(marker);
+  const fixed = {id: "gate.fixed", title: "Fixed sample", sealed_holdout_ref: manifest.seal_digest};
+  for (const threshold of [null, {operator: "<", value: 8, unit: "ms"}]) {
+    const gateOnly = bootstrapAcceptanceTree({goal_id: "holdout", objective: "Separate sample and measurement",
+      gates: [{...fixed, threshold}]});
+    const verified = await runAcceptanceTreeLeaves({...options, tree: gateOnly,
+      sealedHoldoutManifests: {"gate.fixed": manifest}});
+    assert.equal(verified.gate_results[0]?.passed, threshold === null);
+  }
+  const sample = join(manifest.sealed_root, "example");
+  const drift = bootstrapAcceptanceTree({
+    goal_id: "holdout", objective: "Recheck sample after the command",
+    gates: [{id: "gate.fixed", title: "Fixed sample", sealed_holdout_ref: manifest.seal_digest,
+      check_argv: [process.execPath, "-e", "require('node:fs').chmodSync(process.argv[1], 0o644)", sample]}],
+  });
+  await assert.rejects(runAcceptanceTreeLeaves({...options, tree: drift,
+    sealedHoldoutManifests: {"gate.fixed": manifest}}), /changed during acceptance/);
+  const changed = await runAcceptanceTreeLeaves({...options, sealedHoldoutManifests: {"gate.fixed": manifest}});
+  assert.equal(changed.gate_results[0]?.passed, false);
+  assert.deepEqual(changed.metric_readings, []);
+  await assert.rejects(readFile(marker), {code: "ENOENT"});
+  await assert.rejects(runAcceptanceTreeLeaves({...metricOnly,
+    sealedHoldoutManifests: {"gate.fixed": manifest}}), /Invalid sealed holdout/);
 });
