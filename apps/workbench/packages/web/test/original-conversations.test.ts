@@ -1917,6 +1917,46 @@ test('an owner sees a verified receiver before the board or an unrelated Goal se
   assert.deepEqual(ui.root.findByType('ol').children, []);
 });
 
+test('an isolated link cannot hide a verified original from another Goal instance', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar, verifiedSidebarReceiver } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ...directory, sessions: [session] }));
+  type Threads = Parameters<typeof useManagedSidebar>[2];
+  const link = (instance: string | null, missing: boolean) => ({ loopx: {
+    goalId: 'goal', goalInstanceId: instance, goalMissing: missing, managedAgentId: 'writer',
+    managedLaunch: { sessionId: 'second', confirmed: true },
+  } }) as Threads[number];
+  const retired = link('retired', true);
+  const current = link('lifetime', false);
+  let state!: ReturnType<typeof useManagedSidebar>;
+  function List({ threads }: { threads: Threads }) {
+    state = useManagedSidebar('owner', goals, threads);
+    return null;
+  }
+  const render = (...threads: Threads) => React.createElement(List, { threads });
+  const originals = () => state.originals?.get('goal')?.map(row => row.instance) ?? [];
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(retired)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.deepEqual(originals(), ['lifetime']);
+  assert.equal(verifiedSidebarReceiver(retired, state.managedSessions), undefined);
+  for (const hidden of [link('lifetime', true), link(null, true)]) {
+    await act(async () => ui.update(render(hidden, retired)));
+    assert.deepEqual(originals(), []);
+    assert.equal(verifiedSidebarReceiver(hidden, state.managedSessions), undefined);
+  }
+  for (const threads of [[retired, current], [current, retired]]) {
+    await act(async () => ui.update(render(...threads)));
+    assert.deepEqual(originals(), []);
+    assert.equal(verifiedSidebarReceiver(current, state.managedSessions)?.instance, 'lifetime');
+    assert.equal(verifiedSidebarReceiver(retired, state.managedSessions), undefined);
+  }
+});
+
 test('a binding moves one verified row without refetching or reviving stale activity', async ctx => {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');

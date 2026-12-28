@@ -151,9 +151,20 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
   }, [token, goals, links]);
   return useMemo(() => {
     if (!token || snapshot?.token !== token) return { observe: token ? observe : undefined };
-    // Never list a bound row twice.
-    const bound = new Set(threads.flatMap(({ loopx }) =>
-      [loopx?.handoff?.sessionId, loopx?.managedLaunch?.sessionId].filter(Boolean)));
+    // An isolated link only reserves its own lifetime. Keep the session-wide
+    // reservation for active links and when either lifetime is unknown.
+    const bound = new Map<string, Set<string | null>>();
+    for (const thread of threads) {
+      const binding = thread.loopx;
+      if (!binding) continue;
+      const instance = isIsolatedGoalLink(thread) ? binding.goalInstanceId || null : null;
+      for (const id of [binding.handoff?.sessionId, binding.managedLaunch?.sessionId]) {
+        if (!id) continue;
+        const instances = bound.get(id) ?? new Set<string | null>();
+        instances.add(instance);
+        bound.set(id, instances);
+      }
+    }
     const managedSessions = new Map<string, SidebarOriginal>();
     // Drop rows on binding or roster changes before the refresh completes.
     const current = new Map(goals?.map(goal => [goal.goalId, goal.registeredAgents]));
@@ -162,8 +173,10 @@ export function useManagedSidebar(token: string | undefined, goals: readonly Loo
       const visible: SidebarOriginal[] = [];
       for (const row of rows) {
         if (goals && !current.get(id)?.includes(row.agentId)) continue;
-        if (bound.has(row.sessionId)) managedSessions.set(row.sessionId, row);
-        else if (goals !== null) visible.push(row);
+        const instances = bound.get(row.sessionId);
+        if (instances && (!row.instance || instances.has(null) || instances.has(row.instance))) {
+          managedSessions.set(row.sessionId, row);
+        } else if (goals !== null) visible.push(row);
       }
       if (visible.length) originals.set(id, visible);
     }

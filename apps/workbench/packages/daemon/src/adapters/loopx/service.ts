@@ -967,35 +967,35 @@ export class LoopxService implements LoopxHooks {
    * Reconcile a binding whose first launch failed before persisting a receiver id.
    * The empty marker means the daemon never learned the session id, not that Core
    * has no receiver: the create call may have succeeded and only its response was
-   * lost. Claim the single matching managed receiver when present; otherwise report
-   * that a new start is safe. Never start a second receiver without this check.
+   * lost. Only an empty directory for the same Goal permits a fresh start
+   * (undefined). Never record a receiver from a different Goal lifetime.
    */
   private async reconcileUnconfirmedLaunch(
     threadId: string,
     binding: LoopxBinding,
     input: Record<string, unknown>,
     unrestrictedExecutor?: string,
-  ): Promise<{ sessionId?: string; exists: boolean; confirmed: boolean }> {
+  ): Promise<{ sessionId?: string; confirmed: boolean } | undefined> {
     const agentId = binding.managedAgentId ?? binding.goalAgentId;
     const directory = await this.sessions.listSessions(binding.goalId, agentId);
-    // Presence is keyed by Goal + executor only. An instance mismatch is an
-    // unsafe state to reconcile, but it must never authorize creating a second
-    // receiver; confirmation below simply reports it as unconfirmed.
+    const instanceId = directory.goal_instance_id;
+    if (this.bindings.get(threadId) !== binding) return { confirmed: false };
+    if (binding.goalInstanceId != null && binding.goalInstanceId !== instanceId) {
+      this.states.discardValue(binding.goalId, binding.goalInstanceId);
+      this.suspendInstance(threadId, binding);
+      return { confirmed: false };
+    }
     const candidates = directory.sessions.filter(row =>
       row.goal_id === binding.goalId
       && row.managed_agent_id === agentId
       && row.session_mode === 'managed_runtime');
-    if (candidates.length > 1) {
-      // Ambiguous Core state: do not guess or create a competing writer.
-      return { exists: true, confirmed: false };
+    if (!candidates.length) return;
+    const [existing] = candidates;
+    if (candidates.length !== 1 || !existing || (existing.goal_instance_id ?? null) !== instanceId
+      || typeof existing.session_id !== 'string' || !existing.session_id.trim()) {
+      return { confirmed: false };
     }
-    const existing = candidates[0];
-    if (!existing) return { exists: false, confirmed: false };
-    const sessionId = String(existing.session_id);
-    const instanceId = binding.goalInstanceId ?? existing.goal_instance_id ?? null;
-    if (binding.goalInstanceId === null && typeof existing.goal_instance_id === 'string' && existing.goal_instance_id) {
-      this.bindings.update(threadId, { goalInstanceId: existing.goal_instance_id });
-    }
+    const sessionId = existing.session_id;
     const source = { goalId: binding.goalId, agentId, goalInstanceId: instanceId };
     const matches = await this.sessions.matchesLaunch({
       source,
@@ -1006,8 +1006,9 @@ export class LoopxService implements LoopxHooks {
       permissionMode: managedPermissionMode(binding.permission),
       ...launchSelection(input),
     }).catch(() => false);
-    this.bindings.update(threadId, { managedLaunch: { sessionId, confirmed: matches } });
-    return { sessionId, exists: true, confirmed: matches };
+    if (this.bindings.get(threadId) !== binding) return { confirmed: false };
+    this.bindings.update(threadId, { goalInstanceId: instanceId, managedLaunch: { sessionId, confirmed: matches } });
+    return { sessionId, confirmed: matches };
   }
 
   private async startManaged(
@@ -1086,7 +1087,7 @@ export class LoopxService implements LoopxHooks {
         const reconciled = await this.reconcileUnconfirmedLaunch(
           threadId, binding, input, unrestrictedExecutor,
         );
-        if (reconciled.exists) {
+        if (reconciled) {
           return {
             threadId,
             goalId: binding.goalId,
