@@ -54,8 +54,10 @@ for n, expected in [(0, 0), (1, 1), (4, 1), (5, 2), (12, 3)]:
 
 
 def _git(repo: Path, *args: str) -> str:
+    # Worktree creation also writes reflogs. Avoid identity discovery on offline hosts.
+    identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
     return subprocess.run(
-        ["git", *args],
+        ["git", *identity, *args],
         cwd=repo,
         text=True,
         capture_output=True,
@@ -89,17 +91,7 @@ def _exercise(root: Path) -> dict[str, Any]:
         VERIFIER.replace("(1, 1), ", "").replace("(5, 2), ", "")
     )
     _git(seed, "add", "pages.py", "verify.py")
-    _git(
-        seed,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-s",
-        "-m",
-        "Synthetic pagination issue",
-    )
+    _git(seed, "commit", "-s", "-m", "Synthetic pagination issue")
     _git(seed, "worktree", "add", "-b", "codex/page-count", str(repo), "main")
     source, verifier = repo / "pages.py", repo / "verify.py"
     runtime, registry = root / "runtime", root / "registry.json"
