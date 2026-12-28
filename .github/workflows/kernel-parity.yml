@@ -11,6 +11,8 @@ on:
       - "loopx/control_plane/turn_driver/**"
       - "loopx/control_plane/goals/first_party_host_admission.py"
       - "loopx/control_plane/goals/first_party_host_runtime.ts"
+      - "loopx/control_plane/goals/acceptance_tree.ts"
+      - "tests/control_plane_ts/goal_acceptance_tree.test.ts"
       - "loopx/control_plane/goals/activation.py"
       - "loopx/control_plane/goals/activation_service.py"
       - "loopx/control_plane/goals/deletion_basis.py"
@@ -56,6 +58,10 @@ jobs:
         run: >-
           node --test tests/control_plane_ts/quota_spend_commit.test.ts
           tests/control_plane_ts/quota_void_commit.test.ts
+      - name: Verify acceptance evolution and persisted candidate evidence
+        run: |
+          node regression/EvolutionParity.mjs
+          node --test --test-name-pattern="evolution preserves" tests/control_plane_ts/goal_acceptance_tree.test.ts
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
