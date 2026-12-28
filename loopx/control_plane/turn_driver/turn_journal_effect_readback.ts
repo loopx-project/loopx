@@ -1,3 +1,4 @@
+import { ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA } from "../coordination/coordination_state_contract.generated.ts";
 import { isDeepStrictEqual } from "node:util";
 import { turnStartHookMutation } from "../capability_hooks.ts";
 import { blockedCloseout } from "./blocked_closeout.ts";
@@ -24,11 +25,20 @@ export function selectedOriginalTask(todo: unknown, original: JsonObject): boole
 
 /** Reconcile the request, the pre-execution choice and the actual journal
  * binding. A revision digest alone does not bind a choice to a Todo key. */
-export function matchesOriginalTask(todo: unknown, request: JsonObject, original: JsonObject, automatic: unknown): boolean {
+export function matchesOriginalTask(
+  todo: unknown, request: JsonObject, original: JsonObject, automatic: unknown, journalSelection?: unknown,
+): boolean {
   if (typeof todo !== "string" || !todo.trim()) return false;
   if (Object.hasOwn(request, "advancement_choices")) {
-    return request.todo_id === null && Object.hasOwn(object(request.advancement_choices), todo)
-      && selectedOriginalTask(todo, original);
+    if (request.todo_id !== null || !Object.hasOwn(object(request.advancement_choices), todo)) return false;
+    if (journalSelection === undefined) return selectedOriginalTask(todo, original);
+    // Only a settled automatic replay can use the pre-dispatch Quota
+    // qualification. A surviving selector receipt must agree with it.
+    const choice = object(journalSelection);
+    return automatic === true && choice.schema_version === ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA
+      && choice.state === "qualified" && choice.requested_todo_id === todo
+      && object(choice.selected_todo).todo_id === todo
+      && (!Object.hasOwn(original, "agent_selection") || selectedOriginalTask(todo, original));
   }
   if (Object.hasOwn(original, "agent_selection") && !selectedOriginalTask(todo, original)) return false;
   // A manual single Turn can leave the choice to the Turn planner.

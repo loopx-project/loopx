@@ -1238,7 +1238,10 @@ export function controllerRequest(params: JsonObject): JsonObject {
         const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);
         if (has(params, "original_task")) {
           const task = object(params.original_task);
-          requireThat(matchesOriginalTask(object(value.lineage).todo_id, object(task.request), task, task.automatic),
+          const replay = value.status === "committed" && value.result_kind === "validated_progress"
+            && object(params.execution).replayed === true && !has(params, "interrupted");
+          requireThat(matchesOriginalTask(object(value.lineage).todo_id, object(task.request), task, task.automatic,
+            replay ? task.journal_selection : undefined),
             "Turn settlement does not match the original task selection");
         }
         if (has(params, "retirement")) {
