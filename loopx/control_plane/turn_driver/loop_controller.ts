@@ -17,8 +17,8 @@ import { continuationCandidates } from "../work_items/planning_inventory.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedInvocation, interruptedReviewWrite, interruptedSchedulerRead, matchesOriginalTask,
-  preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
+  interruptedInvocation, interruptedTurnWrite, interruptedSchedulerRead, matchesOriginalTask,
+  pendingReviewWrite, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
 import {
   blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
@@ -458,8 +458,11 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
       && isDeepStrictEqual(failure.lineage, receipt.lineage);
   }
   const observed = object(original.journal_observation);
-  if (run.result_kind === "replan_required" && object(receipt.lineage).replan_obligation_id
-      && interruptedReviewWrite(original, observed)) return true;
+  if (interruptedTurnWrite(original, observed)) {
+    const lineage = object(receipt.lineage);
+    return run.result_kind === "validated_progress" ? !!text(lineage.todo_id)
+      : run.result_kind === "replan_required" && !!text(lineage.replan_obligation_id);
+  }
   const prepared = preparedSpend(observed) || preparedWriteback(observed);
   return interruptedInvocation(original)
     && effects.host_invoked === (selected ? true : null)
@@ -646,17 +649,15 @@ function failedBeforeTaskValidation(result: JsonObject, observed: JsonObject): b
     && !has(observed, "task_validation") && result.validation == null;
 }
 
-// The old host may have started. Leave its journal unresolved. Only a new
-// review of the outstanding obligation can use this window. OAR scope
-// is advisory, so also require the launch trace without subsequent activity.
-function interruptedReview(result: JsonObject, proof: JsonObject, actor: JsonObject, obligation: unknown): boolean {
+// An interrupted launch and an interrupted write must identify the same
+// outstanding review. Only the latter has a validated answer to preserve.
+function automaticReview(actor: JsonObject, proof: JsonObject, obligation: unknown) {
+  if (!has(proof, "identity")) return null;
   const binding = automaticBinding(actor, proof), route = object(proof.route);
   return binding?.binding_kind === "autonomous_replan" && binding.replan_obligation_id === obligation
     && proof.obligation === obligation && proof.delivered_obligation === obligation
     && !!text(proof.context) && proof.context === proof.delivered
-    && route.kind === "replan_required" && route.selected_todo === null
-    && (proof.source === "codex-app-server" || (proof.source === "oar" && proof.admitted_scope === "read_only_advisory"))
-    && interruptedLaunch(result, proof);
+    && route.kind === "replan_required" && route.selected_todo === null ? binding : null;
 }
 
 // A lost response gives no authority to run the original host again.
@@ -1066,12 +1067,32 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         && proof.journal === "absent" && changedExecutor(proof)) return {exclude_todo_id: selected.todo_id};
     if (interruptedSelection(result)) return retainedSelection(decision, actor, proof, result, selected.todo_id);
   }
-  if (fresh.route === "replan_required" && result.error_code === "goal_authority_unavailable") {
+  if (fresh.route === "replan_required" && interruptedInvocation(result)) {
     const obligation = object(decision.replan_action_packet).obligation_id;
-    if (obligation && requestedObligation === obligation
-        && interruptedReview(result, object(params.review_observation), actor, obligation))
-      return replanFollowup(decision, waitCount, null);
-    return {};
+    const review = object(params.review_observation);
+    if (!obligation || requestedObligation !== obligation) return {};
+    const binding = automaticReview(actor, review, obligation);
+    if (!binding) return {};
+    if (result.error_code === "goal_authority_unavailable"
+        && (review.source === "codex-app-server" || (review.source === "oar" && review.admitted_scope === "read_only_advisory"))
+        && interruptedLaunch(result, review)) return replanFollowup(decision, waitCount, null);
+    // Only an enforced read-only review can be superseded on changed
+    // evidence. OAR's advisory scope cannot establish that guarantee.
+    const validation = object(review.validation);
+    if (result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
+        || !text(review.turn_key) || result.resume_turn_key !== review.turn_key || review.receipt !== null
+        || review.attempt !== 1 || review.source !== "codex-app-server" || object(review.host).kind !== review.source
+        || object(review.host).executable !== "built-in" || has(review, "host_failure")
+        || review.has_result !== true || review.validation_stage !== "task_postcondition"
+        || review.settlement_matches !== false || review.host_kind !== "replan_required"
+        || review.journal_result_kind !== review.host_kind || !isDeepStrictEqual(validation, review.task_validation)
+        || validation.ok !== true || validation.status !== "passed" || validation.validator_kind !== "callback"
+        || review.cited !== review.context || review.cited_obligation !== obligation
+        || !pendingReviewWrite(result, object(review.inspection), review, binding.effect_id)) return {};
+    return replanFollowup(decision, waitCount, {
+      obligation: review.obligation, deliveredObligation: review.delivered_obligation,
+      context: review.context, deliveredContext: review.delivered,
+    });
   }
   const rejected = fresh.route === "replan_required"
     && (result.result_kind === "validation_failed" || result.result_kind === "writeback_failed"
