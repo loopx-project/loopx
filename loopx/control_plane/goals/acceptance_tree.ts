@@ -128,6 +128,7 @@ export interface HeldOutVerifyTreeAttestationReceipt extends JsonObject {
 }
 
 export interface MetricTrajectoryPoint extends JsonObject {
+  measurement_program_digest?: string;
   turn_index: number;
   candidate_ref: string;
   value: number;
@@ -562,6 +563,20 @@ function normalizeRatchet(rawValue: unknown): MetricRatchetState {
   };
 }
 
+function optionalMeasurementNumber(raw: unknown, label: string): number | null {
+  if (raw === undefined || raw === null) return null;
+  const value = Number(raw);
+  treeRequire(Number.isFinite(value) && value >= 0, `${label} must be non-negative finite or null`);
+  return value;
+}
+
+function measurementProgram(row: JsonObject): {measurement_program_digest?: string} {
+  const digest = row.measurement_program_digest;
+  if (digest === undefined) return {};
+  treeRequire(typeof digest === "string" && BARE_SHA256_PATTERN.test(digest), "invalid measurement program digest");
+  return {measurement_program_digest: digest};
+}
+
 function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
   const raw = treeObject(rawValue, "MetricTrajectoryPoint");
   treeRequire(
@@ -585,14 +600,7 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
       (METRIC_RUNNER_STRATEGIES as readonly string[]).includes(strategy),
     "invalid MetricTrajectoryPoint runner_strategy",
   );
-  const variance =
-    raw.relative_variance === undefined || raw.relative_variance === null
-      ? null
-      : Number(raw.relative_variance);
-  treeRequire(
-    variance === null || (Number.isFinite(variance) && variance >= 0),
-    "MetricTrajectoryPoint relative_variance must be non-negative finite or null",
-  );
+  const variance = optionalMeasurementNumber(raw.relative_variance, "MetricTrajectoryPoint relative_variance");
   const failingGates = Array.isArray(raw.failing_gate_ids)
     ? raw.failing_gate_ids.map((id) => nodeId(id, "failing_gate_id"))
     : [];
@@ -600,15 +608,9 @@ function normalizeHistoryPoint(rawValue: unknown): MetricTrajectoryPoint {
     raw.basis_digest === undefined || raw.basis_digest === null || raw.basis_digest === ""
       ? null
       : boundedText(raw.basis_digest, "basis_digest", 128);
-  const tokenCost =
-    raw.token_cost === undefined || raw.token_cost === null
-      ? null
-      : Number(raw.token_cost);
-  treeRequire(
-    tokenCost === null || (Number.isFinite(tokenCost) && tokenCost >= 0),
-    "MetricTrajectoryPoint token_cost must be non-negative finite or null",
-  );
+  const tokenCost = optionalMeasurementNumber(raw.token_cost, "MetricTrajectoryPoint token_cost");
   return {
+    ...measurementProgram(raw),
     turn_index: raw.turn_index,
     candidate_ref: boundedText(raw.candidate_ref, "candidate_ref", 160),
     value: raw.value,
@@ -1970,6 +1972,7 @@ export function repeatedBlockedMetrics(
 }
 
 export interface MetricEvaluationInput {
+  readonly measurement_program_digest?: string;
   readonly metric_id: string;
   /** Omit for a derived arithmetic parent. */
   readonly value?: number;
@@ -2432,6 +2435,16 @@ export function evaluateAcceptanceTree(
     const mid = nodeId(mr.metric_id, "metric_id");
     const metric = metricMap.get(mid);
     treeRequire(metric !== undefined, "metric_readings references an unknown MetricNode id");
+    // Every accepted point carries the binding forward, including diagnostics
+    // and later entries in this batch. Retention may discard the original best.
+    const program = measurementProgram(mr);
+    const prior = metric.history.at(-1);
+    const previous = prior?.basis_digest === basisDigest ? prior.measurement_program_digest : undefined;
+    const incumbent = metric.ratchet.best_basis_digest === basisDigest && metric.ratchet.best_value !== null;
+    treeRequire(
+      previous === program.measurement_program_digest || (previous === undefined && !incumbent),
+      "Incomparable measurement program. Restore the original evaluator or start a new metric revision.",
+    );
     const candidateRef = boundedText(mr.candidate_ref, "candidate_ref", 160);
     const formula = metric.composition;
     const components = formula?.metric_ids.map((id) => {
@@ -2457,22 +2470,8 @@ export function evaluateAcceptanceTree(
       Number.isSafeInteger(turnIndex) && turnIndex >= 0,
       "turn_index must be a non-negative integer",
     );
-    const variance =
-      mr.relative_variance === undefined || mr.relative_variance === null
-        ? null
-        : Number(mr.relative_variance);
-    treeRequire(
-      variance === null || (Number.isFinite(variance) && variance >= 0),
-      "relative_variance must be non-negative finite or null",
-    );
-    const tokenCost =
-      mr.token_cost === undefined || mr.token_cost === null
-        ? null
-        : Number(mr.token_cost);
-    treeRequire(
-      tokenCost === null || (Number.isFinite(tokenCost) && tokenCost >= 0),
-      "token_cost must be non-negative finite or null",
-    );
+    const variance = optionalMeasurementNumber(mr.relative_variance, "relative_variance");
+    const tokenCost = optionalMeasurementNumber(mr.token_cost, "token_cost");
 
     if (mr.runner_strategy !== undefined && mr.runner_strategy !== null) {
       treeRequire(
@@ -2512,6 +2511,18 @@ export function evaluateAcceptanceTree(
       typeof mr.recorded_at === "string" && mr.recorded_at.trim()
         ? boundedText(mr.recorded_at, "recorded_at", 64)
         : nowIso;
+
+    const observation = {
+      ...program,
+      turn_index: turnIndex,
+      candidate_ref: candidateRef,
+      value: mr.value,
+      relative_variance: variance,
+      runner_strategy: observedStrategy,
+      recorded_at: pointRecordedAt,
+      basis_digest: basisDigest,
+      ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
+    };
 
     let pointStatus: MetricPointStatus;
     let nextRatchet = metric.ratchet;
@@ -2573,18 +2584,7 @@ export function evaluateAcceptanceTree(
                 ? pt.value <= metric.theoretical_bound
                 : pt.value >= metric.theoretical_bound)),
         );
-        const previewPt: MetricTrajectoryPoint = {
-          turn_index: turnIndex,
-          candidate_ref: candidateRef,
-          value: mr.value,
-          status: "promoted",
-          relative_variance: variance,
-          runner_strategy: observedStrategy,
-          recorded_at: pointRecordedAt,
-          failing_gate_ids: [],
-          basis_digest: basisDigest,
-          ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
-        };
+        const previewPt: MetricTrajectoryPoint = {...observation, status: "promoted", failing_gate_ids: []};
         const { plateau } = evaluateMetricPlateauForBasis({
           goalId: current.goal_id,
           basisDigest,
@@ -2660,18 +2660,7 @@ export function evaluateAcceptanceTree(
       }
     }
 
-    const point: MetricTrajectoryPoint = {
-      turn_index: turnIndex,
-      candidate_ref: candidateRef,
-      value: mr.value,
-      status: pointStatus,
-      relative_variance: variance,
-      runner_strategy: observedStrategy,
-      recorded_at: pointRecordedAt,
-      failing_gate_ids: failingGateIds,
-      basis_digest: basisDigest,
-      ...(tokenCost !== null ? { token_cost: tokenCost } : {}),
-    };
+    const point: MetricTrajectoryPoint = {...observation, status: pointStatus, failing_gate_ids: failingGateIds};
 
     if (hasComposition) {
       const key = sampleKey(mid, candidateRef, mr.turn_index);

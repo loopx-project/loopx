@@ -11,11 +11,14 @@ on:
       - "loopx/control_plane/turn_driver/**"
       - "loopx/control_plane/goals/first_party_host_admission.py"
       - "loopx/control_plane/goals/first_party_host_runtime.ts"
-      - "loopx/control_plane/goals/acceptance_tree_runner.ts"
-      - "loopx/control_plane/goals/acceptance_oracle.ts"
-      - "tests/control_plane_ts/goal_acceptance_tree_runner.test.ts"
       - "loopx/control_plane/goals/activation.py"
       - "loopx/control_plane/goals/activation_service.py"
+      - "loopx/control_plane/goals/acceptance_tree_runner.ts"
+      - "loopx/control_plane/goals/acceptance_oracle.ts"
+      - "loopx/control_plane/goals/acceptance_authority.ts"
+      - "loopx/control_plane/goals/acceptance_tree.ts"
+      - "tests/control_plane/test_goal_acceptance_tree_cli.py"
+      - "tests/control_plane_ts/goal_acceptance_tree_runner.test.ts"
       - "loopx/control_plane/goals/deletion_basis.py"
       - "loopx/control_plane/goals/deletion_service.py"
       - "loopx/control_plane/goals/deletion_recovery.py"
@@ -64,12 +67,12 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
+      - name: Race CLI recovery and refuse retired Goals on File and SQLite
+        run: >-
+          python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
+          -k 'before_effect or spend_run_only or retired or revoked or normal_export'
       - name: Verify paired measurement identity across workspaces
         run: |
           node regression/MeasurementParity.mjs
           node --test --test-name-pattern="paired measurement|two-arm baseline" tests/control_plane_ts/goal_acceptance_tree_runner.test.ts
           python -m pytest -q tests/control_plane/test_goal_acceptance_tree_cli.py -k high_jitter_baseline
-      - name: Race CLI recovery and refuse retired Goals on File and SQLite
-        run: >-
-          python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
-          -k 'before_effect or spend_run_only or retired or revoked or normal_export'

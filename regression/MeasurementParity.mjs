@@ -3,7 +3,7 @@ import {execFileSync} from "node:child_process";
 import {mkdtemp, mkdir, readFile, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {bootstrapAcceptanceTree} from "../loopx/control_plane/goals/acceptance_tree.ts";
+import {bootstrapAcceptanceTree, evaluateAcceptanceTree} from "../loopx/control_plane/goals/acceptance_tree.ts";
 import {runAcceptanceTreeLeaves} from "../loopx/control_plane/goals/acceptance_tree_runner.ts";
 
 const root = await mkdtemp(join(tmpdir(), "paired-program-"));
@@ -38,7 +38,7 @@ try {
         });
         measured = result.metric_readings[0]?.runner_strategy === "paired_abba";
       } catch (error) {
-        assert.match(error.message, /Paired measurement program (changed|differs)/);
+        assert.match(error.message, /measurement program (changed|differs)/i);
       }
       const order = await readFile(trace, "utf8");
       const expected = "ABBA".repeat(rounds);
@@ -50,9 +50,36 @@ try {
 } finally {
   await rm(root, {recursive: true, force: true});
 }
+const tree = bootstrapAcceptanceTree({
+  goal_id: "rounds", objective: "Compare cost", gates: [{id: "gate.valid", title: "Valid"}],
+  metrics: [{id: "metric.cost", metric: "cost", unit: "ms", higher_is_better: false}],
+});
+const ids = [null, 0, 1];
+const term = id => id === null ? "none" : `(some ${id})`;
+const reading = id => ({metric_id: "metric.cost", candidate_ref: "A", value: 10,
+  ...(id === null ? {} : {measurement_program_digest: String(id).repeat(64)})});
+for (const previous of ids) {
+  for (const best of [false, true]) {
+    const prior = evaluateAcceptanceTree(tree, {
+      gate_results: [{gate_id: "gate.valid", candidate_ref: "A", passed: best}],
+      metric_readings: [reading(previous)],
+    });
+    assert.equal(prior.metrics[0].ratchet.best_value !== null, best);
+    for (const next of ids) {
+      let accepted = true;
+      try {
+        evaluateAcceptanceTree(prior, {metric_readings: [reading(next)]});
+      } catch (error) {
+        assert.match(error.message, /Incomparable measurement program/);
+        accepted = false;
+      }
+      checks.push(`example : comparable ${term(previous)} ${best} ${term(next)} = ${accepted} := by decide`);
+    }
+  }
+}
 const model = await readFile(new URL("./MeasurementParity.lean", import.meta.url), "utf8");
 execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
   input: [model, "open MeasurementParity", ...checks].join("\n"),
   stdio: ["pipe", "inherit", "inherit"], timeout: 60000,
 });
-console.log(`Lean checked ${checks.length} paired measurement schedules`);
+console.log(`Lean checked ${checks.length} measurement decisions`);

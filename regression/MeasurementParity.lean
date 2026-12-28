@@ -21,4 +21,27 @@ theorem driftCannotRecover (a b : Nat) (prefixSamples suffixSamples : List Sampl
     have good := (sameProgram h).2 s (by simp)
     exact False.elim (drift.elim (fun f => f good.1) (fun f => f good.2))
 
+-- One unchanged acceptance basis. Every accepted point becomes the newest
+-- retained point, including a diagnostic that does not advance the best.
+def comparable (prior : Option Nat) (best : Bool) (next : Option Nat) : Bool :=
+  prior == next || (prior.isNone && !best)
+
+def accepts : Option Nat → List (Bool × Option Nat) → Bool
+  | _, [] => true
+  | previous, (best, next) :: rest => comparable previous best next && accepts next rest
+
+theorem pinnedHistory (pin : Nat) (events : List (Bool × Option Nat))
+    (ok : accepts (some pin) events = true) :
+    ∀ event ∈ events, event.2 = some pin := by
+  induction events with
+  | nil => simp
+  | cons pair tail ih =>
+    obtain ⟨best, next⟩ := pair
+    simp [accepts, comparable] at ok
+    obtain ⟨rfl, rest⟩ := ok
+    intro event member
+    rcases List.mem_cons.mp member with rfl | later
+    · rfl
+    · exact ih rest event later
+
 end MeasurementParity

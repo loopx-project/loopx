@@ -8,6 +8,7 @@ import {
   evaluateAcceptanceTree,
   evolveAcceptanceTree,
   projectAcceptanceTreeTurnGuidance,
+  readGoalAcceptanceTree,
   repeatedBlockedMetrics,
   resolveAcceptanceTreeOwnerGate,
 } from "../../loopx/control_plane/goals/acceptance_tree.ts";
@@ -191,7 +192,7 @@ test("paired measurement rejects different programs but allows different input d
   const argv = [process.execPath, "measure.mjs", "input"];
   const file = join(candidate, "measure.mjs");
   await writeFile(file, source.replace('utf8"))', 'utf8")) / 2'));
-  await assert.rejects(measure(argv), /measurement program/);
+  await assert.rejects(measure(argv), /measurement program/i);
   await assert.rejects(measure([process.execPath, file, "input"]), /outside the candidate/);
   await assert.rejects(measure([process.execPath, "../candidate/measure.mjs"]), /outside the candidate/);
   await assert.rejects(measure(["python3", "measure.py"]), /must exist in both/);
@@ -204,7 +205,46 @@ test("paired measurement rejects different programs but allows different input d
   assert.equal(result.metric_readings[0]?.runner_strategy, "paired_abba");
   const drift = 'import {appendFileSync} from "node:fs"; appendFileSync(process.argv[1], " "); console.log(5)';
   for (const cwd of [baseline, candidate]) await writeFile(join(cwd, "measure.mjs"), drift);
-  await assert.rejects(measure(argv), /measurement program/);
+  await assert.rejects(measure(argv), /measurement program/i);
+});
+
+test("paired measurement keeps its program identity across reload and history eviction", async t => {
+  const root = await mkdtemp(join(tmpdir(), "loopx-rounds-"));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const baseline = join(root, "baseline"), candidate = join(root, "candidate");
+  for (const dir of [baseline, candidate]) await mkdir(dir);
+  const base = bootstrapAcceptanceTree({
+    goal_id: "rounds", objective: "Compare cost",
+    gates: [{id: "gate.valid", title: "Correct", check_argv: [process.execPath, "-e", "process.exit(0)"]}],
+    metrics: [{id: "metric.cost", metric: "cost", unit: "ms", higher_is_better: false,
+      measure_argv: [process.execPath, "measure.mjs"]}],
+  });
+  async function collect(value: number) {
+    for (const dir of [baseline, candidate]) await writeFile(join(dir, "measure.mjs"), `console.log(${value})`);
+    return runAcceptanceTreeLeaves({tree: base, workspaceRoot: candidate, baselineWorkspaceRoot: baseline,
+      candidateRef: "candidate-" + value});
+  }
+  const first = await collect(10);
+  const prior = evaluateAcceptanceTree(base, first);
+  const reload = (tree: typeof base) => readGoalAcceptanceTree(JSON.parse(JSON.stringify({goal_acceptance_tree: tree})), "rounds")!;
+  const changed = await collect(5);
+  assert.equal(changed.metric_readings[0]!.value, 5);
+  assert.throws(() => evaluateAcceptanceTree(reload(prior), changed), /measurement program/i);
+  assert.throws(() => evaluateAcceptanceTree(base, {gate_results: [...first.gate_results, ...changed.gate_results],
+    metric_readings: [...first.metric_readings, ...changed.metric_readings]}), /measurement program/i);
+  const rolled = evaluateAcceptanceTree(reload(prior), {metric_readings: Array(66).fill(first.metric_readings[0])});
+  assert.equal(rolled.metrics[0]!.history.length, 64);
+  assert.throws(() => evaluateAcceptanceTree(reload(rolled), changed), /measurement program/i);
+  assert.equal(rolled.metrics[0]!.ratchet.best_value, 10);
+  assert.throws(() => evaluateAcceptanceTree(base, {metric_readings: [
+    {...first.metric_readings[0]!, measurement_program_digest: "invalid"},
+  ]}), /invalid measurement program digest/);
+  const revised = evolveAcceptanceTree(prior, {
+    upsert_metrics: [{id: "metric.cost", metric: "revised_cost"}],
+  }, null).tree;
+  const restarted = evaluateAcceptanceTree(reload(revised), changed).metrics[0]!;
+  assert.equal(restarted.ratchet.best_value, 5);
+  assert.equal(restarted.superseded_revisions?.at(-1)?.ratchet.best_value, 10);
 });
 
 test("runAcceptanceTreeLeaves enforces two-arm baseline preconditions before recording paired_abba and rejects invalid explicit baseline paths", async () => {

@@ -17,6 +17,7 @@
  */
 
 import { spawn } from "node:child_process";
+import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import { createHash } from "node:crypto";
 import { isPythonInterpreterName } from "./acceptance_oracle.ts";
 import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -29,7 +30,6 @@ import {
   type OutOfTreeSealedHoldoutManifest,
 } from "../verify_tree/leaf_runner.ts";
 import {
-  PAIRED_ABBA_VARIANCE_THRESHOLD,
   repeatedBlockedMetrics,
   type AcceptanceTreeState,
   type GateNode,
@@ -191,6 +191,7 @@ export interface ExecutedGateReceipt {
 }
 
 export interface ExecutedMetricReceipt {
+  readonly measurement_program_digest?: string;
   readonly metric_id: string;
   readonly candidate_ref: string;
   readonly value: number;
@@ -361,7 +362,7 @@ export function resolveDistinctBaselineWorkspaceRoot(
 
 // PATH launchers and host interpreters are host inputs. Only an immediate
 // script operand is code here. Later arguments may refer to different data.
-function pairedProgramFiles(argv: readonly string[]): string[] {
+function programFiles(argv: readonly string[], paired: boolean): string[] {
   const [exe, script] = argv;
   if (!exe) throw new Error("Missing paired measurement program");
   const name = path.basename(exe);
@@ -372,6 +373,7 @@ function pairedProgramFiles(argv: readonly string[]): string[] {
   if (python || node) {
     if (python ? script === "-c" : script === "-e" || script === "--eval") return files;
     if (!script || script.startsWith("-")) {
+      if (!paired) return [];
       throw new Error("Paired measurement program requires an immediate script or inline command");
     }
     files.push(script);
@@ -382,25 +384,25 @@ function pairedProgramFiles(argv: readonly string[]): string[] {
 async function programDigest(cwd: string, ref: string): Promise<string> {
   const file = path.resolve(cwd, ref);
   if (!statSync(file, {throwIfNoEntry: false})?.isFile()) {
-    throw new Error("Paired measurement program must exist in both workspaces");
+    throw new Error("Measurement file must exist in both workspaces for paired runs and in the active workspace for single runs");
   }
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest("hex");
 }
 
-async function pairedSampler(metric: MetricNode, baseline: string, candidate: string) {
+async function metricSampler(metric: MetricNode, baseline: string | null, candidate: string) {
   const pins: {ref: string; digest: string}[] = [];
-  for (const ref of pairedProgramFiles(metric.measure_argv ?? [])) {
-    const reference = path.resolve(baseline, ref);
-    if (existsSync(reference)) {
+  for (const ref of programFiles(metric.measure_argv ?? [], baseline !== null)) {
+    const reference = path.resolve(baseline ?? candidate, ref);
+    if (baseline !== null && existsSync(reference)) {
       const relative = path.relative(realpathSync(candidate), realpathSync(reference));
       if (!relative.startsWith(".." + path.sep) && relative !== ".." && !path.isAbsolute(relative)) {
         throw new Error("Baseline measurement program must be outside the candidate workspace");
       }
     }
-    const digest = await programDigest(baseline, ref);
-    if (await programDigest(candidate, ref) !== digest) {
+    const digest = await programDigest(baseline ?? candidate, ref);
+    if (baseline !== null && await programDigest(candidate, ref) !== digest) {
       throw new Error("Paired measurement program differs between workspaces");
     }
     pins.push({ref, digest});
@@ -408,16 +410,17 @@ async function pairedSampler(metric: MetricNode, baseline: string, candidate: st
   async function verify(cwd: string) {
     for (const {ref, digest} of pins) {
       if (await programDigest(cwd, ref) !== digest) {
-        throw new Error("Paired measurement program changed during execution");
+        throw new Error("Measurement program changed during execution");
       }
     }
   }
-  return async (cwd: string) => {
+  async function sample(cwd: string) {
     await verify(cwd);
     const value = await measureMetricOnce(metric, cwd);
     await verify(cwd);
     return value;
-  };
+  }
+  return {sample, identity: pins.length ? {measurement_program_digest: canonicalAuthoritySha256(pins)} : {}};
 }
 
 async function runSingleMetricLeaf(
@@ -429,9 +432,10 @@ async function runSingleMetricLeaf(
     return null;
   }
 
+  const {sample, identity} = await metricSampler(metric, distinctBaselineCwd, options.workspaceRoot);
+  const receipt = {metric_id: metric.id, candidate_ref: options.candidateRef, ...identity};
   // Two-arm paired_abba requires a verified, distinct baseline workspace directory.
   if (distinctBaselineCwd !== null) {
-    const sample = await pairedSampler(metric, distinctBaselineCwd, options.workspaceRoot);
     const abba = await runPairedAbbaLeaf({
       higherIsBetter: metric.higher_is_better,
       rounds: Math.max(1, Math.min(8, options.abbaRounds ?? 1)),
@@ -439,8 +443,7 @@ async function runSingleMetricLeaf(
       measureCandidate: () => sample(options.workspaceRoot),
     });
     return {
-      metric_id: metric.id,
-      candidate_ref: options.candidateRef,
+      ...receipt,
       value: abba.mean_b,
       relative_variance: abba.pooled_relative_variance,
       runner_strategy: "paired_abba",
@@ -450,23 +453,11 @@ async function runSingleMetricLeaf(
   // Already escalated to paired_abba, or Turn-0 variance probe on single_shot metrics:
   if (metric.runner_strategy === "paired_abba" || metric.history.length === 0) {
     const probe = await probeMetricVariance(() =>
-      measureMetricOnce(metric, options.workspaceRoot),
+      sample(options.workspaceRoot),
     );
-    if (probe.relative_variance <= PAIRED_ABBA_VARIANCE_THRESHOLD && metric.runner_strategy !== "paired_abba") {
-      return {
-        metric_id: metric.id,
-        candidate_ref: options.candidateRef,
-        value: probe.mean,
-        relative_variance: probe.relative_variance,
-        runner_strategy: "single_shot",
-      };
-    }
-    // High-jitter (>1%) or paired_abba metric without a distinct baseline workspace:
-    // record truthful single_shot candidate evidence so evaluateAcceptanceTree escalates to
-    // paired_abba and holds this reading as diagnostic_only until a distinct baseline is supplied.
+    // Only the evaluator decides whether this single-arm probe requires escalation.
     return {
-      metric_id: metric.id,
-      candidate_ref: options.candidateRef,
+      ...receipt,
       value: probe.mean,
       relative_variance: probe.relative_variance,
       runner_strategy: "single_shot",
@@ -474,10 +465,9 @@ async function runSingleMetricLeaf(
   }
 
   // Deterministic subsequent single_shot run
-  const value = await measureMetricOnce(metric, options.workspaceRoot);
+  const value = await sample(options.workspaceRoot);
   return {
-    metric_id: metric.id,
-    candidate_ref: options.candidateRef,
+    ...receipt,
     value,
     relative_variance: 0,
     runner_strategy: "single_shot",
