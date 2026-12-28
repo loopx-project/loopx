@@ -7,7 +7,8 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
+  awaitingScheduler, interruptedSchedulerRead, pendingReviewWrite, recoverableWrite, unpreparedWrite,
+  matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -43,8 +44,10 @@ function spendConflict(code: unknown): boolean {
 /** Chat retains the first failure. Only the latest journal can prove that
  * recovery itself hit a pre-write refusal, rather than a budget or IO failure. */
 function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: JsonObject, ref: string): boolean {
-  if (!spendConflict(failure.error_code) || failure.result_kind !== "quota_spend_failed" || facts.attempt !== null) return false;
+  const fromWrite = failure.result_kind === "writeback_failed" && failure.error_code === "quota_canonical_source_changed";
+  if (facts.attempt !== null || !(fromWrite || failure.result_kind === "quota_spend_failed" && spendConflict(failure.error_code))) return false;
   const last = inspection.last_recovery, refusal = jsonObject(facts.spend_refusal);
+  if (fromWrite && last === null) return false;
   if (last === null && failure.error_code === "index_digest_conflict" && refusal?.error_code === undefined) {
     return true; // Original index conflicts predate journalled refusal details.
   }
@@ -52,7 +55,8 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
       || refusal.effect_ref !== ref || !spendConflict(refusal.error_code)) return false;
   if (last === null) return refusal.error_code === failure.error_code;
   const planned = jsonObject(jsonObject(last)?.planned), actual = jsonObject(jsonObject(last)?.actual);
-  return planned?.action === "continue" && planned.retry_failed === true && planned.resume_from === "quota_spend"
+  return planned?.action === "continue" && planned.retry_failed === true
+    && (planned.resume_from === "quota_spend" || fromWrite && planned.resume_from === "durable_writeback")
     && planned.reinvoke_host === false && actual?.status === "finished" && actual.journal_status === "failed"
     && actual.host_invoked === false;
 }
@@ -105,14 +109,6 @@ function independentReplies(
     if (identity.effect_id !== receipt.settlement_effect_id) return false;
   }
   return true;
-}
-
-function missingWrite(facts: JsonObject, effectId: string, staleWrite = false): boolean {
-  const attempt = jsonObject(facts.writeback_attempt);
-  return (staleWrite || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
-    && isDeepStrictEqual(facts.observed_effects, {
-      writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
-    });
 }
 
 export function recoverableProgress(
@@ -178,12 +174,14 @@ export function recoverableProgress(
   const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
   const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
   const interruptedWrite = interrupted && preparedWriteback(original);
-  const contended = lockTimeout && interruptedWrite;
-  if (replan && contended) {
+  // A transport interruption does not say whether a write landed. Both
+  // observations, the bound effect and durable readback must agree below.
+  const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
+    || failure.error_code === "request_too_large");
+  if (replan && interrupted) {
     return currentReview && validation.validator_kind === "callback"
-      && journal.result_kind === journal.host_result_kind && preparedWriteback(inspection)
-      && facts.pending_writeback === true && missingWrite(facts, bound.effect_id)
-      ? {retry_spend: true} : null;
+      && journal.result_kind === journal.host_result_kind
+      && pendingReviewWrite(failure, inspection, facts, bound.effect_id) ? {retry_spend: true} : null;
   }
   if (replan) {
     const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
@@ -202,18 +200,19 @@ export function recoverableProgress(
 
   const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
-  // The host succeeded. Match the failed phase in both observations before
-  // rechecking its receipt and, for a write, the original lease generation.
+  // Chat records the original failure. A continuation can finish the write
+  // and then lose the debit race. Validate each phase against its own record.
   const rejected = observed && rejectedSettlement(failure, original);
   const retry = rejected && prior._automatic_continuation === true
-    && journal.result_kind === failure.result_kind && (replan || journal.host_result_kind === "validated_progress")
-    && rejectedSettlement(failure, inspection) && inspection.replay_legal === true;
+    && (replan || journal.host_result_kind === "validated_progress")
+    && rejectedSettlement(journal, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
-  const debitRace = retry && retryableDebit(facts, failure, inspection, spendRef);
-  const staleWrite = retry && inspection.last_recovery === null
-    && failure.error_code === "quota_canonical_source_changed"
-    && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
-    && facts.pending_writeback === true && facts.later === undefined;
+  const debitRace = retry && journal.result_kind === "quota_spend_failed" && retryableDebit(facts, failure, inspection, spendRef);
+  const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
+    (interrupted && unpreparedWrite(failure, inspection, facts) && prior._automatic_continuation === true && journal.result_kind === "validated_progress"
+      && journal.host_result_kind === journal.result_kind)
+    || (retry && journal.result_kind === "writeback_failed" && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
+      && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null));
   // A repair is a validated request for further work, never a completed task.
   // Expiry alone says nothing about delivery. Require the same original prepared
   // effect as a lock timeout, but retain the expired-generation lease check below.
@@ -226,7 +225,7 @@ export function recoverableProgress(
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
   if (replan && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
   if (!debitRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
-      || !(leaseFailure || contended || schedulerRead || spendInterrupted
+      || !(leaseFailure || prepared || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   const displaced = facts.later !== undefined;
@@ -273,8 +272,11 @@ export function recoverableProgress(
     // provider reply. Only the journal may resolve the prepared effect again.
     return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
-  if ((contended || repair || staleWrite || displaced) && !missingWrite(facts, bound.effect_id, staleWrite)) return null;
-  if (!(staleWrite || (leaseFailure || contended) && preparedWriteback(inspection))
+  if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
+    unprepared: staleWrite,
+    allowReceipt: prepared && !repair && !displaced && prior._automatic_continuation === true,
+  })) return null;
+  if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))
       || !todo || todo.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"
       || typeof todo.content_revision !== "string" || !ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
@@ -293,26 +295,37 @@ export function recoverableProgress(
       || execution.agent_id !== actor.agent_id || execution.todo_id !== todo.todo_id
       || lease?.schema_version !== "task_lease_v0" || typeof facts.lease_active !== "boolean"
       || lease.goal_id !== actor.goal_id || lease.owner !== actor.agent_id || lease.todo_id !== todo.todo_id
+      || typeof facts.progress_source !== "string" || !BARE_SHA256_PATTERN.test(facts.progress_source)
       || typeof facts.writeback_source !== "string" || !BARE_SHA256_PATTERN.test(facts.writeback_source)
       || !positive(version) || !positive(epoch) || !positive(proof?.expected_version)
       || !positive(execution.lease_epoch) || proof.idempotency_key !== request.turn_instance_id) return null;
 
   const delta = version - proof.expected_version;
   if (delta < 0 || epoch - execution.lease_epoch !== delta) return null;
-  const prefix = "progress." + createHash("sha256")
-    .update(JSON.stringify([key, facts.writeback_source, request.turn_instance_id, proof.expected_version,
-      execution.lease_epoch])).digest("hex") + ".validation-recovery.";
+  const leaseKey = (source: string, generation: number) => "progress." + createHash("sha256")
+    .update(JSON.stringify([key, source, request.turn_instance_id, proof.expected_version,
+      execution.lease_epoch])).digest("hex") + ".validation-recovery." + generation;
   if (delta === 0) {
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
     if (lease.idempotency_key !== proof.idempotency_key || facts.lease_active || !completed || !expired) return null;
-    if (contended || staleWrite) {
+    if (prepared || staleWrite) {
       const started = observedTime(prior.created_at), acquired = observedTime(lease.acquired_at);
       if (lease.status !== "released" || !started || !acquired || !released
           || acquired < started || released < acquired || released > completed) return null;
     } else if (expired > completed
         || !(lease.status === "active" || (lease.status === "released" && released && released >= expired))) return null;
-  } else if (lease.idempotency_key !== prefix + (version - 1)
-      || !(lease.status === "active" || (lease.status === "released" && !facts.lease_active))) return null;
-  return {lease_key: prefix + (facts.lease_active ? version - 1 : version)};
+  } else {
+    // A retained pre-upgrade lease is valid only with its exact original fence.
+    // Reuse an active key verbatim. New generations always bind to the task.
+    const acquisition = jsonObject(facts.acquisition_source);
+    const matches = (source: unknown) => typeof source === "string" && BARE_SHA256_PATTERN.test(source)
+      && lease.idempotency_key === leaseKey(source, version - 1);
+    if (typeof lease.idempotency_key !== "string" ||
+        !(matches(facts.progress_source) || matches(facts.writeback_source) ||
+          acquisition?.progress_source === facts.progress_source && matches(acquisition.writeback_source))) return null;
+    if (lease.status === "active" && facts.lease_active) return {lease_key: lease.idempotency_key};
+    if (facts.lease_active || (lease.status !== "active" && lease.status !== "released")) return null;
+  }
+  return {lease_key: leaseKey(facts.progress_source, version)};
 }

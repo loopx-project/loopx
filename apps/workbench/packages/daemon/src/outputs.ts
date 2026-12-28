@@ -72,8 +72,6 @@ export async function checkMissingFiles(outputs: ThreadOutputs): Promise<ThreadO
 }
 
 export const IMAGE_PATH = /\.(?:png|jpe?g|gif|webp|svg)$/i;
-/** Pictures the user sent, which the agent opens by their stored path: inputs, not outputs. */
-const ATTACHMENT = /\/attachments\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.[a-z]+$/i;
 
 export interface DiffEvent {
   turnId: string | null; seq: number; ts: string;
@@ -144,8 +142,90 @@ const ABSOLUTE = /(?<=^|[\s`'"(（：，。])((?:(?:file:\/\/)?\/|~\/)[^\s`'"<>(
 /** A path written out in the prose: after a space, quote or bracket, never mid-word or inside a URL. */
 const BARE = /(?<=^|[\s`'"(（：，。])((?:file:\/\/)?[\p{L}\p{N}_@%+.~\-/]+\.[\p{L}\p{N}]{1,8})(?=$|[\s`'")）：，。,;；!]|[.:](?:\s|$)|:\d)/gmu;
 
+const LOCATION = /(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)/;
+const TRAILING_LOCATION = new RegExp(LOCATION.source + '$');
+const LOCATION_AT = new RegExp(LOCATION.source, 'y');
+// CJK prose uses its punctuation without spaces; ASCII punctuation needs a separator.
+const INPUT_BOUNDARY = /^(?:$|[\s`'"><()（）\]：，。；！？、…]|[.,;:!?]+(?=$|[\s`'"><()（）\]：，。；！？、…]))/;
+
+interface OutputInputs {
+  endAt(text: string, start?: number): number | undefined;
+  hasNeighbor(text: string, start: number, end: number): boolean;
+  withoutNotes(text: string): string;
+}
+
+function inputEndAt(text: string, start: number, candidateEnd: number, inputs: OutputInputs): number | undefined {
+  let end = inputs.endAt(text, start);
+  if (end === undefined) return;
+  LOCATION_AT.lastIndex = end;
+  end += LOCATION_AT.exec(text)?.[0].length ?? 0;
+  if (INPUT_BOUNDARY.test(text.slice(end)) && !inputs.hasNeighbor(text, start, candidateEnd)) return end;
+}
+
+// A malformed escape in the description after an input must not invalidate its encoded name.
+// Keep this recovery local to the input matcher; ordinary links retain their existing semantics.
+const PERCENT_BYTES = /(?:%[0-9a-f]{2})+/gi;
+function decodeBytes(run: string): string {
+  try { return decodeURIComponent(run); } catch { return run; }
+}
+
+function uriInputEnd(uri: string, inputs: OutputInputs): number | undefined {
+  const decoded = uri.replace(PERCENT_BYTES, decodeBytes);
+  const end = inputEndAt(decoded, 0, decoded.replace(/[.,;!：]+$/, '').length, inputs);
+  if (end === undefined || decoded === uri) return end;
+  // Only encoded runs before the verified prefix change its offset. Malformed runs stay literal.
+  let extra = 0;
+  for (const match of uri.matchAll(PERCENT_BYTES)) {
+    const count = end - (match.index - extra);
+    if (count <= 0) break;
+    const value = decodeBytes(match[0]);
+    if (value === match[0]) continue;
+    const prefix = value.slice(0, count);
+    extra += 3 * Buffer.byteLength(prefix) - prefix.length;
+  }
+  return end + extra;
+}
+
+const mask = (value: string) => '\u0000'.repeat(value.length);
+
+/** Mask verified originals before applying the ordinary prose grammar, which remains unchanged. */
+function withoutInputPaths(text: string, inputs: OutputInputs): string {
+  const startOfPath = /(?<=^|[\s`'"(（：，。、])(?:(file:\/\/)?\/|~\/)/gi;
+  const continuation = /(?:[)）]\p{L}*)?、/uy;
+  const parts: string[] = [];
+  let copied = 0;
+  for (let match = startOfPath.exec(text); match;) {
+    const start = match.index, fileUrl = Boolean(match[1]);
+    match = startOfPath.exec(text);
+    if (start < copied) continue;
+    const inputStart = start + (fileUrl ? 7 : 0);
+    if (!fileUrl && inputs.endAt(text, inputStart) === undefined) continue;
+    // Stop the lookahead at the next candidate, even in a long unspaced list.
+    const raw = /^[^\s`'"<>()，。；！？]+/.exec(text.slice(start, match?.index))![0];
+    let originalEnd: number | undefined;
+    if (fileUrl && raw.includes('%')) {
+      const end = uriInputEnd(raw.slice(7), inputs);
+      if (end !== undefined) originalEnd = inputStart + end;
+    } else {
+      originalEnd = inputEndAt(text, inputStart, start + raw.replace(/[.,;!：]+$/, '').length, inputs);
+    }
+    if (originalEnd === undefined) continue;
+    const precedingListMark = start > copied && text[start - 1] === '、';
+    parts.push(text.slice(copied, precedingListMark ? start - 1 : start), ' ');
+    copied = originalEnd;
+    // Separate adjacent list items only at a proven input: “<input>、/report” or
+    // “（<input>）输出、/report”. A list mark elsewhere is still ordinary prose.
+    continuation.lastIndex = copied;
+    if (continuation.test(text)) {
+      parts.push(text.slice(copied, continuation.lastIndex - 1), ' ');
+      copied = continuation.lastIndex;
+    }
+  }
+  return parts.length ? parts.join('') + text.slice(copied) : text;
+}
+
 /** The local paths an answer names: links of any kind, and paths standing on their own. */
-export function pathsIn(text: string): Array<{ path: string; linked: boolean }> {
+export function pathsIn(text: string, inputs?: OutputInputs): Array<{ path: string; linked: boolean }> {
   const out: Array<{ path: string; linked: boolean }> = [];
   const add = (raw: string, linked: boolean) => {
     let path = raw.trim();
@@ -155,15 +235,15 @@ export function pathsIn(text: string): Array<{ path: string; linked: boolean }> 
     if (linked || fileUrl) {
       try { path = decodeURIComponent(path); } catch { /* A literal percent sign. */ }
     }
-    path = path.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/, '');
+    path = path.replace(TRAILING_LOCATION, '');
     if (!path || path.startsWith('#') || path.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(path) || /[*?[{]/.test(path)) return;
     // Reject abbreviated paths and directory markers before resolve() hides them.
     const segments = path.split('/');
     if (path.includes('…') || segments.includes('...') || !/[\p{L}\p{N}]/u.test(segments.at(-1)!)) return;
     out.push({ path: expandHome(path), linked });
   };
-  const mask = (value: string) => '\u0000'.repeat(value.length);
-  let rest = text.replace(LINK, (match: string, angle: string | undefined, plain: string) => {
+  const body = inputs?.withoutNotes(text) ?? text;
+  let rest = body.replace(LINK, (match: string, angle: string | undefined, plain: string) => {
     add((angle ?? plain).replace(/\\([\\()[\]<> ])/g, '$1'), true);
     return mask(match);
   });
@@ -171,6 +251,7 @@ export function pathsIn(text: string): Array<{ path: string; linked: boolean }> 
     add(quoted ?? angle, false);
     return mask(match);
   });
+  if (inputs) rest = withoutInputPaths(rest, inputs);
   rest = rest.replace(ABSOLUTE, (match: string, path: string) => {
     add(path.replace(/[.,;!：]+$/, ''), false);
     return mask(match);
@@ -184,7 +265,10 @@ export function pathsIn(text: string): Array<{ path: string; linked: boolean }> 
  * or an absolute path written out; a relative name in passing ("see src/a.ts") is talk, not output.
  * Files the thread created count as well. Sorting is stable, so an answer stays after the edits of its turn.
  */
-export function mentionedFiles(answers: Answer[], cwd: string, created: OrderedChange[] = [], cwdReal = cwd): { images: MentionedFile[]; files: MentionedFile[] } {
+export function mentionedFiles(
+  answers: Answer[], cwd: string, created: OrderedChange[] = [],
+  { cwdReal = cwd, inputs }: { cwdReal?: string; inputs?: OutputInputs } = {},
+): { images: MentionedFile[]; files: MentionedFile[] } {
   const images = new Map<string, MentionedFile>();
   const files = new Map<string, MentionedFile>();
   // What the thread wrote from nothing is output too, named or not, as Codex lists generated files.
@@ -193,21 +277,26 @@ export function mentionedFiles(answers: Answer[], cwd: string, created: OrderedC
     .sort((a, b) => a.seq - b.seq);
   for (const answer of events) {
     if (answer.made) {
-      if (ATTACHMENT.test(answer.made)) continue;
       const into = IMAGE_PATH.test(answer.made) ? images : files;
       into.delete(answer.made);
       into.set(answer.made, { path: answer.made, turnId: answer.turnId, at: answer.ts });
       continue;
     }
-    for (const { path: raw, linked } of pathsIn(answer.text)) {
+    for (const { path: raw, linked } of pathsIn(answer.text, inputs)) {
       const path = outputPath(raw, cwd, cwdReal);
-      if (ATTACHMENT.test(path)) continue;
       const into = IMAGE_PATH.test(path) ? images : linked || isAbsolute(raw) ? files : null;
       if (!into) continue;
       into.delete(path); // Named again: it moves to the newest.
       into.set(path, { path, turnId: answer.turnId, at: answer.ts });
     }
   }
-  const newest = (m: Map<string, MentionedFile>) => [...m.values()].reverse().slice(0, MAX_OUTPUT_ITEMS);
+  const newest = (m: Map<string, MentionedFile>) => {
+    const kept: MentionedFile[] = [];
+    for (const file of [...m.values()].reverse()) {
+      if (inputs?.endAt(file.path) !== file.path.length) kept.push(file);
+      if (kept.length === MAX_OUTPUT_ITEMS) break;
+    }
+    return kept;
+  };
   return { images: newest(images), files: newest(files) };
 }

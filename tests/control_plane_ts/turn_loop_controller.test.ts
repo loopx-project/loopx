@@ -827,17 +827,34 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   assert.deepEqual(checkWait({...proof, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}), [held]);
   const gated = {...receipt, result_kind: "user_action_required"};
   assert.deepEqual(checkWait({...proof, receipt: gated}, {...waiting, receipt: gated, result_kind: gated.result_kind}), [held]);
-  // The selector succeeded but the task host refused quota. Only the
-  // separately admitted task may proceed once both windows have elapsed.
+  // The selector succeeded, then its worker failed. Only the separately
+  // admitted task may proceed once both windows have elapsed.
   const refused = {...choiceReceipt, settlement_effect_id: binding.effect_id, failed_phase: "host_execute", completed_phases: []};
-  const stopTime = "2026-01-01T00:00:00Z", reset = Date.parse(stopTime) + 7200_000;
-  for (const failure of [hostFailure, legacyHostFailure]) {
-    const run = {...makeChoiceCheck("quota_exhausted", failure).execution, host: {kind: "old", executable: "built-in"},
+  const stopTime = "2026-01-01T00:00:00Z";
+  for (const failure of [hostFailure, legacyHostFailure, timeout]) {
+    const reset = Date.parse(stopTime) + (failure === timeout ? 180_000 : 7200_000);
+    const run = {...makeChoiceCheck(failure === timeout ? null : "quota_exhausted", failure).execution,
+      host: {kind: "old", executable: "built-in"},
       effects: zero, mode: "run_once", resume_turn_key: refused.turn_key, receipt: refused, quota_reset_seconds: 7200};
     const observed = {...proof, stop: stopTime, target: "old", receipt: refused, host: run.host, automatic: true,
       host_failure: failure, observed_at_ms: reset, has_result: false, has_attempted_effect: false, attempt: 1,
       completed_phases: [], inspection: {...inspection, journal_status: "failed"}};
     assert.deepEqual(checkWait(observed, run), [{resume_todo_id: identity.todo_id}]);
+    if (failure === timeout) {
+      const after = (elapsed: number) => (controllerRequest({operation: "scheduled_followup", decision: noFloor,
+        actor: identity, checks: [{execution: {...run, error_code: "idle_timeout"}, stop_observation: {
+          ...observed, poll_interval_ms: 1000, observed_at_ms: Date.parse(stopTime) + elapsed,
+        }}]}).value as JsonObject).followups;
+      assert.deepEqual(after(4999), [held]);
+      assert.deepEqual(after(5000), [{resume_todo_id: identity.todo_id}]);
+      for (const bad of [{...timeout, retry: {...timeout.retry, backoff_seconds: 0}},
+        {...timeout, attempt: 2}, {...timeout, retryable: false}, {...timeout, kind: "unknown"}]) {
+        assert.deepEqual(checkWait({...observed, host_failure: bad, attempt: bad.attempt}, {...run, host_failure: bad}), [held]);
+      }
+      assert.deepEqual(checkWait(observed, {...run, error_code: "quota_exhausted"}), [held]);
+      assert.deepEqual(checkWait({...observed, target: "new", transitions: [
+        {source: "old", target: "new", at: "2026-01-01T00:01:00Z"}], start: "2026-01-01T00:02:00Z"}, run), [held]);
+    }
     const readback = {ok: true, state_written: true, todo_write_performed: false};
     const hook = {schema_version: "loopx_turn_start_capability_hook_result_v0", phase: "turn_start",
       status: "observed", local_private_state_mutated: true, external_writes_performed: false, readback};

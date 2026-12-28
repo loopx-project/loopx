@@ -100,6 +100,7 @@ interface GoalFrontierReplanFacts {
   blocking_handoff_gate_count: number;
   ready_deferred_successor_count: number;
   successor_vision_required: boolean;
+  idle_delegation: boolean;
   blocking_user_open_count: number;
   user_open_count: number;
   succession_gap_count: number;
@@ -145,6 +146,7 @@ function decodeFacts(raw: unknown): GoalFrontierReplanFacts {
     blocking_handoff_gate_count: optionalInt(obj, "blocking_handoff_gate_count", 0),
     ready_deferred_successor_count: optionalInt(obj, "ready_deferred_successor_count", 0),
     successor_vision_required: optionalBool(obj, "successor_vision_required", false),
+    idle_delegation: optionalBool(obj, "idle_delegation", false),
     blocking_user_open_count: optionalInt(obj, "blocking_user_open_count", 0),
     user_open_count: optionalInt(obj, "user_open_count", 0),
     succession_gap_count: optionalInt(obj, "succession_gap_count", 0),
@@ -187,6 +189,9 @@ function decodeFacts(raw: unknown): GoalFrontierReplanFacts {
 /** Select the first matching goal-frontier rule in policy order. */
 export function selectGoalFrontierReplanRule(rawFacts: unknown): JsonObject {
   const facts = decodeFacts(rawFacts);
+  // A lifecycle-ready successor is not yet selectable. A verified intake
+  // still needs one decision when the current work is held.
+  const intakeDue = facts.idle_delegation && facts.acceptance_gap_count > 0 && !facts.vision_gap_acknowledged;
   const orderedRules: ReadonlyArray<readonly [string, boolean, boolean, string]> = [
     [
       "existing_obligation",
@@ -202,7 +207,7 @@ export function selectGoalFrontierReplanRule(rawFacts: unknown): JsonObject {
     ],
     [
       "ready_deferred_successor",
-      facts.ready_deferred_successor_count > 0 && !facts.successor_vision_required,
+      facts.ready_deferred_successor_count > 0 && !facts.successor_vision_required && !intakeDue,
       false,
       "a deferred successor is already runnable",
     ],
@@ -225,7 +230,7 @@ export function selectGoalFrontierReplanRule(rawFacts: unknown): JsonObject {
       "vision_acceptance_gap",
       facts.acceptance_gap_count > 0 &&
         !facts.vision_gap_acknowledged &&
-        (facts.successor_vision_required ||
+        (intakeDue || facts.successor_vision_required ||
           facts.outcome_checkpoint_replan_required ||
           facts.selectable_frontier_advancement === 0),
       true,

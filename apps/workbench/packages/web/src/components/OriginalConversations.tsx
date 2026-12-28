@@ -508,7 +508,7 @@ async function launchEmployee(
     }
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, randomUuid(), stamp);
+    const ack = await runManagedTurn(session, token, signal, randomUuid(), { initialStamp: stamp });
     // A recovered receipt may already be terminal. Let history render it without opening a live stream.
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
@@ -712,7 +712,7 @@ function AgentConversations({
   selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
-  const [sendLocked, setSendLocked] = useState(false);
+  const [composerLocked, setSendLocked] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
   useEffect(() => {
     if (!receipt) return;
@@ -862,7 +862,17 @@ function AgentConversations({
   const canManage = !goalStopped && !linked && Boolean(directReader || isWritableBinding);
   const canReply = canManage || Boolean(access?.operatorLinkId && !access.readOnly && !goalStopped
     && initial && selected?.sessionId === initial.sessionId);
+  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
+  function onInput(input: ManagerMessage, turn?: ManagerActiveTurn) {
+    setRefreshError(false);
+    setControlError(null);
+    setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === input.turnId || item.id === input.id)
+      ? prev : { ...prev, messages: [...prev.messages, input] });
+    if (turn) attachTurn(turn);
+  }
   const queue = useOriginalQueue({
+    target: currentRoute ?? selected, operatorLinkId: access?.operatorLinkId,
+    onInput,
     selected, token, active, canReply, activeTurn,
     messages: view.kind === 'history' ? view.messages : [],
     steering: view.kind === 'history' ? view.steering : undefined,
@@ -870,6 +880,7 @@ function AgentConversations({
       ...prev, messages: prev.messages.map(row => row.role === 'user' && row.turnId === turnId ? { ...row, text } : row),
     }),
   });
+  const sendLocked = composerLocked || queue.sending;
   const stoppedDirectory = goalStopped && !selected;
   // On a bound switch give the history request the first connection.
   const canInspect = initial ? view.kind === 'history' && (canManage || linked) : canManage;
@@ -1299,7 +1310,7 @@ function AgentConversations({
     }
   }
 
-  async function handleAdvanceTurn() {
+  async function handleAdvanceTurn(recheck = false) {
     if (!canManage || !selected || controlBusy || activeTurn) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
@@ -1307,7 +1318,7 @@ function AgentConversations({
     setControlError(null);
     // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
-      const ack = await runManagedTurn(selected, token, signal, randomUuid());
+      const ack = await runManagedTurn(selected, token, signal, randomUuid(), recheck ? { ownerWake: true } : undefined);
       if (signal.aborted || actionGenRef.current !== gen) return;
       attachTurn({
         turnId: ack.turnId,
@@ -1317,6 +1328,7 @@ function AgentConversations({
       });
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
+        if (recheck) retryInspection(n => n + 1);
         setControlError({
           sessionId,
           message: cause instanceof Error && cause.message.trim() ? cause.message.trim() : t('loopx.original.controlError'),
@@ -1367,13 +1379,13 @@ function AgentConversations({
     }
   }
 
-  async function handleToggleContinue(recheck = false) {
+  async function handleToggleContinue() {
     if (!canManage || !selected || !control || controlBusy || enableAfterTurn) return;
     const sessionId = selected.sessionId;
     const { signal, gen } = nextActionSignal();
     setControlBusyOp({ sessionId, gen });
     setControlError(null);
-    const nextContinue = recheck || !control.continueGoal;
+    const nextContinue = !control.continueGoal;
     const routesToPreserve = control.replyRoutes.length > 0 ? control.replyRoutes : preservedRoutesRef.current;
     try {
       const updated = await configureManagedContinuation(selected, token, signal, {
@@ -1513,6 +1525,7 @@ function AgentConversations({
     text: string,
     images?: ManagerMessage['images'],
     hasAttachments?: boolean,
+    optimistic?: boolean,
   ) => {
     const noted = splitNotes(text);
     const sentNoteImages = images?.map(img => ({ name: img.name, url: img.data_url }));
@@ -1521,9 +1534,9 @@ function AgentConversations({
         key={key}
         className="row user original-steered-message original-steered-live"
         data-original-steered="true" data-steer-id={steerId}>
-        <span className="original-steered-badge" data-original-steered-badge="true">
+        {!optimistic && <span className="original-steered-badge" data-original-steered-badge="true">
           {t('loopx.original.steeredBadge')}
-        </span>
+        </span>}
         {noted.notes.length > 0 && (
           <SentNotes
             notes={noted.notes}
@@ -1546,7 +1559,7 @@ function AgentConversations({
       item.messageId || item.clientIngressId || item.id || String(index),
       item.clientIngressId || item.id || undefined,
       item.message,
-      item.images,
+      item.images, undefined, item.optimistic,
     ))}
   </div> : null;
 
@@ -1751,10 +1764,9 @@ function AgentConversations({
   const statusNote = notice && <div className="original-continuation-note" role="status">
     <span>{notice.text}</span>
     {canManage && notice.retry && <button type="button" className="ghost" disabled={controlBusy}
-      onClick={() => void handleToggleContinue(true)}>{t('loopx.handoff.recheck')}</button>}
+      onClick={() => void handleAdvanceTurn(true)}>{t('loopx.handoff.recheck')}</button>}
   </div>;
   // The attachment records the original transfer. Core owns subsequent executor changes.
-  const currentRoute = observed && observed.sessionId === selected?.sessionId ? observed : undefined;
   const routeSlot = currentRoute ? currentRoute.subscriptionSlot : handoff?.destination ? undefined : handoff?.subscriptionSlot;
   const sourceTools = handoff && source && (
     <>
@@ -2066,20 +2078,11 @@ function AgentConversations({
           setRefreshError(false);
           setView({ ...view, messages, historyPage: null, gap: null, expandedOlder: false });
         }}
-        onTurnStarted={(turn, input) => {
-          setRefreshError(false);
-          setControlError(null);
-          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turn.turnId)
-            ? prev : { ...prev, messages: [...prev.messages, input] });
-          attachTurn(turn);
-        }}
-        onTurnQueued={(turnId, input) => {
-          setRefreshError(false);
-          setControlError(null);
-          setView(prev => prev.kind !== 'history' || prev.messages.some(item => item.turnId === turnId || item.id === input.id)
-            ? prev : { ...prev, messages: [...prev.messages, input] });
-          queue.enqueue(turnId, input);
-        }}
+        onTurnStarted={(turn, input) => onInput(input, turn)}
+        onTurnQueued={(turnId, input) => { onInput(input); queue.enqueue(turnId, input); }}
+        submitActive={queue.submit}
+        steerEvents={insertions}
+        history={history}
         onSteered={queue.inserted}
       />
     }

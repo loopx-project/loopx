@@ -96,29 +96,32 @@ function isTree(value: unknown): value is DomainVerifyTreePack {
   });
 }
 
-function reject(field: string, message: string): void {
+function reject(field: string, message: string) {
   const violation = { code: "invalid_domain_pack_validation_input", field, message };
-  process.stdout.write(JSON.stringify({ ok: false, violations: [violation], findings: [] }) + "\n");
-  process.exitCode = 2;
+  return { exitCode: 2, result: { ok: false, violations: [violation], findings: [] } };
 }
 
-function main(): void {
+/** Decode one request without reading stdin or changing process state. */
+export function validateDomainPackInput(input: unknown) {
+  if (!object(input) || !Object.hasOwn(input, "manifest") || !isTree(input.tree)) {
+    return reject("tree", "Expected a manifest and an in-memory VerifyTree declaration.");
+  }
+  const result = validateDomainPackTree(input.manifest, input.tree);
+  return { exitCode: result.ok ? 0 : 1, result };
+}
+
+function readRequest() {
   let input: unknown;
   try {
     input = JSON.parse(readFileSync(0, "utf8"));
   } catch {
-    reject("input", "Expected a JSON object on stdin.");
-    return;
+    return reject("input", "Expected a JSON object on stdin.");
   }
-
-  if (!object(input) || !Object.hasOwn(input, "manifest") || !isTree(input.tree)) {
-    reject("tree", "Expected a manifest and an in-memory VerifyTree declaration.");
-    return;
-  }
-
-  const result = validateDomainPackTree(input.manifest, input.tree);
-  process.stdout.write(JSON.stringify(result) + "\n");
-  process.exitCode = result.ok ? 0 : 1;
+  return validateDomainPackInput(input);
 }
 
-main();
+if (import.meta.main) {
+  const { exitCode, result } = readRequest();
+  process.stdout.write(JSON.stringify(result) + "\n");
+  process.exitCode = exitCode;
+}

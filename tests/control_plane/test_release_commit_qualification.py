@@ -633,6 +633,9 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
         "tests/test_custom.py",
     ]
 
+    assert "tests/control_plane/test_release_commit_qualification.py" in runner["select_preflight_tests"](
+        ["scripts/ci/release_pytest.py"], repo_root=REPO_ROOT,
+    )
     release_repo = tmp_path / "release-repo"
     for rel in (
         "tests/test_dsh_plugin_publish_workflow.py",
@@ -660,7 +663,9 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
     ]
 
 
-def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(tmp_path: Path) -> None:
+def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from scripts import qualify_release_commit as runner
 
     summary_path = tmp_path / "pytest-shard-1-process-summary.json"
@@ -673,14 +678,23 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
         encoding="utf-8",
     )
     expected = _source()
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
     selection_fp = runner.shard_selection_fingerprint(
-        shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[]
+        shards=12, split_algorithm="duration_based_chunks", seed=None, extra_pytest_args=[],
+        python_bin=Path(sys.executable), tool_path=os.environ["PATH"],
     )
     receipt = {
         "source": expected, "current_source": expected, "selection_fingerprint": selection_fp,
         "exit_code": 0, "group": 1, "groups": 12, "operator_state_used": False,
         "junit_sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
     }
+
+    def with_partition(row, indices, collection="a" * 64):
+        part = {"size": 15, "collection_sha256": collection, "completed": list(indices)}
+        return {**row, "partition": part,
+                "partition_digest": "sha256:" + digest([row["junit_sha256"], part])}
+
+    receipt = with_partition(receipt, range(10))
     summary_path.write_text(json.dumps(receipt), encoding="utf-8")
 
     def reuse(
@@ -700,6 +714,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
     # Same inputs on the former runner, which inherited untracked pytest filters.
     legacy = "sha256:d20055c1a5d3cc234fe0c59c20667b2e5fee83c47687d2f7b69ca3f3f756e8e8"
     assert reuse(fingerprint=legacy) is None
+    # The next runner stripped pytest filters but still inherited PYTHONOPTIMIZE.
+    assert reuse(fingerprint="sha256:3da1a6e5549b3e46bcaa95d9406393e8f9a72068694906a0fa60337a80dfc503") is None
     assert reuse(groups=6) is None
     assert reuse(group=2) is None
     assert reuse(_source(commit="9" * 40)) is None
@@ -709,6 +725,8 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
         {"exit_code": 1}, {"group": True}, {"current_source": _source(dirty=True)},
         {"source": {**expected, "git_dirty": 0}}, {"current_source": {**expected, "git_dirty": 0}},
         {"operator_state_used": True}, {"operator_state_used": 0},
+        {"partition": None}, {"partition_digest": "wrong"},
+        with_partition(receipt, [False, *range(1, 10)]),
     ):
         summary_path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
         assert reuse() is None
@@ -725,12 +743,16 @@ def test_qualify_release_commit_resume_requires_exact_source_and_reduces_junit(t
         encoding="utf-8",
     )
     second = {**receipt, "group": 2, "junit_sha256": hashlib.sha256(xml_two.read_bytes()).hexdigest()}
+    second = with_partition(second, range(10, 15))
     summary_path.write_text(json.dumps(second), encoding="utf-8")
     other = runner._reusable_shard(
         summary_path, xml_two, expected_source=expected, group=2, groups=12,
         selection_fingerprint=selection_fp,
     )
     assert other is not None
+    assert runner._complete_partition([first, other])
+    assert not runner._complete_partition([first, with_partition(other, range(10, 15), "b" * 64)])
+    assert not runner._complete_partition([first, with_partition(other, range(11, 15))])
     counts, ok = runner._reduce_shards(tmp_path, [first, other])
     assert ok
     assert counts == {"passed_count": 12, "failed_count": 0, "skipped_count": 3}
@@ -792,6 +814,7 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
             "import loopx\n"
             "import pytest\n"
             "def test_candidate_import():\n"
+            "    if not __debug__: pytest.fail('assertions disabled')\n"
             "    assert Path(loopx.__file__).resolve().parent.parent == Path.cwd()\n"
             "def test_skip_b(): pytest.skip('ok')\n"
         ),
@@ -816,7 +839,7 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
         cwd=REPO_ROOT,
         env={
             **os.environ, "PYTHONPATH": str(stale.parent), "PYTHONSAFEPATH": "1",
-            "PYTEST_ADDOPTS": "-k candidate_import",
+            "PYTEST_ADDOPTS": "-k candidate_import", "PYTHONOPTIMIZE": "2",
         },
         check=False,
         capture_output=True,
@@ -831,14 +854,19 @@ def test_qualify_release_commit_runs_end_to_end_on_clean_repo(tmp_path: Path) ->
 
 @pytest.mark.parametrize("fault", ["test_failure", "masked_failure", "missing_report"])
 def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fault: str) -> None:
-    repo = _clean_release_repo(tmp_path, {"test_base.py": "def test_base(): pass\n"})
+    repo = _clean_release_repo(tmp_path, {
+        "test_base.py": "def test_base(): pass\n",
+        # Imported helpers are outside pytest's assertion rewriting.
+        "release_check.py": "def verify(ok): assert ok\n",
+    })
     changed = "tests/test_changed.py"
     (repo / changed).write_text(
         "from pathlib import Path\n"
+        "from release_check import verify\n"
         "def test_visible(): pass\n"
         "def test_regression():\n"
         "    Path('../namespace').write_text(str(Path.home().parent))\n"
-        f"    assert {fault == 'missing_report'}\n", encoding="utf-8"
+        f"    verify({fault == 'missing_report'})\n", encoding="utf-8"
     )
     if fault != "test_failure":
         hook = (
@@ -860,7 +888,7 @@ def test_failed_release_preflight_cannot_leave_a_passing_wave(tmp_path: Path, fa
             "--repo-root", str(repo), "--output-dir", str(out), "--preflight-since", "HEAD^",
             "--shards", "1", "--no-pytest-split", "--resume", "--no-keep-failed-namespaces",
         ],
-        cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible"},
+        cwd=REPO_ROOT, env={**os.environ, "PYTEST_ADDOPTS": "-k visible", "PYTHONOPTIMIZE": "1"},
         capture_output=True, text=True,
     )
     assert result.returncode == 1, result.stdout + result.stderr
@@ -1032,6 +1060,43 @@ def test_release_rejects_unfrozen_selection_before_reuse(
         os.umask(mask)
     assert error.value.code == 2 and "reporting options only" in capsys.readouterr().err
     assert not receipt.exists()
+
+
+def test_release_resume_requires_the_same_python_and_tool_order(tmp_path: Path) -> None:
+    import shutil
+
+    from scripts.qualify_release_commit import main
+
+    repo = _clean_release_repo(tmp_path, {
+        "test_tools.py": """import os
+from pathlib import Path
+
+def test_tool():
+    tools = (Path(folder) / 'release-test-tool' for folder in os.get_exec_path())
+    assert next(tool for tool in tools if tool.is_file()).read_text() == 'ok'
+""",
+    })
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    for folder, value in ((good, "ok"), (bad, "wrong")):
+        folder.mkdir()
+        (folder / "release-test-tool").write_text(value)
+    out = tmp_path / "out"
+
+    def run(output: Path, first: Path, second: Path, *options: str) -> int:
+        return main([
+            "--repo-root", str(repo), "--output-dir", str(output), "--resume",
+            "--shards", "1", "--no-pytest-split", "--no-keep-failed-namespaces",
+            "--extra-bin-dir", str(first), "--extra-bin-dir", str(second), *options,
+        ])
+
+    assert run(out, good, bad) == 0
+    retry = shutil.copytree(out, tmp_path / "retry")
+    # A different executable in the same directory leaves PATH unchanged.
+    with pytest.raises(FileNotFoundError):
+        run(retry, good, bad, "--python", str(Path(sys.executable).with_name("missing-release-python")))
+    assert not (retry / "receipt-pytest.json").exists()
+    assert run(out, bad, good) == 1
+    assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
 
 
 def test_concurrent_release_waves_cannot_sign_another_partition(tmp_path: Path) -> None:
@@ -1213,8 +1278,9 @@ def test_qualify_release_commit_clean_durations_and_resume_seed_merge(tmp_path: 
 
 
 def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged_shards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.delenv("REVERSE_CASES", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 6)
     qualify = runpy.run_path(str(REPO_ROOT / "scripts" / "qualify_release_commit.py"))["main"]
     repo = _clean_release_repo(tmp_path, {
@@ -1223,6 +1289,15 @@ def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged
             "def test_a(): pass\n"
             "def test_b(): assert not Path('.test_durations').exists()\n"
         ),
+        "conftest.py": """
+import os
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    if config.option.group == 2 and os.environ.get("REVERSE_CASES"):
+        items.reverse()
+""",
     })
     out = tmp_path / "out"
     merged = tmp_path / "merged.json"
@@ -1265,6 +1340,18 @@ def test_release_resume_preserves_unseeded_measurements_and_repairs_only_damaged
     assert run() == [True, False]
     assert ET.parse(xml).find(".//failure") is None
     repaired = json.loads(merged.read_text())
+
+    # Both workers pass test_a when the second sees the reverse collection
+    # order. Keep the last good timings even though the total still equals two.
+    second.unlink()
+    monkeypatch.setenv("REVERSE_CASES", "1")
+    assert run(expected=1) == [True, False]
+    assert "partition" in capsys.readouterr().err
+    assert json.loads((out / "receipt-pytest.json").read_text())["status"] == "failed"
+    wave = json.loads((out / "pytest-shards-process-summary.json").read_text())
+    assert wave["summary"]["passed_count"] == 2 and not wave["passed"]
+    assert json.loads(merged.read_text()) == repaired
+    monkeypatch.delenv("REVERSE_CASES")
 
     # Missing timing evidence requires remeasurement. A failed wave must not
     # replace the last complete scheduling input with a partial one.
@@ -1335,7 +1422,7 @@ def test_isolated_shards_seed_only_verified_vocabulary(tmp_path: Path, monkeypat
     (source / "unrelated").write_bytes(b"private")
 
     def shard(label: str) -> Path:
-        env = _isolated_env(tmp_path / label, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[])
+        env = _isolated_env(tmp_path / label, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
         return Path(env["TMPDIR"]) / "data-gym-cache"
 
     vocab.write_bytes(b"wrong")
@@ -1369,9 +1456,7 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
     monkeypatch.delenv("NODE_V8_COVERAGE", raising=False)
     monkeypatch.delenv("NODE_COMPILE_CACHE", raising=False)
     enabled_root = tmp_path / "env-enabled"
-    enabled_env = isolated_env(
-        enabled_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[]
-    )
+    enabled_env = isolated_env(enabled_root, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
     assert enabled_env.get("PYTEST_PLUGINS") is None
     cache_dir = enabled_root / "node-compile-cache"
     assert enabled_env["NODE_COMPILE_CACHE"] == str(cache_dir)
@@ -1381,16 +1466,14 @@ def test_only_preflight_requires_preflight_since_and_isolated_node_compile_cache
 
     monkeypatch.setenv("NODE_DISABLE_COMPILE_CACHE", "1")
     disabled_root = tmp_path / "env-disabled"
-    disabled_env = isolated_env(
-        disabled_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[]
-    )
+    disabled_env = isolated_env(disabled_root, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
     assert "NODE_COMPILE_CACHE" not in disabled_env
     assert not (disabled_root / "node-compile-cache").exists()
 
     monkeypatch.delenv("NODE_DISABLE_COMPILE_CACHE", raising=False)
     monkeypatch.setenv("NODE_V8_COVERAGE", str(tmp_path / "cov"))
     cov_root = tmp_path / "env-cov"
-    cov_env = isolated_env(cov_root, repo_root=REPO_ROOT, python_bin=Path(sys.executable), extra_bin_dirs=[])
+    cov_env = isolated_env(cov_root, repo_root=REPO_ROOT, tool_path=os.environ["PATH"])
     assert "NODE_COMPILE_CACHE" not in cov_env
     assert not (cov_root / "node-compile-cache").exists()
 

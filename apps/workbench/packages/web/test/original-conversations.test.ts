@@ -1115,6 +1115,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
         session_id: inspection === 'different' ? 'other' : 'second',
         managed_agent_id: 'writer',
         available: true,
+        continuation: posts.length ? null : {state: 'admission_failed', checked_at_ms: Date.now()},
         continue_goal: continueGoal,
         reply_route: replyRoutes[0] ?? null,
         reply_routes: replyRoutes,
@@ -1171,6 +1172,15 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.equal(ui.root.findAllByProps({ className: 'bubble' }).length, 1,
     'the genuine human prompt keeps its bubble');
   await openOriginalTools(ui);
+  // Recheck is one guarded advance. A refusal must never rewrite the routes or re-enable a paused loop.
+  failNextAdvance = true;
+  const note = ui.root.findByProps({ className: 'original-continuation-note' });
+  await act(async () => { note.findByType('button').props.onClick(); await flush(); });
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0]!.body, { agent_id: 'writer', operation_id: posts[0]!.body.operation_id, owner_wake: true });
+  assert.ok(posts[0]!.body.operation_id);
+  assert.match(textOf(ui.root.findByProps({ role: 'alert' })), /quota_paused/);
+
   const routeTags = ui.root.findByProps({ 'data-managed-routes': 'true' });
   assert.match(textOf(routeTags), /group_a/);
   assert.match(textOf(routeTags), /group_b/);

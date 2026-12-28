@@ -346,7 +346,7 @@ def test_oar_chat_adapter_only_applies_explicit_turn_limits(tmp_path: Path):
         idle_adapter.start_turn("Stalled turn.")
     assert idle_client.calls == [{"timeout": None, "idle_timeout": 12.5}]
     assert idle_exc.value.error_code == "idle_timeout"
-    assert idle_adapter._unhealthy is False
+    assert idle_adapter._unhealthy is True
 
     # Explicit hard_timeout_sec forwards timeout and raises CodexChatTimeoutError(error_code="hard_timeout") without poisoning session.
     hard_client = _FakeOarClient(
@@ -365,7 +365,7 @@ def test_oar_chat_adapter_only_applies_explicit_turn_limits(tmp_path: Path):
         hard_adapter.start_turn("Hard-capped turn.")
     assert hard_client.calls == [{"timeout": 45.0, "idle_timeout": 120.0}]
     assert hard_exc.value.error_code == "hard_timeout"
-    assert hard_adapter._unhealthy is False
+    assert hard_adapter._unhealthy is True
 
     # Non-timeout OAR host errors still mark the adapter unhealthy and raise CodexChatAgentError.
     lost_client = _FakeOarClient(

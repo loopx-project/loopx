@@ -5,6 +5,7 @@ import {
   createEffectRuntimeHandlers,
   dispatchEffectRuntimeMethod,
 } from "../../loopx/control_plane/effect_runtime_handlers.ts";
+import { projectReplanSemantics } from "../../loopx/control_plane/work_items/replan_semantics.ts";
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   GOAL_FRONTIER_REPLAN_RULE_DECISION_SCHEMA_VERSION,
@@ -17,7 +18,16 @@ import {
 } from "../../loopx/control_plane/goals/goal_frontier/replan_rules_policy.ts";
 
 test("selectGoalFrontierReplanRule enforces exact 17-rule precedence and wire rule_index order", () => {
+  const intake = {idle_delegation: true, acceptance_gap_count: 1, selectable_frontier_advancement: 1,
+    ready_deferred_successor_count: 1};
   const cases: Array<[Record<string, unknown>, string, boolean]> = [
+    [intake, "vision_acceptance_gap", true],
+    [{...intake, idle_delegation: false}, "ready_deferred_successor", false],
+    [{...intake, acceptance_gap_count: 0}, "ready_deferred_successor", false],
+    [{...intake, vision_gap_acknowledged: true}, "ready_deferred_successor", false],
+    [{...intake, blocking_handoff_gate_count: 1}, "blocking_handoff_gate", false],
+    [{...intake, existing_replan_required: true}, "existing_obligation", false],
+    [{...intake, blocking_user_open_count: 1}, "open_user_todo", false],
     [{ existing_replan_required: true, blocking_handoff_gate_count: 1 }, "existing_obligation", false],
     [{ blocking_handoff_gate_count: 1, acceptance_gap_count: 1 }, "blocking_handoff_gate", false],
     [{ ready_deferred_successor_count: 1 }, "ready_deferred_successor", false],
@@ -82,6 +92,25 @@ test("selectGoalFrontierReplanRule enforces exact 17-rule precedence and wire ru
   }
   assert.equal(GOAL_FRONTIER_REPLAN_RULE_ORDER.indexOf("capability_evidence_gap"), 16);
   assert.equal(GOAL_FRONTIER_REPLAN_RULE_ORDER.indexOf("user_action_owns_empty_frontier"), 4);
+});
+
+test("only a committed intake checkpoint covers the held snapshot, independently of vision coverage", () => {
+  const held = {obligation_id: "replan-0123456789abcdef", frontier_revision: "a".repeat(64) + ":1"};
+  const checkpoint = {kind: "unlinked_incoming_delegation", frontier_revision: held.frontier_revision};
+  const outcomes = ["fresh_vision_path_outcome"];
+  const delta = {obligation_id: held.obligation_id, accepted: true, outcomes,
+    satisfying_outcomes: outcomes, trigger_checkpoints: [checkpoint]};
+  const read = (changes = {}, recorded = true) => projectReplanSemantics({
+    operation: "vision_ack", acceptance_gaps: [], held_intake: held,
+    ack: {generated_at: "2025-01-01T00:00:00Z", recorded, semantic_delta: {...delta, ...changes}},
+  });
+  assert.equal(read().held_intake_reviewed, true);
+  assert.equal(read().acknowledged, false);
+  assert.equal(read({}, false).held_intake_reviewed, undefined);
+  for (const change of [{accepted: false}, {satisfying_outcomes: []}, {obligation_id: "replan-1123456789abcdef"},
+    {trigger_checkpoints: []}, {trigger_checkpoints: [{...checkpoint, frontier_revision: "a".repeat(64) + ":2"}]}]) {
+    assert.equal(read(change).held_intake_reviewed, undefined);
+  }
 });
 
 test("buildRuleReplanObligation builds all 6 deriving rules with in-process novelty policy and identity", () => {

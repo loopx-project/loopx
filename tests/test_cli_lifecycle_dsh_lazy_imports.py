@@ -64,9 +64,13 @@ print(json.dumps({{
         assert data["loopx_mods"] <= 10, f"{module_name} loaded {data['loopx_mods']} loopx modules"
 
 
-def test_registry_lifecycle_and_dsh_host_lazy_getattr_and_monkeypatch(monkeypatch) -> None:
+def test_registry_lifecycle_and_dsh_host_lazy_getattr_and_monkeypatch(tmp_path: Path, monkeypatch) -> None:
+    from loopx import paths
     from loopx.cli_commands import registry_admin_lifecycle, turn_dsh_host
 
+    fake_home = tmp_path / "isolated-home"
+    monkeypatch.setattr(paths, "DEFAULT_RUNTIME_ROOT", fake_home / ".loopx")
+    monkeypatch.setattr(paths, "LEGACY_RUNTIME_ROOT", fake_home / ".codex" / "loopx")
     assert isinstance(registry_admin_lifecycle.DEFAULT_RUNTIME_ROOT, Path)
     assert callable(turn_dsh_host.run_dsh_host)
 

@@ -58,6 +58,7 @@ loopx-context main-tasks
 loopx-context main-surface
   Read the current loop's local task receipts and status. To delegate, open the Goal steward.
 loopx-context session locate|timeline|search|read-slice [TARGET] [--scope workers|peers|handover] [--request-id ID] [--todo-id ID] [--session-ref REF] [--binding-ref REF] [--session-generation ID] [--query TEXT] [--file PATH] [--tool NAME] [--exit-code N] [--event-kind KIND] [--event-ref REF] [--limit N] [--offset N] [--max-chars N] [--execute]
+  Worker/peer search: add --compact with --execute for advisory snippets; omit for the full receipt.
   Scoped to the current LoopX Goal main conversation's dispatched workers (LOOPX_WORKBENCH_MAIN_SOCKET / LOOPX_WORKBENCH_MAIN_TOKEN) or a thread's read-only handover/reference chain (LOOPX_WORKBENCH_TOOLS_SOCKET or LOOPX_WORKBENCH_HANDOVER_SOCKET); no chat collaboration required. Default is preview; pass --execute to run read-only retrieval.
   Read receipts report partial coverage when the Workbench thread has no verified work-attempt binding.
 FILE may be - for stdin.
@@ -73,6 +74,19 @@ ${toolsHelp}
 ${personalHelp}`);
   process.exit(0);
 }
+let compact = false;
+function searchView(result) {
+  const { context, receipt } = result ?? {};
+  if (!compact || receipt?.ok !== true || receipt.status !== 'completed' ||
+      context?.operation !== 'search' || !Array.isArray(context.hits)) return result;
+  const { advisory_only, coverage_state, grants_new_action_authority, replaces_independent_validator } = context;
+  return {
+    advisory_only, coverage_state, grants_new_action_authority, replaces_independent_validator,
+    truncated: receipt.truncated,
+    hits: context.hits.map(({ event_ref, snippet, truncated }) => ({ event_ref, snippet, truncated })),
+  };
+}
+
 const retrievalOps = ['locate', 'timeline', 'search', 'read-slice'];
 try {
   if (args[0] === 'session' && !retrievalOps.includes(args[1])) {
@@ -121,7 +135,7 @@ try {
           else if (retrieval) {
             try {
               const response = JSON.parse(text);
-              text = JSON.stringify(response?.ok === true && response.result !== undefined ? response.result : response);
+              text = JSON.stringify(response?.ok === true && response.result !== undefined ? searchView(response.result) : response);
             } catch { /* Preserve a non-JSON response for diagnosis. */ }
           }
           process.stdout.write(text + '\n', error => error ? rejectPromise(error) : resolvePromise());
@@ -240,6 +254,11 @@ try {
     };
     while (rest.length) {
       const flag = rest.shift();
+      if (flag === '--compact') {
+        if (compact || operation !== 'search') throw new Error('Use --compact once with session search.');
+        compact = true;
+        continue;
+      }
       if (flag === '--execute') {
         if (input.execute) throw new Error('Duplicate argument: --execute');
         input.execute = true;
@@ -273,6 +292,7 @@ try {
 
     const hasMain = Boolean(process.env.LOOPX_WORKBENCH_MAIN_SOCKET && process.env.LOOPX_WORKBENCH_MAIN_TOKEN);
     const useMain = scopeMode === 'workers' || scopeMode === 'peers' || (!scopeMode && hasMain);
+    if (compact && (!input.execute || !useMain)) throw new Error('--compact requires worker or peer search with --execute.');
     if (useMain) {
       const { op: _ignored, ...rpcParams } = input;
       if (scopeMode === 'peers') rpcParams.scope = 'peers';

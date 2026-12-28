@@ -43,6 +43,7 @@ import {
   scanChatTurns,
   sessionPath,
   throwChatKeyError,
+  throwChatOsError,
   throwChatRuntimeError,
   throwChatTurnPreconditionFailedError,
   throwChatTurnReplayConflictError,
@@ -541,6 +542,10 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
         session_mode: session.session_mode ?? null,
         adapter_kind: session.adapter_kind ?? null,
         managed_member: Boolean(session.managed_agent_id),
+        background_watch: isRecord(session.steward_background_context)
+          && session.steward_background_context.kind === "bound_steward"
+          && loopxRequest?.operation === "native_turn" && loopxRequest.work_kind === "monitor"
+          && loopxRequest.validation_command === null,
         last_error_code: session.last_error_code ?? null,
         continue_goal: session.continue_goal ?? null,
         queued_count: turns.filter((t) => t.status === "queued").length,
@@ -754,7 +759,12 @@ export async function acceptManagedTurn(params: JsonObject): Promise<JsonObject>
       ...out,
       source_number_tokens: collectOutputNumberTokens(out, turnNumbers),
     };
-  }, { heldLocks });
+  }, { heldLocks }).catch((error: unknown) => {
+    if (error instanceof Error && "syscall" in error && typeof error.syscall === "string") {
+      throwChatOsError("Chat turn acceptance storage unavailable");
+    }
+    throw error;
+  });
 }
 
 export async function claimNextQueuedTurn(params: JsonObject): Promise<JsonObject> {

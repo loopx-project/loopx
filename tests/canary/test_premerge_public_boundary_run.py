@@ -98,6 +98,22 @@ def test_actual_premerge_keeps_example_warnings_visible(tmp_path: Path) -> None:
     assert "example.md:1: private_ip" in check["stderr_tail"]
 
 
+def test_actual_premerge_keeps_credential_reference_locations_visible(tmp_path: Path) -> None:
+    auth_header = "Author" + "ization:"
+    bearer = "Bear" + "er"
+    (tmp_path / "example.md").write_text(
+        f"{auth_header} {bearer} $" + "SERVICE_TOKEN\n", encoding="utf-8"
+    )
+    run = _public_boundary_changed_files_run(
+        changed_files=["example.md"], execute=True, timeout_seconds=30.0, repo_root=tmp_path,
+    )
+    check = run["selected_checks"][0]
+    assert run["ok"] is True and check["ok"] is True
+    assert "completed with warnings" in check["stdout_tail"]
+    assert "example.md:1: credential" in check["stderr_tail"]
+    assert check["boundary"]["credential_reference_count"] == 1
+
+
 def test_actual_premerge_rejects_unread_content(tmp_path: Path) -> None:
     (tmp_path / "unknown.md").write_bytes(b"\xff\xfe")
     run = _public_boundary_changed_files_run(changed_files=["unknown.md"],

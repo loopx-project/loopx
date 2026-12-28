@@ -247,6 +247,14 @@ def _project_hint(
     )
 
 
+def turn_execution_phase(context: Mapping[str, object] | None) -> dict[str, object]:
+    """Project the Turn driver's cadence handoff through the Quota hint owner."""
+    resolved = resolve_scheduler_execution_context(context)
+    if not resolved.ok or resolved.projection() != context:
+        raise ValueError("Turn scheduler context does not match its validated projection")
+    return _project_hint("turn_phase", {"context": context})
+
+
 def _identity_json(payload: Mapping[str, object]) -> dict[str, str]:
     encoded: dict[str, str] = {}
     for path in (*SCHEDULER_IDENTITY_KEYS, *SCHEDULER_FRONTIER_IDENTITY_KEYS):
