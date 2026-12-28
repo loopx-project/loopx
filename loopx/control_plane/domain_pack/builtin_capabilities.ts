@@ -109,7 +109,7 @@ export const ISSUE_FIX_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
         return {
           proposal_kind: "continuous_monitor",
           target_key: step.target_key,
-          action_kind: "issue_fix_pr_state_watch",
+          action_kind: step.action_kind,
           monitor_operation: step.operation,
           cadence: typeof obs.cadence === "string" ? obs.cadence : cadence,
           result_hash: typeof obs.result_hash === "string" ? obs.result_hash : null,
@@ -121,7 +121,7 @@ export const ISSUE_FIX_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
         return {
           proposal_kind: "continuous_monitor",
           target_key: step.target_key,
-          action_kind: "issue_fix_pr_state_watch",
+          action_kind: step.action_kind,
           monitor_operation: "complete",
           cadence,
           result_hash: null,
@@ -132,7 +132,7 @@ export const ISSUE_FIX_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
       return {
         proposal_kind: "continuous_monitor",
         target_key: step.target_key,
-        action_kind: "issue_fix_pr_state_watch",
+        action_kind: step.action_kind,
         monitor_operation: "unchanged",
         cadence,
         result_hash: null,

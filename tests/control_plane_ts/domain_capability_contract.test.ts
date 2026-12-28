@@ -967,3 +967,50 @@ test("rejects operation side-effect escalation, undeclared scientific operator o
     /must be a scalar/i,
   );
 });
+
+test("issue_fix preserves the bucket action from creation through completion and reopening", async () => {
+  const {planIssueFixMonitorReconciliation: plan} = await import(
+    "../../loopx/control_plane/capabilities/issue_fix_monitor_reconciliation.ts"
+  );
+  const target_key = "github-pr-state-example--repo-checks-pending";
+  const action_kind = "issue_fix_pr_state_checks_pending_monitor";
+  const request = {
+    schema_version: "loopx_issue_fix_monitor_plan_request_v0",
+    generated_at: "2030-01-01T01:00:00Z", cadence: "30m",
+    ledger_rows: [{grouped_monitor_projection: {
+      materialize_nonempty_bucket_monitor: true, target_key, action_kind,
+      member_key: "example/repo#1", state_bucket: "checks_pending", repository: "example/repo",
+    }}],
+    todos: [],
+  };
+  const todo = {target_key, action_kind, role: "agent", task_class: "continuous_monitor",
+    todo_id: "todo_monitor", status: "open"};
+  const propose = BUILTIN_DOMAIN_CAPABILITY_REGISTRY.proposeTransitions.bind(
+    BUILTIN_DOMAIN_CAPABILITY_REGISTRY, "issue_fix",
+  );
+  const [created] = (await propose(request)).proposals;
+  assert.equal(created.proposal_kind, "continuous_monitor");
+  assert.equal(created.action_kind, action_kind);
+  const current = {...todo, result_hash: created.result_hash, cadence: request.cadence,
+    next_due_at: "2030-01-01T01:30:00Z"};
+  for (const [operation, input] of Object.entries({
+    observe: {...request, todos: [todo]},
+    unchanged: {...request, todos: [current]},
+    complete: {...request, todos: [current], ledger_rows: []},
+    reactivate: {...request, todos: [{...current, status: "done", completed_at: "2030-01-01T00:00:00Z"}]},
+  })) {
+    for (const observation of [input, plan(input)]) {
+      const batch = await propose(observation);
+      assert.equal(batch.grants_execution_authority, false);
+      const [proposal] = batch.proposals;
+      assert.equal(proposal.proposal_kind, "continuous_monitor");
+      assert.equal(proposal.monitor_operation, operation);
+      assert.equal(proposal.target_key, target_key);
+      assert.equal(proposal.action_kind, action_kind);
+    }
+  }
+  await assert.rejects(propose({
+    schema_version: "loopx_issue_fix_monitor_plan_result_v0",
+    steps: [{operation: "unchanged", target_key, todo_id: todo.todo_id}],
+  }), /action_kind/);
+});
