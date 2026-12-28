@@ -1406,12 +1406,15 @@ async function recoverReceiptArtifacts(
   return { repaired, indexDigest };
 }
 
-export interface QuotaAccountingArtifactVerifyRequest {
-  kind: QuotaAccountingArtifactKind;
+export interface QuotaAccountingArtifactScope {
   runsDir: string;
+  goalRef?: JsonObject;
+}
+
+export interface QuotaAccountingArtifactVerifyRequest extends QuotaAccountingArtifactScope {
+  kind: QuotaAccountingArtifactKind;
   effectId: string;
   requestDigest: string;
-  goalRef?: JsonObject;
   indexLockHeld?: boolean;
   matchesRetainedRequest?: (record: JsonObject, digest: string, sourceRoot: string | null) => boolean;
   digestAtRuntimeRoot?: (runtimeRoot: string) => string;

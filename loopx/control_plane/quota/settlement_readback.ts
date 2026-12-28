@@ -2079,6 +2079,10 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
   }
   const request = decodeRequest(value);
   const input = requireJsonObject(value, "quota settlement readback request");
+  const scope = {
+    runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
+    goalRef: quotaGoalRef(request.owner) ?? undefined,
+  };
   const spendPrecheck = input.spend_precheck;
   if (spendPrecheck !== undefined && typeof spendPrecheck !== "boolean") {
     throw new EffectRuntimeRequestError("spend_precheck must be a boolean");
@@ -2090,9 +2094,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
     throw new EffectRuntimeRequestError("spend_request requires spend_precheck, integer slots and a source");
   }
   if (spendPrecheck) request.include_record_bodies = true;
-  const withOwner = request.borrow_source_admission
-    ? withBorrowedQuotaAccountingOwner
-    : withQuotaAccountingOwner;
+  const withOwner = request.borrow_source_admission ? withBorrowedQuotaAccountingOwner : withQuotaAccountingOwner;
   return await withOwner(
     request.owner,
     async (indexLockHeld) => {
@@ -2110,8 +2112,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       // identity even when the receipt is missing or omits billing terms.
       // Snapshot readers for history and guard discovery use the bounded index.
       const retained = matchedSpend.run !== null
-        ? await readQuotaSpendEventFromRun(join(request.runtime_root, "goals", request.goal_id, "runs"),
-          matchedSpend.run, request.goal_id)
+        ? await readQuotaSpendEventFromRun(scope.runsDir, matchedSpend.run, request.goal_id)
         : null;
       const ledger = {slots: retained?.slots ?? undefined, source: retained?.source ?? undefined};
       // A delayed Turn confirmation must be at least as strict about durable
@@ -2131,8 +2132,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
           throw new EffectRuntimeRequestError("original debit is unconfirmed", "malformed_settlement_state");
         }
         const verified = await verifyCommittedQuotaAccountingArtifactTransaction({
-          kind: "spend", runsDir: join(request.runtime_root, "goals", request.goal_id, "runs"),
-          goalRef: quotaGoalRef(request.owner) ?? undefined, indexLockHeld, effectId: ref,
+          ...scope, kind: "spend", indexLockHeld, effectId: ref,
           requestDigest: metadata.request_digest,
         });
         if (verified.status !== "committed") {
