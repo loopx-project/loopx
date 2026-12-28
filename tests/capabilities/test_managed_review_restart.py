@@ -15,7 +15,7 @@ from test_managed_replan_refresh import _decision, _due_review, cli, steward as 
 steward = steward_fixture
 
 
-def _automatic_review(steward, tmp_path, monkeypatch, provider):
+def _automatic_review(steward, tmp_path, monkeypatch, provider, *, corrections=0, missing_proof=False):
     store, runtime, *_ = steward
     service, sid, owner, _ = _due_review(steward, tmp_path, monkeypatch, provider)
     agent, goal = owner["agent_id"], owner["goal_id"]
@@ -24,13 +24,23 @@ def _automatic_review(steward, tmp_path, monkeypatch, provider):
     service.configure_continuation(sid, agent_id=agent, continue_goal=True)
     actor = service._request(sid, agent, "preview")["actor"]
     send = CodexAppServerAdapter.start_native_task_turn
-    calls = []
+    calls, decision = [], {}
 
     def answer(adapter, prompt, sink, policy, **kwargs):
         calls.append(policy["type"])
+        if missing_proof and len(calls) > corrections:
+            kwargs.pop("on_task_completed", None)
         send(adapter, prompt, sink, policy, **kwargs)
-        data = prompt.split("Steward governance replan context (data):\n", 1)[1]
-        return {"message": json.dumps(_decision(json.JSONDecoder().raw_decode(data)[0]))}
+        if len(calls) == 1:
+            data = prompt.split("Steward governance replan context (data):\n", 1)[1]
+            decision.update(_decision(json.JSONDecoder().raw_decode(data)[0]))
+        if len(calls) <= corrections:
+            vision = json.loads(decision["agent_vision_json"])
+            vision["stride_decision"]["explore_review"] = {
+                "revision": "a" * 45, "disposition": "deferred", "considered_refs": [], "reason": "Check later.",
+            }
+            return {"message": json.dumps({**decision, "agent_vision_json": json.dumps(vision)})}
+        return {"message": json.dumps(decision)}
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
     return service, sid, actor, calls
@@ -83,9 +93,14 @@ def test_contended_review_finishes_original_write_once(steward, tmp_path, monkey
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_restart_finishes_original_review_only_with_matching_invocation(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("corrections,missing_proof", [(0, False), (1, False), (3, False), (1, True)])
+def test_restart_finishes_original_review_only_with_matching_invocation(
+    steward, tmp_path, monkeypatch, provider, corrections, missing_proof,
+):
     store, runtime, *_ = steward
-    service, sid, actor, calls = _automatic_review(steward, tmp_path, monkeypatch, provider)
+    service, sid, actor, calls = _automatic_review(
+        steward, tmp_path, monkeypatch, provider, corrections=corrections, missing_proof=missing_proof,
+    )
     agent, goal = actor["agent_id"], actor["goal_id"]
 
     def interrupt(*args, **kwargs):
@@ -107,6 +122,13 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
         tid = turn["turn_id"]
         assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=60)["error_code"] == "server_restarted"
     marker = store.native_result(sid, tid)
+    assert calls == ["readOnly"] * (1 + corrections)
+    if missing_proof:
+        assert not marker
+        assert continuation.advance_idle_session(service, actor) is None
+        assert not store.native_result(sid, tid) and calls == ["readOnly"] * (1 + corrections)
+        return
+    assert marker["upstream_turn_id"] == store.load_turn(sid, tid)["upstream_turn_id"]
     path = turn_journal_path(runtime.coordination_runtime_root, goal_id=goal, turn_key=marker["turn_key"])
     original = load_turn_journal(path)
     assert set(marker) == {"session_id", "turn_id", "upstream_thread_id", "upstream_turn_id", "turn_key"}
@@ -166,7 +188,7 @@ def test_restart_finishes_original_review_only_with_matching_invocation(steward,
     packet = {"obligation_id": facts["obligation"], "stride_control": {"reference_context_id": facts["context"]}}
     assert not settle_interrupted_review(service, actor, packet)
     assert load_turn_journal(path) == result
-    assert result["host_attempt_count"] == 1 and calls == ["readOnly"]
+    assert result["host_attempt_count"] == 1 and calls == ["readOnly"] * (1 + corrections)
 
 
 def test_lost_ack_requires_one_matching_committed_result():

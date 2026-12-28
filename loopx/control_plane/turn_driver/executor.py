@@ -1081,6 +1081,9 @@ def _host_result_stage(
         )
 
     normalized = dict(validation["result"])
+    # Only the reply that passed the contract may supply native recovery evidence.
+    if not from_journal and isinstance(host_runner, LocalChatHostRunner) and host_runner.on_result_validated:
+        host_runner.on_result_validated(normalized["turn_key"], normalized["result_kind"])
     if len(completed_phases) < 2:
         completed_phases = list(TRANSACTION_PHASES[:2])
     journal.update(

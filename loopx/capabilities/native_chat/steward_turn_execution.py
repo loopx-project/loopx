@@ -573,11 +573,38 @@ def execute_steward_turn(
         return todo_id
 
     last_run_remediation_state: dict[str, object] = {}
+    review_invocation: dict[str, object] = {}
+
+    def observe_review(native_request: Mapping[str, object]) -> Callable[[str, object], None]:
+        nonlocal review_invocation
+        # Each correction starts without proof. A late callback can only update its own reply.
+        invocation = {"turn_key": native_request.get("turn_key")}
+        review_invocation = invocation
+
+        def completed(upstream: str, _usage: object) -> None:
+            invocation["upstream_turn_id"] = upstream
+
+        return completed
+
+    def retain_review(turn_key: str, kind: str) -> None:
+        if (kind != "replan_required" or not review_invocation.get("upstream_turn_id")
+                or turn_key != review_invocation["turn_key"]):
+            return
+        try:
+            host.store.retain_native_result(session_id, turn_id, {
+                "session_id": session_id, "turn_id": turn_id, "upstream_thread_id": original_thread,
+                **review_invocation,
+            })
+        except (OSError, RuntimeError, ValueError):
+            # Missing proof must block recovery, never discard an in-hand response.
+            return
 
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
+        nonlocal review_invocation
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
         host_usage = None
         last_run_remediation_state.clear()
+        review_invocation = {}
         current(None)
         authority = as_mapping(extract_turn_authority(native_request))
         # The checked envelope can select governance even on an ordinary managed
@@ -940,18 +967,7 @@ def execute_steward_turn(
                     prompt, options["on_task_completed"] = prepare_codex_task_fold(adapter.session, native_request, prompt)
                 elif (managed_native and dispatch_governance and direct_codex and original_thread
                       and turn.get("_automatic_continuation") is True and not review):
-                    # Private invocation identity only. Core owns the result and decides whether it can resume.
-                    def retain_review(upstream: str, _usage: object) -> None:
-                        try:
-                            host.store.retain_native_result(session_id, turn_id, {
-                                "session_id": session_id, "turn_id": turn_id, "upstream_turn_id": upstream,
-                                "upstream_thread_id": original_thread, "turn_key": native_request.get("turn_key"),
-                            })
-                        except (OSError, RuntimeError, ValueError):
-                            # Missing proof must block recovery, never discard an in-hand response.
-                            return
-
-                    options["on_task_completed"] = retain_review
+                    options["on_task_completed"] = observe_review(native_request)
                 response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy, **options))
                 if initial:
                     host.store.mark_initial_input_consumed(session_id, turn_id)
@@ -1098,10 +1114,13 @@ def execute_steward_turn(
                 stack.enter_context(launch_scope())
                 yield
 
+        correct = adapter.start_native_task_turn
+        if review_invocation:
+            correct = partial(correct, on_task_completed=observe_review(native_request))
         guard_owner._launch_guard = reformat_launch
         try:
             response = as_mapping(
-                adapter.start_native_task_turn(
+                correct(
                     reformat_prompt,
                     cast(Callable[[str, dict[str, object]], None] | None, invocation_sink),
                     observation_policy(),
@@ -1154,6 +1173,7 @@ def execute_steward_turn(
         return built
 
     setattr(run, "remediate_contract", remediate_contract)
+    setattr(run, "on_result_validated", retain_review)
 
     argv = [
         "turn", "run-once", "--goal-id", str(actor["goal_id"]), "--agent-id", str(actor["agent_id"]),

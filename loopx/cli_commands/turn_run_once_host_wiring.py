@@ -174,6 +174,7 @@ def resolve_turn_host_execution_binding(
         host_runner = LocalChatHostRunner(
             run_native_host,
             remediate_contract=remediate_native_host,
+            on_result_validated=getattr(native_host_runner, "on_result_validated", None),
         )
         session_binding_resolver = native_session_binding_resolver
     elif args.host == "codex-cli":

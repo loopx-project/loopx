@@ -166,6 +166,7 @@ class LocalChatHostRunner:
     remediate_contract: (
         Callable[[Mapping[str, Any], Mapping[str, Any], str], dict[str, Any] | None] | None
     ) = None
+    on_result_validated: Callable[[str, str], None] | None = None
 
     def __call__(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self.run(request)

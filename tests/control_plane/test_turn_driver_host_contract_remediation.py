@@ -186,7 +186,10 @@ def test_contract_corrections_follow_latest_errors_without_replaying_work(tmp_pa
         prompts.append(prompt)
         return replies[len(prompts)]
 
-    normalized, phases, terminal = _run_stage(tmp_path, LocalChatHostRunner(run_host, correct))
+    accepted = []
+    runner = LocalChatHostRunner(run_host, correct, on_result_validated=lambda *pair: accepted.append(pair))
+    normalized, phases, terminal = _run_stage(tmp_path, runner)
+    assert accepted == [(key, "validated_progress")]
     assert launches == [key]
     assert rejected == replies[:3]
     assert all(f"{i}/3" in prompt for i, prompt in enumerate(prompts, 1))
@@ -262,10 +265,10 @@ def test_correction_stops_on_wrong_turn_or_forbidden_completion(
         calls += 1
         return {**_valid_result(turn_key), **forbidden}
 
-    normalized, _phases, terminal = _run_stage(
-        tmp_path,
-        LocalChatHostRunner(run_host, remediate_contract=remediate),
+    runner = LocalChatHostRunner(
+        run_host, remediate_contract=remediate, on_result_validated=lambda *_: pytest.fail("Rejected reply retained"),
     )
+    normalized, _phases, terminal = _run_stage(tmp_path, runner)
     assert normalized is None
     assert terminal is not None
     assert terminal["result_kind"] == "validation_failed"
@@ -831,6 +834,9 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         "loopx.capabilities.native_chat.steward_turn_execution.build_steward_turn_prompt",
         lambda *_a, **_kw: "execute task",
     )
+
+    # Use the same fake admission before dispatch and on return from the adapter.
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_managed_mode.ManagedSessionTurn.admit", _FakeHost._admit)
 
     def prepare_validation(self, request, *_a, **_kw):
         core = self._core_task_validation(request)
