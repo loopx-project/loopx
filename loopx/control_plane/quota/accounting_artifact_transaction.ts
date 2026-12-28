@@ -19,6 +19,7 @@ import {
   requireNonEmptyString as requiredString,
   requireStringLiteral,
 } from "../runtime_decode.ts";
+import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 
 export type QuotaAccountingArtifactKind = "spend" | "void";
 
@@ -875,6 +876,20 @@ export async function relocateTransactionReceipt<T extends RelocatableTransactio
   return located;
 }
 
+function generatedAtConflict(indexGeneratedAt: unknown, artifactGeneratedAt: unknown): boolean {
+  if (
+    typeof indexGeneratedAt !== "string" || indexGeneratedAt === "" ||
+    typeof artifactGeneratedAt !== "string" || artifactGeneratedAt === ""
+  ) {
+    return false;
+  }
+  if (indexGeneratedAt === artifactGeneratedAt) return false;
+  const indexInstant = parseTodoTimestampMicros(indexGeneratedAt);
+  const artifactInstant = parseTodoTimestampMicros(artifactGeneratedAt);
+  if (indexInstant === null || artifactInstant === null) return true;
+  return indexInstant !== artifactInstant;
+}
+
 export async function readQuotaSpendEventFromRun(
   runsDir: string,
   run: JsonObject,
@@ -953,9 +968,8 @@ export async function readQuotaSpendEventFromRun(
   );
   // A historical row without a commit reference can still have an explicit
   // Run timestamp. Preserve omitted historical fields, but reject conflicts.
-  const timestampMismatch = typeof run.generated_at === "string" && run.generated_at !== "" &&
-    typeof record.generated_at === "string" && record.generated_at !== "" &&
-    run.generated_at !== record.generated_at;
+  // Equivalent ISO spellings of the same instant are the same debit.
+  const timestampMismatch = generatedAtConflict(run.generated_at, record.generated_at);
   const event = jsonObject(record.quota_event);
   if (
     record.classification !== contract.classification ||

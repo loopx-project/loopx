@@ -886,3 +886,104 @@ def test_unparseable_non_quota_timestamp_still_does_not_block_the_ledger(
 
     assert ledger["spent_slots"] == 1
     assert ledger.get("unreadable_event_count", 0) == 0
+
+
+def _write_spend_record(path: Path, *, generated_at: str, slots: int = 1) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "generated_at": generated_at,
+                "goal_id": GOAL_ID,
+                "classification": "quota_slot_spent",
+                "quota_event": {
+                    "event_type": "quota_slot_spent",
+                    "slots": slots,
+                    "source": "adapter",
+                    "run_generated_at": generated_at,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    ("index_generated_at", "artifact_generated_at"),
+    [
+        ("2026-03-01T11:50:00+00:00", "2026-03-01T11:50:00Z"),
+        ("2026-03-01T11:50:00Z", "2026-03-01T11:50:00+00:00"),
+        ("2026-03-01T19:50:00+08:00", "2026-03-01T11:50:00Z"),
+    ],
+)
+def test_equivalent_spend_timestamp_spellings_keep_the_ledger_readable(
+    tmp_path: Path,
+    index_generated_at: str,
+    artifact_generated_at: str,
+) -> None:
+    """The same spend instant must stay readable across ISO spellings."""
+
+    artifact = tmp_path / "runs" / "spend.json"
+    _write_spend_record(artifact, generated_at=artifact_generated_at, slots=2)
+    row = {
+        "generated_at": index_generated_at,
+        "goal_id": GOAL_ID,
+        "classification": "quota_slot_spent",
+        "json_path": str(artifact),
+    }
+
+    ledger = _ledger(tmp_path, [row])
+
+    assert ledger["spent_slots"] == 2
+    assert ledger["spend_event_count"] == 1
+    assert ledger.get("unreadable_event_count", 0) == 0
+
+    status = quota_status(
+        {**_goal(), "quota": {**_goal()["quota"], **ledger}},
+        waiting_on="codex",
+    )
+    assert status["state"] == "eligible"
+
+
+def test_different_spend_timestamp_instants_still_make_the_artifact_unreadable(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "runs" / "spend.json"
+    _write_spend_record(artifact, generated_at="2026-03-01T11:51:00Z", slots=2)
+    row = {
+        "generated_at": "2026-03-01T11:50:00+00:00",
+        "goal_id": GOAL_ID,
+        "classification": "quota_slot_spent",
+        "json_path": str(artifact),
+    }
+
+    ledger = _ledger(tmp_path, [row])
+
+    assert ledger["spent_slots"] == 0
+    assert ledger["unreadable_event_count"] == 1
+    assert ledger["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
+
+    status = quota_status(
+        {**_goal(), "quota": {**_goal()["quota"], **ledger}},
+        waiting_on="codex",
+    )
+    assert status["state"] == "blocked_health"
+
+
+def test_unparseable_artifact_timestamp_still_conflicts_with_the_index_row(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "runs" / "spend.json"
+    _write_spend_record(artifact, generated_at="not-a-timestamp", slots=2)
+    row = {
+        "generated_at": "2026-03-01T11:50:00+00:00",
+        "goal_id": GOAL_ID,
+        "classification": "quota_slot_spent",
+        "json_path": str(artifact),
+    }
+
+    ledger = _ledger(tmp_path, [row])
+
+    assert ledger["spent_slots"] == 0
+    assert ledger["unreadable_event_count"] == 1
+    assert ledger["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]

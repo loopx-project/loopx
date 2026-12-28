@@ -465,6 +465,25 @@ def _commit_identity_conflict(index_row: dict[str, Any], artifact: dict[str, Any
     return not _json_values_equal(index_commit, artifact_commit)
 
 
+def _generated_at_conflict(index_generated_at: Any, artifact_generated_at: Any) -> bool:
+    """True when both sides state timestamps that cannot name the same instant."""
+
+    if not (
+        isinstance(index_generated_at, str)
+        and index_generated_at
+        and isinstance(artifact_generated_at, str)
+        and artifact_generated_at
+    ):
+        return False
+    if index_generated_at == artifact_generated_at:
+        return False
+    index_instant = parse_timestamp(index_generated_at)
+    artifact_instant = parse_timestamp(artifact_generated_at)
+    if index_instant is None or artifact_instant is None:
+        return True
+    return index_instant != artifact_instant
+
+
 def _artifact_identity_conflict(
     index_row: dict[str, Any],
     artifact: dict[str, Any],
@@ -487,13 +506,7 @@ def _artifact_identity_conflict(
         return True
     index_generated_at = index_row.get("generated_at")
     artifact_generated_at = artifact.get("generated_at")
-    if (
-        isinstance(index_generated_at, str)
-        and index_generated_at
-        and isinstance(artifact_generated_at, str)
-        and artifact_generated_at
-        and index_generated_at != artifact_generated_at
-    ):
+    if _generated_at_conflict(index_generated_at, artifact_generated_at):
         return True
     if _commit_identity_conflict(index_row, artifact):
         return True
