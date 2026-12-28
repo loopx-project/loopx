@@ -392,7 +392,7 @@ test('a title arriving before the scan cannot rename the previous instance', asy
   } finally { recoveryInstance = undefined; }
 });
 
-test('a brief replacement between scans cannot lend its cached title or next action to the original', async () => {
+function replacementWorld() {
   const dataDir = mkdtempSync(join(tmpdir(), 'loopx-brief-'));
   const file = join(dataDir, 'status.json');
   const publish = (title: string) => writeFileSync(file, JSON.stringify({
@@ -403,6 +403,35 @@ test('a brief replacement between scans cannot lend its cached title or next act
     cli: { command: [process.execPath, '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', '--', file] } });
   const original = { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
     workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Original' };
+  return { service, original, publish };
+}
+
+test('a failed or empty directory lookup withholds unverified status without deleting the binding', async () => {
+  try {
+    for (const unavailable of [undefined, null]) {
+      const { service, original, publish } = replacementWorld();
+      service.bindings.set('first', original);
+      service.bindings.set('sibling', original);
+      recoveryInstance = unavailable;
+      publish('Temporary');
+      const detail = await service.goal('first', true);
+      assert.equal(detail.binding.goalTitle, 'Original');
+      assert.equal(detail.state, null);
+      assert.equal(detail.freshness, 'unavailable');
+      assert.doesNotMatch(await service.context('first'), /Temporary/);
+      assert.equal(service.info('first')?.missing, undefined);
+      assert.equal(service.info('first')?.goalTitle, 'Original');
+
+      recoveryInstance = 'old';
+      publish('Restored');
+      assert.match(await service.context('sibling'), /Restored task/);
+      assert.equal((await service.goal('sibling', false)).state?.title, 'Restored');
+    }
+  } finally { recoveryInstance = undefined; }
+});
+
+test('a brief replacement between scans cannot lend its cached title or next action to the original', async () => {
+  const { service, original, publish } = replacementWorld();
   service.bindings.set('first', original);
   service.bindings.set('second', { ...original, goalInstanceId: 'new' });
   try {

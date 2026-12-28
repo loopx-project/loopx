@@ -380,11 +380,10 @@ export class LoopxService implements LoopxHooks {
       instance = await this.sessions.goalInstanceId(goalId, member, 2_000).catch(() => null);
       scan?.set(key, instance);
     }
-    if (!instance) return;
     if (instance === goalInstanceId) return true;
-    // Do not let another conversation pinned to the original reuse a rejected status.
+    // A sibling must not reuse status from an unconfirmed or different instance.
     this.states.discardValue(goalId, goalInstanceId);
-    return false;
+    return instance ? false : undefined;
   }
 
   private async lookupGoal(goalId: string, binding?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
@@ -443,7 +442,8 @@ export class LoopxService implements LoopxHooks {
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
       // Once this scan has identified a replacement, skip its status for other old threads.
-      const known = !binding.goalMissing && binding.goalInstanceId && instances.get(this.instanceKey(binding));
+      const known = !binding.goalMissing && binding.goalInstanceId ? instances.get(this.instanceKey(binding)) : undefined;
+      if (known !== undefined && !known) continue; // No directory proof for this member in this scan.
       let found = known && known !== binding.goalInstanceId ? 'missing' as const : await this.lookupGoal(binding.goalId, binding);
       if (!binding.goalMissing && binding.goalInstanceId && found !== 'missing') {
         const matches = await this.sameInstance(binding, instances);
@@ -574,7 +574,10 @@ export class LoopxService implements LoopxHooks {
         || current.goalInstanceId !== binding.goalInstanceId) {
       return { binding: { ...binding, goalMissing: true }, state: null, error: 'goal_not_found' };
     }
-    return { binding: current, state, error, verifiedInstance: matches ? binding.goalInstanceId : undefined };
+    if (binding.goalInstanceId && matches === undefined) {
+      return { binding: current, state: null, error: error ?? 'goal_status_unavailable' };
+    }
+    return { binding: current, state, error, verifiedInstance: binding.goalInstanceId };
   }
 
   async context(threadId: string): Promise<string> {
