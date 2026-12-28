@@ -809,6 +809,12 @@ def test_phase5_goal_frontier_held_bypass_obligation_and_anti_spin_ack() -> None
     ob_no_user = _eval(user_summary={"open_count": 0, "gate_open_items": []})
     assert ob_no_user is None or not any(t["kind"] == "held_frontier_bypass" for t in ob_no_user.get("triggers") or ())
 
+    # A ready deferred alternative can prompt planning, never direct execution.
+    agent_summary["current_agent_deferred_resume_count"] = 1
+    ready = _eval(user_summary={"open_count": 0, "gate_open_items": []})
+    assert ready and any(t["kind"] == "held_frontier_bypass" for t in ready["triggers"])
+    assert _eval(user_summary={"open_count": 0, "gate_open_items": []}, bypass=None) == ob_no_user
+
 
 def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersedes_stops(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
@@ -831,13 +837,13 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
     digest = advancement_snapshot_digest([todo], "worker-a")
     assert digest
 
-    # verify_held_frontier_bypass freshness fence
+    # The same launch fence checks both review sources.
     monkeypatch.setattr(continuation, "native_agent_todos", lambda *_a, **_kw: [todo])
-    continuation.verify_held_frontier_bypass(SimpleNamespace(), actor, {"held_advancement_digest": digest})
+    continuation.verify_idle_review(SimpleNamespace(), actor, {"held_advancement_digest": digest}, tmp_path, tmp_path)
     with pytest.raises(ValueError, match="held frontier changed"):
-        continuation.verify_held_frontier_bypass(SimpleNamespace(), actor, {"held_advancement_digest": "0" * 64})
+        continuation.verify_idle_review(SimpleNamespace(), actor, {"held_advancement_digest": "0" * 64}, tmp_path, tmp_path)
 
-    # Advance_idle_session: user_action_required hold -> invokes _submit_idle_replan(bypass_digest=digest)
+    # Advance_idle_session: user_action_required hold -> offers a held review
     # whereas ordinary wait hold -> returns None (zero spin).
     def _run_idle(stop_kind: str) -> tuple[Any, list[str]]:
         bypass_calls: list[str] = []
@@ -866,21 +872,22 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
             lambda *_a, **_kw: False,
         )
 
-        def fake_resolve(_store, _actor, _row, *, on_wait=None, on_user_action_stop=None, **_kw):
-            if stop_kind == "user_action_required" and on_user_action_stop:
-                on_user_action_stop()
+        def fake_resolve(_store, _actor, _row, *, on_wait=None, **_kw):
             if on_wait:
-                on_wait(False, None)
+                on_wait(False, {"review_if_idle": True} if stop_kind == "user_action_required" else None)
             return None
 
         monkeypatch.setattr(continuation, "_resolve_managed_advancement_operation_id", fake_resolve)
-        monkeypatch.setattr(
-            continuation,
-            "_submit_idle_replan",
-            lambda _svc, _act, *, evidence=None, bypass_digest=None, observed=None: (
-                (bypass_calls.append(bypass_digest), {"turn_id": "t_bypass"})[1] if bypass_digest else None
-            ),
-        )
+
+        def submit(_svc, _act, *, review=None, intake=None, observed=None, cancelled=None):
+            if not review:
+                return None
+            assert callable(cancelled) and not cancelled()
+            assert intake is None and "frontier_revision" not in review
+            bypass_calls.append(review["held_advancement_digest"])
+            return {"turn_id": "t_bypass"}
+
+        monkeypatch.setattr(continuation, "_submit_idle_replan", submit)
         return continuation.advance_idle_session(service, actor), bypass_calls
 
     res_ua, calls_ua = _run_idle("user_action_required")
@@ -972,6 +979,7 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     from types import SimpleNamespace
     from unittest.mock import Mock
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
 
     base = "advancement." + "e" * 40
     actor = {"session_id": "s1", "agent_id": "worker-a", "goal_id": "g1"}
@@ -1006,17 +1014,10 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     monkeypatch.setattr(
         continuation,
         "resolve_validated_progress_continuation_step",
-        lambda **kw: kw["on_stop"](SimpleNamespace(status="stopped", result_kind="user_action_required")),
+        lambda **kw: kw["on_stop"](SimpleNamespace(status="stopped", result_kind="user_action_required"),
+                                   {"review_if_idle": True}),
     )
-    fake_index = SimpleNamespace(
-        attempt_count=1,
-        prior_progress=lambda *_a: {},
-        has_later_attempt=lambda *_a: False,
-        missing_attempt_is_gap=lambda *_a: False,
-        unretried_progress=lambda *_a: False,
-        has_later_quota_retry=lambda *_a: False,
-        latest_stop_superseder=None,
-    )
+    index = ManagedHistory(attempt_count=1)
     wake = {"should_run": True, "selected_todo": {"todo_id": "todo_coarse"}}
 
     # Idle tick (owner_wake=False): stays retained (None) and marks user_action_stop.
@@ -1024,8 +1025,8 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     assert continuation._next_advancement(
         store, actor, base=base, todo_ids={"todo_coarse"},
         controller=SimpleNamespace(), decision_for=lambda *_a: wake,
-        on_user_action_stop=lambda: ua_stops.append(True),
-        wake_decision=wake, index=fake_index, owner_wake=False,
+        on_wait=lambda _, window: ua_stops.append(window["review_if_idle"]),
+        wake_decision=wake, index=index, owner_wake=False,
     ) is None
     assert ua_stops == [True]
 
@@ -1033,7 +1034,7 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     resumed = continuation._next_advancement(
         store, actor, base=base, todo_ids={"todo_coarse"},
         controller=SimpleNamespace(), decision_for=lambda *_a: wake,
-        wake_decision=wake, index=fake_index, owner_wake=True,
+        wake_decision=wake, index=index, owner_wake=True,
     )
     assert resumed == f"{base}.progress.1"
 
@@ -1237,3 +1238,28 @@ def test_agy_oar_bloat_thread_rotation(tmp_path: Path, monkeypatch: pytest.Monke
     # Explicit disable via LOOPX_AGY_MAX_TRANSCRIPT_BYTES=0 -> never rotate.
     monkeypatch.setenv("LOOPX_AGY_MAX_TRANSCRIPT_BYTES", "0")
     assert _should_rotate_bloated_agy_oar_thread(repeated_failed, session=session, selected_agent="agy-cli", native_resume=tid) is False
+
+
+def test_phase5_held_review_scope_is_bound_and_restored(tmp_path: Path) -> None:
+    from loopx.control_plane.quota.live_decision_turn_reads import held_review_scope, review_requests
+
+    actor = {"goal_id": "g", "agent_id": "a"}
+    proof = {"held_advancement_digest": "d" * 64}
+    request = {"agent_id": "a", "request_id": "r", "request_revision": 2, "unsupplied": True}
+    content = {"ok": True, "unfinished_delegations": {"planning_request": request}}
+    dispatch = {"required_reads": [{"command": "inbox", "hook_id": "manager.context_inbox"}],
+                "contexts": [{"command": "inbox", "content": content}]}
+
+    def read(goal="g", agent="a", root=tmp_path, unbound=True):
+        return review_requests(None, agent, root=root, goal_id=goal, unbound=unbound)
+
+    with held_review_scope(tmp_path, actor, proof):
+        proof["frontier_revision"] = "r:1"
+        assert read() == {"held_frontier_bypass_request": {"agent_id": "a", "frontier_revision": "d" * 64}}
+        assert not any([read(goal="other"), read(agent="other"), read(root=tmp_path / "other"), read(unbound=False)])
+        with held_review_scope(tmp_path, actor, proof):
+            assert not read()
+            projected = review_requests(dispatch, "a", root=tmp_path, goal_id="g", unbound=True)
+            assert projected == {"delegation_planning_request": {"agent_id": "a", "request_id": "r", "request_revision": 2}}
+        assert read()
+    assert not read()

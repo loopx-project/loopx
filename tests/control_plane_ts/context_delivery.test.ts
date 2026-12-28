@@ -828,6 +828,61 @@ test("grouped literals carry current controls without interpreting object data a
   assert.deepEqual((baseline.context as typeof value).second, value.second);
 });
 
+test("current Goal and scoped outcome stay literal across file and model deltas", () => {
+  const goal = "Deliver the accepted result.", selected = "Resume on the original turn.";
+  const source = {source: "goal_acceptance", ordering: "before_work", content: {
+    status: "loaded", decision_read_from_provider: true, legacy_fallback_used: false, provider_revision: "v1",
+    outcome_context: {schema_version: "outcome_context_navigation_v1", goal_id: "goal", agent_id: "agent",
+      todo_id: "task", provider_revision: "v1", outcome_revision: 3, coverage_complete: true, suggested_outcome_ids: ["mine"]},
+    goal_acceptance_contract: {goal_objective: {objective: goal, revision: 2, digest: "current"},
+      outcome_requirements: {schema_version: "loopx_goal_outcomes_v0", revision: 3, current_lifetime: true,
+        outcomes: [{id: "other", objective: long}, {id: "mine", objective: selected, requirements: [long]}]}}}};
+  const task = {goal_id: "goal", agent_identity: {agent_id: "agent"}, selected_todo: {todo_id: "task"},
+    interaction_contract: {agent_channel: {work_context: {complete: true, sources: [source]}}}};
+  for (const surface of ["quota_packet", "complete_turn", "managed_model_input"]) {
+    const managed = surface === "managed_model_input";
+    const prefix = managed ? ["request", "task_context"] : [];
+    const path = [...prefix, "interaction_contract", "agent_channel", "work_context", "sources", 0,
+      "content", "goal_acceptance_contract"];
+    const context = managed ? {instructions: long, request: {task_context: task}} : task;
+    const baseline = packetFull(context, "capture-a", surface);
+    const current = packetFull(context, "capture-b", surface);
+    const delta = prepareContextDelivery({scope, surface, context, capture_id: "capture-b", baseline,
+      continuity: {basis: "captured_file", capture_bytes_verified: true, target: baseline.target}});
+    assert.equal(delta.mode, "delta");
+    assert.equal(inline(delta, [...path, "goal_objective", "objective"]), goal);
+    assert.equal(inline(delta, [...path, "outcome_requirements", "outcomes", 1, "objective"]), selected);
+    assert.ok(!JSON.stringify(delta).includes(long));
+    assert.equal(restoreContextDelivery({delivery: delta, baseline, current}).mode, "delta");
+    const amended = structuredClone(task);
+    const content = amended.interaction_contract.agent_channel.work_context.sources[0].content;
+    content.goal_acceptance_contract.goal_objective.objective = "Stop before publication.";
+    content.goal_acceptance_contract.goal_objective.revision++;
+    content.outcome_context.agent_id = "another-agent";
+    const changed = prepareContextDelivery({scope, surface, capture_id: "capture-c", baseline,
+      context: managed ? {instructions: long, request: {task_context: amended}} : amended,
+      continuity: {basis: "captured_file", capture_bytes_verified: true, target: baseline.target}});
+    assert.equal(inline(changed, [...path, "goal_objective", "objective"]), "Stop before publication.");
+    assert.equal(inline(changed, [...path, "outcome_requirements", "outcomes", 1, "objective"]), undefined);
+  }
+});
+
+test("a replan keeps its Goal across a restart without repeating the acceptance tree", () => {
+  const core_goal = {objective: "Complete the handoff.", objective_missing: false, acceptance_contract: {history: long}};
+  const task_context = {autonomous_replan_obligation: {replan_context: {core_goal}}};
+  const context = {instructions: long, request: {task_context}};
+  const surface = "managed_model_input", baseline = packetFull(context, "before", surface);
+  const delta = prepareContextDelivery({scope, surface, context, capture_id: "after", baseline,
+    continuity: {basis: "captured_file", capture_bytes_verified: true, target: baseline.target}});
+  const path = ["request", "task_context", "autonomous_replan_obligation", "replan_context", "core_goal"];
+  assert.equal(inline(delta, [...path, "objective"]), core_goal.objective);
+  assert.equal(inline(delta, [...path, "objective_missing"]), false);
+  assert.equal(inline(delta, [...path, "acceptance_contract"]), undefined);
+  const current = packetFull(context, "after", surface);
+  const stripped = {...delta, changes: null};
+  assert.equal(restoreContextDelivery({delivery: stripped, baseline, current}).mode, "full");
+});
+
 test("quota and Turn replay original Goal intent without replaying the complete acceptance tree", () => {
   for (const surface of ["quota_packet", "turn_envelope"]) {
     const horizon = {schema_version: "quota_planning_horizon_v0", goal_id: "goal", agent_id: "agent",
@@ -840,6 +895,10 @@ test("quota and Turn replay original Goal intent without replaying the complete 
     const path = surface === "quota_packet" ? ["planning_horizon"] : ["action", "planning_horizon"];
     const baseline = packetFull(before, "capture-a", surface);
     const delta = packetWarm(before, baseline, surface);
+    const file = prepareContextDelivery({scope, surface, context: before, capture_id: "file", baseline,
+      continuity: {basis: "captured_file", capture_bytes_verified: true, target: baseline.target}});
+    assert.equal(inline(file, [...path, "core_goal", "objective"]), horizon.core_goal.objective);
+    assert.ok(!JSON.stringify(file).includes(long));
     assert.equal(delta.mode, "delta");
     for (const [key, value] of Object.entries(horizon.core_goal)) if (key !== "acceptance_contract")
       assert.deepEqual(inline(delta, [...path, "core_goal", key]), value);

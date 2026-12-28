@@ -251,6 +251,12 @@ export async function refineGoalAcceptanceOutcome(store: AuthorityStore, value: 
   }
   const result = {goal_id: goalId, operation_id: request.operation_id, goal_acceptance_contract: projectGoalAcceptance(next, goalId)};
   if (request.dry_run === true) return source(store, {status: "planned", changed: false, dry_run: true, provider_revision: head.provider_revision, ...result});
+  // Keep first lifetime binding and successor declarations even if their
+  // numeric revisions coincide with those of the previous lifetime.
+  const prior = head.head.goal_outcomes as JsonObject | undefined;
+  if (prior?.revision === state.revision && next.goal_acceptance_lifecycle === head.head.goal_acceptance_lifecycle &&
+      canonicalAuthoritySha256(prior) === canonicalAuthoritySha256(next.goal_outcomes))
+    return source(store, {status: "no_change", changed: false, provider_revision: head.provider_revision, ...result});
   const committed = await command.receipt.commit(store, {operation_id: String(request.operation_id), expected_provider_revision: head.provider_revision,
     // Replay already reconstructs the current projection. Record-format receipts
     // retain operation identity without copying the growing contract per edit.

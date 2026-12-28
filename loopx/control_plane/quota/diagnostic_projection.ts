@@ -487,6 +487,57 @@ function compactSummary(summary: JsonObject, role: "agent" | "user", detail: str
   return compact;
 }
 
+/** Only a bound selection may suppress durable next actions. Compare mirrors
+ * against their original paths, before removing any displayed fields. */
+export function projectCliActions(source: JsonObject, detail: boolean,
+    identity: ReturnType<typeof contextSourceIdentity>): JsonObject {
+  const result = {...source}, lane = jsonObject(source.agent_lane_next_action);
+  if (lane) {
+    const copy = {...lane};
+    delete copy.content_revision;
+    if (!detail && typeof lane.title === "string" && typeof lane.text === "string" &&
+        (lane.text === lane.title || lane.text.endsWith(" " + lane.title))) delete copy.title;
+    result.agent_lane_next_action = copy;
+  }
+  if (detail) return result;
+  const route = jsonObject(source.goal_route_hint), others = route?.other_agent_next_actions;
+  if (route && Array.isArray(others) && others.length) {
+    const copy = {...route};
+    delete copy.other_agent_next_actions;
+    result.goal_route_hint = {...copy, other_agent_next_action_count: others.length,
+      other_agent_next_actions_detail_ref: "quota should-run --include-detail agent-todos"};
+  }
+  const todo = jsonObject(source.selected_todo)?.todo_id;
+  const bound = typeof todo === "string" && todo.trim() && route?.selected_action_differs_from_durable === true
+    && jsonObject(route.current_agent_next_action)?.todo_id === todo;
+  const warning = jsonObject(source.next_action_projection_warning);
+  const copy = {...warning}, refs = {...jsonObject(copy.projection_refs)};
+  let shadowed = false;
+  for (const key of ["active_state_next_action", "latest_run_recommended_action", "agent_lane_next_action"]) {
+    const isLane = key === "agent_lane_next_action";
+    if (!isLane && bound && source[key]) {
+      delete result[key];
+      delete copy[key];
+      delete refs[key];
+      shadowed = true;
+    } else if (warning && Object.hasOwn(warning, key) && Object.hasOwn(source, key)) {
+      const path = isLane && lane ? [key, "text"] : [key];
+      const value = isLane && lane ? lane.text : source[key];
+      if (value !== undefined && identity(value, path) === identity(warning[key], ["next_action_projection_warning", key])) {
+        delete copy[key];
+        refs[key] = "$." + key;
+      }
+    }
+  }
+  if (warning) {
+    if (shadowed) copy.shadowed_by = "$.selected_todo";
+    if (Object.keys(refs).length) copy.projection_refs = refs;
+    else if (shadowed) delete copy.projection_refs;
+    result.next_action_projection_warning = copy;
+  }
+  return result;
+}
+
 /** A coarse operation for all current callers, never a bridge call per row. */
 export function projectQuotaDiagnostics(payload: JsonObject, options: JsonObject = {}): JsonObject {
   const agentDetail = options.agent_detail === true, userDetail = options.user_detail === true;

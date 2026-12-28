@@ -14,12 +14,11 @@ from loopx.capabilities.machine_configuration.builtins import build_builtin_mach
 from loopx.capabilities.configuration_ui import build_capability_configuration_catalog
 from loopx.capabilities.machine_configuration.goal_storage import normalize_goal_storage_defaults
 from loopx.control_plane.effect_runtime import restart_effect_runtime
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, run_json_cli_inprocess
+from tests.control_plane.canonical_authority_fixture import run_json_cli_inprocess
 
 
 @pytest.fixture
-def environment(tmp_path, monkeypatch):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
+def environment(tmp_path, shared_module_sqlite_runtime):
     runtime = tmp_path / "runtime"
     project = tmp_path / "project"
     project.mkdir()
@@ -49,7 +48,6 @@ def environment(tmp_path, monkeypatch):
     def marker(goal="first"):
         return runtime / "authority" / f"provider-{hashlib.sha256(goal.encode()).hexdigest()}.json"
     yield configure, bootstrap, marker, project, runtime
-    restart_effect_runtime()
 
 
 def test_creation_freezes_target_and_reconnect_does_not_follow_changed_defaults(environment):

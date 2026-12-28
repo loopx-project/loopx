@@ -41,6 +41,43 @@ def _observe(registry, runtime, monitor, result_hash="observed-before-configurat
     return receipt
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_early_observation_receipt_keeps_the_one_time_wakeup(tmp_path, provider):
+    registry, runtime, _, monitor = setup(tmp_path, provider)
+    due = "2030-01-01T00:00:00.000001Z"
+    update_goal_todo(registry_path=registry, runtime_root_arg=str(runtime), goal_id=GOAL_ID,
+        todo_id=monitor["todo_id"], agent_id=AGENT_ID,
+        monitor_metadata={"cadence": None, "next_due_at": due})
+
+    first = _observe(registry, runtime, monitor)
+    committed = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
+    watch = _row(registry, monitor["todo_id"])
+    assert watch["next_due_at"] == due and not watch.get("cadence")
+    replay = _observe(registry, runtime, monitor)
+    assert replay["provider_replayed"] is True
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == committed
+    for receipt in (first, replay):
+        assert receipt["next_due_at"] == due
+        assert receipt["todo_update"]["monitor_poll_transition"]["next_due_at"] == due
+        assert receipt["material_change_generation"] == 1
+
+    # Explicitly supplying the retained time changes the original request.
+    args = dict(registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, execute=True,
+                todo_id=monitor["todo_id"], agent_id=AGENT_ID, material_change=True)
+    with pytest.raises(ValueError, match="different observation"):
+        write_monitor_poll_todo_state(**args, monitor_effect_id="configuration-observation",
+            generated_at=OBSERVED_AT, result_hash="observed-before-configuration", next_due_at=due)
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == committed
+
+    reached = write_monitor_poll_todo_state(**args, monitor_effect_id="reached-deadline",
+        generated_at=due, result_hash="later-result")
+    assert reached["next_due_at"] is None
+    assert not _row(registry, monitor["todo_id"]).get("next_due_at")
+    after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID)
+    assert _observe(registry, runtime, monitor)["next_due_at"] == due
+    assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=GOAL_ID) == after
+
+
 @pytest.mark.parametrize(
     "provider,explicit_due",
     [("file", None), ("sqlite", "2030-01-01T02:00:00Z")],

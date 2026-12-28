@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,22 @@ def _resume(path: Path, key: str, pack: str, commit: str, pin: str) -> dict[str,
     return None
 
 
+def _pack_command(core: Path, runner: Path, pack_id: str, output: Path) -> list[str]:
+    cmd = [
+        sys.executable, str(runner), "--core-repo", str(core), "--pack", pack_id,
+        "--release-evidence-out", str(output),
+    ]
+    if os.name == "posix" and signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        return [
+            sys.executable,
+            "-c",
+            "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+            "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])",
+            *cmd[1:],
+        ]
+    return cmd
+
+
 def _run_pack(core: Path, runner: Path, pack_id: str, diagnostics: Path | None) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="release-vt-") as tmp:
         home = Path(tmp).resolve()
@@ -90,8 +107,7 @@ def _run_pack(core: Path, runner: Path, pack_id: str, diagnostics: Path | None) 
         # Never route private runner output through a public console or receipt.
         with (tempfile.TemporaryFile() if diagnostics else nullcontext()) as capture:
             result = subprocess.run(
-                [sys.executable, str(runner), "--core-repo", str(core), "--pack", pack_id,
-                 "--release-evidence-out", str(output)],
+                _pack_command(core, runner, pack_id, output),
                 cwd=home, env=_pack_environment(home),
                 stdout=capture if capture is not None else subprocess.DEVNULL,
                 stderr=subprocess.STDOUT, check=False,
