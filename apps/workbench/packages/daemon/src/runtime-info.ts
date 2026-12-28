@@ -1,4 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { coreJson } from './adapters/loopx/core.js';
 import { localCore } from './adapters/loopx/proxy.js';
 
@@ -27,7 +30,13 @@ export interface RuntimeInfoResponse {
   checkedAt: string;
 }
 
+export const WORKBENCH_BUILD_INFO_SCHEMA = 'loopx_workbench_build_info_v1';
+export const WORKBENCH_BUILD_INFO_FILE = 'build-info.json';
+
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SELF_FILE = fileURLToPath(import.meta.url);
+const SELF_DIR = dirname(SELF_FILE);
+const IS_COMPILED_JS_MODULE = !/\.[cm]?tsx?$/i.test(SELF_FILE);
 
 function readGit(cwd: string, args: string[]): string | null {
   try {
@@ -43,40 +52,83 @@ function readGit(cwd: string, args: string[]): string | null {
   }
 }
 
+function unknownSnapshot(version: string, startedAt: string): WorkbenchRuntimeSnapshot {
+  return {
+    version,
+    gitSha: null,
+    gitShortSha: null,
+    gitBranch: null,
+    gitDirty: null,
+    startedAt,
+  };
+}
+
+function readRecordedBuildInfo(
+  buildInfoPath: string,
+  version: string,
+  startedAt: string,
+): WorkbenchRuntimeSnapshot | null {
+  if (!existsSync(buildInfoPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(buildInfoPath, 'utf8')) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== WORKBENCH_BUILD_INFO_SCHEMA) {
+      return null;
+    }
+    const rawSha = cleanScalar(parsed.gitSha);
+    const gitSha = rawSha && HEX_SHA_RE.test(rawSha) ? rawSha.toLowerCase() : null;
+    if (!gitSha) return unknownSnapshot(version, startedAt);
+    const rawBranch = cleanScalar(parsed.gitBranch);
+    const gitBranch = rawBranch && rawBranch !== 'HEAD' && !rawBranch.includes('\0') ? rawBranch : null;
+    const gitDirty = typeof parsed.gitDirty === 'boolean' ? parsed.gitDirty : null;
+    return {
+      version,
+      gitSha,
+      gitShortSha: gitSha.slice(0, 10),
+      gitBranch,
+      gitDirty,
+      startedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Capture a public-safe snapshot of the running Workbench process revision once at startup.
- * Freezing at startup matches Core's runtime_identity invariant: a later `git pull` on disk
- * must never retag an older process with bytes it has not loaded.
+ *
+ * Authority rule:
+ * - Compiled `dist/` builds read ONLY the build-time `dist/build-info.json` emitted alongside
+ *   `runtime-info.js` (returning `null` / unknown if an older pre-existing `dist/` lacks that
+ *   manifest). A compiled `dist/` process never queries live `git rev-parse HEAD`, because
+ *   `scripts/workbench.sh` can restart an existing `dist/` after `git pull` without rebuilding.
+ * - Uncompiled TypeScript source runs (`tsx watch src/index.ts`) load `.ts` directly at startup
+ *   and inspect the source checkout once when no build manifest is present.
  */
 export function captureWorkbenchRuntime(opts: {
   version: string;
+  buildInfoPath?: string | null;
   sourceDir?: string | null;
   startedAt?: string;
 }): WorkbenchRuntimeSnapshot {
   const startedAt = opts.startedAt ?? new Date().toISOString();
-  const dir = opts.sourceDir?.trim() || null;
-  if (!dir) {
-    return {
-      version: opts.version,
-      gitSha: null,
-      gitShortSha: null,
-      gitBranch: null,
-      gitDirty: null,
-      startedAt,
-    };
+  if (opts.buildInfoPath !== undefined) {
+    const explicitPath = opts.buildInfoPath?.trim() || null;
+    if (!explicitPath) return unknownSnapshot(opts.version, startedAt);
+    return readRecordedBuildInfo(explicitPath, opts.version, startedAt) ?? unknownSnapshot(opts.version, startedAt);
   }
+  if (IS_COMPILED_JS_MODULE) {
+    const candidateManifest = join(SELF_DIR, WORKBENCH_BUILD_INFO_FILE);
+    return readRecordedBuildInfo(candidateManifest, opts.version, startedAt) ?? unknownSnapshot(opts.version, startedAt);
+  }
+  const dir = opts.sourceDir === undefined ? SELF_DIR : (opts.sourceDir?.trim() || null);
+  if (!dir) return unknownSnapshot(opts.version, startedAt);
+  const colocatedManifest = join(dir, WORKBENCH_BUILD_INFO_FILE);
+  const fromManifest = readRecordedBuildInfo(colocatedManifest, opts.version, startedAt);
+  if (fromManifest) return fromManifest;
+
   const sha = readGit(dir, ['rev-parse', 'HEAD']);
   const validSha = sha && HEX_SHA_RE.test(sha) ? sha.toLowerCase() : null;
-  if (!validSha) {
-    return {
-      version: opts.version,
-      gitSha: null,
-      gitShortSha: null,
-      gitBranch: null,
-      gitDirty: null,
-      startedAt,
-    };
-  }
+  if (!validSha) return unknownSnapshot(opts.version, startedAt);
   const branchRaw = readGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
   const gitBranch = branchRaw && branchRaw !== 'HEAD' ? branchRaw : null;
   let gitDirty: boolean | null = null;

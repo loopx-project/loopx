@@ -2,6 +2,7 @@
 // imported repository TypeScript sources outside apps/workbench into
 // dist/_repo_shared/ (no external node_modules symlinks) and recording their
 // repo-relative paths for Workbench release build-input digests.
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
@@ -160,6 +161,59 @@ for (const [sfPath, outJsPath] of emitMap) {
   }
   writeFileSync(outJsPath, jsText);
 }
+
+function captureBuildGitRevision(dir) {
+  const hexRe = /^[0-9a-f]{7,40}$/i;
+  const runGit = (args) => {
+    try {
+      const out = execFileSync('git', ['-C', dir, ...args], {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      return out || null;
+    } catch {
+      return null;
+    }
+  };
+  const rawSha = runGit(['rev-parse', 'HEAD']);
+  const gitSha = rawSha && hexRe.test(rawSha) ? rawSha.toLowerCase() : null;
+  if (!gitSha) {
+    return {
+      schemaVersion: 'loopx_workbench_build_info_v1',
+      gitSha: null,
+      gitShortSha: null,
+      gitBranch: null,
+      gitDirty: null,
+    };
+  }
+  const branchRaw = runGit(['rev-parse', '--abbrev-ref', 'HEAD']);
+  const gitBranch = branchRaw && branchRaw !== 'HEAD' ? branchRaw : null;
+  let gitDirty = null;
+  try {
+    const statusOut = execFileSync('git', ['-C', dir, 'status', '--porcelain', '--untracked-files=no'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    gitDirty = statusOut.trim().length > 0;
+  } catch {
+    gitDirty = null;
+  }
+  return {
+    schemaVersion: 'loopx_workbench_build_info_v1',
+    gitSha,
+    gitShortSha: gitSha.slice(0, 10),
+    gitBranch,
+    gitDirty,
+  };
+}
+
+mkdirSync(distRoot, { recursive: true });
+writeFileSync(
+  resolve(distRoot, 'build-info.json'),
+  JSON.stringify(captureBuildGitRevision(daemonRoot)) + '\n',
+);
 
 if (process.env.LOOPX_WORKBENCH_RELEASE_BUILD === '1') {
   const modulesDir = resolve(appRoot, 'node_modules');

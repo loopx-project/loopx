@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { LinkTokens } from '../src/link-tokens.js';
@@ -86,6 +87,132 @@ test('captureWorkbenchRuntime freezes startup commit revision, detects tracked d
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('built daemon dist binds running revision to build-time manifest: build A -> commit B without rebuild still reports A (or unknown if legacy manifest is absent) -> rebuild reports B', () => {
+  const realDaemonRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const realAppModules = resolve(realDaemonRoot, '../../node_modules');
+  const realRepoModules = resolve(realDaemonRoot, '../../../../node_modules');
+  const tsSourceModules = existsSyncSafe(join(realAppModules, 'typescript')) ? realAppModules : realRepoModules;
+
+  const root = mkdtempSync(join(tmpdir(), 'loopx-built-runtime-'));
+  const repoDir = join(root, 'repo');
+  const appDir = join(repoDir, 'apps/workbench');
+  const daemonDir = join(appDir, 'packages/daemon');
+  mkdirSync(join(daemonDir, 'scripts'), { recursive: true });
+  mkdirSync(join(daemonDir, 'src/adapters/loopx'), { recursive: true });
+  mkdirSync(join(appDir, 'node_modules'), { recursive: true });
+
+  try {
+    symlinkSync(join(tsSourceModules, 'typescript'), join(appDir, 'node_modules/typescript'), 'dir');
+    const typesNodeParent = existsSyncSafe(join(realAppModules, '@types/node')) ? realAppModules : realRepoModules;
+    mkdirSync(join(appDir, 'node_modules/@types'), { recursive: true });
+    symlinkSync(join(typesNodeParent, '@types/node'), join(appDir, 'node_modules/@types/node'), 'dir');
+    copyFileSync(join(realDaemonRoot, 'scripts/build-daemon.mjs'), join(daemonDir, 'scripts/build-daemon.mjs'));
+    copyFileSync(join(realDaemonRoot, 'src/runtime-info.ts'), join(daemonDir, 'src/runtime-info.ts'));
+    writeFileSync(
+      join(daemonDir, 'src/adapters/loopx/core.ts'),
+      'export async function coreJson<T>(..._args: unknown[]): Promise<T> { throw new Error("offline"); }\n',
+    );
+    writeFileSync(
+      join(daemonDir, 'src/adapters/loopx/proxy.ts'),
+      'export function localCore(_url?: URL | null): boolean { return true; }\n',
+    );
+    writeFileSync(
+      join(daemonDir, 'package.json'),
+      JSON.stringify({ name: '@loopx/workbench-daemon', version: '0.1.0', type: 'module' }, null, 2),
+    );
+    const baseTsconfig = JSON.parse(readFileSync(join(realDaemonRoot, 'tsconfig.json'), 'utf8')) as {
+      compilerOptions?: Record<string, unknown>;
+    };
+    writeFileSync(
+      join(daemonDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          ...baseTsconfig.compilerOptions,
+          types: ['node'],
+        },
+        include: ['src/**/*.ts'],
+      }, null, 2),
+    );
+
+    git(repoDir, ['init', '-b', 'main']);
+    writeFileSync(join(repoDir, '.gitignore'), 'apps/workbench/node_modules/\napps/workbench/packages/daemon/dist/\n');
+    git(repoDir, ['add', '.gitignore', 'apps/workbench/packages/daemon']);
+    git(repoDir, ['commit', '-m', 'commit A']);
+    const shaA = git(repoDir, ['rev-parse', 'HEAD']);
+
+    const runBuild = () => {
+      execFileSync(process.execPath, [join(daemonDir, 'scripts/build-daemon.mjs')], {
+        cwd: daemonDir,
+        encoding: 'utf8',
+      });
+    };
+    const probeBuiltRuntime = () => {
+      const script = [
+        'import { pathToFileURL } from "node:url";',
+        'const mod = await import(pathToFileURL(process.argv[1]).href);',
+        'const implicit = mod.captureWorkbenchRuntime({ version: "0.1.0", startedAt: "2026-12-28T00:00:00.000Z" });',
+        'const withSource = mod.captureWorkbenchRuntime({ version: "0.1.0", sourceDir: process.argv[2], startedAt: "2026-12-28T00:00:00.000Z" });',
+        'console.log(JSON.stringify({ implicit, withSource }));',
+      ].join(' ');
+      const out = execFileSync(
+        process.execPath,
+        ['--input-type=module', '-e', script, join(daemonDir, 'dist/runtime-info.js'), repoDir],
+        { cwd: repoDir, encoding: 'utf8' },
+      );
+      return JSON.parse(out.trim()) as {
+        implicit: ReturnType<typeof captureWorkbenchRuntime>;
+        withSource: ReturnType<typeof captureWorkbenchRuntime>;
+      };
+    };
+
+    // 1. Build at commit A: fresh Node process loading compiled dist/runtime-info.js reports A.
+    runBuild();
+    const atA = probeBuiltRuntime();
+    assert.equal(atA.implicit.gitSha, shaA);
+    assert.equal(atA.implicit.gitShortSha, shaA.slice(0, 10));
+    assert.equal(atA.implicit.gitDirty, false);
+    assert.equal(atA.withSource.gitSha, shaA);
+
+    // 2. Commit a TypeScript source change B WITHOUT rebuilding dist/ (simulating workbench.sh skipping rebuild).
+    writeFileSync(join(daemonDir, 'src/feature.ts'), 'export const FEATURE_B = true;\n');
+    git(repoDir, ['add', 'apps/workbench/packages/daemon/src/feature.ts']);
+    git(repoDir, ['commit', '-m', 'commit B']);
+    const shaB = git(repoDir, ['rev-parse', 'HEAD']);
+    assert.notEqual(shaB, shaA);
+
+    const staleDistAtB = probeBuiltRuntime();
+    assert.equal(staleDistAtB.implicit.gitSha, shaA, 'restarted stale dist/ must report build A, never checkout B');
+    assert.equal(staleDistAtB.withSource.gitSha, shaA, 'compiled dist/ must ignore live sourceDir HEAD B');
+    assert.notEqual(staleDistAtB.implicit.gitShortSha, shaB.slice(0, 10));
+
+    // 3. Legacy pre-existing dist/ without build-info.json fails closed to unknown (null), never checkout B.
+    rmSync(join(daemonDir, 'dist/build-info.json'));
+    const legacyDistAtB = probeBuiltRuntime();
+    assert.equal(legacyDistAtB.implicit.gitSha, null);
+    assert.equal(legacyDistAtB.implicit.gitShortSha, null);
+    assert.equal(legacyDistAtB.withSource.gitSha, null);
+
+    // 4. Rebuild dist/ at commit B: fresh Node process now reports B.
+    runBuild();
+    const rebuiltAtB = probeBuiltRuntime();
+    assert.equal(rebuiltAtB.implicit.gitSha, shaB);
+    assert.equal(rebuiltAtB.implicit.gitShortSha, shaB.slice(0, 10));
+    assert.equal(rebuiltAtB.implicit.gitBranch, 'main');
+    assert.equal(rebuiltAtB.implicit.gitDirty, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function existsSyncSafe(p: string): boolean {
+  try {
+    readFileSync(join(p, 'package.json'));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 test('GET /api/runtime requires auth, surfaces frozen Workbench revision and Core readiness without leaking paths, and reports unreachable Core honestly', async () => {
   const root = mkdtempSync(join(tmpdir(), 'loopx-runtime-http-'));

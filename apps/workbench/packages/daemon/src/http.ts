@@ -6,7 +6,6 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { captureWorkbenchRuntime, readRuntimeInfo, type WorkbenchRuntimeSnapshot } from './runtime-info.js';
 import type { ApprovalDecision } from './adapters/types.js';
@@ -451,10 +450,7 @@ const streamClients = new WeakMap<ProductLoopsService, Map<string, number>>();
 
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
-  const runtimeSnapshot = deps.runtime ?? captureWorkbenchRuntime({
-    version,
-    sourceDir: dirname(fileURLToPath(import.meta.url)),
-  });
+  const runtimeSnapshot = deps.runtime ?? captureWorkbenchRuntime({ version });
   const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
   const pets = deps.pets ?? new PetService();
   // Per daemon, permanent owner only. No completed responses or action reads.
