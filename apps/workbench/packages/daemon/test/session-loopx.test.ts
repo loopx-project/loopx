@@ -56,14 +56,14 @@ const coreBindings: Array<Record<string, string>> = [];
 const coreManagedUpstreams: Array<Record<string, string>> = [];
 let coreManagedUpstreamComplete: boolean | undefined = true;
 let coreAttachedSessionsAvailable = true;
-let recoveryInstance: string | null | undefined;
+let recoveryInstance: string | null | undefined | (() => string);
 
 before(async () => {
   server = createServer((req, res) => {
     if (req.url === '/api/chat/sessions?goal_id=g-core&managed_agent_id=writer') {
       res.writeHead(recoveryInstance === undefined ? 503 : 200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g-core',
-        managed_agent_id: 'writer', goal_instance_id: recoveryInstance, sessions: [] }));
+        managed_agent_id: 'writer', goal_instance_id: typeof recoveryInstance === 'function' ? recoveryInstance() : recoveryInstance, sessions: [] }));
       return;
     }
     if (req.url === '/api/attached-sessions' && !coreAttachedSessionsAvailable) {
@@ -330,12 +330,24 @@ test('a missing binding recovers only with its original instance, even with a li
       assert.equal(service.info('live')?.goalTitle, 'Review the integration');
       assert.equal(service.info('unknown')?.missing, true);
     }
+    // The directory changes again while the status read is in flight.
+    let reads = 0;
+    recoveryInstance = () => ++reads === 1 ? 'old' : 'new';
+    await service.syncSessions([]);
+    assert.equal(service.info('archived')?.missing, true);
+    assert.equal(service.info('archived')?.goalTitle, 'Archived');
+
+    // The live sibling's title is still cached under the shared ID at recovery.
+    service.syncGoalTitle('g-core', 'Replacement');
+    assert.equal(service.info('live')?.goalTitle, 'Replacement');
+    assert.equal(service.info('archived')?.goalTitle, 'Archived');
     recoveryInstance = 'old';
     await service.syncSessions([]);
     assert.equal(service.info('archived')?.missing, undefined);
     assert.equal(service.info('archived')?.goalTitle, 'Review the integration');
-    assert.equal((await service.goal('archived', true)).state?.title, 'Review the integration');
+    assert.equal((await service.goal('archived', false)).state?.title, 'Review the integration');
     assert.match(await service.context('archived'), /Verify the plugin/);
+    assert.equal((await service.goal('archived', true)).state?.title, 'Review the integration');
     assert.equal(service.info('unknown')?.missing, true);
   } finally { recoveryInstance = undefined; }
 });

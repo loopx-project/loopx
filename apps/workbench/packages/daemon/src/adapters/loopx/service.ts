@@ -365,8 +365,16 @@ export class LoopxService implements LoopxHooks {
   }
 
   private async lookupGoal(goalId: string, missing?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
+    // A cached status may belong to a temporary same-ID replacement. Only refresh
+    // for a matching recovery, and check that the instance survived the CLI read.
+    const matches = async (binding: LoopxBinding) => {
+      const member = binding.managedAgentId ?? binding.goalAgentId;
+      const instance = await this.sessions.goalInstanceId(goalId, member).catch(() => null);
+      return instance === binding.goalInstanceId;
+    };
+    if (missing?.goalInstanceId && !await matches(missing)) return null;
     let title: string;
-    try { title = (await this.states.get(goalId)).title; }
+    try { title = (await this.states.get(goalId, Boolean(missing?.goalInstanceId))).title; }
     catch (err) {
       if (!(err instanceof GoalStatusUnavailable)) {
         return err instanceof Error && err.message === 'goal_not_found' ? 'missing' : null;
@@ -376,13 +384,7 @@ export class LoopxService implements LoopxHooks {
       // Older unversioned scans misclassified registered, stopped Goals as deleted.
       if (err.stopped && !missing?.goalInstanceId && !missing?.managedAgentId) return { title };
     }
-    if (missing) {
-      // A re-used ID can supply a valid title without identifying the original Goal.
-      if (!missing.goalInstanceId) return null;
-      const member = missing.managedAgentId ?? missing.goalAgentId;
-      const instance = await this.sessions.goalInstanceId(goalId, member).catch(() => null);
-      if (instance !== missing.goalInstanceId) return null;
-    }
+    if (missing && (!missing.goalInstanceId || !await matches(missing))) return null;
     return { title };
   }
 
