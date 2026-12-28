@@ -24,7 +24,7 @@ from pathlib import Path
 from loopx.cli_commands import quota
 from loopx.entrypoint import main
 
-phase, arrivals = sys.argv[1:3]
+phase, arrivals, worker = sys.argv[1:4]
 original = quota.should_log_quota if phase == "retry" else quota._record_non_guard_quota_event
 
 def record(*args, **kwargs):
@@ -35,7 +35,8 @@ def record(*args, **kwargs):
         os._exit(73)
     decision = original(*args, **kwargs)
     directory = Path(arrivals)
-    (directory / str(os.getpid())).touch()
+    assert type(decision) is bool
+    (directory / f"{worker}-{int(decision)}").touch()
     deadline = time.monotonic() + 20
     while len(list(directory.iterdir())) < 2:
         if time.monotonic() > deadline:
@@ -47,14 +48,44 @@ if phase == "retry":
     quota.should_log_quota = record
 else:
     quota._record_non_guard_quota_event = record
-raise SystemExit(main(sys.argv[3:]))
+raise SystemExit(main(sys.argv[4:]))
 """
+
+
+@pytest.fixture(scope="module")
+def receipt_checks():
+    checks = []
+    yield checks
+    if os.environ.get("LOOPX_TEST_NATIVE_LEAN") == "1":
+        assert checks, "no synchronized receipt observations"
+        model = (cli.REPO_ROOT / "regression/CrashRecovery.lean").read_text(
+            encoding="utf-8"
+        )
+        subprocess.run(
+            ["lean", "-DwarningAsError=true", "--stdin"],
+            input=model + "\nopen CrashRecovery.ReceiptRace\n" + "\n".join(checks),
+            text=True,
+            check=True,
+            timeout=90,
+        )
+
+
+def _reply(requested, result):
+    fields = (
+        requested,
+        result["appended"],
+        result.get("rollout_event", {}).get("appended", False),
+    )
+    assert all(type(value) is bool for value in fields)
+    return "⟨" + ", ".join(map(json.dumps, fields)) + "⟩"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("phase", ["after", "before"])
 @pytest.mark.parametrize("resume", [False, True])
-def test_spend_run_only_or_receipted_retry_publishes_once(tmp_path, provider, phase, resume):
+def test_spend_run_only_or_receipted_retry_publishes_once(
+    tmp_path, provider, phase, resume, receipt_checks
+):
     project, runtime, registry = cli._write_fixture(tmp_path)
     cli._initialize_fixture_authority(project, runtime, provider=provider)
     assert _guard(project, runtime, registry)[0] == 0
@@ -68,7 +99,7 @@ def test_spend_run_only_or_receipted_retry_publishes_once(tmp_path, provider, ph
     log = rollout_event_log_path(runtime, cli.GOAL_ID)
     index = log.parent / "runs" / "index.jsonl"
 
-    def invoke(stage):
+    def invoke(stage, worker="original"):
         return subprocess.run(
             [
                 sys.executable,
@@ -76,6 +107,7 @@ def test_spend_run_only_or_receipted_retry_publishes_once(tmp_path, provider, ph
                 _WORKER,
                 stage,
                 str(arrivals),
+                worker,
                 "--format",
                 "json",
                 *args,
@@ -134,7 +166,7 @@ def test_spend_run_only_or_receipted_retry_publishes_once(tmp_path, provider, ph
         assert tx.commit(payload)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        retries = list(pool.map(invoke, ["retry", "retry"]))
+        retries = list(pool.map(invoke, ["retry", "retry"], ["a", "b"]))
     assert all(p.returncode == 0 for p in retries), [p.stderr[:400] for p in retries]
     assert len(list(arrivals.iterdir())) == 2
     assert index.read_bytes() == before
@@ -144,6 +176,15 @@ def test_spend_run_only_or_receipted_retry_publishes_once(tmp_path, provider, ph
     if initial:
         assert final == initial
     results = [json.loads(p.stdout) for p in retries]
+    replies = []
+    for worker, result in zip(("a", "b"), results, strict=True):
+        [marker] = arrivals.glob(f"{worker}-*")
+        requested = marker.name == f"{worker}-1"
+        assert requested == (not initial)
+        replies.append(_reply(requested, result))
+    receipt_checks.append(
+        f"#guard accepts {len(initial)} {len(final)} {replies[0]} {replies[1]}"
+    )
     for result in results:
         assert result["ok"] and result["appended"] is False
         assert result["settlement_identity"] == refresh["settlement_identity"]

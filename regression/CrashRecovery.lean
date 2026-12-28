@@ -418,4 +418,39 @@ def stale (rows : Nat) (a : Attempt) : Nat :=
 example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl stale 0) = 2 := by decide
 example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl publish 0) = 1 := by decide
 
+-- Both decisions precede either publication. Process completion order
+-- need not be lock order. Observe each worker's intent, debit and append.
+structure Reply where
+  requested : Bool
+  debited : Bool
+  appended : Bool
+  deriving DecidableEq
+
+def ordered (initial final : Nat) (first second : Reply) : Bool :=
+  let attempt : Attempt := ⟨true, initial⟩
+  let middle := publish initial attempt
+  let last := publish middle attempt
+  let request := initial == 0
+  first == ⟨request, false, middle != initial⟩ &&
+    second == ⟨request, false, last != middle⟩ && final == last
+
+def accepts (initial final : Nat) (a b : Reply) : Bool :=
+  initial ≤ 1 && (ordered initial final a b || ordered initial final b a)
+
+theorem acceptedAccounting (initial final : Nat) (a b : Reply)
+    (h : accepts initial final a b = true) :
+    final = 1 ∧ a.debited = false ∧ b.debited = false ∧
+    initial + a.appended.toNat + b.appended.toNat = final := by
+  simp only [accepts, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true] at h
+  have cases : initial = 0 ∨ initial = 1 := by omega
+  rcases cases with rfl | rfl <;>
+    simp [ordered, publish] at h <;>
+    rcases h with ((⟨⟨rfl, rfl⟩, rfl⟩) | (⟨⟨rfl, rfl⟩, rfl⟩)) <;> decide
+
+-- A correct final row count alone cannot justify both workers claiming it.
+example : accepts 0 1 ⟨true, false, true⟩ ⟨true, false, true⟩ = false := by decide
+example : accepts 1 1 ⟨false, true, false⟩ ⟨false, false, false⟩ = false := by decide
+example : accepts 0 1 ⟨false, false, false⟩ ⟨true, false, true⟩ = false := by decide
+example : accepts 0 1 ⟨true, false, false⟩ ⟨true, false, true⟩ = true := by decide
+
 end CrashRecovery.ReceiptRace
