@@ -213,6 +213,7 @@ fixing it there.
 | Workflow file | Runs on a PR | Blocks merge | What it checks |
 | --- | --- | --- | --- |
 | `python-tests.yml` | every PR (tiered: lightweight PR vs full nightly/`main`/`merge_group`/`ci:full`) | yes (`merge-gate`) | fast lint, mypy, kernel contracts, TypeScript core/coverage on PRs; browser lanes on UI changes; full 6-shard pytest, minimum Node.js, Windows PowerShell, Stage 2C on full runs |
+| `kernel-parity.yml` | selected kernel, regression, test, workflow and npm lockfile paths | no | Lean recovery and settlement checks, runtime parity and interrupted Turn recovery |
 | `dco.yml` | every PR | yes (`Sign-off`) | `Signed-off-by` on contribution commits; verified GitHub-generated two-parent merges are exempt |
 | `ci-maintenance.yml` | opened, reopened, edited, updated or closed PR (`pull_request`, no code checkout) | no | inspects potential stale PR comparisons on same-repository and fork PRs without mutating the head or target; cancels obsolete same-repository Python qualification runs after rechecking the PR and source branch (fork PR lanes retire via `Python Tests` concurrency and read-only PR freshness checks) |
 | `dependency-review.yml` | every PR | no | dependency changes introduced by the PR |
