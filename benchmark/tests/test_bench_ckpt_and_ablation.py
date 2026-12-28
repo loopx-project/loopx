@@ -580,6 +580,14 @@ def test_long_horizon_manifest_and_cli_entrypoints(tmp_path: Path) -> None:
     assert first["schedule_complete"] and resumed["resumed_slot_count"] == 4
     assert resumed["abba_pairs"] == first["abba_pairs"]
 
+    alias = tmp_path / "output-link"
+    alias.symlink_to(tmp_path / "baab", target_is_directory=True)
+    output_index = cmd.index("--output") + 1
+    aliased = [*cmd[:output_index], str(alias), *cmd[output_index + 1:], "--resume"]
+    refused = subprocess.run(aliased, capture_output=True, text=True)
+    assert refused.returncode != 0 and "output directory symlink" in refused.stderr
+    assert json.loads((alias / "ablation-summary.json").read_bytes()) == resumed
+
 
 def test_native_codex_ordinal_rollout_prefix_extraction(tmp_path: Path) -> None:
     """Native Codex rollouts use top-level ordinal + payload.turn_id on turn boundary events."""
