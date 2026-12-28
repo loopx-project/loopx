@@ -1263,6 +1263,7 @@ def spend_quota_slot(
 ) -> dict[str, object]:
     from .control_plane.quota.slot_accounting import record_quota_slot_spend_from_preview
     from .control_plane.quota.spend_commit import replay_quota_spend_by_effect_ref
+    from .rollout_event_log import confirm_rollout_replay
     from .control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 
     safe_goal_id = _validate_goal_id_path_segment(str(goal_id or ""))
@@ -1354,17 +1355,12 @@ def spend_quota_slot(
             no_spend = progress.get("no_spend") is True or (
                 progress.get("closeout_kind") == "capability_duty_retired_no_spend"
             )
-            if execute and not no_spend:
-                from .rollout_event_log import rollout_event_log_path, sync_rollout_replay
-
-                try:
-                    sync_rollout_replay(rollout_event_log_path(runtime_root, safe_goal_id))
-                except OSError:
-                    return _spend_slot_reply(
-                        ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
-                        identity=identity, receipt_repair_required=True,
-                        reason="quota receipt sync failed; retry the same Turn settlement",
-                    )
+            if execute and not no_spend and not confirm_rollout_replay(runtime_root, safe_goal_id):
+                return _spend_slot_reply(
+                    ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
+                    identity=identity, receipt_repair_required=True,
+                    reason="quota receipt sync failed; retry the same Turn settlement",
+                )
             return _spend_slot_reply(
                 ok=True, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
                 identity=identity, settlement_result=spent_result, idempotent_replay=True,
@@ -1423,12 +1419,8 @@ def spend_quota_slot(
             raise
         try:
             recovered = verify_committed_quota_spend_from_preview(
-                preview,
-                status_payload,
-                goal_id=safe_goal_id,
-                source=source,
-                registry_path=registry_path,
-                goal_ref=goal_ref,
+                preview, status_payload, goal_id=safe_goal_id,
+                source=source, registry_path=registry_path, goal_ref=goal_ref,
             )
         except ValueError:
             raise

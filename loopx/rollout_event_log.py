@@ -561,9 +561,15 @@ def _sync_existing_rollout_log(path: Path) -> None:
     _sync_rollout_parent(path)
 
 
-def sync_rollout_replay(path: Path) -> None:
-    with exclusive_cross_runtime_file_lock(path, operation="sync_rollout_replay"):
-        _sync_existing_rollout_log(path)
+def confirm_rollout_replay(runtime_root: Path, goal_id: str) -> bool:
+    """Require fresh sync evidence for an already matched Turn receipt."""
+    path = rollout_event_log_path(runtime_root, goal_id)
+    try:
+        with exclusive_cross_runtime_file_lock(path, operation="sync_rollout_replay"):
+            _sync_existing_rollout_log(path)
+    except OSError:
+        return False
+    return True
 
 
 def append_rollout_event_once(
