@@ -135,6 +135,33 @@ def test_github_provider_patch_populates_bounded_changed_helpers() -> None:
     assert row["overlapping_symbols"] == expected
 
 
+def test_attach_changed_window_helper_files_discards_head_drift() -> None:
+    path = "loopx/control_plane/runtime/a.py"
+    row: dict[str, object] = {
+        "number": 42, "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40,
+        "baseRefOid": "c" * 40, "changedFiles": 1, "additions": 1, "deletions": 0,
+        "files": [{"path": path}],
+    }
+    calls: list[list[str]] = []
+
+    def fake(args: list[str], *, cwd: Path | None = None) -> object:
+        del cwd
+        calls.append(args)
+        if args[:2] == ["pr", "view"]:
+            return {"headRefOid": "b" * 40, "baseRefOid": "c" * 40,
+                    "changedFiles": 1, "additions": 1, "deletions": 0}
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            return [[{"filename": path, "additions": 1, "deletions": 0,
+                      "patch": "@@ -0,0 +1 @@\n+def drifted_helper():\n"}]]
+        raise AssertionError(args)
+
+    assert github_source_module.attach_changed_window_helper_files(
+        row, repository=REPO, cwd=None, run_gh_json=fake) is False
+    assert row["files"] == [{"path": path}]
+    assert "_changed_helpers_complete" not in row
+    assert len(calls) == 2
+
+
 def test_default_open_scan_feeds_bounded_recent_closed_peer_into_preflight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -366,4 +393,14 @@ def test_pending_base_attribution_is_per_peer_and_requires_actual_pending_scope_
         default_repository=REPO, reference_time=now,
     )[(REPO, 7)])[8]
     assert closed_pending["pending_base_pr"] is True
-    assert closed_pending["pending_base_overlap"] is True
+    assert closed_pending["pending_base_overlap"] is False
+    shallow_pending = _by_number(_compute_open_pr_module_overlaps(
+        [
+            _pr(9, [{"path": "loopx/control_plane/scheduler/a.py"}],
+                pending_base_paths=["loopx/control_plane/"]),
+            _pr(10, [{"path": "loopx/control_plane/scheduler/b.py"}]),
+        ],
+        default_repository=REPO,
+    )[(REPO, 10)])[9]
+    assert shallow_pending["pending_base_pr"] is True
+    assert shallow_pending["pending_base_overlap"] is True

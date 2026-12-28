@@ -712,16 +712,19 @@ def _attach_review_provenance(row: dict[str, Any], details: dict[str, Any], *,
 
 
 def _with_changed_helpers(
-    detail_files: list[Any], *, row: Mapping[str, Any], repository: str, number: str,
+    detail_files: list[Any], *, row: dict[str, Any], repository: str, number: str,
     cwd: Path | None, run_gh_json: GitHubJsonRunner,
 ) -> list[Any]:
     if (not detail_files or row.get("isDraft") is True
             or any(isinstance(item, dict) and item.get("changed_helpers") for item in detail_files)):
         return detail_files
+    snapshot = row if all(key in row for key in (
+        "headRefOid", "baseRefOid", "changedFiles", "additions", "deletions")) else None
     rest = _fetch_complete_pr_files(repository=repository, number=number, expected_count=len(detail_files),
-                                    cwd=cwd, run_gh_json=run_gh_json, snapshot=None)
+                                    cwd=cwd, run_gh_json=run_gh_json, snapshot=snapshot)
     if not isinstance(rest, list):
         return detail_files
+    row["_changed_helpers_complete"] = True
     helpers = {item["path"]: item["changed_helpers"] for item in rest
                if isinstance(item, dict) and item.get("changed_helpers")}
     return [dict(item) | {"changed_helpers": helpers[item["path"]]}
@@ -880,6 +883,7 @@ def attach_pr_review_details(
         if detail_files is None:
             return False
         details["files"] = detail_files
+        row["_changed_helpers_complete"] = True
     elif collect_changed_helpers:
         detail_files = _with_changed_helpers(detail_files, row=row, repository=repository,
                                              number=number, cwd=cwd, run_gh_json=run_gh_json)
@@ -1097,6 +1101,7 @@ def scan_github_pull_request_targets(
         if comparison is not None:
             row["merge_comparison"] = comparison
         row["repository"] = repository
+        row.pop("_changed_helpers_complete", None)
         pull_requests.append(row)
 
     if load_base_profiles:

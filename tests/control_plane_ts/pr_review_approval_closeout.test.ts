@@ -1364,7 +1364,9 @@ test("change-window preflight is shadow-only, typed, and backward compatible", (
       peer({number: 302, pending_base_pr: true, pending_base_overlap: true,
         overlapping_files: ["loopx/control_plane/runtime/safe_state_io.py"]}),
       peer({number: 303, same_scope_duplicate: true}),
-      peer({number: 304, peer_state: "MERGED", overlapping_symbols: ["read_bounded_regular_bytes"]}),
+      peer({number: 304, peer_state: "MERGED",
+        overlapping_files: ["loopx/control_plane/runtime/safe_state_io.py"],
+        overlapping_symbols: ["read_bounded_regular_bytes"]}),
       peer({number: 305, peer_state: "MERGED", within_recent_window: false, overlapping_files: ["x"]})]}});
   assert.equal(out.risk_lane, "fast_lane");
   assert.deepEqual(out.reasons, []);
@@ -1384,6 +1386,24 @@ test("change-window preflight is shadow-only, typed, and backward compatible", (
     change_window_preflight: {schema_version: schema, shadow: true, peers: [
       peer({pending_base_pr: true, overlapping_modules: ["loopx/capabilities/pr_review_queue"]})]}});
   assert.deepEqual(unrelatedPendingScope.advisory_reasons, ["in_flight_module_collision"]);
+  const symbolOnlyOpen = classifyPrReviewRiskLane({...base,
+    change_window_preflight: {schema_version: schema, shadow: true, peers: [
+      peer({overlapping_modules: [], overlapping_files: [], overlapping_symbols: ["shared_helper"]})]}});
+  assert.equal((symbolOnlyOpen.advisory_reasons as string[]).includes("file_overlap_with_open_pr"), false);
+  const moduleSymbolOpen = classifyPrReviewRiskLane({...base,
+    change_window_preflight: {schema_version: schema, shadow: true, peers: [
+      peer({overlapping_modules: ["loopx/control_plane/runtime"], overlapping_files: [],
+        overlapping_symbols: ["shared_helper"]})]}});
+  assert.equal((moduleSymbolOpen.advisory_reasons as string[]).includes("file_overlap_with_open_pr"), true);
+  const symbolOnlyMerged = classifyPrReviewRiskLane({...base,
+    change_window_preflight: {schema_version: schema, shadow: true, peers: [
+      peer({peer_state: "MERGED", overlapping_modules: ["loopx/control_plane/runtime"],
+        overlapping_files: [], overlapping_symbols: ["shared_helper"]})]}});
+  assert.equal((symbolOnlyMerged.advisory_reasons as string[]).includes("file_overlap_with_recent_pr"), false);
+  const closedPendingBase = classifyPrReviewRiskLane({...base,
+    change_window_preflight: {schema_version: schema, shadow: true, peers: [
+      peer({peer_state: "MERGED", pending_base_pr: true, pending_base_overlap: true})]}});
+  assert.equal((closedPendingBase.advisory_reasons as string[]).includes("pending_base_overlap"), false);
   for (const malformed of [
     {schema_version: "wrong", shadow: true, peers: []},
     {schema_version: schema, shadow: false, peers: []},

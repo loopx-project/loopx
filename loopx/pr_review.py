@@ -381,6 +381,8 @@ def scan_github_pull_requests(
             cwd=cwd,
             run_gh_json=_run_gh_json,
         )
+    for row in (*detailed, *overlap_peers):
+        row.pop("_changed_helpers_complete", None)
     return {
         "schema_version": "pr_review_source_scan_v0",
         "complete": all(

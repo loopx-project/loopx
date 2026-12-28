@@ -285,6 +285,10 @@ def _overlap_entries(
     return entries
 
 
+def _scope_path_matches(prefix: str, candidate: str) -> bool:
+    return candidate == prefix or candidate.startswith(f"{prefix}/")
+
+
 def _shared_pending_scope(
     shared_files: Sequence[str],
     shared_modules: Sequence[str],
@@ -294,15 +298,20 @@ def _shared_pending_scope(
         return False
     if peer.pending_wildcard:
         return True
-    if peer.pending_paths & set(shared_files):
+    if peer.pending_paths & set(shared_files) or peer.pending_modules & set(shared_modules):
         return True
-    if peer.pending_modules & set(shared_modules):
-        return True
-    return any(
-        item.startswith(path if path.endswith("/") else f"{path}/")
-        for path in peer.pending_paths
-        for item in shared_files
-    )
+    for raw_path in peer.pending_paths:
+        prefix = raw_path.rstrip("/")
+        if not prefix:
+            continue
+        if any(_scope_path_matches(prefix, path) for path in shared_files):
+            return True
+        if any(
+            _scope_path_matches(prefix, module) or _scope_path_matches(module, prefix)
+            for module in shared_modules
+        ):
+            return True
+    return False
 
 
 def compute_open_pr_module_overlaps(
@@ -337,7 +346,9 @@ def compute_open_pr_module_overlaps(
             # Recent closed/merged peers need exact file overlap, not module roots alone.
             if not peer.is_open and not shared_files:
                 continue
-            pending_overlap = _shared_pending_scope(shared_files, shared_modules, peer)
+            pending_overlap = peer.is_open and _shared_pending_scope(
+                shared_files, shared_modules, peer
+            )
             peers.append(
                 {
                     "number": peer.number,
@@ -419,6 +430,8 @@ def select_helper_enrichment_rows(
         number = row.get("number")
         repository = str(row.get("repository") or default_repository or "").strip().casefold()
         if not isinstance(number, int) or (repository, number) not in candidate_keys:
+            continue
+        if row.get("_changed_helpers_complete") is True:
             continue
         files = as_list(row.get("files"))
         if not files or changed_helpers(row):

@@ -667,7 +667,9 @@ function parseChangeWindowPreflight(value: unknown): ParsedChangeWindowPreflight
 
 function changeWindowPreflightReasons(peers: readonly ChangeWindowPreflightPeer[]): ChangeWindowPreflightReason[] {
   const hasOverlap = (peer: ChangeWindowPreflightPeer) =>
-    peer.overlapping_files.length > 0 || peer.overlapping_symbols.length > 0;
+    peer.overlapping_files.length > 0
+    || (peer.peer_state === "OPEN" && peer.overlapping_modules.length > 0
+        && peer.overlapping_symbols.length > 0);
   const openPeers = peers.filter(peer => peer.peer_state === "OPEN");
   const reasons: ChangeWindowPreflightReason[] = [];
   if (openPeers.some(hasOverlap)) reasons.push("file_overlap_with_open_pr");
