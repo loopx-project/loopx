@@ -3,6 +3,11 @@ on:
   pull_request:
     paths:
       - ".github/workflows/kernel-parity.yml"
+      - "loopx/cli_commands/quota.py"
+      - "loopx/cli_commands/quota_failure_report.py"
+      - "loopx/cli_rollout.py"
+      - "loopx/rollout_event_log.py"
+      - "tests/control_plane/test_settlement_receipt_race.py"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
       - "loopx/control_plane/quota/**"
@@ -64,4 +69,5 @@ jobs:
       - name: Race CLI recovery and refuse retired Goals on File and SQLite
         run: >-
           python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
+          tests/control_plane/test_settlement_receipt_race.py
           -k 'before_effect or spend_run_only or retired or revoked or normal_export'

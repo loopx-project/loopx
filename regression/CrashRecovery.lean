@@ -367,3 +367,55 @@ example : ([Op.stop, .enter 0, .leave 0, .delete, .create, .enter 1].foldl run {
 
 end Publication
 end CrashRecovery
+
+namespace CrashRecovery.ReceiptRace
+
+-- Fix one indexed debit and one live effect key. Stop/resume and budget
+-- changes cannot undo the debit. A crash before publication contributes no
+-- attempt, one after publication leaves the row intact. Excludes log loss.
+structure Attempt where
+  sameEffect : Bool
+  seenRows : Nat
+
+-- Count physical rows. Both readers can arrive with seenRows = 0.
+def publish (rows : Nat) (a : Attempt) : Nat :=
+  if a.sameEffect && rows == 0 then rows + 1 else rows
+
+-- Project the locked row count back to the existing abstract repair.
+theorem refines (s : State) (live : s.live = true) (paid : s.debits = 1)
+    (a : Attempt) :
+    publish s.receipt.toNat a = (step s (.repair a.sameEffect)).receipt.toNat := by
+  cases hr : s.receipt <;> cases ha : a.sameEffect <;>
+    simp [publish, step, live, paid, hr, ha]
+
+theorem unique (schedule : List Attempt) (rows : Nat) (h : rows ≤ 1) :
+    schedule.foldl publish rows ≤ 1 := by
+  induction schedule generalizing rows with
+  | nil => exact h
+  | cons a rest ih =>
+    apply ih
+    unfold publish
+    split
+    · simp_all
+    · exact h
+
+-- Once a matching repair reaches the lock, any number of later attempts
+-- preserve exactly one physical receipt, including a retry after lost reply.
+theorem repaired (schedule : List Attempt) (rows seen : Nat) (h : rows ≤ 1) :
+    schedule.foldl publish (publish rows ⟨true, seen⟩) = 1 := by
+  have first : publish rows ⟨true, seen⟩ = 1 := by
+    have : rows = 0 ∨ rows = 1 := by omega
+    rcases this with rfl | rfl <;> rfl
+  rw [first]
+  induction schedule with
+  | nil => rfl
+  | cons a rest ih => simp [publish, ih]
+
+-- A Boolean receipt alone cannot distinguish these two histories.
+def stale (rows : Nat) (a : Attempt) : Nat :=
+  if a.sameEffect && a.seenRows == 0 then rows + 1 else rows
+
+example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl stale 0) = 2 := by decide
+example : ([Attempt.mk true 0, ⟨true, 0⟩].foldl publish 0) = 1 := by decide
+
+end CrashRecovery.ReceiptRace
