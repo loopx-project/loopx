@@ -230,8 +230,16 @@ export class LoopxService implements LoopxHooks {
   }>();
   private readonly runningControllerLaunches = new Set<string>();
 
+  // A partial store cannot persist retirement. On restart its live rows may be stale.
+  private readonly pendingInstances = new Set<string>();
+
   constructor(private readonly deps: LoopxDeps) {
     this.bindings = new LoopxBindings(join(deps.dataDir, 'loopx-threads.json'));
+    if (this.bindings.degraded) {
+      for (const [id, binding] of this.bindings.entries()) {
+        if (binding.goalInstanceId && !binding.goalMissing) this.pendingInstances.add(id);
+      }
+    }
     const cli = this.cli = deps.cli ?? cliFromEnv();
     this.states = new GoalStateCache((goalId) => readGoalState(goalId, cli));
     this.core = deps.core ?? coreUrl();
@@ -302,6 +310,7 @@ export class LoopxService implements LoopxHooks {
     if (!b) return scanned ?? null;
     return {
       goalId: b.goalId, goalTitle: b.goalTitle || b.goalId, ...(b.goalMissing ? { missing: true } : {}),
+      ...(!b.goalMissing && b.goalInstanceId && this.pendingInstances.has(threadId) ? { instanceUnverified: true } : {}),
       basis: b.basis ?? 'workbench', source: b.source ?? (b.proposalId ? 'launch' : 'join'),
     };
   }
@@ -452,7 +461,8 @@ export class LoopxService implements LoopxHooks {
       }
       if (found === null || this.bindings.get(threadId) !== binding) continue;
       const title = found === 'missing' ? null : found.title;
-      if (this.bindings.observeGoal(threadId, title)) manager.announceLoopx(threadId);
+      const resolved = this.pendingInstances.delete(threadId);
+      if (this.bindings.observeGoal(threadId, title) || resolved) manager.announceLoopx(threadId);
     }
     const reserved = (sessionId: string) => this.managedUpstream.has(sessionId) || this.bindings.get(sessionId) !== null;
     for (const session of sessions) {
@@ -579,6 +589,7 @@ export class LoopxService implements LoopxHooks {
     if (binding.goalInstanceId && matches === undefined) {
       return { binding: current, state: null, error: error ?? 'goal_status_unavailable' };
     }
+    if (matches && current === binding && this.pendingInstances.delete(threadId)) this.manager?.announceLoopx(threadId);
     return { binding: current, state, error, verifiedInstance: binding.goalInstanceId };
   }
 

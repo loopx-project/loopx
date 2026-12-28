@@ -1188,7 +1188,7 @@ export function Sidebar({
     directory?.goals, new Map([...visibleOriginals].map(([id, rows]) => [id, rows[0]?.goalTitle ?? ''])),
   ).filter(group => byGoal || group.hasOriginals) : [];
   const selectedGroup = (directory?.selectedSubagentId && goalGroups.find(group =>
-    !group.goalMissing && directory.hostSubagentsByGoal?.get(group.goalId)?.some(row => row.id === directory.selectedSubagentId),
+    !group.isolated && directory.hostSubagentsByGoal?.get(group.goalId)?.some(row => row.id === directory.selectedSubagentId),
   )?.key)
     || (directory?.selectedOriginal && goalGroups.find(group => group.hasOriginals && visibleOriginals.get(group.goalId)
       ?.some(row => row.sessionId === directory.selectedOriginal))?.key)
@@ -1217,7 +1217,7 @@ export function Sidebar({
     const allOriginals = group.hasOriginals ? visibleOriginals.get(group.goalId) ?? [] : [];
     const groupThreads = group.items.map(item => item.thread);
     const groupThreadById = new Map(groupThreads.map(th => [th.id, th]));
-    const dispatchSummary = !mergedModel && !group.goalMissing && directory ? deriveGoalDispatchedAgents({
+    const dispatchSummary = !mergedModel && !group.isolated && directory ? deriveGoalDispatchedAgents({
       goalId: group.goalId, goal: group.available ? goalsById.get(group.goalId) : null, agents, localThreads: groupThreads,
       delegations: directory.delegationsByGoal?.get(group.goalId), hostSubagents: directory.hostSubagentsByGoal?.get(group.goalId),
     }) : null;
@@ -1314,7 +1314,7 @@ export function Sidebar({
       || dispatchSummary?.liveCount || groupThreads.some(th => th.status === 'running'));
     const open = isOpen(group.key);
     const active = group.available && directory?.selectedGoalId === group.goalId && !directory?.selectedSubagentId;
-    const need = !mergedModel && !group.goalMissing && needsYouGoals.has(group.goalId);
+    const need = !mergedModel && !group.isolated && needsYouGoals.has(group.goalId);
     const machine = mergedModel && labelOf.get(group.hostId);
     const title = machine ? group.title + ' · ' + machine : group.title;
     // A thread can name a Goal before (or without) a matching directory row.

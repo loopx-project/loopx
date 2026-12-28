@@ -848,3 +848,28 @@ test('classifySidebarSession distinguishes Managed, Attached, and Ordinary stric
   assert.equal(classifySidebarOriginal({ activeTurnId: null, continueGoal: true }, { canContinue: false }).stateTone, 'idle');
   assert.equal(classifySidebarOriginal({ activeTurnId: null, status: 'failed' }, { canContinue: true }).stateTone, 'error');
 });
+
+test('unverified reloaded rows keep local activity without borrowing same-ID Goal controls', async () => {
+  const { sidebarReceiver } = await import('../src/loopx/use-managed-sidebar.js');
+  const goalId = 'river';
+  const row = thread('old', {
+    loopxInfo: { goalId, goalTitle: 'Willow', basis: 'workbench', source: 'launch', instanceUnverified: true },
+    loopx: { goalId, goalTitle: 'Willow', goalAgentId: 'codex', managedAgentId: 'writer', goalInstanceId: 'old',
+      workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench', managedLaunch: { sessionId: 'a', confirmed: true } },
+  });
+  const current = { ...row, id: 'new', loopx: { ...row.loopx!, goalInstanceId: 'new' }, loopxInfo: null };
+  const groups = groupLoopsByGoal([row, current].map(thread => ({ thread, hostId: null })),
+    [{ goalId, title: 'Renewal' }], new Map([[goalId, 'Inbox']]));
+  assert.deepEqual(groups.map(g => [g.title, g.available, g.hasOriginals]), [['Willow', false, false], ['Renewal', true, true]]);
+  const opts = { selectedId: null, needsYouGoals: new Set([goalId]), label: (cwd: string) => cwd };
+  assert.deepEqual(partitionSidebarStatusGroups([row, current], opts).need, [current]);
+  assert.equal(buildWorkspaceChips([row], opts)[0]?.waiting, false);
+  assert.equal(buildWorkspaceChips([{ ...row, waiting: true }], opts)[0]?.waiting, true);
+  const runtime = { receiver: { goalId, continueGoal: true }, canContinue: true };
+  assert.equal(classifySidebarSession(row, runtime).bindingStatus, 'attached_unverified');
+  assert.equal(classifySidebarSession(row, runtime).autoContinue, false);
+  assert.equal(sidebarReceiver(row), undefined);
+  const restored = { ...row, loopxInfo: { ...row.loopxInfo!, instanceUnverified: undefined } };
+  assert.equal(sidebarReceiver(restored)?.instance, 'old');
+  assert.equal(classifySidebarSession(restored, runtime).autoContinue, true);
+});

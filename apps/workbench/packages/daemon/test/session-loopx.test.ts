@@ -1249,3 +1249,39 @@ test('an imported conversation only inherits defaults from the registered projec
     assert.equal(imported.managedAgentId, workspace === goalRoot ? 'writer' : null);
   }
 });
+
+test('reopening a partial store withholds stale links until their own instance is verified', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-reopen-'));
+  const file = join(dataDir, 'loopx-threads.json');
+  const pinned = { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
+    workspace: goalRoot, permission: 'read_only', goalTitle: 'Review the integration' };
+  const bytes = JSON.stringify({ pinned, sibling: pinned, rejected: { goalId: 'other' } });
+  const open = () => {
+    const service = new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never,
+      cli: { command: [process.execPath, fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url))] } });
+    service.attach({ announceLoopx() {}, observeActivity() {}, threadOfSession: () => null } as never);
+    return service;
+  };
+  try {
+    writeFileSync(file, bytes);
+    recoveryInstance = 'new';
+    const first = open();
+    await first.syncSessions([]);
+    assert.equal(first.info('pinned')?.missing, true);
+    for (recoveryInstance of [null, undefined]) {
+      const next = open();
+      assert.equal(next.info('pinned')?.instanceUnverified, true);
+      await next.syncSessions([]);
+      assert.equal(next.info('pinned')?.missing, undefined);
+      assert.equal(next.info('pinned')?.instanceUnverified, true);
+      assert.equal((await next.goal('pinned', true)).state, null);
+      recoveryInstance = 'old';
+      assert.ok((await next.goal('pinned', true)).state);
+      assert.equal(next.info('pinned')?.instanceUnverified, undefined);
+      assert.equal(next.info('sibling')?.instanceUnverified, true);
+      await next.syncSessions([]);
+      assert.equal(next.info('sibling')?.instanceUnverified, undefined);
+      assert.equal(readFileSync(file, 'utf8'), bytes);
+    }
+  } finally { recoveryInstance = undefined; rmSync(dataDir, { recursive: true, force: true }); }
+});

@@ -11,6 +11,8 @@ export interface SessionLoopx {
   goalTitle: string;
   /** The core has no such Goal any more: the session is still listed, but nothing is bound. */
   missing?: boolean;
+  /** A partially loaded store may predate a replacement. Wait for a fresh instance check. */
+  instanceUnverified?: boolean;
   /** `core`: the core's external-session bindings say so; `content`: the session's own text does; `workbench`: started here. */
   basis: 'core' | 'content' | 'workbench';
   /** The finer cause: the host surface the core recorded, or the text shape (`bootstrap`, `activation`), or `launch`/`join`. */

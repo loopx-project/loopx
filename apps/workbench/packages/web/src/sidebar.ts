@@ -237,13 +237,14 @@ export function sidebarGoalLink(thread: Thread) {
   const goalMissing = Boolean(binding?.goalMissing || info?.missing);
   // A live summary can describe a replacement with the same id as a missing binding.
   const goalTitle = binding?.goalTitle?.trim() || (!goalMissing || info?.missing ? info?.goalTitle?.trim() : undefined);
-  return { binding, info, goalMissing, goalTitle, goalId: binding?.goalId || info?.goalId };
+  const isolated = goalMissing || Boolean(info?.instanceUnverified);
+  return { binding, info, goalMissing, isolated, goalTitle, goalId: binding?.goalId || info?.goalId };
 }
 
 function goalNeedsAttention(thread: Thread, needsYouGoals?: ReadonlySet<string>): boolean {
   if (!needsYouGoals?.size || thread.external) return false;
-  const { goalId, goalMissing } = sidebarGoalLink(thread);
-  return Boolean(!goalMissing && goalId && needsYouGoals.has(goalId));
+  const { goalId, isolated } = sidebarGoalLink(thread);
+  return Boolean(!isolated && goalId && needsYouGoals.has(goalId));
 }
 
 /**
@@ -255,13 +256,13 @@ export function classifySidebarSession(
   thread: Thread,
   runtime: SidebarSessionRuntimeInput = {},
 ): SidebarSessionClassification {
-  const { binding, info, goalMissing } = sidebarGoalLink(thread);
+  const { binding, info, goalMissing, isolated } = sidebarGoalLink(thread);
   const handoff = binding?.handoff;
   const launch = binding?.managedLaunch;
   const linked = hasLinkedReceiver(binding);
   const handoffIncomplete = Boolean(handoff && !linked);
   const launchUnconfirmed = Boolean(launch && (!launch.confirmed || !linked));
-  const managed = !goalMissing && linked && Boolean(handoff || launch?.confirmed);
+  const managed = !isolated && linked && Boolean(handoff || launch?.confirmed);
   const receiver = managed && runtime.receiver?.goalId === binding?.goalId ? runtime.receiver : null;
   const hasGoalBinding = Boolean(binding || info);
 
@@ -272,6 +273,8 @@ export function classifySidebarSession(
     bindingStatus = 'ordinary';
   } else if (goalMissing) {
     bindingStatus = 'goal_missing';
+  } else if (info?.instanceUnverified) {
+    bindingStatus = 'attached_unverified';
   } else if (managed) {
     bindingStatus = receiver ? 'managed_bound' : 'managed_receiver_unverified';
   } else if (handoffIncomplete) {
@@ -348,7 +351,7 @@ export interface LoopGoalGroup {
   title: string;
   editableTitle: string;
   available: boolean;
-  goalMissing: boolean;
+  isolated: boolean;
   hasOriginals: boolean;
   items: HostedLoop[];
 }
@@ -359,20 +362,20 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
   const groups = new Map<string, LoopGoalGroup>();
   for (const item of items) {
     const { thread, hostId } = item;
-    const { binding, goalId, goalTitle, goalMissing } = sidebarGoalLink(thread);
+    const { binding, goalId, goalTitle, isolated } = sidebarGoalLink(thread);
     if (!goalId) continue;
     // Several retired instances can share an ID. Without an instance, only the thread is known.
     const instance = binding?.goalInstanceId;
-    const key = goalMissing
+    const key = isolated
       ? JSON.stringify(['goal', hostId, goalId, true, instance || null, instance ? null : thread.id])
       : JSON.stringify(['goal', hostId, goalId, false]);
-    const name = !goalMissing && directory.get(goalId);
+    const name = !isolated && directory.get(goalId);
     let group = groups.get(key);
     if (!group) {
-      const hasOriginals = !hostId && !goalMissing && managedGoals.has(goalId);
+      const hasOriginals = !hostId && !isolated && managedGoals.has(goalId);
       const editableTitle = goalDisplayTitle(name || (hasOriginals && managedGoals.get(goalId)) || goalTitle || goalId);
       group = {
-        key, goalId, hostId, goalMissing, hasOriginals, available: Boolean(name),
+        key, goalId, hostId, isolated, hasOriginals, available: Boolean(name),
         title: editableTitle, editableTitle, items: [],
       };
       groups.set(key, group);
@@ -384,7 +387,7 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     if (groups.has(key)) continue;
     const title = goalDisplayTitle(directory.get(goalId) || label || goalId);
     groups.set(key, { key, goalId, hostId: null, available: directory.has(goalId),
-      goalMissing: false, hasOriginals: true, title, editableTitle: title, items: [] });
+      isolated: false, hasOriginals: true, title, editableTitle: title, items: [] });
   }
   const counts = new Map<string, number>();
   for (const { title } of groups.values()) counts.set(title, (counts.get(title) ?? 0) + 1);

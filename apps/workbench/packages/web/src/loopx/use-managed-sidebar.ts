@@ -12,7 +12,7 @@ export const ObserveManagedActivity = createContext<((activity: Activity) => voi
 /** A local link is a lookup hint. Only the member directory can verify its activity. */
 export function sidebarReceiver(thread: Thread) {
   const binding = thread.loopx;
-  if (!binding || binding.goalMissing || thread.loopxInfo?.missing || !hasLinkedReceiver(binding)) return;
+  if (!binding || binding.goalMissing || thread.loopxInfo?.missing || thread.loopxInfo?.instanceUnverified || !hasLinkedReceiver(binding)) return;
   const { handoff, managedLaunch } = binding;
   if (!handoff && !managedLaunch?.confirmed) return;
   const sessionId = handoff ? handoff.sessionId : managedLaunch?.sessionId;
