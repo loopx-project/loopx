@@ -465,6 +465,11 @@ def _commit_identity_conflict(index_row: dict[str, Any], artifact: dict[str, Any
     return not _json_values_equal(index_commit, artifact_commit)
 
 
+def _event_lifetime_conflict(index_row: dict[str, Any], event: dict[str, Any]) -> bool:
+    # A nested event may inherit its enclosing row's lifetime, never override it.
+    return "goal_lifetime_id" in event and event["goal_lifetime_id"] != index_row.get("goal_lifetime_id")
+
+
 def _artifact_identity_conflict(
     index_row: dict[str, Any],
     artifact: dict[str, Any],
@@ -495,12 +500,19 @@ def _artifact_identity_conflict(
         and index_generated_at != artifact_generated_at
     ):
         return True
+    # Untagged means the original lifetime. It cannot stand in for a
+    # missing tag on just one side of a later transaction.
+    if index_row.get("goal_lifetime_id") != artifact.get("goal_lifetime_id"):
+        return True
     if _commit_identity_conflict(index_row, artifact):
         return True
     if _explicit_identity_conflict(index_row, artifact):
         return True
     event = artifact.get("quota_event")
-    return isinstance(event, dict) and _explicit_identity_conflict(index_row, event)
+    return isinstance(event, dict) and (
+        _event_lifetime_conflict(index_row, event)
+        or _explicit_identity_conflict(index_row, event)
+    )
 
 
 def _read_quota_event_artifact(
@@ -590,30 +602,7 @@ def load_quota_event_from_run(
     runs_dir: Path | None = None,
     goal_id: str | None = None,
 ) -> dict[str, Any] | None:
-    if str(run.get("classification") or "") not in {
-        QUOTA_SLOT_SPENT_CLASSIFICATION,
-        QUOTA_SLOT_VOIDED_CLASSIFICATION,
-    }:
-        return None
-    event = cast(dict[str, Any], run.get("quota_event")) if isinstance(run.get("quota_event"), dict) else None
-    if event:
-        return event
-
-    raw_json_path = str(run.get("json_path") or "")
-    if not raw_json_path:
-        return None
-    artifact_path = _quota_event_artifact_path(
-        raw_json_path,
-        runs_dir=runs_dir,
-        goal_id=_artifact_goal_id(run, goal_id),
-    )
-    if artifact_path is None:
-        return None
-    event, _reason = _read_quota_event_artifact(
-        artifact_path,
-        index_row=run,
-        goal_id=_artifact_goal_id(run, goal_id),
-    )
+    event, _reason = resolve_quota_event_from_run(run, runs_dir=runs_dir, goal_id=goal_id)
     return event
 
 
@@ -639,7 +628,10 @@ def resolve_quota_event_from_run(
     }:
         return None, None
     event = cast(dict[str, Any], run.get("quota_event")) if isinstance(run.get("quota_event"), dict) else None
-    if event:
+    # Native commit metadata binds the artifact, even with an inline copy.
+    if event and _COMMIT_METADATA_FIELDS[classification] not in run:
+        if _event_lifetime_conflict(run, event):
+            return None, QUOTA_EVENT_UNREADABLE_EVENT_INVALID
         return event, None
     raw_json_path = str(run.get("json_path") or "")
     if not raw_json_path:

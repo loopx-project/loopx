@@ -98,6 +98,44 @@ def _ledger(runtime: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
     return goal_quota_with_spend_ledger(_goal(), _index_rows(runtime, rows), now=NOW)
 
 
+@pytest.mark.parametrize("inline_copy", [False, True])
+@pytest.mark.parametrize("kind", ["spent", "voided"])
+@pytest.mark.parametrize("indexed,retained", [(None, "a"), ("a", None), ("a", "b")])
+def test_quota_artifact_lifetime_must_match_index(tmp_path, kind, indexed, retained, inline_copy):
+    path = tmp_path / "runs" / "entry.json"
+    path.parent.mkdir()
+    stamp = NOW - timedelta(minutes=10)
+    row = _spend_row(path, generated_at=stamp)
+    row["classification"] = f"quota_slot_{kind}"
+    event = {**_spend_event(stamp), "event_type": row["classification"]}
+    if kind == "voided":
+        event["voided_run_generated_at"] = (stamp - timedelta(minutes=1)).isoformat()
+    if indexed:
+        row["goal_lifetime_id"] = "sha256:" + indexed * 64
+    artifact = {"quota_event": event}
+    if inline_copy:
+        field = "quota_spend_commit" if kind == "spent" else "quota_void_commit"
+        artifact[field] = row[field] = {"effect_id": "one"}
+        row["quota_event"] = event
+    if retained:
+        artifact["goal_lifetime_id"] = "sha256:" + retained * 64
+    path.write_text(json.dumps(artifact))
+    ledger = _ledger(tmp_path, [row])
+    assert ledger.get("unreadable_event_reasons") == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_nested_event_cannot_override_the_index_lifetime(tmp_path, inline):
+    path = tmp_path / "runs" / "entry.json"
+    row = _spend_row(path, generated_at=NOW)
+    event = {**_spend_event(NOW), "goal_lifetime_id": "sha256:" + "a" * 64}
+    if inline:
+        row["quota_event"] = event
+    else:
+        _write_artifact(path, event)
+    assert _ledger(tmp_path, [row])["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
+
+
 def test_missing_artifact_is_reported_instead_of_counted_as_no_spend(tmp_path: Path) -> None:
     artifact = tmp_path / "runs" / "missing.json"
     rows = [_spend_row(artifact, generated_at=NOW - timedelta(minutes=10))]

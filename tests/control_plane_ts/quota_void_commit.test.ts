@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cp,
@@ -594,6 +595,38 @@ test("the same effect replays without appending a second void", async (t) => {
   assert.equal(replayed.payload.appended, false);
   assert.equal(replayed.payload.json_path, written.payload.json_path);
   assert.equal(await readFile(fixture.indexPath, "utf8"), indexAfterWrite);
+});
+
+test("void reads agree with Lean on owner, index and artifact lifetime", async t => {
+  const tag = (n: number) => n === 0 ? undefined : "sha256:" + String(n).repeat(64);
+  const checks: string[] = [];
+  for (const owner of [0, 1, 2]) for (const index of [0, 1, 2]) for (const artifact of [0, 1, 2]) {
+    const fixture = await targetFixture(t, {inline: false});
+    const row = {...JSON.parse(fixture.indexContent), goal_lifetime_id: tag(index)};
+    const record = JSON.parse(await readFile(fixture.targetJsonPath, "utf8"));
+    const original = JSON.stringify(row) + "\n";
+    await writeFile(fixture.indexPath, original);
+    await writeFile(fixture.targetJsonPath, JSON.stringify({...record, goal_lifetime_id: tag(artifact)}));
+    for (const execute of [false, true]) {
+      const params = await request(fixture, {execute, goal_lifetime_id: tag(owner)});
+      const result = await evaluateQuotaVoidCommit(params).catch((error: unknown) => {
+        assert.match(String(error), /identity does not match its index row/);
+        return null;
+      });
+      const accepted = result?.status === "written" || result?.status === "preview";
+      if (owner !== index) assert.equal(result?.status, "not_found");
+      else if (index !== artifact) assert.equal(result, null);
+      else assert.equal(result?.status, execute ? "written" : "preview");
+      if (!execute || !accepted) assert.equal(await readFile(fixture.indexPath, "utf8"), original);
+      checks.push(`#guard (!(CrashRecovery.Window.verified ${owner} [(${index}, ${artifact})]).isEmpty) == ${accepted}`);
+    }
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/CrashRecovery.lean", import.meta.url), "utf8");
+    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: [model, ...checks].join("\n"), timeout: 90000,
+    });
+  }
 });
 
 test("a void replay and its timestamp target stay in one legacy lifetime", async (t) => {

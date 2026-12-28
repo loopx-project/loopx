@@ -10,6 +10,17 @@ namespace Window
 def select {α : Type} (owner : Nat) (rows : List (Nat × α)) :=
   rows.filter (fun row => row.1 == owner)
 
+-- For one resolved debit, the index owner selects the candidate before
+-- opening its artifact. Zero denotes the original untagged lifetime.
+def verified (owner : Nat) (evidence : List (Nat × Nat)) :=
+  (select owner evidence).filter (fun row => row.1 == row.2)
+
+theorem verifiedIff (owner index artifact : Nat) (rows : List (Nat × Nat)) :
+    (index, artifact) ∈ verified owner rows ↔
+      (index, artifact) ∈ rows ∧ index = owner ∧ artifact = owner := by
+  simp [verified, select]
+  grind
+
 theorem foreignRows {α β : Type} (owner : Nat) (before middle after : List (Nat × α))
     (foreign : ∀ r ∈ middle, r.1 ≠ owner) (observe : List (Nat × α) → β) :
     observe (select owner (before ++ middle ++ after)) =

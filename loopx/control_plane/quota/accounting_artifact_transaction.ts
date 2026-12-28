@@ -733,6 +733,8 @@ function checkEffectOwner(
 }
 
 function spendIdentityMismatch(index: JsonObject, retained: JsonObject): boolean {
+  if (retained.goal_lifetime_id !== undefined &&
+      (index.goal_lifetime_id ?? null) !== retained.goal_lifetime_id) return true;
   // The spend writers retain these bindings even before commit metadata was
   // introduced. Missing historical fields are unknown; explicit conflicts are
   // never authenticated by a matching timestamp or billing terms.
@@ -986,6 +988,7 @@ export async function readQuotaSpendEventFromRun(
   if (
     record.classification !== contract.classification ||
     (record.goal_id !== undefined && record.goal_id !== goalId) ||
+    (run.goal_lifetime_id ?? null) !== (record.goal_lifetime_id ?? null) ||
     commitMismatch || timestampMismatch || spendIdentityMismatch(run, record) ||
     (event !== null && spendIdentityMismatch(run, event))
   ) {
