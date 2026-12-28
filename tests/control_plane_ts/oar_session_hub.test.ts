@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ResumeCwdError } from "@botiverse/oar";
+import { ResumeCwdError, utcInstantFromDate } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
@@ -416,6 +416,35 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   assert.equal(schemaFail.failure_kind, "contract_rejected");
   assert.equal(schemaFail.session_invalidated, true);
   assert.equal(schemaFail.recovery_kind, "invalidate_session");
+});
+
+test("OAR transports quota reset hints without scheduling retries", () => {
+  const now = Date.UTC(2030, 0, 1);
+  const quota = { kind: "failed", failure: "quota", reason: "retry after 2s" } as const;
+  const reset = utcInstantFromDate(new Date(now + 3_600_001));
+  assert.ok(reset);
+  const failure = mapOarTurnOutcomeToLoopxFailure({ ...quota, resetsAt: reset }, now);
+  assert.equal(failure?.resets_at, reset);
+  assert.equal(failure?.quota_reset_seconds, 3601);
+  assert.equal(failure?.recovery_kind, null);
+  assert.equal(mapOarTurnOutcomeToLoopxFailure({
+    ...quota, resetsAt: "2030-01-01T01:00:00Z" as never,
+  }, now)?.quota_reset_seconds, 3600);
+  for (const delta of [1, 1000, 18_001_000]) {
+    const resetsAt = utcInstantFromDate(new Date(now + delta));
+    assert.ok(resetsAt);
+    assert.equal(mapOarTurnOutcomeToLoopxFailure({ ...quota, resetsAt }, now)?.quota_reset_seconds,
+      Math.ceil(delta / 1000));
+  }
+
+  // Exercise malformed wire values outside the provider's branded type.
+  for (const resetsAt of [undefined, "2030-01-01T00:00:00.000Z", "2029-12-31T23:59:59.999Z",
+    "2030-02-30T01:00:00.000Z", "2030-01-01T01:00:00", "invalid"]) {
+    const mapped = mapOarTurnOutcomeToLoopxFailure({ ...quota, resetsAt: resetsAt as never }, now);
+    assert.ok(mapped && !Object.hasOwn(mapped, "quota_reset_seconds"));
+  }
+  const other = { ...quota, failure: "rate_limited" as const, resetsAt: reset };
+  assert.equal(mapOarTurnOutcomeToLoopxFailure(other, now)?.quota_reset_seconds, undefined);
 });
 
 test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbacks, and enforces grant revocation", async () => {
