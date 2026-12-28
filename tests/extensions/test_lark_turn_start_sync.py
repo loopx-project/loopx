@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1722,3 +1724,335 @@ def test_turn_start_inbox_hook_clamps_observation_count_to_contract_cap(
     assert dispatched["results"][0]["observation_count"] == 10_000
     assert len(dispatched["required_reads"]) == 1
     assert dispatched["required_reads"][0]["kind"] == "operator_inbox"
+
+
+def _multi_route_project(
+    tmp_path: Path,
+    route_count: int,
+    *,
+    received_reaction: bool = False,
+) -> tuple[Path, Path]:
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet"],
+        cwd=project,
+        check=True,
+        capture_output=True,
+    )
+    (project / ".gitignore").write_text(".loopx/\n", encoding="utf-8")
+    config_dir = project / ".loopx" / "config"
+    config_dir.mkdir(parents=True)
+    routes = []
+    for idx in range(1, route_count + 1):
+        route_key = f"route-{idx}"
+        chat_id = f"oc_fixture_{idx}"
+        inbox_rel = f".loopx/config/inbox-{idx}.json"
+        (project / inbox_rel).write_text(
+            json.dumps(
+                {
+                    "schema_version": "lark_event_inbox_config_v0",
+                    "enabled": True,
+                    "inbox_dir": f".loopx/inbox/{route_key}",
+                    "capture_scope": "configured_chat_all",
+                    "material_review": {"enabled": True, "drain_limit": 20},
+                    "reply": (
+                        {
+                            "enabled": True,
+                            "sender_profile": "fixture-bot",
+                            "sender_identity": "bot",
+                            "bot_display_name": "Fixture Bot",
+                            "chat_id": chat_id,
+                        }
+                        if received_reaction
+                        else {"enabled": False}
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        routes.append(
+            {
+                "route_key": route_key,
+                "chat_id": chat_id,
+                "event_inbox_config": inbox_rel,
+            }
+        )
+    collector = config_dir / "collector.json"
+    collector.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_collector_config_v1",
+                "enabled": True,
+                "service_name": "loopx-turn-start-multi",
+                "supervisor": "systemd",
+                "consume_timeout": "30m",
+                "profile": "fixture-bot",
+                "turn_start_sync": {
+                    "enabled": True,
+                    "initial_lookback_seconds": 900,
+                    "overlap_seconds": 5,
+                    "page_size": 50,
+                },
+                "routes": routes,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return project, collector
+
+
+def _chat_id_from_argv(argv: Sequence[str]) -> str:
+    for index, token in enumerate(argv):
+        if token == "--chat-id" and index + 1 < len(argv):
+            return str(argv[index + 1])
+    return ""
+
+
+def test_turn_start_sync_concurrent_prefetch_overlaps_io_and_preserves_rotated_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.extensions.lark import routed_inbox as routed_inbox_module
+
+    project, config = _multi_route_project(tmp_path, 6, received_reaction=True)
+    collector_loads = 0
+    real_load_collector = routed_inbox_module.load_lark_event_collector_config
+
+    def count_collector_loads(*args: object, **kwargs: object):
+        nonlocal collector_loads
+        collector_loads += 1
+        return real_load_collector(*args, **kwargs)
+
+    monkeypatch.setattr(routed_inbox_module, "load_lark_event_collector_config", count_collector_loads)
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+    reacted_message_ids: list[str] = []
+
+    def concurrent_runner(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal in_flight, peak_in_flight
+        cmd_list = list(argv)
+        if "reactions" in cmd_list:
+            msg_id = next(tok for tok in cmd_list if tok.startswith("om_msg_"))
+            with lock:
+                reacted_message_ids.append(msg_id)
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                stdout=json.dumps({"ok": True, "data": {"reaction_id": f"rx_{msg_id}"}}),
+                stderr="",
+            )
+        chat_id = _chat_id_from_argv(cmd_list)
+        route_idx = int(chat_id.rsplit("_", 1)[1])
+        with lock:
+            in_flight += 1
+            if in_flight > peak_in_flight:
+                peak_in_flight = in_flight
+        time.sleep(0.06)
+        with lock:
+            in_flight -= 1
+        payload = {
+            "ok": True,
+            "identity": "bot",
+            "data": _page(
+                {
+                    "message_id": f"om_msg_{route_idx}",
+                    "create_time": "2026-08-26T09:59:00Z",
+                    "content": f"hello {route_idx}",
+                    "deleted": False,
+                    "sender": {"sender_type": "user", "id": "ou_sender"},
+                }
+            ),
+        }
+        return subprocess.CompletedProcess(cmd_list, 0, stdout=json.dumps(payload), stderr="")
+
+    result = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=concurrent_runner,
+        now=FIRST_NOW,
+        emit_received_reactions=True,
+        max_fetch_workers=4,
+    )
+    assert result["status"] == "observed"
+    assert result["observation_count"] == 6
+    # Collector topology must be loaded once per dispatch, never O(N) per route ingest.
+    assert collector_loads == 1
+    assert peak_in_flight >= 3, f"expected concurrent prefetch overlap, got peak={peak_in_flight}"
+    # Reaction attempt budget (3) must still be consumed in exact rotated route order.
+    assert reacted_message_ids == ["om_msg_1", "om_msg_2", "om_msg_3"]
+    loaded_config = turn_start_sync_module._turn_start_config(project=project, config_path=config)
+    cursor_path = turn_start_sync_module._dispatch_cursor_path(
+        project,
+        source_fingerprint=turn_start_sync_module._dispatch_source_fingerprint(loaded_config),
+    )
+    cursor_data = json.loads(cursor_path.read_text(encoding="utf-8"))
+    assert cursor_data["last_route_key"] == "route-3"
+
+
+def test_turn_start_sync_caches_profile_app_id_once_per_dispatch(tmp_path: Path) -> None:
+    project, config = _multi_route_project(tmp_path, 4, received_reaction=False)
+    whoami_calls = 0
+    lock = threading.Lock()
+
+    def app_message_runner(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal whoami_calls
+        cmd_list = list(argv)
+        if "whoami" in cmd_list:
+            with lock:
+                whoami_calls += 1
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                stdout=json.dumps({"appId": "cli_fixture_bot"}),
+                stderr="",
+            )
+        chat_id = _chat_id_from_argv(cmd_list)
+        route_idx = int(chat_id.rsplit("_", 1)[1])
+        payload = {
+            "ok": True,
+            "identity": "bot",
+            "data": _page(
+                {
+                    "message_id": f"om_self_{route_idx}",
+                    "create_time": "2026-08-26T09:59:00Z",
+                    "content": "bot self message",
+                    "deleted": False,
+                    "sender": {"sender_type": "app", "id": "cli_fixture_bot"},
+                },
+                {
+                    "message_id": f"om_user_{route_idx}",
+                    "create_time": "2026-08-26T09:59:01Z",
+                    "content": f"user note {route_idx}",
+                    "deleted": False,
+                    "sender": {"sender_type": "user", "id": "ou_sender"},
+                },
+            ),
+        }
+        return subprocess.CompletedProcess(cmd_list, 0, stdout=json.dumps(payload), stderr="")
+
+    result = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=app_message_runner,
+        now=FIRST_NOW,
+        emit_received_reactions=False,
+        max_fetch_workers=4,
+    )
+    assert result["status"] == "observed"
+    assert result["observation_count"] == 4
+    assert result["self_message_skipped_count"] == 4
+    assert whoami_calls == 1
+
+
+def test_turn_start_sync_concurrent_prefetch_falls_back_on_cursor_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, config = _multi_route_project(tmp_path, 2, received_reaction=False)
+    fetch_counts: dict[str, int] = {"oc_fixture_1": 0, "oc_fixture_2": 0}
+    lock = threading.Lock()
+
+    def drift_runner(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(argv)
+        chat_id = _chat_id_from_argv(cmd_list)
+        with lock:
+            fetch_counts[chat_id] += 1
+            attempt = fetch_counts[chat_id]
+        route_idx = int(chat_id.rsplit("_", 1)[1])
+        payload = {
+            "ok": True,
+            "identity": "bot",
+            "data": _page(
+                {
+                    "message_id": f"om_drift_{route_idx}_{attempt}",
+                    "create_time": "2026-08-26T09:59:00Z",
+                    "content": f"attempt {attempt}",
+                    "deleted": False,
+                    "sender": {"sender_type": "user", "id": "ou_sender"},
+                }
+            ),
+        }
+        return subprocess.CompletedProcess(cmd_list, 0, stdout=json.dumps(payload), stderr="")
+
+    real_prefetch = turn_start_sync_module._prefetch_route_pages
+
+    def prefetch_then_advance_route2(*args: object, **kwargs: object):
+        prefetched = real_prefetch(*args, **kwargs)
+        # Simulate a concurrent writer advancing route-2's cursor before Phase B locks it.
+        loaded_cfg = kwargs["config"]
+        route2, fp2 = kwargs["route_items"][1]
+        cursor_path2 = turn_start_sync_module._cursor_path(
+            project, route_key=str(route2["route_key"]), source_fingerprint=fp2
+        )
+        turn_start_sync_module._write_cursor(
+            cursor_path2,
+            {
+                "schema_version": turn_start_sync_module.CURSOR_SCHEMA_VERSION,
+                "route_key": "route-2",
+                "source_fingerprint": fp2,
+                "window_start": "2026-08-26T09:59:30Z",
+                "window_end": "2026-08-26T09:59:50Z",
+                "has_more": False,
+                "next_page_token": None,
+                "last_page_digest": "sha256:" + "0" * 64,
+                "reaction_cursor_message_id": None,
+                "backlog_cursor_message_id": None,
+                "page_count": 1,
+                "message_count": 0,
+            },
+        )
+        assert loaded_cfg is not None
+        return prefetched
+
+    monkeypatch.setattr(turn_start_sync_module, "_prefetch_route_pages", prefetch_then_advance_route2)
+    result = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=drift_runner,
+        now=FIRST_NOW,
+        emit_received_reactions=False,
+        max_fetch_workers=2,
+    )
+    assert result["status"] == "observed"
+    assert result["observation_count"] == 2
+    # route-1 used its prefetched page once; route-2 detected cursor drift and re-fetched under lock.
+    assert fetch_counts == {"oc_fixture_1": 1, "oc_fixture_2": 2}
+
+
+def test_turn_start_sync_concurrent_prefetch_isolates_route_timeout_failure(
+    tmp_path: Path,
+) -> None:
+    project, config = _multi_route_project(tmp_path, 3, received_reaction=False)
+
+    def flaky_runner(argv: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(argv)
+        chat_id = _chat_id_from_argv(cmd_list)
+        if chat_id == "oc_fixture_2":
+            raise subprocess.TimeoutExpired(cmd=cmd_list, timeout=30)
+        route_idx = int(chat_id.rsplit("_", 1)[1])
+        payload = {
+            "ok": True,
+            "identity": "bot",
+            "data": _page(
+                {
+                    "message_id": f"om_ok_{route_idx}",
+                    "create_time": "2026-08-26T09:59:00Z",
+                    "content": f"ok {route_idx}",
+                    "deleted": False,
+                    "sender": {"sender_type": "user", "id": "ou_sender"},
+                }
+            ),
+        }
+        return subprocess.CompletedProcess(cmd_list, 0, stdout=json.dumps(payload), stderr="")
+
+    result = sync_lark_turn_start_inbox(
+        project=project,
+        config_path=config,
+        runner=flaky_runner,
+        now=FIRST_NOW,
+        emit_received_reactions=False,
+        max_fetch_workers=3,
+    )
+    assert result["status"] == "partial"
+    assert result["error_code"] == "route_sync_partial"
+    assert result["observation_count"] == 2
