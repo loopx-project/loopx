@@ -921,11 +921,13 @@ export class Store {
   searchText(query: string, limit = 40): SearchHit[] {
     const terms = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 6);
     if (terms.join('').length < 2) return [];
+    // Stream newest first until the result limit is met *after* the per-thread cap. A fixed
+    // candidate window can consist entirely of matches from a single busy conversation.
     const rows = this.db
       .prepare(`SELECT tt.thread_id, tt.turn_id, tt.role, tt.ts, tt.text, t.title, t.agent, t.cwd, t.archived_at
         FROM turn_text tt JOIN threads t ON t.id = tt.thread_id
-        WHERE ${terms.map(() => 'instr(lower(tt.text), ?) > 0').join(' AND ')} ORDER BY tt.ts DESC LIMIT 600`)
-      .all(...terms) as Array<{ thread_id: string; turn_id: string; role: string; ts: string; text: string; title: string; agent: string; cwd: string; archived_at: string | null }>;
+        WHERE ${terms.map(() => 'instr(lower(tt.text), ?) > 0').join(' AND ')} ORDER BY tt.ts DESC`)
+      .iterate(...terms) as Iterable<{ thread_id: string; turn_id: string; role: string; ts: string; text: string; title: string; agent: string; cwd: string; archived_at: string | null }>;
     const perThread = new Map<string, number>();
     const hits: SearchHit[] = [];
     for (const row of rows) {
