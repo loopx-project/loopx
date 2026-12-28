@@ -2483,6 +2483,68 @@ test('GoalSurfaceOverview rejects stale owner-gate version without duplicate POS
   assert.equal(view.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, 'stale card cleared by authoritative readback');
   assert.equal(view.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 0, 'must not claim current user resolved an already-stale gate');
   assert.equal(view.root.findAllByProps({ 'data-testid': 'gs-decision-error' }).length, 1, 'honest unconfirmed error remains visible');
+
+  // Contrast with zero-write failed preflight followed by read-only recheck when another operator
+  // cleared the gate meanwhile: recheck refreshes the view without ever claiming decision recorded.
+  await unmountAll();
+  let failPreflightOnce = true;
+  let getCount = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    if ((init?.method ?? 'GET') === 'POST') posts += 1;
+    else getCount += 1;
+    if (failPreflightOnce) {
+      failPreflightOnce = false;
+      return new Response('temporary read failure', { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      ok: true,
+      goal_id: 'g-stale',
+      provider_revision: 'rev-4',
+      goal_acceptance_contract: {
+        lifecycle_state: 'active',
+        outcomes: [],
+        checks: null,
+        acceptance_tree: {
+          schema_version: 'loopx_goal_acceptance_tree_v0',
+          revision: 4,
+          objective: 'Keep P95 under 180ms',
+          first_screen_mode: 'compact_gates',
+          active_tier: 'default_on',
+          paired_abba_active: false,
+          out_of_tree_seal_active: false,
+          l4_branching_active: false,
+          milestone_status: 'in_progress',
+          gates: [],
+          metrics: [],
+          pending_owner_gate: null,
+          turn_guidance: null,
+        },
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  const failedPreflightView = await render(React.createElement(GoalSurfaceOverview, {
+    reader: { goal: overviewGoal, tree: pendingTree, writable: true, onOpen() {} },
+    token: 'tok-owner',
+    detail: detail({ goalId: 'g-stale', status: 'pending_approval' }),
+    data: { goal: { id: 'g-stale', title: 'Keep P95 under 180ms', status: 'pending_approval' }, acceptanceTree: pendingTree, evidence: [] },
+    children: null,
+  }));
+  await act(async () => {
+    failedPreflightView.root.findByProps({ 'data-testid': 'gs-decision-approve' }).props.onClick();
+  });
+  await settle();
+  assert.equal(posts, 0, 'failed preflight must never submit POST');
+  assert.equal(failedPreflightView.root.findAllByProps({ 'data-testid': 'gs-decision-error' }).length, 1);
+
+  await act(async () => {
+    failedPreflightView.root.findByProps({ 'data-testid': 'gs-decision-recheck' }).props.onClick();
+  });
+  await settle();
+  assert.equal(getCount, 2, 'preflight GET + read-only recheck GET');
+  assert.equal(posts, 0, 'recheck after failed preflight must never resend POST');
+  assert.equal(failedPreflightView.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, 'refreshes away cleared gate');
+  assert.equal(failedPreflightView.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 0, 'must not claim unsubmitted decision was recorded');
 });
 
 test('since-last-view stays quiet on first visit or unchanged state, surfaces concrete diffs, and recedes on mark-read', async context => {

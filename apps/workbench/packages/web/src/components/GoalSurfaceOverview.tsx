@@ -363,12 +363,14 @@ export function GoalSurfaceOverview({
     onGateResolvedChange?.(next);
   };
   const gateFlight = useRef(false);
+  const submittedGateIdRef = useRef<string | null>(null);
   const scope = `${getLoopxHostId() ?? ''}\0${token ?? ''}\0${goal.goalId}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
 
   useEffect(() => {
     gateFlight.current = false;
+    submittedGateIdRef.current = null;
     setGateBusy(false);
     setGateError('');
     setLocalGateResolved(false);
@@ -448,6 +450,7 @@ export function GoalSurfaceOverview({
     const targetScope = scopeRef.current;
     const expectedGateId = decision.gateId;
     gateFlight.current = true;
+    submittedGateIdRef.current = null;
     setGateBusy(true);
     setGateError('');
     try {
@@ -462,6 +465,7 @@ export function GoalSurfaceOverview({
       }
       const resolved = await resolveTreeOwnerGate(token, targetGoalId, choice, readback.providerRevision);
       if (scopeRef.current !== targetScope) return;
+      submittedGateIdRef.current = expectedGateId;
       const nextTree = resolved.contract?.acceptanceTree ?? (await readAcceptance(token, targetGoalId)).contract?.acceptanceTree ?? null;
       if (scopeRef.current !== targetScope) return;
       if (!nextTree) {
@@ -474,6 +478,7 @@ export function GoalSurfaceOverview({
         setGateResolved(false);
         setGateError(t('loopx.accept.unconfirmed'));
       } else {
+        submittedGateIdRef.current = null;
         setGateResolved(true);
       }
       onChanged?.();
@@ -491,7 +496,6 @@ export function GoalSurfaceOverview({
     if (gateFlight.current || !token) return;
     const targetGoalId = goal.goalId;
     const targetScope = scopeRef.current;
-    const expectedGateId = decision?.gateId ?? null;
     gateFlight.current = true;
     setGateBusy(true);
     try {
@@ -504,7 +508,8 @@ export function GoalSurfaceOverview({
       }
       setLiveTree({ goalId: targetGoalId, tree: nextTree });
       setGateError('');
-      if (expectedGateId && nextTree.pendingOwnerGate?.gateId !== expectedGateId) {
+      if (submittedGateIdRef.current && nextTree.pendingOwnerGate?.gateId !== submittedGateIdRef.current) {
+        submittedGateIdRef.current = null;
         setGateResolved(true);
       }
       onChanged?.();
