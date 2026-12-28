@@ -236,6 +236,100 @@ def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(tmp_path, provid
     assert (log.read_bytes(), index.read_bytes()) == before
 
 
+@pytest.fixture(scope="module")
+def receipt_exit_checks():
+    # Compile once for the batch. Only counts, an acceptance bit and
+    # test-scheduled events enter Lean. No registry or path is embedded.
+    checks = []
+    yield checks
+    if checks and os.environ.get("LOOPX_TEST_NATIVE_LEAN") == "1":
+        model = (cli.REPO_ROOT / "regression/CrashRecovery.lean").read_text()
+        subprocess.run(
+            ["lean", "-DwarningAsError=true", "--stdin"], check=True, text=True, timeout=90,
+            input="\n".join([model, "open CrashRecovery", *checks]),
+        )
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("recreate", [False, True])
+def test_spend_cli_exit_at_receipt_boundary(tmp_path, provider, recorded, recreate, receipt_exit_checks):
+    from test_turn_interruption_recovery import cycle_authority
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    assert _guard(project, runtime, registry)[0] == 0
+    code, refreshed = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+    assert code == 0
+    command = refreshed["settlement_owed"]["command"]
+    # Exit the CLI itself, without Python unwinding its publication scopes.
+    worker = """
+import os, sys
+from loopx.cli_commands import quota
+from loopx.entrypoint import main
+def leave(*args, **kwargs):
+    os._exit(73)
+setattr(quota, sys.argv.pop(1), leave)
+raise SystemExit(main(sys.argv[1:]))
+"""
+    boundary = "attach_spend_settlement_result" if recorded else "_record_non_guard_quota_event"
+    child = subprocess.run(
+        [sys.executable, "-c", worker, boundary, "--format", "json", *shlex.split(command)[1:]],
+        cwd=project, env={**os.environ, "LOOPX_USAGE_PING": "0", "PYTHONPATH": str(cli.REPO_ROOT)},
+        capture_output=True, timeout=60,
+    )
+    assert child.returncode == 73, child.stderr
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    index = log.parent / "runs" / "index.jsonl"
+
+    events = [".write 0 true 0", ".spend true true 0"]
+    if recorded:
+        events.append(".repair true")
+    events.append(".crash")
+
+    def observe(accepted=None):
+        count = cli._spend_run_count(runtime)
+        receipts = sum(row["event_kind"] == "quota_spend" for row in map(json.loads, log.read_bytes().splitlines()))
+        # An old receipt may remain visible for audit after retirement.
+        # Only a live, settled Turn can report success for an exact retry.
+        outcome = "" if accepted is None else f" && ((s.live && s.receipt) == {str(accepted).lower()})"
+        receipt_exit_checks.append(
+            f"#guard (let s := ([{', '.join(events)}] : List Event).foldl step {{}}; "
+            f"s.debits == {count} && s.receipt.toNat == {receipts}{outcome})"
+        )
+        return count, receipts
+
+    assert observe() == (1, int(recorded))
+    original = index.read_bytes()
+    before = log.read_bytes()
+    if recreate:
+        cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+        events.append(".retire")
+    for attempt in range(2):
+        code, result = _execute(command, project, runtime, registry)
+        events.extend([".spend true true 0", ".repair true"])
+        assert observe(code == 0 and result.get("ok") is True) == (1, int(recorded or not recreate))
+        assert index.read_bytes() == original
+        if recreate:
+            assert code != 0 and not result["ok"]
+            assert log.read_bytes() == before
+        else:
+            assert code == 0 and not result["appended"]
+            assert result["settlement_identity"] == refreshed["settlement_identity"]
+            if recorded or attempt:
+                assert result["idempotent_replay"] and log.read_bytes() == before
+            else:
+                assert result["settlement_progress"]["state"] == "settled"
+                before = log.read_bytes()
+            readback = read_heartbeat_settlement(
+                runtime, goal_id=cli.GOAL_ID, agent_id=cli.AGENT_ID,
+                todo_id=cli.TODO_ID, turn_instance_id=cli.TURN_ID, registry_path=registry,
+            )
+            assert readback.settlement.failure is None
+    debit, = [row for row in map(json.loads, original.splitlines()) if row["classification"] == "quota_slot_spent"]
+    assert debit["effect_ref"] == refreshed["settlement_identity"]["effect_id"] + "#quota_spend"
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_semantic_progress_replay_keeps_original_turn_after_todo_wait(tmp_path, provider):
     """Keep a public regression for a deferred Todo on both authority stores."""

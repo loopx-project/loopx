@@ -5,6 +5,8 @@ on:
       - ".github/workflows/kernel-parity.yml"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
+      - "loopx/cli_commands/quota.py"
+      - "tests/control_plane/test_quota_authority_settlement_journey.py"
       - "loopx/control_plane/quota/**"
       - "loopx/control_plane/coordination/**"
       - "loopx/control_plane/work_items/**"
@@ -67,3 +69,9 @@ jobs:
         run: >-
           python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
           -k 'before_effect or spend_run_only or retired or revoked or normal_export'
+      - name: Compare interrupted CLI receipts with the Lean settlement trace
+        env:
+          LOOPX_TEST_NATIVE_LEAN: "1"
+        run: >-
+          python -m pytest -q tests/control_plane/test_quota_authority_settlement_journey.py
+          -k 'spend_cli_exit_at_receipt or refresh_retry_cannot'
