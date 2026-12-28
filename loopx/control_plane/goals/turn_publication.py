@@ -41,19 +41,19 @@ class _Publisher(NamedTuple):
     check: Callable[[str], None]
 
 
-_current: ContextVar[_Publisher | None] = ContextVar("turn_publisher", default=None)
+_check: ContextVar[_Publisher | None] = ContextVar("turn_publisher", default=None)
 
 
 def publication_constraints() -> dict[str, object]:
     """Propagate a restriction across local calls, never a durable permission."""
-    current = _current.get()
+    current = _check.get()
     return {} if current is None else {"_publication_binding": current.binding}
 
 
 def require_publication_binding(expected: object | None) -> None:
     if expected is None:
         return
-    current = _current.get()
+    current = _check.get()
     if (current is None or current.binding is not expected
             or current.pid != os.getpid() or current.thread != get_ident()):
         from .first_party_host_admission import FirstPartyHostRuntimeRejected
@@ -62,7 +62,7 @@ def require_publication_binding(expected: object | None) -> None:
 
 
 def check_turn_publication(goal_id: str) -> None:
-    current = _current.get()
+    current = _check.get()
     if current is not None:
         require_publication_binding(current.binding)
         current.check(goal_id)
@@ -111,9 +111,9 @@ def turn_publication_scope(
 
         if recovering:
             check(owner.goal_id)
-        token = _current.set(_Publisher(object(), os.getpid(), get_ident(), check))
+        token = _check.set(_Publisher(object(), os.getpid(), get_ident(), check))
         try:
             yield
         finally:
             closed = True
-            _current.reset(token)
+            _check.reset(token)
