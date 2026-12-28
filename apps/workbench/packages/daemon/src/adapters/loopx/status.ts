@@ -435,6 +435,12 @@ export class GoalStateCache {
   }>();
   constructor(private readonly read: (goalId: string) => Promise<GoalState>, private readonly ttlMs = 10000, private readonly now = Date.now) {}
 
+  // A status read is keyed by the requested instance, before the directory confirms it.
+  discardValue(goalId: string, instance: string): void {
+    const entry = this.entries.get(goalId);
+    if (entry?.instance === instance) entry.value = undefined;
+  }
+
   syncTitle(goalId: string, title: string, instance?: string): void {
     const entry = this.entries.get(goalId);
     // An ID-only receipt cannot name a pinned instance. Re-read on demand if the title changed.

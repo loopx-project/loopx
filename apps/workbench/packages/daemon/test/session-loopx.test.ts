@@ -425,6 +425,21 @@ test('a brief replacement between scans cannot lend its cached title or next act
     assert.equal((await service.goal('first', false)).state?.title, 'Restored');
     assert.equal(service.info('first')?.goalTitle, 'Restored');
     assert.equal(service.info('second')?.goalTitle, 'Other');
+
+    // A rejected refresh was requested under the original instance, just like its sibling.
+    service.bindings.set('sibling', original);
+    recoveryInstance = 'new';
+    publish('Temporary');
+    assert.equal((await service.goal('first', true)).state, null);
+    assert.equal(service.info('first')?.missing, true);
+    recoveryInstance = 'old';
+    publish('Restored');
+    const sibling = await service.context('sibling');
+    assert.doesNotMatch(sibling, /Temporary task/);
+    assert.match(sibling, /Restored task/);
+    assert.equal((await service.goal('sibling', false)).state?.title, 'Restored');
+    assert.equal(service.info('sibling')?.goalTitle, 'Restored');
+    assert.equal(service.info('first')?.missing, true);
   } finally { recoveryInstance = undefined; }
 });
 

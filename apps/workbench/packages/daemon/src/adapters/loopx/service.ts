@@ -364,19 +364,27 @@ export class LoopxService implements LoopxHooks {
     };
   }
 
+  private instanceKey(binding: LoopxBinding) {
+    return JSON.stringify([binding.goalId, binding.managedAgentId ?? binding.goalAgentId]);
+  }
+
   // A Goal can be replaced between two successful scans. A failed directory
   // read proves neither replacement of a live binding nor recovery of a missing one.
   private async sameInstance(binding: LoopxBinding, scan?: Map<string, string | null>) {
     if (!binding.goalInstanceId) return;
     const { goalId, goalInstanceId } = binding;
     const member = binding.managedAgentId ?? binding.goalAgentId;
-    const key = JSON.stringify([goalId, member]);
+    const key = this.instanceKey(binding);
     let instance = scan?.get(key);
     if (instance === undefined) {
       instance = await this.sessions.goalInstanceId(goalId, member, 2_000).catch(() => null);
       scan?.set(key, instance);
     }
-    return instance ? instance === goalInstanceId : undefined;
+    if (!instance) return;
+    if (instance === goalInstanceId) return true;
+    // Do not let another conversation pinned to the original reuse a rejected status.
+    this.states.discardValue(goalId, goalInstanceId);
+    return false;
   }
 
   private async lookupGoal(goalId: string, binding?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
@@ -434,7 +442,9 @@ export class LoopxService implements LoopxHooks {
     const instances = new Map<string, string | null>();
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
-      let found = await this.lookupGoal(binding.goalId, binding);
+      // Once this scan has identified a replacement, skip its status for other old threads.
+      const known = !binding.goalMissing && binding.goalInstanceId && instances.get(this.instanceKey(binding));
+      let found = known && known !== binding.goalInstanceId ? 'missing' as const : await this.lookupGoal(binding.goalId, binding);
       if (!binding.goalMissing && binding.goalInstanceId && found !== 'missing') {
         const matches = await this.sameInstance(binding, instances);
         if (matches === undefined) continue;
