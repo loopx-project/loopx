@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 from importlib.util import resolve_name
 import json
 import os
@@ -188,17 +187,9 @@ def test_canonical_scripts_run_outside_the_checkout(
     assert json.loads(invalid.stdout)["ok"] is False
 
 
-def test_core_stages_only_canonical_adapters(tmp_path: Path) -> None:
-    spec = importlib.util.spec_from_file_location(
-        "batch4_core_prepare", REPO_ROOT / "packages" / "loopx-core" / "prepare.py"
-    )
-    assert spec is not None and spec.loader is not None
-    prepare_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(prepare_mod)
-
-    staged = prepare_mod.prepare_core_source(tmp_path / "core-stage")
+def test_core_stages_only_canonical_adapters(staged_core: Path) -> None:
     for name in MOVED_PACKAGES:
-        assert not (staged / "loopx" / name).exists()
+        assert not (staged_core / "loopx" / name).exists()
     for rel in (
         "loopx/hosts/claude_goal_mode/__init__.py",
         "loopx/hosts/claude_goal_mode/scripts/install.py",
@@ -210,4 +201,4 @@ def test_core_stages_only_canonical_adapters(tmp_path: Path) -> None:
         "loopx/hosts/zcode_goal_mode/contract.json",
         "loopx/hosts/zcode_goal_mode/contract.ts",
     ):
-        assert (staged / rel).is_file(), rel
+        assert (staged_core / rel).is_file(), rel
