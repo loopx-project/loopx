@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -608,6 +609,7 @@ def test_agent_model_options_session_scoped_discovery_and_guards(tmp_path, monke
         codex_root, monkeypatch, agent_id="codex", adapter_kind="codex_app_server",
         upstream_mode="chat", model="first", effort="low",
     )
+    _controller.codex_bin = sys.executable
     monkeypatch.setattr(
         "loopx.capabilities.native_chat.codex_context.checked_session_home",
         lambda _default, _session: session_home,

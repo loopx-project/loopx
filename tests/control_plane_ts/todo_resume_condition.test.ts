@@ -59,6 +59,7 @@ test("resume syntax is normalized by the typed Todo boundary", () => {
     resume_when: "resume_at:2026-09-14T09:30:00+08:00",
   }), "resume_at:2026-09-14T01:30:00Z");
   for (const resume_when of [
+    "resume_at: 2026-09-14T09:30:00Z",
     "resume_at:2026-09-14T09:30:00",
     "resume_at:2026-02-30T09:30:00+08:00",
     "resume_at:2026-09-14T09:30:00+08:60",

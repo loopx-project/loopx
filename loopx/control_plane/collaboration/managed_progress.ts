@@ -7,7 +7,8 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
+  awaitingScheduler, beforeWriteback, interruptedReviewWrite, interruptedSchedulerRead,
+  matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -107,12 +108,12 @@ function independentReplies(
   return true;
 }
 
-function recoverableWrite(facts: JsonObject, effectId: string, {stale = false, allowReceipt = false} = {}): boolean {
+function recoverableWrite(facts: JsonObject, effectId: string, {unprepared = false, allowReceipt = false} = {}): boolean {
   // Core restores a missing refresh event from the original run. A run alone
   // never authorizes another write, a different binding or a second debit.
   const receiptOnly = allowReceipt && facts.pending_writeback === false;
   const attempt = jsonObject(facts.writeback_attempt);
-  return (stale || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
+  return (unprepared || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
     && isDeepStrictEqual(facts.observed_effects, {
       writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
       phase: receiptOnly ? "settlement_pending" : "open",
@@ -187,10 +188,13 @@ export function recoverableProgress(
   // observations, the bound effect and durable readback must agree below.
   const prepared = interruptedWrite && (lockTimeout || failure.error_code == null
     || failure.error_code === "request_too_large");
-  if (replan && lockTimeout && interruptedWrite) {
+  if (replan && interrupted && original) {
+    const unprepared = interruptedReviewWrite(failure, original) && beforeWriteback(inspection)
+      && inspection.last_recovery === null && facts.writeback_attempt === null;
+    const contended = lockTimeout && interruptedWrite && preparedWriteback(inspection);
     return currentReview && validation.validator_kind === "callback"
-      && journal.result_kind === journal.host_result_kind && preparedWriteback(inspection)
-      && facts.pending_writeback === true && recoverableWrite(facts, bound.effect_id)
+      && journal.result_kind === journal.host_result_kind && (contended || unprepared)
+      && facts.pending_writeback === true && recoverableWrite(facts, bound.effect_id, {unprepared})
       ? {retry_spend: true} : null;
   }
   if (replan) {
@@ -282,7 +286,7 @@ export function recoverableProgress(
     return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
   if ((prepared || repair || staleWrite || displaced) && !recoverableWrite(facts, bound.effect_id, {
-    stale: staleWrite,
+    unprepared: staleWrite,
     allowReceipt: prepared && !repair && !displaced && prior._automatic_continuation === true,
   })) return null;
   if (!(staleWrite || (leaseFailure || prepared) && preparedWriteback(inspection))

@@ -423,7 +423,7 @@ def _settlement_facts(
     *, later: list[dict[str, Any]] | None = None,
     review: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    from ...control_plane.turn_driver.loop_controller import selection_facts
+    from ...control_plane.turn_driver.loop_controller import interrupted_execution_facts, selection_facts
 
     request = turn["loopx_request"]
     actor = request["actor"]
@@ -481,7 +481,10 @@ def _settlement_facts(
         basis["prior"]["interrupt_requested"] = any(e.get("kind") == "turn.interrupt_requested" for e in events)
         basis["invocation"] = failure
         return basis
-    basis["failure"].update(selection_facts(failure))
+    if obligation and "status" not in failure:
+        basis["failure"] = interrupted_execution_facts(failure)
+    else:
+        basis["failure"].update(selection_facts(failure))
     lease_failure = failure.get("error_code") == "refresh_task_lease_unavailable"
     repair_readback = lease_failure and basis["journal"]["host_result_kind"] == "repair_required"
     if not lease_failure or repair_readback:

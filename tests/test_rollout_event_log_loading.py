@@ -648,6 +648,15 @@ def test_rollout_log_refuses_unsafe_entry(tmp_path: Path, kind: str) -> None:
         assert target.read_bytes() == torn
 
 
+def test_rollout_log_rejects_text_and_truncating_modes_before_open(tmp_path: Path) -> None:
+    log = tmp_path / "events.jsonl"
+    log.write_bytes(b"existing\n")
+    for mode in ("r", "a", "wb"):
+        with pytest.raises(ValueError, match="binary read or append"):
+            rollout_event_log._open_rollout_log(log, mode)
+    assert log.read_bytes() == b"existing\n"
+
+
 def test_append_rollout_event_creates_exclusive_durable_file_and_fsyncs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

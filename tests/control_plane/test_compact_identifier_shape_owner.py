@@ -31,7 +31,6 @@ from loopx.capabilities.reward_memory import (
     registry,
 )
 from loopx.capabilities.semantic_preference import contract
-from loopx.control_plane.runtime import public_safety
 from loopx.domain_packs import ml_experiment
 from loopx.control_plane.goals import (
     botmux_runtime,
@@ -98,7 +97,6 @@ SHAPE_CONSUMERS = {
     ),
     IDENTITY_SHAPE: (
         "loopx/capabilities/reliability_diagnostics/envelope.py",
-        "loopx/control_plane/runtime/public_safety.py",
         "loopx/extensions/openviking_semantic_preference/history_export.py",
     ),
     SURFACE_SHAPE: (
@@ -202,7 +200,6 @@ def test_labels_and_identities_import_the_owners_object() -> None:
     assert repository_memory_provider._LABEL is COMPACT_LABEL_PATTERN
     assert reviewer_recommendation.REVIEWER_SOURCE_ID_PATTERN is COMPACT_LABEL_PATTERN
     assert envelope.IDENTITY_TOKEN_PATTERN is IDENTITY_TOKEN_PATTERN
-    assert public_safety.LOOPX_COMMAND_RECORD_GOAL_ID_PATTERN is IDENTITY_TOKEN_PATTERN
     assert history_export._PUBLIC_GOAL_ID_RE is IDENTITY_TOKEN_PATTERN
 
 

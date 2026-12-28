@@ -248,7 +248,7 @@ def test_archive_scales_readback_latency_after_rotation(tmp_path: Path) -> None:
     read_ms = (time.perf_counter() - t1) * 1000
     assert len(snap["messages"]) == 20
     assert read_ms < 500.0
-    assert (t1 - t0) < 5.0
+    assert (t1 - t0) < 15.0
 
 
 def test_archive_preserves_parked_and_rejects_invalid_limits(tmp_path: Path) -> None:

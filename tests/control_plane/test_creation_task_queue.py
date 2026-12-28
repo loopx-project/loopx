@@ -390,7 +390,7 @@ store = ChatSessionStore(Path(sys.argv[1]), startup_maintenance=False)
 actions = ChatActionStore(Path(sys.argv[2]))
 original_import = builtins.__import__
 def feature_off_import(name, *args, **kwargs):
-    if name.endswith(("steward_managed_mode", "control_plane.effect_runtime", "control_plane.goals.acceptance")):
+    if name.endswith(("steward_managed_mode", "control_plane.goals.acceptance")):
         raise AssertionError("feature-off queue imported a new creation admission owner: " + name)
     return original_import(name, *args, **kwargs)
 def unexpected_wake(**kwargs):

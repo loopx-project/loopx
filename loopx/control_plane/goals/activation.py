@@ -9,6 +9,17 @@ from ..actor_identity import OwnerControllerActorKind, normalize_owner_controlle
 GOAL_ACTIVATION_SCHEMA_VERSION = "loopx_goal_activation_v1"
 
 
+def goal_authority_generation(registry: Mapping[str, Any], goal_id: str) -> int:
+    """The source registry retains a stopped ID's fence across row deletion."""
+    generations = registry.get("goal_authority_generations", {})
+    if not isinstance(generations, dict):
+        raise ValueError("invalid Goal authority generations")
+    value = generations.get(goal_id, 0)
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid Goal authority generation")
+    return value
+
+
 class GoalActivationState(str, Enum):
     ACTIVE = "active"
     STOPPED = "stopped"

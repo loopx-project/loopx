@@ -140,7 +140,9 @@ def test_explicit_links_require_committed_review_and_current_ownership(steward, 
     for invalid in (other, "todo_unknown"):
         outcome = attempt({"request_id": rid, "related_todo_ids": [task, invalid],
                            "phase": "conclusion", "reply_text": "Do not send."})
-        assert outcome == {"decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 1}
+        assert outcome == {
+            "decisions": 0, "linked": 0, "queued": 0, "unconfirmed": 1, "reason": "record_failed",
+        }
         row = _record(runtime, goal, rid)
         assert not row["linked_todos"] and not row["return_replies"]
     action = {"request_id": rid, "related_todo_ids": [task, second]}
