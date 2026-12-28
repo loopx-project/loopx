@@ -98,10 +98,6 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
     count: 4,
     reason: "resume-condition patterns are carried by the coordination state contract record, not digest matchers",
   },
-  "control_plane/todos/supervise_plan.ts": {
-    count: 1,
-    reason: "word-boundary matcher for irreversible user-action tokens, not a digest matcher",
-  },
   "control_plane/verify_tree/paired_abba.ts": {
     count: 2,
     reason: "runtime regex metric extractor validation and capture, not digest matchers",
