@@ -280,7 +280,7 @@ def _visible_from_snapshot(
     current = now if now is not None else now_utc()
     cutoffs = {window: _window_cutoff(current, window) for window in windows}
     visible: dict[str, dict[str, Any]] = {}
-    ambiguous: set[str] = set()
+    known_owners: dict[str, str] = {}
     for record in snapshot.records:
         # State-refresh rows carry the Turn identity as ``turn_instance_id``;
         # older/host-native rows use ``run_id``. Both identify the usage row a
@@ -291,21 +291,27 @@ def _visible_from_snapshot(
             run_id = settlement_identity.get("turn_instance_id")
         if not isinstance(run_id, str) or run_id not in tracked:
             continue
+        # A writeback can identify the run before the Host reports usage.
+        # Retain explicit claims even if a row has no usable sample.
+        prior = visible.get(run_id)
+        if prior and prior.get("owner_conflict"):
+            continue
+        owners = _run_owners(record)
+        if owners:
+            owner = known_owners.setdefault(run_id, owners[0])
+            if len(owners) > 1 or owner != owners[0]:
+                visible[run_id] = {"owner_conflict": True}
+                continue
         try:
             sample = collect_usage_for_run(record)
         except UsageRowError:
             continue
         if sample is None:
             continue
-        # Keep the owner and amount on the same observation. A run ID used
-        # by different agents cannot identify a single settlement receipt.
-        owners = _run_owners(record)
-        if len(owners) > 1:
-            ambiguous.add(run_id)
-            continue
         agent_id = owners[0] if owners else None
-        if run_id in visible and visible[run_id].get("agent_id") != agent_id:
-            ambiguous.add(run_id)
+        if prior is not None and prior.get("agent_id") != agent_id:
+            visible[run_id] = {"owner_conflict": True}
+            continue
         amounts: dict[str, Any] = {}
         visible[run_id] = amounts
         if agent_id is not None:
@@ -322,8 +328,12 @@ def _visible_from_snapshot(
                 window: generated_at >= cutoff
                 for window, cutoff in cutoffs.items()
             }
-    for run_id in ambiguous:
-        visible[run_id] = {"owner_conflict": True}
+    for run_id, owner in known_owners.items():
+        entry = visible.setdefault(run_id, {"agent_id": owner})
+        if "agent_id" not in entry and not entry.get("owner_conflict"):
+            # A separate writeback can veto a foreign settlement but cannot
+            # prove that an anonymous usage sample entered an agent total.
+            entry["writeback_agent_id"] = owner
     return visible
 
 

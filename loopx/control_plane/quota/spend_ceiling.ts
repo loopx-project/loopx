@@ -309,6 +309,8 @@ type RunWindowMembership = Partial<Record<SpendWindow, boolean>>;
 
 type VisibleRunUsageEntry = Partial<Record<SpendUnit, number>> & {
   agent_id?: string;
+  // A separate owner claim can reject settlement, never attribute a legacy sample.
+  writeback_agent_id?: string;
   owner_conflict?: boolean;
   windows?: RunWindowMembership;
 };
@@ -325,6 +327,7 @@ function visibleRunUsage(value: unknown): VisibleRunUsage {
     const amounts: VisibleRunUsageEntry = {};
     if (entry.owner_conflict != null) amounts.owner_conflict = requireBoolean(entry.owner_conflict, "owner_conflict");
     if (entry.agent_id != null) amounts.agent_id = text(entry.agent_id, "run agent_id");
+    if (entry.writeback_agent_id != null) amounts.writeback_agent_id = text(entry.writeback_agent_id, "run writeback agent_id");
     if (entry.tokens != null) {
       amounts.tokens = nonNegativeSpend(entry.tokens, "tokens", "run token usage");
     }
@@ -348,7 +351,8 @@ function visibleRunUsage(value: unknown): VisibleRunUsage {
 // Goal reservations cover the entire Goal. Older host rows carry only a run ID.
 function matchesRunOwner(r: Reservation, entry: VisibleRunUsageEntry | undefined): boolean {
   return !entry?.owner_conflict
-    && (r.agent_id === null || entry?.agent_id === undefined || entry.agent_id === r.agent_id);
+    && (r.agent_id === null || entry?.agent_id === undefined || entry.agent_id === r.agent_id)
+    && (r.agent_id === null || entry?.writeback_agent_id === undefined || entry.writeback_agent_id === r.agent_id);
 }
 
 function measuredAmount(usage: VisibleRunUsage, runId: string | null,
