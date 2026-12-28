@@ -3,7 +3,7 @@ import type { WebHostStorage } from '@calli/extension-api/web';
 import type { Thread } from '../api';
 import type { LoopxGoal } from './status';
 import { threadSummaries } from '../extensions/project';
-import { goalOf } from './launch';
+import { goalOf, isIsolatedGoalLink } from './launch';
 
 export const GOALS_BOARD_HASH = '#/board';
 
@@ -42,7 +42,7 @@ export function goalsBoardTarget(storage: WebHostStorage): string {
 export function goalConversations(goalId: string, threads: Thread[]): Thread[] {
   return threads.filter(thread => {
     const binding = goalOf(thread);
-    return !thread.archivedAt && !thread.loopxInfo?.missing && binding?.handoff?.phase !== 'completed'
+    return !thread.archivedAt && !isIsolatedGoalLink(thread) && binding?.handoff?.phase !== 'completed'
       && (binding?.goalId ?? thread.loopxInfo?.goalId) === goalId;
   }).sort((a, b) => {
     const left = a.updatedAt || a.createdAt || '';

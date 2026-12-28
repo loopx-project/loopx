@@ -3,7 +3,7 @@ import type { Attention } from '@calli/extension-api';
 import type { AgentInfo, ExternalSession, Section, Thread } from './api';
 import { folderName } from './paths';
 import { goalDisplayTitle } from './loopx/goal-summary';
-import { goalOf, hasLinkedReceiver } from './loopx/launch';
+import { goalOf, hasLinkedReceiver, isIsolatedGoalLink } from './loopx/launch';
 import type { AgentMarkInfo } from './thread-cache';
 import { t } from './i18n';
 
@@ -237,7 +237,7 @@ export function sidebarGoalLink(thread: Thread) {
   const goalMissing = Boolean(binding?.goalMissing || info?.missing);
   // A live summary can describe a replacement with the same id as a missing binding.
   const goalTitle = binding?.goalTitle?.trim() || (!goalMissing || info?.missing ? info?.goalTitle?.trim() : undefined);
-  const isolated = goalMissing || Boolean(info?.instanceUnverified);
+  const isolated = isIsolatedGoalLink({ loopx: binding, loopxInfo: info });
   return { binding, info, goalMissing, isolated, goalTitle, goalId: binding?.goalId || info?.goalId };
 }
 

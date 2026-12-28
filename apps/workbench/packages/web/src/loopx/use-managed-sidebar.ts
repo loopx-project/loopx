@@ -1,5 +1,5 @@
 import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { hasLinkedReceiver } from './launch';
+import { hasLinkedReceiver, isIsolatedGoalLink } from './launch';
 import type { Thread } from '../api';
 import { managedSidebarGoals, managedSidebarSessions, originalConversations, type OriginalConversation } from './original-conversations';
 import type { LoopxGoal } from './status';
@@ -12,7 +12,7 @@ export const ObserveManagedActivity = createContext<((activity: Activity) => voi
 /** A local link is a lookup hint. Only the member directory can verify its activity. */
 export function sidebarReceiver(thread: Thread) {
   const binding = thread.loopx;
-  if (!binding || binding.goalMissing || thread.loopxInfo?.missing || thread.loopxInfo?.instanceUnverified || !hasLinkedReceiver(binding)) return;
+  if (!binding || isIsolatedGoalLink(thread) || !hasLinkedReceiver(binding)) return;
   const { handoff, managedLaunch } = binding;
   if (!handoff && !managedLaunch?.confirmed) return;
   const sessionId = handoff ? handoff.sessionId : managedLaunch?.sessionId;

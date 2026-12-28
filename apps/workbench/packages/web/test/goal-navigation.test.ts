@@ -149,3 +149,34 @@ test('resolveGoalDetailsSection scopes focused section strictly to matching host
   assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gB', focus }), null);
   assert.equal(resolveGoalDetailsSection({ threadId: 'tA', goalId: 'gA', focus, focusMatchesHost: false }), null);
 });
+
+test('a waiting historical thread cannot act for a replacement Goal while its link is missing or unverified', async () => {
+  const { directoryNeedsYouIds } = await import('../src/loopx/goals-page');
+  const { isWritableCadenceThread } = await import('../src/loopx/automation-cadence');
+  const { extractHostSubagentsFromEvents } = await import('../src/loopx/goal-dispatch-activity');
+  const { threadSummary } = await import('../src/extensions/project');
+  const { parseLoopxStatus } = await import('../src/loopx/status');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [{ id: 'river', display_name: 'New river', status: 'active' }] } });
+  const saved = {
+    id: 'history', waiting: true, title: 'Saved conversation', cwd: 'example', agent: 'codex',
+    loopx: { goalId: 'river', goalTitle: 'Old river', goalInstanceId: 'first', permission: 'workspace_auto' },
+    loopxInfo: { goalId: 'river', goalTitle: 'Old river', basis: 'workbench', source: 'binding' },
+  } as Thread;
+  const live = { ...saved, id: 'live', waiting: false, loopx: { ...saved.loopx!, goalInstanceId: 'second' } };
+  const observed = { byThread: { history: [{ callId: 'worker', status: 'running' as const }] }, observedThreadIds: ['history'] };
+  const project = (thread: Thread, threads = [thread, live]) => [
+    goalConversation('river', threads)?.id,
+    directoryNeedsYouIds(goals, [], threads).has('river'),
+    isWritableCadenceThread(thread, 'river'),
+    threadSummary(thread, null, goals).goal?.title,
+    extractHostSubagentsFromEvents([], 'river', threads, observed).length,
+  ];
+  const isolated = [
+    { ...saved, loopxInfo: { ...saved.loopxInfo!, missing: true } },
+    { ...saved, loopx: { ...saved.loopx!, goalMissing: true } },
+    { ...saved, loopxInfo: { ...saved.loopxInfo!, instanceUnverified: true } },
+  ];
+  assert.deepEqual(isolated.map(row => project(row)), isolated.map(() => ['live', false, false, undefined, 0]));
+  // The original instance can return with a new display name. Its own waiting and running signals must recover.
+  assert.deepEqual(project(saved, [saved]), ['history', true, true, 'New river', 1]);
+});

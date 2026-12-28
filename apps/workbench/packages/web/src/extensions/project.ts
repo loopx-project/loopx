@@ -1,6 +1,7 @@
 /** What extensions see of a thread. Pure, so it can be tested directly. */
 import type { ThreadSummary } from '@calli/extension-api';
 import type { Thread } from '../api';
+import { isIsolatedGoalLink } from '../loopx/launch';
 import type { LoopxGoal } from '../loopx/status';
 import { projectDir, threadAttention } from '../sidebar';
 
@@ -10,13 +11,13 @@ import { projectDir, threadAttention } from '../sidebar';
  * may hold conversation content is copied: no `preview`, no queued messages.
  */
 export function threadSummary(t: Thread, selectedId: string | null, goals: LoopxGoal[] = []): ThreadSummary {
-  const info = t.loopxInfo;
-  const goal = info && !info.missing ? goals.find(goal => goal.goalId === info.goalId) : undefined;
+  const info = isIsolatedGoalLink(t) ? null : t.loopxInfo;
+  const goal = info ? goals.find(goal => goal.goalId === info.goalId) : undefined;
   return {
     id: t.id,
     title: t.title,
     agent: t.agent,
-    ...(info?.goalId && !info.missing ? { goal: { goalId: info.goalId, title: goal?.title ?? info.goalTitle, status: goal?.activationState === 'stopped' ? 'stopped' : goal?.status ?? null } } : {}),
+    ...(info?.goalId ? { goal: { goalId: info.goalId, title: goal?.title ?? info.goalTitle, status: goal?.activationState === 'stopped' ? 'stopped' : goal?.status ?? null } } : {}),
     project: t.scratch ? '' : projectDir(t).real,
     projectGone: Boolean(t.projectGone),
     status: t.status,

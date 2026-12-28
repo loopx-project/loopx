@@ -1,5 +1,6 @@
 import { knownPermission, type HandoffDestination, type TransferSelection } from '../../../daemon/src/adapters/loopx/handoff-destination';
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
+import type { Thread } from '../api';
 import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
 import { randomUuid } from '../random-id';
@@ -54,6 +55,11 @@ export function hasLinkedReceiver(binding?: GoalBinding | null): boolean {
     && handoff.source.agentId && handoff.source.goalId === binding.goalId
     && handoff.source.goalInstanceId === binding.goalInstanceId);
   return Boolean(binding.managedAgentId && managedLaunch?.sessionId?.trim());
+}
+
+/** A historical conversation can keep its local state, but cannot represent a live Goal by ID alone. */
+export function isIsolatedGoalLink(thread: Pick<Thread, 'loopx' | 'loopxInfo'>): boolean {
+  return Boolean(thread.loopx?.goalMissing || thread.loopxInfo?.missing || thread.loopxInfo?.instanceUnverified);
 }
 
 /** The binding a thread carries when it is a Goal conversation; absent on an ordinary thread. */
