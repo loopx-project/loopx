@@ -773,7 +773,7 @@ def quota_recovery_probe(
             return None
         source = None
         if (pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
-                and prior.get("error_code") == "resume_failed"):
+                and prior.get("error_code") in ("resume_failed", "model_auth_unavailable")):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
             tail = service.store.previous_reply_turns(sid, errors_only=True, limit=2)
