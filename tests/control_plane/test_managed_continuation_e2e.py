@@ -429,17 +429,14 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
     if mode == "selection-race":
-        from loopx.capabilities.native_chat import steward_monitor_turns
-
         failed = first_done["response"]["native_loopx"]
         assert failed["error_code"] == "quota_canonical_source_changed"
+        assert "重选" in first_done["response"]["message"]
         assert failed["agent_selection"]["todo_id"] == choices[0]
         assert failed["effects"] == dict(host_invoked=True, state_written=False,
                                          quota_spent=False, scheduler_acknowledged=False)
         assert not list((runtime / "goals/cart-repair/turns").glob("*.json"))
         monkeypatch.setattr(turn_action_selection, "resolve_turn_read", original_read)
-        monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
-        controller._steward_monitor_next_check.clear()
         retry, = pump_managed_session_monitors(controller)
         assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
         assert retry["loopx_request"]["advancement_choices"] == first["loopx_request"]["advancement_choices"]

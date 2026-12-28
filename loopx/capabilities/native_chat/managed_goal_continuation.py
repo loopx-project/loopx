@@ -40,7 +40,7 @@ from .managed_material_review_recovery import (
 )
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
-    completed_native_execution as _completed_native_execution,
+    completed_native_execution as _completed_native_execution, stale_selection,
     _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, reviewed_worker,
     owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
@@ -250,6 +250,9 @@ def should_wake_managed_continuation(
         if kind != "native_turn":
             return False
     result = recovered if recovered is not None else _completed_native_execution(turn)
+    if (result and recovered is None and turn.get("_automatic_continuation") is True
+            and stale_selection(result)):
+        return True
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
         return steered_wait(store, turn)
