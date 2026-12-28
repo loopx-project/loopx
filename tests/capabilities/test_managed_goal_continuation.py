@@ -1046,13 +1046,17 @@ def test_adopt_claim_lease_transfer_blocks_second_live_turn_and_preserves_first_
 
         with monkeypatch.context() as patch:
             patch.setattr(steward_commands, "native_command", stale_inspect)
-            with pytest.raises(steward_commands.NativeStewardCommandError) as rejected:
+            from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+            with pytest.raises(StaleCanonicalQuotaSourceError) as rejected:
                 steward_commands.acquire_steward_task_lease(
                     ctrl, req2, "t2-auto", recovery=False, admission_retry=False,
                     claim_args=["todo", "claim", "--goal-id", "g1", "--todo-id", todo_id,
                                 "--agent-id", "worker", "--claimed-by", "worker"],
                 )
-        assert rejected.value.payload["error_code"] == "provider_revision_mismatch"
+        cause = rejected.value.__cause__
+        assert isinstance(cause, steward_commands.NativeStewardCommandError)
+        assert cause.payload["error_code"] == "provider_revision_mismatch"
         rc, current = run_cli("task-lease", "inspect", "--goal-id", "g1", "--todo-id", todo_id)
         assert rc == 0 and current["lease"] == lease1
 

@@ -1134,3 +1134,48 @@ def test_choice_reuses_only_unchanged_history_until_work_launch(steward, tmp_pat
     # Independent preview, then one strict Turn decode across choice, lease and launch.
     assert reads == [(), ()] + ([tuple(calls)] if changed else [])
     assert len(launches) == 1 and launches[0].entry is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("failure", ["conflict", "untyped", "lost_reply"])
+def test_choice_rechecks_a_raced_claim(steward, tmp_path, monkeypatch, provider, failure):
+    from loopx.capabilities.native_chat import managed_retry, steward_commands
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, actor, task, _ = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    runtime = steward[1]
+    actor = service._request(sid, actor["agent_id"], "preview")["actor"]
+    _add_sibling(runtime, actor, priority="P0")
+    calls = _select_task(monkeypatch, task)
+    command = steward_commands.native_command
+    attempts = []
+
+    def race(controller, argv, **kwargs):
+        if kwargs.get("claim_expected_provider_revision") and not attempts:
+            attempts.append(argv[-1])
+            if failure == "lost_reply":
+                command(controller, argv, **kwargs)
+                raise ValueError("claim result unavailable")
+            cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+                "--text", "Check an unrelated signal.", "--execute")
+            if failure == "untyped":
+                raise ValueError("claim result unavailable")
+        return command(controller, argv, **kwargs)
+
+    monkeypatch.setattr(steward_commands, "native_command", race)
+    original = finish(runtime, continuation.advance_idle_session(service, actor))
+    first = original["response"]["native_loopx"]
+    assert attempts == ["todo-claim:native-turn:" + original["turn_id"]] and calls == ["readOnly"]
+    assert first.get("error_code") == ("quota_canonical_source_changed" if failure == "conflict" else None)
+    assert first["effects"] == dict(host_invoked=True, quota_spent=False, scheduler_acknowledged=False, state_written=False)
+    monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+    retry = continuation.advance_idle_session(service, actor)
+    if failure == "lost_reply":
+        assert retry is None and calls == ["readOnly"]
+        return
+    assert retry and retry["loopx_request"]["turn_instance_id"].endswith(".precommit-retry")
+    result = finish(runtime, retry)["response"]["native_loopx"]
+    assert calls == ["readOnly", "readOnly", "workspaceWrite"]
+    assert result["ok"] and result["quota_slot_spend_count"] == 1
+    assert result["receipt"]["lineage"]["todo_id"] == task
