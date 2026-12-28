@@ -1135,20 +1135,25 @@ def advance_idle_session(
             record_check(service.controller, session, "waiting", **drift_facts)
             return None
     def idle_delegation_replan(*, require_pending: bool = False) -> dict[str, Any] | None:
+        from ...control_plane.goals.goal_frontier.projection import held_review_alternative
         from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
 
         revision = pending_delegation_revision(guard, agent) if has_wait else None
-        if require_pending and not revision:
-            return None
-        if not revision:
-            review = material_review(guard)
-            if review is not None:
-                return review
         held = (not _after_reopen and has_frontier_hold and had_open_rows
                 and getattr(service.controller, "registry_path", None) is not None
                 and guard.get("should_run") is True
                 and guard.get("effective_action") == EffectiveAction.NORMAL_RUN.value)
-        digest = advancement_snapshot_digest(all_todos, agent) if held or revision else None
+        if not revision:
+            if require_pending:
+                return None
+            review = material_review(guard)
+            if review is not None or not held:
+                return review
+            if held_review_alternative(
+                guard.get("user_todo_summary"), guard.get("agent_todo_summary"), agent_id=agent,
+            ) is False:
+                return None
+        digest = advancement_snapshot_digest(all_todos, agent)
         if not digest:
             return None
         intake = latest_intake(history, digest, revision) if held else None
