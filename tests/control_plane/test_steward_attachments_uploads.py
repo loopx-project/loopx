@@ -533,6 +533,7 @@ def test_prepared_and_replayed_turns_bind_the_same_uploads(tmp_path, monkeypatch
     try:
         with pytest.raises(OSError):
             submit([upload])
+        assert messages_path.read_bytes() == b""
     finally:
         if hardlink.exists():
             hardlink.unlink()
