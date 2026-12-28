@@ -889,13 +889,28 @@ test("native replay ignores malformed metadata unrelated to its effect", async (
 // parent must reclaim a dead writer's lock and read actual partial artifacts.
 async function killSpend(
   params: Record<string, unknown>,
-  boundary: "prepared" | "artifacts" | "indexed",
+  boundary: "prepared" | "artifacts" | "indexed" | "opened" | "partial",
 ) {
   const worker = `
     import fs from "node:fs/promises";
     import { readFileSync } from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
     const { params, boundary } = JSON.parse(readFileSync(0, "utf8"));
+    const open = fs.open;
+    fs.open = async (path, ...args) => {
+      const file = await open(path, ...args);
+      if (String(path).endsWith("index.jsonl")) {
+        const write = file.writeFile.bind(file);
+        file.writeFile = async (data, ...options) => {
+          if (String(data).startsWith("{")) {
+            if (boundary === "partial") await write(data.slice(0, 10));
+            if (boundary === "partial" || boundary === "opened") process.kill(process.pid, "SIGKILL");
+          }
+          return write(data, ...options);
+        };
+      }
+      return file;
+    };
     const rename = fs.rename;
     fs.rename = async (from, to) => {
       const receipt = to.includes(".transactions") && to.endsWith(".json");
@@ -953,6 +968,27 @@ for (const boundary of ["prepared", "artifacts", "indexed"] as const) {
         boundary === "indexed" ? "committed" : "prepared");
     }
   });
+}
+
+for (const prefix of ["", "{}"]) {
+  for (const boundary of ["opened", "partial"] as const) {
+    test(`native spend crash at ${boundary} preserves ${prefix ? "unterminated" : "absent"} prefix`, async (t) => {
+      const root = await tempRuntime(t);
+      const runs = join(root, "goals", goalId, "runs");
+      const index = join(runs, "index.jsonl");
+      await mkdir(runs, { recursive: true });
+      if (prefix) await writeFile(index, prefix);
+      const params = request(root, { expected_index_digest: await quotaSpendIndexDigest(index) });
+      await killSpend(params, boundary);
+      const initial = prefix ? prefix + "\n" : "";
+      assert.equal((await readFile(index)).length, initial.length + (boundary === "partial" ? 10 : 0));
+      assert.equal((await evaluateQuotaSpendCommit(params)).status, "repaired");
+      assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+      const rows = (await readFile(index, "utf8")).trim().split("\n");
+      assert.equal(rows.length, prefix ? 2 : 1);
+      if (prefix) assert.equal(rows[0], prefix);
+    });
+  }
 }
 
 test("native spend crash before append can still repair an unchanged index", async (t) => {

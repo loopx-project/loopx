@@ -344,6 +344,7 @@ interface QuotaIndexScanResult {
   endsWithNewline: boolean;
   indexDigest: string | null;
   prefixDigestAtCheckBytes: string | null;
+  prefixEndsWithNewline: boolean;
   hasher: Hash | null;
   records: JsonObject[];
   resolveEffect(): QuotaAccountingEffectResolution;
@@ -365,6 +366,7 @@ async function scanQuotaAccountingIndex(
         endsWithNewline: false,
         indexDigest: null,
         prefixDigestAtCheckBytes: null,
+        prefixEndsWithNewline: false,
         hasher: null,
         records: [],
         resolveEffect: () => ({ kind: "absent" }),
@@ -382,6 +384,7 @@ async function scanQuotaAccountingIndex(
   let byteLength = 0;
   let lastByte = -1;
   let lineNumber = 0;
+  let prefixEndsWithNewline = false;
   let prefixDigestAtCheckBytes: string | null =
     checkBytes === 0 ? `sha256:${hasher.copy().digest("hex")}` : null;
   let pending: Buffer[] = [];
@@ -448,6 +451,7 @@ async function scanQuotaAccountingIndex(
       ) {
         const split = checkBytes - chunkStart;
         hasher.update(slice.subarray(0, split));
+        prefixEndsWithNewline = slice[split - 1] === 0x0a;
         prefixDigestAtCheckBytes = `sha256:${hasher.copy().digest("hex")}`;
         if (split < bytesRead) hasher.update(slice.subarray(split));
       } else {
@@ -492,6 +496,7 @@ async function scanQuotaAccountingIndex(
     endsWithNewline: lastByte === 0x0a,
     indexDigest: `sha256:${hasher.copy().digest("hex")}`,
     prefixDigestAtCheckBytes,
+    prefixEndsWithNewline,
     hasher,
     records,
     // Scanning is forward-only. Match the last reference, then validate
@@ -607,7 +612,8 @@ function repairedTruncatedTail(
   if (content.length <= expectedIndexBytes) return null;
   const validPrefix = content.subarray(0, expectedIndexBytes);
   const truncatedTail = content.subarray(expectedIndexBytes);
-  const expectedLine = Buffer.from(`${JSON.stringify(expectedRecord)}\n`, "utf8");
+  const separator = validPrefix.length && validPrefix.at(-1) !== 0x0a ? "\n" : "";
+  const expectedLine = Buffer.from(`${separator}${JSON.stringify(expectedRecord)}\n`, "utf8");
   if (
     truncatedTail.length >= expectedLine.length ||
     !expectedLine.subarray(0, truncatedTail.length).equals(truncatedTail)
@@ -1373,7 +1379,15 @@ async function recoverReceiptArtifacts(
     // row needs the retry's current basis. An indexed effect only replays.
     if (receipt.status === "prepared") {
       const conflict = indexConflict(request, scan.indexDigest);
-      if (conflict) return conflict;
+      // appendJsonLine may create an empty file or supply a missing LF
+      // before writing the row. Only the original observation can use this
+      // exception, after validating every byte of the retained prefix.
+      const expected = receipt.expected_index_bytes;
+      const createdEmpty = receipt.expected_index_digest === null && scan.byteLength === 0;
+      const separatorOnly = expected > 0 && !scan.prefixEndsWithNewline &&
+        scan.byteLength === expected + 1 && scan.endsWithNewline;
+      if (conflict && (request.expectedIndexDigest !== receipt.expected_index_digest ||
+          !(createdEmpty || separatorOnly))) return conflict;
     }
   }
   repaired = await ensureJsonArtifact(contract, receipt.json_path, receipt.record) ||
