@@ -649,3 +649,201 @@ test('switching sessions before image hashing retains the text and never retries
   assert.equal(row.failure, t('loopx.original.reselectImages'));
   act(() => ui.unmount());
 });
+
+test('useOriginalOutbox bounds hung active queue and steer receipts, unlocks sending, and retries idempotently', async ctx => {
+  const { React, act, create } = await renderComposer(ctx);
+  const { useOriginalOutbox } = await import('../src/components/original-outbox');
+  let queueAttempts = 0;
+  let steerAttempts = 0;
+  let hungQueueSignal: AbortSignal | undefined;
+  let hungSteerSignal: AbortSignal | undefined;
+  const seenOperationIds: string[] = [];
+  const acceptedRows: Array<{ id: string; text: string; turnId: string }> = [];
+
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith('/native-turn')) {
+      queueAttempts += 1;
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      seenOperationIds.push(String(body.operation_id));
+      if (queueAttempts === 1) {
+        hungQueueSignal = init?.signal ?? undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      return Response.json({
+        ok: true,
+        session_id: 'outbox-timeout-s1',
+        created: true,
+        client_turn_id: 'managed.input.' + body.operation_id,
+        turn_id: 'queued-outbox-turn-1',
+        status: 'queued',
+      }, { status: 202 });
+    }
+    if (path.endsWith('/steer')) {
+      steerAttempts += 1;
+      hungSteerSignal = init?.signal ?? undefined;
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    }
+    return Response.json({ ok: true, adapters: [] });
+  });
+
+  let box!: ReturnType<typeof useOriginalOutbox>;
+  let renderCount = 0;
+  function Surface() {
+    renderCount += 1;
+    box = useOriginalOutbox(
+      { ...retryTarget, sessionId: 'outbox-timeout-s1' },
+      'tab',
+      undefined,
+      [],
+      [],
+      () => {},
+      async (req, ack) => { acceptedRows.push({ id: req.id, text: req.message, turnId: ack.turnId }); },
+      25,
+    );
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(React.createElement(Surface)); });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // 1) Hung active queue (/native-turn) times out, aborts signal, unlocks sending, and retries with identical operation_id.
+  act(() => { assert.equal(box.submit({ message: 'Outbox queued message', images: [] }), true); });
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await flushTicks(4);
+  });
+  assert.equal(hungQueueSignal?.aborted, true);
+  const [failedQueueRow] = [...box.requests.values()];
+  assert.ok(failedQueueRow);
+  assert.equal(failedQueueRow.failure, t('loopx.original.receiptTimeout'));
+  const sendingWhileFailed = [...box.requests.values()].some(r => !r.copyOnly && !r.failure);
+  assert.equal(sendingWhileFailed, false, 'queue.sending unlocks immediately after receipt timeout');
+
+  await act(async () => {
+    box.retry(failedQueueRow);
+    await flushTicks(8);
+  });
+  assert.equal(seenOperationIds.length, 2);
+  assert.equal(seenOperationIds[0], seenOperationIds[1], 'retry preserves identical operation_id');
+  assert.equal(acceptedRows.length, 1);
+  assert.equal(acceptedRows[0]!.turnId, 'queued-outbox-turn-1');
+  assert.equal(box.requests.size, 0);
+
+  // 2) Hung active steer (/steer) times out cleanly and never posts a fallback /native-turn.
+  const queueCallsBeforeSteer = queueAttempts;
+  act(() => { assert.equal(box.submit({ message: 'Outbox steer message', images: [], steerTarget: 'active-turn-9' }), true); });
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await flushTicks(4);
+  });
+  assert.equal(steerAttempts, 1);
+  assert.equal(hungSteerSignal?.aborted, true);
+  assert.equal(queueAttempts, queueCallsBeforeSteer, 'timed-out steer must never auto-enqueue onto /native-turn');
+  const [failedSteerRow] = [...box.requests.values()];
+  assert.equal(failedSteerRow?.failure, t('loopx.original.receiptTimeout'));
+  assert.equal(failedSteerRow?.steerTarget, 'active-turn-9');
+  assert.ok(renderCount >= 4);
+});
+
+test('useOriginalOutbox unstarted image-only steer fallback normalizes message, re-renders into queue immediately, and enforces negative gates', async ctx => {
+  const { React, act, create } = await renderComposer(ctx);
+  const { useOriginalOutbox } = await import('../src/components/original-outbox');
+  let resolveNativeTurn!: (res: Response) => void;
+  const nativeBodies: Array<Record<string, unknown>> = [];
+  let steerErrorCode: string | null = 'live_steering_turn_not_started';
+
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith('/steer')) {
+      return Response.json({
+        ok: false,
+        error: 'Turn not started yet',
+        ...(steerErrorCode ? { error_code: steerErrorCode } : {}),
+        delivery_state: 'not_delivered',
+      }, { status: 409 });
+    }
+    if (path.endsWith('/native-turn')) {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      nativeBodies.push(body);
+      return await new Promise<Response>(resolve => { resolveNativeTurn = resolve; });
+    }
+    return Response.json({ ok: true });
+  });
+
+  const acceptedInputs: Array<{ id: string; message: string; turnId: string }> = [];
+  let box!: ReturnType<typeof useOriginalOutbox>;
+  const snapshots: Array<{ liveSteered: number; awaitingId: boolean; messages: string[] }> = [];
+  function Surface({ target }: { target: typeof retryTarget }) {
+    box = useOriginalOutbox(
+      target,
+      'tab',
+      undefined,
+      [],
+      [],
+      () => {},
+      async (req, ack) => { acceptedInputs.push({ id: req.id, message: req.message, turnId: ack.turnId }); },
+      500,
+    );
+    const local = [...box.requests.values()].filter(r => !r.copyOnly);
+    snapshots.push({
+      liveSteered: local.filter(r => Boolean(r.steerTarget)).length,
+      awaitingId: local.some(r => !r.steerTarget && !r.admitted && !r.failure),
+      messages: local.map(r => r.message),
+    });
+    return null;
+  }
+
+  let ui!: ReturnType<typeof create>;
+  const activeTarget = { ...retryTarget, sessionId: 'outbox-img-fallback-s1' };
+  await act(async () => { ui = create(React.createElement(Surface, { target: activeTarget })); });
+  ctx.after(() => act(() => ui.unmount()));
+
+  // Image-only steer submits empty string message ('') from OriginalConversationComposer.
+  const img = { name: 'shot.png', data_url: 'data:image/png;base64,AA==' };
+  await act(async () => {
+    assert.equal(box.submit({ message: '', images: [img], steerTarget: 'starting-turn-2' }), true);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    await flushTicks(8);
+  });
+
+  // While /native-turn is still in flight, render() must already have flipped out of liveSteered into awaitingId!
+  assert.equal(nativeBodies.length, 1);
+  assert.equal(nativeBodies[0]!.message, t('images.image'));
+  const inflight = snapshots.at(-1)!;
+  assert.equal(inflight.liveSteered, 0, 'optimistic live-steered bubble cleared immediately upon fallback');
+  assert.equal(inflight.awaitingId, true, 'awaitingId activated while fallback /native-turn is in flight');
+  assert.deepEqual(inflight.messages, [t('images.image')]);
+  const [inflightRow] = [...box.requests.values()];
+  assert.equal(box.change(inflightRow!.id, 'steer', 'starting-turn-2'), false, 'blocks reusing burned steer ingress id before admission');
+
+  await act(async () => {
+    resolveNativeTurn(Response.json({
+      ok: true,
+      session_id: activeTarget.sessionId,
+      created: true,
+      client_turn_id: 'managed.input.' + String(nativeBodies[0]!.operation_id),
+      turn_id: 'queued-img-turn-2',
+      status: 'queued',
+    }, { status: 202 }));
+    await flushTicks(8);
+  });
+  assert.equal(acceptedInputs.length, 1);
+  assert.equal(acceptedInputs[0]!.message, t('images.image'), 'accepted queue row matches Core persisted message');
+  assert.equal(box.requests.size, 0);
+
+  // Negative gate: missing error_code on 409 /steer must NOT auto-enqueue onto /native-turn.
+  steerErrorCode = null;
+  await act(async () => {
+    assert.equal(box.submit({ message: 'Do not fallback without error_code', images: [], steerTarget: 'turn-3' }), true);
+    await flushTicks(8);
+  });
+  assert.equal(nativeBodies.length, 1, 'no extra /native-turn POST when error_code is absent');
+  const [refusedRow] = [...box.requests.values()];
+  assert.ok(refusedRow?.failure);
+  assert.equal(refusedRow?.steerTarget, 'turn-3');
+});

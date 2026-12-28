@@ -152,7 +152,7 @@ const MAX_ORIGINAL_IMAGES = MAX_STEWARD_IMAGES;
 const MAX_ORIGINAL_IMAGE_BYTES = MAX_STEWARD_IMAGE_TOTAL_BYTES;
 export const ORIGINAL_SEND_RECEIPT_TIMEOUT_MS = 15_000;
 
-async function withReceiptTimeout<T>(
+export async function withReceiptTimeout<T>(
   parentSignal: AbortSignal,
   timeoutMs: number,
   run: (signal: AbortSignal) => Promise<T>,
@@ -180,6 +180,18 @@ async function withReceiptTimeout<T>(
     clearTimeout(timer);
     parentSignal.removeEventListener('abort', onParentAbort);
   }
+}
+
+export function isUnstartedTurnSteerFallback(
+  cause: unknown,
+  target: OriginalConversation | null | undefined,
+): boolean {
+  return Boolean(
+    target
+    && cause instanceof OriginalSteerRefused
+    && cause.errorCode === 'live_steering_turn_not_started'
+    && canSendManagedInstruction(target),
+  );
 }
 
 function stripChatImageIds(entries: readonly DraftChatImage[]): ChatImage[] {
@@ -722,12 +734,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
             message: steerMessage, images: plainImages, turnId: steerTarget });
           return;
         } catch (steerCause) {
-          if (
-            steerCause instanceof OriginalSteerRefused
-            && steerCause.errorCode === 'live_steering_turn_not_started'
-            && canSendManagedInstruction(target)
-            && (plainImages.length === 0 || imagesEnabled)
-          ) {
+          if (isUnstartedTurnSteerFallback(steerCause, target) && (plainImages.length === 0 || imagesEnabled)) {
             // Core confirmed zero bytes were delivered because the active turn is still preparing.
             // Store the message durably in Core's FIFO queue so background execution picks it up.
             fallbackQueuedAttempt = {
