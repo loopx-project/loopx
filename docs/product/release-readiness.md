@@ -1465,6 +1465,31 @@ path, and canary route rather than as a user-facing release baseline.
   See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)
   and [handoff and recovery guide](releases/v2.4.4.md#agent-handoff).
 
+- `v2.4.5` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.5)
+  published on 2026-12-23 UTC at `d5e3479fa6d6c68a538ff6b02253d6659c5184d7`.
+  Managed Loop members can change models and reasoning effort in place.
+  [Release notes](releases/v2.4.5.md)
+
+- `v2.4.6` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.6)
+  published on 2026-12-26 UTC at `008824497ddee7049b9101564910309f6afaa63d`.
+  Managed turns recover after scheduler contention and restarts.
+  [Release notes](releases/v2.4.6.md)
+
+- `v2.4.7` · [GitHub held preview](https://github.com/loopx-project/loopx/releases/tag/v2.4.7)
+  published on 2026-12-26 UTC at `b53a587c1c82f052b954696144945870478e2e09`.
+  The wheel omitted TypeScript files needed by Chat. Use v2.4.8 or later.
+  [Release notes](releases/v2.4.7.md)
+
+- `v2.4.8` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.8)
+  published on 2026-12-26 UTC at `a6019cebb09f26f6e8179b41c762009e7eaa6332`.
+  This release restored the missing Chat files and superseded the v2.4.7 preview.
+  [Release notes](releases/v2.4.8.md)
+
+- `v2.4.9` · [GitHub release](https://github.com/loopx-project/loopx/releases/tag/v2.4.9)
+  published on 2026-12-26 UTC at `995b8a90f4f01b1dbce4241ba3f9c8eaef102d82`.
+  Workbench separates Steward sessions from regular conversations.
+  [Release notes](releases/v2.4.9.md)
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
