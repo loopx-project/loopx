@@ -21,6 +21,7 @@ from ..control_plane.quota.codex_session_usage import read_captured_codex_sessio
 from ..control_plane.turn_driver.codex_sessions import load_codex_cli_session
 from ..control_plane.turn_driver.decision_capture import open_regular_capture
 from ..control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+from ..control_plane.turn_driver.strict_json import strict_decoder
 
 _LIMIT = 12
 _UNAVAILABLE = (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, RecursionError)
@@ -104,6 +105,7 @@ def _usage(home, thread, start, end, *, expected_turn=None):
 def _evaluations(artifacts):
     """Optional, domain-neutral checklist from one hash-bound accepted report."""
     reports = []
+    decoder = strict_decoder()
     for item in artifacts:
         text = item.get("text")
         if not isinstance(text, str) or not item["ref"].endswith(".json"):
@@ -111,9 +113,13 @@ def _evaluations(artifacts):
         if hashlib.sha256(text.encode()).hexdigest() != item["sha256"]:
             return None
         try:
-            report = json.loads(text)
-        except ValueError:
+            report = decoder.decode(text)
+        except json.JSONDecodeError:
             continue
+        except (ValueError, RecursionError):
+            # Never let a duplicate key pick a winner or make a sibling
+            # report look like the only evaluation for this delivery.
+            return None
         if isinstance(report, dict) and "evaluation" in report:
             reports.append(report["evaluation"])
     return reports

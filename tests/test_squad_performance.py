@@ -11,7 +11,10 @@ from loopx.chat.loopx_mode import ChatLoopXMode
 
 
 def artifact(report):
-    raw = json.dumps({"evaluation": report, "unrelated": "not part of the projection"})
+    return raw_artifact(json.dumps({"evaluation": report, "unrelated": "not part of the projection"}))
+
+
+def raw_artifact(raw):
     return {"ref": "report.json", "text": raw, "sha256": hashlib.sha256(raw.encode()).hexdigest()}
 
 
@@ -226,3 +229,32 @@ def test_report_compares_only_matching_tasks_and_never_exposes_raw_evidence(cont
         lesson, = analysis[metric]["lessons"]
         assert lesson["advice"] == "keep" and lesson["distinct"] == 3 and lesson["delta"] is None
     assert all(private not in json.dumps(data) for private in ("private task", "Run check QA-12", "checks"))
+
+
+@pytest.mark.parametrize(("checks", "advice"), [
+    ('"a":false,"a":true', None),
+    ('"a":true,"a":false', None),
+    (r'"a":true,"\u0061":true', None),
+    ('"a":true', "keep"),
+    ('"a":false', "watch"),
+])
+def test_duplicate_checks_preserve_delivery_without_contributing_pairs(checks, advice):
+    learned = raw_artifact('{"evaluation":{"suite":"checks","checks":{' + checks + '}}}')
+    baseline = artifact({"suite": "checks", "checks": {"a": False}})
+    runs = []
+    for i in range(3):
+        for lesson, item in (("method", learned), ("", baseline)):
+            member = {"agent_id": "reviewer", "role": "QA", "lesson": lesson}
+            run = observed_run([item], turn_id=f"{i}-{lesson}", members=[member],
+                               objective=f"task {i}", message=f"start task {i}")
+            assert run["members"][0]["accepted"] is True
+            runs.append(run)
+    analysis = panel.core("squad.report", ok=True, name="QA", session_id="sid", runs=runs,
+                          skipped=0, truncated=False)["analysis"]
+    if advice is None:
+        assert analysis["pairs"] == 0
+        assert not analysis["total"]["lessons"]
+        assert coverage([learned, baseline]) is None
+    else:
+        assert analysis["pairs"] == 3
+        assert analysis["total"]["lessons"][0]["advice"] == advice
