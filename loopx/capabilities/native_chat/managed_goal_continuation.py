@@ -499,7 +499,7 @@ def _next_advancement(
             break
         # Include the same bounded retries on later steps as on the first.
         primary = cache.get(operation)
-        precommit_checked = not recorded and precommit in cache
+        occupied = not recorded and cache.get(precommit) is not None
         if (index is not None and index.unretried_progress(operation)
                 and (_completed_native_execution(primary) or {}).get("result_kind") == "validated_progress"):
             latest_op, latest = operation, primary
@@ -511,7 +511,10 @@ def _next_advancement(
         if recorded:
             if latest is None or progress_identity(_completed_native_execution(latest) or {}) != recorded:
                 return None  # Discovery changed. Recheck on a fresh wake.
-            # Check every occupied request, including the contiguous quota retries.
+            probe = None
+        if recorded or (occupied and index is not None):
+            # Occupancy avoids reissuing a retry. It never proves ownership.
+            bound = None if choices else (recorded[2] if recorded else next(iter(todo_ids)))
             # A failure before dispatch may have no native result of its own.
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
@@ -519,11 +522,10 @@ def _next_advancement(
                 if turn is None:  # First unoccupied quota slot.
                     continue
                 owner = retained_choice_owner(store, session, actor, turn)
-                if not owns_attempt(owner, turn, token, choices, todo_id=None if choices else recorded[2]):
+                if not owns_attempt(owner, turn, token, choices, todo_id=bound):
                     return None
-            probe = None
         if (latest is not None and primary is not None
-                and (latest is primary or (latest_op == precommit and not precommit_checked))):
+                and (latest is primary or (latest_op == precommit and not occupied))):
             # Read persisted retries even when binding a choice. Only the idle
             # pump can offer a missing attempt, never a read-only recheck.
             retry, resolved = retry_candidate(store, actor, operation, primary, probe)

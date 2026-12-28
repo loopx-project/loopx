@@ -276,6 +276,39 @@ def test_reopened_quota_retry_does_not_reissue_a_missing_precommit_attempt(tmp_p
     parents = [primary, retry]
     if nested:
         parents.append(save(2, ".precommit-retry.admission-retry", failed))
+    # Occupied attempts still belong to this slot even when none succeeded.
+    # The next (numbered) retry needs its own fresh recovery decision.
+    with monkeypatch.context() as patch:
+        patch.setattr(steward_monitor_turns, "terminal_followup_outcome",
+                      lambda *a, **kw: pytest.fail("reopened an occupied precommit retry"))
+        assert reopen() is None
+        assert not decisions and probes == [base + (".precommit-retry.admission-retry" if nested else ".precommit-retry")]
+        probes.clear()
+        original = retry.read_bytes()
+        wrong = json.loads(original)
+        wrong["loopx_request"]["todo_id"] = "todo_2"
+        retry.write_text(json.dumps(wrong))
+        assert reopen() is None and not decisions and not probes
+        retry.write_bytes(original)
+    if nested:
+        # A vacant admission requires both proofs. A rejected parent
+        # suppresses the selector check even though its retry exists.
+        parents[-1].unlink()
+        checked = []
+
+        def offer(verdict):
+            with monkeypatch.context() as patch:
+                patch.setattr(steward_monitor_turns, "terminal_followup_outcome",
+                              lambda *a, **kw: checked.append(a[2]) or verdict)
+                return steward_monitor_turns.resolve_advancement_attempt_id(
+                    store, actor, base, cache={}, recheck=lambda op, _: checked.append(op) or True,
+                )
+
+        assert offer("unknown") is None and checked == [base]
+        checked.clear()
+        assert offer("zero_write") == base + ".precommit-retry.admission-retry"
+        assert checked == [base, base + ".precommit-retry"]
+        save(2, ".precommit-retry.admission-retry", failed)
     first_wave = save(3, ".quota-retry.1", failed)
     final = save(4, ".quota-retry.2", _qualified_progress_execution())
     snapshot = managed_history(store, sid, {task: base})
