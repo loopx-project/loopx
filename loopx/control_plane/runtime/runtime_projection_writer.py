@@ -3,7 +3,8 @@ from __future__ import annotations
 import importlib
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "exclusive_run_index_lock": ("...file_lock", "exclusive_run_index_lock"),

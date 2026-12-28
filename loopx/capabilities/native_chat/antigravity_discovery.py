@@ -14,7 +14,8 @@ import re
 import shutil
 import subprocess
 import time
-from typing import Callable, IO, Mapping, Protocol, Sequence, TypeAlias, TypeGuard
+from typing import IO, Protocol, TypeAlias, TypeGuard
+from collections.abc import Callable, Mapping, Sequence
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit

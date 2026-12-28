@@ -13,7 +13,8 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any
+from collections.abc import Callable, Iterable, Iterator
 
 from loopx.file_lock import exclusive_file_lock
 from loopx.capabilities.repository_change_window.repository import (

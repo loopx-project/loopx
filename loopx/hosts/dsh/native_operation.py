@@ -16,7 +16,8 @@ import json
 import threading
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
 
 if TYPE_CHECKING:
     from ...control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission

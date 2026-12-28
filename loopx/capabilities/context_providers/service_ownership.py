@@ -4,7 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from collections.abc import Mapping
 
 from ...file_lock import process_is_alive
 from ...public_safe_text import COMPACT_LABEL_PATTERN as _LABEL

@@ -10,7 +10,8 @@ import threading
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 
 from loopx.control_plane.runtime.node_probe import node_typescript_flags
 

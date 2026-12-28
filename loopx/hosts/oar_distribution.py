@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Iterator
+from collections.abc import Iterator
 
 OAR_DIRECTORY = Path("loopx/control_plane/oar")
 BUNDLE_MANIFEST = "npm-runtime-manifest.json"

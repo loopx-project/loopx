@@ -35,7 +35,8 @@ import subprocess
 import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Appointed reviewers from the "Maintainer And Review Roster" table in

@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import queue
 import threading
-from typing import Any, Callable, Iterable
+from typing import Any
+from collections.abc import Callable, Iterable
 
 from .run_index_source import RunIndexSourceRevision, matches_run_index_source, read_run_index_snapshot
 from ..goals.activation import (

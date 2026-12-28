@@ -18,7 +18,8 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypedDict
+from typing import TypedDict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 from .recent_findings import read_recent_explore_findings as read_recent_explore_findings
 from ...file_lock import exclusive_file_lock

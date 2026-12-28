@@ -71,7 +71,8 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
-from typing import Any, Iterable, Mapping
+from typing import Any
+from collections.abc import Iterable, Mapping
 
 from .field_use import MAPPING_READ_CALLS as _MAPPING_READS
 from .inventory import SourceFile

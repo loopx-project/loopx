@@ -5,7 +5,8 @@ import json
 import re
 import tomllib
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 
 CHANGE_QUALITY_VALIDATION_PLAN_SCHEMA_VERSION = "change_quality_validation_plan_v0"

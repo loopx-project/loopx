@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
-from typing import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import uuid
 
 from ...chat import (

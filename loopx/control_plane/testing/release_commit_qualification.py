@@ -4,7 +4,8 @@ import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
+from collections.abc import Callable, Mapping
 
 from .release_evaluation_gate import (
     RELEASE_EVALUATION_GATE_RECEIPT_SCHEMA_VERSION,

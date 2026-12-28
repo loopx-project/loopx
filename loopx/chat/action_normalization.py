@@ -14,7 +14,8 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ..agent_registry import registered_agent_ids_for_goal
 from ..control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result

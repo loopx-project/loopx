@@ -180,6 +180,7 @@ def test_pyproject_static_gate_defaults_match_ci() -> None:
         f"{missing_rules}; configured={ruff_extend_select}"
     )
     assert "W191" in ruff_extend_select
+    assert "UP035" in ruff_extend_select
 
 
 def test_static_verification_commands_match_ci_in_contributing_and_quality_docs() -> None:

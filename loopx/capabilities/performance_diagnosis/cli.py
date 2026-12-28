@@ -5,7 +5,8 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 AddFormat = Callable[[argparse.ArgumentParser], None]

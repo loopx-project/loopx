@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from enum import Enum
 from collections.abc import Sequence
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 SCHEDULING_POLICY_SCHEMA_VERSION = "pull_request_review_scheduling_policy_v1"
 COMMUNITY_BACKLOG_AGE_HOURS = 24.0

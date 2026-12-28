@@ -9,7 +9,8 @@ usage so the hold releases only once that spend is visible in the run index.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ..control_plane.effect_runtime import effect_runtime_result
 from .host_bound_capability import (

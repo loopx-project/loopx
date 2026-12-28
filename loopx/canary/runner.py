@@ -16,7 +16,8 @@ from contextvars import ContextVar, copy_context
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..extensions.process_runtime import (
     _is_link_or_junction,

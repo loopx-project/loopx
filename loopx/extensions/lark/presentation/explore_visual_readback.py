@@ -6,7 +6,8 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 from ..cli_transport import (
     CommandRunner,

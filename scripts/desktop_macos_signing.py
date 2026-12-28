@@ -15,7 +15,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Literal, Mapping, Sequence
+from typing import Literal
+from collections.abc import Mapping, Sequence
 
 
 SigningMode = Literal["developer_id", "adhoc"]

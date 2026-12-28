@@ -12,7 +12,8 @@ import os
 from pathlib import Path
 import stat
 import sys
-from typing import Any, Callable, TYPE_CHECKING, cast
+from typing import Any, TYPE_CHECKING, cast
+from collections.abc import Callable
 
 from ..control_plane.goals.acceptance_oracle_io import ORACLE_HOST_PYTHON, oracle_host_python
 

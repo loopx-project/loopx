@@ -8,7 +8,8 @@ import shutil
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 from ...public_safe_text import (
     MODULE_QUALIFIED_SURFACE_PATTERN as SURFACE_RE,

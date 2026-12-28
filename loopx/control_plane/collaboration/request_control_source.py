@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
+from collections.abc import Iterator, Mapping
 
 from .goal_instance_scope import collaboration_goal_scope, decide_collaboration_lifecycle, goal_accepts_collaboration
 from .inbox import _entry, _hash, _now, _read, _receipt, _request_lock, _root, _target, _write

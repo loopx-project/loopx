@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from typing import Any, Optional
+from collections.abc import Callable
 
 from ...boundary_authority import checkpointed_boundary_authority_display_summary
 from ...orchestration import compact_orchestration_policy

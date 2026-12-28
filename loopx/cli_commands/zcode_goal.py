@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..hosts.zcode_goal_mode.bridge import ZCODE_GOAL_ACTIONS, zcode_goal_operation
 

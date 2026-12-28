@@ -3,7 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
+from collections.abc import Callable
 
 from ..capabilities.explore.result_log import NODE_STATUSES
 from ..extensions.lark.cli_transport import DEFAULT_CLI_BIN

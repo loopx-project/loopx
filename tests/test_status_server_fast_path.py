@@ -4,7 +4,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 from threading import Thread
-from typing import Iterator
+from collections.abc import Iterator
 import urllib.request
 import urllib.error
 

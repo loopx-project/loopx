@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ...agent_registry import registered_agent_ids_for_goal
 from ..projects.registry_codec import source_session_registry_transaction, load_project_registry

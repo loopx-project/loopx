@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from typing import Any, Optional
+from collections.abc import Callable
 
 from ..runtime.public_safety import (
     public_safe_compact_list as _default_public_safe_compact_list,

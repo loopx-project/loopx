@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 from .config import Config, read_json
 from .protocol import request_bytes
 from .progress import build_request, decode_assessment, QUESTION_VERSION

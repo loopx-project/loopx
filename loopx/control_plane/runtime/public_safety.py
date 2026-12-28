@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Callable
 
 # Refs #5136: the text-shape definitions live in one owner now
 # (loopx/public_safe_text.py). This module consumes them for recursive payload

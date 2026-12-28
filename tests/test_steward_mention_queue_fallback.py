@@ -6,7 +6,8 @@ from contextlib import closing
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, cast
+from typing import Any, cast
+from collections.abc import Callable
 
 import pytest
 from test_antigravity_steward_adapter import language_server  # noqa: F401

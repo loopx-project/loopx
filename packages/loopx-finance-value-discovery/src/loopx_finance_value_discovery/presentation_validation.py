@@ -10,7 +10,8 @@ from collections.abc import Mapping
 from datetime import date, datetime
 import math
 import re
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 from urllib.parse import parse_qsl, urlparse
 
 _find_public_safe_local_path: Callable[[str | None], re.Pattern[str] | None] | None

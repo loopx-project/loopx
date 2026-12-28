@@ -15,7 +15,8 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Iterator
+from typing import Any
+from collections.abc import Iterator
 
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.runtime.file_paths import (

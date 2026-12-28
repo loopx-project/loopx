@@ -8,7 +8,8 @@ readable Markdown syntax is regenerated and then parsed back for parity.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, cast
+from typing import Any, cast
+from collections.abc import Iterable
 
 import hashlib
 import json

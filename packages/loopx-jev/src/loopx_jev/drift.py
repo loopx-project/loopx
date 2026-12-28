@@ -6,7 +6,8 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 import time
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 import re
 

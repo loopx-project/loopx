@@ -9,7 +9,8 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Callable, Mapping, Protocol, Sequence
+from typing import Protocol
+from collections.abc import Callable, Mapping, Sequence
 
 from ...chat import (
     CHAT_REVIEW_CLOSE_TAG,

@@ -7,7 +7,8 @@ import sys
 from importlib.metadata import PackageNotFoundError, distribution
 import subprocess
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 from .command_invocation import command_argv
 from .python_install_owner import (

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 from copy import deepcopy
-from typing import Any, Mapping, Sequence
+from typing import Any
+from collections.abc import Mapping, Sequence
 
 
 ROUTER_STATE_SCHEMA_VERSION = "loopx_explore_router_state_v0"

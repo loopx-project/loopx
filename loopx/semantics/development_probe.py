@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import subprocess
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 
 from .inventory import DEFAULT_ROOT, SOURCE_SUFFIXES, SourceFile, build_inventory
 

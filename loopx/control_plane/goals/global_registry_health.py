@@ -5,7 +5,8 @@ from collections.abc import Mapping, Sequence
 import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 
 ATTENTION_OVERRIDE_FIELDS = (

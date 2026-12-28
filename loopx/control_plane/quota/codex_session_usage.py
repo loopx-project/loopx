@@ -35,7 +35,8 @@ from collections.abc import Iterator
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Mapping, MutableMapping, cast
+from typing import Any, cast
+from collections.abc import Mapping, MutableMapping
 
 from ..runtime.run_index_duplicates import index_identity
 from .usage_collector import (

@@ -7,7 +7,8 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, Any, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from collections.abc import Iterator
 import uuid
 
 from ..control_plane.effect_runtime import effect_runtime_request_scope

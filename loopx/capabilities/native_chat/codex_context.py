@@ -10,7 +10,8 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
 from uuid import UUID
 
 if TYPE_CHECKING:

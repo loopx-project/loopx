@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..todos.todo_semantics import todo_priority_label, todo_priority_rank
 from ..todos.contract import normalize_todo_action_kind, normalize_todo_task_class

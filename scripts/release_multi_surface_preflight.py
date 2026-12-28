@@ -22,7 +22,8 @@ import urllib.parse
 import urllib.request
 from functools import cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 SCHEMA_VERSION = "loopx_multi_surface_release_preflight_v1"
 ALL_SURFACES: tuple[str, ...] = ("core", "desktop", "dsh", "notes")

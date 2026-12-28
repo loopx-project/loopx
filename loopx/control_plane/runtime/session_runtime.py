@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import AbstractSet, Any, Callable, Optional
+from collections.abc import Callable, Set as AbstractSet
+from typing import Any, Optional
 
 from ...session_runtime import SESSION_RUNTIME_READONLY_PROJECTION_SCHEMA_VERSION
 from ..work_items.work_lane import WorkLaneObservation, observe_work_lane

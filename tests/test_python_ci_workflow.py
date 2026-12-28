@@ -1051,7 +1051,9 @@ def test_lint_test_suite_covers_all_loopx_packages_and_tab_indentation() -> None
     assert tokens[:4] == ["python", "-m", "ruff", "check"]
     assert "--extend-select" in tokens
     select_index = tokens.index("--extend-select")
-    assert "W191" in tokens[select_index + 1].split(",")
+    selected_rules = tokens[select_index + 1].split(",")
+    assert "W191" in selected_rules
+    assert "UP035" in selected_rules
     positional = [
         token
         for idx, token in enumerate(tokens[4:], start=4)

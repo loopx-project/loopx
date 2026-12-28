@@ -27,7 +27,8 @@ from __future__ import annotations
 import copy
 import runpy
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 import pytest
 

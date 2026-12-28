@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import threading
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 from weakref import WeakValueDictionary
 
 from ..capabilities.native_chat.model_settings import (

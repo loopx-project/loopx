@@ -6,7 +6,8 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 from ...control_plane.agents.workspace_guard import (
     _git_command_output, _git_common_dir, _git_worktree_root,
