@@ -23,16 +23,16 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   });
   assert.equal(isLoopxRow({ loopx: { goalId: source.goalId, handoff } } as Thread), true);
   const reads: string[] = [];
-  let current = true;
-  const rechecks: object[] = [];
+  let current: typeof session | undefined = session;
+  const rechecks: { path: string; body: Record<string, unknown> }[] = [];
   let enabled = false;
   let pendingAccount = false;
   let readOnlyWait = false;
   let turnLimit: unknown;
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('/native-turn') && init.method === 'POST') {
-      rechecks.push(JSON.parse(String(init.body)));
-      return Response.json({ ok: true, session_id: 'received', managed_agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
+      rechecks.push({ path, body: JSON.parse(String(init.body)) });
+      return Response.json({ ok: false, error_code: 'managed_turn_unavailable', error: 'quota_paused' }, { status: 409 });
     }
     assert.equal(init.method ?? 'GET', 'GET');
     reads.push(path);
@@ -43,9 +43,9 @@ test('the same loop row opens its exact managed conversation and keeps the verif
         : pendingAccount ? { state: 'waiting', checked_at_ms: Date.now(), reason: 'model_auth_unavailable' }
         : { state: 'workspace_required', checked_at_ms: Date.now() - 150_000 } });
     if (path.endsWith('?goal_id=book&managed_agent_id=editor&session_id=received')) {
-      const sibling = { ...session, session_id: 'sibling' };
+      const sibling = { ...(current ?? session), session_id: 'sibling' };
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book',
-        managed_agent_id: 'editor', goal_instance_id: 'edition', sessions: current ? [sibling, session] : [sibling] });
+        managed_agent_id: 'editor', goal_instance_id: sibling.goal_instance_id, sessions: current ? [sibling, current] : [sibling] });
     }
     assert.equal(path, '/api/loopx/api/chat/sessions/received');
     return Response.json({ ok: true, session, schema_version: 'loopx_chat_store_v1', messages: [
@@ -84,7 +84,14 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   const retry = ui.root.findByProps({ className: 'original-continuation-note' });
   assert.ok(retry.findByType('span').children.includes(tr('loopx.handoff.workspaceError')));
   await act(async () => retry.findByType('button').props.onClick());
-  assert.deepEqual(rechecks, [{ agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] }]);
+  // Recheck wakes this receiver once. A refusal must not rewrite continuation or reply routes.
+  assert.equal(rechecks.length, 1);
+  const { path, body } = rechecks[0]!;
+  assert.equal(path, '/api/loopx/api/chat/sessions/received/native-turn');
+  assert.ok(typeof body.operation_id === 'string' && body.operation_id.trim());
+  assert.deepEqual(body, { agent_id: 'editor', operation_id: body.operation_id, owner_wake: true });
+  assert.match(text(), /quota_paused/);
+  assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
   pendingAccount = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
@@ -112,11 +119,29 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   await act(async () => ui.update(element(true)));
   assert.ok(!text().includes(tr('loopx.handoff.turnLimit', 5)));
   assert.equal(rechecks.length, 1);
-  current = false;
-  await act(async () => ui.update(element(false)));
-  await act(async () => ui.update(element(true)));
-  assert.doesNotMatch(text(), /Finished proofing/);
-  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  const checkLoss = async (next: typeof session | undefined) => {
+    current = next;
+    const before = reads.length;
+    await act(async () => ui.update(element(false)));
+    await act(async () => ui.update(element(true)));
+    assert.ok(reads.slice(before).some(url => url.endsWith('session_id=received')));
+    assert.ok(!reads.slice(before).some(url => url.endsWith('/received')));
+    assert.doesNotMatch(text(), /Finished proofing/);
+    assert.equal(ui.root.findAllByType('textarea').length, 0);
+    assert.equal(ui.root.findAllByProps({ 'data-managed-advance': 'true' }).length, 0);
+    assert.equal(ui.root.findAllByProps({ 'data-managed-continue': 'true' }).length, 0);
+    assert.equal(rechecks.length, 1);
+  };
+  await checkLoss(undefined);
+
+  // Start from a verified reader again, then keep the session ID and change only the Goal instance.
+  current = session;
+  await act(async () => ui.unmount());
+  await act(async () => { ui = create(element(true)); });
+  assert.match(text(), /Finished proofing/);
+  await openOriginalTools(ui);
+  assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, false);
+  await checkLoss({ ...session, goal_instance_id: 'replacement' });
   assert.ok(!reads.some(url => url.includes('/sibling')));
 });
 
