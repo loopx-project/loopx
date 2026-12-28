@@ -18,6 +18,8 @@ import {
   assertNonEscalatingCapabilityOutput,
   createDomainCapabilityRegistry,
   type DomainCapabilityDefinition,
+  type DomainFrontstageProjection,
+  type DomainTransitionProposalBatch,
 } from "../../loopx/control_plane/domain_pack/index.ts";
 import {
   createEffectRuntimeHandlers,
@@ -428,25 +430,7 @@ test("Effect runtime dispatches unified domain_capability.*, domain_pack.manifes
     "user_gate",
   );
 
-  // 5. material_lifecycle owner-gated rerank transition proposal
-  const materialTransitions = (await dispatchEffectRuntimeMethod(
-    handlers,
-    "domain_capability.propose_transitions",
-    {
-      capability_id: "material_lifecycle",
-      observation: {
-        schema_version: "material_wave_rerank_plan_v0",
-        apply_authorized: false,
-        summary: { total_items: 5, moved_count: 2 },
-      },
-    },
-  )) as Record<string, unknown>;
-  assert.equal(
-    ((materialTransitions.proposals as Array<Record<string, unknown>>)[0])?.proposal_kind,
-    "user_gate",
-  );
-
-  // 6. explore_scientific checkpoint ratchet + methodology catalog opcode
+  // 5. explore_scientific checkpoint ratchet + methodology catalog opcode
   const exploreTransitions = (await dispatchEffectRuntimeMethod(
     handlers,
     "domain_capability.propose_transitions",
@@ -484,7 +468,7 @@ test("Effect runtime dispatches unified domain_capability.*, domain_pack.manifes
   )) as Record<string, unknown>;
   assert.ok(Array.isArray(operatorCatalog.operators));
 
-  // 7. AgentContextProvider wiring via evaluateGoalAgentContext
+  // 6. AgentContextProvider wiring via evaluateGoalAgentContext
   const agentCtx = evaluateGoalAgentContext({
     phase: "before_plan",
     scope: { goal_id: "goal_test", agent_id: "architect" },
@@ -501,6 +485,48 @@ test("Effect runtime dispatches unified domain_capability.*, domain_pack.manifes
     contributions.some((c) => c.capability_id === "goal_capability_organization"),
     true,
   );
+});
+
+test("material proposals and projections agree for ranking requests and returned plans", async () => {
+  const handlers = createEffectRuntimeHandlers({
+    fingerprint: "domain-material-ranking",
+    requestShutdown: () => undefined,
+  });
+  const dispatch = (method: string, observation: Record<string, unknown>) =>
+    dispatchEffectRuntimeMethod(handlers, method, { capability_id: "material_lifecycle", observation });
+  const propose = "domain_capability.propose_transitions";
+  const project = "domain_capability.project_frontstage";
+  for (const aligned of [false, true]) {
+    const request = {
+      ordered_material_refs: aligned ? ["quick", "deep"] : ["deep", "quick"],
+      top_window_size: 2,
+      annotations: [
+        { material_ref: "deep", horizon_wave: "imminent_gate", effort_band: "deep_monograph" },
+        { material_ref: "quick", horizon_wave: "imminent_gate", effort_band: "quick_slice" },
+      ],
+    };
+    const plan = await dispatchEffectRuntimeMethod(
+      handlers, "material_lifecycle.plan_wave_rerank", request,
+    ) as Record<string, unknown>;
+    assert.deepEqual(plan.reordered_material_refs, ["quick", "deep"]);
+    assert.equal(plan.no_change, aligned);
+    for (const observation of [request, plan]) {
+      const batch = await dispatch(propose, observation) as DomainTransitionProposalBatch;
+      assert.equal(batch.grants_execution_authority, false);
+      assert.deepEqual(batch.proposals.map(p => p.proposal_kind), [aligned ? "no_followup" : "user_gate"]);
+      const view = await dispatch(project, observation) as DomainFrontstageProjection;
+      assert.equal(view.writes_source_state, false);
+      assert.equal(view.status_label, aligned ? "aligned" : "rerank_proposed");
+      assert.deepEqual(view.metrics, { total_items: 2, moved_count: aligned ? 0 : 2 });
+    }
+    for (const method of [propose, project]) {
+      for (const invalid of [
+        { moves: undefined }, { reordered_material_refs: undefined }, { no_change: !aligned },
+      ]) {
+        await assert.rejects(dispatch(method, { ...plan, ...invalid }), /material plan/);
+      }
+    }
+  }
 });
 
 test("activateScope validates members up front and rolls back started hooks in LIFO order on failure", () => {

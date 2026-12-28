@@ -21,7 +21,7 @@ import {
 import type { MonitorReconciliationStep } from "../capabilities/issue_fix_monitor_reconciliation.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { requireJsonObject } from "../runtime_decode.ts";
+import { requireBoolean, requireJsonObject, requireStringArray } from "../runtime_decode.ts";
 import {
   BUILTIN_DOMAIN_CAPABILITY_RUNTIME_METHODS,
   createDomainCapabilityRegistry,
@@ -323,6 +323,23 @@ export const PR_REVIEW_QUEUE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
   },
 };
 
+async function materialRerankSummary(
+  observation: JsonObject,
+): Promise<{ noChange: boolean; total: number; moved: number }> {
+  const { MATERIAL_WAVE_RERANK_PLAN_SCHEMA_VERSION, planMaterialWaveRerank } =
+    await import("../capabilities/material_wave_ranking.ts");
+  const plan = observation.schema_version === MATERIAL_WAVE_RERANK_PLAN_SCHEMA_VERSION
+    ? observation
+    : planMaterialWaveRerank(observation);
+  const refs = requireStringArray(plan.reordered_material_refs, "material plan reordered_material_refs");
+  const noChange = requireBoolean(plan.no_change, "material plan no_change");
+  const moves = plan.moves;
+  if (!Array.isArray(moves) || moves.length > refs.length || noChange !== (moves.length === 0)) {
+    throw new EffectRuntimeRequestError("material plan moves must agree with no_change and queue size");
+  }
+  return { noChange, total: refs.length, moved: moves.length };
+}
+
 export const MATERIAL_LIFECYCLE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = {
   capability_id: "material_lifecycle",
   pack_id: BUILTIN_CORE_DOMAIN_PACK_ID,
@@ -360,15 +377,8 @@ export const MATERIAL_LIFECYCLE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = 
   propose_transitions: async (
     observation: JsonObject,
   ): Promise<readonly KernelTransitionProposal[]> => {
-    const plan =
-      observation.schema_version === "material_wave_rerank_plan_v0"
-        ? observation
-        : (await import("../capabilities/material_wave_ranking.ts")).planMaterialWaveRerank(
-            observation,
-          );
-    const summary = requireJsonObject(plan.summary ?? {}, "material plan summary");
-    const movedCount = Number(summary.moved_count ?? plan.moved_count ?? 0);
-    if (movedCount === 0) {
+    const { noChange, moved } = await materialRerankSummary(observation);
+    if (noChange) {
       return [
         {
           proposal_kind: "no_followup",
@@ -381,30 +391,22 @@ export const MATERIAL_LIFECYCLE_DOMAIN_CAPABILITY: DomainCapabilityDefinition = 
       {
         proposal_kind: "user_gate",
         decision_scope: "material_lifecycle:apply_wave_rerank",
-        blocking_reason: `Wave rerank proposes reordering ${String(movedCount)} material item(s); owner confirmation required before mutating canonical entry list.`,
+        blocking_reason: `Reordering ${String(moved)} materials requires owner confirmation.`,
         verification_check: "Review top-window load-bearing coverage and approve apply_wave_rerank.",
       },
     ];
   },
   project_frontstage: async (observation: JsonObject) => {
-    const plan =
-      observation.schema_version === "material_wave_rerank_plan_v0"
-        ? observation
-        : (await import("../capabilities/material_wave_ranking.ts")).planMaterialWaveRerank(
-            observation,
-          );
-    const summary = requireJsonObject(plan.summary ?? {}, "material plan summary");
-    const total = Number(summary.total_items ?? plan.total_count ?? 0);
-    const moved = Number(summary.moved_count ?? plan.moved_count ?? 0);
+    const { noChange, total, moved } = await materialRerankSummary(observation);
     return {
-      status_label: moved > 0 ? "rerank_proposed" : "aligned",
-      headline: `Evaluated ${String(total)} material ref(s); ${String(moved)} rank delta(s) proposed`,
+      status_label: noChange ? "aligned" : "rerank_proposed",
+      headline: `Proposed rank changes for ${String(moved)} of ${String(total)} materials`,
       metrics: {
         total_items: total,
         moved_count: moved,
       },
       highlights: [
-        moved > 0
+        !noChange
           ? "Preview ready for owner-gated apply (apply_authorized=false)"
           : "Queue order unchanged",
       ],
