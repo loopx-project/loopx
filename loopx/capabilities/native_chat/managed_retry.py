@@ -144,36 +144,31 @@ def _retry_across_executors(
                for source, target, _ in _executor_handoffs(session))
 
 
-def _selection_rejected_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
-    if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
-        return False
-    native = completed_native_execution(turn) or {}
-    choice = native.get("agent_selection")
-    refusal = native.get("selection_rejection")
-    effects = native.get("effects")
+def _selector_event(native: Mapping[str, Any]) -> bool:
+    # Preserve the event boundary before projecting away provider prose. Core
+    # decides whether a proposed ID ever became a binding.
+    choice, effects = native.get("agent_selection"), native.get("effects")
     return (
-        native.get("ok") is False
-        and native.get("error_code") == "turn_todo_selection_rejected"
-        and isinstance(choice, Mapping) and choice.get("host_invoked") is True
-        and isinstance(choice.get("todo_id"), str) and bool(choice.get("todo_id"))
-        and isinstance(refusal, Mapping)
-        and refusal.get("state") == "rejected"
-        and refusal.get("recovery_action") == "reenter_guard_without_selection"
-        and refusal.get("requested_todo_id") == choice.get("todo_id")
-        and isinstance(effects, Mapping) and effects.get("quota_spent") is False
+        isinstance(choice, Mapping)
+        and (choice.get("host_invoked") is True
+             or (choice.get("host_invoked") is False and isinstance(effects, Mapping)
+                 and effects.get("state_written") is True))
+        and set(native) <= {
+            "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
+            "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
+            "action_portfolio", "selection_rejection",
+        }
     )
 
 
 def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
     if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
         return False
-    if _selection_rejected_unbound_choice(operation, turn):
-        return True
     native = completed_native_execution(turn) or {}
+    selection = native.get("agent_selection")
     return (turn.get("status") == "interrupted" or (
-        native.get("ok") is False
-        and isinstance(native.get("agent_selection"), Mapping)
-        and native["agent_selection"].get("todo_id") is None))
+        native.get("ok") is False and isinstance(selection, Mapping)
+        and (selection.get("todo_id") is None or _selector_event(native))))
 
 
 def _quota_exhausted_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
@@ -269,9 +264,9 @@ def retry_candidate(
             # separately before a later observation window may open.
             return None, existing
         if (suffix in (ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)
-                and selecting
-                and (_quota_exhausted_unbound_choice(retry, existing)
-                     or _selection_rejected_unbound_choice(retry, existing))):
+                and receiver_choice
+                and (_is_quota_exhausted_native(existing_native)
+                     or existing_native["agent_selection"].get("todo_id") is not None)):
             # Bounded pre-commit/admission retries hit quota or an unbound selection refusal;
             # hand the verified unbound attempt to numbered .quota-retry.<N> recovery.
             return None, existing
@@ -621,22 +616,7 @@ def recovery_probe(
                     or not isinstance(events[-2].get("payload"), Mapping)):
                 return False
             native = events[-2]["payload"]
-        # Pass selection evidence intact to Core. Only Core classifies the refusal.
-        selection = native.get("agent_selection")
-        effects = native.get("effects")
-        # Zero-write preflight failures retain the regular admission path,
-        # including a planned Turn key on lock contention.
-        before_selection = (isinstance(selection, Mapping) and selection.get("host_invoked") is False
-                            and isinstance(effects, Mapping) and effects.get("state_written") is True)
-        selection_only = bool(
-            choices and isinstance(selection, Mapping) and selection.get("todo_id") is None
-            and (selection.get("host_invoked") is True or before_selection)
-            and set(native) <= {
-                "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
-                "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
-                "action_portfolio",
-            }
-        )
+        selection_only = bool(choices and _selector_event(native))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         oar_input_refused = (
@@ -822,6 +802,13 @@ def quota_recovery_probe(
                 )
             elif journal != "absent":
                 return None
+        selection_trace = False
+        if choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None:
+            events = service.store.recovery_events(
+                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
+            )
+            selection_trace = (_only_selection_or_preparation(events, native)
+                               and events[-1].get("payload") == {"response": prior.get("response")})
         projected = _retry_result(native, quota_worker=quota and not choices)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
@@ -844,6 +831,7 @@ def quota_recovery_probe(
             pre_dispatch_recovery=pre_dispatch,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
+            **({"selection_event": projected} if selection_trace else {}),
         )
         if due is not None:
             record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due, reason=reason)

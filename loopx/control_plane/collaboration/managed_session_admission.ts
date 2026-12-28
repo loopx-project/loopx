@@ -247,6 +247,13 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const rejectedChoice = completed && event?.error_code === "turn_todo_selection_rejected"
     && choice?.host_invoked === true && typeof choice.todo_id === "string" && !!choice.todo_id
     && isManagedUnboundSelectionRejection(event, choice.todo_id);
+  // A read-only proposal can outlive its quota snapshot. Re-enter selection
+  // from the original offer only with an exact trace and no worker effects.
+  const staleChoice = completed && !moved && event?.error_code === "quota_canonical_source_changed"
+    && event.selection_rejection === undefined && effects?.state_written === false
+    && prior.delta_count === 0 && prior.upstream_turn_id === null
+    && choice?.host_invoked === true && typeof choice.todo_id === "string"
+    && Object.hasOwn(jsonObject(request.advancement_choices) ?? {}, choice.todo_id);
   const unselected = event?.selection_required === undefined && event?.turn_instance_id === undefined;
   const cadenceReservedSelection = completed && choice?.host_invoked === true
     && basis.selection_quota_recovery !== true
@@ -260,7 +267,7 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
           && !(interrupted && prior.first_event_at === null && event.error_code === "interrupted"))
       || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
       || event.effects_scope !== "current_invocation"
-      || (!rejectedChoice && choice?.todo_id !== null)
+      || (!rejectedChoice && !staleChoice && choice?.todo_id !== null)
       || !effects || Object.keys(effects).length !== 4 || typeof effects.state_written !== "boolean"
       || effects.scheduler_acknowledged !== false || effects.quota_spent !== false
       || effects.host_invoked !== choice?.host_invoked || (event.replayed != null && event.replayed !== false)
@@ -276,7 +283,7 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   }
   return choice.host_invoked === true
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && ((rejectedChoice && unselected && event.quota_reset_seconds === undefined)
+    && (((rejectedChoice || staleChoice) && unselected && event.quota_reset_seconds === undefined)
       || (event.selection_rejection === undefined
         && (unselected && (event.error_code === undefined || event.error_code === "quota_exhausted"
             || (interrupted && event.error_code === "interrupted"))
@@ -676,11 +683,12 @@ function quotaRecoveryAttempt(
   }
   let qualified = false;
   if (request.advancement_choices !== undefined) {
-    // A completed selection already carries its event in the original receipt.
+    const stale = result.error_code === "quota_canonical_source_changed";
     if (!sameRequest || request.todo_id !== null || basis.journal !== "absent"
-        || !unboundSelection(prior, request, {...basis, selection_event: result}, false)) {
+        || !unboundSelection(prior, request, stale ? basis : {...basis, selection_event: result}, false)) {
       return {retry_allowed: false};
     }
+    if (stale) return afterDelay("transient_prehost");
     if (result.error_code === "turn_todo_selection_rejected") {
       return afterDelay("selection_rejected");
     }

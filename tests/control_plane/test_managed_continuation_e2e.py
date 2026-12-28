@@ -20,7 +20,7 @@ from test_original_task_entry import (
     "bound-contract", "legacy-contract", "persistent-contract",
     "delayed", "delayed-choice", "delayed-auth", "delayed-auth-choice", "observed-quota", "repeated-quota",
     "selected-quota", "selected-contract", "selected-timeout", "rejected-retry", "retry-contract",
-    "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
+    "single", "repaired", "alternate", "ambiguous", "stale", "selection-race", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
 ])
@@ -263,6 +263,19 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", answer)
 
+    if mode == "selection-race":
+        from loopx.cli_commands import turn_action_selection
+        from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+        original_read = turn_action_selection.resolve_turn_read
+
+        def lose_snapshot(read_owner):
+            if len(dispatches) == 1:
+                raise StaleCanonicalQuotaSourceError("Concurrent update after selection")
+            return original_read(read_owner)
+
+        monkeypatch.setattr(turn_action_selection, "resolve_turn_read", lose_snapshot)
+
     if mode == "manual":
         status, accepted = request(f"/api/chat/sessions/{sid}/native-turn", {"agent_id": "codex", "operation_id": "manual"})
         assert status == 202
@@ -395,6 +408,27 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     expected_bound = todo_id if single else None
     assert first["loopx_request"]["todo_id"] == expected_bound
     first_done = controller.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=20)
+    if mode == "selection-race":
+        from loopx.capabilities.native_chat import steward_monitor_turns
+
+        failed = first_done["response"]["native_loopx"]
+        assert failed["error_code"] == "quota_canonical_source_changed"
+        assert failed["agent_selection"]["todo_id"] == choices[0]
+        assert failed["effects"] == dict(host_invoked=True, state_written=False,
+                                         quota_spent=False, scheduler_acknowledged=False)
+        assert not list((runtime / "goals/cart-repair/turns").glob("*.json"))
+        monkeypatch.setattr(turn_action_selection, "resolve_turn_read", original_read)
+        monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+        controller._steward_monitor_next_check.clear()
+        retry, = pump_managed_session_monitors(controller)
+        assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
+        assert retry["loopx_request"]["advancement_choices"] == first["loopx_request"]["advancement_choices"]
+        done = controller.wait_for_turn(session_id=sid, turn_id=retry["turn_id"], timeout_sec=20)
+        result = done["response"]["native_loopx"]
+        assert result["receipt"]["lineage"]["todo_id"] == choices[1] != choices[0]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert [scope for _, scope in dispatches] == ["readOnly", "readOnly", "workspaceWrite"]
+        return
     if mode == "independent":
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
