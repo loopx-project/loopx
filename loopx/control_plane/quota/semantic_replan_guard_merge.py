@@ -11,7 +11,6 @@ from ...rollout_event_log import (
     _append_rollout_event_line,
     _safe_details,
     build_rollout_event,
-    load_rollout_events,
     rollout_event_log_path,
 )
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
@@ -242,9 +241,8 @@ def repair_orphaned_identity_upgrade_heartbeat_receipt(
     with exclusive_cross_runtime_file_lock(
         log_path, operation="repair_heartbeat_receipt_replan_guard"
     ):
-        events = load_rollout_events(log_path)
         matching = _heartbeat_receipt_events(
-            events,
+            log_path,
             goal_id=goal_id,
             agent_id=agent_id,
             turn_instance_id=turn_instance_id,
@@ -280,8 +278,9 @@ def repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
     """Repair all historical Turn receipts for one agent that leaked parent guards."""
 
     from .heartbeat_receipt import (
-        _agent_heartbeat_receipt_events,
+        _committed_agent_events,
         _effective_heartbeat_receipt,
+        _guard_events,
     )
 
     log_path = rollout_event_log_path(runtime_root, goal_id)
@@ -290,10 +289,9 @@ def repair_orphaned_identity_upgrade_heartbeat_receipts_for_agent(
     with exclusive_cross_runtime_file_lock(
         log_path, operation="repair_heartbeat_receipt_replan_guard"
     ):
-        events = load_rollout_events(log_path)
-        agent_events = _agent_heartbeat_receipt_events(
-            events, goal_id=goal_id, agent_id=agent_id, goal_ref=goal_ref,
-        )
+        agent_events = _guard_events(_committed_agent_events(
+            log_path, goal_id=goal_id, agent_id=agent_id, goal_ref=goal_ref, turn_instance_id=None,
+        ))
         events_by_turn: dict[str, list[dict[str, object]]] = {}
         for event in agent_events:
             turn_id = str(event.get("run_id") or "").strip()

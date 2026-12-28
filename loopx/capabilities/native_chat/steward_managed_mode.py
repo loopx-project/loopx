@@ -543,11 +543,12 @@ class ManagedSessionTurn:
         self.validation_unavailable = False
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
-                 todo_id: str | None = None) -> dict[str, Any]:
+                 todo_id: str | None = None, *, session: dict[str, Any] | None = None) -> dict[str, Any]:
         if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("operation_id must be a bounded public token")
-        session = self.store.load_session(session_id)
-        if not session:
+        if session is None:
+            session = self.store.load_session(session_id)
+        if not session or session.get("session_id") != session_id:
             raise KeyError("chat session was not found")
         goal = StewardManagedMode(self.controller, None)._goal(session.get("goal_id"))
         if not goal:
@@ -668,12 +669,12 @@ class ManagedSessionTurn:
                  if_permission_mode: str, goal_instance_id: str | None, message: str,
                  attachments: list[dict[str, Any]], work_dir: Path, objective: str) -> tuple[dict[str, Any], bool]:
         """Send local owner input to this exact Loop without selecting or creating work."""
-        request = self._request(session_id, agent_id, operation_id)
+        original = self.store.load_session(session_id) or {}
+        request = self._request(session_id, agent_id, operation_id, session=original)
         request.update(work_kind="owner_instruction", executor_id=if_executor_id, permission_mode=if_permission_mode)
         if request["actor"]["goal_instance_id"] != goal_instance_id:
             raise ValueError("the Goal lifetime changed before sending the instruction")
         client_id = "managed.input." + operation_id
-        original = self.store.load_session(session_id) or {}
 
         def validate(current: Mapping[str, object]) -> None:
             if (current.get("managed_agent_id") != agent_id or current.get("agent_id") != if_executor_id
@@ -714,8 +715,8 @@ class ManagedSessionTurn:
                 raise ValueError("the original managed executor binding is unavailable")
         owner = adapter.session if codex else adapter
         prior = owner._launch_guard
-        message = previous_context(self.store, session, adapter, turn["message"],
-            lane="native_loopx", runtime_root=self.controller.coordination_runtime_root)
+        # Direct owner input shares interactive context, not governed work acknowledgement.
+        message = previous_context(self.controller, session, adapter, turn["message"])
 
         @contextmanager
         def launch() -> Iterator[None]:
@@ -735,7 +736,7 @@ class ManagedSessionTurn:
         try:
             with observe_goal_execution(self.store.root.parent, session["goal_id"], host=session["agent_id"]):
                 result = adapter.start_native_task_turn(message, event_sink, policy, attachments=turn.get("attachments"))
-            delivered_context(adapter, lane="native_loopx")
+            delivered_context(adapter)
             return result
         finally:
             owner._launch_guard = prior
@@ -964,11 +965,12 @@ class ManagedSessionTurn:
         return turn
 
     @guard_submission
-    def advance(self, session_id: str, *, agent_id: str, operation_id: str) -> tuple[dict[str, Any], bool]:
+    def advance(self, session_id: str, *, agent_id: str, operation_id: str, owner_wake: bool = False) -> tuple[dict[str, Any], bool]:
         """An enrolled Loop receives a wake, with the same plan and slot as a timer tick."""
         from .managed_goal_continuation import advance_idle_session
         from .managed_history import wake_turn
         from .managed_worktree import admit_idle_request
+        from .pump_witness import clear_steward_monitor_check_hints
 
         if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
             raise ValueError("invalid operation identity")
@@ -980,8 +982,12 @@ class ManagedSessionTurn:
         row = self.store.load_session(session_id) or {}
         if (row.get("continue_goal") is not True
                 or self.store.turn_for_client(session_id, "managed." + operation_id)):
+            # Recheck must never turn a concurrent pause into a manual submission.
+            if owner_wake:
+                raise ManagedContinuationPaused("recheck requires enabled continuation and a fresh operation")
             return self.submit(session_id, agent_id=agent_id, operation_id=operation_id)
         request = admit_idle_request(self, session_id, agent_id)
+        clear_steward_monitor_check_hints(self.controller, session_id)
         worker = ManagedSessionTurn(self.controller)
         worker._wake_id = operation_id
         turn = advance_idle_session(worker, request["actor"])
@@ -1001,8 +1007,7 @@ class ManagedSessionTurn:
                _automatic: bool = False, _creation_request: dict[str, Any] | None = None,
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
-               _idle_delegation: dict[str, str] | None = None,
-               _held_frontier_bypass: dict[str, str] | None = None,
+               _held_review: dict[str, str] | None = None,
                _material_review_page_ref: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
@@ -1023,14 +1028,11 @@ class ManagedSessionTurn:
                 if (row.get("active_turn_id") or self.store.queued_turns(session_id)
                         or (_observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"))):
                     raise ChatTurnPreconditionFailed("the managed conversation advanced during admission")
-                if _idle_delegation is not None:
+                if _held_review is not None:
+                    from .managed_retry import bind_held_review
                     if todo_id or not operation_id.startswith("replan."):
-                        raise ValueError("intake requires an unbound review")
-                    request["idle_delegation"] = _idle_delegation
-                if _held_frontier_bypass is not None:
-                    if todo_id or not operation_id.startswith("replan."):
-                        raise ValueError("held frontier bypass requires an unbound review")
-                    request["held_frontier_bypass"] = _held_frontier_bypass
+                        raise ValueError("held work requires an unbound review")
+                    bind_held_review(request, _held_review)
                 if _registered_watch is not None:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:

@@ -6,7 +6,6 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from functools import lru_cache
-from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -566,11 +565,15 @@ def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
             and events[-1]["payload"].get("error_code") == prior.get("error_code"))
 
 
+def bind_held_review(request: dict[str, Any], proof: dict[str, str]) -> None:
+    """Initial submission and recovery must reconstruct the same persisted request."""
+    request["idle_delegation" if "frontier_revision" in proof else "held_frontier_bypass"] = proof
+
+
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
-    obligation: str | None = None, evidence: dict[str, str] | None = None,
-    bypass: dict[str, str] | None = None,
+    obligation: str | None = None, review: dict[str, str] | None = None,
 ) -> Recover:
     """The adapter observes the existing records. Managed admission decides whether to proceed."""
     def probe(operation: str, prior: Mapping[str, Any]) -> bool:
@@ -594,10 +597,8 @@ def recovery_probe(
             request["registered_watch"] = watch
         if choices is not None:
             request["advancement_choices"] = choices
-        if evidence is not None:
-            request["idle_delegation"] = evidence
-        if bypass is not None:
-            request["held_frontier_bypass"] = bypass
+        if review is not None:
+            bind_held_review(request, review)
         if actor != request["actor"]:
             return False
         submitted = prior.get("loopx_request")
@@ -775,7 +776,7 @@ def quota_recovery_probe(
                 and prior.get("error_code") == "resume_failed"):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
-            tail = service.store.previous_reply_turns(sid, errors_only=True)
+            tail = service.store.previous_reply_turns(sid, errors_only=True, limit=2)
             if next(tail, None) != prior or not (first := next(tail, None)):
                 return None
             for failed in (first, prior):
@@ -1011,7 +1012,7 @@ def direct_progress_in_gap(
     else:
         # A failed choice has no settlement. Only its immediate successor
         # can bridge it; keep the original attempt if the tail is truncated.
-        adjacent = store.previous_reply_turns(sid, before_turn_id=before)
+        adjacent = store.previous_reply_turns(sid, before_turn_id=before, limit=2)
         direct = next(adjacent, None)
         if next(adjacent, None) != prior:
             return None
@@ -1097,9 +1098,17 @@ def _owned_execution(
 ) -> Mapping[str, Any]:
     """Check original Chat ownership before asking the Turn controller about a fresh wake."""
     result = completed_native_execution(turn)
+    return result if result and owns_attempt(actor, turn, operation, choices, todo_id=todo_id) else {}
+
+
+def owns_attempt(
+    actor: Mapping[str, Any], turn: Mapping[str, Any], operation: str, choices: Mapping[str, str] | None,
+    *, todo_id: str | None,
+) -> bool:
+    """Check request ownership independently of whether this attempt produced a reply."""
     request = turn.get("loopx_request")
     client = turn.get("client_turn_id")
-    if (not result or turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
+    return not (turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
             or turn.get("loopx_execution") is not True or turn.get("_automatic_continuation", True) is not True
             or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") != todo_id
             or request.get("operation") != "native_turn" or request.get("work_kind") != "native_turn"
@@ -1108,9 +1117,7 @@ def _owned_execution(
             or not client.startswith("managed." + operation)
             or not is_advancement_attempt_suffix(client[len("managed." + operation):])
             or request.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
-            or has_steward_delivery_output(turn)):
-        return {}
-    return result
+            or has_steward_delivery_output(turn))
 
 
 def owned_choice_execution(
@@ -1159,8 +1166,9 @@ def _open_writeback_lock_timeout_unsettled(
 
 def _choice_needs_progress(execution: Mapping[str, Any]) -> bool:
     """Fetch evidence for the controller, which alone decides whether a stop can clear."""
-    return ("status" not in execution or execution.get("result_kind") in ("repair_required", "validation_failed")
-            or _is_quota_exhausted_native(execution))
+    return "status" not in execution or execution.get("result_kind") in (
+        "repair_required", "validation_failed", "host_failure",
+    )
 
 
 def progress_after_failed_choice(
@@ -1249,7 +1257,7 @@ def task_stop_observation(
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     needs_window = (_choice_needs_progress(execution)
-                    or execution.get("result_kind") in ("wait", "user_action_required", "host_failure")
+                    or execution.get("result_kind") in ("wait", "user_action_required")
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
@@ -1424,7 +1432,7 @@ def _review_retry(
             # A lookup miss inspected the entire session. Only the contiguous
             # prefix just read is expected. Other suffixes imply a gap or fork.
             retries.difference_update(seen)
-            if retries or next(service.store.previous_reply_turns(sid, errors_only=native is None), None) != prior:
+            if retries or next(service.store.previous_reply_turns(sid, errors_only=native is None, limit=1), None) != prior:
                 break
             events = service.store.recovery_events(
                 sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
@@ -1460,12 +1468,13 @@ def _review_retry(
 
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
-    evidence: dict[str, str] | None = None, bypass: dict[str, str] | None = None,
+    review: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
     """Recheck each wait, rejection or interrupted review under one current Quota snapshot."""
     base = replan_operation(obligation)
-    recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence, bypass=bypass)
+    recover = recovery_probe(service, actor, obligation=obligation, review=review)
     attempt = 0
+    review_history: dict[str, int] = {}
     while True:
         # Bound transport size independently of the number of prior waits.
         waits: list[ScheduledTurnCheck] = []
@@ -1499,7 +1508,7 @@ def next_replan_attempt(
             candidate, previous = retry_candidate(
                 service.store, actor, operation, prior, recover, observe_client=observe,
             )
-            if (previous.get("status") == "failed" and not candidate and evidence is None and bypass is None
+            if (previous.get("status") == "failed" and not candidate and review is None
                     and (guard.get("replan_action_packet") or {}).get("obligation_id") == obligation):
                 source = prior if previous is not prior else None
                 if source is not None and (previous.get("error_code") != "resume_failed" or not recover(operation, source)):
@@ -1549,6 +1558,7 @@ def next_replan_attempt(
             attempt += 1
         checks = scheduled_turn_followups(
             guard, waits, actor=actor, obligation=obligation, wait_count=attempt - len(waits) + 1,
+            review_history=review_history,
         )
         if len(checks) != len(waits):
             return None, None
@@ -1575,8 +1585,7 @@ def recent_automatic_turns(
     if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
         return []
     history = []
-    before = {"before_turn_id": before_turn_id} if before_turn_id else {}
-    for turn in islice(store.previous_reply_turns(actor["session_id"], **before), 64):
+    for turn in store.previous_reply_turns(actor["session_id"], before_turn_id=before_turn_id or None, limit=64):
         if (not automatic_advancement(turn) or not isinstance(turn.get("loopx_request"), Mapping)
                 or not completed_native_execution(turn)):
             break

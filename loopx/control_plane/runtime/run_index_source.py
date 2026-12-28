@@ -4,10 +4,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from .run_index_duplicates import index_identity
@@ -17,7 +20,7 @@ RunIndexSourceRevision = tuple[int, int, int, int, int]
 _INDEX_BUFFER_BYTES = 1024 * 1024
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class RunIndexSnapshot:
     records: list[dict[str, object]]
     raw_count: int
@@ -137,6 +140,38 @@ def read_run_index_snapshot(
     )
 
 
+class _StatusDecode:
+    """Only concurrent strict readers can lend their raw input, never a decision."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.current: weakref.ReferenceType[RunIndexSnapshot] | None = None
+
+
+@lru_cache(maxsize=32)
+def _status_decode(path: Path, revision: RunIndexSourceRevision) -> _StatusDecode:
+    return _StatusDecode()
+
+
+def concurrent_status_index(path: Path, load: Callable[[], RunIndexSnapshot]) -> RunIndexSnapshot:
+    revision = run_index_source_revision(path)
+    if revision is None:
+        return load()
+    slot = _status_decode(path, revision)
+    # Serialize only a cold decode of the same revision. Once published, each
+    # borrower reopens and hashes the file independently, outside the lock.
+    with slot.lock:
+        snapshot = slot.current() if slot.current else None
+        if snapshot is None:
+            snapshot = load()
+            if snapshot.source_revision == revision:
+                slot.current = weakref.ref(snapshot)
+            return snapshot
+    if matches_run_index_source(path, revision, snapshot.digest):
+        return snapshot
+    return load()
+
+
 @dataclass(slots=True)
 class TurnHistoryEntry:
     """Stable positions belong to exactly one strict decode, never a live decision."""
@@ -156,6 +191,32 @@ class TurnHistorySource:
             return None
         saved = entry.snapshot
         return saved if matches_run_index_source(path, saved.source_revision, saved.digest) else None
+
+
+# Set only inside the isolated workspace reader. The existing Turn source
+# reopens and hashes the complete index before lending a decode. No projected
+# status, host observation, permission, artifact or retry decision is cached.
+workspace_history_sources: ContextVar[dict[Path, TurnHistorySource] | None] = ContextVar(
+    "workspace_history_sources", default=None,
+)
+
+
+def retain_workspace_source(sources: dict[Path, TurnHistorySource], path: Path, source: TurnHistorySource) -> None:
+    # The source can already be retained and have grown on this read.
+    sources.pop(path, None)
+    entry = source.entry
+    if entry is None or entry.snapshot.source_revision is None:
+        return
+    amount = entry.snapshot.source_revision[2]
+    # Bound by encoded bytes and number of indexes. Oversize sources still read normally.
+    if amount > 256 * 1024**2:
+        return
+    while sources and (len(sources) >= 32 or amount + sum(
+        row.entry.snapshot.source_revision[2] for row in sources.values()
+        if row.entry and row.entry.snapshot.source_revision
+    ) > 256 * 1024**2):
+        del sources[next(iter(sources))]
+    sources[path] = source
 
 
 def matches_run_index_source(

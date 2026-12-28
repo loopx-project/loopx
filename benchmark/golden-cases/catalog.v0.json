@@ -178,6 +178,39 @@
     },
     {
       "benchmark_id": "edgebench",
+      "case_id": "ad_placement_optimization",
+      "domain_axis": "combinatorial_optimization",
+      "selection_role": "uplift_discriminator",
+      "budget_tiers": [
+        "medium",
+        "long_horizon"
+      ],
+      "harness_signal_axes": [
+        "multi_hour_horizon",
+        "hypothesis_retention",
+        "long_context_folding"
+      ],
+      "primary_metric": {
+        "name": "best_score",
+        "unit": "score",
+        "higher_is_better": true
+      },
+      "rationale": "Provides a deterministic C++ combinatorial rectangle-packing domain (50 frozen hidden judge cases plus 20 disjoint local dev seeds) distinct from Grid and VLIW for multi-hour single-factor checkpoint ABBA studies.",
+      "historical_basis": {
+        "status": "seeded",
+        "run_count": 0,
+        "matched_pair_count": 0,
+        "observed_outcome_pattern": "untested_probe",
+        "summary": "Seeded third deterministic EdgeBench domain after verifying exact double-restore parity across 50 frozen hidden cases at both baseline and mid-stage checkpoints; multi-hour 4-factor ABBA runs are underway and remain unsettled.",
+        "limitations": "No settled matched ABBA pairs yet; keep as seeded until >=8h/slot frozen-judge paired outcomes close out.",
+        "evidence_refs": [
+          "doc:benchmark/edgebench/README.md",
+          "doc:benchmark/edgebench/studies/ckpt-12h-abba-ablation/manifest.v0.json"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "edgebench",
       "case_id": "ffmpeg_swscale_reimplementation",
       "domain_axis": "systems_optimization",
       "selection_role": "uplift_discriminator",

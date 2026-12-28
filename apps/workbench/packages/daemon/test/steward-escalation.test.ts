@@ -59,7 +59,7 @@ async function harness(t: TestContext, trusted = false) {
   manager.loopx = loopx;
   const ledger = new StewardLedgerService({
     store, manager, adapters, loopx, dataDir, coreUrl: null,
-    supervision: { enabled: false, startTimer: false, autoReviewOnIdle: false },
+    supervision: { enabled: false, startTimer: false },
   });
   const servers: Server[] = [];
   t.after(async () => {
@@ -68,6 +68,7 @@ async function harness(t: TestContext, trusted = false) {
       await new Promise<void>((r) => server.close(() => r()));
     }
     ledger.dispose();
+    await manager.shutdown();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });

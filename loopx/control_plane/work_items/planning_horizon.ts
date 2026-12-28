@@ -116,7 +116,10 @@ function compactAcceptanceGap(value: unknown, index: number): JsonObject & { tru
  * The reducer is deliberately read-only. It orders and bounds existing typed
  * facts, but selected_todo/action_portfolio remain the only dispatch authority.
  */
-export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
+export function projectQuotaPlanningHorizon(
+  value: unknown,
+  automatic: ReadonlySet<string> | null = null,
+): JsonObject | null {
   const request = requireJsonObject(value, "planning_horizon_request");
   if (request.schema_version !== PLANNING_HORIZON_REQUEST_SCHEMA_VERSION) {
     throw new EffectRuntimeRequestError(
@@ -143,7 +146,12 @@ export function projectQuotaPlanningHorizon(value: unknown): JsonObject | null {
     "blocked",
     "scheduled",
   ]);
-  const ordered = [...inventory.items].sort((left, right) => {
+  // Keep blocked and scheduled context. A retained runnable row would
+  // otherwise return as an alternative, even in the attention list.
+  const ordered = inventory.items.filter(item =>
+    !automatic || automatic.has(item.todo_id) ||
+    (item.planning_state !== "selected" && item.planning_state !== "runnable")
+  ).sort((left, right) => {
     const leftDistance = distances.get(left.todo_id);
     const rightDistance = distances.get(right.todo_id);
     const bucket = (item: PlanningInventoryItem, distance: number | undefined) => {

@@ -806,3 +806,84 @@ test('handoff quota guidance never suggests changing the locked executor', async
   assert.match(zh['loopx.handoff.quota'], /重试原选择/);
   assert.match(ja['loopx.handoff.quota'], /同じ選択/);
 });
+
+test('a bound return shows only previous text while Core is blocked, then replaces it or forgets it on denial', async t => {
+  const { LaunchedConversation, RecentReplies } = await import('../src/components/OriginalConversations');
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  Object.assign(globalThis, { React });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const replies = new RecentReplies();
+  let ui!: ReactTestRenderer;
+  t.after(() => {
+    act(() => ui?.unmount());
+    replies.clear();
+    if (prior) Object.defineProperty(globalThis, 'React', prior);
+    else Reflect.deleteProperty(globalThis, 'React');
+  });
+  const row = { ...session, goal_instance_id: null };
+  const success = (text: string) => Response.json({
+    ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'book', managed_agent_id: 'editor',
+    goal_instance_id: null, sessions: [row], history: {
+      ok: true, schema_version: 'loopx_chat_store_v1', session: row,
+      messages: [{ role: 'user', message_id: 'q', turn_id: 'q', text: 'Chapter?' },
+        { role: 'agent', message_id: 'a', turn_id: 'q', text }],
+    },
+  });
+  let finish!: (response: Response) => void;
+  let inspections = 0;
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('?goal_id=')) return new Promise<Response>(resolve => { finish = resolve; });
+    if (path.includes('native-turn?')) inspections++;
+    return Response.json({}, { status: 404 });
+  });
+  const open = async (key: string, thread = 'one', instance: string | null = null, readOnly = false) => {
+    const child = React.createElement(LaunchedConversation, {
+      key, active: true, token: 'test', recent: { replies, thread }, readOnly,
+      binding: { goalId: 'book', goalAgentId: 'source', goalInstanceId: instance, managedAgentId: 'editor',
+        workspace: 'book', permission: 'workspace_auto', managedLaunch: { sessionId: 'received', confirmed: true } },
+    });
+    await act(async () => { if (ui) ui.update(child); else ui = create(child); });
+  };
+  const text = () => JSON.stringify(ui.toJSON());
+  await open('fresh');
+  assert.equal(inspections, 0);
+  await act(async () => finish(success('First answer')));
+  assert.match(text(), /First answer/);
+  await open('foreign', 'two');
+  assert.doesNotMatch(text(), /First answer/);
+  await open('new lifetime', 'one', 'other');
+  assert.doesNotMatch(text(), /First answer/);
+  await open('link', 'one', null, true);
+  assert.doesNotMatch(text(), /First answer/);
+  await open('return');
+  assert.match(text(), /original-preview/);
+  assert.match(text(), /Chapter\?/);
+  assert.match(text(), /First answer/);
+  assert.equal(ui.root.findAllByType('textarea').length, 0);
+  assert.equal(ui.root.findAllByProps({ className: 'original-messages original-preview' })[0].findAllByType('button').length, 0);
+  const previous = finish;
+  await open('passed over');
+  await act(async () => t.mock.timers.tick(100));
+  assert.equal(finish, previous);
+  await act(async () => t.mock.timers.tick(40));
+  const stale = finish;
+  assert.notEqual(stale, previous);
+  await open('again');
+  await act(async () => t.mock.timers.tick(140));
+  await act(async () => stale(success('Wrong generation')));
+  assert.doesNotMatch(text(), /Wrong generation/);
+  await act(async () => finish(success('New answer')));
+  assert.match(text(), /New answer/);
+  assert.doesNotMatch(text(), /First answer|original-preview/);
+  await open('expire');
+  await act(async () => t.mock.timers.tick(300_001));
+  assert.doesNotMatch(text(), /New answer|original-preview/);
+  await act(async () => finish(success('New answer')));
+  await open('deny');
+  await act(async () => t.mock.timers.tick(140));
+  assert.match(text(), /New answer/);
+  await act(async () => finish(Response.json({}, { status: 403 })));
+  assert.doesNotMatch(text(), /New answer/);
+  await open('after denial');
+  assert.doesNotMatch(text(), /New answer|original-preview/);
+});

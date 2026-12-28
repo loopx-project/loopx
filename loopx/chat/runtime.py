@@ -747,11 +747,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Snapshot one adapter without taking the controller lock while a
         # binding or queue fence is held. The native call still checks health
         # and binds to the current upstream Turn.
+        from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
         from .oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
         if (
-            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, AntigravityAdapter))
             or (
                 images
                 and not (
@@ -1421,7 +1422,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from ..managed_runtime import delivered_context, previous_context
 
-                        message = previous_context(self.store, session, adapter, message)
+                        message = previous_context(self, session, adapter, message)
                     if isinstance(adapter, CodexAppServerAdapter) and local_goal_reply_route(
                             session, current_turn, scope_kind=scope["kind"]):
                         response = adapter.start_turn(message, event_sink, attachments=attachments, reply_documents=True)

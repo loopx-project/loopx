@@ -24,7 +24,7 @@ NONTERMINAL_TURN_STATES: frozenset[str] = frozenset(
 )
 
 LIVE_STEERING_MANAGED_ADAPTER_KINDS: frozenset[str] = frozenset(
-    {"codex_app_server", "oar_runtime"}
+    {"codex_app_server", "oar_runtime", "antigravity_ls"}
 )
 
 
@@ -62,7 +62,7 @@ def session_live_steering_supported(
         return adapter_kind in LIVE_STEERING_MANAGED_ADAPTER_KINDS
     agent_id = str(session.get("agent_id") or "").strip()
     if agent_id:
-        return agent_id in {"codex", "oar"}
+        return agent_id in {"codex", "oar", "antigravity"}
     return True
 
 
@@ -564,7 +564,7 @@ def chat_store_transact(
         # The transport otherwise creates a private file for every small read.
         # A reply over the frame limit closes the connection without a frame.
         # Only pure reads can be repeated after such an ambiguous response.
-        inline = payload["op"] in ("session.load", "session.public", "session.snapshot", "turn.load")
+        inline = payload["op"] in ("session.load", "session.public", "session.snapshot", "turn.load", "turn.history")
         try:
             raw: object = effect_runtime_result(
                 "chat.store.transact", payload, large_local_snapshot=not inline,

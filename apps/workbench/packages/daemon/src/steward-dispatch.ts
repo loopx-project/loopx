@@ -35,6 +35,7 @@ import {
 
 export interface StewardDispatchSupervisionHooks {
   onTaskDispatched(task: StewardTaskRecord): void;
+  onTurnSettled(threadId: string): void;
   isTransientRetryEligible(task: StewardTaskRecord): boolean;
 }
 
@@ -65,7 +66,20 @@ export interface StewardWorkspaceResolved {
   queuePosition: number | null;
 }
 
+// Correlation only. Core owns the registered destination and the return outbox.
+export interface CoreDelegation {
+  goalId: string;
+  agentId: string;
+  requestId: string;
+  revision: number;
+}
+
+function delegationKey(link: CoreDelegation): string {
+  return `core.${link.requestId}.${link.revision}`;
+}
+
 export interface StewardReturnRoute {
+  delegation?: CoreDelegation;
   channel?: string;
   laneKey?: string;
   originId?: string;
@@ -192,28 +206,15 @@ export interface StewardApprovePlanOptions {
   rememberPresetName?: string | null;
 }
 
-export interface StewardSessionHandoffInput {
+export interface StewardSessionHandoffInput extends Partial<Omit<StewardTaskPlanItemInput, 'skipProjectMemory'>> {
   mode: 'spawn' | 'continue';
-  title?: string;
-  objective?: string;
   message?: string;
-  doneWhen?: string[];
-  readonly?: boolean;
-  cwd?: string;
-  repo?: string;
-  agent?: string;
-  model?: string | null;
-  effort?: string | null;
-  permissionMode?: StewardTaskPermissionMode | null;
-  workspace?: StewardWorkspacePolicy;
-  ownerStep?: StewardOwnerStep | null;
   requireApproval?: boolean;
   targetKind?: 'workbench_thread' | 'local_session';
   targetId?: string;
   expectedLastTurnId?: string | null;
   queue?: boolean;
   returnRoute?: StewardReturnRoute | null;
-  clientRequestId?: string | null;
 }
 
 export interface StewardSessionHandoffResult {
@@ -449,6 +450,7 @@ function normalizeClientRequestId(value: unknown): string | null {
   if (typeof value !== 'string') throw new HttpError(400, 'invalid_client_request_id');
   const trimmed = value.trim();
   if (!trimmed) return null;
+  if (/^core\.[a-f0-9]{64}\.\d+$/.test(trimmed)) throw new HttpError(400, 'reserved_client_request_id');
   if (trimmed.length > 128) throw new HttpError(400, 'client_request_id_too_long');
   return trimmed;
 }
@@ -953,6 +955,9 @@ export class StewardDispatchService {
 
   private normalizeReturnRoute(raw: StewardReturnRoute | null | undefined): StewardReturnRoute | null {
     if (!raw || typeof raw !== 'object') return null;
+    if ('delegation' in raw || 'returnTarget' in raw || 'return_target' in raw) {
+      throw new HttpError(400, 'use_original_core_delegation');
+    }
     const channel = typeof raw.channel === 'string' && raw.channel.trim() ? raw.channel.trim() : undefined;
     const laneKey = typeof raw.laneKey === 'string' && raw.laneKey.trim() ? raw.laneKey.trim() : undefined;
     const originId = typeof raw.originId === 'string' && raw.originId.trim() ? raw.originId.trim() : undefined;
@@ -1597,6 +1602,7 @@ export class StewardDispatchService {
   }
 
   listTasks(opts: {
+    excludeDelegations?: boolean;
     status?: StewardTaskStatus | null;
     planId?: string | null;
     goalId?: string | null;
@@ -1605,6 +1611,7 @@ export class StewardDispatchService {
   } = {}): StewardTaskRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, TASK_HISTORY_LIMIT));
     const { where, args } = this.taskScopeFilter(opts);
+    if (opts.excludeDelegations) where.push("json_type(return_route_json, '$.delegation') IS NULL");
     if (opts.status) {
       where.push('status = ?');
       args.push(opts.status);
@@ -1719,7 +1726,14 @@ export class StewardDispatchService {
   }
 
   // The parent thread can be rebound while the same client key is still in use.
+  delegationTasks(link: CoreDelegation): StewardTaskRecord[] {
+    const task = this.findTaskByClientRequest({ delegation: link }, delegationKey(link));
+    return task ? [task] : [];
+  }
+
   private mainRequestBinding(route: StewardReturnRoute | null): string | null {
+    const link = route?.delegation;
+    if (link) return JSON.stringify([link.goalId, link.agentId, link.requestId, link.revision]);
     return route?.channel === 'main_conversation'
       ? JSON.stringify([route.goalId, route.goalInstanceId])
       : null;
@@ -2158,9 +2172,10 @@ export class StewardDispatchService {
     const userIntervened = err instanceof HttpError && err.status === 409 && err.message === 'user_intervened';
     task.status = userIntervened ? 'user_intervened' : 'failed';
     task.errorMessage = userIntervened ? 'user_intervened' : (err instanceof Error ? err.message : String(err));
-    // Release clientRequestId ONLY when initial launch failed before any child thread was ever created (`threadId === null`).
+    // Keep the exact receipt for Core even on a failed launch. For ordinary work,
+    // release clientRequestId ONLY when initial launch failed before any child thread was ever created (`threadId === null`).
     // Once a thread exists, failed/cancelled tasks keep their idempotency key so retries reuse the original state without restarting.
-    if (!userIntervened && task.threadId === null && task.clientRequestId) {
+    if (!userIntervened && task.threadId === null && task.clientRequestId && !task.returnRoute?.delegation) {
       task.clientRequestId = null;
     }
     task.settledAt = now;
@@ -2406,6 +2421,13 @@ export class StewardDispatchService {
    * (`money` | `outward` | `irreversible`) or `requireApproval` is explicitly true.
    */
   async taskPlan(input: StewardTaskPlanInput, permissionCeiling?: LoopxPermission): Promise<StewardTaskPlanResult> {
+    const plan = await this.preparePlan(input, this.normalizeReturnRoute(input.returnRoute), permissionCeiling);
+    this.validatePlan(plan);
+    return this.startPlan(plan);
+  }
+
+  private async preparePlan(input: StewardTaskPlanInput, returnRoute: StewardReturnRoute | null, permissionCeiling?: LoopxPermission) {
+    const delegation = returnRoute?.delegation;
     if (!Array.isArray(input.tasks) || input.tasks.length === 0) {
       throw new HttpError(400, 'tasks_required');
     }
@@ -2415,7 +2437,7 @@ export class StewardDispatchService {
 
     const planId = `plan_${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
-    const returnRoute = this.normalizeReturnRoute(input.returnRoute);
+    if (delegation && input.tasks.length !== 1) throw new HttpError(400, 'one_support_task_per_revision');
 
     // Validate all tasks before mutating anything.
     const prepared: StewardTaskRecord[] = [];
@@ -2430,7 +2452,7 @@ export class StewardDispatchService {
       const ownerStep = normalizeOwnerStep(item.ownerStep);
       if (ownerStep) ownerSteps.add(ownerStep);
       const requestedPermissionMode = normalizeTaskPermissionMode(item.permissionMode, readonly);
-      const clientRequestId = normalizeClientRequestId(item.clientRequestId);
+      const clientRequestId = delegation ? delegationKey(delegation) : normalizeClientRequestId(item.clientRequestId);
       const workspacePolicy = normalizeWorkspacePolicy(item.workspace, readonly);
       const sourceCwd = this.resolveCwd({ cwd: item.cwd, repo: item.repo });
       const resolved = await this.resolveDispatchSelection({
@@ -2490,8 +2512,13 @@ export class StewardDispatchService {
       });
     }
 
-    this.assertMainRouteBinding(returnRoute);
     const requiresApproval = input.requireApproval === true || ownerSteps.size > 0;
+    return { planId, prepared, requiresApproval, ownerSteps, returnRoute, permissionCeiling };
+  }
+
+  private validatePlan(plan: Awaited<ReturnType<StewardDispatchService['preparePlan']>>) {
+    const { prepared, returnRoute, permissionCeiling } = plan;
+    this.assertMainRouteBinding(returnRoute);
     if (permissionCeiling) {
       // Agent selection awaits I/O. Validate the binding last.
       const binding = returnRoute?.parentThreadId && this.deps.loopx?.binding(returnRoute.parentThreadId);
@@ -2506,6 +2533,10 @@ export class StewardDispatchService {
         }
       }
     }
+  }
+
+  private async startPlan(plan: Awaited<ReturnType<StewardDispatchService['preparePlan']>>): Promise<StewardTaskPlanResult> {
+    const { planId, prepared, requiresApproval, ownerSteps, returnRoute } = plan;
     // Only a workspace queue or a bound thread can confirm dispatch. If
     // interrupted before either receipt, retain the decision and request key
     // without replaying the launch or inferring a worker failure on startup.
@@ -2717,13 +2748,16 @@ export class StewardDispatchService {
    * - `mode: 'continue'`: validates workdir, imports external `local_session` without widening workdirs,
    *   enforces `expectedLastTurnId` optimistic concurrency fence (`409 user_intervened`), and sends message.
    */
-  async sessionHandoff(input: StewardSessionHandoffInput, permissionCeiling?: LoopxPermission): Promise<StewardSessionHandoffResult> {
+  async sessionHandoff(input: StewardSessionHandoffInput, permissionCeiling?: LoopxPermission, delegation?: CoreDelegation): Promise<StewardSessionHandoffResult> {
     if (input.mode !== 'spawn' && input.mode !== 'continue') {
       throw new HttpError(400, `invalid_handoff_mode:${String(input.mode)}`);
     }
-    const returnRoute = this.normalizeReturnRoute(input.returnRoute);
+    if (delegation && (input.mode !== 'spawn' || input.returnRoute != null || input.clientRequestId != null)) {
+      throw new HttpError(400, 'invalid_delegation_override');
+    }
+    const returnRoute: StewardReturnRoute | null = delegation ? { delegation } : this.normalizeReturnRoute(input.returnRoute);
     const parentThreadId = returnRoute?.parentThreadId ?? null;
-    const clientRequestId = normalizeClientRequestId(input.clientRequestId);
+    const clientRequestId = delegation ? delegationKey(delegation) : normalizeClientRequestId(input.clientRequestId);
     const objective = (input.objective ?? input.message ?? '').trim();
     const title = (input.title ?? objective.split('\n')[0]?.slice(0, 60) ?? '').trim();
     const readonly = input.readonly === true || input.permissionMode === 'read_only';
@@ -2745,109 +2779,44 @@ export class StewardDispatchService {
       ? (input.doneWhen !== undefined ? normalizeDoneWhen(input.doneWhen, true) : [])
       : undefined;
 
+    const replay = (matches: (task: StewardTaskRecord) => boolean): StewardSessionHandoffResult | null => {
+      if (!clientRequestId) return null;
+      const task = this.findTaskByClientRequest(returnRoute, clientRequestId);
+      if (!task) return null;
+      if (!delegation && task.status === 'failed' && task.threadId === null) {
+        this.releaseClientRequestKey(task.id);
+        return null;
+      }
+      if (!matches(task) || task.readonly !== readonly || (task.ownerStep ?? null) !== (ownerStep ?? null) ||
+          JSON.stringify(task.doneWhen) !== JSON.stringify(spawnDoneWhen ?? continueDoneWhen)) {
+        throw new HttpError(409, 'client_request_id_conflict', { code: 'client_request_id_conflict', existingTaskId: task.id });
+      }
+      return { mode: input.mode, task, threadId: task.threadId, turnId: task.lastTurnId, queuedId: null, imported: false, reused: true };
+    };
+
     const run = async (): Promise<StewardSessionHandoffResult> => {
       if (input.mode === 'spawn') {
-        const resolvedCwd = this.resolveCwd({ cwd: input.cwd, repo: input.repo });
-        const resolved = await this.resolveDispatchSelection({
-          agent: input.agent,
-          model: input.model,
-          effort: input.effort,
-          permissionMode,
-          readonly,
-          parentThreadId,
-        });
-        this.assertMainRouteBinding(returnRoute);
-        const resolvedAgent = resolved.agent;
-        const resolvedPermissionMode = resolved.permissionMode;
-        // Validate adapter permission compatibility up front before creating any row or checking retries.
-        const childMode = this.permissionModeFor(resolvedAgent, readonly, resolvedPermissionMode);
-        if (permissionCeiling && permissionCeiling !== 'full_access' && childMode === 'full_access') {
-          throw new HttpError(403, 'permission_escalation_denied');
+        const plan = await this.preparePlan({
+          tasks: [{
+            title, objective, doneWhen: spawnDoneWhen, readonly, ownerStep, permissionMode,
+            agent: input.agent, model: input.model, effort: input.effort, cwd: input.cwd, repo: input.repo,
+            workspace: input.workspace, clientRequestId,
+          }],
+          requireApproval: input.requireApproval,
+        }, returnRoute, permissionCeiling);
+        this.validatePlan(plan);
+        const selected = plan.prepared[0]!;
+        const prior = replay(task => task.agent === selected.agent && task.title === title && task.objective === objective &&
+          canonicalPath(task.sourceCwd) === canonicalPath(selected.sourceCwd) &&
+          (task.permissionMode ?? null) === (selected.permissionMode ?? null) &&
+          (task.model ?? null) === (selected.model ?? null) && (task.effort ?? null) === (selected.effort ?? null));
+        if (prior) return prior;
+        // Only the authenticated main socket supplies a ceiling. Recheck the remembered decision after selection.
+        if (returnRoute?.channel === 'main_conversation' && !permissionCeiling && !input.agent?.trim() &&
+            !readonly && input.requireApproval !== false && !this.hasRememberedAutoDispatch(parentThreadId)) {
+          plan.requiresApproval = true;
         }
-
-        if (clientRequestId) {
-          const existing = this.findTaskByClientRequest(returnRoute, clientRequestId);
-          if (existing) {
-            if (existing.status === 'failed' && existing.threadId === null) {
-              this.releaseClientRequestKey(existing.id);
-            } else {
-              const existingFp = JSON.stringify({
-                mode: 'spawn',
-                agent: existing.agent,
-                cwd: canonicalPath(existing.sourceCwd),
-                title: existing.title,
-                objective: existing.objective,
-                doneWhen: existing.doneWhen,
-                readonly: existing.readonly,
-                permissionMode: existing.permissionMode ?? null,
-                ownerStep: existing.ownerStep ?? null,
-                model: existing.model ?? null,
-                effort: existing.effort ?? null,
-              });
-              const currentFp = JSON.stringify({
-                mode: 'spawn',
-                agent: resolvedAgent,
-                cwd: canonicalPath(resolvedCwd),
-                title,
-                objective,
-                doneWhen: spawnDoneWhen,
-                readonly,
-                permissionMode: resolvedPermissionMode ?? null,
-                ownerStep: ownerStep ?? null,
-                model: resolved.model ?? null,
-                effort: resolved.effort ?? null,
-              });
-              if (existingFp !== currentFp) {
-                throw new HttpError(409, 'client_request_id_conflict', {
-                  code: 'client_request_id_conflict',
-                  existingTaskId: existing.id,
-                });
-              }
-              return {
-                mode: 'spawn',
-                task: existing,
-                threadId: existing.threadId,
-                turnId: existing.lastTurnId,
-                queuedId: null,
-                imported: false,
-                reused: true,
-              };
-            }
-          }
-        }
-
-        const explicitAgent = Boolean(input.agent && input.agent.trim());
-        // Only the authenticated main socket supplies a ceiling. A caller-provided route is not authority.
-        const needsFirstTimePlanApproval =
-          returnRoute?.channel === 'main_conversation' &&
-          !permissionCeiling &&
-          !explicitAgent &&
-          !readonly &&
-          input.requireApproval !== false &&
-          !this.hasRememberedAutoDispatch(parentThreadId);
-        const effectiveRequireApproval = input.requireApproval === true || needsFirstTimePlanApproval;
-
-        const plan = await this.taskPlan({
-          tasks: [
-            {
-              title,
-              objective,
-              doneWhen: spawnDoneWhen,
-              readonly,
-              cwd: resolvedCwd,
-              agent: resolvedAgent,
-              model: resolved.model,
-              effort: resolved.effort,
-              permissionMode: resolvedPermissionMode,
-              workspace: input.workspace,
-              ownerStep: input.ownerStep,
-              clientRequestId,
-            },
-          ],
-          requireApproval: effectiveRequireApproval,
-          returnRoute,
-        }, permissionCeiling);
-        const task = plan.tasks[0]!;
+        const task = (await this.startPlan(plan)).tasks[0]!;
         if (parentThreadId && parentThreadId !== task.threadId) {
           this.deps.manager.notifyCoordination(parentThreadId);
         }
@@ -2912,42 +2881,9 @@ export class StewardDispatchService {
 
       // Check idempotency BEFORE expectedLastTurnId so retries of an already-succeeded/threaded continue
       // return the same child task without restarting or spuriously failing with 409 user_intervened.
-      if (clientRequestId) {
-        const existing = this.findTaskByClientRequest(returnRoute, clientRequestId);
-        if (existing) {
-          if (existing.status === 'failed' && existing.threadId === null) {
-            this.releaseClientRequestKey(existing.id);
-          } else {
-            const sameExpected =
-              existing.expectedLastTurnId === undefined
-                ? input.expectedLastTurnId === undefined
-                : existing.expectedLastTurnId === input.expectedLastTurnId;
-            if (
-              existing.threadId !== thread.id ||
-              existing.objective !== message ||
-              !sameExpected ||
-              JSON.stringify(existing.doneWhen) !== JSON.stringify(doneWhen) ||
-              existing.readonly !== readonly ||
-              (existing.permissionMode ?? null) !== (permissionMode ?? null) ||
-              (existing.ownerStep ?? null) !== (ownerStep ?? null)
-            ) {
-              throw new HttpError(409, 'client_request_id_conflict', {
-                code: 'client_request_id_conflict',
-                existingTaskId: existing.id,
-              });
-            }
-            return {
-              mode: 'continue',
-              task: existing,
-              threadId: existing.threadId,
-              turnId: existing.lastTurnId,
-              queuedId: null,
-              imported: false,
-              reused: true,
-            };
-          }
-        }
-      }
+      const previous = replay(task => task.threadId === thread.id && task.objective === message &&
+        task.expectedLastTurnId === input.expectedLastTurnId && (task.permissionMode ?? null) === (permissionMode ?? null));
+      if (previous) return previous;
 
       this.assertMainTargetBinding(returnRoute, thread.id);
 
@@ -3034,6 +2970,7 @@ export class StewardDispatchService {
       const key = `${parentThreadId ?? ''}::${clientRequestId}`;
       const rawFingerprint = JSON.stringify({
         mainBinding: this.mainRequestBinding(returnRoute),
+        requireApproval: input.requireApproval, workspace: input.workspace, queue: input.queue,
         mode: input.mode,
         agent: (input.agent ?? '').trim(),
         cwd: (input.cwd ?? '').trim(),
@@ -3254,6 +3191,7 @@ export class StewardDispatchService {
       return;
     }
     if (!ev.turnId || (ev.type !== 'turn.done' && ev.type !== 'turn.error')) return;
+    this.supervisionHooks?.onTurnSettled(ev.threadId);
     const rows = this.deps.store.db
       .prepare(`SELECT * FROM steward_tasks WHERE thread_id = ? AND last_turn_id = ? AND status = 'running'`)
       .all(ev.threadId, ev.turnId) as unknown as StewardTaskRow[];

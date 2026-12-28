@@ -165,8 +165,8 @@ def test_saved_answer_reads_only_its_original_question_and_exact_answer(frozen_p
     assert journal.read_bytes() == before
 
 
-def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
-        frozen_private_reply, private_snapshot, monkeypatch):
+def test_history_pages_reread_provider_receipts_and_fail_on_unreadable_journal(
+        frozen_private_reply, private_snapshot):
     store, session, turn, request, *_ = frozen_private_reply
     sid = session["session_id"]
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=turn["turn_id"])
@@ -175,16 +175,6 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     other_id = assistant["session_id"]
     other = store.append_message(other_id, role="agent", text="The second conversation")
     journal = store.sessions_root / sid / "messages.jsonl"
-    original_row = journal.read_bytes().split(b"\n", 1)[0]
-    decoded_original_rows = []
-    loads = json.loads
-
-    def observe(value, *args, **kwargs):
-        if value == original_row:
-            decoded_original_rows.append(value)
-        return loads(value, *args, **kwargs)
-
-    monkeypatch.setattr(json, "loads", observe)
     first = private_snapshot(message_limit=1)
     assert "reply_context" in first["messages"][0]
     cursor = first["message_page"]["next_cursor"]
@@ -197,16 +187,9 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     fresh = private_snapshot(message_limit=1)
     assert "reply_context" not in fresh["messages"][0]
     assert fresh["message_page"] == first["message_page"]
-    assert len(decoded_original_rows) == 1
-
-    open_path = Path.open
-
-    def unavailable(path, *args, **kwargs):
-        if path == journal:
-            raise PermissionError("journal no longer readable")
-        return open_path(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", unavailable)
+    # Make the real TypeScript reader fail even with a warm transcript.
+    journal.rename(journal.with_suffix(".saved"))
+    journal.mkdir()
     rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=503)
     assert "history is temporarily unavailable" in rejected["error"]
 
@@ -2768,7 +2751,7 @@ def test_host_recovery_retains_the_queued_source_probe_backoff(flow, monkeypatch
 
 
 @pytest.mark.parametrize("project", [False, True], ids=["steward", "project"])
-def test_registration_revocation_blocks_return_without_retargeting(flow, project):
+def test_registration_revocation_blocks_return_without_retargeting(flow, project, monkeypatch):
     root, registry, store, create = flow
     session, _, receipt = create(project=project)
     rid = receipt["request_id"]
@@ -2778,13 +2761,17 @@ def test_registration_revocation_blocks_return_without_retargeting(flow, project
     payload["goals"][0]["coordination"]["registered_agents"] = []
     registry.write_text(json.dumps(payload))
 
-    def forbidden(*_):
-        pytest.fail("a revoked registration must not cause an external send")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("an unregistered recipient must not require history or an external send")
 
-    drain(root, registry, store, forbidden)
+    with monkeypatch.context() as patch:
+        patch.setattr("loopx.capabilities.manager_context.roundtrip.original_return_turn", forbidden)
+        drain(root, registry, store, forbidden)
     assert not [m for m in store.messages(session["session_id"])
                 if m.get("origin") == "manager_followup"]
-    assert reply_status(root, receipt)[0]["status"] == "retry_pending"
+    result = reply_status(root, receipt)[0]
+    assert result["status"] == "retry_pending"
+    assert result["error"] == "return_authorization_unavailable"
 
 
 def test_provider_write_without_a_locator_is_terminal_and_not_repeated(flow):

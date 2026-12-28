@@ -1,5 +1,4 @@
 """Full-source frontier replay on the shared complex fixture and real File/SQLite stores."""
-from copy import deepcopy
 import json
 from pathlib import Path
 import subprocess
@@ -48,8 +47,7 @@ def _commit_variant(paths, operation, todo_id):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("display", ["stale", "missing"])
-@pytest.mark.parametrize("ack_scope", ["revision_only", "owned"])
-def test_complex_canonical_frontier_ack_tracks_only_selectable_material_changes(tmp_path, monkeypatch, provider, display, ack_scope):
+def test_complex_canonical_frontier_ack_tracks_only_selectable_material_changes(tmp_path, monkeypatch, provider, display):
     if provider == "sqlite":
         isolate_sqlite_runtime(tmp_path, monkeypatch)
     paths = _write_fixture(tmp_path, initialize=False)
@@ -78,46 +76,56 @@ def test_complex_canonical_frontier_ack_tracks_only_selectable_material_changes(
     before = paths["state_file"].read_bytes() if paths["state_file"].exists() else None
     goal = json.loads(paths["registry"].read_text())["goals"][0]
 
-    def observe(ack=None):
+    def read_frontier():
         summary = active_state_todo_fields(goal, runtime_root=paths["runtime"])["agent_todos"]
-        # The material edit starts outside the hot-path executable backlog.
-        if ack is None:
-            assert not any(item.get("todo_id") == "todo_zz_frontier_028"
-                           for item in summary["executable_backlog_items"])
         alignment = project_shared_goal_alignment(goal_id=GOAL_ID, agent_id="agent-a", project=paths["project"])
         assert alignment["source_basis"]["todo_basis"]["source_authority"] == f"{provider}_v0"
         assert alignment["read_only"] is True
-        return evaluate_long_todo_chain(agent_todo_summary=summary, agent_counts={},
-            frontier_counts=alignment["frontier_counts"], agent_id="agent-a", latest_replan_ack=ack)
+        return dict(agent_todo_summary=summary, agent_counts={}, frontier_counts=alignment["frontier_counts"],
+                    agent_id="agent-a")
 
-    initial, _ = observe()
-    assert initial is not None and initial.frontier_revision_complete
-    ack = {"recorded": True, "semantic_delta": {"accepted": True,
-        "obligation_id": "replan-0123456789abcdef", "trigger_kinds": ["long_todo_chain"],
-        "trigger_checkpoints": [{"kind": "long_todo_chain", "frontier_revision": initial.frontier_revision}]}}
-    if ack_scope == "owned":
-        ack["semantic_delta"] = semantic_delta_from_writeback(obligation={
-            "obligation_id": "replan-0123456789abcdef", "triggers": [initial.trigger],
-        }, progress_observation={"result_class": "advanced", "surface_id": "canonical-frontier",
-            "evidence_ids": ["evidence:source-readback"]})
-        assert ack["semantic_delta"]["accepted"] and initial.frontier_owned_identity
-    assert observe(ack)[1].acknowledged
+    source = read_frontier()
+    summary = source["agent_todo_summary"]
+    assert not any(item.get("todo_id") == "todo_zz_frontier_028" for item in summary["executable_backlog_items"])
+    initial, _ = evaluate_long_todo_chain(**source, latest_replan_ack=None)
+    assert initial is not None and initial.frontier_revision_complete and initial.frontier_owned_identity
+    obligation = "replan-0123456789abcdef"
+    revision = {"kind": "long_todo_chain", "frontier_revision": initial.frontier_revision}
+    revision_ack = {"recorded": True, "semantic_delta": {"accepted": True,
+        "obligation_id": obligation, "trigger_kinds": ["long_todo_chain"], "trigger_checkpoints": [revision]}}
+    owned = semantic_delta_from_writeback(obligation={
+        "obligation_id": obligation, "triggers": [initial.trigger],
+    }, progress_observation={"result_class": "advanced", "surface_id": "canonical-frontier",
+        "evidence_ids": ["evidence:source-readback"]})
+    assert owned["accepted"]
+
+    def check(revision_expected, owned_expected):
+        # Both acknowledgements are read-only inputs to the same observed revision.
+        facts = read_frontier()
+        current, by_revision = evaluate_long_todo_chain(**facts, latest_replan_ack=revision_ack)
+        other, by_owner = evaluate_long_todo_chain(**facts, latest_replan_ack={"recorded": True, "semantic_delta": owned})
+        assert current == other and current.frontier_revision_complete
+        for decision, expected in ((by_revision, revision_expected), (by_owner, owned_expected)):
+            assert decision.acknowledged is expected
+            assert decision.rearmed_after_obligation_id == (None if expected else obligation)
+        return current.frontier_revision
+
+    check(True, True)
     _commit_variant(paths, "excluded-edit", "todo_zz_frontier_029")
-    assert observe(ack)[1].acknowledged
+    check(True, True)
     _commit_variant(paths, "eligible-edit", "todo_zz_frontier_028")
-    changed, decision = observe(ack)
-    assert decision.acknowledged is (ack_scope == "owned")
-    assert decision.rearmed_after_obligation_id == (None if ack_scope == "owned" else "replan-0123456789abcdef")
-    assert changed.frontier_revision != initial.frontier_revision
-    next_ack = deepcopy(ack)
-    next_ack["semantic_delta"]["trigger_checkpoints"][0]["frontier_revision"] = changed.frontier_revision
-    assert observe(next_ack)[1].acknowledged
+    updated = check(False, True)
+    assert updated != initial.frontier_revision
+    revision["frontier_revision"] = updated
+    owned["trigger_checkpoints"][0]["frontier_revision"] = updated
+    check(True, True)
     _commit_variant(paths, "remove-exclusion", "todo_zz_frontier_029")
-    assert observe(next_ack)[1].acknowledged is (ack_scope == "owned")
+    check(False, True)
     _commit_variant(paths, "owned-display-edit", "todo_zz_frontier_000")
-    assert observe(next_ack)[1].acknowledged is (ack_scope == "owned")
+    check(False, True)
     _commit_variant(paths, "owned-body-edit", "todo_zz_frontier_000")
-    assert not observe(next_ack)[1].acknowledged
+    check(False, False)
+
     guard = ("quota", "should-run", "--goal-id", GOAL_ID, "--agent-id", "agent-a")
     if display == "missing":
         # Observation can inspect canonical work while the registered Goal
