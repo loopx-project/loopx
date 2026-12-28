@@ -79,6 +79,15 @@ def register_anti_entropy_commands(
             "certify symbol retirement."
         ),
     )
+    for subparser in (verify, inspect):
+        subparser.add_argument(
+            "--shadow-duplicate-kernels",
+            action="store_true",
+            help=(
+                "Opt in to advisory shadow duplicate-kernel findings from the "
+                "diff and bound post-image workspace sources; never blocks."
+            ),
+        )
 
 
 def _render(payload: dict[str, Any]) -> str:
@@ -111,6 +120,20 @@ def _render(payload: dict[str, Any]) -> str:
                 rule = item.get("rule_id")
                 msg = item.get("message")
                 lines.append(f"- [{sev}] {rule}: {msg}")
+    shadow = payload.get("shadow_duplicate_kernels")
+    if shadow:
+        lines.append("")
+        lines.append("## Shadow Duplicate Kernels")
+        lines.append(f"- shadow: `{shadow.get('shadow')}`")
+        lines.append(f"- blocking: `{shadow.get('blocking')}`")
+        lines.append(f"- finding_count: `{shadow.get('finding_count', 0)}`")
+        for item in shadow.get("findings", []):
+            lines.append(
+                "- "
+                f"[{str(item.get('severity', '')).upper()}] {item.get('rule_id')}: "
+                f"`{item.get('path')}:{item.get('line')}` "
+                f"({item.get('kind')}, similarity={item.get('similarity')})"
+            )
     if payload.get("command") == "inspect":
         lines.append("")
         lines.append("## Feedback")
@@ -228,6 +251,9 @@ def handle_anti_entropy_command(
                 basis_data=basis_data,
                 goal_id=goal_id,
                 workspace=workspace,
+                shadow_duplicate_kernels=bool(
+                    getattr(args, "shadow_duplicate_kernels", False)
+                ),
             )
         elif command == "inspect":
             from ..capabilities.anti_entropy.feedback import run_anti_entropy_feedback_cycle
@@ -237,6 +263,9 @@ def handle_anti_entropy_command(
                 basis=basis_data,
                 goal_id=goal_id,
                 workspace=workspace,
+                shadow_duplicate_kernels=bool(
+                    getattr(args, "shadow_duplicate_kernels", False)
+                ),
             )
             payload = {"command": "inspect", **payload}
         else:

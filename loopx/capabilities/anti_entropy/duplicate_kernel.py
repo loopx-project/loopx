@@ -1,7 +1,8 @@
-"""Shadow duplicate-kernel detector for cross-PR anti-entropy analysis.
+"""Repository-neutral shadow duplicate-kernel detector for anti-entropy analysis.
 
 Pure shadow signal: never changes default-off anti-entropy Turn injection and
 never blocks; modified-file extraction requires post-image source_files.
+Canonical kernels are project configuration injected by the caller.
 Findings carry only repository-relative paths, similarity, and short evidence
 -- no raw code, logs, or absolute paths.
 """
@@ -27,17 +28,10 @@ _MIN_FUNCTION_LINES = 8
 _SHINGLE_SIZE = 5
 DEFAULT_SIMILARITY_THRESHOLD = 0.35
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_PATH_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 KernelSpec = tuple[str, str, tuple[tuple[str, ...], ...]]  # id, canonical owner, signatures
-CANONICAL_KERNELS: tuple[KernelSpec, ...] = (
-    ("private-regular-file", "loopx/control_plane/runtime/private_permissions.py", (("S_ISREG", "lstat", "O_NOFOLLOW"), ("S_ISREG", "O_NOFOLLOW", "st_nlink"), ("S_ISREG", "st_uid", "st_mode"))),
-    ("windows-reparse-0x400", "loopx/control_plane/runtime/private_permissions.py", (("0x400", "st_file_attributes"), ("0x400", "reparse"), ("FILE_ATTRIBUTE_REPARSE_POINT",))),
-    ("atomic-json-write", "loopx/file_lock.py", (("os", "replace", "fsync"), ("mkstemp", "os", "replace"), ("json", "dump", "os", "replace"))),
-    ("bounded-regular-read", "loopx/capabilities/decision_context/profile.py", (("S_ISREG", "st_size", "read"), ("S_ISREG", "O_NONBLOCK", "read"), ("fstat", "S_ISREG", "read"))),
-    ("posix-open-flags", "loopx/control_plane/runtime/file_paths.py", (("getattr", "os", "O_NOFOLLOW"), ("O_RDONLY", "O_NOFOLLOW"), ("os", "open", "O_DIRECTORY"))),
-)
 
 @dataclass(frozen=True, slots=True)
 class HelperFingerprint:
@@ -75,7 +69,7 @@ def _sanitize_repo_path(raw: str) -> str:
     cleaned = raw.replace("\\", "/").strip()
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    if not cleaned or cleaned.startswith("/") or _DRIVE_RE.match(cleaned):
+    if not cleaned or cleaned.startswith("/") or _PATH_SCHEME_RE.match(cleaned):
         return ""
     parts = [part for part in cleaned.split("/") if part and part != "."]
     return "" if not parts or ".." in parts else "/".join(parts)
@@ -143,6 +137,15 @@ def _iter_diff_files(diff_text: str) -> Iterator[tuple[str, bool, set[int], dict
                 index += 1
         if file_path and added:
             yield file_path, is_new, added, new_lines
+
+
+def iter_added_python_paths(diff_text: str) -> tuple[str, ...]:
+    """Return deduplicated repository-relative Python paths with added lines."""
+    paths: dict[str, None] = {}
+    for file_path, _is_new, _added, _new_lines in _iter_diff_files(diff_text):
+        if file_path.lower().endswith(_PYTHON_EXTENSIONS):
+            paths.setdefault(file_path, None)
+    return tuple(paths)
 
 
 def _fingerprints_from_source(file_path: str, source: str, added_lines: set[int]) -> Iterator[HelperFingerprint]:
@@ -228,11 +231,11 @@ def extract_added_helper_fingerprints(diff_text: str, *, source_files: Mapping[s
     return tuple(fingerprints)
 
 
-def detect_duplicate_kernels(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD, source_files: Mapping[str, str] | None = None) -> tuple[DuplicateKernelFinding, ...]:
-    """Return shadow findings for canonical-kernel clones and cross-PR helper clones."""
+def detect_duplicate_kernels(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD, source_files: Mapping[str, str] | None = None, canonical_kernels: Sequence[KernelSpec] = ()) -> tuple[DuplicateKernelFinding, ...]:
+    """Return shadow findings for injected canonical kernels and cross-PR helper clones."""
     findings: list[DuplicateKernelFinding] = []
     for fingerprint in extract_added_helper_fingerprints(diff_text, source_files=source_files):
-        for kernel_id, owner, signatures in CANONICAL_KERNELS:
+        for kernel_id, owner, signatures in canonical_kernels:
             if fingerprint.path == owner:
                 continue
             signature = next((s for s in signatures if all(t in fingerprint.tokens for t in s)), ())
@@ -266,9 +269,9 @@ def detect_duplicate_kernels(diff_text: str, *, peer_fingerprints: Sequence[Help
     return tuple(findings)
 
 
-def evaluate_duplicate_kernels_shadow(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD, source_files: Mapping[str, str] | None = None) -> dict[str, Any]:
+def evaluate_duplicate_kernels_shadow(diff_text: str, *, peer_fingerprints: Sequence[HelperFingerprint] = (), similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD, source_files: Mapping[str, str] | None = None, canonical_kernels: Sequence[KernelSpec] = ()) -> dict[str, Any]:
     """Return a JSON-serializable, non-blocking shadow report."""
-    findings = detect_duplicate_kernels(diff_text, peer_fingerprints=peer_fingerprints, similarity_threshold=similarity_threshold, source_files=source_files)
+    findings = detect_duplicate_kernels(diff_text, peer_fingerprints=peer_fingerprints, similarity_threshold=similarity_threshold, source_files=source_files, canonical_kernels=canonical_kernels)
     return {
         "schema_version": "loopx_anti_entropy_duplicate_kernel_shadow_v0", "rule_id": DUPLICATE_KERNEL_RULE_ID,
         "shadow": True, "blocking": False, "similarity_threshold": similarity_threshold,

@@ -8,6 +8,9 @@ from loopx.capabilities.anti_entropy.duplicate_kernel import (
     DEFAULT_SIMILARITY_THRESHOLD, DUPLICATE_KERNEL_RULE_ID, detect_duplicate_kernels,
     evaluate_duplicate_kernels_shadow, extract_added_helper_fingerprints,
 )
+from loopx.capabilities.anti_entropy.loopx_duplicate_kernel_config import (
+    LOOPX_CANONICAL_KERNELS,
+)
 
 
 def _new_file_diff(path: str, body: str) -> str:
@@ -88,7 +91,7 @@ def _save_json_atomic(destination: Path, payload: dict[str, object]) -> None:
 
 def test_canonical_kernel_match_is_shadow_advisory() -> None:
     diff = _new_file_diff("loopx/control_plane/turn_driver/epoch_prefetch_io.py", _REPARSE_HELPER)
-    findings = detect_duplicate_kernels(diff)
+    findings = detect_duplicate_kernels(diff, canonical_kernels=LOOPX_CANONICAL_KERNELS)
     canonical = [f for f in findings if f.kind == "canonical_kernel"]
     assert len(canonical) == 1
     finding = canonical[0]
@@ -96,7 +99,7 @@ def test_canonical_kernel_match_is_shadow_advisory() -> None:
     assert (finding.path, finding.symbol, finding.line) == ("loopx/control_plane/turn_driver/epoch_prefetch_io.py", "_is_reparse_point", 1)
     assert (finding.similarity, finding.canonical_kernel) == (1.0, "windows-reparse-0x400")
     assert finding.canonical_owner == "loopx/control_plane/runtime/private_permissions.py"
-    report = evaluate_duplicate_kernels_shadow(diff)
+    report = evaluate_duplicate_kernels_shadow(diff, canonical_kernels=LOOPX_CANONICAL_KERNELS)
     assert (report["rule_id"], report["shadow"], report["blocking"]) == (DUPLICATE_KERNEL_RULE_ID, True, False)
     assert report["finding_count"] == len(findings)
     assert "/Users/" not in json.dumps(report, ensure_ascii=False)
@@ -104,7 +107,7 @@ def test_canonical_kernel_match_is_shadow_advisory() -> None:
 
 def test_other_canonical_kernels_are_matched() -> None:
     diff = _new_file_diff("loopx/mod_a.py", _BOUNDED_POSIX_HELPER) + _new_file_diff("loopx/mod_b.py", _ATOMIC_JSON_HELPER)
-    matched = {(f.path, f.canonical_kernel) for f in detect_duplicate_kernels(diff) if f.kind == "canonical_kernel"}
+    matched = {(f.path, f.canonical_kernel) for f in detect_duplicate_kernels(diff, canonical_kernels=LOOPX_CANONICAL_KERNELS) if f.kind == "canonical_kernel"}
     assert ("loopx/mod_a.py", "bounded-regular-read") in matched
     assert ("loopx/mod_a.py", "posix-open-flags") in matched
     assert ("loopx/mod_a.py", "private-regular-file") in matched
@@ -146,16 +149,32 @@ def test_cross_pr_renamed_clone_is_detected() -> None:
     assert any(f.kind == "cross_pr_clone" for f in detect_duplicate_kernels(same_location, peer_fingerprints=extract_added_helper_fingerprints(first)))
 
 def test_canonical_owner_is_not_flagged_as_clone() -> None:
-    findings = detect_duplicate_kernels(_new_file_diff("loopx/control_plane/runtime/private_permissions.py", _REPARSE_HELPER))
+    findings = detect_duplicate_kernels(
+        _new_file_diff("loopx/control_plane/runtime/private_permissions.py", _REPARSE_HELPER),
+        canonical_kernels=LOOPX_CANONICAL_KERNELS,
+    )
     assert not [f for f in findings if f.kind == "canonical_kernel" and f.canonical_kernel == "windows-reparse-0x400"]
 
 def test_paths_cannot_escape_repository_or_leak_absolute_paths() -> None:
     assert extract_added_helper_fingerprints(_new_file_diff("../../private/leak.py", _REPARSE_HELPER)) == ()
+    assert extract_added_helper_fingerprints(_new_file_diff("file:///Users/private/leak.py", _REPARSE_HELPER)) == ()
     peers = extract_added_helper_fingerprints(_new_file_diff("loopx/a.py", _REPARSE_HELPER))
     leaked = replace(peers[0], path="/Users/private/leak.py")
     found = detect_duplicate_kernels(_new_file_diff("loopx/b.py", _REPARSE_HELPER_RENAMED), peer_fingerprints=(leaked,))
     payload = json.dumps([f.to_dict() for f in found])
     assert "/Users/" not in payload and "private/leak" not in payload
+
+
+def test_engine_requires_injected_canonical_kernels() -> None:
+    diff = _new_file_diff("loopx/mod.py", _REPARSE_HELPER)
+    assert detect_duplicate_kernels(diff) == ()
+    custom = (("custom-kernel", "project/owner.py", (("lstat", "st_file_attributes", "0x400"),)),)
+    findings = detect_duplicate_kernels(diff, canonical_kernels=custom)
+    assert [(f.kind, f.canonical_kernel, f.canonical_owner) for f in findings] == [
+        ("canonical_kernel", "custom-kernel", "project/owner.py")
+    ]
+    report = evaluate_duplicate_kernels_shadow(diff, canonical_kernels=custom)
+    assert report["finding_count"] == 1 and report["blocking"] is False
 
 
 _REPARSE_ADDED = [f"+{line}" for line in _REPARSE_HELPER.splitlines()]
@@ -193,7 +212,7 @@ def test_deleted_line_starting_with_dashes_does_not_split_file() -> None:
 def test_wrapped_signature_and_nested_method_keep_complete_helpers() -> None:
     diff = _new_file_diff("loopx/control_plane/turn_driver/wrapped.py", _WRAPPED_REPARSE_HELPER)
     assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 1)]
-    assert [f.canonical_kernel for f in detect_duplicate_kernels(diff)] == ["windows-reparse-0x400"]
+    assert [f.canonical_kernel for f in detect_duplicate_kernels(diff, canonical_kernels=LOOPX_CANONICAL_KERNELS)] == ["windows-reparse-0x400"]
     nested = _new_file_diff("loopx/control_plane/turn_driver/nested.py", "class Store:\n" + textwrap.indent(_WRAPPED_REPARSE_HELPER, "    "))
     assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(nested)] == [("_is_reparse_point", 2)]
 
@@ -213,7 +232,7 @@ def test_modified_hunk_after_docstring_close_extracts_helper_from_source() -> No
     source = "\n".join(["def existing():", '    """', "    doc", '    """', *_REPARSE_HELPER.splitlines()]) + "\n"
     assert extract_added_helper_fingerprints(diff) == ()
     assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff, source_files={path: source})] == [("_is_reparse_point", 5)]
-    assert [f.canonical_kernel for f in detect_duplicate_kernels(diff, source_files={path: source})] == ["windows-reparse-0x400"]
+    assert [f.canonical_kernel for f in detect_duplicate_kernels(diff, source_files={path: source}, canonical_kernels=LOOPX_CANONICAL_KERNELS)] == ["windows-reparse-0x400"]
 
 def test_modified_file_string_fixture_does_not_yield_fake_helper() -> None:
     path = "loopx/control_plane/turn_driver/fixture.py"
@@ -221,4 +240,4 @@ def test_modified_file_string_fixture_does_not_yield_fake_helper() -> None:
     source = "\n".join(['FIXTURE = """', *(f"line {i}" for i in range(1, 5)), *_REPARSE_HELPER.splitlines(), '"""']) + "\n"
     assert extract_added_helper_fingerprints(diff) == ()
     assert extract_added_helper_fingerprints(diff, source_files={path: source}) == ()
-    assert detect_duplicate_kernels(diff, source_files={path: source}) == ()
+    assert detect_duplicate_kernels(diff, source_files={path: source}, canonical_kernels=LOOPX_CANONICAL_KERNELS) == ()
