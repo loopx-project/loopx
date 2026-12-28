@@ -982,8 +982,10 @@ def _repair_failed_turn(registry, root, req, result, *, resolver=None):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("conflicts,monitor", [(1, True), (2, True), (2, False)])
-def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatch, provider, conflicts, monitor):
+@pytest.mark.parametrize("conflicts,monitor,debit_race", [
+    (1, True, False), (2, True, False), (2, False, False), pytest.param(2, True, True, id="dual-race"),
+])
+def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatch, provider, conflicts, monitor, debit_race):
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
     from loopx.capabilities.native_chat.steward_turn import StewardTurnHost
     from loopx.cli_commands import turn_run_once
@@ -1037,6 +1039,27 @@ def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatc
             assert not service.admit(req, progress_settlement=changed)["resume_progress"], (field, key)
         for change in ({"pending_writeback": False}, {"writeback_attempt": {}}, {"later": []}):
             assert not service.admit(req, progress_settlement={**facts, **change})["resume_progress"]
+        if debit_race:
+            def stale_debit(*args, **kwargs):
+                identity = SettlementIdentity(kwargs["goal_id"], kwargs["agent_id"], tid, kwargs["turn_instance_id"])
+                return {"ok": False, "appended": False, "mode": "spend-slot", "dry_run": False,
+                        "error_code": StaleCanonicalQuotaSourceError.code, "effect_ref": kwargs["effect_ref"],
+                        "settlement_identity": identity.as_dict(), "reason": "stale preview"}
+
+            with monkeypatch.context() as patch:
+                patch.setattr(turn_run_once, "spend_quota_slot", stale_debit)
+                assert progress.settle_idle_progress(service, req["actor"])
+            current = progress._settlement_facts(service, turn, original, root)
+            assert current["journal"]["result_kind"] == "quota_spend_failed"
+            assert current["pending_spend"] and current["writeback_confirmed"]
+            assert service.admit(req, progress_settlement=current)["retry_spend"]
+            replayed = deepcopy(current)
+            replayed["inspection"]["last_recovery"]["actual"]["host_invoked"] = True
+            assert not service.admit(req, progress_settlement=replayed)["resume_progress"]
+            for change in ({"spend_refusal": {**current["spend_refusal"], "effect_ref": "other"}},
+                           {"pending_spend": False}, {"writeback_confirmed": False},
+                           {"inspection": {**current["inspection"], "last_recovery": None}}):
+                assert not service.admit(req, progress_settlement={**current, **change})["resume_progress"]
         # Recovery consumes this check. A fresh settlement should let the next
         # idle tick recheck admission without waiting out the polling interval.
         assert not pump_managed_session_monitors(runtime)
@@ -1054,7 +1077,11 @@ def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatc
     assert not progress.settle_idle_progress(service, req["actor"])
     recovered = progress.recovered_progress(store, turn, controller=runtime)
     assert recovered
-    if monitor:
+    if debit_race:
+        # A debit-only recovery publishes the committed receipt as a replay.
+        # Check actual writes and charges in the ledger below.
+        assert recovered["replayed"] and not any(recovered["effects"].values())
+    elif monitor:
         assert recovered["effects"]["host_invoked"] is False
         assert recovered["effects"]["state_written"] and recovered["effects"]["quota_spent"]
     else:

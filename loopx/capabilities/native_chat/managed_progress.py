@@ -636,7 +636,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
     kind = facts["journal"]["host_result_kind"]
     matches = (result.get("resume_turn_key") == key
                and (result.get("receipt") or {}).get("settlement_effect_id") == facts["identity"]["effect_id"])
-    if (matches and facts.get("retry_spend") is True and result.get("status") == "failed"
+    if (matches and result.get("status") == "failed"
             and result.get("result_kind") == "quota_spend_failed" and result.get("ok") is False
             and result.get("error_code") in (StaleCanonicalQuotaSourceError.code, QuotaRunIndexConflict.reason_code)):
         # This check consumed its bounded attempt. The next check must

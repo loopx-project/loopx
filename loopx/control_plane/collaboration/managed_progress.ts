@@ -44,8 +44,10 @@ function spendConflict(code: unknown): boolean {
 /** Chat retains the first failure. Only the latest journal can prove that
  * recovery itself hit a pre-write refusal, rather than a budget or IO failure. */
 function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: JsonObject, ref: string): boolean {
-  if (!spendConflict(failure.error_code) || failure.result_kind !== "quota_spend_failed" || facts.attempt !== null) return false;
+  const fromWrite = failure.result_kind === "writeback_failed" && failure.error_code === "quota_canonical_source_changed";
+  if (facts.attempt !== null || !(fromWrite || failure.result_kind === "quota_spend_failed" && spendConflict(failure.error_code))) return false;
   const last = inspection.last_recovery, refusal = jsonObject(facts.spend_refusal);
+  if (fromWrite && last === null) return false;
   if (last === null && failure.error_code === "index_digest_conflict" && refusal?.error_code === undefined) {
     return true; // Original index conflicts predate journalled refusal details.
   }
@@ -53,7 +55,8 @@ function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: Json
       || refusal.effect_ref !== ref || !spendConflict(refusal.error_code)) return false;
   if (last === null) return refusal.error_code === failure.error_code;
   const planned = jsonObject(jsonObject(last)?.planned), actual = jsonObject(jsonObject(last)?.actual);
-  return planned?.action === "continue" && planned.retry_failed === true && planned.resume_from === "quota_spend"
+  return planned?.action === "continue" && planned.retry_failed === true
+    && (planned.resume_from === "quota_spend" || fromWrite && planned.resume_from === "durable_writeback")
     && planned.reinvoke_host === false && actual?.status === "finished" && actual.journal_status === "failed"
     && actual.host_invoked === false;
 }
@@ -197,18 +200,18 @@ export function recoverableProgress(
 
   const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
-  // The host succeeded. Match the failed phase in both observations before
-  // rechecking its receipt and, for a write, the original lease generation.
+  // Chat records the original failure. A continuation can finish the write
+  // and then lose the debit race. Validate each phase against its own record.
   const rejected = observed && rejectedSettlement(failure, original);
   const retry = rejected && prior._automatic_continuation === true
-    && journal.result_kind === failure.result_kind && (replan || journal.host_result_kind === "validated_progress")
-    && rejectedSettlement(failure, inspection) && inspection.replay_legal === true;
+    && (replan || journal.host_result_kind === "validated_progress")
+    && rejectedSettlement(journal, inspection) && inspection.replay_legal === true;
   const spendRef = bound.effect_id + "#quota_spend";
-  const debitRace = retry && retryableDebit(facts, failure, inspection, spendRef);
+  const debitRace = retry && journal.result_kind === "quota_spend_failed" && retryableDebit(facts, failure, inspection, spendRef);
   const staleWrite = facts.pending_writeback === true && facts.later === undefined && (
     (interrupted && unpreparedWrite(failure, inspection, facts) && prior._automatic_continuation === true && journal.result_kind === "validated_progress"
       && journal.host_result_kind === journal.result_kind)
-    || (retry && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
+    || (retry && journal.result_kind === "writeback_failed" && inspection.last_recovery === null && failure.error_code === "quota_canonical_source_changed"
       && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null));
   // A repair is a validated request for further work, never a completed task.
   // Expiry alone says nothing about delivery. Require the same original prepared
