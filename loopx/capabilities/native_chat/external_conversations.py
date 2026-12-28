@@ -549,6 +549,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                         include_retained_result=turn.get("status") == "completed")
                 elif len(anchors) == 1:
                     proof = AntigravityAdapter.quota_failure_observation(cascade_id=native_session["upstream_thread_id"],
+                        project_request=session.get("project_context") is not None,
                         request_ref=row["request_ref"], message=row["message"], started_at=turn["started_at"],
                         completed_at=turn["completed_at"], input_anchor=anchors[0])
                     if proof is None:
@@ -1241,6 +1242,9 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                                                 message, event_sink)
             if response is not None:
                 return response
+            if session.get("agent_id") == "antigravity" and session["project_context"].get("audience") == "bound_owner":
+                from .manager_input import bound_project_input
+                message = bound_project_input(turn, message)
         if (session.get("agent_id") not in {"antigravity", "codex"} or session.get("steward_context") is None
                 or controller.project_contexts.conversation_bindings is None):
             return start_external_turn(controller.store, adapter, session, turn, message, event_sink)

@@ -36,7 +36,7 @@ from .identity_shapes import LARK_APP_ID_PATTERN
 from .inbox_reply import (
     SourceAuthorityVerifier, _message, reply_lark_event_inbox, update_lark_inbox_reply, verify_lark_inbox_reply,
 )
-from .manager_context import manager_failure_reply
+from .manager_context import FAILURES_WITH_PHASE_EVENTS, manager_failure_reply
 from .outbound import present_lark_conversation_text as _presentation_text
 from .post_delivery import attachment_reply
 from .private_answer_images import (
@@ -1550,7 +1550,7 @@ class LarkPrivateConversations(
         if turn["status"] == "failed":
             events = (
                 store.events_after(sid, tid, None)
-                if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed"} else []
+                if turn.get("error_code") in FAILURES_WITH_PHASE_EVENTS else []
             )
             has_attachments = bool(
                 turn.get("attachments") or native.get("attachments") or record.get("attachments")

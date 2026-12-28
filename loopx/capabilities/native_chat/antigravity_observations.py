@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -365,25 +366,49 @@ def observe_interrupted_answer(
         return None
 
 
-def _account_credit_failure(error: JsonMap) -> bool:
-    """The native account-level 429 carries no model id or service domain."""
-    if error.get("errorCode") != 429:
-        return False
-    details = error.get("rpcErrorDetails")
-    if not isinstance(details, list):
-        return False
-    for raw in details:
-        if not isinstance(raw, str):
-            continue
+def _quota_failure(error: JsonMap) -> tuple[JsonDict, object] | None:
+    """One typed provider classification for terminal notices and native proof."""
+    raw = error.get("rpcErrorDetails")
+    if not _is_strict_int(error.get("errorCode")) or error.get("errorCode") != 429 or not isinstance(raw, list):
+        return None
+    try:
+        details = [json.loads(item) for item in raw]
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if any(not _is_dict(item) for item in details):
+        return None
+    errors = [item for item in details if _is_dict(item)
+              and item.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"]
+    if len(errors) != 1:
+        return None
+    reason, domain = errors[0].get("reason"), errors[0].get("domain")
+    if reason == "INSUFFICIENT_G1_CREDITS_BALANCE" and domain in (None, "cloudcode-pa.googleapis.com"):
+        return {"quota_scope": "account_credits"}, None
+    info = errors[0].get("metadata")
+    if reason != "QUOTA_EXHAUSTED" or domain != "cloudcode-pa.googleapis.com" or not _is_dict(info):
+        return None
+    model = info.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    return {"model_id": model}, info.get("quotaResetTimeStamp")
+
+
+def terminal_quota_notice(error: object) -> JsonDict | None:
+    """Only a bounded display hint. It cannot establish no effects or capacity."""
+    quota = _quota_failure(error) if _is_dict(error) else None
+    if quota is None:
+        return None
+    fields, reset = quota
+    notice: JsonDict = {"method": "native/quota", "label": "原生助手额度已用尽",
+                        "scope": fields.get("quota_scope", "model")}
+    if isinstance(reset, str) and len(reset) <= 40:
         try:
-            detail = json.loads(raw)
+            instant = datetime.fromisoformat(reset)
+            if instant.tzinfo is not None:
+                notice["reset_at"] = instant.isoformat()
         except ValueError:
-            continue
-        if (_is_dict(detail) and detail.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
-                and detail.get("reason") == "INSUFFICIENT_G1_CREDITS_BALANCE"
-                and detail.get("domain") in (None, "cloudcode-pa.googleapis.com")):
-            return True
-    return False
+            pass
+    return notice
 
 
 def _is_transient_network_step_error(error_message: JsonMap) -> bool:
@@ -391,7 +416,7 @@ def _is_transient_network_step_error(error_message: JsonMap) -> bool:
     if not _is_dict(error_message) or error_message.get("shouldShowUser") is False:
         return False
     error = error_message.get("error")
-    if not _is_dict(error) or _account_credit_failure(error):
+    if not _is_dict(error):
         return False
     code = error.get("errorCode")
     if _is_strict_int(code) and (400 <= code < 500 or code in _NON_TRANSIENT_GRPC_CODES):
@@ -610,23 +635,8 @@ def observe_quota_failure(
             return None
         execution, created_at, digest = verified
         error = _opt_dict(_opt_dict(terminal["errorMessage"])["error"])
-        raw_details = error.get("rpcErrorDetails", [])
-        if not isinstance(raw_details, list):
-            return None
-        details = [json.loads(value) for value in raw_details]
-        if any(not _is_dict(v) for v in details):
-            return None
-        quota = [
-            v
-            for v in details
-            if _is_dict(v)
-            and v.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
-            and v.get("domain") == "cloudcode-pa.googleapis.com"
-            and v.get("reason") == "QUOTA_EXHAUSTED"
-        ]
-        quota_model = _subdict(quota[0], "metadata").get("model") if len(quota) == 1 else None
-        account_credit = _account_credit_failure(error)
-        if not account_credit and (error.get("errorCode") != 429 or not isinstance(quota_model, str) or not quota_model):
+        quota = _quota_failure(error)
+        if quota is None:
             return None
         return {
             "thread_id": cascade_id,
@@ -636,7 +646,7 @@ def observe_quota_failure(
             "start_step_index": start,
             "total_steps": total,
             "input_sha256": digest,
-            **({"quota_scope": "account_credits"} if account_credit else {"model_id": quota_model}),
+            **quota[0],
             "pre_execution_quota_failure": True,
             "only_original_user_item": True,
             "latest_input_verified": True,
@@ -685,7 +695,7 @@ def observe_metadata_review_capacity(
         latest = [step for _, step in latest_indexed]
         errors = [_subdict(_subdict(step, "errorMessage"), "error") for step in latest
                   if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE"]
-        exhausted = any(_account_credit_failure(error)
+        exhausted = any(_quota_failure(error) is not None
                         or str(error.get("userErrorMessage") or "").startswith("Individual quota reached.")
                         for error in errors)
         planner = _subdict(latest[-1], "plannerResponse")

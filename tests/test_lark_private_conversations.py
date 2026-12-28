@@ -3142,3 +3142,90 @@ def test_resolve_private_steward_lane_auto_forks_when_antigravity_lobby_cascade_
         assert probed == []
         assert auto_topic is False
         assert source == base_source
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_bound_project_waits_for_native_quota_before_one_continuation(
+    fast_ordinary, language_server, monkeypatch, stop,  # noqa: F811
+):
+    from datetime import timedelta, timezone
+    from loopx.capabilities.native_chat import external_conversations
+
+    store, runtime, provider, transport = connect(fast_ordinary)
+    binding = transport.bindings.configure(transport_ref="notes-app",
+        project_ref=runtime.project_contexts.available()[0]["project_ref"], executor_endpoint_id="antigravity")
+    language_server.update(quota_error_indices=[0], quota_fraction=0)
+    event = provider.event("notes-app", "project-quota", 'Inspect "this" project')
+    transport.admit("notes-app", event)
+    ref = identity_ref(binding["provider_ref"], event["message_id"])
+    original = transport.core.read_request(ref)
+    sid, tid = original["session_id"], original["turn_id"]
+    failed = runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=15)
+    assert failed["status"] == "failed" and failed["error_code"] == "antigravity_step_error"
+    path = transport.root / f"{ref}.json"
+    transport.reconcile_request(path)
+
+    class Ahead(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(seconds=65)
+
+    monkeypatch.setattr(external_conversations, "datetime", Ahead)
+    transport.reconcile_request(path)
+    waiting = transport.core.read_request(ref)
+    assert waiting.get("metadata_quota_wait") and language_server["sent_count"] == 1
+    assert "额度" in provider.writes[-1][1] and "不会自动重放" not in provider.writes[-1][1]
+    language_server.update(quota_fraction=1)
+    transport.reconcile_request(path)
+    assert language_server["sent_count"] == 1
+    if stop:
+        transport.admit("notes-app", provider.event("notes-app", "stop-before-reset", "/stop"))
+    language_server.update(quota_reset=(datetime.now(timezone.utc) + timedelta(days=8)).isoformat())
+    transport.reconcile_request(path)
+    resumed = transport.core.read_request(ref)
+    if stop:
+        assert resumed["turn_id"] == tid and not resumed.get("context_recovery") and language_server["sent_count"] == 1
+        return
+    assert resumed["context_recovery"]["quota_attempt"] == 1
+    assert runtime.wait_for_turn(session_id=sid, turn_id=resumed["turn_id"], timeout_sec=15)["status"] == "completed"
+    transport.reconcile_request(path)
+    assert transport.core.read_request(ref)["delivery_verified"]
+    assert store.load_turn(sid, tid) == failed and language_server["sent_count"] == 2
+
+
+def test_typed_quota_notice_never_exposes_diagnostics_or_changes_admission():
+    from loopx.capabilities.native_chat.antigravity_observations import terminal_quota_notice
+    from loopx.extensions.lark.manager_context import manager_failure_reply
+
+    detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "domain": "cloudcode-pa.googleapis.com",
+              "reason": "QUOTA_EXHAUSTED", "metadata": {"model": "private-model", "uiMessage": "PRIVATE",
+              "quotaResetTimeStamp": "2026-01-02T03:04:05Z"}}
+    error = {"errorCode": 429, "userErrorMessage": "Individual quota reached. PRIVATE",
+             "rpcErrorDetails": [json.dumps(detail), json.dumps({"@type": "type.googleapis.com/google.rpc.RetryInfo"})]}
+    notice = terminal_quota_notice(error)
+    assert notice and "PRIVATE" not in str(notice) and "private-model" not in str(notice)
+    events = [{"kind": "agent.phase", "payload": notice}]
+    failed = {"error_code": "antigravity_step_error", "error": "PRIVATE"}
+    kind, reply = manager_failure_reply(failed, phase_events=events)
+    local = datetime.fromisoformat("2026-01-02T03:04:05Z").astimezone()
+    assert kind == "processing_failed" and "PRIVATE" not in reply and local.strftime("%m-%d %H:%M %z") in reply
+    events.append({"kind": "agent.phase", "payload": {"method": "native/error"}})
+    assert "额度" not in manager_failure_reply(failed, phase_events=events)[1]
+    for invalid in ([], ["bad"], [json.dumps(dict(detail, metadata="bad"))],
+                    [json.dumps(dict(detail, domain="foreign.invalid"))], [json.dumps(detail)] * 2):
+        assert terminal_quota_notice(dict(error, rpcErrorDetails=invalid)) is None
+    assert terminal_quota_notice(dict(error, errorCode=503)) is None
+    detail["metadata"]["quotaResetTimeStamp"] = "PRIVATE"
+    assert "reset_at" not in terminal_quota_notice(dict(error, rpcErrorDetails=[json.dumps(detail)]))
+
+
+def test_project_native_frame_binds_exact_source_message_and_suffix():
+    from loopx.capabilities.native_chat.manager_input import project_input_matches, project_turn_input, manager_input_matches
+
+    ref = "a" * 24
+    message = 'Inspect "this"\nProject request ' + "b" * 24 + ' (JSON string):\n"other"'
+    prompt = project_turn_input(message, request_ref=ref)
+    assert project_input_matches(prompt, message=message, request_ref=ref)
+    assert not manager_input_matches(prompt, message=message, request_ref=ref)
+    assert not project_input_matches(prompt, message=message, request_ref="b" * 24)
+    assert not project_input_matches(prompt, message="other", request_ref="b" * 24)
+    assert not project_input_matches(prompt + "extra", message=message, request_ref=ref)

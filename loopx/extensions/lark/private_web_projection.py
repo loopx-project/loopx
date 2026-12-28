@@ -25,7 +25,7 @@ from ...presentation.renderers.conversation_status_markdown import render_conver
 from .conversation_identity import identity_ref, lark_private_source
 from .inbox_reactions import _reconcile_outbound_input_reactions
 from .inbox_reply import verify_lark_inbox_reply
-from .manager_context import manager_failure_reply
+from .manager_context import FAILURES_WITH_PHASE_EVENTS, manager_failure_reply
 from .outbound import present_lark_conversation_text as _presentation_text
 
 if TYPE_CHECKING:
@@ -319,7 +319,7 @@ class PrivateWebProjectionMixin:
                 failed_turns.add(turn_id)
                 phase_events = (
                     store.events_after(session_id, turn_id, None)
-                    if turn.get("error_code") in {"host_gate", "response_timeout", "resume_failed"} else []
+                    if turn.get("error_code") in FAILURES_WITH_PHASE_EVENTS else []
                 )
                 failure = ("服务在处理此请求时重启，本轮未完成。详情可在 App 的原会话查看。"
                            if turn.get("error_code") == "server_restarted"
