@@ -256,3 +256,77 @@ def test_retry_evidence_from_active_clock_controls_pair_eligibility(tmp_path):
         summary = summarize_ablation_results(**study)
         assert summary["schedule_complete"] is (retries == 0)
         assert len(summary["abba_pairs"]) == 1 - retries
+
+
+@pytest.mark.parametrize(
+    "field,limit,axis",
+    [
+        ("control_plane_seconds", 360, "wall_clock_control_plane_tax"),
+        ("control_plane_tool_steps", 3, "loopx_cli_tool_step_tax"),
+        ("control_plane_token_steps", 400_000, "loopx_cli_context_token_steps_tax"),
+    ],
+)
+@pytest.mark.parametrize("index", [0, 1, 2, 3])
+def test_one_slot_at_limit_cannot_be_diluted_by_its_partner(index, field, limit, axis):
+    study = _study()
+    row = study["slot_results"][index]
+    row[field] = limit
+    summary = summarize_ablation_results(**study)
+    assert summary["schedule_complete"]
+    assert summary["abba_pairs"][0]["abba_paired_net_gain"] == 23.5
+    arm = summary["arms"][row["arm_id"]]
+    tools = arm["tool_call_efficiency"]
+    context = arm["context_occupancy_efficiency"]
+    assert arm["control_plane_overhead_ratio"] < 0.05
+    assert tools["control_plane_tool_step_ratio"] < 0.05
+    assert context["control_plane_token_steps_share"] < 0.05
+    assert not summary["all_arms_three_dim_control_plane_verified"]
+    assert summary["all_arms_control_plane_under_5pct"] is (field != "control_plane_seconds")
+    assert tools["control_plane_tool_step_under_5pct"] is (field != "control_plane_tool_steps")
+    assert context["control_plane_context_under_5pct"] is (field != "control_plane_token_steps")
+    assert arm["three_dim_overhead_status"] == "fail"
+    assert arm["over_limit_slots"] == {axis: [row["slot_index"]]}
+    assert f"{axis} at slots {row['slot_index']}" in render_ablation_markdown(summary)
+    row[field] = limit - 1
+    assert summarize_ablation_results(**study)["all_arms_three_dim_control_plane_verified"]
+
+
+def test_unknown_cost_does_not_hide_a_known_breach_or_imply_zero():
+    study = _study()
+    first, second = study["slot_results"][1:3]
+    del first["control_plane_tool_steps"]
+    second["control_plane_tool_steps"] = 4
+    arm = summarize_ablation_results(**study)["arms"]["arm1_auto_fold"]
+    assert arm["three_dim_overhead_status"] == "fail"
+    assert arm["tool_call_efficiency"]["control_plane_tool_step_ratio"] is None
+    assert arm["tool_call_efficiency"]["control_plane_tool_step_under_5pct"] is False
+    assert arm["unmeasured_control_plane_boundaries"] == ["loopx_cli_tool_step_tax"]
+    assert arm["over_limit_slots"] == {"loopx_cli_tool_step_tax": [second["slot_index"]]}
+
+
+def test_reverse_repeats_use_plan_indices_and_unrounded_token_counts():
+    study = _study()
+    plan = build_abba_schedule(
+        checkpoint_sha256="a" * 64,
+        arm_ids=("arm0_baseline", "arm1_auto_fold"),
+        slot_budget=SlotBudgetPolicy(),
+        blocks=2,
+        reverse_order=True,
+    )
+    # Both adjacent counts render as 5%. Only the exact boundary fails.
+    n = 10**17
+    rows = [
+        dict(study["slot_results"][0], **slot, cumulative_token_steps=20 * n,
+             control_plane_token_steps=n - 1)
+        for slot in plan["slots"]
+    ]
+    study.update(plan=plan, slot_results=rows)
+    assert summarize_ablation_results(**study)["all_arms_three_dim_control_plane_verified"]
+    for index in (0, 7):
+        rows[index]["control_plane_token_steps"] = n
+    summary = summarize_ablation_results(**study)
+    assert len(summary["abba_pairs"]) == 2
+    assert not summary["all_arms_three_dim_control_plane_verified"]
+    assert summary["arms"]["arm1_auto_fold"]["over_limit_slots"] == {
+        "loopx_cli_context_token_steps_tax": [1, 8]
+    }

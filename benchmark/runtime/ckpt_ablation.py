@@ -687,6 +687,46 @@ def _share(part: float | None, total: float | None) -> float | None:
     return part / total if part is not None and total else None
 
 
+@dataclass(frozen=True)
+class _OverheadAxis:
+    control: int | float | None
+    total: int | float | None
+    ratio: float | None
+    over_limit_slots: list[int]
+
+    @property
+    def under_limit(self) -> bool | None:
+        if self.over_limit_slots:
+            return False
+        # The weighted display ratio can round to 5% even when every slot is below it.
+        return None if self.ratio is None else math.isfinite(self.ratio)
+
+
+def _overhead_axis(
+    rows: list[dict[str, Any]], control_field: str, total_field: str, coverage_mode: str,
+) -> _OverheadAxis:
+    """Keep weighted costs for reporting, but enforce the limit in every slot."""
+    seconds = total_field == "active_compute_seconds"
+    measured = coverage_mode != "unmeasured" if seconds else coverage_mode == "full_control_plane_cli"
+
+    def costs(samples: list[dict[str, Any]]) -> tuple[int | float | None, int | float | None]:
+        control = _observed_total(samples, control_field, seconds=seconds)
+        total = (
+            _active_seconds(samples, coverage_mode) if seconds
+            else _observed_total(samples, total_field, positive=True)
+        )
+        return control, total
+
+    control, total = costs(rows)
+    violations: list[int] = []
+    if measured:
+        for row in rows:
+            part, size = costs([row])
+            if part is not None and size is not None and part * 20 >= size:
+                violations.append(row["slot_index"])
+    return _OverheadAxis(control, total, _share(control, total) if measured else None, violations)
+
+
 def summarize_ablation_results(
     *,
     plan: dict[str, Any],
@@ -759,11 +799,11 @@ def summarize_ablation_results(
         coverage_mode = _resolve_arm_coverage_mode(rows)
         if evidence_tier == "deterministic_smoke" and coverage_mode == "full_control_plane_cli":
             coverage_mode = "wrapper_only"
-        ctrl_sec = _observed_total(rows, "control_plane_seconds", seconds=True)
+        time_tax = _overhead_axis(rows, "control_plane_seconds", "active_compute_seconds", coverage_mode)
+        tool_tax = _overhead_axis(rows, "control_plane_tool_steps", "total_tool_steps", coverage_mode)
+        context_tax = _overhead_axis(rows, "control_plane_token_steps", "cumulative_token_steps", coverage_mode)
         wall_sec = _observed_total(rows, "total_wall_seconds", seconds=True)
         paused_sec = _observed_total(rows, "paused_quota_wait_seconds", seconds=True)
-        active_sec = _active_seconds(rows, coverage_mode)
-        overhead_ratio = _share(ctrl_sec, active_sec) if coverage_mode != "unmeasured" else None
 
         cached_in = sum(int(r.get("cached_input_tokens", 0)) for r in rows)
         uncached_in = sum(int(r.get("uncached_input_tokens", 0)) for r in rows)
@@ -774,30 +814,24 @@ def summarize_ablation_results(
         uncached = _observed_total(rows, "uncached_input_tokens")
         total_input = cached + uncached if cached is not None and uncached is not None else None
 
-        total_tool_steps = _observed_total(rows, "total_tool_steps", positive=True)
-        cp_tool_steps = _observed_total(rows, "control_plane_tool_steps")
         wasted_tool_steps = _observed_total(rows, "wasted_tool_steps")
         total_positive_gain = sum(max(0.0, d) for d in net_deltas)
-        cumulative_token_steps = _observed_total(rows, "cumulative_token_steps", positive=True)
         usage_steps_total = _observed_total(rows, "usage_steps_done")
-        cp_token_steps = _observed_total(rows, "control_plane_token_steps")
         oversized_tokens = _observed_total(rows, "oversized_tool_output_tokens")
         oversized_token_steps = _observed_total(rows, "oversized_tool_output_token_steps")
 
-        full = coverage_mode == "full_control_plane_cli"
-        cp_tool_ratio = _share(cp_tool_steps, total_tool_steps) if full else None
-        cp_token_steps_share = _share(cp_token_steps, cumulative_token_steps) if full else None
-        ratios = {
-            "wall_clock_control_plane_tax": overhead_ratio,
-            "loopx_cli_tool_step_tax": cp_tool_ratio,
-            "loopx_cli_context_token_steps_tax": cp_token_steps_share,
+        axes = {
+            "wall_clock_control_plane_tax": time_tax,
+            "loopx_cli_tool_step_tax": tool_tax,
+            "loopx_cli_context_token_steps_tax": context_tax,
         }
-        unmeasured_boundaries = [key for key, value in ratios.items() if value is None]
+        unmeasured_boundaries = [key for key, axis in axes.items() if axis.ratio is None]
+        over_limit_slots = {key: axis.over_limit_slots for key, axis in axes.items() if axis.over_limit_slots}
         if coverage_mode == "unmeasured":
             three_dim_status = "unmeasured"
-        elif any(value >= 0.05 for value in ratios.values() if value is not None):
+        elif any(axis.under_limit is False for axis in axes.values()):
             three_dim_status = "fail"
-        elif not full:
+        elif coverage_mode != "full_control_plane_cli":
             three_dim_status = "partial_wrapper_only"
         elif unmeasured_boundaries:
             three_dim_status = "incomplete_full_cli_metrics"
@@ -824,39 +858,40 @@ def summarize_ablation_results(
             "dead_end_attempts": repeated_attempts,
             "total_post_ckpt_attempts": total_attempts,
             "dead_end_repeat_rate": round(repeated_attempts / total_attempts, 6) if total_attempts else 0.0,
-            "control_plane_seconds": ctrl_sec,
+            "control_plane_seconds": time_tax.control,
             "total_wall_seconds": wall_sec,
-            "active_compute_seconds": active_sec,
+            "active_compute_seconds": time_tax.total,
             "paused_quota_wait_seconds": paused_sec,
             "quota_pause_count": _observed_total(rows, "quota_pause_count"),
-            "control_plane_overhead_ratio": overhead_ratio,
-            "control_plane_under_5pct": overhead_ratio is not None and overhead_ratio < 0.05,
+            "control_plane_overhead_ratio": time_tax.ratio,
+            "control_plane_under_5pct": time_tax.under_limit is True,
             "control_plane_coverage_mode": coverage_mode,
             "three_dim_overhead_status": three_dim_status,
             "three_dim_overhead_under_5pct": three_dim_status == "pass",
             "unmeasured_control_plane_boundaries": unmeasured_boundaries,
+            "over_limit_slots": over_limit_slots,
             "tool_call_efficiency": {
-                "total_tool_steps": total_tool_steps,
-                "control_plane_tool_steps": cp_tool_steps,
-                "control_plane_tool_step_ratio": cp_tool_ratio,
-                "control_plane_tool_step_under_5pct": cp_tool_ratio < 0.05 if cp_tool_ratio is not None else None,
+                "total_tool_steps": tool_tax.total,
+                "control_plane_tool_steps": tool_tax.control,
+                "control_plane_tool_step_ratio": tool_tax.ratio,
+                "control_plane_tool_step_under_5pct": tool_tax.under_limit,
                 "wasted_tool_steps": wasted_tool_steps,
-                "wasted_tool_step_rate": _share(wasted_tool_steps, total_tool_steps),
-                "tool_steps_per_score_gain": _share(total_tool_steps, total_positive_gain),
+                "wasted_tool_step_rate": _share(wasted_tool_steps, tool_tax.total),
+                "tool_steps_per_score_gain": _share(tool_tax.total, total_positive_gain),
             },
             "context_occupancy_efficiency": {
-                "cumulative_token_steps": cumulative_token_steps,
+                "cumulative_token_steps": context_tax.total,
                 "usage_steps_total": usage_steps_total,
-                "mean_step_context_tokens": _share(cumulative_token_steps, usage_steps_total),
+                "mean_step_context_tokens": _share(context_tax.total, usage_steps_total),
                 "control_plane_context_tokens": _observed_total(rows, "control_plane_context_tokens"),
-                "control_plane_token_steps": cp_token_steps,
-                "control_plane_token_steps_share": cp_token_steps_share,
-                "control_plane_context_under_5pct": cp_token_steps_share < 0.05 if cp_token_steps_share is not None else None,
+                "control_plane_token_steps": context_tax.control,
+                "control_plane_token_steps_share": context_tax.ratio,
+                "control_plane_context_under_5pct": context_tax.under_limit,
                 "oversized_tool_output_count": _observed_total(rows, "oversized_tool_output_count"),
                 "oversized_tool_output_tokens": oversized_tokens,
                 "oversized_tool_output_share": _share(oversized_tokens, _observed_total(rows, "total_tool_output_tokens")),
                 "oversized_tool_output_token_steps": oversized_token_steps,
-                "oversized_tool_output_token_steps_share": _share(oversized_token_steps, cumulative_token_steps),
+                "oversized_tool_output_token_steps_share": _share(oversized_token_steps, context_tax.total),
             },
             "cache_and_prefill_efficiency": {
                 "cold_prefill_tokens": cold_prefill,
@@ -1003,6 +1038,13 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
             f"{percent(arm['control_plane_overhead_ratio'])} | {cp_tool_str} | {cp_ts_str} | {ov_ts_str} | "
             f"{cp_ratio_str} | {arm['peak_context_tokens']} | `{arm['billing_usd']}` |"
         )
+    breaches = [
+        f"- {axis} at slots {', '.join(map(str, indices))}"
+        for arm in summary["arms"].values()
+        for axis, indices in arm.get("over_limit_slots", {}).items()
+    ]
+    if breaches:
+        lines.extend(["", "## Slots at or above 5% (table shows weighted arm ratios)", "", *breaches])
     lines.extend(["", "## ABBA Paired Deltas vs Baseline", ""])
     for pair in summary["abba_pairs"]:
         lines.append(
