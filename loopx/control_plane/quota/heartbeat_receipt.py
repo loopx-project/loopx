@@ -11,7 +11,6 @@ from ...rollout_event_log import (
     _append_rollout_event_line,
     build_rollout_event,
     iter_rollout_events,
-    load_rollout_events,
     rollout_event_log_path,
 )
 from ..content_digest import ENVELOPED_SHA256_PATTERN
@@ -90,39 +89,33 @@ def _event_matches_goal_ref(
     )
 
 
-def _agent_heartbeat_receipt_events(
-    events: list[dict[str, object]],
-    *,
-    goal_id: str,
-    agent_id: str,
-    goal_ref: Mapping[str, object] | None,
+def _committed_agent_events(
+    log_path: Path, *, goal_id: str, agent_id: str,
+    goal_ref: Mapping[str, object] | None, turn_instance_id: str | None,
 ) -> list[dict[str, object]]:
-    expected_goal_ref = _expected_goal_ref(goal_id, goal_ref)
+    """Read in append order at the caller's fence, including non-guard takeover evidence."""
+    expected = _expected_goal_ref(goal_id, goal_ref)
     return [
-        event
-        for event in events
-        if event.get("event_kind") == "quota_should_run"
-        and str(event.get("goal_id") or "") == goal_id
+        event for event in iter_rollout_events(log_path, committed_only=True, run_id=turn_instance_id)
+        if str(event.get("goal_id") or "") == goal_id
         and str(event.get("agent_id") or "") == agent_id
-        and _event_matches_goal_ref(event, expected_goal_ref)
+        and _event_matches_goal_ref(event, expected)
     ]
 
 
 def _heartbeat_receipt_events(
-    events: list[dict[str, object]],
-    *,
-    goal_id: str,
-    agent_id: str,
-    turn_instance_id: str,
-    goal_ref: Mapping[str, object] | None,
+    log_path: Path, *, goal_id: str, agent_id: str,
+    goal_ref: Mapping[str, object] | None, turn_instance_id: str,
 ) -> list[dict[str, object]]:
-    return [
-        event
-        for event in _agent_heartbeat_receipt_events(
-            events, goal_id=goal_id, agent_id=agent_id, goal_ref=goal_ref,
-        )
-        if str(event.get("run_id") or "") == turn_instance_id
-    ]
+    if not turn_instance_id:
+        return []
+    return _guard_events(_committed_agent_events(
+        log_path, goal_id=goal_id, agent_id=agent_id, goal_ref=goal_ref, turn_instance_id=turn_instance_id,
+    ))
+
+
+def _guard_events(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [event for event in events if event.get("event_kind") == "quota_should_run"]
 
 
 def heartbeat_receipt_request_subject(event: Mapping[str, object] | None) -> dict[str, object] | None:
@@ -269,12 +262,9 @@ def find_heartbeat_receipt(
     turn_instance_id: str,
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object] | None:
-    events = list(iter_rollout_events(
-        rollout_event_log_path(runtime_root, goal_id), committed_only=True,
-    ))
     event, _ = _effective_heartbeat_receipt(
         _heartbeat_receipt_events(
-            events,
+            rollout_event_log_path(runtime_root, goal_id),
             goal_id=goal_id,
             agent_id=agent_id,
             turn_instance_id=turn_instance_id,
@@ -477,9 +467,8 @@ def ensure_turn_heartbeat_settlement_receipt(
     with exclusive_cross_runtime_file_lock(
         log_path, operation="bind_heartbeat_settlement_receipt"
     ):
-        events = load_rollout_events(log_path)
         matching = _heartbeat_receipt_events(
-            events,
+            log_path,
             goal_id=identity.goal_id,
             agent_id=identity.agent_id,
             turn_instance_id=identity.turn_instance_id,
@@ -612,9 +601,8 @@ def retain_pending_heartbeat_action_selection(
     with exclusive_cross_runtime_file_lock(
         log_path, operation="retain_heartbeat_action_selection"
     ):
-        events = load_rollout_events(log_path)
         matching = _heartbeat_receipt_events(
-            events,
+            log_path,
             goal_id=goal_id,
             agent_id=agent_id,
             turn_instance_id=turn_instance_id,
@@ -727,9 +715,8 @@ def upgrade_identityless_heartbeat_receipt(
     with exclusive_cross_runtime_file_lock(
         log_path, operation="upgrade_heartbeat_receipt_identity"
     ):
-        events = load_rollout_events(log_path)
         matching = _heartbeat_receipt_events(
-            events,
+            log_path,
             goal_id=goal_id,
             agent_id=agent_id,
             turn_instance_id=turn_instance_id,
@@ -859,11 +846,10 @@ def requalify_bound_heartbeat_receipt(
     log_path = rollout_event_log_path(runtime_root, goal_id)
     with ExitStack() as locks:
         locks.enter_context(exclusive_cross_runtime_file_lock(log_path, operation="requalify_heartbeat_work"))
-        events = load_rollout_events(log_path)
-        original, observed_binding = _effective_heartbeat_receipt(_heartbeat_receipt_events(
-            events, goal_id=goal_id, agent_id=agent_id,
-            turn_instance_id=turn_instance_id, goal_ref=goal_ref,
-        ))
+        events = _committed_agent_events(
+            log_path, goal_id=goal_id, agent_id=agent_id, turn_instance_id=turn_instance_id, goal_ref=goal_ref,
+        )
+        original, observed_binding = _effective_heartbeat_receipt(_guard_events(events))
         original_details_value = original.get("details") if original else None
         original_details = original_details_value if isinstance(original_details_value, Mapping) else {}
         # Snapshot only the changed-generation path. The TS receipt owner alone
@@ -886,16 +872,11 @@ def requalify_bound_heartbeat_receipt(
             and original_details.get("prepared_lease_key_sha256")
             and not details.get("prepared_lease_key_sha256")
         ):
-            expected_ref = _expected_goal_ref(goal_id, goal_ref)
             expected_effect_id = observed_binding[2]
             turn_kinds = {
                 event.get("event_kind")
                 for event in events
-                if str(event.get("goal_id") or "") == goal_id
-                and str(event.get("agent_id") or "") == agent_id
-                and str(event.get("run_id") or "") == turn_instance_id
-                and _event_matches_goal_ref(event, expected_ref)
-                and isinstance(event.get("details"), Mapping)
+                if isinstance(event.get("details"), Mapping)
                 and str(event["details"].get("settlement_effect_id") or "").strip() == expected_effect_id
             }
             if "todo_complete" in turn_kinds and not (turn_kinds & {"refresh_state", "quota_spend", "todo_supersede"}):

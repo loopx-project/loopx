@@ -18,7 +18,7 @@ from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.todos.todo_semantics import advancement_snapshot_digest
 from ...control_plane.turn_driver.loop_controller import (
     ScheduledTurnCheck, ValidatedTurnReceipt, continuation_candidates, continuation_decision, scheduled_turn_followups,
-    resolve_validated_progress_continuation_step,
+    progress_identity, resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from ...control_plane.work_items.work_lane import operator_inbox_capability
@@ -42,7 +42,7 @@ from .managed_retry import (
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, _retry_across_executors, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, reviewed_worker,
-    recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
+    owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
 from .startup_timing import slow_startup
@@ -60,6 +60,7 @@ from .steward_monitor_turns import (
     latest_advancement_attempt,
     resolve_advancement_attempt_id,
 )
+from .steward_turn_common import native_steward_client_id
 
 if TYPE_CHECKING:
     from .managed_history import ManagedHistory
@@ -465,6 +466,7 @@ def _next_advancement(
     effects = {effect for _, effect in prefix.values()}
     if len(keys) != len(prefix) or len(effects) != len(prefix):
         return None
+    session = None
     slots = []
     for step in range(steps):
         if step in prefix:
@@ -473,9 +475,22 @@ def _next_advancement(
         cache: dict[str, Mapping[str, object] | None] = {}
         past = index is not None and index.has_later_attempt(base, step)
         probe = None if past else recover
-        candidate_operation = resolve_advancement_attempt_id(
-            store, actor, operation, cache=cache, controller=controller, recheck=probe if choices else None,
-        )
+        precommit = operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+        # Read back existing progress before considering a new dispatch. A
+        # successful retry does not need permission to retry its parent again.
+        recorded, parents = index.retry_progress(operation, precommit) if index is not None else (None, ())
+        if recorded:
+            for token in parents:
+                client = native_steward_client_id(actor, token)
+                turn = store.turn_for_client(actor["session_id"], client)
+                if not turn or turn.get("client_turn_id") != client:
+                    return None
+                cache[token] = turn
+            candidate_operation = None
+        else:
+            candidate_operation = resolve_advancement_attempt_id(
+                store, actor, operation, cache=cache, controller=controller, recheck=probe if choices else None,
+            )
         if candidate_operation is not None:
             if index is not None and index.missing_attempt_is_gap(base, step, candidate_operation):
                 return None  # A previously discovered successor disappeared.
@@ -484,21 +499,31 @@ def _next_advancement(
             break
         # Include the same bounded retries on later steps as on the first.
         primary = cache.get(operation)
-        precommit_checked = (operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX) in cache
+        precommit_checked = not recorded and precommit in cache
         if (index is not None and index.unretried_progress(operation)
                 and (_completed_native_execution(primary) or {}).get("result_kind") == "validated_progress"):
-            # The primary was just re-read. A speculative retry miss scans the entire session.
             latest_op, latest = operation, primary
         else:
             latest_entry = latest_advancement_attempt(store, actor, operation, cache, index=index)
             latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
             if index is not None and index.has_later_quota_retry(operation, latest_op):
                 return None  # The contiguous read stopped before a recorded retry.
+        if recorded:
+            if latest is None or progress_identity(_completed_native_execution(latest) or {}) != recorded:
+                return None  # Discovery changed. Recheck on a fresh wake.
+            # Check every occupied request, including the contiguous quota retries.
+            # A failure before dispatch may have no native result of its own.
+            if session is None:
+                session = store.load_session(actor["session_id"]) or {}
+            for token, turn in cache.items():
+                if turn is None:  # First unoccupied quota slot.
+                    continue
+                owner = retained_choice_owner(store, session, actor, turn)
+                if not owns_attempt(owner, turn, token, choices, todo_id=None if choices else recorded[2]):
+                    return None
+            probe = None
         if (latest is not None and primary is not None
-                and (latest is primary or (
-                    latest_op == operation + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
-                    and not precommit_checked
-                ))):
+                and (latest is primary or (latest_op == precommit and not precommit_checked))):
             # Read persisted retries even when binding a choice. Only the idle
             # pump can offer a missing attempt, never a read-only recheck.
             retry, resolved = retry_candidate(store, actor, operation, primary, probe)
@@ -546,7 +571,6 @@ def _next_advancement(
     final_recovery = None
     windows = {}
     proof = None
-    session = None
     for i, (first, turn) in enumerate(attempts):
         following = attempts[i + 1][0] if i + 1 < len(attempts) else (
             cache.get(operation) if candidate_operation is not None else None

@@ -1098,9 +1098,17 @@ def _owned_execution(
 ) -> Mapping[str, Any]:
     """Check original Chat ownership before asking the Turn controller about a fresh wake."""
     result = completed_native_execution(turn)
+    return result if result and owns_attempt(actor, turn, operation, choices, todo_id=todo_id) else {}
+
+
+def owns_attempt(
+    actor: Mapping[str, Any], turn: Mapping[str, Any], operation: str, choices: Mapping[str, str] | None,
+    *, todo_id: str | None,
+) -> bool:
+    """Check request ownership independently of whether this attempt produced a reply."""
     request = turn.get("loopx_request")
     client = turn.get("client_turn_id")
-    if (not result or turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
+    return not (turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
             or turn.get("loopx_execution") is not True or turn.get("_automatic_continuation", True) is not True
             or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") != todo_id
             or request.get("operation") != "native_turn" or request.get("work_kind") != "native_turn"
@@ -1109,9 +1117,7 @@ def _owned_execution(
             or not client.startswith("managed." + operation)
             or not is_advancement_attempt_suffix(client[len("managed." + operation):])
             or request.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
-            or has_steward_delivery_output(turn)):
-        return {}
-    return result
+            or has_steward_delivery_output(turn))
 
 
 def owned_choice_execution(
@@ -1160,8 +1166,9 @@ def _open_writeback_lock_timeout_unsettled(
 
 def _choice_needs_progress(execution: Mapping[str, Any]) -> bool:
     """Fetch evidence for the controller, which alone decides whether a stop can clear."""
-    return ("status" not in execution or execution.get("result_kind") in ("repair_required", "validation_failed")
-            or _is_quota_exhausted_native(execution))
+    return "status" not in execution or execution.get("result_kind") in (
+        "repair_required", "validation_failed", "host_failure",
+    )
 
 
 def progress_after_failed_choice(
@@ -1250,7 +1257,7 @@ def task_stop_observation(
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     needs_window = (_choice_needs_progress(execution)
-                    or execution.get("result_kind") in ("wait", "user_action_required", "host_failure")
+                    or execution.get("result_kind") in ("wait", "user_action_required")
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
