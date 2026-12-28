@@ -106,12 +106,14 @@ def _runner(root, candidate, *, follow=False, with_stride_decision=False, period
 
 
 def _run_turn(project, runtime, registry, runner, *, turn=None, resume=None, follow_todo_id=None):
+    # A different plan can produce the same answer. Verify the agreed inputs
+    # on consumption too, even when the arithmetic result is correct.
     validator = (
-        "from pathlib import Path; assert Path('answer.txt').read_text() == '42'"
-        if follow_todo_id else
         "import json; from pathlib import Path; "
         "assert json.loads(Path('plan.json').read_text()) == {'inputs': [17, 25]}"
     )
+    if follow_todo_id:
+        validator += "; assert Path('answer.txt').read_text() == '42'"
     return _run_cli(registry, runtime, "turn", "run-once", "--goal-id", GOAL_ID,
         "--agent-id", AGENT_ID, "--host", "dsh", "--execution-mode", "isolated-headless",
         "--project", str(project), "--dsh-runner", str(runner),

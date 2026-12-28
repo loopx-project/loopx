@@ -30,20 +30,24 @@ def test_periodic_choice_through_verified_followup(tmp_path, tmp_path_factory, m
     # Only disposable fixture data. Keep the registered paths identical across arms
     # and retire each runtime before the next independent copy.
     live.rename(frozen)
-    for review, corrupt in [(False, False), (True, False), (True, True), (False, True)]:
+    for review, inputs in (
+        (False, (17, 25)), (True, (17, 25)),
+        (True, (17, 24)), (False, (17, 24)),
+        (False, (18, 24)), (True, (18, 24)),
+    ):
         shutil.copytree(frozen, live)
         with managed_module_sqlite_runtime(tmp_path_factory, "m5-replay"):
-            _exercise(project, runtime, registry, binding, packet, provider, review, corrupt)
-        live.rename(tmp_path / f"result-{review}-{corrupt}")
+            _exercise(project, runtime, registry, binding, packet, provider, review, inputs)
+        live.rename(tmp_path / f"result-{review}-{inputs[0]}-{inputs[1]}")
 
 
-def _exercise(project, runtime, registry, binding, packet, provider, review, corrupt):
+def _exercise(project, runtime, registry, binding, packet, provider, review, inputs):
     assert cli._classification_count(runtime, "quota_slot_spent") == 1
     assert not (project / "answer.txt").exists()
     offer = packet["writeback_contract"]["periodic_review"]
     choice = {**{k: v for k, v in offer.items() if k != "options"}, "review": review}
     vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
-        "vision_patch": {"acceptance_summary": "Compute the sum of the two inputs."},
+        "vision_patch": {"acceptance_summary": "Compute the sum of the approved pair 17 and 25."},
         "todo_delta": ["retain:" + cli.TODO_ID], "periodic_review": choice,
         "path_delta": {"outcome": "continue", "prior_assumption": "Two inputs are required.",
             "observed_reality": "The plan contains both inputs.", "retained": ["Use the plan."],
@@ -69,10 +73,12 @@ def _exercise(project, runtime, registry, binding, packet, provider, review, cor
     assert plan["agent_vision"]["path_delta"]["outcome"] == "continue"
     assert cli._classification_count(runtime, "quota_slot_spent") == 2
 
-    # Vary a later input independently of the accepted answer. A successful
-    # decision writeback must not give the following Host credit for a wrong sum.
+    # The last pair still sums to 42. An answer-only check would accept it.
+    source = project / "plan.json"
+    original = source.read_bytes()
+    corrupt = inputs != (17, 25)
     if corrupt:
-        (project / "plan.json").write_text(json.dumps({"inputs": [17, 24]}))
+        source.write_text(json.dumps({"inputs": inputs}))
     # Observe selection without forcing a Todo or admitting a second writer.
     rc, following = cli._run_cli(registry, runtime, "quota", "should-run",
         "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID, cwd=project)
@@ -83,33 +89,54 @@ def _exercise(project, runtime, registry, binding, packet, provider, review, cor
     runner = turns._runner(project.parent, {"result_kind": "validated_progress",
         "classification": "fixture_consumer", "summary": "Used the retained plan.",
         "next_action": "Check remaining work."}, follow=True)
-    rc, result = turns._run_turn(project, runtime, registry, runner, turn="consumer", follow_todo_id=retained)
-    elapsed_ms = (perf_counter_ns() - start) / 1e6
-    assert (project / "answer.txt").read_text() == ("41" if corrupt else "42")
+
+    def consume(turn, valid):
+        rc, result = turns._run_turn(project, runtime, registry, runner, turn=turn, follow_todo_id=retained)
+        elapsed_ms = (perf_counter_ns() - start) / 1e6
+        if valid:
+            assert rc == 0 and result["status"] == "committed" and result["validation"]["status"] == "passed", result
+        else:
+            assert rc == 1 and result["result_kind"] == "validation_failed", result
+            assert not result["effects"]["quota_spent"]
+        return result["resume_turn_key"], elapsed_ms
+
+    first, elapsed = consume("consumer", not corrupt)
+    assert (project / "answer.txt").read_text() == str(sum(inputs))
+    assert cli._classification_count(runtime, "quota_slot_spent") - 1 == (1 if corrupt else 2)
+    expected = {first: ("consumer", not corrupt)}
+    verified_ms = elapsed
     if corrupt:
-        assert rc == 1 and result["result_kind"] == "validation_failed", result
-        assert not result["effects"]["quota_spent"]
-    else:
-        assert rc == 0 and result["status"] == "committed" and result["validation"]["status"] == "passed", result
-    replay_rc, replay = turns._run_turn(project, runtime, registry, runner, resume=result["resume_turn_key"])
-    assert replay_rc == rc and not any(replay["effects"].values()), replay
-    assert (project / "host-count.txt").read_text() == "1"
-    journal_path, = (index.parent.parent / "turns").glob("*.json")
-    journal = json.loads(journal_path.read_text())
-    assert journal["turn_key"] == result["resume_turn_key"]
-    assert journal["plan"]["transaction"]["turn_instance_id"] == "consumer"
-    for key in ("goal_id", "agent_id", "todo_id"):
-        assert journal["receipt"]["lineage"][key] == plan[key]
-    assert journal["host_attempt_count"] == 1
-    assert journal["host_result"]["result_kind"] == "validated_progress"
-    verified = journal["task_validation"]["status"] == "passed" and journal["status"] == "committed"
-    assert verified == (not corrupt)
-    if corrupt:
-        assert journal["status"] == "failed" and journal["task_validation"]["status"] == "failed"
+        # Only a new Turn may earn credit after correction. Replaying the old
+        # receipt against the now-correct files must still return its failure.
+        source.write_bytes(original)
+        (project / "answer.txt").unlink()  # A stale 42 must not satisfy the retry.
+        corrected, verified_ms = consume("corrected", True)
+        assert corrected != first
+        expected[corrected] = ("corrected", True)
+
+    assert (project / "answer.txt").read_text() == "42"
+    for key, (_, valid) in expected.items():
+        code, replay = turns._run_turn(project, runtime, registry, runner, resume=key)
+        assert code == (0 if valid else 1) and not any(replay["effects"].values()), replay
+        assert replay["result_kind"] == ("validated_progress" if valid else "validation_failed")
+    assert (project / "host-count.txt").read_text() == str(len(expected))
+    journals = [json.loads(p.read_text()) for p in (index.parent.parent / "turns").glob("*.json")]
+    assert len(journals) == len(expected) and {j["turn_key"] for j in journals} == expected.keys()
+    for journal in journals:
+        turn, valid = expected[journal["turn_key"]]
+        assert journal["plan"]["transaction"]["turn_instance_id"] == turn
+        for field in ("goal_id", "agent_id", "todo_id"):
+            assert journal["receipt"]["lineage"][field] == plan[field]
+        assert journal["host_attempt_count"] == 1
+        assert journal["host_result"]["result_kind"] == "validated_progress"
+        assert journal["task_validation"]["status"] == ("passed" if valid else "failed")
+        assert journal["status"] == ("committed" if valid else "failed")
+
     work = [row for row in map(json.loads, index.read_text().splitlines()) if row["classification"] == "fixture_consumer"]
-    assert [(row["todo_id"], row["turn_instance_id"]) for row in work] == ([(retained, "consumer")] if verified else [])
+    assert [(row["todo_id"], row["turn_instance_id"]) for row in work] == [(retained, "corrected" if corrupt else "consumer")]
     debits = cli._classification_count(runtime, "quota_slot_spent") - 1
-    assert debits == (1 if corrupt else 2)
-    print(json.dumps({"provider": provider, "review": review, "corrupt": corrupt,
-        "proposal_bytes": path.stat().st_size, "host_attempts": journal["host_attempt_count"], "debits": debits,
-        "first_verified_ms": elapsed_ms if verified else None, "attempt_ms": elapsed_ms}))
+    assert debits == 2
+    print(json.dumps({"provider": provider, "review": review, "inputs": inputs, "corrupt": corrupt,
+        "proposal_bytes": path.stat().st_size, "host_attempts": len(journals), "debits": debits,
+        "first_validation": next(j["task_validation"]["status"] for j in journals if j["turn_key"] == first),
+        "first_verified_ms": verified_ms, "attempt_ms": elapsed}))

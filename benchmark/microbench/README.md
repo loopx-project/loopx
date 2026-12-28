@@ -166,17 +166,18 @@ A CLI Turn supplying its own check can still proceed. Scripted answers test
 the available choices and their effects. Model preference and long-horizon
 utility remain unmeasured.
 
-The fourth command freezes one disposable offer per store. It replays both
-answers with the same route and budget, then lets a later Turn consume the
-plan. In a second pair, a changed input makes the answer wrong even though
-the Host claims progress. The independent validator must reject it. Both
-pairs replay the consumer journal and check for extra execution or debits.
+The fourth command freezes one disposable offer per store. For each review
+choice the next Turn consumes the approved pair (17, 25), a changed pair
+(17, 24), or a different pair with the same sum (18, 24). The validator
+checks both the inputs and the answer. After a rejection the fixture restores
+the original plan and starts a new Turn. Replaying both journals must preserve
+the old failure and the new success without another call or debit.
 
-Each row reports compact proposal bytes, consumer Host attempts and debits
-since the frozen offer. Time runs from choice submission through the first
-consumer result, including the intervening unhinted selection check. Failed
-attempts keep their elapsed time and have no verified time. These samples
-exclude fixture setup, answer authoring and replay. They do not measure model
-latency or estimate a causal advantage for either policy.
+Each row counts consumer Host attempts and all debits since the offer. A clean
+run and a corrected run each spend two slots, but correction takes a second
+consumer attempt. Times start at choice submission. `attempt_ms` ends at
+the first result and `first_verified_ms` includes any required correction.
+Both include unhinted selection and exclude setup, proposal authoring and
+replay. These scripted runs cannot establish a model benefit.
 
 The existing M5a/M5b workload and identifiers remain unchanged.
