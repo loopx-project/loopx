@@ -885,6 +885,7 @@ export async function readQuotaSpendEventFromRun(
   runsDir: string,
   run: JsonObject,
   goalId: string,
+  { forReceiptRepair = false } = {},
 ): Promise<JsonObject | null> {
   const contract = contractFor("spend");
   const indexCommit = run[contract.metadataField];
@@ -972,6 +973,19 @@ export async function readQuotaSpendEventFromRun(
     throw new EffectRuntimeRequestError(
       "quota spend JSON artifact identity does not match its index row",
     );
+  }
+  // The debit can be indexed before its writer promotes the transaction.
+  // A matching prepared transaction is sufficient for rollout receipt repair.
+  // Never certify a different transaction from the same Goal using its terms.
+  if (forReceiptRepair && artifactCommit && indexCommit !== undefined) {
+    const effect = requiredString(artifactCommit.effect_id, "quota spend effect_id");
+    const receipt = await readReceipt(contract, transactionPath(contract, runsDir, effect), runsDir);
+    if (!receipt || receipt.effect_id !== effect ||
+        canonicalJson(receipt.index_record) !== canonicalJson(await withRelocatedRunArtifactPaths(runsDir, run)) ||
+        canonicalJson(receipt.record) !== canonicalJson(record) ||
+        await readOptionalText(receipt.markdown_path) !== receipt.markdown) {
+      return null;
+    }
   }
   return event;
 }

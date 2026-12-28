@@ -1850,6 +1850,75 @@ def test_open_todo_with_committed_run_only_recovers_its_receipt(tmp_path, provid
     assert cli._spend_run_count(runtime) == 1
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receipt_repair_refuses_another_turn_transaction(tmp_path, monkeypatch, provider):
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+    log = rollout_event_log_path(runtime, cli.GOAL_ID)
+    runs = log.parent / "runs"
+    index = runs / "index.jsonl"
+    transactions = runs / ".transactions" / "quota-spend"
+    receipts = []
+    for turn in ("first-turn", "repair-turn"):
+        before = set(transactions.glob("*.json"))
+        assert _guard(project, runtime, registry, turn_id=turn)[0] == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(cli, "TURN_ID", turn)
+            code, refreshed = _refresh(project, runtime, registry, "--delivery-boundary", "in_flight_continuation")
+        assert code == 0
+        command = refreshed["settlement_owed"]["command"]
+        assert _execute(command, project, runtime, registry)[0] == 0
+        receipt, = set(transactions.glob("*.json")) - before
+        receipts.append(receipt)
+
+    # Keep both debits and their JSON artifacts intact. Only the second
+    # rollout event was lost, and its transaction now belongs to the first.
+    donor, target = receipts
+    transaction = json.loads(target.read_bytes())
+    markdown = Path(transaction["markdown_path"])
+    artifact = Path(transaction["json_path"])
+    original_index = index.read_bytes()
+    lines = log.read_bytes().splitlines(keepends=True)
+    lost, = [line for line in lines if json.loads(line)["event_kind"] == "quota_spend"
+             and json.loads(line)["run_id"] == "repair-turn"]
+    log.write_bytes(b"".join(line for line in lines if line != lost))
+
+    def snapshot():
+        return {p: p.read_bytes() if p.exists() else None for p in (log, index, donor, target, artifact, markdown)}
+
+    for path, replacement in (
+        (target, donor.read_bytes()),
+        (target, None),
+        (markdown, b"another transaction"),
+        (artifact, Path(json.loads(donor.read_bytes())["json_path"]).read_bytes()),
+    ):
+        original = path.read_bytes()
+        if replacement is None:
+            path.unlink()
+        else:
+            path.write_bytes(replacement)
+        damaged = snapshot()
+        code, denied = _execute(command, project, runtime, registry)
+        assert code != 0 and not denied["ok"]
+        assert snapshot() == damaged
+        path.write_bytes(original)
+
+    # After index publication a writer can die before promoting its marker.
+    # Complete evidence must still support repair without another charge.
+    target.write_text(json.dumps({**transaction, "status": "prepared"}))
+    code, repaired = _execute(command, project, runtime, registry)
+    assert code == 0 and not repaired["appended"]
+    assert repaired["settlement_progress"]["state"] == "settled"
+    assert repaired["settlement_identity"] == refreshed["settlement_identity"]
+    assert index.read_bytes() == original_index
+    assert cli._spend_run_count(runtime) == 2
+    events = [json.loads(line) for line in log.read_bytes().splitlines()]
+    assert [e["run_id"] for e in events if e["event_kind"] == "quota_spend"] == ["first-turn", "repair-turn"]
+    settled = snapshot()
+    assert _execute(command, project, runtime, registry)[0] == 0
+    assert snapshot() == settled
+
+
 def test_returned_command_settles_and_repairs_receipts_without_another_debit(tmp_path):
     project, runtime, registry = cli._write_fixture(tmp_path)
     cli._initialize_fixture_authority(project, runtime)
