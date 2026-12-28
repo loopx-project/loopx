@@ -359,9 +359,13 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
   const groups = new Map<string, LoopGoalGroup>();
   for (const item of items) {
     const { thread, hostId } = item;
-    const { goalId, goalTitle, goalMissing } = sidebarGoalLink(thread);
+    const { binding, goalId, goalTitle, goalMissing } = sidebarGoalLink(thread);
     if (!goalId) continue;
-    const key = JSON.stringify(['goal', hostId, goalId, goalMissing]);
+    // Several retired instances can share an ID. Without an instance, only the thread is known.
+    const instance = binding?.goalInstanceId;
+    const key = goalMissing
+      ? JSON.stringify(['goal', hostId, goalId, true, instance || null, instance ? null : thread.id])
+      : JSON.stringify(['goal', hostId, goalId, false]);
     const name = !goalMissing && directory.get(goalId);
     let group = groups.get(key);
     if (!group) {

@@ -635,6 +635,35 @@ test('partitionLoopGoalGroups folds explicitly stopped Goals away from active an
   assert.equal(partitioned.stopped[0]?.available, true);
 });
 
+test('missing conversations keep their own Goal instance when an ID is reused', () => {
+  const goalId = 'river';
+  const item = (id: string, goalInstanceId: string | null, goalTitle: string, missing = true) => ({
+    hostId: null,
+    thread: thread(id, {
+      loopx: { goalId, goalTitle, goalAgentId: 'codex', managedAgentId: null, goalInstanceId, goalMissing: missing,
+        workspace: '/work/code', permission: 'workspace_auto', basis: 'workbench' },
+    }),
+  });
+  const first = item('a', 'first', 'Willow');
+  const second = item('b', 'second', 'Reeds');
+  const third = item('c', 'first', 'Willow');
+  const directory = [{ goalId, title: 'Current' }];
+  const originals = new Map([[goalId, 'Inbox']]);
+  for (const order of [[first, second, third], [second, first, third]]) {
+    const groups = groupLoopsByGoal([...order, item('live', 'third', 'Draft', false)], directory, originals);
+    assert.equal(groups.length, 3);
+    assert.deepEqual(Object.fromEntries(groups.map(g => [g.title, {
+      available: g.available, originals: g.hasOriginals, threads: g.items.map(i => i.thread.id),
+    }])), {
+      Current: { available: true, originals: true, threads: ['live'] },
+      Reeds: { available: false, originals: false, threads: ['b'] },
+      Willow: { available: false, originals: false, threads: ['a', 'c'] },
+    });
+  }
+  const unknown = groupLoopsByGoal([item('first', null, 'Willow'), item('y', null, 'Willow'), first]);
+  assert.equal(unknown.length, 3, 'neither a title nor an absent instance proves a shared historical binding');
+});
+
 test('missing Goal rows ignore replacement attention without losing their own waiting state', () => {
   const goalId = 'river';
   const current = thread('current', {
