@@ -133,7 +133,7 @@ export class LoopxBindings {
     let next: Map<string, LoopxBinding> | undefined;
     for (const [id, binding] of this.map) {
       const title = titles.get(binding.goalId);
-      if (title === undefined || title === binding.goalTitle) continue;
+      if (binding.goalMissing || title === undefined || title === binding.goalTitle) continue;
       next ??= new Map(this.map);
       next.set(id, { ...binding, goalTitle: title });
       changed.push(id);

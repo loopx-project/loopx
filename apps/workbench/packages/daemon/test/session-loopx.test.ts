@@ -56,9 +56,16 @@ const coreBindings: Array<Record<string, string>> = [];
 const coreManagedUpstreams: Array<Record<string, string>> = [];
 let coreManagedUpstreamComplete: boolean | undefined = true;
 let coreAttachedSessionsAvailable = true;
+let recoveryInstance: string | null | undefined;
 
 before(async () => {
   server = createServer((req, res) => {
+    if (req.url === '/api/chat/sessions?goal_id=g-core&managed_agent_id=writer') {
+      res.writeHead(recoveryInstance === undefined ? 503 : 200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'g-core',
+        managed_agent_id: 'writer', goal_instance_id: recoveryInstance, sessions: [] }));
+      return;
+    }
     if (req.url === '/api/attached-sessions' && !coreAttachedSessionsAvailable) {
       res.writeHead(503);
       res.end();
@@ -300,6 +307,52 @@ test('a binding follows the core: a Goal that disappears is marked, not unbound'
   assert.ok(service.bindings.get(id));
 });
 
+
+test('a missing binding recovers only with its original instance, even with a live same-ID sibling', async () => {
+  const { service } = world([]);
+  const old = {
+    goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
+    workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Archived', goalMissing: true,
+  };
+  service.bindings.set('archived', old);
+  service.bindings.set('live', { ...old, goalInstanceId: 'new', goalMissing: false });
+  service.bindings.set('unknown', { ...old, goalInstanceId: null });
+  try {
+    service.syncGoalTitle('g-core', 'Renamed');
+    assert.equal(service.info('live')?.goalTitle, 'Renamed');
+    assert.equal(service.info('archived')?.goalTitle, 'Archived');
+    assert.equal((await service.goal('archived', true)).state, null);
+    assert.doesNotMatch(await service.context('archived'), /Review the integration|Verify the plugin/);
+    for (recoveryInstance of ['new', null, undefined]) {
+      await service.syncSessions([]);
+      assert.equal(service.info('archived')?.missing, true);
+      assert.equal(service.info('archived')?.goalTitle, 'Archived');
+      assert.equal(service.info('live')?.goalTitle, 'Review the integration');
+      assert.equal(service.info('unknown')?.missing, true);
+    }
+    recoveryInstance = 'old';
+    await service.syncSessions([]);
+    assert.equal(service.info('archived')?.missing, undefined);
+    assert.equal(service.info('archived')?.goalTitle, 'Review the integration');
+    assert.equal((await service.goal('archived', true)).state?.title, 'Review the integration');
+    assert.match(await service.context('archived'), /Verify the plugin/);
+    assert.equal(service.info('unknown')?.missing, true);
+  } finally { recoveryInstance = undefined; }
+});
+
+test('a delayed status read cannot revive a binding marked missing during the read', async () => {
+  const { service } = world([]);
+  service.bindings.set('late', { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer',
+    goalAgentId: 'codex', workspace: goalRoot, permission: 'read_only', goalTitle: 'Archived' });
+  const detail = service.goal('late', true);
+  const context = service.context('late');
+  service.bindings.update('late', { goalMissing: true });
+  const result = await detail;
+  assert.equal(result.state, null);
+  assert.equal(result.binding.goalMissing, true);
+  assert.doesNotMatch(await context, /Review the integration|Verify the plugin/);
+  assert.equal(service.info('late')?.goalTitle, 'Archived');
+});
 
 test('a stopped registered Goal clears a previously mistaken deleted marker', async () => {
   const { service } = world([]);

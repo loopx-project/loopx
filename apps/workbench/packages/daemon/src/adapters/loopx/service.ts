@@ -360,14 +360,30 @@ export class LoopxService implements LoopxHooks {
         return this.bindingsRead;
       },
       managedUpstreamIds: () => this.managedUpstream,
-      goal: async (goalId) => {
-        try { return { title: (await this.states.get(goalId)).title }; }
-        catch (err) {
-          if (err instanceof GoalStatusUnavailable) return err.goalTitle ? { title: err.goalTitle } : null;
-          return err instanceof Error && err.message === 'goal_not_found' ? 'missing' : null;
-        }
-      },
+      goal: goalId => this.lookupGoal(goalId),
     };
+  }
+
+  private async lookupGoal(goalId: string, missing?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
+    let title: string;
+    try { title = (await this.states.get(goalId)).title; }
+    catch (err) {
+      if (!(err instanceof GoalStatusUnavailable)) {
+        return err instanceof Error && err.message === 'goal_not_found' ? 'missing' : null;
+      }
+      if (!err.goalTitle) return null;
+      title = err.goalTitle;
+      // Older unversioned scans misclassified registered, stopped Goals as deleted.
+      if (err.stopped && !missing?.goalInstanceId && !missing?.managedAgentId) return { title };
+    }
+    if (missing) {
+      // A re-used ID can supply a valid title without identifying the original Goal.
+      if (!missing.goalInstanceId) return null;
+      const member = missing.managedAgentId ?? missing.goalAgentId;
+      const instance = await this.sessions.goalInstanceId(goalId, member).catch(() => null);
+      if (instance !== missing.goalInstanceId) return null;
+    }
+    return { title };
   }
 
   private syncing: Promise<void> | null = null;
@@ -404,7 +420,7 @@ export class LoopxService implements LoopxHooks {
     }
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
-      const found = await this.lookup().goal(binding.goalId);
+      const found = await this.lookupGoal(binding.goalId, binding.goalMissing ? binding : undefined);
       if (found === null || this.bindings.get(threadId) !== binding) continue;
       const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
       if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
@@ -508,9 +524,27 @@ export class LoopxService implements LoopxHooks {
     }
   }
 
+  private async boundState(threadId: string, binding: LoopxBinding, refresh = false) {
+    let state: GoalState | null = null;
+    let error: string | undefined;
+    if (!binding.goalMissing) {
+      try { state = await this.states.get(binding.goalId, refresh); }
+      catch (err) { error = err instanceof Error ? err.message : String(err); }
+    }
+    // A scan can retire or replace the binding while the shared status read is pending.
+    const current = this.bindings.get(threadId);
+    if (binding.goalMissing || !current || current.goalMissing || current.goalId !== binding.goalId
+        || current.goalInstanceId !== binding.goalInstanceId) {
+      return { binding: { ...binding, goalMissing: true }, state: null, error: 'goal_not_found' };
+    }
+    return { binding: current, state, error };
+  }
+
   async context(threadId: string): Promise<string> {
-    const binding = this.bindings.get(threadId);
-    if (!binding) return '';
+    const original = this.bindings.get(threadId);
+    if (!original) return '';
+    const { binding, state, error } = await this.boundState(threadId, original);
+    if (binding.goalMissing) return goalContextBlock(binding, null, error);
     const refs = this.manager?.references;
     const sessionRetrievalEnabled = refs?.isSessionRetrievalEnabled() === true;
     const sessionRetrievalPromptMode = sessionRetrievalEnabled ? (refs?.sessionRetrievalPromptMode() ?? 'off') : 'off';
@@ -521,8 +555,7 @@ export class LoopxService implements LoopxHooks {
         ? { sessionRetrievalGatedHints: refs?.gatedRetrievalHints(threadId, binding) }
         : {}),
     };
-    try { return goalContextBlock(binding, await this.states.get(binding.goalId), undefined, opts); }
-    catch (err) { return goalContextBlock(binding, null, err instanceof Error ? err.message : String(err), opts); }
+    return goalContextBlock(binding, state, error, opts);
   }
 
   refuse(threadId: string, request: ApprovalRequest): { optionId: string } | { cancelled: true } | null {
@@ -2214,15 +2247,13 @@ export class LoopxService implements LoopxHooks {
   }
 
   async goal(threadId: string, refresh: boolean) {
-    const binding = this.bindings.get(threadId);
-    if (!binding) throw new HttpError(404, 'not a LoopX Goal conversation');
+    const original = this.bindings.get(threadId);
+    if (!original) throw new HttpError(404, 'not a LoopX Goal conversation');
     const observedAt = new Date().toISOString();
-    try {
-      const state = await this.states.get(binding.goalId, refresh);
-      if (state.title !== binding.goalTitle) this.syncGoalTitle(binding.goalId, state.title);
-      return { binding: { ...binding, goalTitle: state.title }, state, freshness: 'fresh', observedAt };
-    }
-    catch (err) { return { binding, state: null, freshness: 'unavailable', observedAt, error: err instanceof Error ? err.message : String(err) }; }
+    const { binding, state, error } = await this.boundState(threadId, original, refresh);
+    if (!state) return { binding, state, freshness: 'unavailable', observedAt, error };
+    if (state.title !== binding.goalTitle) this.syncGoalTitle(binding.goalId, state.title);
+    return { binding: { ...binding, goalTitle: state.title }, state, freshness: 'fresh', observedAt };
   }
 
   /** Best-effort native Goal fields for the local A2UI surface; Core failure is not a UI error. */
