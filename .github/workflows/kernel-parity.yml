@@ -6,6 +6,7 @@ on:
       - "regression/*Parity.mjs"
       - "regression/*.lean"
       - "loopx/control_plane/quota/**"
+      - "loopx/control_plane/effect_runtime_io.ts"
       - "loopx/control_plane/coordination/**"
       - "loopx/control_plane/work_items/**"
       - "loopx/control_plane/turn_driver/**"
@@ -51,6 +52,7 @@ jobs:
         run: |
           node regression/RecoveryParity.mjs
           node regression/SettlementParity.mjs
+          node regression/MutationWaitParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - name: Exercise native quota recovery across interrupted appends
         run: >-

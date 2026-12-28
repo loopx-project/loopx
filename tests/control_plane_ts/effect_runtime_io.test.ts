@@ -46,8 +46,8 @@ for (const scenario of [
       const path = target + ".ts-effect.lock";
       let attempts = 0;
       const controlsDeadline = scenario.contended && scenario.persistent;
-      let now = Date.now();
-      if (controlsDeadline) mock.method(Date, "now", () => now);
+      let now = 0;
+      if (controlsDeadline) mock.method(performance, "now", () => now);
       if (scenario.contended) {
         await fs.writeFile(path, JSON.stringify({pid: process.pid, token: "live-holder"}));
       }
@@ -72,7 +72,7 @@ for (const scenario of [
       const io = await import(module);
       Object.defineProperty(process, "platform", {value: scenario.platform});
       let code = null;
-      const started = Date.now(); // Match the acquisition deadline's clock.
+      const started = performance.now(); // Match the acquisition deadline's clock.
       try {
         const lock = await io.acquireFileMutationLock(target, process.pid, scenario.timeout);
         assert.equal((await io.mutationLockOwner(target)).token, lock.token);
@@ -80,7 +80,7 @@ for (const scenario of [
         await assert.rejects(fs.stat(path), {code: "ENOENT"});
       } catch (error) { code = error.code ?? String(error); }
       if (scenario.writeFault) await assert.rejects(fs.stat(path), {code: "ENOENT"});
-      console.log(JSON.stringify({code, attempts, elapsed: Date.now() - started}));
+      console.log(JSON.stringify({code, attempts, elapsed: performance.now() - started}));
     `;
     const result = spawnSync(process.execPath, [
       "--no-warnings", "--experimental-test-module-mocks", "--experimental-strip-types",
