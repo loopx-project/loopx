@@ -115,6 +115,35 @@ references are also rejected. Formal zero-egress qualification refuses the
 local run without the BYOC profile. The samples require no container, network
 access, or elevated privileges.
 
+#### Check network isolation during the run
+
+After installing the dependencies, run the same examples with network checks
+enabled from the checkout root. The launcher requests the standard I/O transport
+so the TypeScript runtime can run without opening a TCP listener.
+
+```sh
+.venv/bin/python examples/control_plane/domain-pack-local-worktree-smoke.py --offline
+```
+
+On macOS the launcher runs the suite under `sandbox-exec` with network access
+denied. Both the Python worker and a Node child must observe `EPERM` on a
+loopback connection before any sample runs. Expect
+`"network_check": "macos_network_denied"` and a counterexample for every
+deliberately broken operator trace.
+
+On Linux start inside an existing loopback-only BYOC environment with
+`LOOPX_BYOC_ZERO_EGRESS=1`. The worker calls the live process guard, which
+also checks privilege restrictions and inherited sockets. A successful run
+reports `linux_loopback_only`. Setting the variable alone cannot establish
+isolation. If the host cannot enforce the requested mode, the command stops
+without retrying outside it.
+
+Use this check only with the trusted synthetic examples. It covers the sample
+processes after dependency setup. They still share filesystem permissions.
+The missing-guard qualification case deliberately supplies an empty environment
+and must still fail. Keep production BYOC qualification, private data residency
+and independent verifier isolation as separate checks.
+
 ## Generic Capabilities
 
 These capabilities are not ML-specific and should be available in the default
