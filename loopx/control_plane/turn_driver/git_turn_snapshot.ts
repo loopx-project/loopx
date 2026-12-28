@@ -463,6 +463,7 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
   for (const [key, after] of Object.entries(afterStates)) {
     const rawBefore = beforeWorktrees[key];
     let beforeRef: string;
+    let afterRef = after.tree;
     if (rawBefore && typeof rawBefore === "object" && !Array.isArray(rawBefore)) {
       const before = rawBefore as JsonObject;
       const beforeTree = typeof before.tree === "string" ? before.tree : "";
@@ -473,12 +474,14 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
       beforeRef = beforeTree || EMPTY_TREE_SHA;
     } else if (knownWorktreeHeads && Object.hasOwn(knownWorktreeHeads, key)) {
       // Pre-existing worktree that exceeded MAX_WORKTREES or baseline deadline:
-      // only report changes when its HEAD genuinely advanced during this turn.
+      // we only recorded its prior HEAD commit (no working-tree baseline), so compare
+      // beforeHead..after.head to avoid attributing pre-existing untracked/dirty files.
       const beforeHead = typeof knownWorktreeHeads[key] === "string" ? knownWorktreeHeads[key] : null;
       if (!beforeHead || beforeHead.length < 40 || !after.head || after.head === beforeHead) {
         continue;
       }
       beforeRef = beforeHead;
+      afterRef = after.head;
     } else {
       // Only attribute merge-base diff to an unseen worktree when baseline enumerated every live
       // pre-existing worktree; otherwise an unscanned pre-existing worktree could credit old commits.
@@ -491,7 +494,7 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
     const summary = await diffTreeSummary(
       after.path,
       beforeRef,
-      after.tree,
+      afterRef,
       timeoutMs,
       siblingRels.get(key) ?? new Set<string>(),
     );
@@ -501,7 +504,7 @@ export async function computeGitTurnChanges(params: JsonObject): Promise<JsonObj
       worktree_rel: after.rel_path,
       branch: after.branch,
       before_ref: beforeRef,
-      after_ref: after.tree,
+      after_ref: afterRef,
       files: summary.files,
       added: summary.added,
       removed: summary.removed,

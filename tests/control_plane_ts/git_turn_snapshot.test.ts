@@ -385,8 +385,10 @@ test("repos with >32 worktrees still capture mid-turn created worktrees and HEAD
     assert.deepEqual(afterNew.git_changes.files, [{ path: "created.ts", status: "A", added: 1, removed: 0 }]);
     assert.equal("other_worktrees" in afterNew.git_changes, false);
 
-    // 2. A commit inside an unscanned pre-existing worktree (#35) is also detected via HEAD delta.
+    // 2. A commit inside an unscanned pre-existing worktree (#35) is detected via HEAD delta,
+    // while pre-existing untracked files in that HEAD-only fallback worktree are excluded.
     const movedWt = preExisting[35]!;
+    writeFileSync(join(movedWt, "prior.txt"), "untracked before turn\n");
     const base2 = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
       work_dir: repo,
     }) as Record<string, any>;
@@ -394,14 +396,28 @@ test("repos with >32 worktrees still capture mid-turn created worktrees and HEAD
     writeFileSync(join(movedWt, "moved.ts"), "export const moved = 1;\n");
     git(movedWt, "add", "moved.ts");
     git(movedWt, "commit", "-m", "commit in pre-existing unscanned worktree");
+    const movedHead = git(movedWt, "rev-parse", "HEAD");
 
     const afterMove = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
       baseline: base2.baseline,
     }) as Record<string, any>;
     assert.ok(afterMove.git_changes, "HEAD-changed pre-existing worktree must be captured");
     assert.equal(afterMove.git_changes.branch, "codex/pre-35");
+    assert.equal(afterMove.git_changes.after_ref, movedHead, "after_ref matches HEAD comparison endpoint");
     assert.deepEqual(afterMove.git_changes.files, [{ path: "moved.ts", status: "A", added: 1, removed: 0 }]);
     assert.equal("other_worktrees" in afterMove.git_changes, false);
+
+    // 3. Full-baseline turn checkout still captures uncommitted working-tree edits during the turn.
+    const base3 = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_baseline", {
+      work_dir: movedWt,
+    }) as Record<string, any>;
+    assert.ok(realpathSync(movedWt) in base3.baseline.worktrees);
+    writeFileSync(join(movedWt, "uncommitted_turn.ts"), "export const live = 2;\n");
+    const afterFull = await dispatchEffectRuntimeMethod(handlers, "chat.turn.git_changes", {
+      baseline: base3.baseline,
+    }) as Record<string, any>;
+    assert.ok(afterFull.git_changes);
+    assert.deepEqual(afterFull.git_changes.files, [{ path: "uncommitted_turn.ts", status: "A", added: 1, removed: 0 }]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
