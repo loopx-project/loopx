@@ -352,6 +352,40 @@ test('a missing binding recovers only with its original instance, even with a li
   } finally { recoveryInstance = undefined; }
 });
 
+test('a direct replacement between scans cannot take over a live binding or its context', async () => {
+  const { service } = world([]);
+  const old = {
+    goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
+    workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Original',
+  };
+  try {
+    for (const first of ['scan', 'detail', 'context']) {
+      service.bindings.set('direct', old);
+      recoveryInstance = 'new';
+      if (first === 'scan') await service.syncSessions([]);
+      if (first === 'detail') assert.equal((await service.goal('direct', true)).state, null);
+      assert.doesNotMatch(await service.context('direct'), /Review the integration|Verify the plugin/);
+      assert.equal(service.info('direct')?.missing, true);
+      assert.equal(service.info('direct')?.goalTitle, 'Original');
+      assert.equal((await service.goal('direct', false)).state, null);
+    }
+    recoveryInstance = 'old';
+    await service.syncSessions([]);
+    assert.equal(service.info('direct')?.missing, undefined);
+    assert.equal(service.info('direct')?.goalTitle, 'Review the integration');
+    assert.match(await service.context('direct'), /Verify the plugin/);
+    service.bindings.set('sibling', old);
+    let reads = 0;
+    recoveryInstance = () => { reads++; return 'old'; };
+    await service.syncSessions([]);
+    assert.equal(reads, 1, 'live bindings share the member lookup within this scan only');
+    assert.equal(service.info('sibling')?.goalTitle, 'Review the integration');
+    recoveryInstance = undefined;
+    await service.syncSessions([]);
+    assert.equal(service.info('direct')?.missing, undefined, 'directory failure cannot establish deletion');
+  } finally { recoveryInstance = undefined; }
+});
+
 test('a delayed status read cannot revive a binding marked missing during the read', async () => {
   const { service } = world([]);
   service.bindings.set('late', { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer',

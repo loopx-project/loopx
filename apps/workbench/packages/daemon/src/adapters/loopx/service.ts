@@ -364,15 +364,25 @@ export class LoopxService implements LoopxHooks {
     };
   }
 
+  // A Goal can be replaced between two successful scans. A failed directory
+  // read proves neither replacement of a live binding nor recovery of a missing one.
+  private async sameInstance(binding: LoopxBinding, scan?: Map<string, string | null>) {
+    if (!binding.goalInstanceId) return;
+    const { goalId, goalInstanceId } = binding;
+    const member = binding.managedAgentId ?? binding.goalAgentId;
+    const key = JSON.stringify([goalId, member]);
+    let instance = scan?.get(key);
+    if (instance === undefined) {
+      instance = await this.sessions.goalInstanceId(goalId, member, 2_000).catch(() => null);
+      scan?.set(key, instance);
+    }
+    return instance ? instance === goalInstanceId : undefined;
+  }
+
   private async lookupGoal(goalId: string, missing?: LoopxBinding): ReturnType<LoopxLookup['goal']> {
     // A cached status may belong to a temporary same-ID replacement. Only refresh
     // for a matching recovery, and check that the instance survived the CLI read.
-    const matches = async (binding: LoopxBinding) => {
-      const member = binding.managedAgentId ?? binding.goalAgentId;
-      const instance = await this.sessions.goalInstanceId(goalId, member).catch(() => null);
-      return instance === binding.goalInstanceId;
-    };
-    if (missing?.goalInstanceId && !await matches(missing)) return null;
+    if (missing?.goalInstanceId && !await this.sameInstance(missing)) return null;
     let title: string;
     try { title = (await this.states.get(goalId, Boolean(missing?.goalInstanceId))).title; }
     catch (err) {
@@ -384,7 +394,7 @@ export class LoopxService implements LoopxHooks {
       // Older unversioned scans misclassified registered, stopped Goals as deleted.
       if (err.stopped && !missing?.goalInstanceId && !missing?.managedAgentId) return { title };
     }
-    if (missing && (!missing.goalInstanceId || !await matches(missing))) return null;
+    if (missing && !await this.sameInstance(missing)) return null;
     return { title };
   }
 
@@ -420,9 +430,12 @@ export class LoopxService implements LoopxHooks {
         manager.announceLoopx(thread.id);
       }
     }
+    const instances = new Map<string, string | null>();
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
-      const found = await this.lookupGoal(binding.goalId, binding.goalMissing ? binding : undefined);
+      let found = await this.lookupGoal(binding.goalId, binding.goalMissing ? binding : undefined);
+      if (!binding.goalMissing && binding.goalInstanceId && found !== 'missing'
+          && await this.sameInstance(binding, instances) === false) found = 'missing';
       if (found === null || this.bindings.get(threadId) !== binding) continue;
       const patch: Partial<LoopxBinding> = found === 'missing' ? { goalMissing: true } : { goalMissing: undefined, goalTitle: found.title };
       if (Boolean(binding.goalMissing) !== Boolean(patch.goalMissing) || (found !== 'missing' && binding.goalTitle !== found.title)) { this.bindings.update(threadId, patch); manager.announceLoopx(threadId); }
@@ -532,6 +545,13 @@ export class LoopxService implements LoopxHooks {
     if (!binding.goalMissing) {
       try { state = await this.states.get(binding.goalId, refresh); }
       catch (err) { error = err instanceof Error ? err.message : String(err); }
+    }
+    if (!binding.goalMissing && binding.goalInstanceId && await this.sameInstance(binding) === false) {
+      if (this.bindings.get(threadId) === binding) {
+        this.bindings.update(threadId, { goalMissing: true });
+        this.manager?.announceLoopx(threadId);
+      }
+      return { binding: { ...binding, goalMissing: true }, state: null, error: 'goal_not_found' };
     }
     // A scan can retire or replace the binding while the shared status read is pending.
     const current = this.bindings.get(threadId);
