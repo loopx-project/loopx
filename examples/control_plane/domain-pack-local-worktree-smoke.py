@@ -89,31 +89,61 @@ def run_json(command: list[str], data: Any) -> Any:
 
 
 def evaluate(pack: Pack) -> dict[str, Any]:
+    from domain_pack_interaction import BUILTINS, evaluate_replay
+
+    from loopx.capabilities.catalog import domain_pack_capability_observations
     from loopx.control_plane.domain_pack_manifest import (
         qualify_domain_pack_execution,
         validate_domain_pack_manifest,
     )
 
     manifest = pack.manifest()
+    interaction_sample = pack.name == "interaction"
+    registry = domain_pack_capability_observations()
+    if interaction_sample:
+        manifest["builtin_capabilities"] = [
+            {"capability_id": name, "required": True} for name in BUILTINS
+        ]
     assert validate_domain_pack_manifest(manifest)["ok"]
+    # A local fixture may exercise the providers, never claim BYOC qualification.
+    qualification = qualify_domain_pack_execution(manifest, env={}, registered_capabilities=registry)
+    codes = [violation["code"] for violation in qualification["violations"]]
+    if qualification["qualified"] or set(codes) != {
+        "byoc_zero_egress_env_required", "byoc_zero_egress_guard_unavailable",
+    }:
+        raise RuntimeError(f"unexpected local qualification: {codes}")
+    if interaction_sample:
+        unavailable = qualify_domain_pack_execution(
+            manifest, env={}, registered_capabilities=[
+                {**row, "ready": False} if row["capability_id"] == "reward-memory" else row
+                for row in registry
+            ],
+        )
+        assert any(v["code"] == "builtin_capability_not_ready" for v in unavailable["violations"])
     tree = run_json(
         ["node", "--no-warnings", str(SCRIPT.with_name("domain-pack-local-tree.mts"))],
-        {"packId": f"{pack.pack_id}.tree", "invariant": pack.invariant, "counterexample": pack.counterexample},
+        {"packId": f"{pack.pack_id}.tree", "invariant": pack.invariant,
+         "counterexample": pack.counterexample, "interactionPack": pack.pack_id if interaction_sample else None,
+         "traces": [inputs for inputs, _ in pack.cases] if interaction_sample else []},
     )
     assert not tree["valid"] and tree["violationCodes"] == ["WRITE_BOUNDARY_VIOLATION"], tree
     assert tree["brokenReference"], tree
     counterexamples = []
-    for inputs, expected in pack.cases:
+    replays = []
+    for index, (inputs, expected) in enumerate(pack.cases):
         command = [sys.executable, "-I", "-S", str(SCRIPT), "--operator", pack.name]
-        assert run_json(command, inputs) == expected
+        observed = run_json(command, inputs)
+        assert observed == expected
         defective = run_json([*command, "--defect"], inputs)
         assert defective != expected
         counterexamples.append({"code": "sample_trace_mismatch", "expected": expected, "observed": defective})
-    qualification = qualify_domain_pack_execution(manifest, env={})
-    codes = [violation["code"] for violation in qualification["violations"]]
-    assert not qualification["qualified"] and "byoc_zero_egress_env_required" in codes
+        if interaction_sample:
+            replays.append(evaluate_replay(tree["ledgers"][index], inputs, expected, observed, defective))
+    if interaction_sample:
+        assert [r["diagnostics"]["repetition"] for r in replays] == [False, False, True]
     return {
         "pack": pack.pack_id,
+        **({"builtins": BUILTINS, "replays": replays} if interaction_sample else {}),
         "cases_passed": len(pack.cases),
         "counterexamples": counterexamples,
         "verify_tree_violations": tree["violationCodes"],
@@ -131,6 +161,8 @@ def main() -> None:
         print(json.dumps(operator(json.load(sys.stdin), defect=args.defect)))
         return
 
+    if not __debug__:
+        parser.error("local verification requires Python assertions")
     packs = (
         Pack("pipeline", "Completions follow input order", "A later input retires first", (
             ([3, 1, 2], [3, 4, 6]),
@@ -140,6 +172,8 @@ def main() -> None:
             ([["revise", 0], ["approve", 1], ["revise", 1], ["apply", 1]], [0, 0, 0, 0]),
             ([["revise", 0], ["approve", 1], ["revise", 1], ["apply", 1], ["approve", 2], ["apply", 2]],
              [0, 0, 0, 0, 0, 1]),
+            ([["revise", 0], ["approve", 1], ["revise", 1], ["apply", 1], ["apply", 1], ["apply", 1]],
+             [0, 0, 0, 0, 0, 0]),
         )),
     )
     print(json.dumps({"ok": True, "scope": "local_synthetic", "samples": [evaluate(pack) for pack in packs]}))
