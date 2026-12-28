@@ -279,6 +279,27 @@ theorem originalPosition (basis : Nat) (ops : List Op) :
     valid basis (ops.foldl (step basis) { revision := basis }) :=
   schedules basis ops _ (by simp [valid])
 
+-- The index lock orders attempts for one prepared receipt. Other effects
+-- change the CAS basis and must instead take the refresh path.
+def complete (b : Nat) (s : State) := step b (step b s .publish) .finish
+
+theorem retryPrefix (b : Nat) (ops : List Op) (s : State) (h : Op.otherAppend ∉ ops) :
+    complete b (ops.foldl (step b) s) = complete b s := by
+  induction ops generalizing s with
+  | nil => rfl
+  | cons op rest ih =>
+    simp only [List.mem_cons, not_or] at h
+    rw [List.foldl_cons, ih _ h.2]
+    rcases s with ⟨rev, pos, done⟩
+    cases op <;> cases pos <;> simp_all [complete, step] <;> split <;> simp_all
+
+-- Any number of interrupted attempts, then one uninterrupted retry.
+-- Revision counts physical rows, including a row left by a crashed writer.
+theorem completeAfterContention (b : Nat) (ops : List Op) (h : Op.otherAppend ∉ ops) :
+    complete b (ops.foldl (step b) ⟨b, none, false⟩) = ⟨b + 1, some b, true⟩ := by
+  rw [retryPrefix b ops _ h]
+  simp [complete, step]
+
 example : ([Op.crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩).position = none := by decide
 example : ([Op.publish, .crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩)
     = ⟨2, some 0, true⟩ := by rfl
