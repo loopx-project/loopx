@@ -74,11 +74,11 @@ test('the overview keeps the saved title and drops live Goal data until the same
       let renderer: ReactTestRenderer | undefined;
       try {
         await act(async () => { renderer = create(card({ ...thread, loopx: link, loopxInfo: summary } as Thread)); await tick(); });
-        const isolated = () => {
+        const isolated = (expected: typeof badge = badge) => {
           const view = JSON.stringify(renderer!.toJSON());
           assert.match(view, /Willow refuge/);
           assert.doesNotMatch(view, /Goal river|Choose the approach|Prepare the next step|3\/5/);
-          assert.equal(renderer!.root.findByProps({ className: 'loopx-status-text' }).children[0], t(badge));
+          assert.equal(renderer!.root.findByProps({ className: 'loopx-status-text' }).children[0], t(expected));
           assert.equal(renderer!.root.findAllByType('button').length, 0);
         };
         isolated();
@@ -89,6 +89,14 @@ test('the overview keeps the saved title and drops live Goal data until the same
         assert.equal(renderer!.root.findByType(GoalLifecycle).props.goal, current);
         await act(async () => { renderer!.update(card({ ...thread, loopx: link, loopxInfo: summary } as Thread)); await tick(); });
         isolated();
+        if (name === 'unverified instance') {
+          // A successful scan may retire this link instead of restoring it.
+          await act(async () => { renderer!.update(card({ ...thread,
+            loopx: { ...thread.loopx!, goalMissing: true },
+            loopxInfo: { ...thread.loopxInfo!, missing: true },
+          })); await tick(); });
+          isolated('sidebar.loopxDeleted');
+        }
         assert.equal(reads, 1);
       } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
     });

@@ -1383,3 +1383,35 @@ test('reopening a partial store withholds stale links until their own instance i
     }
   } finally { recoveryInstance = undefined; rmSync(dataDir, { recursive: true, force: true }); }
 });
+
+test('a complete binding file cannot vouch for an instance after restarting offline', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-restart-'));
+  const file = join(dataDir, 'loopx-threads.json');
+  try {
+    const { original } = replacementWorld(dataDir);
+    const bytes = JSON.stringify({ pinned: original, missing: { ...original, goalMissing: true },
+      unpinned: { ...original, goalId: 'legacy', goalInstanceId: null } });
+    for (const instance of ['old', 'new']) {
+      recoveryInstance = undefined;
+      writeFileSync(file, bytes);
+      const { service, publish } = replacementWorld(dataDir);
+      publish('Replacement', 'new');
+      assert.equal(service.bindings.degraded, false);
+      assert.equal(service.info('pinned')?.instanceUnverified, true);
+      assert.equal(service.info('missing')?.instanceUnverified, undefined);
+      assert.equal(service.info('unpinned')?.instanceUnverified, undefined);
+      await service.syncSessions([]);
+      assert.equal((await service.goal('pinned', true)).state, null);
+      assert.equal(service.info('pinned')?.instanceUnverified, true);
+      assert.equal(service.info('pinned')?.missing, undefined);
+      assert.equal(service.info('pinned')?.goalTitle, 'Original');
+      assert.equal(readFileSync(file, 'utf8'), bytes);
+      recoveryInstance = instance;
+      publish(instance === 'old' ? 'Recovered' : 'Replacement', instance);
+      await service.syncSessions([]);
+      assert.equal(service.info('pinned')?.instanceUnverified, undefined);
+      assert.equal(service.info('pinned')?.missing, instance === 'new' ? true : undefined);
+      assert.equal(service.info('pinned')?.goalTitle, instance === 'old' ? 'Recovered' : 'Original');
+    }
+  } finally { recoveryInstance = undefined; rmSync(dataDir, { recursive: true, force: true }); }
+});

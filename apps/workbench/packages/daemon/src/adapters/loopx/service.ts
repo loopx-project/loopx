@@ -230,15 +230,13 @@ export class LoopxService implements LoopxHooks {
   }>();
   private readonly runningControllerLaunches = new Set<string>();
 
-  // A partial store cannot persist retirement. On restart its live rows may be stale.
+  // Even an intact binding can outlive the registered instance while the hub is offline.
   private readonly pendingInstances = new Set<string>();
 
   constructor(private readonly deps: LoopxDeps) {
     this.bindings = new LoopxBindings(join(deps.dataDir, 'loopx-threads.json'));
-    if (this.bindings.degraded) {
-      for (const [id, binding] of this.bindings.entries()) {
-        if (binding.goalInstanceId && !binding.goalMissing) this.pendingInstances.add(id);
-      }
+    for (const [id, binding] of this.bindings.entries()) {
+      if (binding.goalInstanceId && !binding.goalMissing) this.pendingInstances.add(id);
     }
     const cli = this.cli = deps.cli ?? cliFromEnv();
     this.states = new GoalStateCache((goalId, instance) => readGoalState(goalId, cli, undefined, instance));
