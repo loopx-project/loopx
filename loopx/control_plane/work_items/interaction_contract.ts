@@ -194,7 +194,9 @@ function quietModeAllowsNoop(
 }
 
 /** Select only Python-coded scalar/label views; never emulate Python str/repr here. */
-export function selectPrimaryActionInstruction(value: unknown, mode: string): string | null {
+export function selectPrimaryActionInstruction(
+  value: unknown, mode: string, selectedWork?: JsonObject | null,
+): string | null {
   const facts = requireJsonObject(value, "primary action instruction facts");
   const object = (key: string) => requireJsonObject(facts[key], `primary action ${key}`);
   const text = (source: JsonObject, key: string) => optionalString(source[key], `primary action ${key}`);
@@ -216,7 +218,12 @@ export function selectPrimaryActionInstruction(value: unknown, mode: string): st
   const firstCandidate = (): string | null => {
     const lane = object("agent_lane"), work = object("work_lane");
     const laneText = text(lane, requireBoolean(lane.next_step_truthy, "next_step_truthy") ? "next_step_label" : "label");
-    if (laneText) return addressed(lane, laneText);
+    if (laneText) {
+      const lead = addressed(lane, laneText);
+      if (!selectedWork?.todo_id || selectedWork.todo_id !== lane.todo_id) return lead;
+      return "Use the current Goal to decide what to change, preserve and verify within authority. "
+        + `Report gaps.\nSuggestion: ${lead}`;
+    }
     if (work.monitor_kind === "todo_monitor_due") {
       for (const item of rows(work, "monitor_due_items")) {
         const label = text(item, "label");
@@ -549,10 +556,12 @@ export function projectInteractionExecution(value: unknown): InteractionExecutio
   if (Object.hasOwn(request, "primary_action_facts")) {
     const packet = requireJsonObject(request.selection_packet, "selection packet");
     if (!actionSelectionNeedsRecovery(packet, {must_attempt: mustAttempt, delivery_allowed: deliveryAllowed})) {
-      decision.primary_action = mode === "autonomous_replan" && action === EffectiveAction.NORMAL_RUN && deliveryAllowed
+      const normalWork = action === EffectiveAction.NORMAL_RUN && deliveryAllowed;
+      decision.primary_action = mode === "autonomous_replan" && normalWork
         ? "Use the writeback contract to decide whether to reassess. If retaining this Todo, execute and validate it now. "
           + "Settle once with the decision, evidence and actual delivery classification."
-        : selectPrimaryActionInstruction(request.primary_action_facts, mode);
+        : selectPrimaryActionInstruction(request.primary_action_facts, mode,
+            normalWork && mode === "bounded_delivery" ? jsonObject(packet.selected_todo) : null);
     }
   }
   return decision;

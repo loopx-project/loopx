@@ -22,6 +22,26 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SMOKE = REPO_ROOT / "examples" / "semantic-vocabulary-drift-smoke.py"
 
 
+def test_registry_readers_reject_shadowed_compatibility_entries(tmp_path, monkeypatch):
+    from scripts import generate_semantic_bindings as bindings, generate_semantic_inventory as inventory
+
+    registry = tmp_path / "vocabulary_v0.json"
+    original = bindings.REGISTRY.read_text(encoding="utf-8")
+    entry = '"operator_inbox_material_review_due": {'
+    assert original.count(entry) == 1
+    registry.write_text(original.replace(entry, entry + '}, ' + entry), encoding="utf-8")
+    smoke = runpy.run_path(str(SMOKE))
+    monkeypatch.setattr(bindings, "REGISTRY", registry)
+    monkeypatch.setitem(smoke["load_registry"].__globals__, "REGISTRY_PATH", registry)
+    message = "duplicate semantic registry key.*operator_inbox_material_review_due"
+    with pytest.raises(ValueError, match=message):
+        bindings.build_artifacts()
+    with pytest.raises(inventory.DevelopmentProbeError, match=message):
+        inventory.load_semantic_registry(registry)
+    with pytest.raises(smoke["Drift"], match=message):
+        smoke["load_registry"]()
+
+
 def test_typescript_return_producers_do_not_require_a_global_field() -> None:
     from loopx.semantics.inventory import SourceFile
     from loopx.semantics.production import collect_production

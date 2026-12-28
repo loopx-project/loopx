@@ -614,7 +614,10 @@ def test_nominated_wait_uses_one_fresh_window_without_chat_replay(steward, tmp_p
     assert renewed["loopx_request"]["todo_id"] == todo
     second = finish(runtime, renewed)["response"]["native_loopx"]
     assert second["result_kind"] == "wait" and second["quota_slot_spend_count"] == 0
-    # The original stop remains an unspent historical window on the next tick.
+    # A second consecutive wait now holds even a fresh nomination for five minutes.
+    assert continuation.advance_idle_session(service, actor) is None
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 301_000_000_000))
+    # The original stop remains an unspent historical window after the hold.
     third = continuation.advance_idle_session(service, actor)
     assert third["client_turn_id"] == first["client_turn_id"] + ".progress.2"
     finish(runtime, third)
@@ -806,7 +809,16 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
 
     # A replacement at the original path, even on the original branch, is not ours.
     git(repo, "worktree", "remove", str(checkout))
-    git(repo, "worktree", "add", str(checkout), branch)
+    inode_hold = checkout.with_name(checkout.name + ".inode-hold")
+    inode_hold.mkdir()
+    admin_hold = repo / ".git" / "worktrees" / (checkout.name + ".inode-hold")
+    admin_hold.parent.mkdir(parents=True, exist_ok=True)
+    admin_hold.mkdir()
+    try:
+        git(repo, "worktree", "add", str(checkout), branch)
+    finally:
+        inode_hold.rmdir()
+        admin_hold.rmdir()
     restore_missing_worktree(service, current)
     with pytest.raises(ValueError, match="worktree"):
         observed_worktree(store, current)

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections.abc import Sequence
 from bisect import bisect_right
 from contextlib import contextmanager
@@ -130,10 +131,24 @@ def _read(path: Path) -> dict:
 
 
 def _read_file(path: Path) -> dict:
-    size = path.stat().st_size
-    if size > 128_000:
-        raise ValueError("manager context record too large")
-    value = json.loads(path.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            size = path.stat().st_size
+            if size > 128_000:
+                raise ValueError("manager context record too large")
+            raw = path.read_text(encoding="utf-8")
+            break
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if (
+                os.name != "nt"
+                or getattr(error, "winerror", None) not in (5, 32)
+                or remaining <= 0
+            ):
+                raise
+            time.sleep(min(0.05, remaining))
+    value = json.loads(raw)
     if not isinstance(value, dict):
         raise ValueError("invalid manager context record")
     return value

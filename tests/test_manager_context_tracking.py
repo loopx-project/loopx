@@ -815,6 +815,10 @@ def test_history_links_are_scoped_and_do_not_hide_other_work(fixture, monkeypatc
 
     def core_read(**kwargs):
         tid = kwargs.get("todo_id")
+        # Both queue and historical lookups supply link facts only. Leave
+        # acceptance and resume evaluation to the normal work decision.
+        assert kwargs["include_acceptance"] is False
+        assert kwargs["include_rollout_events"] is False
         reads.append(tid)
         if tid is None:
             return {"ok": True, "todos": [active]}

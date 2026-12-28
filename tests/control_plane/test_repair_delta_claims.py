@@ -627,3 +627,27 @@ def test_no_followup_claim_rejects_stale_older_local_closure() -> None:
     assert accepted == []
     assert evidence == []
     assert rejected[0]["kind"] == "no_followup"
+
+
+def test_predecessors_share_one_typed_graph_and_preserve_scoped_link_order(monkeypatch) -> None:
+    from loopx.control_plane.todos import succession_warning
+
+    calls = []
+    project = succession_warning.effect_runtime_result
+
+    def observe(method, params):
+        calls.append(method)
+        return project(method, params)
+
+    monkeypatch.setattr(succession_warning, "effect_runtime_result", observe)
+    items = (
+        {"todo_id": "todo_origin001", "status": "done", "successor_todo_ids": ["todo_peer00001"]},
+        {"todo_id": "todo_origin002", "status": "done", "superseded_by": "todo_next00001"},
+        {"todo_id": "todo_peer00001", "status": "open", "claimed_by": "peer", "task_class": "advancement_task"},
+        {"todo_id": "todo_next00001", "status": "open", "task_class": "advancement_task",
+         "unblocks_todo_id": "todo_origin001", "claimed_by": "quality-agent"},
+    )
+    accepted, evidence, rejected = _validate("successor_or_supersede", items=items)
+    assert accepted == ["successor_or_supersede"] and not rejected
+    assert evidence[0]["todo_ids"] == ["todo_origin001", "todo_next00001", "todo_origin002"]
+    assert calls == ["todo.succession.project"]

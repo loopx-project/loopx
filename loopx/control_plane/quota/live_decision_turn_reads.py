@@ -251,15 +251,16 @@ def merge_turn_start_required_reads(
 
 
 _Snapshot = TypeVar("_Snapshot")
+_Decision = TypeVar("_Decision")
 
 
 def read_live_quota_snapshot(
     status: _Snapshot,
-    decide: Callable[[_Snapshot], dict[str, object]],
+    decide: Callable[[_Snapshot], _Decision],
     reload_status: Callable[[], _Snapshot] | None,
     *,
     repair: Callable[[Exception], bool] | None = None,
-) -> tuple[_Snapshot, dict[str, object]]:
+) -> tuple[_Snapshot, _Decision]:
     """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
     try:
         return status, decide(status)

@@ -2,6 +2,55 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...python_install_owner import (
+    MATERIAL_LIFECYCLE_DISTRIBUTION,
+    inspect_builtin_capability_distribution,
+)
+
+
+MATERIAL_LIFECYCLE_INSTALL_HINT = (
+    "Install the matching loopx-capability-material-lifecycle wheel into this Core environment "
+    "for material inventory, migration, ranked-entry rebuild, and bounded rerank workflows."
+)
+MATERIAL_LIFECYCLE_MODULES = (
+    "loopx.capabilities.material_lifecycle._validation",
+    "loopx.capabilities.material_lifecycle.apply",
+    "loopx.capabilities.material_lifecycle.architecture",
+    "loopx.capabilities.material_lifecycle.cli",
+    "loopx.capabilities.material_lifecycle.decision_planning",
+    "loopx.capabilities.material_lifecycle.explore_execution",
+    "loopx.capabilities.material_lifecycle.intake",
+    "loopx.capabilities.material_lifecycle.inventory",
+    "loopx.capabilities.material_lifecycle.lifecycle",
+    "loopx.capabilities.material_lifecycle.ownership",
+    "loopx.capabilities.material_lifecycle.preparation",
+    "loopx.capabilities.material_lifecycle.project_skill",
+    "loopx.capabilities.material_lifecycle.ranked_state",
+    "loopx.capabilities.material_lifecycle.ranking",
+    "loopx.capabilities.material_lifecycle.readable_projection",
+    "loopx.capabilities.material_lifecycle.rebuild",
+    "loopx.capabilities.material_lifecycle.revision",
+    "loopx.capabilities.material_lifecycle.settlement",
+)
+MATERIAL_LIFECYCLE_RESOURCES = ("loopx/control_plane/capabilities/material_wave_ranking.ts",)
+
+
+def inspect_material_lifecycle_distribution(
+    *, builtin_cli_present: bool | None = None,
+) -> dict[str, Any]:
+    return inspect_builtin_capability_distribution(
+        MATERIAL_LIFECYCLE_DISTRIBUTION,
+        MATERIAL_LIFECYCLE_MODULES,
+        builtin_cli_present=builtin_cli_present,
+        resources=MATERIAL_LIFECYCLE_RESOURCES,
+    )
+
+
+def material_lifecycle_installed(*, builtin_cli_present: bool | None = None) -> bool:
+    return bool(
+        inspect_material_lifecycle_distribution(builtin_cli_present=builtin_cli_present)["ready"]
+    )
+
 
 MATERIAL_LIFECYCLE_CATALOG_ENTRY: dict[str, Any] = {
     "id": "material-lifecycle",

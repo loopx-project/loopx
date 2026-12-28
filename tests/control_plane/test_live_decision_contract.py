@@ -446,11 +446,11 @@ def test_single_inbox_scan_in_live_decision_and_guard_empty_string_parity(
             "material_review_due": True,
         },
     )
-    assert captured["pre_scans"] == 1
-    assert len(scan_calls) == 1
+    assert captured["pre_scans"] == 0
+    assert len(scan_calls) == 0
     projector = captured["projector"]
     assert callable(projector)
-    assert projector() == {"pending_count": 2, "material_review_due": False}
+    assert projector() == {"pending_count": 2, "material_review_due": True}
 
     readback = _make_readback(
         heartbeat_receipt={"recorded_at": "2026-11-26T00:00:00Z"},

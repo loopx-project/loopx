@@ -238,7 +238,9 @@ def test_long_reopened_chain_rechecks_changed_receipts_and_only_loads_the_fronti
         assert check() == ["managed-session." + base + ".progress.32"]
 
 
-def test_reopened_quota_retry_does_not_reissue_a_missing_precommit_attempt(tmp_path):
+@pytest.mark.parametrize("nested", [False, True])
+def test_reopened_quota_retry_does_not_reissue_a_missing_precommit_attempt(tmp_path, monkeypatch, nested):
+    from loopx.capabilities.native_chat import steward_monitor_turns
     from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
 
     sid, task, base = "original", "todo_1", "advancement." + "b" * 40
@@ -259,27 +261,84 @@ def test_reopened_quota_retry_does_not_reissue_a_missing_precommit_attempt(tmp_p
         path.write_text(json.dumps(row))
         return path
 
-    def reopen():
+    def reopen(snapshot=None):
         reopened = ChatSessionStore(tmp_path, startup_maintenance=False)
-        return _next_advancement(reopened, actor, base=base, todo_ids={task},
+        return _next_advancement(reopened, actor, base=base, todo_ids={task}, index=snapshot,
                                  quota_recover=lambda _, op, turn: probes.append(op),
                                  decision_for=lambda _, op: decisions.append(op))
 
     decisions, probes = [], []
     failed = {"ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "quota_exhausted",
               "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}}
-    save(0, "", failed)
+    primary = save(0, "", failed)
     assert reopen() == base + ".precommit-retry"
-    retry = save(1, ".precommit-retry", failed)
-    first_wave = save(2, ".quota-retry.1", failed)
-    save(3, ".quota-retry.2", _qualified_progress_execution())
+    retry = save(1, ".precommit-retry", {"ok": False, "error_code": "action_selection_required"} if nested else failed)
+    parents = [primary, retry]
+    if nested:
+        parents.append(save(2, ".precommit-retry.admission-retry", failed))
+    # Occupied attempts still belong to this slot even when none succeeded.
+    # The next (numbered) retry needs its own fresh recovery decision.
+    with monkeypatch.context() as patch:
+        patch.setattr(steward_monitor_turns, "terminal_followup_outcome",
+                      lambda *a, **kw: pytest.fail("reopened an occupied precommit retry"))
+        assert reopen() is None
+        assert not decisions and probes == [base + (".precommit-retry.admission-retry" if nested else ".precommit-retry")]
+        probes.clear()
+        original = retry.read_bytes()
+        wrong = json.loads(original)
+        wrong["loopx_request"]["todo_id"] = "todo_2"
+        retry.write_text(json.dumps(wrong))
+        assert reopen() is None and not decisions and not probes
+        retry.write_bytes(original)
+    if nested:
+        # A vacant admission requires both proofs. A rejected parent
+        # suppresses the selector check even though its retry exists.
+        parents[-1].unlink()
+        checked = []
+
+        def offer(verdict):
+            with monkeypatch.context() as patch:
+                patch.setattr(steward_monitor_turns, "terminal_followup_outcome",
+                              lambda *a, **kw: checked.append(a[2]) or verdict)
+                return steward_monitor_turns.resolve_advancement_attempt_id(
+                    store, actor, base, cache={}, recheck=lambda op, _: checked.append(op) or True,
+                )
+
+        assert offer("unknown") is None and checked == [base]
+        checked.clear()
+        assert offer("zero_write") == base + ".precommit-retry.admission-retry"
+        assert checked == [base, base + ".precommit-retry"]
+        save(2, ".precommit-retry.admission-retry", failed)
+    first_wave = save(3, ".quota-retry.1", failed)
+    final = save(4, ".quota-retry.2", _qualified_progress_execution())
+    snapshot = managed_history(store, sid, {task: base})
+    # A committed retry needs fresh readback, not a journal search to retry its parent.
+    monkeypatch.setattr(steward_monitor_turns, "terminal_followup_outcome",
+                        lambda *a, **kw: pytest.fail("reconciled an already occupied attempt"))
     assert reopen() is None
     assert decisions == ["managed-session." + base + ".progress.1"]
-
-    retry.unlink()
     decisions.clear()
+    probes.clear()
+
+    for path in (*parents, first_wave, final):
+        original = path.read_bytes()
+        path.unlink()
+        assert reopen(snapshot) is None
+        assert not decisions and not probes
+        row = json.loads(original)
+        row["loopx_request"]["actor"]["agent_id"] = "other"
+        path.write_text(json.dumps(row))
+        assert reopen(snapshot) is None
+        assert not decisions and not probes
+        path.write_bytes(original)
+    save(4, ".quota-retry.2", _qualified_progress_execution(effect_id="changed"))
+    assert reopen(snapshot) is None
+    assert not decisions and not probes
+
+    monkeypatch.undo()
+    retry.unlink()
     assert reopen() is None
-    assert decisions == []
+    assert not decisions
     save(1, ".precommit-retry", failed)
     assert reopen() is None
     assert decisions == ["managed-session." + base + ".progress.1"]
@@ -288,8 +347,7 @@ def test_reopened_quota_retry_does_not_reissue_a_missing_precommit_attempt(tmp_p
     decisions.clear()
     probes.clear()
     assert reopen() is None
-    assert decisions == []
-    assert probes == []
+    assert not decisions and not probes
 
 
 @pytest.mark.parametrize("base", ["advancement.example", "advancement.choice.example"])

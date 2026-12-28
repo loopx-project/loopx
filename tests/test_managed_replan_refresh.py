@@ -147,7 +147,16 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
         identity = {"actor": actor, "obligation": obligation, "wait_count": 1}
         return scheduled_turn_followups(snapshot, checks, **{**identity, **changes})
 
-    assert follow(previous, [original]) == [{}]
+    def change(**facts):
+        return original._replace(review_observation={**proof, **facts})
+
+    if failed["validation_stage"] == "host_result_contract":
+        assert follow(previous, [original]) == [{"recheck_after_seconds": 60}]
+        for invalid in (change(journal_host="other"), change(source="other"), change(has_result=True),
+                        change(has_attempted_effect=True), change(settlement_matches=True)):
+            assert follow(previous, [invalid]) == [{}]
+    else:
+        assert follow(previous, [original]) == [{}]
     assert follow(current, [original], obligation="different") == [{}]
     assert not any(follow(current, [original], actor={**actor, "agent_id": "different"}))
     assert follow(current, [original], wait_count=3) == [{"recheck_after_seconds": 240}]
@@ -176,9 +185,6 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
         }
     )
     assert follow(current, [hook_mutated]) == [{"recheck_after_seconds": 0}]
-
-    def change(**facts):
-        return original._replace(review_observation={**proof, **facts})
 
     refused = [
         ScheduledTurnCheck(failed), change(automatic=False), change(cited="invented"),
@@ -272,7 +278,8 @@ def _due_review(steward, tmp_path, monkeypatch, provider):
 
 @pytest.mark.parametrize("provider,case", [
     ("file", "repair"), ("sqlite", "repair"), ("sqlite", "switch"),
-    ("sqlite", "inbox_actions"), ("sqlite", "inbox_read"),
+    ("sqlite", "inbox_actions"), ("file", "inbox_read"), ("sqlite", "inbox_read"),
+    ("sqlite", "read_switch"), ("sqlite", "read_actions"),
 ])
 def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, monkeypatch, provider, case):
     from loopx.capabilities.native_chat import managed_inbox_read
@@ -305,14 +312,18 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
             good.update(_decision(context))
             vision = json.loads(good["agent_vision_json"])
             vision["stride_decision"]["explore_review"] = {
-                "revision": "a" * 45, "disposition": "deferred", "considered_refs": [], "reason": "Check later."}
+                "revision": "a" * 62, "disposition": "deferred", "considered_refs": [], "reason": "Check later."}
             result = {**good, "agent_vision_json": json.dumps(vision)}
-            if case in private_fields:
-                result[case] = private_fields[case]
+            if case in ("inbox_read", "read_actions", "read_switch"):
+                result["inbox_read"] = private_fields["inbox_read"]
+            if case in ("inbox_actions", "read_actions"):
+                result["inbox_actions"] = private_fields["inbox_actions"]
         else:
             assert "explore_review" in message
             result = {**good, **private_fields}
-            if case == "switch":
+            if case in ("inbox_read", "read_switch"):
+                result["inbox_read"] = "not-the-original-read"
+            if case in ("switch", "read_switch"):
                 result["result_kind"] = "wait"
         return {**reply, "message": json.dumps(result)}
 
@@ -321,9 +332,10 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
     pending = continuation.advance_idle_session(service, actor)
     done = finish(runtime, pending)
     native = done["response"]["native_loopx"]
-    assert not confirmations and "receiver_followthrough" not in native
-    assert calls == ["readOnly"] * (1 if case in private_fields else 2)
-    if case != "repair":
+    assert calls == ["readOnly"] * (1 if case in ("inbox_actions", "read_actions") else 2)
+    assert confirmations == ([True] if case == "inbox_read" else [])
+    assert "receiver_followthrough" not in native
+    if case not in ("repair", "inbox_read"):
         assert native["validation_stage"] == "host_result_contract"
         assert native["quota_slot_spend_count"] == 0
     else:
@@ -341,31 +353,56 @@ def _read_only_review_prompt(capture):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_unchanged_review_exhausts_host_retry_without_new_input(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("mode", ["timeout", "invalid", "recover"])
+def test_unchanged_review_exhausts_host_retry_without_new_input(steward, tmp_path, monkeypatch, provider, mode):
     from loopx.chat.agent_protocol import CodexChatTimeoutError
 
     store, runtime, *_ = steward
-    service, sid, owner, _ = _due_review(steward, tmp_path, monkeypatch, provider)
+    service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
+    if mode == "recover":
+        cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+            "--text", "Verify the retained task.", "--claimed-by", owner["agent_id"], "--action-kind", "validate", "--execute")
     service.configure_continuation(sid, agent_id=owner["agent_id"], continue_goal=True)
     actor = service._request(sid, owner["agent_id"], "preview")["actor"]
     calls = 0
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
 
-    def timeout(*args, **kwargs):
+    def respond(host, **kwargs):
         nonlocal calls
         calls += 1
-        raise CodexChatTimeoutError("Lost the review response", error_code="response_timeout", gate=None)
+        if mode == "timeout":
+            raise CodexChatTimeoutError("Lost the review response", error_code="response_timeout", gate=None)
 
-    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", timeout)
+        prompt = _read_only_review_prompt(capture).split("Steward governance replan context (data):\n", 1)[1]
+        reply = _decision(json.JSONDecoder().raw_decode(prompt)[0])
+        if mode == "invalid" or calls == 1:
+            vision = json.loads(reply["agent_vision_json"])
+            vision["path_delta"]["outcome"] = "continue"
+            reply["agent_vision_json"] = json.dumps(vision)
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", respond)
     first = finish(runtime, continuation.advance_idle_session(service, actor))
     due = int(parse_timestamp(first["completed_at"]).timestamp() * 1000) + 60_000
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: (due - 1) * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
     monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: due * 1_000_000))
     retry = continuation.advance_idle_session(service, actor)
     assert retry and retry["client_turn_id"] == first["client_turn_id"] + ".review.1"
     second = finish(runtime, retry)
-    for turn in (first, second):
-        result = turn["response"]["native_loopx"]
-        assert result["host_failure"]["kind"] == "executor_timeout" and result["quota_slot_spend_count"] == 0
     assert store.load_turn(sid, first["turn_id"])["response"] == first["response"]
+    if mode == "recover":
+        settled = second["response"]["native_loopx"]
+        assert settled["status"] == "committed" and settled["quota_slot_spend_count"] == 1 and calls == 2
+    for turn in ([first] if mode == "recover" else [first, second]):
+        result = turn["response"]["native_loopx"]
+        assert result["quota_slot_spend_count"] == 0
+        if mode == "timeout":
+            assert result["host_failure"]["kind"] == "executor_timeout"
+        else:
+            assert result["validation_stage"] == "host_result_contract"
+    if mode == "recover":
+        return
     monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: (due + 7_200_000) * 1_000_000))
     assert continuation.advance_idle_session(service, actor) is None
     assert calls == 2
@@ -432,7 +469,7 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
 
     assert follow(check) == [{"recheck_after_seconds": 0}]
     unchanged = check._replace(review_observation={**proof, "pending_delegation": incoming["request_id"] + ":1"})
-    assert follow(unchanged) == ([{"recheck_after_seconds": 60}] if timeout else [{}])
+    assert follow(unchanged) == [{"recheck_after_seconds": 60}]
     uncertain = {**original, "effects": {**original["effects"], "quota_spent": None}}
     assert follow(check._replace(execution=uncertain)) == [{}]
     assert next_replan_attempt(service, {**actor, "agent_id": "other"}, fresh,
@@ -641,10 +678,11 @@ def test_automatic_review_refreshes_changed_evidence_once(
         finally:
             path.write_bytes(original)
     if defer_change:
-        # A fresh guard alone cannot prove that a rejected attempt is retryable.
-        assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [{}]
+        # The same basis waits for a bounded retry. Fresh evidence can still wake it now.
+        assert _native_replan_followup(runtime, actor, store.load_session(sid), done, previous) == [
+            {"recheck_after_seconds": 60}]
         assert next_replan_attempt(service, actor, current(), previous["obligation_id"],
-                                   now_ms=end + 7_200_000) == (None, None)
+                                   now_ms=end) == (None, end + 60_000)
         assert continuation.advance_idle_session(service, actor) is None
         assert capture.stat().st_size == before
         change_basis()

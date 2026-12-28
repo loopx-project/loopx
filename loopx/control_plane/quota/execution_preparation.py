@@ -105,6 +105,7 @@ def project_selected_todo_execution_preparation(
 
 def _read_execution_snapshot(
     runtime_root: str | Path, goal_id: str, todo_id: str, *, include_takeover_basis: bool = False,
+    progress_after_version: int | None = None,
     workspace_path: Path | None = None,
 ) -> dict[str, Any] | None:
     response = effect_runtime_result(
@@ -113,7 +114,8 @@ def _read_execution_snapshot(
          "source": {"runtime_root": str(Path(runtime_root).expanduser().resolve(strict=False)),
                     "goal_id": goal_id,
                     **({"workspace_path": str(workspace_path.absolute())} if workspace_path is not None else {})},
-         "todo_id": todo_id, **({"include_takeover_basis": True} if include_takeover_basis else {})},
+         "todo_id": todo_id, **({"progress_after_version": progress_after_version} if progress_after_version is not None else {}),
+         **({"include_takeover_basis": True} if include_takeover_basis else {})},
         timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS,
     )
     snapshot = (
@@ -140,15 +142,29 @@ def _writeback_source_digest(source: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
-def progress_writeback_source(runtime_root: Path, goal_id: str, todo_id: str) -> tuple[dict[str, Any], str]:
-    """Capture a comparison witness only. Authority is checked again under the write lock."""
+def progress_writeback_source(
+    runtime_root: Path, goal_id: str, todo_id: str, original_version: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the task, its retry identity and the full per-attempt write fence."""
     from ..todos.summary_item import todo_text_content_revision
 
-    snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id, include_takeover_basis=True)
-    source = (snapshot or {}).get("takeover_basis") or {}
+    snapshot = _read_execution_snapshot(
+        runtime_root, goal_id, todo_id, include_takeover_basis=True, progress_after_version=original_version,
+    )
+    if not snapshot or not snapshot.get("progress_source_sha256"):
+        raise RefreshTaskLeaseUnavailable("The selected Todo has no recovery identity.")
+    source = snapshot.get("takeover_basis") or {}
     digest = _writeback_source_digest(source)
     todo = source["todo"]
-    return {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}, digest
+    row = {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}
+    facts = dict(lease=snapshot.get("lease"), lease_active=snapshot.get("lease_active"),
+                 progress_source=snapshot["progress_source_sha256"], writeback_source=digest)
+    if snapshot.get("acquisition"):
+        facts["acquisition_source"] = {
+            "progress_source": facts["progress_source"],
+            "writeback_source": _writeback_source_digest({**source, "acceptance_sha256": snapshot["acquisition"]}),
+        }
+    return row, facts
 
 
 def _execution_facts(
@@ -748,7 +764,12 @@ def _enter_writeback_lock(
         identity = settlement.identity.value
         if identity is None or not settlement.pending_writeback_for(identity):
             raise
-        raise WritebackLockBusy(error, identity, lambda: acquire(target, operation=operation)) from error
+        # Once outside the index, allow a canonical writer to finish. The
+        # generic mutation wait can expire during a single launch recheck.
+        def wait_lock() -> AbstractContextManager[Path]:
+            return acquire(target, operation=operation, timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+
+        raise WritebackLockBusy(error, identity, wait_lock) from error
 
 
 @contextmanager

@@ -4,6 +4,7 @@ import argparse
 import sys
 import time
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from ..control_plane.quota.error_codes import (
     QuotaActionSelectionConflictError,
     QuotaCommandValidationError,
 )
+from ..control_plane.runtime.startup_timing import turn_stage, turn_timing
 from ..usage_goal import observe_quota_result as observe_quota_result  # noqa: PLC0414
 from .quota_capture import handle_native_context_command, prepare_quota_capture
 from .quota_presentation import (
@@ -231,6 +233,7 @@ def _dispatch_quota_turn_start_hooks(
     )
 
 
+@turn_stage("quota_context")
 def _prepare_quota_command_execution(
     args: argparse.Namespace,
     *,
@@ -481,30 +484,21 @@ def handle_quota_command(
             if blocked:
                 print_payload(blocked, args.format, _quota_renderer(args, failure=True))
             return 1
-        if is_guard:
-            with effect_runtime_request_scope():
-                return _execute_quota_command(
-                    args,
-                    guard_workspace=guard_workspace,
-                    registry_path=source_registry,
-                    runtime_root_arg=source_runtime,
-                    print_payload=print_payload,
-                    append_cli_rollout_event=append_cli_rollout_event,
-                    capture_directory=capture_directory,
-                    retained_action_selection_todo_id=retained_action_selection_todo_id,
-                    operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-                )
-        return _execute_quota_command(
-            args,
-            guard_workspace=guard_workspace,
-            registry_path=source_registry,
-            runtime_root_arg=source_runtime,
-            print_payload=print_payload,
-            append_cli_rollout_event=append_cli_rollout_event,
-            capture_directory=capture_directory,
-            retained_action_selection_todo_id=retained_action_selection_todo_id,
-            operator_inbox_urgency_projector=operator_inbox_urgency_projector,
-        )
+        with ExitStack() as scope:
+            if is_guard:
+                scope.enter_context(turn_timing("quota"))
+                scope.enter_context(effect_runtime_request_scope())
+            return _execute_quota_command(
+                args,
+                guard_workspace=guard_workspace,
+                registry_path=source_registry,
+                runtime_root_arg=source_runtime,
+                print_payload=print_payload,
+                append_cli_rollout_event=append_cli_rollout_event,
+                capture_directory=capture_directory,
+                retained_action_selection_todo_id=retained_action_selection_todo_id,
+                operator_inbox_urgency_projector=operator_inbox_urgency_projector,
+            )
 
     if not is_guard or limit is None:
         return execute()

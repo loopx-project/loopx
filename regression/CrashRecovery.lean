@@ -1,0 +1,369 @@
+import Std
+
+namespace CrashRecovery
+
+-- One immutable Goal lifetime, Turn and effect key. Calls from either worker
+-- can be delayed indefinitely. Their snapshots need not be fresh or truthful.
+structure State where
+  epoch : Nat := 0
+  live : Bool := true
+  writes : Nat := 0
+  debits : Nat := 0
+  receipt : Bool := false
+  deriving DecidableEq
+
+inductive Event where
+  | rotate
+  | retire
+  | crash
+  | loseReceipt
+  | repair (sameEffect : Bool)
+  | write (ticket : Nat) (sameActor : Bool) (observedWrites : Nat)
+  | spend (sameEffect sameTerms : Bool) (observedDebits : Nat)
+
+-- The owner serializes commits for this key. Previously authorized writeback
+-- survives lease rotation; only its matching debit can finish. A retired Goal
+-- cannot authorize new work. sameEffect denotes the original Turn, actor
+-- and effect reference. sameTerms binds the charged count and source.
+-- These are inputs from identity checks outside this model.
+-- A process crash loses no durable business rows.
+def step (s : State) : Event → State
+  | .rotate => {s with epoch := s.epoch + 1}
+  | .retire => {s with live := false}
+  | .crash => s
+  | .loseReceipt => {s with receipt := false}
+  | .repair same => if s.live && same && s.debits == 1 then {s with receipt := true} else s
+  | .write ticket same _ =>
+    if s.live && same && ticket == s.epoch && s.writes == 0 then
+      {s with writes := s.writes + 1}
+    else s
+  | .spend same terms _ =>
+    if s.live && same && terms && s.writes == 1 && s.debits == 0 then
+      {s with debits := s.debits + 1}
+    else s
+
+def Safe (s : State) : Prop :=
+  s.writes ≤ 1 ∧ s.debits ≤ s.writes ∧ (s.receipt = true → s.debits = 1)
+
+-- Audit at the point of each effect, not against the final owner after rotation.
+def Authorized (s : State) (e : Event) (t : State) : Prop :=
+  (t.writes > s.writes → s.live = true ∧ ∃ seen, e = .write s.epoch true seen) ∧
+  (t.debits > s.debits → s.live = true ∧ s.writes = 1 ∧ ∃ seen, e = .spend true true seen) ∧
+  (s.receipt = false → t.receipt = true → s.live = true ∧ s.debits = 1 ∧ e = .repair true)
+
+theorem advance (s : State) (e : Event) (h : Safe s) :
+    Safe (step s e) ∧ Authorized s e (step s e) := by
+  cases e <;> simp [step, Safe, Authorized] at * <;> grind
+
+def Audit : State → List Event → Prop
+  | s, [] => Safe s
+  | s, e :: rest => Safe s ∧ Authorized s e (step s e) ∧ Audit (step s e) rest
+
+theorem everySchedule (events : List Event) (s : State) (h : Safe s) : Audit s events := by
+  induction events generalizing s with
+  | nil => exact h
+  | cons e rest ih =>
+    have proof := advance s e h
+    exact ⟨h, proof.2, ih _ proof.1⟩
+
+theorem fromEmpty (events : List Event) : Audit {} events :=
+  everySchedule events {} (by simp [Safe])
+
+-- Conditional progress only: a matching retry and repair must actually run.
+theorem finish (s : State) (h : Safe s) (live : s.live = true) (written : s.writes = 1) :
+    let t := step (step s (.spend true true 0)) (.repair true)
+    t.debits = 1 ∧ t.receipt = true := by
+  have bound := h.2.1
+  have casesDebit : s.debits = 0 ∨ s.debits = 1 := by omega
+  rcases casesDebit with zero | one <;> simp [step, *]
+
+-- A request sent before retirement can arrive afterwards. Even replay
+-- and receipt repair must not create new durable effects for that Goal.
+theorem retired (s : State) (h : s.live = false) (e : Event) :
+    (step s e).writes = s.writes ∧ (step s e).debits = s.debits ∧
+    (step s e).live = false ∧ ((step s e).receipt = true → s.receipt = true) := by
+  cases e <;> simp [step, h]
+
+-- Negative control: accepting a cached zero in place of a serialized
+-- read permits both competing recoveries to charge the very same key.
+private def staleSpend (s : State) (seen : Nat) : State :=
+  if s.live && s.writes == 1 && seen == 0 then {s with debits := s.debits + 1}
+  else s
+
+example : (staleSpend (staleSpend {writes := 1} 0) 0).debits = 2 := by decide
+
+-- A delayed writer may not reuse an earlier generation after rotation.
+example : ([Event.rotate, .crash, .write 0 true 0].foldl step {}).writes = 0 := by decide
+example : ([Event.write 0 true 0, .spend true true 0, .loseReceipt,
+    .crash, .spend true true 0, .repair true].foldl step {}).debits = 1 := by decide
+
+-- One journal lane. The registry transaction orders stop against admission.
+-- The provider publishes later, outside the lock. A pending value represents
+-- the current invocation's permission, never a durable retry credential.
+structure Lane where
+  durable : State := {}
+  pending : Option State := none
+  deriving DecidableEq
+
+inductive Action where
+  | prepareWrite (ticket : Nat) (sameActor : Bool)
+  | prepareSpend (sameEffect sameTerms : Bool)
+  | stop
+  | publish
+  | crashBeforeCommit
+
+def reserve (l : Lane) (e : Event) : Lane :=
+  if l.durable.live && l.pending.isNone then
+    {l with pending := some (step l.durable e)}
+  else l
+
+def run (l : Lane) : Action → Lane
+  | .prepareWrite ticket same => reserve l (.write ticket same 0)
+  | .prepareSpend same terms => reserve l (.spend same terms 0)
+  | .stop => ⟨step l.durable .retire, l.pending.map (step · .retire)⟩
+  | .publish => ⟨l.pending.getD l.durable, none⟩
+  | .crashBeforeCommit => {l with pending := none}
+
+def Valid (l : Lane) : Prop :=
+  Safe l.durable ∧ ∀ p, l.pending = some p → Safe p ∧ p.live = l.durable.live
+
+-- The only fresh permission comes from the original checked transition.
+-- Revoke and crash cannot manufacture a different authorized payload.
+theorem admittedPayload (l : Lane) (h : Valid l) (e : Event) (p : State)
+    (idle : l.pending = none) (granted : (reserve l e).pending = some p) :
+    l.durable.live = true ∧ p = step l.durable e ∧ Authorized l.durable e p := by
+  have auth := (advance l.durable e h.1).2
+  simp [reserve, idle] at granted
+  grind
+
+theorem validStep (l : Lane) (a : Action) (h : Valid l) : Valid (run l a) := by
+  rcases l with ⟨s, _ | p⟩ <;> cases a <;>
+    simp [Valid, run, reserve, step, Safe] at * <;> grind
+
+theorem validSchedule (as : List Action) (l : Lane) (h : Valid l) :
+    Valid (as.foldl run l) := by
+  induction as generalizing l with
+  | nil => exact h
+  | cons a rest ih => exact ih _ (validStep l a h)
+
+-- Whichever step won admission may finish once. Stop then absorbs every
+-- subsequent attempt, including a retry after losing the original process.
+theorem stoppedIdle (s : State) (h : s.live = false) (as : List Action) :
+    as.foldl run ⟨s, none⟩ = ⟨s, none⟩ := by
+  induction as with
+  | nil => rfl
+  | cons a rest ih =>
+    have idle : run ⟨s, none⟩ a = ⟨s, none⟩ := by
+      cases s <;> cases a <;> simp [run, reserve, step] at h ⊢ <;> simp [h]
+    simpa only [List.foldl_cons, idle] using ih
+
+theorem admittedFirst (s p : State) (rest : List Action) :
+    (Action.stop :: .publish :: rest).foldl run ⟨s, some p⟩ =
+      ⟨step p .retire, none⟩ :=
+  stoppedIdle (step p .retire) rfl rest
+
+theorem crashLosesGrant (s p : State) (rest : List Action) :
+    (Action.stop :: .crashBeforeCommit :: rest).foldl run ⟨s, some p⟩ =
+      ⟨step s .retire, none⟩ :=
+  stoppedIdle (step s .retire) rfl rest
+
+-- Both orderings at the two provider boundaries. The provider may still
+-- refuse an admitted operation, modeled as no durable commit.
+example : ([Action.stop, .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
+example : ([Action.prepareWrite 0 true, .stop, .publish, .prepareSpend true true,
+    .publish].foldl run {}).durable = {live := false, writes := 1} := by decide
+example : ([Action.prepareWrite 0 true, .publish, .prepareSpend true true, .stop,
+    .publish, .publish].foldl run {}).durable.debits = 1 := by decide
+example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
+    .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
+
+-- Legacy Goal authority is independent of the lease epoch above. The registry
+-- survives removal of the row. Both initial dispatch and a journal retry use
+-- the ticket from the original Turn. Publication of an already admitted step
+-- follows admittedFirst above and is not a new admission.
+namespace GoalLifetime
+
+inductive Status where
+  | active | stopped | absent
+  deriving DecidableEq
+
+structure Registry where
+  status : Status := .active
+  generation : Nat := 0
+  deriving DecidableEq
+
+inductive Change where
+  | stop | resume | delete | create
+
+def applyChange (r : Registry) : Change → Registry
+  | .stop => if r.status == .active then ⟨.stopped, r.generation + 1⟩ else r
+  | .resume => if r.status == .stopped then {r with status := .active} else r
+  | .delete => if r.status == .stopped then {r with status := .absent} else r
+  | .create => if r.status == .absent then {r with status := .active} else r
+
+def admits (r : Registry) (original : Nat) : Bool :=
+  r.status == .active && original == r.generation
+
+theorem monotone (r : Registry) (changes : List Change) :
+    r.generation ≤ (changes.foldl applyChange r).generation := by
+  induction changes generalizing r with
+  | nil => exact Nat.le_refl _
+  | cons c cs ih =>
+    have h : r.generation ≤ (applyChange r c).generation := by
+      cases c <;> simp [applyChange] <;> split <;> simp
+    exact Nat.le_trans h (ih _)
+
+-- The suffix is arbitrary, including any number of subsequent lifetimes.
+theorem noResurrection (r : Registry) (ticket : Nat) (h : admits r ticket = true)
+    (suffix : List Change) :
+    admits ((Change.stop :: suffix).foldl applyChange r) ticket = false := by
+  simp [admits] at h
+  have bound := monotone (applyChange r .stop) suffix
+  have strict : ticket < (applyChange r .stop).generation := by
+    simp [applyChange, h.1, h.2]
+  have neq := Nat.ne_of_lt (Nat.lt_of_lt_of_le strict bound)
+  simp [admits, neq]
+
+theorem fresh (r : Registry) (h : r.status = .active) :
+    admits r r.generation = true := by simp [admits, h]
+
+-- Replacing a journal ticket with the current generation wrongly accepts ABA.
+example : let r := [Change.stop, .delete, .create].foldl applyChange {}
+          admits r 0 = false ∧ admits r r.generation = true := by decide
+example : let r := [Change.stop, .resume].foldl applyChange {}
+          admits r 0 = false ∧ admits r 1 = true := by decide
+
+end GoalLifetime
+
+-- Track retries with one fixed observation until the prepared receipt
+-- commits. A refreshed observation starts a new attempt. Revisions count
+-- complete rows, ignoring an empty file and the
+-- separator written by appendJsonLine. Under the index lock, every competing
+-- append advances the revision. An intact matching row already owns its slot.
+namespace PreparedAppend
+
+structure State where
+  revision : Nat
+  position : Option Nat := none
+  committed : Bool := false
+
+inductive Op where
+  | crash | otherAppend | publish | finish
+
+def step (basis : Nat) (s : State) : Op → State
+  | .crash => s
+  | .otherAppend => { s with revision := s.revision + 1 }
+  | .publish =>
+    if s.position.isNone && s.revision == basis then
+      { s with revision := s.revision + 1, position := some s.revision }
+    else s
+  | .finish => if s.position.isSome then { s with committed := true } else s
+
+def valid (basis : Nat) (s : State) : Prop :=
+  basis ≤ s.revision ∧
+  (s.committed = true → s.position = some basis) ∧
+  (∀ p, s.position = some p → p = basis ∧ p < s.revision)
+
+theorem preserves (basis : Nat) (s : State) (op : Op) (h : valid basis s) :
+    valid basis (step basis s op) := by
+  rcases s with ⟨rev, pos, done⟩
+  cases op <;> cases pos <;> simp [valid, step] at * <;> (try split) <;> simp_all <;> grind
+
+theorem schedules (basis : Nat) (ops : List Op) (s : State) (h : valid basis s) :
+    valid basis (ops.foldl (step basis) s) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons op rest ih => exact ih _ (preserves basis s op h)
+
+theorem originalPosition (basis : Nat) (ops : List Op) :
+    valid basis (ops.foldl (step basis) { revision := basis }) :=
+  schedules basis ops _ (by simp [valid])
+
+example : ([Op.crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩).position = none := by decide
+example : ([Op.publish, .crash, .otherAppend, .publish, .finish].foldl (step 0) ⟨0, none, false⟩)
+    = ⟨2, some 0, true⟩ := by rfl
+
+end PreparedAppend
+
+namespace Publication
+
+-- One source and Goal ID. 'first' is a ghost lower bound on all tickets
+-- in this lifetime. A pin spans every synchronous effect through its receipt.
+structure Store where
+  generation : Nat := 0
+  first : Nat := 0
+  stopped : Bool := false
+  present : Bool := true
+  pins : List Nat := []
+  deriving DecidableEq
+
+inductive Op where
+  | stop | resume | delete | create
+  | enter (ticket : Nat) -- one previously admitted step
+  | leave (ticket : Nat) -- completion or quiescent crash
+
+def offset (s : Store) : Nat := if s.stopped then 1 else 0
+
+def run (s : Store) : Op → Store
+  | .stop => if s.present && !s.stopped then
+      {s with generation := s.generation + 1, stopped := true} else s
+  | .resume => {s with stopped := false}
+  | .delete => if s.stopped && s.pins.isEmpty then
+      {s with first := s.generation, stopped := false, present := false} else s
+  | .create => {s with present := true}
+  | .enter t => if s.present && s.generation == t + offset s
+      then {s with pins := t :: s.pins} else s
+  | .leave t => {s with pins := s.pins.erase t}
+
+def Safe (s : Store) : Prop :=
+  s.first + offset s ≤ s.generation ∧
+  ∀ t ∈ s.pins, s.first ≤ t
+
+theorem preserve (s : Store) (op : Op) (h : Safe s) : Safe (run s op) := by
+  cases op with
+  | leave t => exact ⟨h.1, fun x hx => h.2 x (List.erase_subset hx)⟩
+  | create => exact h
+  | resume => exact ⟨Nat.le_trans (Nat.le_add_right _ _) h.1, h.2⟩
+  | delete =>
+    simp only [run]
+    split
+    · rename_i guard
+      simp at guard
+      simp [Safe, offset, guard.2]
+    · exact h
+  | stop =>
+    simp only [run]
+    split
+    · exact ⟨Nat.succ_le_succ (Nat.le_trans (Nat.le_add_right _ _) h.1), h.2⟩
+    · exact h
+  | enter t =>
+    simp only [run]
+    split
+    · rename_i guard
+      simp at guard
+      have bound := h.1
+      exact ⟨bound, List.forall_mem_cons.mpr ⟨by change s.first ≤ t; omega, h.2⟩⟩
+    · exact h
+
+theorem everySchedule (ops : List Op) (s : Store) (h : Safe s) :
+    Safe (ops.foldl run s) := by
+  induction ops generalizing s with
+  | nil => exact h
+  | cons op _ ih => exact ih _ (preserve s op h)
+
+theorem noLatePublish (ops : List Op) (t : Nat) (pin : t ∈ (ops.foldl run {}).pins) :
+    (ops.foldl run {}).first ≤ t :=
+  (everySchedule ops {} (by simp [Safe, offset])).2 t pin
+
+theorem deletionBlocked (s : Store) (t : Nat) (pin : t ∈ s.pins) :
+    run s .delete = s := by
+  have ne : s.pins ≠ [] := by intro e; simp [e] at pin
+  simp [run, ne]
+
+example : ([Op.stop, .delete, .create, .enter 0].foldl run {}).pins = [] := by decide
+example : ([Op.enter 0, .stop, .delete, .create].foldl run {}).first = 0 := by decide
+example : ([Op.enter 0, .stop, .enter 0, .leave 0, .delete].foldl run {}).pins = [0] := by decide
+example : ([Op.stop, .enter 0, .leave 0, .delete, .create, .enter 1].foldl run {}).pins = [1] := by decide
+
+end Publication
+end CrashRecovery

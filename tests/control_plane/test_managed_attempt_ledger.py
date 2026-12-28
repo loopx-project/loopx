@@ -872,12 +872,12 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
             lambda *_a, **_kw: False,
         )
 
-        def fake_resolve(_store, _actor, _row, *, on_wait=None, **_kw):
+        def fake_resolve(_store, _actor, *, on_wait=None, **_kw):
             if on_wait:
                 on_wait(False, {"review_if_idle": True} if stop_kind == "user_action_required" else None)
             return None
 
-        monkeypatch.setattr(continuation, "_resolve_managed_advancement_operation_id", fake_resolve)
+        monkeypatch.setattr(continuation, "_next_advancement", fake_resolve)
 
         def submit(_svc, _act, *, review=None, intake=None, observed=None, cancelled=None):
             if not review:

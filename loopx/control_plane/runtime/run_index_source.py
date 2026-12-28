@@ -230,7 +230,11 @@ def matches_run_index_source(
             if _run_index_revision(os.fstat(stream.fileno())) != revision:
                 return False
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
-            return digest == f"sha256:{actual}" and _run_index_revision(os.fstat(stream.fileno())) == revision
+            return (
+                digest == f"sha256:{actual}"
+                and _run_index_revision(os.fstat(stream.fileno())) == revision
+                and run_index_source_revision(path) == revision
+            )
     except FileNotFoundError:
         return False
 
@@ -239,11 +243,12 @@ turn_history_source: ContextVar[TurnHistorySource | None] = ContextVar("turn_his
 
 
 @contextmanager
-def turn_history_scope() -> Iterator[None]:
-    source = TurnHistorySource()
+def turn_history_scope(source: TurnHistorySource | None = None) -> Iterator[TurnHistorySource]:
+    """Lend a verified index within one read phase and drop it before host work."""
+    source = source or TurnHistorySource()
     token = turn_history_source.set(source)
     try:
-        yield
+        yield source
     finally:
         source.entry = None
         turn_history_source.reset(token)

@@ -11,6 +11,7 @@
 import { failureAdvice, type FailureAdvice } from "@botiverse/oar/observe";
 import { ResumeCwdError, type FailureClass, type TurnOutcome } from "@botiverse/oar";
 
+import { parseIsoTimestamp } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 
 export type LoopxHostFailureKind =
@@ -37,6 +38,7 @@ export interface LoopxMappedOarFailure {
   readonly reason: string;
   readonly status: number | null;
   readonly resets_at: string | null;
+  readonly quota_reset_seconds?: number;
   readonly rate_limit_type: string | null;
   readonly credential_problem: string | null;
   readonly advice: FailureAdvice;
@@ -114,6 +116,7 @@ export function mapOarFailureClassToLoopxKind(failureClass: FailureClass): Loopx
 
 export function mapOarTurnOutcomeToLoopxFailure(
   outcome: TurnOutcome,
+  nowMs = Date.now(),
 ): LoopxMappedOarFailure | null {
   if (outcome.kind !== "failed") return null;
   const failureClass: FailureClass = outcome.failure;
@@ -132,6 +135,9 @@ export function mapOarTurnOutcomeToLoopxFailure(
   const resetsAt = "resetsAt" in outcome && typeof outcome.resetsAt === "string"
     ? outcome.resetsAt
     : null;
+  // Convert only an attributable quota instant. The scheduler owns cooldown bounds.
+  const reset = failureClass === "quota" && resetsAt?.endsWith("Z") ? parseIsoTimestamp(resetsAt) : null;
+  const resetSeconds = reset ? Math.ceil((reset.getTime() - nowMs) / 1000) : 0;
   const rateLimitType = "rateLimitType" in outcome && typeof outcome.rateLimitType === "string"
     ? outcome.rateLimitType
     : null;
@@ -148,6 +154,7 @@ export function mapOarTurnOutcomeToLoopxFailure(
     reason: typeof outcome.reason === "string" ? outcome.reason : "",
     status,
     resets_at: resetsAt,
+    ...(resetSeconds > 0 ? { quota_reset_seconds: resetSeconds } : {}),
     rate_limit_type: rateLimitType,
     credential_problem: credentialProblem,
     advice,

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import errno
 import math
@@ -205,35 +205,33 @@ _ACTIVE_SWEEP_GUARD = threading.Lock()
 _ACTIVE_SWEEP_ROOTS: set[str] = set()
 
 
-def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None]:
+def _open_marker_fd(marker_path: Path) -> tuple[int | None, str | None, bool]:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(marker_path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
-        return fd, None
-    except PermissionError:
+    modes = ((os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, True), (os.O_RDWR | nofollow, False), (os.O_RDONLY | nofollow, False))
+    for flags, created in modes:
         try:
-            fd = os.open(marker_path, os.O_RDONLY | nofollow)
-            return fd, None
+            return os.open(marker_path, flags, 0o600), None, created
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if not (flags & os.O_RDWR):
+                return None, "marker_unwritable", False
         except OSError as exc:
-            if getattr(exc, "errno", None) == errno.ELOOP:
-                return None, "unsafe_marker"
-            return None, "marker_unwritable"
-    except OSError as exc:
-        if getattr(exc, "errno", None) == errno.ELOOP:
-            return None, "unsafe_marker"
-        return None, "marker_unwritable"
+            return None, "unsafe_marker" if getattr(exc, "errno", None) == errno.ELOOP else "marker_unwritable", False
+    return None, "marker_unwritable", False
 
 
 def _set_marker_timestamp(fd: int, marker_path: Path, current_now: float) -> None:
-    try:
+    with suppress(OSError):
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"1")
+    with suppress(OSError):
         if os.utime in os.supports_fd:
             os.utime(fd, (current_now, current_now))
         elif os.utime in os.supports_follow_symlinks:
             os.utime(marker_path, (current_now, current_now), follow_symlinks=False)
         else:
             os.utime(marker_path, (current_now, current_now))
-    except OSError:
-        pass
 
 
 @contextmanager
@@ -255,7 +253,7 @@ def _acquire_sweep_lock(
     fd: int | None = None
     locked_fd = False
     try:
-        fd, open_error = _open_marker_fd(marker_path)
+        fd, open_error, created_marker = _open_marker_fd(marker_path)
         if fd is None:
             yield open_error or "marker_unwritable"
             return
@@ -289,7 +287,7 @@ def _acquire_sweep_lock(
             except OSError:
                 yield "marker_unreadable"
                 return
-            if min_sweep_interval_seconds > 0.0:
+            if not (created_marker and locked_stat.st_size == 0) and min_sweep_interval_seconds > 0.0:
                 elapsed = current_now - locked_stat.st_mtime
                 interval = effective_sweep_interval(
                     marker_path, checkpoint_name=RETENTION_REFSCAN_CHECKPOINT_NAME,

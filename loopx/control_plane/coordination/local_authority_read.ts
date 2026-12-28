@@ -17,6 +17,7 @@ import {canonicalAuthorityRouteFailure, requireCanonicalAuthority} from "./local
 import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA} from "./todo_claim.ts";
 import {completionTurnOperationId,
   COORDINATION_TODO_TERMINAL_LIFECYCLE_RECEIPT_SCHEMA} from "./todo_terminal_lifecycle.ts";
+import {leaseAcquireOperationId} from "./task_lease_acquire.ts";
 import {COORDINATION_TODO_UPDATE_RECEIPT_SCHEMA} from "./todo_update.ts";
 
 /** Shared admission for full and paged collection reads. Pagination changes
@@ -49,6 +50,7 @@ const LOCAL_COORDINATION_TODO_COMMIT_CURRENT_RESULT_SCHEMA = "loopx_local_coordi
 export async function readLocalCoordinationTodoSource(
   value: unknown,
   dependencies: LocalAuthorityProviderDependencies = {},
+  acquisition?: JsonObject,
 ): Promise<JsonObject> {
   let sourceAuthority = "canonical_unavailable";
   const failure = (code: string): JsonObject => ({
@@ -82,11 +84,32 @@ export async function readLocalCoordinationTodoSource(
     let cursor = "";
     let revision = "";
     let operationId: string | null = null;
-    let terminalReceipt: JsonObject | null = null;
+    let anchorReceipt: JsonObject | null = null;
     let terminalTodoId: string | null = null;
     let terminalAgentId: string | null = null;
     let terminalTurnKey: string | null = null;
-    if (Object.hasOwn(input, "source")) {
+    if (acquisition) {
+      const {todo_id, owner, idempotency_key} = acquisition;
+      const anchor = requireJsonObject(input.source, "lease source");
+      if (anchor.source_authority !== sourceAuthority || anchor.store_identity !== identity.store_identity ||
+          typeof todo_id !== "string" || typeof owner !== "string" || typeof idempotency_key !== "string") {
+        return failure("todo_source_lineage_mismatch");
+      }
+      operationId = leaseAcquireOperationId({goal_id: goalId, todo_id, owner, idempotency_key});
+      const observed = await store.readReceipt(operationId);
+      if (observed.status !== "found" || observed.receipts.length !== 1) return missing();
+      const row = observed.receipts[0]!;
+      const result = requireJsonObject(row.result, "lease acquire result");
+      const lease = requireJsonObject(result.lease, "acquired lease");
+      if (row.schema_version !== "loopx_canonical_task_lease_acquire_receipt_v0" ||
+          row.operation_id !== operationId || row.goal_id !== goalId || result.changed !== true ||
+          ["goal_id", "todo_id", "owner", "idempotency_key", "version", "lease_epoch"].some(k => lease[k] !== acquisition[k])) {
+        return failure("todo_source_history_mismatch");
+      }
+      anchorReceipt = row;
+      cursor = observed.cursor;
+      revision = observed.provider_revision;
+    } else if (Object.hasOwn(input, "source")) {
       const anchor = requireJsonObject(input.source, "Todo source anchor");
       if (!hasExactAuthorityKeys(anchor,
         ["source_authority", "store_identity", "provider_revision", "cursor"])) {
@@ -127,12 +150,12 @@ export async function readLocalCoordinationTodoSource(
           return failure("todo_source_terminal_receipt_invalid");
         }
         operationId = candidate;
-        terminalReceipt = row;
+        anchorReceipt = row;
         revision = observed.provider_revision;
         cursor = observed.cursor;
         break;
       }
-      if (terminalReceipt === null) return missing();
+      if (anchorReceipt === null) return missing();
     }
     let offset: bigint;
     try {
@@ -147,10 +170,10 @@ export async function readLocalCoordinationTodoSource(
     const transaction = page.transactions[0]!;
     if (transaction.cursor !== cursor || transaction.provider_revision !== revision ||
         (operationId !== null && transaction.operation_id !== operationId) ||
-        (terminalReceipt !== null &&
+        (anchorReceipt !== null &&
           (transaction.receipts.length !== 1 ||
            canonicalAuthoritySha256(transaction.receipts[0]) !==
-             canonicalAuthoritySha256(terminalReceipt)))) {
+             canonicalAuthoritySha256(anchorReceipt)))) {
       return failure("todo_source_history_mismatch");
     }
     const after = await store.storeIdentity();
@@ -161,9 +184,9 @@ export async function readLocalCoordinationTodoSource(
       transaction.projection, goalId, false,
     );
     let completion: JsonObject | null = null;
-    if (terminalReceipt !== null) {
-      const todo = projection.todos.get(terminalTodoId!);
-      const result = terminalReceipt.result;
+    if (anchorReceipt !== null && terminalTodoId !== null) {
+      const todo = projection.todos.get(terminalTodoId);
+      const result = anchorReceipt.result;
       if (todo?.status !== "done" || todo.no_followup !== true ||
           todo.completion_turn_key !== terminalTurnKey ||
           todo.last_actor_agent_id !== terminalAgentId ||
