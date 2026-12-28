@@ -17,23 +17,10 @@ from loopx.control_plane.testing.terminal_settlement_tool_behavior import (
 )
 
 
-@pytest.mark.parametrize("use_alias", [False, True], ids=["physical", "symlink"])
-def test_live_runner_prepares_canonical_fixtures_through_physical_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, use_alias: bool,
-) -> None:
-    physical = tmp_path / "physical"
-    physical.mkdir()
-    temporary = physical
-    if use_alias:
-        temporary = tmp_path / "alias"
-        try:
-            temporary.symlink_to(physical, target_is_directory=True)
-        except OSError:
-            pytest.skip("creating a directory symlink is unavailable")
-
+def _live_runner(name, temporary, monkeypatch):
     source = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location(
-        "live_portfolio_fixture", source / "scripts/qualify-doubao-model-behavior-live.py",
+        "live_fixture", source / f"scripts/qualify-doubao-{name}-live.py",
     )
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
@@ -45,6 +32,55 @@ def test_live_runner_prepares_canonical_fixtures_through_physical_paths(
         yield str(temporary)
 
     monkeypatch.setattr(runner, "TemporaryDirectory", temporary_directory)
+    return runner
+
+
+def _temporary_root(tmp_path, use_alias):
+    physical = tmp_path / "physical"
+    physical.mkdir()
+    temporary = physical
+    if use_alias:
+        temporary = tmp_path / "alias"
+        try:
+            temporary.symlink_to(physical, target_is_directory=True)
+        except OSError:
+            pytest.skip("creating a directory symlink is unavailable")
+
+    return temporary
+
+
+@pytest.mark.parametrize(("name", "args"), [
+    ("terminal-settlement", ["--attempts", "1"]),
+    ("terminal-settlement", ["--attempts", "1", "--scenario", "rejection-reentry"]),
+    ("replan-semantic-action", []),
+])
+def test_standalone_runner_reaches_model_through_temp_alias(
+    tmp_path, monkeypatch, capsys, name, args,
+):
+    from loopx.control_plane.testing.model_tool_behavior import DoubaoExecToolClient, ExecToolStep
+
+    runner = _live_runner(name, _temporary_root(tmp_path, True), monkeypatch)
+    sys.argv.extend(args)
+    monkeypatch.setenv("ARK_API_KEY", "fixture-only")
+    calls = []
+
+    def stop_before_action(*_, **__):
+        calls.append(True)
+        return ExecToolStep(assistant_content=None, tool_call=None)
+
+    monkeypatch.setattr(DoubaoExecToolClient, "next_step", stop_before_action)
+    # Real registration must reach the model. Its early stop must still fail.
+    assert runner.main() == 1
+    assert calls == [True]
+    assert json.loads(capsys.readouterr().out)["qualification_passed"] is False
+
+
+@pytest.mark.parametrize("use_alias", [False, True], ids=["physical", "symlink"])
+def test_live_runner_prepares_canonical_fixtures_through_physical_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, use_alias: bool,
+) -> None:
+    temporary = _temporary_root(tmp_path, use_alias)
+    runner = _live_runner("model-behavior", temporary, monkeypatch)
     monkeypatch.setattr(runner, "build_actual_default_model_behavior_scenario_inputs", lambda _: ({}, {}))
     prepared = []
 
@@ -77,7 +113,7 @@ def test_live_runner_prepares_canonical_fixtures_through_physical_paths(
     monkeypatch.setattr(runner, "run_actual_default_model_behavior_portfolio", portfolio)
     assert runner.main() == 0
     assert len(prepared) == 2
-    assert all(path == path.resolve() and path.is_relative_to(physical.resolve()) for path in prepared)
+    assert all(path == path.resolve() and path.is_relative_to(temporary.resolve()) for path in prepared)
     assert json.loads(capsys.readouterr().out)["provider_call_count"] == 0
 
 
