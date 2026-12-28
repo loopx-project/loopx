@@ -725,15 +725,6 @@ function provenReplanRejection(result: JsonObject, observed: JsonObject, obligat
       || recovery.schema_version !== "loopx_turn_recovery_decision_v0"
       || recovery.retry_failed !== true || recovery.can_continue !== true
       || recovery.action !== "continue" || observed.validation_stage !== result.validation_stage) return false;
-  if (result.validation_stage === "host_result_contract") {
-    const host = object(result.host).kind;
-    return result.result_kind === "validation_failed" && failedBeforeTaskValidation(result, observed)
-      && observed.attempt === 1 && typeof host === "string" && !!host.trim()
-      && object(result.scheduler).completed !== true && isDeepStrictEqual(result.admission, observed.admission)
-      && !has(observed, "cited") && !has(observed, "cited_obligation") && !has(observed, "host_kind")
-      && !has(observed, "validation") && observed.settlement_matches === false && result.settlement_result == null
-      && recovery.reason === "retry_failed_phase" && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
-  }
   if (observed.validation_stage !== "task_postcondition" || observed.host_kind !== "replan_required"
       || observed.cited_obligation !== obligation || observed.cited !== observed.context
       || !isDeepStrictEqual(observed.validation, result.validation)) return false;
@@ -1125,8 +1116,15 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
     let retryAfterSeconds: number | undefined;
-    if (result.result_kind === "host_failure") {
-      if (!provenReplanHostFailure(result, observed, obligation)) return {};
+    const malformed = result.result_kind === "validation_failed" && result.validation_stage === "host_result_contract";
+    if ((malformed || result.result_kind === "host_failure") && !provenReplanHostFailure(result, observed, obligation)) return {};
+    if (malformed) {
+      if (object(observed.recovery).reason !== "retry_failed_phase") return {};
+      // Share the worker's no-effect proof and this obligation's host retry
+      // budget. Quota still decides whether to wait or act on new evidence.
+      if (observed.source === observed.journal_host && object(result.effects).state_written === false
+          && workerFailureDelay(result, observed) === 0 && ++history.host_failure_count === 1) retryAfterSeconds = 0;
+    } else if (result.result_kind === "host_failure") {
       if (isQuotaExhaustedHostFailure(result)) {
         const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
         return replanFollowup(decision, waitCount, null, quotaCooldownSeconds(result, attempt));
