@@ -852,3 +852,219 @@ def test_operation_callback_json_diagnostic_does_not_mark_listener_ready(
     assert result["operation_callback_received_count"] == 0
     assert result["operation_callback_failure_count"] == 0
     assert captured == []
+
+
+def test_observe_all_joined_omits_thread_context_for_unaddressed_ambient_events_only(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    cfg_dir = project / ".loopx" / "config"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "primary.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_config_v0",
+                "enabled": True,
+                "inbox_dir": ".loopx/inbox/primary",
+                "capture_scope": "configured_chat_all",
+                "reply": {
+                    "enabled": True,
+                    "bot_app_id": "cli_bot_fixture",
+                    "bot_open_id": "ou_bot_fixture",
+                    "bot_display_name": "FixtureBot",
+                    "sender_profile": "fixture-bot",
+                    "sender_identity": "bot",
+                    "chat_id": "oc_primary_chat",
+                    "placement_policy": "source_thread",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    collector = cfg_dir / "collector.json"
+    collector.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_collector_config_v1",
+                "enabled": True,
+                "identity": "bot",
+                "profile": "fixture-bot",
+                "service_name": "loopx-fixture-joined-thread-ctx",
+                "supervisor": "systemd",
+                "routes": [
+                    {
+                        "route_key": "primary",
+                        "chat_id": "oc_primary_chat",
+                        "event_inbox_config": ".loopx/config/primary.json",
+                    }
+                ],
+                "joined_chats_policy": {
+                    "enabled": True,
+                    "mode": "observe_all_joined",
+                    "inbox_root": ".loopx/inbox/joined-chats",
+                    "owner_open_ids": ["ou_owner_fixture"],
+                    "reply_template": {
+                        "enabled": True,
+                        "bot_app_id": "cli_bot_fixture",
+                        "bot_open_id": "ou_bot_fixture",
+                        "bot_display_name": "FixtureBot",
+                        "sender_profile": "fixture-bot",
+                        "sender_identity": "bot",
+                        "placement_policy": "source_thread",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    stream_events = [
+        {
+            "event_id": "evt_joined_ambient",
+            "message_id": "om_joined_ambient",
+            "chat_id": "oc_joined_busy_chat",
+            "root_id": "om_joined_root",
+            "thread_id": "omt_joined_thread",
+            "create_time": "1734030001000",
+            "sender_type": "user",
+            "sender_id": "ou_member_a",
+            "content": json.dumps({"text": "Ambient thread reply not addressing bot"}),
+        },
+        {
+            "event_id": "evt_joined_mention",
+            "message_id": "om_joined_mention",
+            "chat_id": "oc_joined_busy_chat",
+            "root_id": "om_joined_root",
+            "thread_id": "omt_joined_thread",
+            "create_time": "1734030002000",
+            "sender_type": "user",
+            "sender_id": "ou_member_b",
+            "content": json.dumps({"text": "@_user_1 please inspect this thread"}),
+        },
+        {
+            "event_id": "evt_primary_ambient",
+            "message_id": "om_primary_ambient",
+            "chat_id": "oc_primary_chat",
+            "root_id": "om_primary_root",
+            "thread_id": "omt_primary_thread",
+            "create_time": "1734030003000",
+            "sender_type": "user",
+            "sender_id": "ou_member_c",
+            "content": json.dumps({"text": "Primary configured route thread reply"}),
+        },
+    ]
+    cli = tmp_path / "lark-cli-joined-fixture"
+    cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"for row in {stream_events!r}:\n"
+        "    print(json.dumps(row), flush=True)\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+
+    lookup_by_id: dict[str, dict[str, object]] = {
+        "om_joined_ambient": {
+            "message_id": "om_joined_ambient",
+            "chat_id": "oc_joined_busy_chat",
+            "root_id": "om_joined_root",
+            "thread_id": "omt_joined_thread",
+            "content": "Ambient thread reply not addressing bot",
+            "sender": {"id": "ou_member_a", "sender_type": "user"},
+            "mentions": [],
+        },
+        "om_joined_mention": {
+            "message_id": "om_joined_mention",
+            "chat_id": "oc_joined_busy_chat",
+            "root_id": "om_joined_root",
+            "thread_id": "omt_joined_thread",
+            "content": "@FixtureBot please inspect this thread",
+            "sender": {"id": "ou_member_b", "sender_type": "user"},
+            "mentions": [{"key": "@_user_1", "name": "FixtureBot", "id": {"open_id": "ou_bot_fixture"}}],
+        },
+        "om_joined_root": {
+            "message_id": "om_joined_root",
+            "chat_id": "oc_joined_busy_chat",
+            "thread_id": "omt_joined_thread",
+            "thread_message_position": "0",
+            "content": "Root thread card",
+            "sender": {"id": "ou_other_app", "sender_type": "app"},
+            "thread_replies": [
+                {
+                    "message_id": f"om_hist_{idx}",
+                    "chat_id": "oc_joined_busy_chat",
+                    "thread_id": "omt_joined_thread",
+                    "thread_message_position": str(idx + 1),
+                    "content": "Historical thread payload " * 80,
+                    "sender": {"id": "ou_member_a", "sender_type": "user"},
+                }
+                for idx in range(10)
+            ],
+        },
+        "om_primary_ambient": {
+            "message_id": "om_primary_ambient",
+            "chat_id": "oc_primary_chat",
+            "root_id": "om_primary_root",
+            "thread_id": "omt_primary_thread",
+            "content": "Primary configured route thread reply",
+            "sender": {"id": "ou_member_c", "sender_type": "user"},
+            "mentions": [],
+        },
+        "om_primary_root": {
+            "message_id": "om_primary_root",
+            "chat_id": "oc_primary_chat",
+            "thread_id": "omt_primary_thread",
+            "thread_message_position": "0",
+            "content": "Primary thread root",
+            "sender": {"id": "ou_member_c", "sender_type": "user"},
+            "thread_replies": [
+                {
+                    "message_id": "om_primary_hist_1",
+                    "chat_id": "oc_primary_chat",
+                    "thread_id": "omt_primary_thread",
+                    "thread_message_position": "1",
+                    "content": "Primary prior reply",
+                    "sender": {"id": "ou_member_c", "sender_type": "user"},
+                }
+            ],
+        },
+    }
+
+    def runner(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "whoami" in argv:
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=json.dumps({"appId": "cli_bot_fixture"}), stderr=""
+            )
+        if "--message-ids" in argv:
+            mid = argv[argv.index("--message-ids") + 1]
+            msg = lookup_by_id[mid]
+            return subprocess.CompletedProcess(
+                args=argv, returncode=0, stdout=json.dumps({"ok": True, "data": {"messages": [msg]}}), stderr=""
+            )
+        raise AssertionError(f"unexpected runner argv: {argv}")
+
+    result = run_lark_event_collector(
+        project=project,
+        config_path=collector,
+        lark_cli_executable=str(cli),
+        runtime_root=tmp_path / "runtime",
+        runner=runner,
+    )
+    assert result["ok"] is True
+    assert result["captured_count"] == 3
+
+    joined_dirs = [p for p in (project / ".loopx/inbox/joined-chats").iterdir() if p.is_dir()]
+    assert len(joined_dirs) == 1
+    ambient_saved = json.loads((joined_dirs[0] / "om_joined_ambient.json").read_text(encoding="utf-8"))
+    mention_saved = json.loads((joined_dirs[0] / "om_joined_mention.json").read_text(encoding="utf-8"))
+    primary_saved = json.loads((project / ".loopx/inbox/primary/om_primary_ambient.json").read_text(encoding="utf-8"))
+
+    assert "thread_context" not in ambient_saved
+    assert ambient_saved["root_id"] == "om_joined_root"
+    assert ambient_saved["thread_id"] == "omt_joined_thread"
+    assert ambient_saved["reply_context_verified"] is True
+
+    assert isinstance(mention_saved.get("thread_context"), dict)
+    assert len(mention_saved["thread_context"]["messages"]) == 11
+
+    assert isinstance(primary_saved.get("thread_context"), dict)
+    assert len(primary_saved["thread_context"]["messages"]) == 2
