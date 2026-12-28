@@ -101,7 +101,7 @@ RESTORE_AT = {
     "writeback_wrong_work_item_no_receipt": "writeback_run_only",
     "spend_wrong_ref_no_receipt": "spend_run_only",
 }
-BOUNDARIES = (*CUTS, *RESTORE_AT)
+BOUNDARIES = (*CUTS, *RESTORE_AT, "revoked_detached")
 
 # Independent downstream: append EVERY received operation, deliberately no dedup.
 SERVICE = """import json,os,sqlite3,sys
@@ -382,6 +382,18 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                     )
                 )
             plan = before["plan"]
+            if boundary == "revoked_detached":
+                wait_for(tmp_path / "child-ready", running)
+                running.kill()
+                assert running.wait(timeout=10) == -signal.SIGKILL
+                cycle_authority(registry, runtime, f.GOAL_ID, recreate=True)
+                (tmp_path / "release-child").touch()
+                result = tmp_path / "child-result"
+                wait_for(result, service)
+                assert result.read_text() == "stale_goal_authority"
+                observed = settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
+                assert not observed["runs"] and not observed["receipts"]
+                return
             version = plan["schema_version"]
             assert version in (LOOPX_TURN_PLAN_SCHEMA_VERSION, COMPLETE_TURN_PLAN_SCHEMA_VERSION)
             source = plan if version == COMPLETE_TURN_PLAN_SCHEMA_VERSION else plan["turn_envelope"]

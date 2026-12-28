@@ -719,8 +719,11 @@ def build_turn_settlement_callbacks(
 
     def spend_once(effect_ref: str) -> dict[str, object]:
         require_effect_ref(effect_ref, SettlementStepKind.QUOTA_SPEND)
+        from ..control_plane.goals.turn_publication import publication_constraints
+
         spent: dict[str, object] = run_once_module.spend_quota_slot(
             current_status(),
+            **publication_constraints(),
             goal_id=args.goal_id,
             slots=1,
             execute=True,

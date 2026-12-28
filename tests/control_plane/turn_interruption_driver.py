@@ -11,6 +11,27 @@ from loopx.cli_commands import turn_run_once
 from loopx.control_plane.turn_driver import executor
 
 
+def detached_write(root, args, kwargs):
+    import time
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+
+    (root / "child-ready").touch()
+    for _ in range(1500):
+        if (root / "release-child").exists():
+            break
+        time.sleep(0.02)
+    else:
+        return
+    try:
+        turn_run_once.refresh_state_run(*args, **kwargs)
+        outcome = "published"
+    except FirstPartyHostRuntimeRejected as exc:
+        outcome = exc.code
+    pending = root / "child-pending"
+    pending.write_text(outcome)
+    pending.rename(root / "child-result")
+
+
 def run():
     root = Path(os.environ["FAULT_ROOT"])
     boundary = os.environ.get("FAULT_BOUNDARY")
@@ -23,6 +44,11 @@ def run():
         def observed(*args, **kwargs):
             if kwargs.get("dry_run") or kwargs.get("execute") is False:
                 return provider(*args, **kwargs)
+            if boundary == "revoked_detached" and step == "writeback":
+                from multiprocessing import get_context
+
+                get_context("spawn").Process(target=detached_write, args=(root, args, kwargs)).start()
+                pause()
             if boundary == step + "_before_effect":
                 pause()
             runtime = kwargs["runtime_root_override"] if step == "writeback" else args[0]["runtime_root"]

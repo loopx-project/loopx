@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING
+from threading import get_ident
+from typing import TYPE_CHECKING, NamedTuple
 
 from ...file_lock import try_exclusive_file_lock, try_shared_file_lock
 from ..projects.registry_codec import load_project_registry
@@ -32,13 +34,38 @@ def deletion_barrier(registry: Path, goal_id: str) -> Iterator[None]:
 
 # This binding can only restrict writes. The executor and the synchronous
 # storage adapter share it without adding a caller-supplied permission flag.
-_check: ContextVar[Callable[[str], None] | None] = ContextVar("turn_publication_check", default=None)
+class _Publisher(NamedTuple):
+    binding: object
+    pid: int
+    thread: int
+    check: Callable[[str], None]
+
+
+_current: ContextVar[_Publisher | None] = ContextVar("turn_publisher", default=None)
+
+
+def publication_constraints() -> dict[str, object]:
+    """Propagate a restriction across local calls, never a durable permission."""
+    current = _current.get()
+    return {} if current is None else {"_publication_binding": current.binding}
+
+
+def require_publication_binding(expected: object | None) -> None:
+    if expected is None:
+        return
+    current = _current.get()
+    if (current is None or current.binding is not expected
+            or current.pid != os.getpid() or current.thread != get_ident()):
+        from .first_party_host_admission import FirstPartyHostRuntimeRejected
+
+        raise FirstPartyHostRuntimeRejected("stale_goal_authority")
 
 
 def check_turn_publication(goal_id: str) -> None:
-    check = _check.get()
-    if check is not None:
-        check(goal_id)
+    current = _current.get()
+    if current is not None:
+        require_publication_binding(current.binding)
+        current.check(goal_id)
 
 
 @contextmanager
@@ -84,9 +111,9 @@ def turn_publication_scope(
 
         if recovering:
             check(owner.goal_id)
-        token = _check.set(check)
+        token = _current.set(_Publisher(object(), os.getpid(), get_ident(), check))
         try:
             yield
         finally:
             closed = True
-            _check.reset(token)
+            _current.reset(token)

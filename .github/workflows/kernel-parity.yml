@@ -18,6 +18,10 @@ on:
       - "loopx/control_plane/goals/deletion_recovery.py"
       - "loopx/control_plane/goals/turn_publication.py"
       - "loopx/file_lock.py"
+      - "loopx/state_refresh.py"
+      - "loopx/quota.py"
+      - "loopx/cli_commands/turn_run_once_host_wiring.py"
+      - "loopx/cli_commands/turn_todo_writeback.py"
       - "loopx/control_plane/projects/registry_codec.py"
       - "tests/control_plane/turn_interruption_driver.py"
       - "tests/control_plane/test_verify_tree_release_invariants.py"
@@ -49,6 +53,7 @@ jobs:
         run: |
           node regression/RecoveryParity.mjs
           node regression/SettlementParity.mjs
+          node regression/LifetimeParity.mjs
           lean -DwarningAsError=true regression/CrashRecovery.lean
       - uses: actions/setup-python@v6
         with:
