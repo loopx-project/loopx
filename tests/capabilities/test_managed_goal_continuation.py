@@ -1559,15 +1559,20 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
 
     store = _Store()
 
+    def next_slot():
+        return continuation._next_advancement(
+            store, actor, base=base, todo_ids={todo["todo_id"]}, decision_for=lambda *_: None, max_turns=3,
+        )
+
     # Initial attempt before any recorded Turn uses base operation id.
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == base
+    assert next_slot() == base
 
     # After a TS-qualified committed validated_progress Turn, advances to .progress.1.
     turns[native_steward_client_id(actor, base)] = {
         "status": "completed",
         "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "1" * 64, effect_id="eff_1")},
     }
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.1"
+    assert next_slot() == f"{base}.progress.1"
 
     # Replay-settled committed validated_progress Turn is also qualified by loop_controller.ts.
     turns[native_steward_client_id(actor, f"{base}.progress.1")] = {
@@ -1578,14 +1583,14 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
             )
         },
     }
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) == f"{base}.progress.2"
+    assert next_slot() == f"{base}.progress.2"
 
     # Reaching bounded max_turns stops cleanly (fail-closed).
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {
         "status": "completed",
         "response": {"native_loopx": _qualified_progress_execution(turn_key="sha256:" + "3" * 64, effect_id="eff_3")},
     }
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+    assert next_slot() is None
 
     # Direct control-plane helper enforces TS qualifyExecution invariants (fail-closed).
     lineage = {"goal_id": "g1", "agent_id": "worker", "todo_id": "todo_1"}
@@ -1624,7 +1629,7 @@ def test_managed_continuation_delegates_validated_progress_chain_to_loop_control
 
     # Running turn in chain fails closed without launching a duplicate.
     turns[native_steward_client_id(actor, f"{base}.progress.2")] = {"status": "running"}
-    assert continuation._resolve_managed_advancement_operation_id(store, actor, todo, max_turns=3) is None
+    assert next_slot() is None
 
 
 def test_material_review_exhausted_notice_acks_only_verified_receipts_and_omits_ack_when_none(
@@ -1920,8 +1925,8 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
     # Preserve its exact binding even if another task can also retry.
     submitted.clear()
     retries = {row["todo_id"]: mod.advancement_turn_id(row) + ".quota-retry.2" for row in rows}
-    monkeypatch.setattr(mod, "_resolve_managed_advancement_operation_id",
-                        lambda _store, _actor, row, **_: retries[row["todo_id"]])
+    monkeypatch.setattr(mod, "_next_advancement",
+                        lambda _store, _actor, *, todo_ids, **_: retries[next(iter(todo_ids))])
     accepted = mod.advance_idle_session(_Service(), actor)
     assert accepted == {"turn_id": "turn-progress-1"}
     assert len(submitted) == 1
@@ -2786,7 +2791,7 @@ def test_advance_idle_session_aborts_promptly_when_cancelled(tmp_path, monkeypat
     monkeypatch.setattr(continuation, "settle_displaced_progress", lambda *_a, **_kw: False, raising=False)
     monkeypatch.setattr(
         continuation,
-        "_resolve_managed_advancement_operation_id",
+        "_next_advancement",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not resolve after cancellation")),
     )
 
