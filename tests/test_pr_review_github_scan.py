@@ -47,7 +47,7 @@ def test_state_filter_defaults_open_but_exact_targets_are_lifecycle_neutral() ->
     )
 
 
-def test_live_scan_omitted_state_queries_only_open(
+def test_live_scan_omitted_state_queries_open_and_bounded_recent_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[list[str]] = []
@@ -65,8 +65,15 @@ def test_live_scan_omitted_state_queries_only_open(
     )
 
     assert [item["state"] for item in scan["states"]] == ["open"]
-    assert len(calls) == 1
+    assert scan["overlap_peers"] == []
+    assert len(calls) == 2
     assert calls[0][calls[0].index("--state") + 1] == "open"
+    assert calls[1][calls[1].index("--state") + 1] == "closed"
+    search = calls[1][calls[1].index("--search") + 1]
+    updated, _, ordering = search.partition(" ")
+    assert updated.startswith("updated:>=")
+    assert len(updated.removeprefix("updated:>=")) == 10
+    assert ordering == "sort:updated-desc"
 
 
 def _rows() -> list[dict[str, object]]:
@@ -215,6 +222,7 @@ def test_pr_list_detail_reads_are_bounded_and_keep_queue_order(monkeypatch) -> N
         repository: str | None,
         cwd: Path | None = None,
         run_gh_json=None,
+        **_kwargs: object,
     ) -> bool:
         nonlocal active, peak
         with lock:

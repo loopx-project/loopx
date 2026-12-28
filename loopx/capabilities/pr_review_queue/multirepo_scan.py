@@ -248,6 +248,7 @@ def scan_multirepo_pull_requests(
         return source_scan, "github_cli_exact_targets", combined_prs
 
     combined_prs = []
+    combined_overlap_peers: list[dict[str, Any]] = []
     combined_states = []
     repo_complete = True
     for repo_slug in active_repositories:
@@ -264,6 +265,9 @@ def scan_multirepo_pull_requests(
             if isinstance(row, dict):
                 row["repository"] = repo_slug
                 combined_prs.append(row)
+        for peer in repo_scan.get("overlap_peers") or []:
+            if isinstance(peer, dict):
+                combined_overlap_peers.append(dict(peer) | {"repository": repo_slug})
         for state_row in repo_scan.get("states") or []:
             if isinstance(state_row, dict):
                 combined_states.append(dict(state_row) | {"repository": repo_slug})
@@ -272,6 +276,7 @@ def scan_multirepo_pull_requests(
         "complete": repo_complete,
         "repositories": list(active_repositories),
         "pull_requests": combined_prs,
+        "overlap_peers": combined_overlap_peers,
         "states": combined_states,
     }
     return source_scan, "github_cli", combined_prs

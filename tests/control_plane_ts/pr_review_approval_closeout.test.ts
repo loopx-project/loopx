@@ -1342,3 +1342,54 @@ test("shared-queue risk-lane invariants: overlap-only stays fast_lane with obser
   ]), null);
   assert.equal(parseReviewEscalationMarker(["> Review-Escalation: maintainer\nReview-Escalation: gpt"]), "gpt");
 });
+
+
+test("change-window preflight is shadow-only, typed, and backward compatible", () => {
+  const schema = "pr_review_change_window_preflight_v0";
+  const base = {changed_files: 2, additions: 40, deletions: 5,
+    paths: ["loopx/control_plane/runtime/result_reader.py"],
+    in_flight_overlaps: [{number: 301}], escalation_texts: []};
+  const withoutPreflight = classifyPrReviewRiskLane(base);
+  assert.equal("change_window_preflight" in withoutPreflight, false);
+  assert.deepEqual(withoutPreflight.advisory_reasons, ["in_flight_module_collision"]);
+  const peer = (overrides: Record<string, unknown>) => ({
+    number: 301, title: "peer", peer_state: "OPEN",
+    overlapping_modules: ["loopx/control_plane/runtime"],
+    overlapping_files: [], overlapping_symbols: [], pending_base_pr: false,
+    same_scope_duplicate: false, within_recent_window: true, ...overrides});
+  const out = classifyPrReviewRiskLane({...base, change_window_preflight: {schema_version: schema,
+    shadow: true, recent_window_hours: 48, peers: [
+      peer({overlapping_files: ["loopx/control_plane/runtime/result_reader.py"]}),
+      peer({number: 302, pending_base_pr: true, overlapping_files: ["loopx/control_plane/runtime/safe_state_io.py"]}),
+      peer({number: 303, same_scope_duplicate: true}),
+      peer({number: 304, peer_state: "MERGED", overlapping_symbols: ["read_bounded_regular_bytes"]}),
+      peer({number: 305, peer_state: "MERGED", within_recent_window: false, overlapping_files: ["x"]})]}});
+  assert.equal(out.risk_lane, "fast_lane");
+  assert.deepEqual(out.reasons, []);
+  assert.deepEqual(out.advisory_reasons, ["in_flight_module_collision", "file_overlap_with_open_pr",
+    "pending_base_overlap", "same_scope_duplicate_open_pr", "file_overlap_with_recent_pr"]);
+  const preflight = out.change_window_preflight as {
+    shadow: boolean; blocking: boolean; reasons: string[]; peer_count: number; recent_window_hours: number};
+  assert.equal(preflight.shadow, true);
+  assert.equal(preflight.blocking, false);
+  assert.deepEqual([preflight.peer_count, preflight.recent_window_hours], [5, 48]);
+  assert.deepEqual(preflight.reasons, ["file_overlap_with_open_pr", "pending_base_overlap",
+    "same_scope_duplicate_open_pr", "file_overlap_with_recent_pr"]);
+  const moduleOnly = classifyPrReviewRiskLane({...base,
+    change_window_preflight: {schema_version: schema, shadow: true, peers: [peer({})]}});
+  assert.deepEqual(moduleOnly.advisory_reasons, ["in_flight_module_collision"]);
+  for (const malformed of [
+    {schema_version: "wrong", shadow: true, peers: []},
+    {schema_version: schema, shadow: false, peers: []},
+    {schema_version: schema, shadow: true, blocking: true, peers: []},
+    {schema_version: schema, shadow: true, peers: "bad"},
+    {schema_version: schema, shadow: true, peers: [peer({pending_base_pr: "yes"})]},
+    {schema_version: schema, shadow: true, recent_window_hours: -1, peers: []}]) {
+    const malformedOut = classifyPrReviewRiskLane({...base, change_window_preflight: malformed});
+    assert.equal("change_window_preflight" in malformedOut, false);
+    assert.deepEqual(malformedOut.advisory_reasons, ["in_flight_module_collision"]);
+  }
+  const closedOnly = classifyPrReviewRiskLane({...base, in_flight_overlaps: [{number: 302, peer_state: "MERGED"}]});
+  assert.equal(closedOnly.in_flight_collision, false);
+  assert.deepEqual(closedOnly.advisory_reasons, []);
+});

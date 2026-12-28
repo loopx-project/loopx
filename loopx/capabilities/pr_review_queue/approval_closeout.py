@@ -3,6 +3,7 @@
 No dismissal executor lives here: candidate age is not finding-resolution proof.
 """
 from __future__ import annotations
+import math
 
 from typing import Any, cast
 
@@ -81,6 +82,39 @@ def _valid_anti_entropy_checklist(checklist: object) -> bool:
     return seen_ids == _ANTI_ENTROPY_CHECKLIST_IDS
 
 
+_CHANGE_WINDOW_PREFLIGHT_REASONS = frozenset({
+    "file_overlap_with_open_pr", "pending_base_overlap",
+    "same_scope_duplicate_open_pr", "file_overlap_with_recent_pr"})
+
+
+def _valid_change_window_preflight(value: object) -> bool:
+    """Shape check only: slice 1A preflight must stay shadow and non-blocking."""
+    if not isinstance(value, dict):
+        return False
+    reasons, peers, count = value.get("reasons"), value.get("peers"), value.get("peer_count")
+    hours = value.get("recent_window_hours", 0.0)
+    if (value.get("schema_version") != "pr_review_change_window_preflight_v0"
+            or value.get("shadow") is not True or value.get("blocking") is not False
+            or not isinstance(reasons, list)
+            or any(not isinstance(r, str) or r not in _CHANGE_WINDOW_PREFLIGHT_REASONS for r in reasons)
+            or type(count) is not int or count < 0 or not isinstance(peers, list)
+            or len(peers) > 10 or len(peers) > count
+            or type(hours) not in (int, float) or not math.isfinite(hours) or hours < 0):
+        return False
+
+    def text_list(row: dict[str, object], key: str) -> bool:
+        items = row.get(key)
+        return isinstance(items, list) and all(isinstance(i, str) and i.strip() for i in items)
+
+    for row in peers:
+        if (not isinstance(row, dict) or row.get("peer_state") not in {"OPEN", "CLOSED", "MERGED"}
+                or not all(text_list(row, k) for k in ("overlapping_modules", "overlapping_files", "overlapping_symbols"))
+                or not all(isinstance(row.get(k), bool) for k in ("pending_base_pr", "same_scope_duplicate", "within_recent_window"))
+                or (row.get("number") is not None and (type(row.get("number")) is not int or row["number"] <= 0))
+                or (row.get("title") is not None and not isinstance(row.get("title"), str))):
+            return False
+    return True
+
 def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
     """Classify fast-lane vs redline slow-lane PR review routing via TypeScript owner."""
     try:
@@ -99,6 +133,11 @@ def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
             raise TypeError("typed PR review slow-lane anti-entropy checklist mismatch")
     elif has_checklist:
         raise TypeError("typed PR review anti-entropy checklist is opt-in slow-lane only")
+    if (
+        "change_window_preflight" in result
+        and not _valid_change_window_preflight(result.get("change_window_preflight"))
+    ):
+        raise TypeError("typed PR review change-window preflight mismatch")
     return cast(dict[str, Any], result)
 
 
