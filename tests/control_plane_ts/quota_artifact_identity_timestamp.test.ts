@@ -81,6 +81,7 @@ test("spend artifact identity accepts equivalent generated_at spellings", async 
   for (const artifactGeneratedAt of [
     "2026-08-25T11:59:00Z",
     "2026-08-25T19:59:00+08:00",
+    "2026-08-25T11:59:00Z ",
   ]) {
     const fixture = await writeSpendFixture(t, artifactGeneratedAt);
     const event = await readQuotaSpendEventFromRun(
@@ -109,6 +110,14 @@ test("spend artifact identity accepts equivalent generated_at spellings", async 
 
 test("spend artifact identity still rejects a different generated_at instant", async (t) => {
   const fixture = await writeSpendFixture(t, "2026-08-25T12:00:00Z");
+  await assert.rejects(
+    () => readQuotaSpendEventFromRun(fixture.runsDir, fixture.row, goalId),
+    /quota spend JSON artifact identity does not match its index row/,
+  );
+});
+
+test("spend artifact identity still rejects a one-microsecond timestamp gap", async (t) => {
+  const fixture = await writeSpendFixture(t, "2026-08-25T11:59:00.000001Z");
   await assert.rejects(
     () => readQuotaSpendEventFromRun(fixture.runsDir, fixture.row, goalId),
     /quota spend JSON artifact identity does not match its index row/,

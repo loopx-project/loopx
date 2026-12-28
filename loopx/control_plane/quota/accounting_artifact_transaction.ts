@@ -884,8 +884,9 @@ function generatedAtConflict(indexGeneratedAt: unknown, artifactGeneratedAt: unk
     return false;
   }
   if (indexGeneratedAt === artifactGeneratedAt) return false;
-  const indexInstant = parseTodoTimestampMicros(indexGeneratedAt);
-  const artifactInstant = parseTodoTimestampMicros(artifactGeneratedAt);
+  // parse_timestamp and void matching both ignore surrounding whitespace.
+  const indexInstant = parseTodoTimestampMicros(indexGeneratedAt.trim());
+  const artifactInstant = parseTodoTimestampMicros(artifactGeneratedAt.trim());
   if (indexInstant === null || artifactInstant === null) return true;
   return indexInstant !== artifactInstant;
 }

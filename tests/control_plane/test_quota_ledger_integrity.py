@@ -914,6 +914,7 @@ def _write_spend_record(path: Path, *, generated_at: str, slots: int = 1) -> Non
         ("2026-03-01T11:50:00+00:00", "2026-03-01T11:50:00Z"),
         ("2026-03-01T11:50:00Z", "2026-03-01T11:50:00+00:00"),
         ("2026-03-01T19:50:00+08:00", "2026-03-01T11:50:00Z"),
+        ("2026-03-01T11:50:00+00:00", "2026-03-01T11:50:00Z "),
     ],
 )
 def test_equivalent_spend_timestamp_spellings_keep_the_ledger_readable(
@@ -968,6 +969,25 @@ def test_different_spend_timestamp_instants_still_make_the_artifact_unreadable(
         waiting_on="codex",
     )
     assert status["state"] == "blocked_health"
+
+
+def test_spend_timestamps_one_microsecond_apart_still_conflict(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "runs" / "spend.json"
+    _write_spend_record(artifact, generated_at="2026-03-01T11:50:00.000001Z", slots=2)
+    row = {
+        "generated_at": "2026-03-01T11:50:00+00:00",
+        "goal_id": GOAL_ID,
+        "classification": "quota_slot_spent",
+        "json_path": str(artifact),
+    }
+
+    ledger = _ledger(tmp_path, [row])
+
+    assert ledger["spent_slots"] == 0
+    assert ledger["unreadable_event_count"] == 1
+    assert ledger["unreadable_event_reasons"] == [QUOTA_EVENT_UNREADABLE_EVENT_INVALID]
 
 
 def test_unparseable_artifact_timestamp_still_conflicts_with_the_index_row(
