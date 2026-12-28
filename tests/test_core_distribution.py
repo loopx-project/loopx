@@ -2277,6 +2277,31 @@ command_validation.build_loopx_turn_command_validator = interrupt_validator
     assert (runtime / "goals" / first["goal_id"] / "runs/index.jsonl").read_text().count("quota_slot_spent") == 1
 
 
+def test_installed_core_rejects_incompatible_codex_before_write_registration(core_python, tmp_path):
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    project = tmp_path / "inventory"
+    project.mkdir()
+    write_python_host_fixture(tmp_path / "codex", """#!/usr/bin/env python3
+import pathlib, sys
+if sys.argv[1:] == ["app-server", "--strict-config", "--ignore-rules", "--help"]:
+    pathlib.Path("probed").touch()
+    print("private host diagnostic", file=sys.stderr)
+    raise SystemExit(2)
+raise SystemExit(0)
+""")
+    runtime = tmp_path / "runtime"
+    arguments = ["--runtime-root", str(runtime), "--format", "json", "start-goal", "--execute",
+        "--host", "codex-cli", "--project", str(project), "--write-dir", "reports",
+        "--goal-text", "Write a report.", "--validation-command-json", json.dumps([core_python])]
+    environment = {"PATH": os.pathsep.join([str(tmp_path), os.environ["PATH"]])}
+    result = _run(core_python, arguments, tmp_path, environment=environment, expected=1)
+    assert (project / "probed").is_file()
+    assert "--ignore-rules" in json.loads(result.stdout)["error"]
+    assert "private host diagnostic" not in result.stdout + result.stderr
+    assert not (project / ".loopx").exists() and not (runtime / "goals").exists()
+
+
 @pytest.mark.parametrize("invalid", ["missing-validator", "invalid-adapter", "owned-goal"])
 def test_installed_core_start_goal_preflights_before_creation(core_python, tmp_path, invalid):
     arguments = ["--format", "json", "start-goal", "--project", str(tmp_path),

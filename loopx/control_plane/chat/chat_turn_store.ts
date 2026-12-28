@@ -106,7 +106,7 @@ function scheduledTaskCompletionRequest(turn: JsonObject): JsonObject | null {
 function localGoalReplyRoute(session: JsonObject, turn: JsonObject): boolean {
   let scopeKind = "";
   try {
-    const resolved = resolveConversationScope({ session });
+    const resolved = resolveConversationScope(session);
     if (typeof resolved.kind === "string") scopeKind = resolved.kind;
   } catch {
     return false;

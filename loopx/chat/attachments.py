@@ -13,9 +13,9 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from ..control_plane.chat_turn_acceptance import CHAT_IMAGE_MAX_COUNT as CHAT_IMAGE_MAX_COUNT
 from ..capabilities.native_chat.file_discovery_media import (
     CHAT_IMAGE_MAX_BYTES,
-    CHAT_IMAGE_MAX_COUNT,
     CHAT_IMAGE_MAX_MB,
     CHAT_IMAGE_MAX_TOTAL_BYTES,
     CHAT_IMAGE_MAX_TOTAL_MB,

@@ -5,7 +5,6 @@ from typing import Any, NamedTuple, cast
 
 from hashlib import sha256
 from pathlib import Path
-import os
 import re
 import subprocess
 

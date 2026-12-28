@@ -9,8 +9,9 @@ from pathlib import Path
 import re
 from urllib.parse import unquote
 
+from ...control_plane.chat_turn_acceptance import CHAT_IMAGE_MAX_COUNT
 
-CHAT_IMAGE_MAX_COUNT = 20
+
 CHAT_IMAGE_MAX_MB = 5
 CHAT_IMAGE_MAX_TOTAL_MB = 40
 CHAT_IMAGE_MAX_BYTES = CHAT_IMAGE_MAX_MB * 1024 * 1024

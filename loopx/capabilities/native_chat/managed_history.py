@@ -186,15 +186,21 @@ class ManagedHistory:
             return None
         return self.progress.get("managed." + operation)
 
-    def retry_progress(self, operation: str, precommit: str) -> tuple[str, str, str, str, str] | None:
-        """Only hint at readback when the precommit slot is already occupied."""
+    def retry_progress(
+        self, operation: str, precommit: str,
+    ) -> tuple[tuple[str, str, str, str, str] | None, tuple[str, ...]]:
+        """Locate committed progress and any intervening admission that must be reread."""
         if ("managed." + precommit not in self.progress
-                or "managed." + operation + ADVANCEMENT_ADMISSION_RETRY_SUFFIX in self.progress
-                or "managed." + precommit + ADVANCEMENT_ADMISSION_RETRY_SUFFIX in self.progress):
-            return None
+                or "managed." + operation + ADVANCEMENT_ADMISSION_RETRY_SUFFIX in self.progress):
+            return None, ()
+        admission = precommit + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+        nested = admission if "managed." + admission in self.progress else None
         quota = self.last_quota_ordinal.get(operation)
+        if nested and not quota:
+            return None, ()  # The admission supersedes the precommit result.
         token = operation + ADVANCEMENT_QUOTA_RETRY_PREFIX + quota[1] if quota else precommit
-        return self.progress.get("managed." + token)
+        parents = (operation, precommit, nested) if nested else (operation, precommit)
+        return self.progress.get("managed." + token), parents
 
     def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
         """A later slot or an existing retry rules out a fresh dispatch."""

@@ -773,7 +773,7 @@ def quota_recovery_probe(
             return None
         source = None
         if (pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
-                and prior.get("error_code") == "resume_failed"):
+                and prior.get("error_code") in ("resume_failed", "model_auth_unavailable")):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
             tail = service.store.previous_reply_turns(sid, errors_only=True, limit=2)
@@ -1098,9 +1098,17 @@ def _owned_execution(
 ) -> Mapping[str, Any]:
     """Check original Chat ownership before asking the Turn controller about a fresh wake."""
     result = completed_native_execution(turn)
+    return result if result and owns_attempt(actor, turn, operation, choices, todo_id=todo_id) else {}
+
+
+def owns_attempt(
+    actor: Mapping[str, Any], turn: Mapping[str, Any], operation: str, choices: Mapping[str, str] | None,
+    *, todo_id: str | None,
+) -> bool:
+    """Check request ownership independently of whether this attempt produced a reply."""
     request = turn.get("loopx_request")
     client = turn.get("client_turn_id")
-    if (not result or turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
+    return not (turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
             or turn.get("loopx_execution") is not True or turn.get("_automatic_continuation", True) is not True
             or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") != todo_id
             or request.get("operation") != "native_turn" or request.get("work_kind") != "native_turn"
@@ -1109,9 +1117,7 @@ def _owned_execution(
             or not client.startswith("managed." + operation)
             or not is_advancement_attempt_suffix(client[len("managed." + operation):])
             or request.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
-            or has_steward_delivery_output(turn)):
-        return {}
-    return result
+            or has_steward_delivery_output(turn))
 
 
 def owned_choice_execution(
