@@ -331,10 +331,11 @@ def compute_open_pr_module_overlaps(
             shared_modules = sorted(target.modules & peer.modules)
             shared_files = sorted(target.paths & peer.paths)
             shared_helpers = sorted(target.helpers & peer.helpers)
-            if not (shared_modules or shared_files or shared_helpers):
+            # Symbols disambiguate module/file candidates; disjoint paths alone are not reported.
+            if not (shared_modules or shared_files):
                 continue
-            # Recent closed/merged peers need exact file/helper overlap, not module roots alone.
-            if not peer.is_open and not (shared_files or shared_helpers):
+            # Recent closed/merged peers need exact file overlap, not module roots alone.
+            if not peer.is_open and not shared_files:
                 continue
             pending_overlap = _shared_pending_scope(shared_files, shared_modules, peer)
             peers.append(
@@ -376,7 +377,7 @@ def helper_enrichment_candidate_keys(
     recent_closed_window_hours: float | None = RECENT_CLOSED_PR_WINDOW_HOURS,
     reference_time: datetime | None = None,
 ) -> set[tuple[str, int]]:
-    """Rows needing on-demand helper enrichment because an eligible peer overlaps them."""
+    """Rows needing helper enrichment because an eligible module/file peer overlaps."""
     suffixes = tuple(suffix.lower() for suffix in code_suffixes if suffix)
     entries = [
         entry
@@ -395,11 +396,11 @@ def helper_enrichment_candidate_keys(
                 continue
             if not (left.is_open or right.is_open):
                 continue
-            if not (
-                left.modules & right.modules
-                or left.paths & right.paths
-                or left.helpers & right.helpers
-            ):
+            if left.is_open and right.is_open:
+                candidate = bool(left.modules & right.modules or left.paths & right.paths)
+            else:
+                candidate = bool(left.paths & right.paths)
+            if not candidate:
                 continue
             keys.add((left.repository, left.number))
             keys.add((right.repository, right.number))

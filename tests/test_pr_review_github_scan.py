@@ -88,7 +88,7 @@ def test_scan_enriches_changed_helpers_only_for_overlapping_code_candidates(
         32: "loopx/capabilities/pr_review_queue/b.py",
         41: "loopx/control_plane/runtime/a.py",
         42: "loopx/control_plane/runtime/b.py",
-        43: "loopx/control_plane/runtime/c.py",
+        43: "loopx/control_plane/runtime/b.py",
         51: "docs/closed.md",
     }
     rows = [

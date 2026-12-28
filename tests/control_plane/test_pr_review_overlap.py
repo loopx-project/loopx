@@ -124,8 +124,15 @@ def test_github_provider_patch_populates_bounded_changed_helpers() -> None:
     now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
     open_pr = _pr(1, [{"path": "loopx/control_plane/turn_driver/other.py", "patch": patch}])
     recent = {"number": 8, "title": "merged", "state": "MERGED", "files": merged, "mergedAt": "2026-12-26T10:00:00Z"}
-    row = _compute_open_pr_module_overlaps([open_pr, recent], default_repository=REPO, reference_time=now)[(REPO, 1)][0]
-    assert row["overlapping_modules"] == [] and row["overlapping_symbols"] == expected
+    assert _compute_open_pr_module_overlaps(
+        [open_pr, recent], default_repository=REPO, reference_time=now) == {}
+    related = recent | {"files": [{"path": "loopx/control_plane/turn_driver/other.py",
+            "changed_helpers": expected}]}
+    row = _compute_open_pr_module_overlaps(
+        [open_pr, related], default_repository=REPO, reference_time=now)[(REPO, 1)][0]
+    assert row["overlapping_modules"] == ["loopx/control_plane/turn_driver"]
+    assert row["overlapping_files"] == ["loopx/control_plane/turn_driver/other.py"]
+    assert row["overlapping_symbols"] == expected
 
 
 def test_default_open_scan_feeds_bounded_recent_closed_peer_into_preflight(
