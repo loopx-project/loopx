@@ -343,6 +343,21 @@ regret against the better observed branch with uncertainty. Count missed choices
 per eligible point and illegal skips per mandatory point. Never randomize a
 mandatory gate. Scripted parity and byte counts cannot estimate model benefit.
 
+**What counts as one decision?** Match the Goal instance, Agent, review obligation and
+evidence revision. The first two cases each use two model calls and incur one debit.
+
+| Trace | Decision and cost |
+| --- | --- |
+| A reply needs correction within one host attempt | Count one accepted choice. Include both calls in that attempt. |
+| A timeout is followed by a newly admitted review of the same facts | Keep both Turn keys and both costs. The failed Turn spent no quota and expressed no confirmed choice. Count the later accepted choice once. |
+| The accepted review is read again | Reuse its receipt. Add no choice, call or debit. |
+
+If facts change, check eligibility again. Missing identity leaves attribution unknown.
+Missing usage leaves the total unknown even when the debit is certain.
+Keep the choice and independent check fixed. Vary the evidence on the linked follow-up.
+Credit an outcome only when execution and acceptance are both verified. Separate a
+failed check from an unobserved one.
+
 **Behavior.** Extend [Vision closeout verification](../../../loopx/control_plane/testing/replan_vision_closeout_behavior.py)
 through the following Turn. Grade tool calls, persisted artifacts, actual successor
 selection, failure recovery and settlement. A stated intention earns no credit.

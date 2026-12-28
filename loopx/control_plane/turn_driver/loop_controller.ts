@@ -17,7 +17,8 @@ import { continuationCandidates } from "../work_items/planning_inventory.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
+  interruptedInvocation, interruptedReviewWrite, interruptedSchedulerRead, matchesOriginalTask,
+  preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
 import {
   blockedNoSpendWriteback, completionOutcome, ControllerTypeError, isUnspentAttempt, isValidatedWork,
@@ -428,12 +429,6 @@ function scheduledFollowup(params: JsonObject): JsonObject {
   return params.obligation ? {followups, ...history} : {followups};
 }
 
-function interruptedInvocation(original: JsonObject): boolean {
-  return original.mode === "run_once" && original.effects_scope === "current_invocation"
-    && !["receipt", "status", "result_kind", "quota_slot_spend_count", "replayed", "settlement_result",
-         "dry_run", "execution_mode"].some(key => has(original, key));
-}
-
 /** Bind a settled replay to the original host invocation. An ambiguous
  * dispatch leaves only its inspection, never a fabricated failed receipt. */
 function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonObject): boolean {
@@ -463,6 +458,8 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
       && isDeepStrictEqual(failure.lineage, receipt.lineage);
   }
   const observed = object(original.journal_observation);
+  if (run.result_kind === "replan_required" && object(receipt.lineage).replan_obligation_id
+      && interruptedReviewWrite(original, observed)) return true;
   const prepared = preparedSpend(observed) || preparedWriteback(observed);
   return interruptedInvocation(original)
     && effects.host_invoked === (selected ? true : null)

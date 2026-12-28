@@ -388,6 +388,17 @@ from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.creation_queue import consume_creation_request, resume_creation_requests
 store = ChatSessionStore(Path(sys.argv[1]), startup_maintenance=False)
 actions = ChatActionStore(Path(sys.argv[2]))
+# Session loads now use the same runtime as creation admission. Observe
+# operations instead of treating any transport import as admission.
+from loopx.control_plane import effect_runtime
+dispatch = effect_runtime.effect_runtime_result
+operations = []
+def read_only_dispatch(method, payload, **kwargs):
+    operation = (method, payload.get("op"))
+    operations.append(operation)
+    assert operation == ("chat.store.transact", "session.load"), operation
+    return dispatch(method, payload, **kwargs)
+effect_runtime.effect_runtime_result = read_only_dispatch
 original_import = builtins.__import__
 def feature_off_import(name, *args, **kwargs):
     if name.endswith(("steward_managed_mode", "control_plane.goals.acceptance")):
@@ -400,6 +411,7 @@ controller = SimpleNamespace(store=store, original_task_action_store=actions,
     closed=threading.Event(), resume_session_queue=unexpected_wake)
 assert consume_creation_request(controller, sys.argv[3]) is False
 resume_creation_requests(controller)
+assert operations
 ''', str(controller.store.root.parent), str(controller.original_task_action_store.root), ids["session_id"]],
         capture_output=True, text=True, timeout=15)
     assert cold_read.returncode == 0, cold_read.stdout + cold_read.stderr
