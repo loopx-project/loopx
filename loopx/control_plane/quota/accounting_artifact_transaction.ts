@@ -2,6 +2,7 @@ import { createHash, type Hash } from "node:crypto";
 import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
@@ -234,6 +235,16 @@ async function pathExists(path: string): Promise<boolean> {
     if (isNodeErrorCode(error, "ENOENT")) return false;
     throw error;
   }
+}
+
+export function legacyLifetime(request: JsonObject, kind: QuotaAccountingArtifactKind): string | null {
+  const lifetime = request.goal_lifetime_id;
+  if (lifetime == null) return null;
+  if (typeof lifetime !== "string" || !ENVELOPED_SHA256_PATTERN.test(lifetime)
+      || request.goal_ref != null || request.source_admission != null) {
+    throw new EffectRuntimeRequestError(`invalid legacy ${kind} lifetime`);
+  }
+  return lifetime;
 }
 
 // Keep the original filename byte-for-byte for untagged rows. A distinct

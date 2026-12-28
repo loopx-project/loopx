@@ -5,6 +5,7 @@ import type { JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   commitQuotaAccountingArtifactTransaction,
+  legacyLifetime,
   nextQuotaAccountingArtifactPaths,
   quotaAccountingIndexDigest,
   readQuotaAccountingIndex,
@@ -64,6 +65,7 @@ interface QuotaVoidCommitRequest {
   effect_id: string;
   runtime_root: string;
   goal_id: string;
+  goal_lifetime_id: string | null;
   voided_run_generated_at: string;
   source: QuotaVoidSource;
   reason_summary: string | null;
@@ -189,6 +191,7 @@ function commitRequest(value: unknown): QuotaVoidCommitRequest {
     effect_id: effectId,
     runtime_root: runtimeRoot,
     goal_id: goalId,
+    goal_lifetime_id: legacyLifetime(request, "void"),
     voided_run_generated_at:
       typeof request.voided_run_generated_at === "string"
         ? request.voided_run_generated_at.trim()
@@ -253,6 +256,7 @@ function requestDigest(request: QuotaVoidCommitRequest): string {
     source: request.source,
     reason_summary: request.reason_summary,
     before: request.before,
+    ...(request.goal_lifetime_id ? {goal_lifetime_id: request.goal_lifetime_id} : {}),
     ...(goalRef === null ? {} : { goal_ref: goalRef }),
   }));
 }
@@ -662,6 +666,10 @@ function artifactsFor(
     markdown_path: context.markdownPath,
     quota_void_commit: record.quota_void_commit,
   };
+  if (request.goal_lifetime_id) {
+    record.goal_lifetime_id = request.goal_lifetime_id;
+    indexRecord.goal_lifetime_id = request.goal_lifetime_id;
+  }
   if (record.agent_id) indexRecord.agent_id = record.agent_id;
   const goalRef = quotaGoalRef(request.owner);
   if (goalRef !== null) {
@@ -680,12 +688,19 @@ function artifactsFor(
   };
 }
 
+// Keep the CAS digest over the full index. Only target resolution and
+// adjustments to the current rolling balance see a lifetime-scoped view.
+function lifetimeRows(request: QuotaVoidCommitRequest, records: readonly JsonObject[]) {
+  return records.filter(row => (row.goal_lifetime_id ?? null) === request.goal_lifetime_id);
+}
+
 async function prepareArtifacts(
   request: QuotaVoidCommitRequest,
   fingerprint: string,
   runsDir: string,
-  context: QuotaAccountingArtifactPrepareContext,
+  snapshot: QuotaAccountingArtifactPrepareContext,
 ): Promise<QuotaAccountingArtifactPreparation> {
+  const context = { ...snapshot, indexRecords: lifetimeRows(request, snapshot.indexRecords) };
   const target = await findTargetSpend(
     runsDir,
     context.indexRecords,
@@ -750,8 +765,9 @@ async function previewCommit(
   runsDir: string,
 ): Promise<QuotaVoidCommitResult> {
   const indexPath = join(runsDir, "index.jsonl");
-  const { records, indexDigest } = await readQuotaAccountingIndex(indexPath);
+  const { records: history, indexDigest } = await readQuotaAccountingIndex(indexPath);
   if (request.operation === "preview") {
+    const records = lifetimeRows(request, history);
     const target = await findTargetSpend(
       runsDir,
       records,
@@ -796,13 +812,14 @@ async function previewCommit(
     runsDir,
     request.generated_at,
     request.effect_id,
+    request.goal_lifetime_id,
   );
   const preparation = await prepareArtifacts(request, fingerprint, runsDir, {
     jsonPath: paths.jsonPath,
     markdownPath: paths.markdownPath,
     indexPath,
     indexDigest,
-    indexRecords: records,
+    indexRecords: history,
   });
   if (preparation.kind === "not_found") {
     return result(
@@ -847,6 +864,7 @@ async function evaluateCommit(
       runsDir,
       generatedAt: request.generated_at,
       effectId: request.effect_id,
+      lifetimeId: request.goal_lifetime_id,
       requestDigest: fingerprint,
       expectedIndexDigest: request.expected_index_digest,
       ...(goalRef === null ? {} : { goalRef }),

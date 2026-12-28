@@ -2,6 +2,34 @@ import Std
 
 namespace CrashRecovery
 
+-- Select a Goal lifetime before resolving targets or netting corrections.
+-- A row can represent either a debit or a void. Its payload and its place in
+-- the audit history must survive selection unchanged.
+namespace Window
+
+def select {α : Type} (owner : Nat) (rows : List (Nat × α)) :=
+  rows.filter (fun row => row.1 == owner)
+
+theorem foreignRows {α β : Type} (owner : Nat) (before middle after : List (Nat × α))
+    (foreign : ∀ r ∈ middle, r.1 ≠ owner) (observe : List (Nat × α) → β) :
+    observe (select owner (before ++ middle ++ after)) =
+    observe (select owner (before ++ after)) := by
+  have empty : select owner middle = [] := by
+    apply List.eq_nil_iff_forall_not_mem.mpr
+    intro row present
+    simp [select] at present
+    exact foreign row present.1 present.2
+  unfold select at empty ⊢
+  simp only [List.filter_append, empty, List.append_nil]
+
+-- One-slot CLI fixture, with at most one debit and one matching void in
+-- each lifetime. The general isolation theorem is independent of this bound.
+def oneSlot (owner : Nat) (rows : List (Nat × Bool)) : Nat :=
+  let current := select owner rows
+  (current.filter (·.2)).length - (current.filter (!·.2)).length
+
+end Window
+
 -- One immutable Goal lifetime, Turn and effect key. Calls from either worker
 -- can be delayed indefinitely. Their snapshots need not be fresh or truthful.
 structure State where

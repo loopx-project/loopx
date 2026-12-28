@@ -466,6 +466,10 @@ def commit_quota_slot_void(
             params["expected_index_digest"] = _resolve_digest()
             if goal_ref is not None:
                 params["goal_ref"] = dict(goal_ref)
+            else:
+                from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+                params.update(legacy_lifetime_fields(registry_path, safe_goal_id))
             if source_admission is not None:
                 params["source_admission"] = dict(source_admission)
             result = _void_result(params, expected_goal_id=safe_goal_id)

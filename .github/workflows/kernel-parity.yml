@@ -5,6 +5,7 @@ on:
       - ".github/workflows/kernel-parity.yml"
       - "regression/*Parity.mjs"
       - "regression/*.lean"
+      - "loopx/history.py"
       - "loopx/cli_commands/quota.py"
       - "tests/control_plane/test_quota_authority_settlement_journey.py"
       - "loopx/control_plane/quota/**"
@@ -74,4 +75,4 @@ jobs:
           LOOPX_TEST_NATIVE_LEAN: "1"
         run: >-
           python -m pytest -q tests/control_plane/test_quota_authority_settlement_journey.py
-          -k 'spend_cli_exit_at_receipt or refresh_retry_cannot'
+          -k 'spend_cli_exit_at_receipt or refresh_retry_cannot or recreated_goal_has_its_own'

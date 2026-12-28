@@ -19,6 +19,7 @@ from .control_plane import compact_control_plane_policy
 from .control_plane.goals.activation import (
     GoalActivationState,
     goal_activation_state,
+    goal_lifetime,
     normalize_goal_activation_state,
 )
 from .control_plane.goals.legacy_event_source import LEGACY_TODO_EVENT_SOURCE_FIELDS
@@ -715,7 +716,18 @@ def collect_history(
         spawn_policy = _as_dict(raw_spawn_policy) if isinstance(raw_spawn_policy, dict) else None
         explore_harness = (spawn_policy or {}).get("explore_harness")
         raw_guards = meta.get("guards")
-        quota = goal_quota_with_spend_ledger(meta, goal_runs, runs_dir=index_path.parent) if registry_member else None
+        # Keep the audit timeline intact. Only the current lifetime owns a
+        # rolling allowance, shared across all agents of that Goal.
+        ledger_runs = goal_runs
+        if registry_member and not meta.get("goal_instance_id") and (
+            goal_lifetime(resolved_registry, current_goal_id) or meta.get("source_registry")
+        ):
+            from .control_plane.goals.first_party_host_admission import legacy_lifetime_fields
+
+            lifetime = legacy_lifetime_fields(registry_path, current_goal_id, registry=resolved_registry)
+            if lifetime:
+                ledger_runs = [run for run in goal_runs if run.get("goal_lifetime_id") == lifetime["goal_lifetime_id"]]
+        quota = goal_quota_with_spend_ledger(meta, ledger_runs, runs_dir=index_path.parent) if registry_member else None
         if quota is not None and index_snapshot.undecodable_count:
             # The undecodable rows may be the spend or void events the projection
             # just summed without them; report that instead of an exact count.

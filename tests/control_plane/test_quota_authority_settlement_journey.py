@@ -236,9 +236,73 @@ def test_refresh_retry_cannot_report_an_old_lifetime_as_settled(tmp_path, provid
     assert (log.read_bytes(), index.read_bytes()) == before
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_recreated_goal_has_its_own_rolling_quota(tmp_path, provider, settlement_trace_checks):
+    from loopx.control_plane.goals.first_party_host_admission import legacy_lifetime_fields
+    from loopx.history import collect_history
+    from test_turn_interruption_recovery import cycle_authority
+
+    project, runtime, registry = cli._write_fixture(tmp_path)
+    config = json.loads(registry.read_text())
+    config["goals"][0]["quota"]["allowed_slots"] = 1
+    registry.write_text(json.dumps(config))
+    cli._initialize_fixture_authority(project, runtime, provider=provider)
+
+    index = rollout_event_log_path(runtime, cli.GOAL_ID).parent / "runs" / "index.jsonl"
+    tags = {None: 0}
+
+    def usage():
+        history = collect_history(registry_path=registry, runtime_root=runtime, goal_id=cli.GOAL_ID, limit=1)
+        spent = history["goals"][0]["quota"]["spent_slots"]
+        owner = legacy_lifetime_fields(registry, cli.GOAL_ID).get("goal_lifetime_id")
+        tags.setdefault(owner, len(tags))
+        rows = []
+        for row in map(json.loads, index.read_bytes().splitlines()):
+            if row["classification"] in {"quota_slot_spent", "quota_slot_voided"}:
+                tag = tags[row.get("goal_lifetime_id")]
+                debit = row["classification"] == "quota_slot_spent"
+                rows.append(f"({tag}, {str(debit).lower()})")
+        settlement_trace_checks.append(f"#guard Window.oneSlot {tags[owner]} [{', '.join(rows)}] == {spent}")
+        return spent
+
+    def spend():
+        return cli._run_cli(
+            registry, runtime, "quota", "spend-slot", "--execute", "--source", "controller",
+            "--goal-id", cli.GOAL_ID, "--agent-id", cli.AGENT_ID, cwd=project,
+        )
+
+    def void(stamp, *, execute=True):
+        return cli._run_cli(
+            registry, runtime, "quota", "void-slot", *(["--execute"] if execute else []), "--source", "controller",
+            "--goal-id", cli.GOAL_ID, "--void-generated-at", stamp, cwd=project,
+        )
+
+    code, prior = spend()
+    assert code == 0 and usage() == 1
+    cycle_authority(registry, runtime, cli.GOAL_ID, recreate=False)
+    assert usage() == 1
+    cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+    observed = usage()
+    code, fresh = spend()
+    assert (observed, code, fresh.get("appended")) == (0, 0, True), fresh.get("reason")
+    assert usage() == 1 and cli._spend_run_count(runtime) == 2
+    before = index.read_bytes()
+    assert void(prior["generated_at"], execute=False)[0] != 0
+    assert void(prior["generated_at"])[0] != 0
+    assert index.read_bytes() == before
+    assert usage() == 1
+    code, refunded = void(fresh["generated_at"])
+    assert code == 0 and refunded["appended"] and usage() == 0
+    assert index.read_bytes().startswith(before)
+    cycle_authority(registry, runtime, cli.GOAL_ID, recreate=True)
+    assert usage() == 0
+    assert spend()[0] == 0 and usage() == 1
+    assert cli._spend_run_count(runtime) == 3
+
+
 @pytest.fixture(scope="module")
-def receipt_exit_checks():
-    # Compile once for the batch. Only counts, an acceptance bit and
+def settlement_trace_checks():
+    # Compile once for the batch. Only counts, local tag numbers, flags and
     # test-scheduled events enter Lean. No registry or path is embedded.
     checks = []
     yield checks
@@ -253,7 +317,7 @@ def receipt_exit_checks():
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("recorded", [False, True])
 @pytest.mark.parametrize("recreate", [False, True])
-def test_spend_cli_exit_at_receipt_boundary(tmp_path, provider, recorded, recreate, receipt_exit_checks):
+def test_spend_cli_exit_at_receipt_boundary(tmp_path, provider, recorded, recreate, settlement_trace_checks):
     from test_turn_interruption_recovery import cycle_authority
 
     project, runtime, registry = cli._write_fixture(tmp_path)
@@ -293,7 +357,7 @@ raise SystemExit(main(sys.argv[1:]))
         # An old receipt may remain visible for audit after retirement.
         # Only a live, settled Turn can report success for an exact retry.
         outcome = "" if accepted is None else f" && ((s.live && s.receipt) == {str(accepted).lower()})"
-        receipt_exit_checks.append(
+        settlement_trace_checks.append(
             f"#guard (let s := ([{', '.join(events)}] : List Event).foldl step {{}}; "
             f"s.debits == {count} && s.receipt.toNat == {receipts}{outcome})"
         )

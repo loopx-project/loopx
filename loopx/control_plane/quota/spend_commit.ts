@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { basename, isAbsolute, join } from "node:path";
 
 import { settlementIdentityPayload, type JsonObject } from "../effect_program.ts";
-import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   commitQuotaAccountingArtifactTransaction,
+  legacyLifetime,
   lookupQuotaAccountingReplay,
   nextQuotaAccountingArtifactPaths,
   quotaAccountingIndexDigest,
@@ -227,16 +227,6 @@ function compactDecision(value: unknown, label: string): CompactQuotaDecision {
   };
 }
 
-function legacyLifetime(request: JsonObject): string | null {
-  const lifetime = request.goal_lifetime_id;
-  if (lifetime == null) return null;
-  if (typeof lifetime !== "string" || !ENVELOPED_SHA256_PATTERN.test(lifetime)
-      || request.goal_ref != null || request.source_admission != null) {
-    throw new EffectRuntimeRequestError("invalid legacy spend lifetime");
-  }
-  return lifetime;
-}
-
 function replayRequestObject(value: unknown): QuotaSpendReplayRequest {
   const request = requiredObject(value, "quota.spend.commit replay params");
   if (request.schema_version !== QUOTA_SPEND_COMMIT_REQUEST_SCHEMA) {
@@ -253,7 +243,7 @@ function replayRequestObject(value: unknown): QuotaSpendReplayRequest {
   return {
     schema_version: QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
     operation: "replay",
-    goal_lifetime_id: legacyLifetime(request),
+    goal_lifetime_id: legacyLifetime(request, "spend"),
     spend_request: request.spend_request == null ? null : requiredObject(request.spend_request, "spend_request"),
     runtime_root: runtimeRoot,
     goal_id: goalId,
@@ -303,7 +293,7 @@ function requestObject(value: unknown): QuotaSpendCommitRequest {
   });
   return {
     schema_version: QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
-    goal_lifetime_id: legacyLifetime(request),
+    goal_lifetime_id: legacyLifetime(request, "spend"),
     effect_id: requestedEffectId || derivedEffectId(
       preview,
       goalId,

@@ -596,6 +596,33 @@ test("the same effect replays without appending a second void", async (t) => {
   assert.equal(await readFile(fixture.indexPath, "utf8"), indexAfterWrite);
 });
 
+test("a void replay and its timestamp target stay in one legacy lifetime", async (t) => {
+  const fixture = await targetFixture(t);
+  const original = await evaluateQuotaVoidCommit(await request(fixture));
+  assert.equal(original.status, "written");
+  const retained = await readFile(fixture.indexPath, "utf8");
+  const lifetime = "sha256:" + "a".repeat(64);
+  const params = {goal_lifetime_id: lifetime};
+  const missing = await evaluateQuotaVoidCommit(await request(fixture, params));
+  assert.equal(missing.status, "not_found");
+  assert.equal(await readFile(fixture.indexPath, "utf8"), retained);
+  await assert.rejects(evaluateQuotaVoidCommit(await request(fixture, {
+    goal_lifetime_id: "invalid",
+  })), /legacy void lifetime/);
+
+  // Both generations reuse the same timestamp and correction effect.
+  const current = {...JSON.parse(fixture.indexContent), goal_lifetime_id: lifetime};
+  await writeFile(fixture.indexPath, retained + JSON.stringify(current) + "\n");
+  const retry = await request(fixture, params);
+  const written = await evaluateQuotaVoidCommit(retry);
+  assert.equal(written.status, "written");
+  assert.notEqual(written.payload.json_path, original.payload.json_path);
+  const after = await readFile(fixture.indexPath, "utf8");
+  assert.equal(JSON.parse(after.trim().split("\n").at(-1)!).goal_lifetime_id, lifetime);
+  assert.equal((await evaluateQuotaVoidCommit(retry)).status, "replayed");
+  assert.equal(await readFile(fixture.indexPath, "utf8"), after);
+});
+
 test("the same effect identity rejects semantic request drift", async (t) => {
   const fixture = await targetFixture(t);
   const params = await request(fixture);

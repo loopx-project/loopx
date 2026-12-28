@@ -451,12 +451,14 @@ def _legacy_source_registry(
     return resolved
 
 
-def legacy_lifetime_fields(registry_path: Path | None, goal_id: str) -> dict[str, str]:
+def legacy_lifetime_fields(
+    registry_path: Path | None, goal_id: str, *, registry: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
     """Identify a legacy projection by the durable source, never a mirror path."""
-    if registry_path is None or not registry_path.is_file():
+    if registry_path is None or (registry is None and not registry_path.is_file()):
         return {}
     path = registry_path.expanduser().resolve()
-    payload = load_project_registry(path)
+    payload = registry if registry is not None else load_project_registry(path)
     source = _legacy_source_registry(payload, goal_id, path)
     if source is not None:
         path = source
