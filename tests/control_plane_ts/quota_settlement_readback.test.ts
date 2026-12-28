@@ -2027,29 +2027,19 @@ test("does not pair a spend run when effect identities conflict either way", asy
   }
 });
 
-test("pairs a native spend row only when both persisted effect identities agree", async () => {
-  const runtimeRoot = await fixture({ spend: true });
-  await appendFile(
-    join(runtimeRoot, "goals", goalId, "runs", "index.jsonl"),
-    `${JSON.stringify({
-      classification: "quota_slot_spent",
-      goal_id: goalId,
-      agent_id: agentId,
-      todo_id: todoId,
-      turn_instance_id: turnId,
-      settlement_identity: identity,
-      quota_spend_commit: { effect_id: `${identity.effect_id}#quota_spend` },
-      effect_ref: `${identity.effect_id}#quota_spend`,
-    })}\n`,
-  );
+test("pairs a native spend row only when both persisted effect identities agree", async t => {
+  const root = await fixture({ spend: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const index = join(root, "goals", goalId, "runs", "index.jsonl");
+  // The fixture already issued the debit and its receipt. Upgrade that row in place.
+  const debit = requireJsonObject(JSON.parse(await readFile(index, "utf8")), "fixture debit");
+  const ref = `${identity.effect_id}#quota_spend`;
+  const native = { ...debit, effect_ref: ref, quota_spend_commit: { effect_id: ref } };
+  await writeFile(index, `${JSON.stringify(native)}\n`);
 
-  const result = await readQuotaSettlement(request(runtimeRoot));
-
+  const result = await readQuotaSettlement(request(root));
   assert.equal((result.spend as any).payload.ok, true);
-  assert.equal(
-    (result.spend_run as any).quota_spend_commit.effect_id,
-    `${identity.effect_id}#quota_spend`,
-  );
+  assert.deepEqual(result.spend_run, native);
 });
 
 test("does not pair a spend row with malformed native effect metadata", async () => {
