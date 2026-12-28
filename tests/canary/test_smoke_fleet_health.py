@@ -62,13 +62,24 @@ def test_receipts_prove_complete_health_without_copying_raw_output(tmp_path: Pat
     receipt_path = tmp_path / "full-public-shard.json"
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
 
-    payload = build_smoke_fleet_health(receipt_paths=[receipt_path])
+    retry = _passing_receipt(scripts[:1])
+    retry["selected_checks"][0]["duration_seconds"] = 108.0
+    retry_path = tmp_path / "retry.json"
+    retry_path.write_text(json.dumps(retry), encoding="utf-8")
+
+    payload = build_smoke_fleet_health(receipt_paths=[retry_path, receipt_path])
 
     assert payload["ok"] is True
     assert payload["ready"] is True
     assert payload["receipt_health"]["observed_script_count"] == len(scripts)
     assert payload["receipt_health"]["missing_script_count"] == 0
     assert payload["receipt_health"]["failure_count"] == 0
+    health = payload["receipt_health"]
+    assert health["duration_seconds"]["sample_count"] == len(scripts) + 1
+    assert health["near_timeout_check_examples"] == [{
+        "script": scripts[0], "observation_count": 2, "max_duration_seconds": 108.0,
+        "timeout_seconds": 120.0, "timeout_ratio": 0.9,
+    }]
     rendered = json.dumps(payload, ensure_ascii=False)
     assert "private-looking raw output" not in rendered
     assert "/tmp/local-path" not in rendered
@@ -88,6 +99,9 @@ def test_failed_and_invalid_receipts_remain_distinct(tmp_path: Path, scripts: tu
     assert failed["receipt_health"]["failure_count"] == 1
 
     invalid_path = tmp_path / "invalid.json"
+    missing = build_smoke_fleet_health(receipt_paths=[invalid_path])
+    assert missing["ok"] is False and missing["ready"] is False
+    assert str(tmp_path) not in json.dumps(missing)
     invalid_path.write_text("{}", encoding="utf-8")
     invalid = build_smoke_fleet_health(receipt_paths=[invalid_path])
     assert invalid["ok"] is False
@@ -185,13 +199,33 @@ def test_cli_counts_timeouts_per_shard_without_inventing_script_failures(
     assert [item["script"] for item in health["failure_examples"]] == [scripts[2]]
 
 
-def test_cli_rejects_invalid_counts_even_with_complete_passing_coverage(
+def test_unmapped_failures_block_readiness_without_claiming_coverage(
+    tmp_path: Path, scripts: tuple[str, ...]
+) -> None:
+    receipt = _passing_receipt(scripts)
+    receipt["selected_checks"].extend([
+        {"status": "timed_out", "normalized": {"script": "local-only/old-smoke.py"}},
+        {"status": "failed"},
+    ])
+    (tmp_path / "shard.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    code, report = _run_smoke_health_cli(tmp_path)
+    assert code == 0 and report["ready"] is False
+    health = report["receipt_health"]
+    assert health["failure_count"] == 2 and health["timeout_count"] == 1
+    assert health["failure_examples"] == []
+    assert health["observation_count"] == health["observed_script_count"] == len(scripts)
+    assert {item["kind"] for item in report["warnings"]} == {"unknown_script", "missing_script"}
+    assert "local-only" not in json.dumps(report)
+
+
+def test_cli_rejects_invalid_receipts_even_with_complete_passing_coverage(
     tmp_path: Path, scripts: tuple[str, ...]
 ) -> None:
     (tmp_path / "valid.json").write_text(json.dumps(_passing_receipt(scripts)), encoding="utf-8")
     for index, (field, value) in enumerate((
         ("timeout_count", 0.5), ("timeout_count", -1), ("failure_count", False),
-        ("failure_count", "private detail"),
+        ("failure_count", "private detail"), ("selected_checks", ["private detail"]),
     )):
         receipt = _passing_receipt(scripts[:1])
         receipt[field] = value
@@ -200,5 +234,5 @@ def test_cli_rejects_invalid_counts_even_with_complete_passing_coverage(
     code, report = _run_smoke_health_cli(tmp_path)
     assert code == 1 and report["ok"] is False and report["ready"] is False
     assert report["receipt_health"]["accepted_receipt_count"] == 1
-    assert sum(item["kind"] == "invalid_receipt" for item in report["warnings"]) == 4
+    assert sum(item["kind"] == "invalid_receipt" for item in report["warnings"]) == 5
     assert "private detail" not in json.dumps(report)

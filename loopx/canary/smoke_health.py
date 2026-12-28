@@ -189,10 +189,9 @@ def _expand_receipt_paths(receipt_paths: Iterable[Path]) -> list[Path]:
     return expanded
 
 
-def _percentile(values: list[float], percentile: float) -> float | None:
-    if not values:
+def _percentile(ordered: list[float], percentile: float) -> float | None:
+    if not ordered:
         return None
-    ordered = sorted(values)
     index = max(0, min(len(ordered) - 1, math.ceil(percentile * len(ordered)) - 1))
     return round(ordered[index], 3)
 
@@ -206,7 +205,9 @@ def _receipt_health(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     paths = _expand_receipt_paths(receipt_paths)
     warnings: list[dict[str, Any]] = []
-    observations: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    observation_counts: Counter[str] = Counter()
+    slowest: dict[str, tuple[float, float]] = {}
+    failure_examples: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
     status_counts: Counter[str] = Counter()
     durations: list[float] = []
@@ -218,9 +219,9 @@ def _receipt_health(
         source = path.name
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             warnings.append(
-                {"kind": "invalid_receipt", "source": source, "message": str(exc)}
+                {"kind": "invalid_receipt", "source": source, "message": "cannot read receipt JSON"}
             )
             continue
         if not isinstance(payload, dict) or payload.get("schema_version") != "canary_smoke_suite_run_v0":
@@ -242,12 +243,14 @@ def _receipt_health(
             )
             continue
         selected_checks = payload.get("selected_checks")
-        if not isinstance(selected_checks, list):
+        if not isinstance(selected_checks, list) or any(
+            not isinstance(check, dict) for check in selected_checks
+        ):
             warnings.append(
                 {
                     "kind": "invalid_receipt",
                     "source": source,
-                    "message": "selected_checks must be a list",
+                    "message": "selected_checks must be a list of objects",
                 }
             )
             continue
@@ -276,8 +279,14 @@ def _receipt_health(
         seen_in_receipt: set[str] = set()
         timeout_seconds = float(payload.get("timeout_seconds") or 0.0)
         for check in selected_checks:
-            if not isinstance(check, dict):
-                continue
+            # A shard can report failures for scripts absent from this checkout.
+            # Count those before restricting coverage and examples to known scripts.
+            status = str(check.get("status") or "unknown")
+            passed = status in {"passed", "skipped_git_required"} and check.get("ok", True) is True
+            if status == "timed_out":
+                timed_out_checks += 1
+            elif not passed:
+                other_failures += 1
             script = _script_from_check(check)
             if not script:
                 warnings.append(
@@ -289,7 +298,7 @@ def _receipt_health(
                     {
                         "kind": "duplicate_receipt_check",
                         "source": source,
-                        "script": script,
+                        **({"script": script} if script in inventory_scripts else {}),
                         "message": "script appears more than once in one receipt",
                     }
                 )
@@ -299,34 +308,31 @@ def _receipt_health(
                     {
                         "kind": "unknown_script",
                         "source": source,
-                        "script": script,
                         "message": "receipt script is not in the current full-public inventory",
                     }
                 )
                 continue
-            status = str(check.get("status") or "unknown")
-            passed = status in {"passed", "skipped_git_required"} and check.get("ok", True) is True
-            if status == "timed_out":
-                timed_out_checks += 1
-            elif not passed:
-                other_failures += 1
             duration_raw = check.get("duration_seconds")
             duration = (
                 float(duration_raw)
                 if isinstance(duration_raw, (int, float)) and not isinstance(duration_raw, bool)
                 else None
             )
-            observation = {
-                "source": source,
-                "status": status,
-                "ok": passed,
-                "duration_seconds": duration,
-                "timeout_seconds": timeout_seconds,
-            }
-            observations[script].append(observation)
+            if not passed:
+                failure_examples.append({
+                    "script": script,
+                    "source": source,
+                    "status": status,
+                    "ok": passed,
+                    "duration_seconds": duration,
+                    "timeout_seconds": timeout_seconds,
+                })
+            observation_counts[script] += 1
             status_counts[status] += 1
             if duration is not None:
                 durations.append(duration)
+                if script not in slowest or duration > slowest[script][0]:
+                    slowest[script] = (duration, timeout_seconds)
 
         # Reconcile within each shard before summing. A timeout can appear
         # in both views. The failure total also includes suite cleanup.
@@ -334,30 +340,19 @@ def _receipt_health(
         timeout_count += shard_timeouts
         failed_count += max(reported_failures, other_failures + shard_timeouts)
 
-    failure_examples: list[dict[str, Any]] = []
     slow_checks: list[dict[str, Any]] = []
     near_timeout_checks: list[dict[str, Any]] = []
-    for script, script_observations in observations.items():
-        for observation in script_observations:
-            if not observation["ok"]:
-                failure_examples.append({"script": script, **observation})
-        measured = [
-            item for item in script_observations if item["duration_seconds"] is not None
-        ]
-        if not measured:
-            continue
-        slowest = max(measured, key=lambda item: float(item["duration_seconds"]))
+    for script, (duration, timeout_seconds) in slowest.items():
         summary = {
             "script": script,
-            "max_duration_seconds": round(float(slowest["duration_seconds"]), 3),
-            "observation_count": len(script_observations),
+            "max_duration_seconds": round(duration, 3),
+            "observation_count": observation_counts[script],
         }
-        if float(slowest["duration_seconds"]) >= slow_threshold_seconds:
+        if duration >= slow_threshold_seconds:
             slow_checks.append(summary)
-        timeout_seconds = float(slowest["timeout_seconds"] or 0.0)
-        if timeout_seconds and float(slowest["duration_seconds"]) >= timeout_seconds * 0.8:
+        if timeout_seconds and duration >= timeout_seconds * 0.8:
             near_timeout_checks.append(
-                {**summary, "timeout_seconds": timeout_seconds, "timeout_ratio": round(float(slowest["duration_seconds"]) / timeout_seconds, 3)}
+                {**summary, "timeout_seconds": timeout_seconds, "timeout_ratio": round(duration / timeout_seconds, 3)}
             )
 
     failure_examples.sort(key=lambda item: (item["script"], item["source"]))
@@ -365,7 +360,9 @@ def _receipt_health(
     near_timeout_checks.sort(
         key=lambda item: (-float(item["timeout_ratio"]), item["script"])
     )
-    observed_scripts = set(observations)
+    duration_sum = sum(durations)
+    durations.sort()
+    observed_scripts = set(observation_counts)
     missing_scripts = sorted(inventory_scripts - observed_scripts)
     invalid_receipt_count = sum(
         warning["kind"] in {"invalid_receipt", "unsupported_receipt", "wrong_suite"}
@@ -388,11 +385,11 @@ def _receipt_health(
             "failure_examples": failure_examples[:review_limit],
             "duration_seconds": {
                 "sample_count": len(durations),
-                "sum": round(sum(durations), 3),
+                "sum": round(duration_sum, 3),
                 "p50": _percentile(durations, 0.50),
                 "p95": _percentile(durations, 0.95),
                 "p99": _percentile(durations, 0.99),
-                "max": round(max(durations), 3) if durations else None,
+                "max": round(durations[-1], 3) if durations else None,
             },
             "slow_threshold_seconds": slow_threshold_seconds,
             "slow_check_count": len(slow_checks),
