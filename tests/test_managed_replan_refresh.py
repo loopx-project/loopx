@@ -272,7 +272,8 @@ def _due_review(steward, tmp_path, monkeypatch, provider):
 
 @pytest.mark.parametrize("provider,case", [
     ("file", "repair"), ("sqlite", "repair"), ("sqlite", "switch"),
-    ("sqlite", "inbox_actions"), ("sqlite", "inbox_read"),
+    ("sqlite", "inbox_actions"), ("file", "inbox_read"), ("sqlite", "inbox_read"),
+    ("sqlite", "read_switch"), ("sqlite", "read_actions"),
 ])
 def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, monkeypatch, provider, case):
     from loopx.capabilities.native_chat import managed_inbox_read
@@ -305,14 +306,18 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
             good.update(_decision(context))
             vision = json.loads(good["agent_vision_json"])
             vision["stride_decision"]["explore_review"] = {
-                "revision": "a" * 45, "disposition": "deferred", "considered_refs": [], "reason": "Check later."}
+                "revision": "a" * 62, "disposition": "deferred", "considered_refs": [], "reason": "Check later."}
             result = {**good, "agent_vision_json": json.dumps(vision)}
-            if case in private_fields:
-                result[case] = private_fields[case]
+            if case in ("inbox_read", "read_actions", "read_switch"):
+                result["inbox_read"] = private_fields["inbox_read"]
+            if case in ("inbox_actions", "read_actions"):
+                result["inbox_actions"] = private_fields["inbox_actions"]
         else:
             assert "explore_review" in message
             result = {**good, **private_fields}
-            if case == "switch":
+            if case in ("inbox_read", "read_switch"):
+                result["inbox_read"] = "not-the-original-read"
+            if case in ("switch", "read_switch"):
                 result["result_kind"] = "wait"
         return {**reply, "message": json.dumps(result)}
 
@@ -321,9 +326,10 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
     pending = continuation.advance_idle_session(service, actor)
     done = finish(runtime, pending)
     native = done["response"]["native_loopx"]
-    assert not confirmations and "receiver_followthrough" not in native
-    assert calls == ["readOnly"] * (1 if case in private_fields else 2)
-    if case != "repair":
+    assert calls == ["readOnly"] * (1 if case in ("inbox_actions", "read_actions") else 2)
+    assert confirmations == ([True] if case == "inbox_read" else [])
+    assert "receiver_followthrough" not in native
+    if case not in ("repair", "inbox_read"):
         assert native["validation_stage"] == "host_result_contract"
         assert native["quota_slot_spend_count"] == 0
     else:
