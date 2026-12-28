@@ -76,6 +76,7 @@ function normalizeOwnerFilter(expected?: string | ExpectedWaitOwner): ExpectedWa
 
 const MAX_SETTLED_HISTORY_PER_JOB = 64
 const MAX_TRACKED_JOBS_PER_SESSION = 4096
+const MAX_TRACKED_SESSIONS = 1024
 
 interface BoundedJobSettlementHistory {
   readonly entries: BackgroundJobWaitBinding[]
@@ -182,17 +183,34 @@ export class BackgroundJobWaitRegistry {
     return binding
   }
 
-  /** Clear all waits and replay history owned by a replaced session. */
+  /**
+   * Release all live waits owned by a replaced session while preserving a bounded
+   * ambiguity marker on previously observed jobIds so delayed generation-less
+   * completions from the replaced session cannot clear a re-registered wait.
+   */
   replaceSession(oldSessionId: string): number {
     let removed = 0
+    const removedJobIds: string[] = []
     for (const [jobId, binding] of this.bindingsByJob.entries()) {
       if (binding.sessionId === oldSessionId) {
         this.removeWorkIndex(binding)
         this.bindingsByJob.delete(jobId)
+        removedJobIds.push(jobId)
         removed += 1
       }
     }
-    this.historyBySession.delete(oldSessionId)
+    const existingHistory = this.historyBySession.get(oldSessionId)
+    if (removedJobIds.length === 0 && !existingHistory) {
+      return 0
+    }
+    const sessionHistory = existingHistory ?? this.getOrCreateSessionHistory(oldSessionId)
+    for (const jobHistory of sessionHistory.jobs.values()) {
+      jobHistory.entries.length = 0
+      jobHistory.historyEvicted = true
+    }
+    for (const jobId of removedJobIds) {
+      this.markJobHistoryAmbiguous(sessionHistory, oldSessionId, jobId)
+    }
     return removed
   }
 
@@ -370,18 +388,35 @@ export class BackgroundJobWaitRegistry {
     }
   }
 
-  private recordSettledHistory(binding: BackgroundJobWaitBinding): void {
-    let sessionHistory = this.historyBySession.get(binding.sessionId)
-    if (!sessionHistory) {
-      sessionHistory = { jobs: new Map(), evictedJobBuckets: false }
-      this.historyBySession.set(binding.sessionId, sessionHistory)
+  private getOrCreateSessionHistory(sessionId: string): SessionSettlementHistory {
+    let sessionHistory = this.historyBySession.get(sessionId)
+    if (sessionHistory) {
+      return sessionHistory
     }
-    let jobHistory = sessionHistory.jobs.get(binding.jobId)
+    if (this.historyBySession.size >= MAX_TRACKED_SESSIONS) {
+      for (const candidateSessionId of this.historyBySession.keys()) {
+        if (!this.hasLiveWait(candidateSessionId)) {
+          this.historyBySession.delete(candidateSessionId)
+          break
+        }
+      }
+    }
+    sessionHistory = { jobs: new Map(), evictedJobBuckets: false }
+    this.historyBySession.set(sessionId, sessionHistory)
+    return sessionHistory
+  }
+
+  private getOrCreateJobHistory(
+    sessionHistory: SessionSettlementHistory,
+    sessionId: string,
+    jobId: string,
+  ): BoundedJobSettlementHistory {
+    let jobHistory = sessionHistory.jobs.get(jobId)
     if (!jobHistory) {
       if (sessionHistory.jobs.size >= MAX_TRACKED_JOBS_PER_SESSION) {
         for (const candidateJobId of sessionHistory.jobs.keys()) {
           const live = this.bindingsByJob.get(candidateJobId)
-          if (!live || live.sessionId !== binding.sessionId) {
+          if (!live || live.sessionId !== sessionId) {
             sessionHistory.jobs.delete(candidateJobId)
             sessionHistory.evictedJobBuckets = true
             break
@@ -389,8 +424,24 @@ export class BackgroundJobWaitRegistry {
         }
       }
       jobHistory = { entries: [], historyEvicted: false }
-      sessionHistory.jobs.set(binding.jobId, jobHistory)
+      sessionHistory.jobs.set(jobId, jobHistory)
     }
+    return jobHistory
+  }
+
+  private markJobHistoryAmbiguous(
+    sessionHistory: SessionSettlementHistory,
+    sessionId: string,
+    jobId: string,
+  ): void {
+    const jobHistory = this.getOrCreateJobHistory(sessionHistory, sessionId, jobId)
+    jobHistory.entries.length = 0
+    jobHistory.historyEvicted = true
+  }
+
+  private recordSettledHistory(binding: BackgroundJobWaitBinding): void {
+    const sessionHistory = this.getOrCreateSessionHistory(binding.sessionId)
+    const jobHistory = this.getOrCreateJobHistory(sessionHistory, binding.sessionId, binding.jobId)
     if (jobHistory.entries.length >= MAX_SETTLED_HISTORY_PER_JOB) {
       jobHistory.entries.shift()
       jobHistory.historyEvicted = true

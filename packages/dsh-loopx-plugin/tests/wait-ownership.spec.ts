@@ -642,4 +642,107 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       expect(currentDone.blockingJobIds).toEqual([])
     },
   )
+
+  it('rejects generation-less and stale-generation completions when a jobId is reused after replaceSession', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    // Calling replaceSession on a clean unseen session must not poison first registrations.
+    expect(registry.replaceSession('s1')).toBe(0)
+
+    const gen1 = registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j' })
+    expect(registry.replaceSession('s1')).toBe(1)
+    expect(registry.liveBlockingJobs('s1', 't1', 'r1')).toEqual([])
+    expect(registry.hasLiveWait('s1')).toBe(false)
+
+    // Re-register the same (s1, t1, r1, j) after session replacement -> generation advances to 2.
+    const gen2 = registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j' })
+    expect(gen2.generation).toBeGreaterThan(gen1.generation)
+
+    // 1) Bare generation-less notification and work-scoped generation-less notification must NOT release gen2.
+    const bareAfterReplace = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: null,
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(bareAfterReplace.action).toBe('skip_duplicate_wakeup')
+    expect(bareAfterReplace.shouldRun).toBe(false)
+    expect(bareAfterReplace.blockingJobIds).toEqual(['j'])
+
+    const workScopedNoGen = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+    })
+    expect(workScopedNoGen.action).toBe('skip_duplicate_wakeup')
+    expect(workScopedNoGen.shouldRun).toBe(false)
+    expect(workScopedNoGen.blockingJobIds).toEqual(['j'])
+    expect(registry.settleJob('j', 'settled', 's1')).toBeNull()
+
+    // 2) Stale generation 1 must NOT release gen2.
+    const staleGen1 = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+      wakeupGeneration: gen1.generation,
+    })
+    expect(staleGen1.shouldRun).toBe(false)
+    expect(staleGen1.blockingJobIds).toEqual(['j'])
+
+    // Live wait remains active.
+    expect(
+      registry.evaluateContinuationAdmission({
+        sessionId: 's1',
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+        ownerStop: false,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: false,
+        source: 'driver',
+      }),
+    ).toMatchObject({ action: 'wait_for_owned_job', shouldRun: false, blockingJobIds: ['j'] })
+
+    // 3) Unrelated brand-new jobId in the replaced session still supports simplified first registration.
+    registry.register({ sessionId: 's1', todoId: 't-fresh', receiptId: 'r-fresh', jobId: 'j-brand-new' })
+    expect(
+      registry.evaluateContinuationAdmission({
+        sessionId: 's1',
+        selectedTodoId: 't-fresh',
+        receiptId: 'r-fresh',
+        ownerStop: false,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: false,
+        source: 'native_completion',
+        wakeupJobId: 'j-brand-new',
+      }).action,
+    ).toBe('run_now')
+
+    // 4) Exact current generation 2 settles gen2 cleanly.
+    const done2 = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j',
+      wakeupGeneration: gen2.generation,
+    })
+    expect(done2.action).toBe('run_now')
+    expect(done2.shouldRun).toBe(true)
+    expect(done2.blockingJobIds).toEqual([])
+  })
 })

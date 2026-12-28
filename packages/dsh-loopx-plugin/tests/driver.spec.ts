@@ -3871,6 +3871,109 @@ describe('driver background-job wait ownership across jobId reuse (Issue #8532)'
       }
     },
   )
+
+  it('rejects generation-less and stale-generation completions when jobId is reused after onSessionStart replacement', async () => {
+    const fixture = runnerFixture()
+    const host = fakeAgent()
+    const driver = makeDriver(fixture)
+    try {
+      observeActivated(driver, host)
+      await waitFor(() => host.nextTurn.length === 1)
+      driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+
+      // 1) Register (t1, r1, j) in initial session (gen 1) and keep it live.
+      const gen1 = driver.registerBackgroundJobWait(host.agent, {
+        todoId: 't1',
+        receiptId: 'r1',
+        jobId: 'j',
+      })
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't1', 'r1')).toMatchObject({
+        action: 'wait_for_owned_job',
+        shouldRun: false,
+        blockingJobIds: ['j'],
+      })
+
+      // 2) Replace the session header while preserving agent.id, invoke onSessionStart,
+      // confirm old wait is released, consume the new session's initial activation turn,
+      // then re-register the same (t1, r1, j) (gen 2).
+      host.replaceSession(undefined, [userSkillInvocationEvent()])
+      driver.onSessionStart(host.agent)
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't1', 'r1')).toMatchObject({
+        action: 'run_now',
+        shouldRun: true,
+        blockingJobIds: [],
+      })
+      await waitFor(() => host.nextTurn.length === 1)
+      driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+
+      const gen2 = driver.registerBackgroundJobWait(host.agent, {
+        todoId: 't1',
+        receiptId: 'r1',
+        jobId: 'j',
+      })
+      expect(gen2.generation).toBeGreaterThan(gen1.generation)
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't1', 'r1')).toMatchObject({
+        action: 'wait_for_owned_job',
+        shouldRun: false,
+        blockingJobIds: ['j'],
+      })
+      const quotaBeforeReplays = fixture.quotaCalls.length
+
+      // 3) Stale generation 1 and delayed generation-less notifications (both bare and work-scoped)
+      // must NOT release or schedule the new session's live wait.
+      const staleGen1 = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+        generation: gen1.generation,
+      })
+      expect(staleGen1.shouldRun).toBe(false)
+      expect(staleGen1.blockingJobIds).toEqual(['j'])
+
+      const bareNoGen = driver.settleBackgroundJobWait(host.agent, 'j', 'settled')
+      expect(bareNoGen.action).toBe('skip_duplicate_wakeup')
+      expect(bareNoGen.shouldRun).toBe(false)
+      expect(bareNoGen.blockingJobIds).toEqual(['j'])
+
+      const scopedNoGen = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+      })
+      expect(scopedNoGen.action).toBe('skip_duplicate_wakeup')
+      expect(scopedNoGen.shouldRun).toBe(false)
+      expect(scopedNoGen.blockingJobIds).toEqual(['j'])
+
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't1', 'r1')).toMatchObject({
+        action: 'wait_for_owned_job',
+        shouldRun: false,
+        blockingJobIds: ['j'],
+      })
+      await new Promise<void>(resolve => setTimeout(resolve, 10))
+      expect(fixture.quotaCalls.length).toBe(quotaBeforeReplays)
+      expect(host.nextTurn).toHaveLength(0)
+
+      // 4) Current generation 2 settles cleanly and wakes the driver once.
+      const settledGen2 = driver.settleBackgroundJobWait(host.agent, 'j', 'settled', {
+        selectedTodoId: 't1',
+        receiptId: 'r1',
+        generation: gen2.generation,
+      })
+      expect(settledGen2).toMatchObject({
+        action: 'run_now',
+        shouldRun: true,
+        blockingJobIds: [],
+      })
+      await waitFor(() => host.nextTurn.length === 1)
+      driver.onInboxDiscarded(host.agent, host.nextTurn.shift()!)
+      expect(fixture.quotaCalls.length).toBeGreaterThan(quotaBeforeReplays)
+      expect(driver.evaluateBackgroundJobWait(host.agent, 't1', 'r1')).toMatchObject({
+        action: 'run_now',
+        shouldRun: true,
+        blockingJobIds: [],
+      })
+    } finally {
+      await driver.dispose()
+    }
+  })
 })
 
 describe.skipIf(process.platform === 'win32')(
