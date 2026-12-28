@@ -101,10 +101,9 @@ def check_contract(pack: Pack, builtins: tuple[str, ...], *, writes: bool = Fals
     registry = domain_pack_capability_observations()
     if writes:
         manifest["capabilities"][0]["side_effect"] = "workspace_write"
-    if builtins:
-        manifest["builtin_capabilities"] = [
-            {"capability_id": name, "required": True} for name in builtins
-        ]
+    manifest["builtin_capabilities"] = [
+        {"capability_id": name, "required": True} for name in builtins
+    ]
     assert validate_domain_pack_manifest(manifest)["ok"]
     # A local fixture may exercise the providers, never claim BYOC qualification.
     qualification = qualify_domain_pack_execution(manifest, env={}, registered_capabilities=registry)
@@ -113,14 +112,14 @@ def check_contract(pack: Pack, builtins: tuple[str, ...], *, writes: bool = Fals
         "byoc_zero_egress_env_required", "byoc_zero_egress_guard_unavailable",
     }:
         raise RuntimeError(f"unexpected local qualification: {codes}")
-    if builtins:
-        unavailable_id = "reward-memory" if interaction_sample else builtins[0]
+    for unavailable_id in builtins:
         unavailable = qualify_domain_pack_execution(
             manifest, env={}, registered_capabilities=[
                 {**row, "ready": False} if row["capability_id"] == unavailable_id else row
                 for row in registry
             ],
         )
+        assert not unavailable["qualified"]
         assert any(v["code"] == "builtin_capability_not_ready" for v in unavailable["violations"])
     tree = run_json(
         ["node", "--no-warnings", str(SCRIPT.with_name("domain-pack-local-tree.mts"))],
@@ -139,10 +138,12 @@ def check_contract(pack: Pack, builtins: tuple[str, ...], *, writes: bool = Fals
 
 
 def evaluate(pack: Pack) -> dict[str, Any]:
+    from domain_pack_compute import COMPUTE_BUILTINS, run_compute
     from domain_pack_interaction import BUILTINS, evaluate_replay
 
     interaction_sample = pack.name == "interaction"
-    contract = check_contract(pack, BUILTINS if interaction_sample else ())
+    builtins = BUILTINS if interaction_sample else COMPUTE_BUILTINS
+    contract = check_contract(pack, builtins, writes=not interaction_sample)
     ledgers = contract.pop("ledgers")
     counterexamples = []
     replays = []
@@ -159,7 +160,8 @@ def evaluate(pack: Pack) -> dict[str, Any]:
         assert [r["diagnostics"]["repetition"] for r in replays] == [False, False, True]
     return {
         **contract,
-        **({"builtins": BUILTINS, "replays": replays} if interaction_sample else {}),
+        "builtins": builtins,
+        **({"replays": replays} if interaction_sample else {"compute": run_compute(run_json, pack.cases)}),
         "cases_passed": len(pack.cases),
         "counterexamples": counterexamples,
     }
