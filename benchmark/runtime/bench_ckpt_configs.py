@@ -66,6 +66,19 @@ AUTHORIZED_COMPUTE_BOUNDARY: dict[str, Any] = {
 }
 
 TARGET_BENCHMARK_PROFILES: dict[str, dict[str, Any]] = {
+    "ad_placement_optimization": {
+        "task_id": "ad_placement_optimization",
+        "domain": "deterministic_combinatorial_optimization",
+        "timeout_seconds": 43200,
+        "max_window_seconds": 57600,
+        "submission_cooldown_seconds": 3600,
+        "target_mid_plateau_hint": "post-greedy simulated-annealing / local-search plateau (~993M/1B on 50 frozen hidden cases)",
+        "parity_checks": [
+            "initial_code_sha256",
+            "disjoint_local_dev_and_frozen_50_hidden_case_judge_parity",
+            "deterministic_double_restore_score_match",
+        ],
+    },
     "grid_turing_robot": {
         "task_id": "grid_turing_robot",
         "domain": "deterministic_algorithm_optimization",

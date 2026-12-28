@@ -6,6 +6,7 @@ reuse inbox request and exact Goal-instance admission, never Todo authority.
 
 from __future__ import annotations
 
+from functools import partial
 
 from ...control_plane.todos.list_readback import list_goal_todos
 from ..runtime.public_safety import public_safe_compact_text
@@ -47,10 +48,12 @@ def _request_todos(scope, root, original, todo_ids, *, cached_todos=None):
 
 
 def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None):
+    # Link readers need ownership, status and presentation, not a new
+    # acceptance or rollout evaluation for each page and completed link.
+    read = partial(list_goal_todos, registry_path=registry_path, runtime_root_arg=str(root),
+                   goal_id=goal_id, include_acceptance=False, include_rollout_events=False)
     if cached_todos is None:
-        result = list_goal_todos(
-            registry_path=registry_path, runtime_root_arg=str(root), goal_id=goal_id
-        )
+        result = read()
         if result.get("ok") is not True:
             raise ValueError("Core Todo authority unavailable")
         cached_todos = {r["todo_id"]: r for r in result.get("todos", []) if r.get("todo_id")}
@@ -60,10 +63,7 @@ def _core_todos(registry_path, root, goal_id, *, todo_ids=(), cached_todos=None)
         # The queue omits completed history. Resolve only the explicit missing
         # links through Core's existing exact read, without exporting history.
         try:
-            result = list_goal_todos(
-                registry_path=registry_path, runtime_root_arg=str(root),
-                goal_id=goal_id, todo_id=tid,
-            )
+            result = read(todo_id=tid)
             todo = result.get("todo") if result.get("ok") is True else None
             cached_todos[tid] = todo if isinstance(todo, dict) and todo.get("todo_id") == tid else None
         except (OSError, ValueError, RuntimeError):

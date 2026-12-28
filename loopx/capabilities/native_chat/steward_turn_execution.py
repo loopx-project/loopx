@@ -322,6 +322,7 @@ def execute_steward_turn(
     """Run in the original Chat worker, through all native settlement owners."""
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...cli_runtime import _build_selected_parser
+    from ...cli_commands.context_machine import OpeningRetention
     from ...cli_commands.turn import handle_turn_command
     from ...cli_commands.turn_action_selection import NativeTaskSelector
     from .managed_goal_continuation import current_advancement_choice
@@ -408,6 +409,9 @@ def execute_steward_turn(
         "validation_error": None,
     }
     managed_leases = ExitStack()
+    retention = OpeningRetention()
+    # Selection may stop before the work prompt. Flush any unsubmitted captures on exit.
+    managed_leases.callback(retention.submit)
     receivers: dict[str, ManagedInbox] = {}
 
     def apply_receiver_actions(outcome: dict[str, object]) -> None:
@@ -479,7 +483,7 @@ def execute_steward_turn(
         on_usage: Callable[[Mapping[str, object]], None],
     ) -> str:
         """One observation on the accepted native session, before any task lease exists."""
-        if intake or review_page is not None:
+        if review or review_page is not None:
             raise ValueError("inbox review or retained intake cannot select an advancement task")
         if not original_thread:
             raise ValueError("Selection requires the original managed thread")
@@ -538,7 +542,7 @@ def execute_steward_turn(
                     or preparation.get("state") != "ready" or preparation.get("handoff_mode") != "hard_lease"
                     or decision.get("normal_delivery_allowed") is not True or preparation.get("delivery_allowed") is not True):
                 return None
-        if intake or review_page is not None:
+        if review or review_page is not None:
             raise ValueError("inbox review or retained intake cannot acquire a task lease")
         todo_id = str(preparation["todo_id"])
         if (
@@ -598,7 +602,7 @@ def execute_steward_turn(
             and authority.get("replan_action_packet")
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
-        if intake:
+        if review:
             from .managed_retry import replan_operation
             from .steward_monitor_turns import ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
             obligation = as_mapping(authority.get("replan_action_packet")).get("obligation_id")
@@ -721,9 +725,6 @@ def execute_steward_turn(
                 preferences = {}
             progressive = preferences.get("mode") == "on"
             compare = preferences.get("delta_delivery") == "auto"
-        from ...cli_commands.context_machine import OpeningRetention
-
-        retention = OpeningRetention()
         if file_session:
             from ...control_plane.turn_driver.session_context import (
                 managed_session_inbox_delivery, managed_session_model_delivery,
@@ -856,14 +857,10 @@ def execute_steward_turn(
         @contextmanager
         def launch() -> Iterator[None]:
             nonlocal report_launch_rejected
-            if intake:
+            if review:
                 from .managed_goal_continuation import verify_idle_review
 
-                verify_idle_review(host.controller, actor, intake, registry_path, runtime_root)
-            if isinstance(bypass, dict):
-                from .managed_goal_continuation import verify_held_frontier_bypass
-
-                verify_held_frontier_bypass(host.controller, actor, bypass)
+                verify_idle_review(host.controller, actor, review, registry_path, runtime_root)
             observed = host._observe(actor)
             with ExitStack() as stack:
                 try:
@@ -942,7 +939,7 @@ def execute_steward_turn(
 
                     prompt, options["on_task_completed"] = prepare_codex_task_fold(adapter.session, native_request, prompt)
                 elif (managed_native and dispatch_governance and direct_codex and original_thread
-                      and turn.get("_automatic_continuation") is True and not intake and not bypass):
+                      and turn.get("_automatic_continuation") is True and not review):
                     # Private invocation identity only. Core owns the result and decides whether it can resume.
                     def retain_review(upstream: str, _usage: object) -> None:
                         try:
@@ -1184,19 +1181,13 @@ def execute_steward_turn(
         failure = as_mapping(result.get("host_failure"))
         return report_launch_rejected and failure.get("kind") == "contract_rejected" and failure.get("attempt") == 1
 
-    from ...control_plane.quota.live_decision_turn_reads import (
-        held_frontier_bypass_review,
-        idle_delegation_review,
-    )
+    from ...control_plane.quota.live_decision_turn_reads import held_review_scope
 
     intake = request.get("idle_delegation")
-    bypass = request.get("held_frontier_bypass")
+    review = intake or request.get("held_frontier_bypass")
     with (
         managed_leases,
-        (idle_delegation_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], intake)
-         if isinstance(intake, dict) else nullcontext()),
-        (held_frontier_bypass_review(Path(runtime_root), actor["goal_id"], actor["agent_id"], bypass["held_advancement_digest"])
-         if isinstance(bypass, dict) else nullcontext()),
+        held_review_scope(Path(runtime_root), actor, review),
         (
             host._task_execution_lease(
                 request,
@@ -1343,7 +1334,7 @@ def execute_steward_turn(
                 (lambda tid, fresh: current_advancement_choice(
                     host.store, host.controller, dict(actor), revisions, tid, fresh,
                 )) if revisions is not None else None,
-                local_reader=local_reader,
+                opening=retention if local_reader else None,
             )
 
         def run_primary_turn() -> None:

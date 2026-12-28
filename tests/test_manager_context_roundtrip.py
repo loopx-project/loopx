@@ -165,8 +165,8 @@ def test_saved_answer_reads_only_its_original_question_and_exact_answer(frozen_p
     assert journal.read_bytes() == before
 
 
-def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
-        frozen_private_reply, private_snapshot, monkeypatch):
+def test_history_pages_reread_provider_receipts_and_fail_on_unreadable_journal(
+        frozen_private_reply, private_snapshot):
     store, session, turn, request, *_ = frozen_private_reply
     sid = session["session_id"]
     answer = store.append_message(sid, role="agent", text="Original answer", turn_id=turn["turn_id"])
@@ -187,14 +187,11 @@ def test_history_pages_reuse_unchanged_journal_but_reread_provider_receipts(
     fresh = private_snapshot(message_limit=1)
     assert "reply_context" not in fresh["messages"][0]
     assert fresh["message_page"] == first["message_page"]
-
-    orig_mode = journal.stat().st_mode
-    journal.chmod(0o000)
-    try:
-        rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=503)
-        assert "history is temporarily unavailable" in rejected["error"]
-    finally:
-        journal.chmod(orig_mode)
+    # Make the real TypeScript reader fail even with a warm transcript.
+    journal.rename(journal.with_suffix(".saved"))
+    journal.mkdir()
+    rejected = private_snapshot(message_limit=1, message_cursor=cursor, expected_status=503)
+    assert "history is temporarily unavailable" in rejected["error"]
 
 
 def test_warm_history_keeps_frozen_prefix_and_rejects_same_stamp_rewrite(

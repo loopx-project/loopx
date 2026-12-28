@@ -125,3 +125,28 @@ def test_preset_markdown_error_and_valid_default_render(tmp_path: Path) -> None:
     show_payload = json.loads(ok_show.stdout)
     assert show_payload["ok"] is True
     assert len(show_payload["presets"]) == 1
+
+
+def test_preset_succeeds_as_json_with_dual_default_registries_while_status_fails_closed(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".loopx").mkdir(parents=True, exist_ok=True)
+    (home / ".codex" / "loopx").mkdir(parents=True, exist_ok=True)
+    (home / ".loopx" / "registry.global.json").write_text('{"goals": []}\n', encoding="utf-8")
+    (home / ".codex" / "loopx" / "registry.json").write_text('{"goals": []}\n', encoding="utf-8")
+
+    for cmd in (["--format", "json", "preset", "list"], ["--format", "json", "preset", "show", PRESET_IDS[0]]):
+        proc = _run_cli(cmd, tmp_path=tmp_path)
+        assert proc.returncode == 0, proc.stderr
+        assert "Traceback" not in proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is True
+        assert payload["schema_version"] == "loopx_beginner_preset_picker_v0"
+
+    # Negative: stateful commands that require authoritative registry routing
+    # must still fail closed when both default registries exist.
+    stateful = _run_cli(["--format", "json", "status"], tmp_path=tmp_path)
+    assert stateful.returncode != 0
+    combined = f"{stateful.stdout}\n{stateful.stderr}"
+    assert "Both default LoopX" in combined

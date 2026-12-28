@@ -462,7 +462,7 @@ def execute_quota_should_run(
 
     admission_inputs = live_admission_inputs(
         registry_path=registry_path, runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
-        prefix_hooks=(export("repository_delivery_interaction_hook")(repo_path=Path.cwd()),),
+        prefix_hooks=(export("repository_delivery_interaction_hook")(repo_path=guard_workspace or Path.cwd()),),
     )
     action_selection = export("load_requested_quota_action_selection")(
         args,

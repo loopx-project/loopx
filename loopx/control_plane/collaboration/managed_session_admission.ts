@@ -27,6 +27,7 @@ import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import { monitorObservation } from "./monitor_observation_hash.ts";
 import {
+  type ManagedAttemptSlot,
   type ManagedRetryDecision,
   computeManagedQuotaAttempt,
   evaluateManagedRetryDelay,
@@ -530,20 +531,29 @@ function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: Json
   return lower !== null && lower <= start;
 }
 
-/** The short retry must follow a matching unstarted attempt in the same slot. */
-function resumeFailureAfterRefusal(
-  session: JsonObject, request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
+/** A short retry must qualify before joining the numbered backoff sequence. */
+function allowsPreparationRetry(
+  session: JsonObject, request: JsonObject, attempt: ManagedAttemptSlot, basis: JsonObject, retry: JsonObject, stop: bigint,
 ): boolean {
+  if (attempt.stage === "primary" || attempt.stage === "quota_retry") return true;
+  if (attempt.stage !== "precommit_retry") return false;
+  const slot = attempt.base_slot;
+  if (basis.obligation == null && retry.error_code === "runtime_unavailable") {
+    return basis.preparation_source === undefined;
+  }
   const first = jsonObject(basis.preparation_source);
   if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
       || first.origin !== "native_loopx" || first.loopx_execution !== true || first.automatic_advancement !== true
-      || retry.started_at !== null || retry.error_code !== "resume_failed"
+      || retry.started_at !== null
       || !isDeepStrictEqual(first.loopx_request, {...request, turn_instance_id: "managed-session." + slot})) return false;
   const end = typeof first.completed_at === "string" ? parseTodoTimestampMicros(first.completed_at) : null;
   const next = typeof retry.created_at === "string" ? parseTodoTimestampMicros(retry.created_at) : null;
   if (end === null || next === null || end >= next || next > stop) return false;
   if (basis.obligation == null) {
-    return isManagedPreDispatchFailure(first) && first.started_at === null && first.error_code === "resume_failed";
+    return first.started_at === null && isManagedPreDispatchFailure(first)
+      && first.error_code === retry.error_code
+      && (retry.error_code === "resume_failed"
+        || (request.host === "codex-app-server" && retry.error_code === "model_auth_unavailable"));
   }
   // Two OAR executors can have identical requests. A handoff during or
   // after the refusal cannot authorize recovery on the receiving endpoint.
@@ -654,18 +664,8 @@ function quotaRecoveryAttempt(
         || (!refusedReview && !isManagedPreDispatchFailure(prior))) {
       return {retry_allowed: false};
     }
-    if (parsed.preliminary_suffix !== null) {
-      const runtimeUnavailableRetry = !review
-        && basis.preparation_source === undefined
-        && parsed.preliminary_suffix === "precommit-retry"
-        && prior.error_code === "runtime_unavailable"
-        && isManagedPreDispatchFailure(prior);
-      if (!runtimeUnavailableRetry && (parsed.preliminary_suffix !== "precommit-retry"
-          || !resumeFailureAfterRefusal(session, request, slot, basis, prior, completedMicros))) {
-        return {retry_allowed: false};
-      }
-    }
-    return afterDelay("pre_dispatch_recovery");
+    return allowsPreparationRetry(session, request, parsed, basis, prior, completedMicros)
+      ? afterDelay("pre_dispatch_recovery") : {retry_allowed: false};
   }
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
@@ -927,21 +927,15 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   if (page !== undefined && (typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page))) {
     throw new EffectRuntimeRequestError("inbox review requires the original page");
   }
-  if (request.idle_delegation !== undefined) {
-    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+  const delegation = request.idle_delegation !== undefined;
+  if (delegation || request.held_frontier_bypass !== undefined) {
+    const proof = requireJsonObject(delegation ? request.idle_delegation : request.held_frontier_bypass, "held review");
     if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
-      Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
+      Object.keys(proof).length !== (delegation ? 2 : 1) || typeof proof.held_advancement_digest !== "string" ||
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
-      !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
-      throw new EffectRuntimeRequestError("idle review requires the original automatic delegation revision");
-    }
-  }
-  if (request.held_frontier_bypass !== undefined) {
-    const proof = requireJsonObject(request.held_frontier_bypass, "held frontier bypass review");
-    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
-      Object.keys(proof).length !== 1 || typeof proof.held_advancement_digest !== "string" ||
-      !BARE_SHA256_PATTERN.test(proof.held_advancement_digest)) {
-      throw new EffectRuntimeRequestError("held frontier bypass requires the original held advancement digest");
+      (delegation && !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision))) {
+      throw new EffectRuntimeRequestError(delegation ? "idle review requires the original automatic delegation revision"
+        : "held frontier bypass requires the original held advancement digest");
     }
   }
   if (request.registered_watch !== undefined) {

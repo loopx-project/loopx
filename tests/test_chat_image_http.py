@@ -368,3 +368,22 @@ def test_reply_documents_stay_on_the_local_goal(changes, origin, scope_kind):
 
     session = {"agent_id": "codex", "session_mode": "managed_runtime", **changes}
     assert not local_goal_reply_route(session, {"origin": origin}, scope_kind=scope_kind)
+
+
+@pytest.mark.parametrize(("agent", "origin", "channel", "allowed"), [
+    ("codex", "web", "goal.fixture", True),
+    ("codex", "web", "goal.other", False),
+    ("codex", "peer", "goal.fixture", False),
+    ("other", "web", "goal.fixture", False),
+])
+def test_native_completion_filters_reply_documents_before_history(tmp_path, agent, origin, channel, allowed):
+    store = ChatSessionStore(tmp_path / "chat")
+    sid = store.create_session(goal_id="fixture", agent_id=agent, channel_id=channel,
+                               adapter_kind="codex_app_server", upstream_thread_id="thread")["session_id"]
+    turn, _ = store.create_turn(sid, client_turn_id="request", message="Read this.", origin=origin)
+    store.update_turn(sid, turn["turn_id"], status="completing",
+                      response={"message": "Answer", "attachments": [document_attachment()]})
+    store.finalize_managed_turn_completion(sid, turn["turn_id"])
+    reply, = [row for row in store.messages(sid) if row["role"] == "agent"]
+    assert reply["text"] == "Answer"
+    assert reply.get("attachments", []) == ([document_attachment()] if allowed else [])

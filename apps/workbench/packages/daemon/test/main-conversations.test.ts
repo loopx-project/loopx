@@ -1503,9 +1503,9 @@ test('loop dispatch requires scoped consent and returns a scoped grant or revoca
     assert.deepEqual(h.ledger.supervision.setLoopAutoSupervision({ ...routeA, enabled: true }).grantedTaskIds, []);
     const grantA1 = h.ledger.supervision.getTaskGrant(dispA1.task.id);
     assert.ok(grantA1 && grantA1.revokedAt === null, 'writable loop dispatch must auto-grant supervision');
-    assert.deepEqual(grantA1.actions, ['retry', 'continue', 'review', 'rework']);
+    assert.deepEqual(grantA1.actions, ['retry']);
 
-    // 3. Readonly loop dispatch automatically gets readonly-safe grant ['retry','continue'] ONLY.
+    // 3. Both readonly and writable dispatch grant only transient retry by default.
     h.ledger.supervision.setLoopAutoSupervision({ ...routeRo, enabled: true });
     h.ledger.supervision.setLoopAutoSupervision({ ...routeB, enabled: true });
     const dispRo = await h.ledger.dispatch.sessionHandoff({
@@ -1519,7 +1519,7 @@ test('loop dispatch requires scoped consent and returns a scoped grant or revoca
     });
     const grantRo = h.ledger.supervision.getTaskGrant(dispRo.task.id);
     assert.ok(grantRo && grantRo.revokedAt === null, 'readonly loop dispatch must auto-grant safe subset');
-    assert.deepEqual(grantRo.actions, ['retry', 'continue']);
+    assert.deepEqual(grantRo.actions, ['retry']);
     assert.throws(() => h.ledger.supervision.grantTaskSupervision(dispRo.task.id, { actions: ['rework'] }), /readonly_task/);
 
     // 4. Outward/approval-gated task stays awaiting_approval with NO grant until approved.

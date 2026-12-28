@@ -22,6 +22,39 @@
     "stale_blocker_coma_turns": 5
   },
   "one_click_capture_requests": {
+    "ad_placement_optimization": {
+      "components": [
+        {
+          "id": "task_workspace",
+          "source_path": "/home/workspace"
+        }
+      ],
+      "controller_handoff": true,
+      "destination": "/logs/agent/checkpoints",
+      "evaluation_opportunity": true,
+      "loopx_state": true,
+      "native_session": true,
+      "point_metadata": {
+        "fault_only_stop_policy": {
+          "abort_on_dead_end": false,
+          "abort_on_no_score_gain_window": false,
+          "abort_on_plateau": false,
+          "max_consecutive_scorer_crashes": 3,
+          "preserve_recoverable_state_on_fault": true,
+          "process_hang_seconds": null,
+          "stale_blocker_coma_turns": 5
+        },
+        "purpose": "12h stepped entity bench-ckpt capture for ABBA ablation",
+        "stepped_milestones": [
+          "early_baseline",
+          "mid_plateau",
+          "deep_high_context"
+        ],
+        "task_id": "ad_placement_optimization",
+        "timeout_seconds": 43200
+      },
+      "trigger": "fresh_replan"
+    },
     "ffmpeg_deterministic_opt": {
       "components": [
         {
@@ -162,6 +195,19 @@
     }
   ],
   "targets": {
+    "ad_placement_optimization": {
+      "domain": "deterministic_combinatorial_optimization",
+      "max_window_seconds": 57600,
+      "parity_checks": [
+        "initial_code_sha256",
+        "disjoint_local_dev_and_frozen_50_hidden_case_judge_parity",
+        "deterministic_double_restore_score_match"
+      ],
+      "submission_cooldown_seconds": 3600,
+      "target_mid_plateau_hint": "post-greedy simulated-annealing / local-search plateau (~993M/1B on 50 frozen hidden cases)",
+      "task_id": "ad_placement_optimization",
+      "timeout_seconds": 43200
+    },
     "ffmpeg_deterministic_opt": {
       "domain": "deterministic_systems_kernel_optimization",
       "max_window_seconds": 57600,

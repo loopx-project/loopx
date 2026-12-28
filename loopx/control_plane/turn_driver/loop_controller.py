@@ -35,7 +35,7 @@ def _controller_result(operation: str, **facts: Any) -> dict[str, Any]:
             facts["historical_route_text"] = _historical_route_text(decision)
     # JSON numbers erase Python's int/float distinction and round large ints.
     # These are exact scalar codec facts, not precomputed admission decisions.
-    source = facts.get({"receipt": "execution", "disposition": "receipt"}.get(operation, "journal"))
+    source = facts.get({"receipt": "execution", "pending_after_failure": "execution", "disposition": "receipt"}.get(operation, "journal"))
     if isinstance(source, Mapping):
         failure = source.get("host_failure")
         scalars = {"host_attempt_count": source.get("host_attempt_count"),
@@ -272,6 +272,19 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     facts.update(selection_facts(execution))
     facts.update(turn_start_hook_facts(execution))
     return facts
+
+
+def pending_after_failure(execution: Mapping[str, Any], *, resuming: bool) -> dict[str, Any]:
+    """Send recovery facts only. Provider output and task text stay local."""
+    facts = {k: execution[k] for k in (
+        "error_code", "effects", "result_kind", "resume_turn_key", "validation_stage",
+        "journal_observation", "recovery_decision", "host_failure",
+    ) if k in execution}
+    for key, field in (("validation", "status"), ("recovery", "planned")):
+        source = execution.get(key)
+        if isinstance(source, Mapping):
+            facts[key] = {field: source.get(field)}
+    return _controller_result("pending_after_failure", execution=facts, resuming=resuming)
 
 
 def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -559,7 +572,7 @@ def resolve_validated_progress_continuation_step(
         final = receipts[expected_todo]
         if final.status == "stopped" or history.get("exhausted") is True:
             if on_stop is not None:
-                on_stop(final, history.get("incomplete_retry"))
+                on_stop(final, history.get("stop_window"))
             return None
         if history.get("exhausted") is not False:
             return None

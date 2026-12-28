@@ -106,7 +106,6 @@ async function createHttpHarness() {
     supervision: {
       enabled: true,
       startTimer: false,
-      autoReviewOnIdle: false,
       noProgressThreshold: 3,
       now: () => clockMs,
     },

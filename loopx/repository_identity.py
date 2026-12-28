@@ -53,6 +53,21 @@ def normalize_repository_identity(remote_url_or_identity: str) -> str:
     return f"git:{host}/{path}"
 
 
+def has_git_marker(path: Path) -> bool:
+    """No Git process for a plain directory. An uncertain marker still needs verification."""
+    try:
+        current = path.expanduser().resolve(strict=True)
+        for base in (current, *current.parents):
+            try:
+                (base / ".git").lstat()
+            except FileNotFoundError:
+                continue
+            return True
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return False
+
+
 def workspace_git_environment() -> dict[str, str]:
     """Keep a parent Git command's checkout and config out of path-based probes."""
     env = dict(os.environ)

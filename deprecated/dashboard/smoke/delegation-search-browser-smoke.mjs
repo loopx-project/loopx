@@ -227,14 +227,23 @@ try {
     assert.equal(await dialog.getByRole('button', {name: '加载下一页', exact: true}).getAttribute('aria-disabled'), 'true');
     // Changing the filter must not turn the same missing source into a new
     // empty workspace, nor may an unsuccessful retry lose that distinction.
-    const waitDenied = () => page.waitForResponse(response => {
-      const {pathname} = new URL(response.url());
-      return (pathname === '/api/chat/request-inventory' && response.status() === 400)
-        || pathname === '/api/chat/sessions';
-    });
-    await Promise.all([waitDenied(), search('builder')]); await settled(); await dialog.getByRole('alert').waitFor();
-    await Promise.all([waitDenied(), dialog.getByRole('button', {name: '重试', exact: true}).click()]); await settled();
-    await dialog.getByRole('alert').waitFor(); await rows(0);
+    await search('builder'); await settled(); await dialog.getByRole('alert').waitFor();
+    // The failed filter's alert can outlive the click. Observe the retry's
+    // actual manager lookup before allowing the fixture to recover.
+    const [deniedRetry] = await Promise.all([
+      page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === '/api/chat/sessions' && url.searchParams.get('channel_id') === 'manager'
+          || url.pathname === '/api/chat/request-inventory' && url.searchParams.get('search') === 'builder';
+      }),
+      dialog.getByRole('button', {name: '重试', exact: true}).click(),
+    ]);
+    if (new URL(deniedRetry.url()).pathname === '/api/chat/sessions') {
+      assert.equal((await deniedRetry.json()).sessions.some(row => row.channel_id === 'manager'), false);
+    } else {
+      assert.equal(deniedRetry.status(), 400);
+    }
+    await settled(); await dialog.getByRole('alert').waitFor(); await rows(0);
     await fixture('local-source-recover');
     await dialog.getByRole('button', {name: '重试', exact: true}).click(); await settled(); await rows(9);
     await search('reviewer'); await rows(4);

@@ -33,7 +33,7 @@ from ..capabilities.native_chat.codex_adapter import (
 from ..capabilities.native_chat.session_queue import notify_steward_lane_waiters
 from ..managed_runtime import require_managed_agent_session
 from ..capabilities.native_chat.turn_release import (
-    QueueClaimGate, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
+    QueueClaimGate, SteeringWrites, TurnReleaseWakeup, guard_control, guard_submission, leased_worker, session_owner,
 )
 from ..control_plane.collaboration import conversation_scope
 from ..control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
@@ -323,8 +323,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.turn_done_events: dict[tuple[str, str], threading.Event] = {}
         self.turn_release_wakeup = TurnReleaseWakeup()
         self.lock = threading.RLock()
-        self._in_flight_steering: dict[tuple[str, str], int] = {}
-        self._steering_cond = threading.Condition(self.lock)
+        self.steering_writes = SteeringWrites()
         self.session_open_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self.session_adapter_locks: dict[str, threading.Lock] = {}
         self.queue_claims = QueueClaimGate() if queue_rollover else None
@@ -698,32 +697,6 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 client_ingress_id=client_ingress_id, message=message, expected_turn_id=expected_turn_id,
                 _queued_turn_id=_queued_turn_id, origin=origin, attachments=attachments)
 
-    @contextmanager
-    def _track_in_flight_steering(self, session_id: str, turn_id: str) -> Iterator[None]:
-        key = (session_id, turn_id)
-        with self._steering_cond:
-            self._in_flight_steering[key] = self._in_flight_steering.get(key, 0) + 1
-        try:
-            yield
-        finally:
-            with self._steering_cond:
-                remaining = self._in_flight_steering.get(key, 0) - 1
-                if remaining > 0:
-                    self._in_flight_steering[key] = remaining
-                else:
-                    self._in_flight_steering.pop(key, None)
-                self._steering_cond.notify_all()
-
-    def _wait_in_flight_steering(self, session_id: str, turn_id: str, *, timeout_sec: float = 5.0) -> None:
-        key = (session_id, turn_id)
-        deadline = time.monotonic() + timeout_sec
-        with self._steering_cond:
-            while self._in_flight_steering.get(key, 0) > 0:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._steering_cond.wait(timeout=remaining)
-
     def _steer_active_turn(
         self, *, session: Mapping[str, object], session_id: str, client_ingress_id: str,
         message: str, expected_turn_id: str | None, _queued_turn_id: str | None, origin: str | None,
@@ -775,11 +748,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Snapshot one adapter without taking the controller lock while a
         # binding or queue fence is held. The native call still checks health
         # and binds to the current upstream Turn.
+        from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
         from .oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
         if (
-            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, AntigravityAdapter))
             or (
                 images
                 and not (
@@ -1547,7 +1521,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         self.store.append_event(session_id, turn_id, kind="steward.memory", payload=memory_receipt)
                 except Exception:  # noqa: BLE001 - memory writeback must fail open without breaking Turn completion.
                     pass
-            self._wait_in_flight_steering(session_id, turn_id)
+            self.steering_writes.wait(session_id, turn_id)
             finalized = self.store.finalize_managed_turn_completion(
                 session_id,
                 turn_id,

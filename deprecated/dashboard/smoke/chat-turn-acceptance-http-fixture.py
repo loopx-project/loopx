@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
 from typing import Any, Callable
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
@@ -135,37 +134,6 @@ def run(scenario: str, root: Path) -> int:
     if scenario != "readback":
         runtime._run_turn = blocked_run_turn
 
-    failed = False
-    if scenario == "before_transcript":
-        original_accept_managed_turn = store.accept_managed_turn
-        messages_path = store.sessions_root / session_id / "messages.jsonl"
-
-        def fail_before_transcript(*args: Any, **kwargs: Any) -> Any:
-            nonlocal failed
-            if not failed and args and args[0] == session_id:
-                failed = True
-                messages_path.mkdir()
-                try:
-                    return original_accept_managed_turn(*args, **kwargs)
-                finally:
-                    if messages_path.is_dir():
-                        messages_path.rmdir()
-            return original_accept_managed_turn(*args, **kwargs)
-
-        store.accept_managed_turn = fail_before_transcript
-    elif scenario == "after_queued":
-        original_accept_managed_turn = store.accept_managed_turn
-
-        def fail_after_queued(*args: Any, **kwargs: Any) -> Any:
-            nonlocal failed
-            result = original_accept_managed_turn(*args, **kwargs)
-            if not failed and args and args[0] == session_id:
-                failed = True
-                raise OSError("private queued event fault detail")
-            return result
-
-        store.accept_managed_turn = fail_after_queued
-
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.verbose = False
     server.registry_path = registry_path
@@ -186,66 +154,30 @@ def run(scenario: str, root: Path) -> int:
 
     try:
         original = None
-        with ExitStack() as fault:
-            if scenario == "readback":
-                if sys.stdin.readline().strip() != "arm":
-                    raise ValueError("fixture did not receive a readback request")
-                first = store.turn_for_client(session_id, "recoverable-request")
-                if first is None:
-                    raise AssertionError("original accepted Turn is missing")
-                turn_id = str(first["turn_id"])
-                settled = runtime.wait_for_turn(session_id=session_id, turn_id=turn_id, timeout_sec=10)
-                if settled["status"] != "completed":
-                    raise AssertionError("original Turn did not complete")
-                with runtime.lock:
-                    queue_worker = runtime.session_queue_threads.get(session_id)
-                if queue_worker is not None:
-                    queue_worker.join(timeout=5)
-                    if queue_worker.is_alive():
-                        raise TimeoutError("original queue dispatch did not finish")
-
-                path = store._turn_path(session_id, turn_id)
-                original = path, path.read_bytes(), store.messages(session_id)
-                store.__dict__.pop("_terminal_turn_discovery", None)
-                store._forget_client_turn_hint(session_id, "recoverable-request")
-                original_bytes = original[1]
-                original_accept_managed_turn = store.accept_managed_turn
-                original_create_queued_turn = store.create_queued_turn
-
-                def fail_readback_once(
-                    original_fn: Callable[..., Any],
-                ) -> Callable[..., Any]:
-                    def wrapped(*args: Any, **kwargs: Any) -> Any:
-                        nonlocal failed
-                        if not failed:
-                            failed = True
-                            path.write_bytes(b"{")
-                            try:
-                                return original_fn(*args, **kwargs)
-                            finally:
-                                path.write_bytes(original_bytes)
-                        return original_fn(*args, **kwargs)
-
-                    return wrapped
-
-                fault.enter_context(
-                    patch.object(
-                        store,
-                        "accept_managed_turn",
-                        fail_readback_once(original_accept_managed_turn),
-                    )
-                )
-                fault.enter_context(
-                    patch.object(
-                        store,
-                        "create_queued_turn",
-                        fail_readback_once(original_create_queued_turn),
-                    )
-                )
-                print(json.dumps({"armed": True}), flush=True)
-
-            if sys.stdin.readline().strip() != "inspect":
-                raise ValueError("fixture did not receive an inspect request")
+        if scenario == "readback":
+            if sys.stdin.readline().strip() != "arm":
+                raise ValueError("fixture did not receive a readback request")
+            first = store.turn_for_client(session_id, "recoverable-request")
+            if first is None:
+                raise AssertionError("original accepted Turn is missing")
+            turn_id = str(first["turn_id"])
+            settled = runtime.wait_for_turn(session_id=session_id, turn_id=turn_id, timeout_sec=10)
+            if settled["status"] != "completed":
+                raise AssertionError("original Turn did not complete")
+            with runtime.lock:
+                queue_worker = runtime.session_queue_threads.get(session_id)
+            if queue_worker is not None:
+                queue_worker.join(timeout=5)
+                if queue_worker.is_alive():
+                    raise TimeoutError("original queue dispatch did not finish")
+            path = store._turn_path(session_id, turn_id)
+            original = path, path.read_bytes(), store.messages(session_id)
+            store.__dict__.pop("_terminal_turn_discovery", None)
+            store._forget_client_turn_hint(session_id, "recoverable-request")
+            (root / "read-target").write_text(str(path.resolve()), encoding="utf-8")
+            print(json.dumps({"armed": True}), flush=True)
+        if sys.stdin.readline().strip() != "inspect":
+            raise ValueError("fixture did not receive an inspect request")
         if not dispatch_started.wait(timeout=5):
             raise TimeoutError("accepted turn was not dispatched")
         turn = store.turn_for_client(session_id, "recoverable-request")
@@ -277,7 +209,7 @@ def run(scenario: str, root: Path) -> int:
         print(
             json.dumps(
                 {
-                    "fault_injected": failed,
+                    "fault_injected": (root / "injected").exists(),
                     "turn_count": _turn_count(store, session_id),
                     "user_message_count": len(user_messages),
                     "queued_event_count": len(queued_events),
@@ -307,7 +239,16 @@ def main() -> int:
     if scenario not in {"before_transcript", "after_queued", "readback"}:
         raise ValueError("unknown acceptance fault scenario")
     with tempfile.TemporaryDirectory(prefix="loopx-chat-acceptance-http-") as directory:
-        return run(scenario, Path(directory))
+        root = Path(directory)
+        # Use a private process so the fault never reaches a shared runtime.
+        hook = Path(__file__).with_name("chat-acceptance-fault.mjs")
+        os.environ.update(
+            LOOPX_EFFECT_RUNTIME_TRANSPORT="stdio",
+            NODE_OPTIONS=f"{os.environ.get('NODE_OPTIONS', '')} --import={hook.as_uri()}",
+            LOOPX_TEST_CHAT_ROOT=str(root.resolve()),
+            LOOPX_TEST_CHAT_FAULT=scenario,
+        )
+        return run(scenario, root)
 
 
 if __name__ == "__main__":

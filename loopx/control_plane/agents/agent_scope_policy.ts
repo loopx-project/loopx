@@ -1228,9 +1228,11 @@ function selectedCandidatePriorityFrontier(
   agentId: string,
   summary: JsonObject,
   selected: JsonObject,
-  includeSamePriority = false,
+  {monitorDebt, held}: {monitorDebt?: boolean; held?: boolean} = {},
 ): FrontierDecision | null {
-  const candidates = agentScopeDeferredResumeCandidates(summary, agentId);
+  const candidates = agentScopeDeferredResumeCandidates(summary, agentId).filter(
+    item => !held || readAgent(item.claimed_by) === agentId,
+  );
   if (candidates.length === 0) {
     return null;
   }
@@ -1239,7 +1241,7 @@ function selectedCandidatePriorityFrontier(
     {
       agentId,
       competingPriority: todoPresentationSortKey(selected)[0],
-      includeSamePriority,
+      includeSamePriority: Boolean(held || monitorDebt),
     },
   );
   const preempting = dictItems(planning.preempting_deferred_candidates);
@@ -1260,7 +1262,7 @@ function selectedCandidatePriorityFrontier(
     reason:
       `ready deferred successor ${candidateTodoId} qualifies ahead of ` +
       `${selectedLane} ${selectedTodoId} under ` +
-      `${includeSamePriority ? "priority and monitor debt" : "priority"}; ` +
+      `${held ? "reviewed wait" : monitorDebt ? "priority and monitor debt" : "priority"}; ` +
       "resolve its lifecycle before the other work",
     recommended_action:
       "Run a bounded successor replan: reopen, supersede, " +
@@ -1608,7 +1610,7 @@ export function evaluateAgentScopeNoCandidateFrontier(
           agentId,
           summary,
           monitor,
-          params.monitor_debt_active === true,
+          {monitorDebt: params.monitor_debt_active === true},
         )
       : null;
   }
@@ -1617,7 +1619,9 @@ export function evaluateAgentScopeNoCandidateFrontier(
     if (params.agent_lane_next_action.selected_by === "agent_action_selection") {
       return null;
     }
-    return selectedCandidatePriorityFrontier(agentId, summary, params.agent_lane_next_action, false);
+    return selectedCandidatePriorityFrontier(
+      agentId, summary, params.agent_lane_next_action, {held: params.held_frontier_reviewed === true},
+    );
   }
 
   if (laneContext.requiresCurrentAgentAttempt) {
