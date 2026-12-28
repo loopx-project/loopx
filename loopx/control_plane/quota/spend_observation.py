@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,12 @@ _LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
 )
 
 
+def _window_cutoff(current: datetime, window: str) -> datetime:
+    return current - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+
+
 def _usage_coverage(
-    records: list[dict[str, Any]],
-    window: str,
-    unit: str,
-    *,
-    now: Any = None,
+    records: list[dict[str, Any]], cutoff: datetime, unit: str,
 ) -> tuple[bool, bool]:
     """Require every subject run in the rule's window to carry the bounded metric.
 
@@ -39,10 +40,6 @@ def _usage_coverage(
     Aggregates can be non-empty while another run in the same scope and window
     has no usage row, and a partial aggregate is not a measured upper bound.
     """
-    from datetime import timedelta
-
-    current = now if now is not None else now_utc()
-    cutoff = current - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
     complete = True
     has_subject_runs = False
     for record in records:
@@ -108,13 +105,14 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
     return snapshot
 
 
-def _run_owner(record: Mapping[str, Any]) -> tuple[str | None, bool]:
+def _run_owners(record: Mapping[str, Any]) -> tuple[str, ...]:
+    """Retain both claims on conflict so neither agent can infer zero spend."""
     identity = record.get("settlement_identity")
     bound = identity.get("agent_id") if isinstance(identity, Mapping) else None
     owner = record.get("agent_id")
     if owner is None:
-        return bound, False
-    return owner, bound is not None and owner != bound
+        return () if bound is None else (bound,)
+    return (owner,) if bound is None or owner == bound else (owner, bound)
 
 
 def _observe_scope(
@@ -137,15 +135,24 @@ def _observe_scope(
         return {"unit": unit, "observed": 0, "coverage": "unreadable"}
     if snapshot is None:
         return None
-    records = [
-        # The index is already scoped by its directory; pin the Goal id so a
-        # row that omits it cannot fall into the aggregate "unknown-goal" bucket.
-        {**record, "goal_id": record.get("goal_id") or goal_id}
-        for record in snapshot.records
-        if agent_id is None or _run_owner(record) == (agent_id, False)
-    ]
     current = now_utc() if now is None else now
+    cutoff = _window_cutoff(current, window)
     partial = bool(snapshot.invalid_count)
+    records = []
+    for record in snapshot.records:
+        if agent_id is not None:
+            owners = _run_owners(record)
+            if agent_id not in owners:
+                continue
+            if len(owners) > 1:
+                # Count the run once for the Goal. Neither claimant can prove
+                # its share unless the row is known to be outside this window.
+                stamp = parse_timestamp(record.get("generated_at"))
+                if stamp is None or stamp >= cutoff:
+                    partial = True
+                continue
+        # Pin legacy rows to their index directory rather than "unknown-goal".
+        records.append({**record, "goal_id": record.get("goal_id") or goal_id})
     try:
         summary = build_usage_summary(
             {"runs": records}, parse_timestamp=parse_timestamp,
@@ -154,9 +161,7 @@ def _observe_scope(
     except (OSError, ValueError, UsageRowError):
         # A present but illegal usage row is an unmeasured row, never zero.
         return {"unit": unit, "observed": 0, "coverage": "partial"}
-    complete_usage, has_subject_runs = _usage_coverage(
-        records, window, unit, now=current,
-    )
+    complete_usage, has_subject_runs = _usage_coverage(records, cutoff, unit)
     bucket = next(
         (row for row in summary.get("goals") or []
          if str(row.get("goal_id")) == goal_id),
@@ -272,15 +277,8 @@ def _visible_from_snapshot(
     """
     if not tracked or snapshot is None or snapshot is _UNREADABLE_SNAPSHOT:
         return {}
-    from datetime import timedelta
-
     current = now if now is not None else now_utc()
-    cutoffs = {
-        window: current - (
-            timedelta(hours=24) if window == "24h" else timedelta(days=7)
-        )
-        for window in windows
-    }
+    cutoffs = {window: _window_cutoff(current, window) for window in windows}
     visible: dict[str, dict[str, Any]] = {}
     ambiguous: set[str] = set()
     for record in snapshot.records:
@@ -301,9 +299,11 @@ def _visible_from_snapshot(
             continue
         # Keep the owner and amount on the same observation. A run ID used
         # by different agents cannot identify a single settlement receipt.
-        agent_id, conflict = _run_owner(record)
-        if conflict:
+        owners = _run_owners(record)
+        if len(owners) > 1:
             ambiguous.add(run_id)
+            continue
+        agent_id = owners[0] if owners else None
         if run_id in visible and visible[run_id].get("agent_id") != agent_id:
             ambiguous.add(run_id)
         amounts: dict[str, Any] = {}

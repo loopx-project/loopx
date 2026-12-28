@@ -394,6 +394,68 @@ def test_each_rule_reads_its_own_scope_and_window(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize(("owner", "bound_owner", "observed", "coverage", "reason"), [
+    ("agent-a", "agent-b", 0, "partial", "spend_measurement_incomplete"),
+    ("agent-b", "agent-a", 0, "partial", "spend_measurement_incomplete"),
+    ("agent-a", "agent-a", 60, "complete", "spend_ceiling_exceeded"),
+    ("agent-b", "agent-b", 0, "complete", "within_ceiling"),
+    ("agent-b", "agent-c", 0, "complete", "within_ceiling"),
+])
+def test_agent_admission_checks_both_owners_without_a_pending_reservation(
+    tmp_path: Path, owner: str, bound_owner: str, observed: int, coverage: str, reason: str,
+) -> None:
+    run = _run("measured", ago=timedelta(hours=1), agent_id=owner, usage=_usage(input_tokens=60))
+    run["settlement_identity"] = {"agent_id": bound_owner}
+    root = _runtime(tmp_path, [run])
+    _configure(tmp_path, root, [{"amount": 1000}, {"agent_id": "agent-a", "amount": 80}])
+    assert _observed_spend(root, GOAL_ID, "tokens", "24h") == {
+        "unit": "tokens", "observed": 60, "coverage": "complete",
+    }
+
+    rc, payload = _cli(tmp_path, root, [
+        "spend-ceiling", "--goal-id", GOAL_ID, "--agent-id", "agent-a",
+        "--admit", "--request-id", "new-launch",
+        "--launch-bound-amount", "30", "--launch-bound-unit", "tokens",
+        "--launch-bound-source", "host", "--launch-bound-readback-id", "rb-new",
+    ])
+    assert rc == 0, payload
+    decision = payload["decision"]
+    assert decision["decision"] == ("admit" if reason == "within_ceiling" else "deny"), decision
+    assert decision["reason_code"] == reason
+    assert decision["coverage"] == coverage
+    assert decision["observed"] == observed
+    if decision["decision"] == "deny":
+        assert payload["outstanding_reserved"] == []
+
+
+@pytest.mark.parametrize(("stamp", "daily_coverage"), [
+    ("2026-06-14T11:59:59Z", "complete"),
+    ("2026-06-14T12:00:00Z", "partial"),
+    ("unknown", "partial"),
+])
+def test_conflicting_ownership_only_affects_windows_that_can_contain_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamp: str, daily_coverage: str,
+) -> None:
+    import loopx.control_plane.quota.spend_observation as spend_observation_module
+
+    now = datetime(2026, 6, 15, 12, tzinfo=UTC)
+    monkeypatch.setattr(spend_observation_module, "now_utc", lambda: now)
+    conflict = _run("older", ago=timedelta(0), agent_id="agent-a",
+                    usage=_usage(input_tokens=60, cost_usd=0.6))
+    conflict["generated_at"] = stamp
+    conflict["settlement_identity"] = {"agent_id": "agent-b"}
+    known = _run("recent", ago=timedelta(hours=1), agent_id="agent-b",
+                 usage=_usage(input_tokens=5, cost_usd=0.1))
+    known["generated_at"] = (now - timedelta(hours=1)).isoformat()
+    root = _runtime(tmp_path, [conflict, known])
+    assert _observed_spend(root, GOAL_ID, "usd", "24h", agent_id="agent-b") == {
+        "unit": "usd", "observed": 0.1, "coverage": daily_coverage,
+    }
+    assert _observed_spend(root, GOAL_ID, "usd", "7d", agent_id="agent-b") == {
+        "unit": "usd", "observed": 0.1, "coverage": "partial",
+    }
+
+
 def test_preview_denies_on_the_goal_window_and_rewrites_nothing(tmp_path: Path) -> None:
     rows = [
         _run("goal-old", ago=timedelta(days=3), usage=_usage(input_tokens=80)),
