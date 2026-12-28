@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
@@ -260,6 +260,21 @@ def should_wake_managed_continuation(
 _BoundDecisionSnapshotCache = dict[tuple[Path, Path, str, str], tuple[dict[str, Any], Mapping[str, Any]]]
 
 
+_Resolution = TypeVar("_Resolution")
+
+
+def _read_bound_decisions(
+    resolve: Callable[[_BoundDecisionSnapshotCache], _Resolution],
+    reload: Callable[[], _BoundDecisionSnapshotCache],
+) -> _Resolution:
+    """Keep provider provenance alive across all candidates, never across dispatch."""
+    from ...control_plane.effect_runtime import effect_runtime_request_scope
+    from ...control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
+
+    with effect_runtime_request_scope():
+        return read_live_quota_snapshot({}, resolve, reload)[1]
+
+
 def _bound_continuation_decision(
     controller: Any,
     *,
@@ -336,6 +351,7 @@ def _bound_continuation_decision(
             host=host_override or managed_session_host_for_session(session), execution_mode="isolated-headless"
         ),
         **admission_inputs,
+        reuse_fresh_canonical_snapshot=True,
     )
 
 
@@ -813,25 +829,28 @@ def workspace_repair_decision(
 
     if not has_git_marker(Path(actor["workspace_path"])):
         return None
-    rows = native_agent_todos(service.controller, actor)
-    snapshots: _BoundDecisionSnapshotCache = {}
-    for candidate in _candidates(rows, actor["agent_id"], guard).values():
-        if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
-            continue
-        tid = str(candidate["todo_id"])
-        preview = _bound_continuation_decision(
-            service.controller, actor=actor, session=session, todo_id=tid,
-            turn_instance_id="managed-session." + advancement_turn_id(candidate), allowed_reply_routes=routes,
-            snapshot_cache=snapshots,
-        ) or {}
-        eligibility = (preview.get("automation_cadence_readback") or {}).get("eligibility") or {}
-        if (preview.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value
-                and preview.get("should_run") is True and preview.get("workspace_repair_allowed") is True
-                and (preview.get("selected_todo") or {}).get("todo_id") == tid
-                and (preview.get("workspace_guard") or {}).get("current_workspace") == "canonical_checkout"
-                and eligibility.get("eligible_now") is not False):
-            return preview
-    return None
+
+    def resolve(snapshots: _BoundDecisionSnapshotCache) -> Mapping[str, Any] | None:
+        rows = native_agent_todos(service.controller, actor)
+        for candidate in _candidates(rows, actor["agent_id"], guard).values():
+            if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
+                continue
+            tid = str(candidate["todo_id"])
+            preview = _bound_continuation_decision(
+                service.controller, actor=actor, session=session, todo_id=tid,
+                turn_instance_id="managed-session." + advancement_turn_id(candidate), allowed_reply_routes=routes,
+                snapshot_cache=snapshots,
+            ) or {}
+            eligibility = (preview.get("automation_cadence_readback") or {}).get("eligibility") or {}
+            if (preview.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value
+                    and preview.get("should_run") is True and preview.get("workspace_repair_allowed") is True
+                    and (preview.get("selected_todo") or {}).get("todo_id") == tid
+                    and (preview.get("workspace_guard") or {}).get("current_workspace") == "canonical_checkout"
+                    and eligibility.get("eligible_now") is not False):
+                return preview
+        return None
+
+    return _read_bound_decisions(resolve, dict)
 
 
 def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str], *,
@@ -1162,8 +1181,6 @@ def advance_idle_session(
             proof["frontier_revision"] = revision
         return _submit_idle_replan(service, actor, review=proof, intake=intake, observed=observed, cancelled=cancelled)
 
-    from ...control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
-
     select = not displaced and len(rows) > 1 and action_portfolio_requires_explicit_selection(guard)
 
     def submit(operation: str, **binding: Any) -> dict[str, Any] | None:
@@ -1250,7 +1267,7 @@ def advance_idle_session(
         return partial(submit, operation, todo_id=tid)
 
     try:
-        _, dispatch = read_live_quota_snapshot({}, resolve, reload)
+        dispatch = _read_bound_decisions(resolve, reload)
     except StaleCanonicalQuotaSourceError:
         record_check(service.controller, session, "checking", **drift_facts)
         return None
