@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import secrets
-from contextlib import AbstractContextManager, nullcontext
-from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -1249,6 +1249,7 @@ def _typed_settlement_stage(
     scheduler: Scheduler,
     post_settlement: PostSettlement | None,
     adopt_session_candidate: Callable[[Mapping[str, Any]], bool] | None,
+    legacy_admission: FirstPartyHostGoalAdmission | None,
     source_effects: TurnSettlementEffectAdmission | None,
     persist_source_journal: SourceJournalPersist | None,
 ) -> dict[str, Any]:
@@ -1333,6 +1334,32 @@ def _typed_settlement_stage(
         terminal_effect = partial(invoke_result_effect, terminal_closeout, result)
         terminal_checkpoint = journal_adapter.checkpoint_terminal
 
+    @contextmanager
+    def admission() -> Iterator[None]:
+        # Source sessions have their own journal and effect admission below.
+        if legacy_admission is None:
+            yield
+            return
+        try:
+            with legacy_admission.running_lifetime(operation="turn_settlement_prepare"):
+                yield
+        except FirstPartyHostRuntimeRejected as exc:
+            # A prior step may have completed in this invocation.
+            setattr(exc, "execution_effects", dict(effects))
+            raise
+
+    def prepare_effect(step: SettlementStepKind, ref: str) -> None:
+        # Serialize with the registry writer only through this step's journal
+        # prepare. Release before provider I/O. A write never admits a debit.
+        with admission():
+            journal_adapter.prepare(step, ref)
+
+    def allow_reexecute(step: SettlementStepKind, ref: str) -> bool:
+        # Prepared evidence survives a crash. Permission to reissue an absent
+        # effect does not. Confirmed effects take the readback path.
+        with admission():
+            return journal_adapter.allows_absent_reexecute(step, ref)
+
     settlement_result = execute_turn_driver_settlement(
         transaction_plan,
         transaction_phases=BLOCKED_TRANSACTION_PHASES if blocked else TRANSACTION_PHASES,
@@ -1362,10 +1389,10 @@ def _typed_settlement_stage(
         ),
         terminal_closeout=terminal_effect,
         terminal_checkpoint=terminal_checkpoint,
-        prepare=journal_adapter.prepare,
+        prepare=prepare_effect,
         resume_prepare=journal_adapter.prepare if source_effects is not None else None,
         abort=journal_adapter.abort,
-        allow_absent_reexecute=journal_adapter.allows_absent_reexecute,
+        allow_absent_reexecute=allow_reexecute,
         effect_attempts=journal_adapter.effect_attempts,
         effect_resolvers=effect_resolvers,
         spend_confirmation_only=spend_confirmation_only,
@@ -1928,6 +1955,9 @@ def run_loopx_turn_once(
                 scheduler=scheduler,
                 post_settlement=post_settlement,
                 adopt_session_candidate=adopt_session_candidate,
+                legacy_admission=(
+                    goal_admission if goal_admission is not None and not goal_admission.enabled else None
+                ),
                 source_effects=(
                     goal_admission.turn_effect_admission(
                         turn_key=turn_key,
