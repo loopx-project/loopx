@@ -992,81 +992,6 @@ for (const prefix of ["", "{}"]) {
   }
 }
 
-// Both contenders must observe the dead writer's lock before either can
-// reclaim it. Only the rendezvous is instrumented, never lock ownership.
-async function competeForRecovery(params: Record<string, unknown>, id: number) {
-  const worker = `
-    import fs from "node:fs/promises";
-    import { syncBuiltinESMExports } from "node:module";
-    import { join } from "node:path";
-    import { setTimeout as delay } from "node:timers/promises";
-    const params = JSON.parse(process.argv[2]);
-    const id = Number(process.argv[3]);
-    const marker = n => join(params.runtime_root, "waiting-" + n);
-    const open = fs.open;
-    let waited = false;
-    fs.open = async (path, ...args) => {
-      try { return await open(path, ...args); }
-      catch (error) {
-        if (!waited && error.code === "EEXIST" && String(path).endsWith("index.jsonl.ts-effect.lock")) {
-          waited = true;
-          await fs.writeFile(marker(id), "");
-          for (;;) {
-            try { await fs.access(marker(1 - id)); break; }
-            catch (e) { if (e.code !== "ENOENT") throw e; }
-            await delay(5);
-          }
-        }
-        throw error;
-      }
-    };
-    syncBuiltinESMExports();
-    const { evaluateQuotaSpendCommit } = await import(process.argv[1]);
-    const result = await evaluateQuotaSpendCommit(params);
-    console.log(JSON.stringify({ waited, status: result.status, digest: result.index_digest }));
-  `;
-  const module = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
-  const { stdout } = await promisify(execFile)(process.execPath, [
-    "--input-type=module", "-e", worker, module.href, JSON.stringify(params), String(id),
-  ], { timeout: 15000 });
-  return JSON.parse(stdout);
-}
-
-test("two processes recover one debit after a writer crash", async t => {
-  const checks = ["open CrashRecovery.PreparedAppend"];
-  for (const cut of ["prepared", "partial", "indexed"] as const) {
-    const params = request(await tempRuntime(t));
-    const { path, receipt } = await killSpend(params, cut);
-    const outcomes = await Promise.allSettled([0, 1].map(id => competeForRecovery(params, id)));
-    const results = outcomes.map(result => {
-      if (result.status === "rejected") throw result.reason;
-      return result.value;
-    });
-    const digest = await quotaSpendIndexDigest(receipt.index_path);
-    assert.ok(digest && results.every(result => result.waited && result.digest === digest), cut);
-    assert.deepEqual(results.map(result => result.status).sort(),
-      [cut === "indexed" ? "replayed" : "repaired", "replayed"], cut);
-    const rows = (await readFile(receipt.index_path, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    assert.deepEqual(rows, [receipt.index_record], cut);
-    const event = await readQuotaSpendEventFromRun(dirname(receipt.index_path), rows[0], goalId);
-    assert.equal(event?.slots, 1, cut);
-    const final = JSON.parse(await readFile(path, "utf8"));
-    assert.deepEqual(final, { ...receipt, status: "committed" }, cut);
-    const ops = cut === "indexed" ? "[Op.publish, .crash]" : "[Op.crash]";
-    checks.push(
-      `-- ${cut}`,
-      `example : complete 0 (complete 0 (${ops}.foldl (step 0) ⟨0, none, false⟩))`,
-      `    = ⟨${rows.length}, some 0, ${final.status === "committed"}⟩ := by rfl`,
-    );
-  }
-  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
-    const model = await readFile(new URL("../../regression/CrashRecovery.lean", import.meta.url), "utf8");
-    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
-      input: model + "\n" + checks.join("\n") + "\n", timeout: 90000,
-    });
-  }
-});
-
 test("native spend crash before append can still repair an unchanged index", async (t) => {
   const params = request(await tempRuntime(t));
   const { receipt } = await killSpend(params, "artifacts");
@@ -1424,6 +1349,81 @@ test("concurrent settlement retries share one debit across quota observation cha
   });
   assert.equal(replacedWriteback.reason_code, "effect_id_conflict");
   assert.equal(await readFile(indexPath, "utf8"), originalRows);
+});
+
+// Both contenders must observe the dead writer's lock before either can
+// reclaim it. Only the rendezvous is instrumented, never lock ownership.
+async function competeForRecovery(params: Record<string, unknown>, id: number) {
+  const worker = `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    import { join } from "node:path";
+    import { setTimeout as delay } from "node:timers/promises";
+    const params = JSON.parse(process.argv[2]);
+    const id = Number(process.argv[3]);
+    const marker = n => join(params.runtime_root, "waiting-" + n);
+    const open = fs.open;
+    let waited = false;
+    fs.open = async (path, ...args) => {
+      try { return await open(path, ...args); }
+      catch (error) {
+        if (!waited && error.code === "EEXIST" && String(path).endsWith("index.jsonl.ts-effect.lock")) {
+          waited = true;
+          await fs.writeFile(marker(id), "");
+          for (;;) {
+            try { await fs.access(marker(1 - id)); break; }
+            catch (e) { if (e.code !== "ENOENT") throw e; }
+            await delay(5);
+          }
+        }
+        throw error;
+      }
+    };
+    syncBuiltinESMExports();
+    const { evaluateQuotaSpendCommit } = await import(process.argv[1]);
+    const result = await evaluateQuotaSpendCommit(params);
+    console.log(JSON.stringify({ waited, status: result.status, digest: result.index_digest }));
+  `;
+  const module = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    "--input-type=module", "-e", worker, module.href, JSON.stringify(params), String(id),
+  ], { timeout: 15000 });
+  return JSON.parse(stdout);
+}
+
+test("two processes recover one debit after a writer crash", async t => {
+  const checks = ["open CrashRecovery.PreparedAppend"];
+  for (const cut of ["prepared", "partial", "indexed"] as const) {
+    const params = request(await tempRuntime(t));
+    const { path, receipt } = await killSpend(params, cut);
+    const outcomes = await Promise.allSettled([0, 1].map(id => competeForRecovery(params, id)));
+    const results = outcomes.map(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
+    const digest = await quotaSpendIndexDigest(receipt.index_path);
+    assert.ok(digest && results.every(result => result.waited && result.digest === digest), cut);
+    assert.deepEqual(results.map(result => result.status).sort(),
+      [cut === "indexed" ? "replayed" : "repaired", "replayed"], cut);
+    const rows = (await readFile(receipt.index_path, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(rows, [receipt.index_record], cut);
+    const event = await readQuotaSpendEventFromRun(dirname(receipt.index_path), rows[0], goalId);
+    assert.equal(event?.slots, 1, cut);
+    const final = JSON.parse(await readFile(path, "utf8"));
+    assert.deepEqual(final, { ...receipt, status: "committed" }, cut);
+    const ops = cut === "indexed" ? "[Op.publish, .crash]" : "[Op.crash]";
+    checks.push(
+      `-- ${cut}`,
+      `example : complete 0 (complete 0 (${ops}.foldl (step 0) ⟨0, none, false⟩))`,
+      `    = ⟨${rows.length}, some 0, ${final.status === "committed"}⟩ := by rfl`,
+    );
+  }
+  if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+    const model = await readFile(new URL("../../regression/CrashRecovery.lean", import.meta.url), "utf8");
+    execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+      input: model + "\n" + checks.join("\n") + "\n", timeout: 90000,
+    });
+  }
 });
 
 test("concurrent exact-effect retries serialize to one spend", async (t) => {
