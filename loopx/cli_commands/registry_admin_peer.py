@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 
 def render_register_agent_markdown(payload: dict[str, object]) -> str:
@@ -85,3 +86,123 @@ def register_peer_supervisor_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Remove the optional coordination.supervisor configuration.",
     )
+
+
+def _unchanged_roster(
+    execute: bool,
+    goal_id: str,
+    global_path: Path,
+    source_registry_path: Path,
+    existing_agents: list[str],
+    requested_agents: list[str],
+    rejected_agents: list[str] | None = None,
+) -> dict[str, object]:
+    return {
+        "ok": False,
+        "dry_run": not execute,
+        "execute": execute,
+        "goal_id": goal_id,
+        "global_registry": str(global_path),
+        "source_registry": str(source_registry_path),
+        "existing_agents": existing_agents,
+        "requested_agents": requested_agents,
+        **({"rejected_agents": rejected_agents} if rejected_agents is not None else {}),
+        "registered_agents": existing_agents,
+        "changed": False,
+        "written": False,
+    }
+
+
+def fresh_agent_collision_payload(
+    *,
+    execute: bool,
+    goal_id: str,
+    global_path: Path,
+    source_registry_path: Path,
+    existing_agents: list[str],
+    requested_agents: list[str],
+    collisions: list[str],
+) -> dict[str, object]:
+    return {
+        **_unchanged_roster(
+            execute, goal_id, global_path, source_registry_path, existing_agents, requested_agents,
+        ),
+        "error_kind": "agent_identity_already_registered",
+        "error": (
+            "fresh agent registration requires an unused agent id; already "
+            f"registered: {', '.join(collisions)}"
+        ),
+        "recommended_action": (
+            "choose a different public-safe agent id and rerun the preview; continue "
+            "only after the execute result reports ok=true, changed=true, and written=true"
+        ),
+    }
+
+
+_AGENT_REGISTRATION_CONTINUATION = (
+    "continue when the execute result reports ok=true and every requested id "
+    "appears in registered_agents; an already-registered id is an idempotent "
+    "success with changed=false and written=false, while a newly added id also "
+    "requires changed=true, written=true and registration_readback.verified=true"
+)
+
+
+def empty_agent_request_payload(
+    *,
+    execute: bool,
+    goal_id: str,
+    global_path: Path,
+    source_registry_path: Path,
+    existing_agents: list[str],
+) -> dict[str, object]:
+    return {
+        **_unchanged_roster(
+            execute, goal_id, global_path, source_registry_path, existing_agents, [], [],
+        ),
+        "error_kind": "agent_identity_empty",
+        "error": (
+            "register-agent requires at least one agent id; --agent-id contained "
+            "only empty or delimiter-only values"
+        ),
+        "recommended_action": (
+            "rerun with at least one lowercase public-safe agent id per token "
+            "(letters, digits, dot, underscore, colon, at-sign or hyphen); use "
+            "configure-goal --registered-agent to replace or clear an existing roster; "
+            "drop --require-new when the corrected id is already registered; "
+            f"{_AGENT_REGISTRATION_CONTINUATION}"
+        ),
+    }
+
+
+def _rejected_agent_preview(value: str, limit: int = 80) -> str:
+    """Keep one rejected token readable on one CLI line."""
+    return value[:limit].replace("\r", "\\r").replace("\n", "\\n")
+
+
+def invalid_agent_identity_payload(
+    *,
+    execute: bool,
+    goal_id: str,
+    global_path: Path,
+    source_registry_path: Path,
+    existing_agents: list[str],
+    requested_agents: list[str],
+    rejected_agents: list[str],
+) -> dict[str, object]:
+    previews = ", ".join(repr(_rejected_agent_preview(value)) for value in rejected_agents)
+    return {
+        **_unchanged_roster(
+            execute, goal_id, global_path, source_registry_path, existing_agents, requested_agents, rejected_agents,
+        ),
+        "error_kind": "agent_identity_invalid",
+        "error": (
+            "registered agents must be public-safe tokens such as "
+            f"codex-main-control; rejected: {previews}"
+        ),
+        "recommended_action": (
+            "rerun with one lowercase public-safe agent id per token (letters, "
+            "digits, dot, underscore, colon, at-sign or hyphen) and inspect "
+            "rejected_agents; drop --require-new when the corrected id is already "
+            f"registered; {_AGENT_REGISTRATION_CONTINUATION}"
+        ),
+    }

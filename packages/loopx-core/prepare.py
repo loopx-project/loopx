@@ -133,6 +133,7 @@ CAPABILITY_ENTRY_MODULES = {
     },
     PR_REVIEW_DISTRIBUTION: {
         Path("loopx/cli_commands/pr_review.py"),
+        Path("loopx/cli_commands/pr_review_registration.py"),
         Path("loopx/pr_review.py"),
         Path("loopx/pr_review_merge_readiness.py"),
         PR_REVIEW_DIRECTORY / "core.py",

@@ -4,11 +4,16 @@ import argparse
 from collections.abc import Callable
 from pathlib import Path
 
+from ..control_plane.effect_runtime import effect_runtime_result
+from ..global_registry import same_source_registry
+from ..history import load_registry
+from ..registry import registry_goals
 from ..thread_agent_binding import (
     THREAD_BINDING_RESOLUTION_SCHEMA_VERSION,
     ThreadBindingRequestError,
     resolve_registry_thread_agent_binding,
 )
+from .support_control_registry import explicit_global_registry
 
 
 PrintPayload = Callable[
@@ -175,3 +180,106 @@ def handle_registry_thread_resolution_command(
         }
     print_payload(payload, args.format, _render_thread_binding_resolution_markdown)
     return 0 if payload.get("ok") else 1
+
+
+class BindingRouteError(ValueError):
+    def __init__(self, error_kind: str, message: str) -> None:
+        super().__init__(message)
+        self.error_kind = error_kind
+
+
+def _registry_goal_fact(path: Path, goal_id: str) -> tuple[bool, dict[str, object] | None, bool]:
+    if not path.exists():
+        return False, None, False
+    payload = load_registry(path)
+    goal = next((item for item in registry_goals(payload) if item.get("id") == goal_id), None)
+    return True, goal, bool(payload.get("common_runtime_root"))
+
+
+def resolve_thread_binding_target(
+    *,
+    args: argparse.Namespace,
+    registry_path: Path,
+    registry_was_supplied: bool,
+) -> tuple[Path, Path, bool]:
+    """Gather registry facts and delegate target-routing + error classification to TS control plane."""
+    raw_registry = getattr(args, "registry", None)
+    explicit_registry = registry_was_supplied and str(raw_registry or "") != "@host-global"
+    global_path = explicit_global_registry(
+        args.runtime_root,
+        registry_path=registry_path if explicit_registry else None,
+    )
+    global_resolved = global_path.expanduser().resolve()
+    invoked_resolved = registry_path.expanduser().resolve()
+
+    is_explicit_other = explicit_registry and invoked_resolved != global_resolved
+    invoked_exists, invoked_goal, invoked_has_common = (
+        _registry_goal_fact(invoked_resolved, args.goal_id)
+        if is_explicit_other
+        else (False, None, False)
+    )
+    optional_global_probe = (
+        is_explicit_other and not args.runtime_root and not invoked_has_common
+    )
+    try:
+        global_exists, global_goal, _ = _registry_goal_fact(global_resolved, args.goal_id)
+    except (OSError, ValueError):
+        if not optional_global_probe:
+            raise
+        global_exists, global_goal = False, None
+    global_goal_matches_invoked = (
+        isinstance(global_goal, dict)
+        and same_source_registry(
+            global_goal,
+            {"source_registry": str(invoked_resolved)},
+        )
+    )
+    use_global_source = not is_explicit_other
+    raw_source = global_goal.get("source_registry") if use_global_source and isinstance(global_goal, dict) else None
+    raw_repo = global_goal.get("repo") if use_global_source and isinstance(global_goal, dict) else None
+    source_resolved = Path(str(raw_source)).expanduser().resolve() if raw_source else None
+    repo_resolved = Path(str(raw_repo)).expanduser().resolve() if raw_repo else None
+    can_read_source = (
+        source_resolved is not None
+        and source_resolved != global_resolved
+        and repo_resolved is not None
+        and source_resolved.name == "registry.json"
+        and source_resolved.parent.name == ".loopx"
+        and source_resolved.is_relative_to(repo_resolved)
+    )
+    source_exists, source_goal, _ = (
+        _registry_goal_fact(source_resolved, args.goal_id)
+        if can_read_source and source_resolved is not None
+        else (False, None, False)
+    )
+
+    decision = effect_runtime_result(
+        "goal.thread_binding.route.decide",
+        {
+            "goal_id": str(args.goal_id),
+            "explicit_registry": explicit_registry,
+            "has_runtime_root": bool(args.runtime_root),
+            "invoked_registry_path": str(invoked_resolved),
+            "global_registry_path": str(global_resolved),
+            "invoked_registry_exists": invoked_exists,
+            "invoked_has_goal": invoked_goal is not None,
+            "invoked_has_common_runtime_root": invoked_has_common,
+            "global_registry_exists": global_exists,
+            "global_has_goal": global_goal is not None,
+            "global_goal_matches_invoked_registry": global_goal_matches_invoked,
+            "source_registry_path": str(source_resolved) if source_resolved is not None else None,
+            "goal_repo_path": str(repo_resolved) if repo_resolved is not None else None,
+            "source_registry_exists": source_exists,
+            "source_has_goal": source_goal is not None,
+        },
+    )
+    if decision.get("kind") != "route":
+        raise BindingRouteError(
+            str(decision.get("error_kind") or "bind_failed"),
+            str(decision.get("error") or f"{args.goal_id}: unable to resolve thread binding registry"),
+        )
+    return (
+        Path(str(decision["target_registry"])),
+        global_path,
+        bool(decision.get("sync_to_global")),
+    )
