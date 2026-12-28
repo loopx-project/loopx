@@ -15,7 +15,7 @@ import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {parseWireExactGoalRef, readGoalAcceptanceLifecycle, sameExactGoalRef, type GoalAcceptanceLifecycle,
   type WireExactGoalRef} from "./acceptance_lifecycle.ts";
 
-import {normalizeAcceptanceOracle, normalizeOracleEvidence, projectAcceptanceOracle, validateOracleResults, type AcceptanceOracle} from "./acceptance_oracle.ts";
+import {conflictingOracleVersions, normalizeAcceptanceOracle, normalizeOracleEvidence, projectAcceptanceOracle, validateOracleResults, type AcceptanceOracle} from "./acceptance_oracle.ts";
 
 export const GOAL_ACCEPTANCE_SCHEMA = "loopx_goal_acceptance_v2";
 export interface AcceptanceCriterion extends JsonObject {
@@ -587,6 +587,7 @@ export class GoalAcceptanceRead {
       if (receipt.contract_revision !== state.revision || receipt.contract_digest !== state.digest ||
           receipt.work_digest !== acceptanceWorkDigest(todos, state.document.scope, this.head)) status = "stale";
       else if (receipt.results.some(item => !item.passed)) status = "failed";
+      else if (conflictingOracleVersions(receipt.results)) status = "stale";
       else if (receipt.todo_id !== null) status = "partial";
       else status = "accepted";
     }
@@ -722,6 +723,8 @@ export function validateAcceptanceCompletion(head: JsonObject, goalId: string, t
   // Older completion receipts could omit oracle versions. Keep their task
   // outcome without treating it as a current observation of the artifact.
   validateOracleResults(requirements.criteria, results.filter(item => item.oracle_evidence !== undefined));
+  acceptanceRequire(!conflictingOracleVersions(results),
+    "Acceptance checks observed different versions of the same artifact. Rerun on a stable version.");
   return {...receipt, results};
 }
 

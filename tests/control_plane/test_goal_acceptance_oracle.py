@@ -354,3 +354,85 @@ def test_pinned_direct_executable_checker_runs_from_snapshot(acceptance_goal):
         cli("inspect")[1]["goal_acceptance_contract"]["criteria"][0]["oracle"]["state"]
         == "current"
     )
+
+
+@pytest.mark.parametrize("operation", ["verify", "complete"])
+def test_shared_artifact_must_have_one_version_for_acceptance(acceptance_goal, operation):
+    """A build step changes the profile between two independently passing checks."""
+    project, document, cli, run = acceptance_goal
+    config = json.loads(document.read_text())
+
+    def check(name, condition):
+        script = project / f"{name}.py"
+        script.write_text(
+            "from pathlib import Path\n"
+            "profile = Path('profile').read_text().split()\n"
+            f"raise SystemExit(0 if {condition} else 1)\n"
+        )
+        return {
+            "id": name,
+            "description": condition,
+            "validation_argv": [sys.executable, script.name],
+            "validation_files": [
+                {"path": script.name, "sha256": hashlib.sha256(script.read_bytes()).hexdigest()}
+            ],
+            "oracle": {
+                "kind": "owner_pinned_oracle",
+                "source_id": name,
+                "input_refs": [],
+                "output_refs": ["profile"],
+            },
+        }
+
+    config["criteria"] = [
+        check("a_mode", "'release' in profile"),
+        {
+            "id": "b_build",
+            "description": "Regenerate profile",
+            "validation_argv": [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; Path('profile').write_text(Path('build').read_text())",
+            ],
+        },
+        check("c_logs", "'quiet' in profile"),
+    ]
+    config["bindings"][0]["criterion_ids"] = [row["id"] for row in config["criteria"]]
+    document.write_text(json.dumps(config))
+    code, configured = cli(
+        "configure", "--document", str(document),
+        "--expected-provider-revision", cli("inspect")[1]["provider_revision"], "--execute",
+    )
+    assert code == 0, configured
+
+    def attempt():
+        if operation == "verify":
+            return cli("verify", "--execute")
+        return run(
+            "todo", "complete", "--todo-id", "todo_export", "--goal-id", "goal-acceptance",
+            "--agent-id", "agent-a",
+        )
+
+    (project / "profile").write_text("release verbose")
+    (project / "build").write_text("debug quiet")
+    code, rejected = attempt()
+    assert code == 1, rejected
+    if operation == "verify":
+        assert rejected["checks_passed"] and not rejected["acceptance_ready"]
+        contract = cli("inspect")[1]["goal_acceptance_contract"]
+        assert contract["status"] == "stale"
+        versions = {
+            row["oracle_evidence"]["output_versions"][0]["sha256"]
+            for row in contract["verification"]["results"] if "oracle_evidence" in row
+        }
+        assert len(versions) == 2
+    else:
+        assert rejected["reason_code"] == "goal_acceptance_validation_rejected"
+        assert "version" in rejected["reason"]
+
+    # Regenerating identical bytes is fine. Reuse the binding without a new configuration.
+    for filename in ("profile", "build"):
+        (project / filename).write_text("release quiet")
+    code, accepted = attempt()
+    assert code == 0, accepted
+    assert accepted["acceptance_ready" if operation == "verify" else "changed"]

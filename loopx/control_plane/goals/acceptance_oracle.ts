@@ -88,6 +88,24 @@ export function normalizeOracleEvidence(value: unknown): JsonObject {
     && Number.isFinite(Date.parse(row.checked_at)), "oracle check time required");
   return {...row, input_versions: normalizeOracleVersions(row.input_versions), output_versions: normalizeOracleVersions(row.output_versions)};
 }
+/** A receipt can contain individually valid checks of different versions.
+ * Compare normalized evidence at the decision boundary so old receipts stay readable. */
+export function conflictingOracleVersions(results: readonly JsonObject[]): boolean {
+  const versions = new Map<string, string>();
+  for (const result of results) {
+    if (!result.oracle_evidence) continue;
+    const evidence = result.oracle_evidence as JsonObject;
+    for (const field of ["input_versions", "output_versions"]) {
+      for (const {ref, sha256} of evidence[field] as OracleVersion[]) {
+        const prior = versions.get(ref);
+        if (prior !== undefined && prior !== sha256) return true;
+        versions.set(ref, sha256);
+      }
+    }
+  }
+  return false;
+}
+
 export function validateOracleResults(criteria: JsonObject[], results: JsonObject[]): void {
   for (const result of results) {
     const criterion = criteria.find(row => row.id === result.criterion_id);
