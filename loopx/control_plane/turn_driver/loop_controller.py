@@ -288,13 +288,16 @@ def pending_after_failure(execution: Mapping[str, Any], *, resuming: bool) -> di
 
 
 def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
-    if failure is None:
-        return {}
+    return {} if failure is None else {"interrupted": interrupted_execution_facts(failure)}
+
+
+def interrupted_execution_facts(failure: Mapping[str, Any]) -> dict[str, Any]:
+    """Use the same bounded invocation evidence for admission and receipt readback."""
     facts = _execution_facts(failure)
     facts.update((key, failure[key]) for key in (
         "resume_turn_key", "mode", "effects_scope", "journal_observation", "error_code",
     ) if key in failure)
-    return {"interrupted": facts}
+    return facts
 
 
 def reviewed_work(
@@ -362,7 +365,7 @@ class ScheduledTurnCheck(NamedTuple):
     watch_observation: Mapping[str, Any] | None = None
 
     def facts(self) -> dict[str, Any]:
-        result = (_interrupted_facts(self.execution)["interrupted"] if "status" not in self.execution
+        result = (interrupted_execution_facts(self.execution) if "status" not in self.execution
                   else _execution_facts(self.execution))
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
         if "journal_observation" in self.execution:
@@ -470,7 +473,7 @@ def _progress_facts(
     if observation and execution.get("status") == "failed":
         return ScheduledTurnCheck(execution, stop_observation=observation).facts()["execution"]
     if "status" not in execution:
-        return _interrupted_facts(execution)["interrupted"]
+        return interrupted_execution_facts(execution)
     facts = _execution_facts(execution)
     if "todo_completion" in execution:
         facts["todo_completion"] = execution["todo_completion"]

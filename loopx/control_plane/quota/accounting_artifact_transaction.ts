@@ -352,6 +352,7 @@ interface QuotaIndexScanResult {
   endsWithNewline: boolean;
   indexDigest: string | null;
   prefixDigestAtCheckBytes: string | null;
+  prefixEndsWithNewline: boolean;
   hasher: Hash | null;
   records: JsonObject[];
   resolveEffect(): QuotaAccountingEffectResolution;
@@ -373,6 +374,7 @@ async function scanQuotaAccountingIndex(
         endsWithNewline: false,
         indexDigest: null,
         prefixDigestAtCheckBytes: null,
+        prefixEndsWithNewline: false,
         hasher: null,
         records: [],
         resolveEffect: () => ({ kind: "absent" }),
@@ -390,6 +392,7 @@ async function scanQuotaAccountingIndex(
   let byteLength = 0;
   let lastByte = -1;
   let lineNumber = 0;
+  let prefixEndsWithNewline = false;
   let prefixDigestAtCheckBytes: string | null =
     checkBytes === 0 ? `sha256:${hasher.copy().digest("hex")}` : null;
   let pending: Buffer[] = [];
@@ -457,6 +460,7 @@ async function scanQuotaAccountingIndex(
       ) {
         const split = checkBytes - chunkStart;
         hasher.update(slice.subarray(0, split));
+        prefixEndsWithNewline = slice[split - 1] === 0x0a;
         prefixDigestAtCheckBytes = `sha256:${hasher.copy().digest("hex")}`;
         if (split < bytesRead) hasher.update(slice.subarray(split));
       } else {
@@ -501,6 +505,7 @@ async function scanQuotaAccountingIndex(
     endsWithNewline: lastByte === 0x0a,
     indexDigest: `sha256:${hasher.copy().digest("hex")}`,
     prefixDigestAtCheckBytes,
+    prefixEndsWithNewline,
     hasher,
     records,
     // Scanning is forward-only. Match the last reference, then validate
@@ -616,7 +621,8 @@ function repairedTruncatedTail(
   if (content.length <= expectedIndexBytes) return null;
   const validPrefix = content.subarray(0, expectedIndexBytes);
   const truncatedTail = content.subarray(expectedIndexBytes);
-  const expectedLine = Buffer.from(`${JSON.stringify(expectedRecord)}\n`, "utf8");
+  const separator = validPrefix.length && validPrefix.at(-1) !== 0x0a ? "\n" : "";
+  const expectedLine = Buffer.from(`${separator}${JSON.stringify(expectedRecord)}\n`, "utf8");
   if (
     truncatedTail.length >= expectedLine.length ||
     !expectedLine.subarray(0, truncatedTail.length).equals(truncatedTail)
@@ -1344,27 +1350,25 @@ function assertReceiptIndexPrefix(
   }
 }
 
-async function ensureReceiptArtifacts(
-  kind: QuotaAccountingArtifactKind,
+function indexConflict(
+  request: QuotaAccountingArtifactCommitRequest,
+  currentDigest: string | null,
+): Extract<QuotaAccountingArtifactCommitOutcome, { status: "conflict" }> | null {
+  if (request.expectedIndexDigest === currentDigest) return null;
+  return {
+    status: "conflict",
+    reason: "quota run index compare-and-swap precondition failed",
+    reasonCode: "index_digest_conflict",
+    indexDigest: currentDigest,
+  };
+}
+
+async function recoverReceiptArtifacts(
+  request: QuotaAccountingArtifactCommitRequest,
   contract: QuotaAccountingArtifactContract,
   receipt: QuotaAccountingArtifactReceipt,
-  runsDir: string,
-  freshAppend?: FreshAppendIndexState,
-): Promise<{ repaired: boolean; indexDigest: string | null }> {
-  if (freshAppend !== undefined) {
-    await ensureJsonArtifact(contract, receipt.json_path, receipt.record);
-    await ensureMarkdownArtifact(
-      contract,
-      receipt.markdown_path,
-      receipt.markdown,
-    );
-    await appendJsonLine(receipt.index_path, receipt.index_record);
-    return {
-      repaired: true,
-      indexDigest: appendedIndexDigest(freshAppend, receipt.index_record),
-    };
-  }
-  const { scan, repaired: indexRepaired } = await scanReceiptIndex(kind, receipt);
+) {
+  const { scan, repaired: indexRepaired } = await scanReceiptIndex(request.kind, receipt);
   let repaired = indexRepaired;
   const matchResolution = scan.resolveEffect();
   if (matchResolution.kind === "conflict") {
@@ -1384,7 +1388,7 @@ async function ensureReceiptArtifacts(
         "effect_id_conflict",
       );
     }
-    const alignedMatch = await withRelocatedRunArtifactPaths(runsDir, match);
+    const alignedMatch = await withRelocatedRunArtifactPaths(request.runsDir, match);
     if (canonicalJson(alignedMatch) !== canonicalJson(receipt.index_record)) {
       throw new EffectRuntimeRequestError(
         `${contract.label} index record conflicts with its transaction receipt`,
@@ -1393,6 +1397,20 @@ async function ensureReceiptArtifacts(
     }
   } else {
     assertReceiptIndexPrefix(contract, receipt, scan);
+    // Preparation reserves paths, not an index slot. Publishing an absent
+    // row needs the retry's current basis. An indexed effect only replays.
+    if (receipt.status === "prepared") {
+      const conflict = indexConflict(request, scan.indexDigest);
+      // appendJsonLine may create an empty file or supply a missing LF
+      // before writing the row. Only the original observation can use this
+      // exception, after validating every byte of the retained prefix.
+      const expected = receipt.expected_index_bytes;
+      const createdEmpty = receipt.expected_index_digest === null && scan.byteLength === 0;
+      const separatorOnly = expected > 0 && !scan.prefixEndsWithNewline &&
+        scan.byteLength === expected + 1 && scan.endsWithNewline;
+      if (conflict && (request.expectedIndexDigest !== receipt.expected_index_digest ||
+          !(createdEmpty || separatorOnly))) return conflict;
+    }
   }
   repaired = await ensureJsonArtifact(contract, receipt.json_path, receipt.record) ||
     repaired;
@@ -1623,12 +1641,8 @@ export async function commitQuotaAccountingArtifactTransaction(
           indexDigest: await quotaAccountingIndexDigest(indexPath),
         };
       }
-      const ensured = await ensureReceiptArtifacts(
-        request.kind,
-        contract,
-        existingReceipt,
-        request.runsDir,
-      );
+      const ensured = await recoverReceiptArtifacts(request, contract, existingReceipt);
+      if ("status" in ensured) return ensured;
       // Repair may rewrite the receipt, but the stored paths remain the
       // digest's source runtime. This read returns the selected runtime paths.
       const persistedReceipt = {
@@ -1658,14 +1672,8 @@ export async function commitQuotaAccountingArtifactTransaction(
       deferParseError: true,
     });
     const currentDigest = scan.indexDigest;
-    if (request.expectedIndexDigest !== currentDigest) {
-      return {
-        status: "conflict",
-        reason: "quota run index compare-and-swap precondition failed",
-        reasonCode: "index_digest_conflict",
-        indexDigest: currentDigest,
-      };
-    }
+    const conflict = indexConflict(request, currentDigest);
+    if (conflict) return conflict;
     if (scan.parseError !== null) {
       throw scan.parseError;
     }
@@ -1727,13 +1735,9 @@ export async function commitQuotaAccountingArtifactTransaction(
     } satisfies QuotaAccountingArtifactReceipt;
     validateReceiptPaths(contract, request.runsDir, prepared);
     await atomicWriteJson(receiptPath, prepared);
-    const ensured = await ensureReceiptArtifacts(
-      request.kind,
-      contract,
-      prepared,
-      request.runsDir,
-      scan,
-    );
+    await ensureJsonArtifact(contract, prepared.json_path, prepared.record);
+    await ensureMarkdownArtifact(contract, prepared.markdown_path, prepared.markdown);
+    await appendJsonLine(indexPath, prepared.index_record);
     const committedReceipt = {
       ...prepared,
       status: "committed",
@@ -1742,7 +1746,7 @@ export async function commitQuotaAccountingArtifactTransaction(
     return {
       status: "written",
       receipt: committedReceipt,
-      indexDigest: ensured.indexDigest,
+      indexDigest: appendedIndexDigest(scan, prepared.index_record),
     };
   };
   return request.indexLockHeld

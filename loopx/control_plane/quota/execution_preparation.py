@@ -748,7 +748,12 @@ def _enter_writeback_lock(
         identity = settlement.identity.value
         if identity is None or not settlement.pending_writeback_for(identity):
             raise
-        raise WritebackLockBusy(error, identity, lambda: acquire(target, operation=operation)) from error
+        # Once outside the index, allow a canonical writer to finish. The
+        # generic mutation wait can expire during a single launch recheck.
+        def wait_lock() -> AbstractContextManager[Path]:
+            return acquire(target, operation=operation, timeout_seconds=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+
+        raise WritebackLockBusy(error, identity, wait_lock) from error
 
 
 @contextmanager

@@ -46,7 +46,7 @@ from .managed_retry import (
     owns_attempt, recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, superseded_stop, task_stop_observation, _owned_execution,
 )
-from .startup_timing import slow_startup
+from ...control_plane.runtime.startup_timing import slow_startup
 from .steward_commands import (
     NativeStewardCommandError,
     native_agent_todos,
@@ -58,10 +58,10 @@ from .steward_monitor_turns import (
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     FOLLOWUP_TARGET_PREFIX,
     advancement_turn_id,
+    confirmed_advancement_attempt,
     latest_advancement_attempt,
     resolve_advancement_attempt_id,
 )
-from .steward_turn_common import native_steward_client_id
 
 if TYPE_CHECKING:
     from .managed_history import ManagedHistory
@@ -471,11 +471,8 @@ def _next_advancement(
         recorded, parents = index.retry_progress(operation, precommit) if index is not None else (None, ())
         if recorded:
             for token in parents:
-                client = native_steward_client_id(actor, token)
-                turn = store.turn_for_client(actor["session_id"], client)
-                if not turn or turn.get("client_turn_id") != client:
+                if confirmed_advancement_attempt(store, actor, token, cache) is None:
                     return None
-                cache[token] = turn
             candidate_operation = None
         else:
             candidate_operation = resolve_advancement_attempt_id(

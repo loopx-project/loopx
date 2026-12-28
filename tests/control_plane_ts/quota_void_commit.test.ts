@@ -678,6 +678,24 @@ test("a prepared transaction repairs missing artifacts and its absent index row"
   assert.equal((await evaluateQuotaVoidCommit(params)).status, "replayed");
 });
 
+test("a prepared void cannot publish over a stale index observation", async (t) => {
+  const fixture = await targetFixture(t);
+  const params = await request(fixture);
+  const written = await evaluateQuotaVoidCommit(params);
+  assert.equal(written.status, "written");
+  const receipt = await transactionReceipt(fixture.runsDir, String(params.effect_id));
+  receipt.value.status = "prepared";
+  const prepared = JSON.stringify(receipt.value);
+  await writeFile(receipt.path, prepared);
+  const changed = fixture.indexContent + JSON.stringify({ classification: "unrelated" }) + "\n";
+  await writeFile(fixture.indexPath, changed);
+  const result = await evaluateQuotaVoidCommit(params);
+  assert.equal(result.status, "conflict");
+  assert.equal(result.reason_code, "index_digest_conflict");
+  assert.equal(await readFile(fixture.indexPath, "utf8"), changed);
+  assert.equal(await readFile(receipt.path, "utf8"), prepared);
+});
+
 test("a prepared transaction repairs only its own truncated final index row", async (t) => {
   const fixture = await targetFixture(t);
   await evaluateQuotaVoidCommit(await request(fixture));
