@@ -87,13 +87,15 @@ export function preparedWriteback(observation: JsonObject): boolean {
 }
 
 export function recoverableWrite(facts: JsonObject, effectId: string, {unprepared = false, allowReceipt = false} = {}): boolean {
-  // Core restores a missing refresh event from the original run. A run alone
-  // never authorizes another write, a different binding or a second debit.
+  // A prepared write can lose its acknowledgement on either side of the
+  // refresh event. Only Quota can confirm delivery with the original debit due.
   const receiptOnly = allowReceipt && facts.pending_writeback === false;
+  const delivered = receiptOnly && object(facts.observed_effects).pending_spend === true;
   const attempt = object(facts.writeback_attempt);
   return (unprepared || (attempt?.status === "prepared" && attempt.effect_ref === effectId + "#durable_writeback"))
     && isDeepStrictEqual(facts.observed_effects, {
-      writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
+      writeback: delivered ? null : "writeback_missing", spend: "receipt_missing", recorded: false,
+      refresh: delivered, pending_spend: delivered,
       phase: receiptOnly ? "settlement_pending" : "open",
       run: receiptOnly ? {settlement_identity: facts.identity} : null,
     });
