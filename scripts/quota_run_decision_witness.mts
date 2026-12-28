@@ -14,9 +14,16 @@ const fixture = JSON.parse(readFileSync(new URL(
   };
 assert(fixture.cases.length > 0, "quota witness needs ordered guard cases");
 const actions = fixture.cases.map(scenario => {
-  const decision = resolveQuotaRunDecision({...fixture.base_facts, ...scenario.facts});
+  const facts = {...fixture.base_facts, ...scenario.facts};
+  const decision = resolveQuotaRunDecision(facts);
   assert.deepEqual(decision, {...fixture.base_result, ...scenario.expected},
     "quota output differs from the ordered guard fixture");
+  // Legacy material flags cannot change any admission result, including a closed lane.
+  const {inbox_material_review_due: legacy, ...current} = facts;
+  for (const input of [current, {...current, inbox_material_review_due: !legacy}]) {
+    assert.deepEqual(resolveQuotaRunDecision(input), decision,
+      "legacy material flag changed the ordered guard decision");
+  }
   assert(values.includes(decision.effective_action as string), "quota produced an unregistered action");
   return decision.effective_action;
 });

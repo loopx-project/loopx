@@ -165,7 +165,6 @@ class _QuotaDecisionPreparation:
     capability_monitor_fallback: dict[str, Any] | None
     scoped_user_gate_fallback: dict[str, Any] | None
     inbox_reply_due: bool
-    inbox_material_review_due: bool
     workspace_guard: dict[str, Any] | None
     guarded_agent_lane_next_action: dict[str, Any] | None
     agent_frontier_id: str | None
@@ -1020,8 +1019,6 @@ def _prepare_quota_should_run_item(
         current_contract=work_lane_contract,
     )
     inbox_reply_due = work_lane_contract_is_lark_inbox_reply_due(work_lane_contract)
-    inbox_material_review_due = False
-    inbox_priority_due = inbox_reply_due
     receipt_bound_agent_next_action = None
     receipt_bound_successor_replan = _pending_receipt_resume_is_ready(
         receipt_bound_successor_replan, goal_health_ok, state,
@@ -1029,7 +1026,7 @@ def _prepare_quota_should_run_item(
     )
     if (
         receipt_bound_todo_id
-        and not inbox_priority_due
+        and not inbox_reply_due
         and not task_orchestration_contract_is_actionable(task_orchestration_contract)
     ):
         candidate = build_agent_lane_next_action(
@@ -1092,7 +1089,7 @@ def _prepare_quota_should_run_item(
                 )
                 or work_lane_contract
             )
-    if inbox_priority_due:
+    if inbox_reply_due:
         task_orchestration_contract = capability_gate = capability_monitor_contract = None
         capability_monitor_fallback = scoped_user_gate_fallback = workspace_guard = None
     else:
@@ -1225,7 +1222,6 @@ def _prepare_quota_should_run_item(
         capability_monitor_fallback=capability_monitor_fallback,
         scoped_user_gate_fallback=scoped_user_gate_fallback,
         inbox_reply_due=inbox_reply_due,
-        inbox_material_review_due=inbox_material_review_due,
         workspace_guard=workspace_guard,
         guarded_agent_lane_next_action=None,
         agent_frontier_id=agent_frontier_id,
