@@ -23,19 +23,35 @@ _TURN_COMPLETIONS = ("task_complete", "task_completed")
 _TURN_MARKERS = ("task_started", *_TURN_COMPLETIONS, "turn_aborted")
 
 
-def observe_codex_attempt(
-    observed: list[Mapping[str, Any]], observer: Callable[[Mapping[str, Any]], None] | None,
-) -> None:
-    """Emit one measured attempt even when the same thread supplied a second reply."""
-    if not observed or observer is None or not all(observed):
-        return
-    if len(observed) == 1:
-        observer(observed[0])
-    elif len(observed) == 2 and observed[0]["model"] == observed[1]["model"]:
-        observer({"model": observed[0]["model"], **{
-            key: observed[0][key] + observed[1][key]
-            for key in _COUNTER_FIELDS if all(key in part for part in observed)
-        }})
+class CodexAttemptUsage:
+    """One host attempt may ask for several replies, including format corrections."""
+
+    def __init__(self) -> None:
+        self._replies: list[dict[str, Any]] = []
+
+    def begin_reply(self) -> Callable[[Mapping[str, Any]], None]:
+        # Reserve before dispatch. A missing counter invalidates the attempt total.
+        reply: dict[str, Any] = {}
+        self._replies.append(reply)
+        return reply.update
+
+    def measurement(self) -> dict[str, Any] | None:
+        if not self._replies:
+            return None
+        model = self._replies[0].get("model")
+        if not isinstance(model, str) or not model.strip():
+            return None
+        for reply in self._replies:
+            raw = {**reply, "cached_input_tokens": reply.get("cache_tokens", 0)}
+            counts = codex_usage_counts(raw)
+            if (reply.get("model") != model or counts is None
+                    or not (counts["input_tokens"] or counts["output_tokens"])):
+                return None
+        totals = {key: sum(reply[key] for reply in self._replies)
+                  for key in _COUNTER_FIELDS if all(key in reply for reply in self._replies)}
+        if any(value > 2**53 - 1 for value in totals.values()):
+            return None
+        return {"model": model, **totals}
 
 
 def codex_usage_counts(value: object) -> dict[str, int] | None:
@@ -307,6 +323,7 @@ def _reconcile_stream_attribution(
     pending_request: tuple[str, dict[str, int], dict[str, int], dict[str, int], Mapping[str, Any]] | None = None
     prev_tc: tuple[dict[str, int], dict[str, int]] | None = None
     compaction_total = dict.fromkeys(_COUNTER_FIELDS, 0)
+    needs_fresh_checkpoint = False
     for kind, value in stream_events:
         if kind == "request":
             response_id = str(value["response_id"])
@@ -349,17 +366,22 @@ def _reconcile_stream_attribution(
             tot, last = value
             if prev_tc is not None and (tot, last) == prev_tc:
                 if require_distinct_checkpoints and any(last.values()):
-                    return None
+                    # A repeated notification cannot account for a pending request.
+                    # Only a later matched advance can disambiguate a stale total.
+                    if pending_request is not None:
+                        return None
+                    needs_fresh_checkpoint = True
                 continue
             prev_tc = (tot, last)
             if all(last[key] == 0 for key in _COUNTER_FIELDS):
                 continue
             if pending_request is None or pending_request[1] != last:
                 return None
+            needs_fresh_checkpoint = False
             pending_request = None
         else:
             return None
-    return compaction_total if pending_request is None else None
+    return compaction_total if pending_request is None and not needs_fresh_checkpoint else None
 
 
 def _one_completed_turn(

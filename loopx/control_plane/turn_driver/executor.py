@@ -1005,11 +1005,11 @@ def _host_result_stage(
                 raise
             rejected_launch = exc.code
             host_observation = {"ok": False, "reason": str(exc), "failure_kind": "contract_rejected"}
-        if host_usage_readback is not None:
-            record_host_attempt_usage(journal, host_usage_readback())
         spawn_failed = host_observation.get("process_outcome") == "spawn_failed"
         effects["host_invoked"] = rejected_launch is None and not spawn_failed
         if not host_observation.get("ok"):
+            if host_usage_readback is not None:
+                record_host_attempt_usage(journal, host_usage_readback())
             return None, [], _failed_host_observation(
                 plan, host_observation, journal=journal, persist_journal=persist_journal, effects=effects,
                 outcome_unknown=dispatch_captured and not spawn_failed,
@@ -1038,6 +1038,9 @@ def _host_result_stage(
             validation_plan, request, result, validation, host_runner,
             completion_lifecycle_configured=completion_lifecycle_configured,
         )
+    # Corrections are part of the same attempt. A replay must never sample a new host.
+    if not from_journal and host_usage_readback is not None:
+        record_host_attempt_usage(journal, host_usage_readback())
     # Keep the bound readback as its own typed fact: the caller that settles
     # the hold needs to know whether this launch proved it applied the bound,
     # separately from whether the Host started and what usage it reported.

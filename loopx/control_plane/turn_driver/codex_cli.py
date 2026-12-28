@@ -33,7 +33,7 @@ from ...hosts.oar_client import (
 from ..capability_hooks import capability_result_fields
 from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from .codex_input_trace import capture_codex_input_source
-from .codex_resume_usage import codex_usage_counts, observe_codex_attempt
+from .codex_resume_usage import CodexAttemptUsage, codex_usage_counts
 from .codex_sessions import (
     CODEX_CLI_SESSION_SCHEMA_VERSION as CODEX_CLI_SESSION_SCHEMA_VERSION,
     _discard_codex_cli_session,
@@ -1403,7 +1403,7 @@ def run_codex_cli_host(
     else:
         initial_prompt = None
         oar_result_schema = _prepare_codex_cli_schema(request, **write_context)
-    observed: list[dict[str, Any]] = []
+    observed = CodexAttemptUsage()
     dispatch = functools.partial(
         _run_codex_via_oar,
         project=project,
@@ -1424,9 +1424,7 @@ def run_codex_cli_host(
     )
 
     def invoke(source: Mapping[str, Any], **options: Any) -> dict[str, Any]:
-        # No counter from one reply means no measured total for the attempt.
-        observed.append({})
-        return dispatch(source, on_usage_observed=observed[-1].update if on_usage_observed else None, **options)
+        return dispatch(source, on_usage_observed=observed.begin_reply() if on_usage_observed else None, **options)
 
     try:
         result = invoke(
@@ -1450,4 +1448,5 @@ def run_codex_cli_host(
             return HostResultWithStoredSession(result, written_doc["session_id"])
         return result
     finally:
-        observe_codex_attempt(observed, on_usage_observed)
+        if on_usage_observed is not None and (usage := observed.measurement()) is not None:
+            on_usage_observed(usage)

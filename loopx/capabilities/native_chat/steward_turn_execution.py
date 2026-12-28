@@ -13,6 +13,7 @@ from typing import Any, Protocol, cast
 from ...control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from ...control_plane.quota.effective_action import EffectiveAction
+from ...control_plane.turn_driver.codex_resume_usage import CodexAttemptUsage
 from ...control_plane.turn_driver.decision_capture import (
     MAX_HOST_RESULT_CORRECTIONS,
     RESULT_KIND_GUIDANCE,
@@ -384,22 +385,16 @@ def execute_steward_turn(
     stop_answers: dict[tuple[object, object], tuple[str, bool]] = {}
     managed_lease: dict[str, object] | None = None
     managed_lease_request: dict[str, object] | None = None
-    host_usage: Mapping[str, object] | None = None
+    host_usage = CodexAttemptUsage()
     captured_material_page_state: dict[str, object] = {}
 
-    def record_host_usage(usage: Mapping[str, object]) -> None:
-        nonlocal host_usage
-        host_usage = usage
+    def usage_options() -> dict[str, Any]:
+        return {"on_usage_observed": host_usage.begin_reply()} if isinstance(adapter, CodexAppServerAdapter) else {}
 
     def read_host_usage() -> Mapping[str, object] | None:
-        return host_usage
+        return host_usage.measurement()
 
-    usage_callback = (
-        {"on_usage_observed": record_host_usage}
-        if isinstance(adapter, CodexAppServerAdapter)
-        else {}
-    )
-    usage_readback = read_host_usage if usage_callback else None
+    usage_readback = read_host_usage if isinstance(adapter, CodexAppServerAdapter) else None
     preparation_status: str | None = None
     report_lease: dict[str, object] | None = None
     steward_actions_state: dict[str, object] = {
@@ -501,7 +496,7 @@ def execute_steward_turn(
 
         owner._launch_guard = launch
         try:
-            usage = {"on_usage_observed": on_usage} if usage_callback else {}
+            usage = {"on_usage_observed": on_usage} if usage_readback else {}
             response = cast(_TurnAdapterProtocol, adapter).start_native_task_turn(
                 prompt, None, observation_policy(), **usage,
             )
@@ -576,7 +571,7 @@ def execute_steward_turn(
 
     def run(native_request: Mapping[str, object], launch_scope: Callable[[], AbstractContextManager[None]]) -> dict[str, object]:
         nonlocal managed_lease, managed_lease_request, managed_answer, host_usage
-        host_usage = None
+        host_usage = CodexAttemptUsage()
         last_run_remediation_state.clear()
         current(None)
         authority = as_mapping(extract_turn_authority(native_request))
@@ -923,7 +918,7 @@ def execute_steward_turn(
                 assert policy is not None
                 # Only an admitted native invocation may claim the launch input.
                 initial = host.store.load_unconsumed_initial_input(session_id) if managed_native else None
-                options: dict[str, Any] = {} if dispatch_governance else dict(usage_callback)
+                options = usage_options()
                 if initial:
                     if initial.get("text"):
                         prompt += (
@@ -967,7 +962,7 @@ def execute_steward_turn(
                         )
                     )
                 else:
-                    response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_callback))
+                    response = as_mapping(typed_adapter.start_turn(prompt, invocation_sink, **usage_options()))
         finally:
             guard_owner._launch_guard = previous_guard
         current(None, after_reply=True)
@@ -1029,7 +1024,6 @@ def execute_steward_turn(
                     "dispatch_governance": dispatch_governance,
                     "managed_completion": managed_completion,
                     "invocation_sink": invocation_sink,
-                    "usage_callback": usage_callback,
                 }
             )
         kind = built.get("result_kind")
@@ -1071,7 +1065,6 @@ def execute_steward_turn(
         dispatch_governance = bool(last_run_remediation_state.get("dispatch_governance"))
         managed_completion = bool(last_run_remediation_state.get("managed_completion"))
         invocation_sink = last_run_remediation_state.get("invocation_sink")
-        usage_callback = as_dict(last_run_remediation_state.get("usage_callback"))
         from ...control_plane.quota.execution_prompt_rules import build_structured_result_schema_rules
 
         allow_completion = managed_completion and not dispatch_governance
@@ -1107,7 +1100,7 @@ def execute_steward_turn(
                     reformat_prompt,
                     cast(Callable[[str, dict[str, object]], None] | None, invocation_sink),
                     observation_policy(),
-                    **usage_callback,
+                    **usage_options(),
                 )
             )
         finally:

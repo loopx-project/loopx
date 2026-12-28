@@ -636,7 +636,9 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
             on_usage_observed: Any = None,
             on_task_completed: Any = None,
         ) -> dict[str, Any]:
-            del event_sink, on_usage_observed, on_task_completed
+            del event_sink, on_task_completed
+            if on_usage_observed is not None:
+                on_usage_observed({"model": "fixture", "input_tokens": 5, "output_tokens": 1})
             guard = self.session._launch_guard
             if guard is not None:
                 with guard():
@@ -750,6 +752,10 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
             ),
             completion_lifecycle_configured=mode == "completion",
         )
+        if mode != "oar_backend":
+            assert kwargs["native_host_usage_readback"]() == {
+                "model": "fixture", "input_tokens": 5 * len(adapter_calls), "output_tokens": len(adapter_calls),
+            }
         if mode in ("initial_wrong_turn", "initial_forbidden_completion"):
             assert len(adapter_calls) == 1
             assert failure is not None or (remediated and remediated["result_kind"] == "wait")
@@ -836,6 +842,9 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         "loopx.capabilities.native_chat.steward_turn_execution.build_steward_turn_prompt",
         lambda *_a, **_kw: "execute task",
     )
+
+    # Use the same fake admission before dispatch and on return from the adapter.
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_managed_mode.ManagedSessionTurn.admit", _FakeHost._admit)
 
     def prepare_validation(self, request, *_a, **_kw):
         core = self._core_task_validation(request)

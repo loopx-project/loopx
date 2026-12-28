@@ -8,13 +8,38 @@ import sqlite3
 import pytest
 
 from loopx.control_plane.turn_driver.codex_resume_usage import (
-    CodexResumeUsageCapture, codex_app_thread_usage,
+    CodexAttemptUsage, CodexResumeUsageCapture, codex_app_thread_usage,
 )
 
 
 SESSION = "fixture-thread"
 TURN = "fixture-native-turn"
 PROMPT = "The original work packet.\nPreserve its validated result."
+
+
+@pytest.mark.parametrize("gap", ["none", "cache", "first", "middle", "last", "model", "invalid", "overflow"])
+def test_attempt_usage_requires_every_reply_from_one_model(gap):
+    attempt = CodexAttemptUsage()
+    assert attempt.measurement() is None
+    for index, name in enumerate(("first", "middle", "third", "last")):
+        observe = attempt.begin_reply()
+        if name == gap:
+            continue
+        sample = {"model": "fixture", "input_tokens": 10 + index, "output_tokens": 1, "cache_tokens": 4}
+        if index == 2:
+            if gap == "cache":
+                del sample["cache_tokens"]
+            elif gap == "model":
+                sample["model"] = "other"
+            elif gap == "invalid":
+                sample["cache_tokens"] = 13
+            elif gap == "overflow":
+                sample["input_tokens"] = 2**53 - 1
+        observe(sample)
+    expected = {"model": "fixture", "input_tokens": 46, "output_tokens": 4}
+    if gap == "none":
+        expected["cache_tokens"] = 16
+    assert attempt.measurement() == (expected if gap in ("none", "cache") else None)
 
 
 def _row(kind, payload):
@@ -145,12 +170,23 @@ def test_default_model_on_resume_requires_one_consistent_turn_context(tmp_path, 
     assert usage == (None if ambiguous else expected)
 
 
-def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed_rollout):
+@pytest.mark.parametrize("repeat", ["none", "between", "pending", "trailing", "missing_request"])
+def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed_rollout, repeat):
     capture = CodexResumeUsageCapture.before_launch(tmp_path, SESSION, home=tmp_path)
     assert capture is not None
     rows = _attempt()
-    rows.insert(4, _checkpoint((1560, 492, 106), (360, 192, 26)))
-    rows.insert(-1, _checkpoint((1650, 540, 112), (90, 48, 6)))
+    first = _checkpoint((1560, 492, 106), (360, 192, 26))
+    second = _checkpoint((1650, 540, 112), (90, 48, 6))
+    rows.insert(4, first)
+    rows.insert(-1, second)
+    if repeat == "between":
+        rows.insert(5, first)
+    elif repeat == "pending":
+        rows.insert(-2, first)
+    elif repeat == "trailing":
+        rows.insert(-1, second)
+    elif repeat == "missing_request":
+        rows[5:-2] = [first]
     with indexed_rollout.open("ab") as stream:
         stream.write(_encoded(rows))
     terminal = codex_app_thread_usage({"tokenUsage": {
@@ -159,9 +195,9 @@ def test_app_thread_total_only_qualifies_the_acknowledged_turn(tmp_path, indexed
     }})
     assert terminal is not None
     assert capture.read_attempt(PROMPT, terminal, expected_turn_id="another-acknowledged-turn") is None
-    assert capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN) == {
-        "input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model",
-    }
+    expected = {"input_tokens": 450, "cache_tokens": 240, "output_tokens": 32, "model": "fixture-model"}
+    observed = capture.read_attempt(PROMPT, terminal, expected_turn_id=TURN)
+    assert observed == (expected if repeat in ("none", "between") else None)
 
 
 @pytest.mark.parametrize("condition", ["first", "guard_rejected", "other_index_path", "history", "other_turn", "resume"])
