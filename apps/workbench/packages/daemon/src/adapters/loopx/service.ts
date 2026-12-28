@@ -448,16 +448,29 @@ export class LoopxService implements LoopxHooks {
       }
     }
     const instances = new Map<string, string | null>();
+    // Failed status reads leave no cache entry. Avoid spawning the same CLI once
+    // per sibling, but retry on the next scan and always recheck missing bindings.
+    const unavailable = new Set<string>();
     // Bindings made here or earlier follow the core: a renamed Goal is renamed, a deleted one is marked.
     for (const [threadId, binding] of this.bindings.entries()) {
       // Once this scan has identified a replacement, skip its status for other old threads.
-      const known = !binding.goalMissing && binding.goalInstanceId ? instances.get(this.instanceKey(binding)) : undefined;
+      const pinned = !binding.goalMissing && binding.goalInstanceId;
+      const known = pinned ? instances.get(this.instanceKey(binding)) : undefined;
       if (known !== undefined && !known) continue; // No directory proof for this member in this scan.
-      let found = known && known !== binding.goalInstanceId ? 'missing' as const : await this.lookupGoal(binding.goalId, binding);
-      if (!binding.goalMissing && binding.goalInstanceId && found !== 'missing') {
+      const key = pinned ? JSON.stringify([binding.goalId, pinned]) : undefined;
+      let found = known && known !== pinned ? 'missing' as const
+        : key && unavailable.has(key) ? null : await this.lookupGoal(binding.goalId, binding);
+      if (key && found !== 'missing') {
+        if (!found) unavailable.add(key);
         const matches = await this.sameInstance(binding, instances);
         if (matches === undefined) continue;
         if (!matches) found = 'missing';
+        else if (found === null) {
+          // An older CLI cannot prove status ownership. The directory can still
+          // confirm a live receiver without changing its saved title.
+          if (this.bindings.get(threadId) === binding && this.pendingInstances.delete(threadId)) manager.announceLoopx(threadId);
+          continue;
+        }
       }
       if (found === null || this.bindings.get(threadId) !== binding) continue;
       const title = found === 'missing' ? null : found.title;

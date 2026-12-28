@@ -385,11 +385,9 @@ export function projectGoalState(payload: any, goalId: string, instance?: string
   if (payload?.goal_filter !== goalId || !Array.isArray(payload?.attention_queue?.items)) throw new Error('invalid_status_scope');
   const goal = Array.isArray(payload.run_history?.goals) ? payload.run_history.goals.find((g: any) => g?.id === goalId) : undefined;
   if (goal && (goal.registry_member === false || goal.status === 'legacy-runtime')) throw new Error('goal_not_found');
-  // A later directory read can see the original Goal again. Check the status
-  // snapshot itself before sharing its title or action. Older CLIs omit the field.
-  if (instance && goal && Object.hasOwn(goal, 'goal_instance_id') && goal.goal_instance_id !== instance) {
-    throw new GoalStatusUnavailable();
-  }
+  // A directory read can see the original Goal again after a replacement.
+  // Only the status snapshot itself can identify its title and next action.
+  if (instance && goal?.goal_instance_id !== instance) throw new GoalStatusUnavailable();
   const row = payload.attention_queue.items.find((i: any) => i?.goal_id === goalId && i?.status !== 'status_collection_failed');
   if (!row) {
     if (goal?.registry_member === true) {

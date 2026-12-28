@@ -309,7 +309,7 @@ test('a binding follows the core: a Goal that disappears is marked, not unbound'
 
 
 test('a missing binding recovers only with its original instance, even with a live same-ID sibling', async () => {
-  const { service } = world([]);
+  const { service, show } = replacementWorld();
   const old = {
     goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
     workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Archived', goalMissing: true,
@@ -319,6 +319,7 @@ test('a missing binding recovers only with its original instance, even with a li
   service.bindings.set('unknown', { ...old, goalInstanceId: null });
   try {
     recoveryInstance = 'new';
+    show('new');
     await service.goal('live', true);
     service.syncGoalTitle('g-core', 'Renamed', 'new');
     await service.goal('live', false);
@@ -337,6 +338,7 @@ test('a missing binding recovers only with its original instance, even with a li
     }
     // The directory changes again while the status read is in flight.
     let reads = 0;
+    show('old');
     recoveryInstance = () => ++reads === 1 ? 'old' : 'new';
     await service.syncSessions([]);
     assert.equal(service.info('archived')?.missing, true);
@@ -344,12 +346,14 @@ test('a missing binding recovers only with its original instance, even with a li
 
     // Prime the live sibling explicitly after the failed recovery read.
     recoveryInstance = 'new';
+    show('new');
     await service.goal('live', true);
     service.syncGoalTitle('g-core', 'Replacement', 'new');
     await service.goal('live', false);
     assert.equal(service.info('live')?.goalTitle, 'Replacement');
     assert.equal(service.info('archived')?.goalTitle, 'Archived');
     recoveryInstance = 'old';
+    show('old');
     await service.syncSessions([]);
     assert.equal(service.info('archived')?.missing, undefined);
     assert.equal(service.info('archived')?.goalTitle, 'Review the integration');
@@ -367,10 +371,11 @@ test('a title arriving before the scan cannot rename the previous instance', asy
   };
   try {
     for (const source of ['directory', 'rename', 'detail']) {
-      const { service } = world([]);
+      const { service, show } = replacementWorld();
       service.bindings.set('previous', original);
       service.bindings.set('current', { ...original, goalInstanceId: 'new' });
       recoveryInstance = 'new';
+      show('new');
       const title = 'Review the integration';
       if (source === 'directory') {
         service.observeGoalTitles({ once() {} } as ServerResponse)(new Map([[original.goalId, { title }]]));
@@ -392,18 +397,19 @@ test('a title arriving before the scan cannot rename the previous instance', asy
   } finally { recoveryInstance = undefined; }
 });
 
-function replacementWorld() {
-  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-brief-'));
+function replacementWorld(dataDir = mkdtempSync(join(tmpdir(), 'loopx-brief-'))) {
   const file = join(dataDir, 'status.json');
-  const publish = (title: string, goal_instance_id?: string | null) => writeFileSync(file, JSON.stringify({
+  const publish = (title: string, goal_instance_id: string | null | undefined, action = title + ' task') => writeFileSync(file, JSON.stringify({
     goal_filter: 'g-core', run_history: { goals: [{ id: 'g-core', display_name: title, goal_instance_id }] },
-    attention_queue: { items: [{ goal_id: 'g-core', recommended_action: title + ' task' }] },
+    attention_queue: { items: [{ goal_id: 'g-core', recommended_action: action }] },
   }));
   const service = new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never,
     cli: { command: [process.execPath, '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', '--', file] } });
   const original = { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
     workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Original' };
-  return { service, original, publish };
+  const show = (instance: string) => publish('Review the integration', instance, 'Verify the plugin');
+  service.attach({ announceLoopx() {}, observeActivity() {}, threadOfSession: () => null } as never);
+  return { service, original, publish, show };
 }
 
 test('a restored directory cannot certify status read from a different Goal instance', async () => {
@@ -412,12 +418,13 @@ test('a restored directory cannot certify status read from a different Goal inst
   service.bindings.set('sibling', original);
   try {
     recoveryInstance = 'old';
-    for (const instance of ['new', null, '']) {
+    for (const instance of ['new', null, '', undefined]) {
       publish('Replacement', instance);
       const detail = await service.goal('first', true);
       assert.equal(detail.state, null);
       assert.equal(detail.error, 'goal_status_unavailable');
       assert.equal(service.info('sibling')?.goalTitle, 'Original');
+      assert.doesNotMatch(await service.context('sibling'), /Replacement/);
       publish('Original', 'old');
       assert.match(await service.context('sibling'), /Original task/);
     }
@@ -427,6 +434,31 @@ test('a restored directory cannot certify status read from a different Goal inst
   } finally { recoveryInstance = undefined; }
 });
 
+test('an older CLI cannot rename a verified receiver or supply its task on restart', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-old-status-'));
+  try {
+    const initial = replacementWorld(dataDir);
+    initial.publish('Replacement', undefined);
+    const file = join(dataDir, 'loopx-threads.json');
+    const before = JSON.stringify({ first: initial.original, rejected: { goalId: 'other' } });
+    writeFileSync(file, before);
+    const { service, show } = replacementWorld(dataDir);
+    recoveryInstance = undefined;
+    await service.syncSessions([]);
+    assert.equal(service.info('first')?.instanceUnverified, true);
+    recoveryInstance = 'old';
+    await service.syncSessions([]);
+    assert.equal(service.info('first')?.instanceUnverified, undefined);
+    assert.equal(service.info('first')?.missing, undefined);
+    assert.equal(service.info('first')?.goalTitle, 'Original');
+    assert.equal((await service.goal('first', true)).state, null);
+    assert.doesNotMatch(await service.context('first'), /Replacement/);
+    assert.equal(readFileSync(file, 'utf8'), before);
+    show('old');
+    assert.match(await service.context('first'), /Verify the plugin/);
+  } finally { recoveryInstance = undefined; rmSync(dataDir, { recursive: true, force: true }); }
+});
+
 test('a failed or empty directory lookup withholds unverified status without deleting the binding', async () => {
   try {
     for (const unavailable of [undefined, null]) {
@@ -434,7 +466,7 @@ test('a failed or empty directory lookup withholds unverified status without del
       service.bindings.set('first', original);
       service.bindings.set('sibling', original);
       recoveryInstance = unavailable;
-      publish('Temporary');
+      publish('Temporary', 'old');
       const detail = await service.goal('first', true);
       assert.equal(detail.binding.goalTitle, 'Original');
       assert.equal(detail.state, null);
@@ -444,7 +476,7 @@ test('a failed or empty directory lookup withholds unverified status without del
       assert.equal(service.info('first')?.goalTitle, 'Original');
 
       recoveryInstance = 'old';
-      publish('Restored');
+      publish('Restored', 'old');
       assert.match(await service.context('sibling'), /Restored task/);
       assert.equal((await service.goal('sibling', false)).state?.title, 'Restored');
     }
@@ -457,7 +489,7 @@ test('a brief replacement between scans cannot lend its cached title or next act
   service.bindings.set('second', { ...original, goalInstanceId: 'new' });
   try {
     recoveryInstance = 'old';
-    publish('Original');
+    publish('Original', 'old');
     await service.goal('first', true);
     service.observeGoalTitles({ once() {} } as ServerResponse)(new Map([['g-core', { title: 'Other', instance: 'new' }]]));
     assert.equal((await service.goal('first', false)).state?.title, 'Original');
@@ -465,10 +497,10 @@ test('a brief replacement between scans cannot lend its cached title or next act
     assert.equal((await service.goal('first', false)).state?.title, 'Original');
 
     recoveryInstance = 'new';
-    publish('Other');
+    publish('Other', 'new');
     assert.equal((await service.goal('second', true)).state?.summary, 'Other task');
     recoveryInstance = 'old';
-    publish('Restored');
+    publish('Restored', 'old');
     const prompt = await service.context('first');
     assert.match(prompt, /Restored task/);
     assert.doesNotMatch(prompt, /Other task/);
@@ -479,11 +511,11 @@ test('a brief replacement between scans cannot lend its cached title or next act
     // A rejected refresh was requested under the original instance, just like its sibling.
     service.bindings.set('sibling', original);
     recoveryInstance = 'new';
-    publish('Temporary');
+    publish('Temporary', 'new');
     assert.equal((await service.goal('first', true)).state, null);
     assert.equal(service.info('first')?.missing, true);
     recoveryInstance = 'old';
-    publish('Restored');
+    publish('Restored', 'old');
     const sibling = await service.context('sibling');
     assert.doesNotMatch(sibling, /Temporary task/);
     assert.match(sibling, /Restored task/);
@@ -494,7 +526,7 @@ test('a brief replacement between scans cannot lend its cached title or next act
 });
 
 test('a direct replacement between scans cannot take over a live binding or its context', async () => {
-  const { service } = world([]);
+  const { service, show } = replacementWorld();
   const old = {
     goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
     workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Original',
@@ -503,6 +535,7 @@ test('a direct replacement between scans cannot take over a live binding or its 
     for (const first of ['scan', 'detail', 'context']) {
       service.bindings.set('direct', old);
       recoveryInstance = 'new';
+      show('new');
       if (first === 'scan') await service.syncSessions([]);
       if (first === 'detail') assert.equal((await service.goal('direct', true)).state, null);
       assert.doesNotMatch(await service.context('direct'), /Review the integration|Verify the plugin/);
@@ -511,6 +544,7 @@ test('a direct replacement between scans cannot take over a live binding or its 
       assert.equal((await service.goal('direct', false)).state, null);
     }
     recoveryInstance = 'old';
+    show('old');
     await service.syncSessions([]);
     assert.equal(service.info('direct')?.missing, undefined);
     assert.equal(service.info('direct')?.goalTitle, 'Review the integration');
@@ -552,9 +586,11 @@ test('a replacement read cannot erase a rejected sibling while isolating a pinne
   const file = join(dataDir, 'loopx-threads.json');
   const pinned = { goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
     workspace: goalRoot, permission: 'read_only', goalTitle: 'Original' };
-  const fake = fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url));
-  const open = () => new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never,
-    cli: { command: [process.execPath, fake] } });
+  const open = () => {
+    const { service, show } = replacementWorld(dataDir);
+    show('old');
+    return service;
+  };
   try {
     for (const first of ['detail', 'context', 'scan']) {
       const bytes = JSON.stringify({ pinned, other: { goalId: 'other', workspace: goalRoot } });
@@ -1278,9 +1314,8 @@ test('reopening a partial store withholds stale links until their own instance i
     workspace: goalRoot, permission: 'read_only', goalTitle: 'Review the integration' };
   const bytes = JSON.stringify({ pinned, sibling: pinned, rejected: { goalId: 'other' } });
   const open = () => {
-    const service = new LoopxService({ dataDir, core, adapters: new Map(), dirs: { all: () => [] } as never,
-      cli: { command: [process.execPath, fileURLToPath(new URL('./fixtures/fake-loopx.mjs', import.meta.url))] } });
-    service.attach({ announceLoopx() {}, observeActivity() {}, threadOfSession: () => null } as never);
+    const { service, show } = replacementWorld(dataDir);
+    show('old');
     return service;
   };
   try {

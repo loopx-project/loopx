@@ -21,6 +21,7 @@ const payload = (over: Record<string, unknown> = {}) => ({
 });
 
 test('status projection keeps what the core said and flags what it did not list', () => {
+  assert.throws(() => projectGoalState(payload(), 'g1', 'pinned'), GoalStatusUnavailable);
   const s = projectGoalState(payload(), 'g1');
   assert.equal(s.title, 'My goal');
   assert.equal(s.agentTodos.open, 2);
