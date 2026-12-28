@@ -9,6 +9,15 @@ from ..actor_identity import OwnerControllerActorKind, normalize_owner_controlle
 GOAL_ACTIVATION_SCHEMA_VERSION = "loopx_goal_activation_v1"
 
 
+def goal_lifetime(registry: Mapping[str, Any], goal_id: str) -> int:
+    """Zero is the original, untagged lifetime. Only effective deletion advances it."""
+    values = registry.get("goal_lifetimes", {})
+    value = values.get(goal_id, 0) if isinstance(values, dict) else None
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid Goal lifetime")
+    return value
+
+
 def goal_authority_generation(registry: Mapping[str, Any], goal_id: str) -> int:
     """The source registry retains a stopped ID's fence across row deletion."""
     generations = registry.get("goal_authority_generations", {})

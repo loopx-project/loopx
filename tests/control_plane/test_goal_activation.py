@@ -977,6 +977,8 @@ def test_delete_stopped_goal_recovers_interrupted_registry_commit(
     assert recovered["ok"] is True
     assert recovered["recovered"] is True
     assert recovered["readback"]["verified"] is True
+    for path in connected_registries:
+        assert load_registry(path)["goal_lifetimes"] == {"goal-one": 1}
     assert registry_goals(load_registry(source_registry)) == []
     assert registry_goals(load_registry(global_registry)) == []
     with pytest.raises(ValueError, match="goal id not found in registry"):

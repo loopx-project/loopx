@@ -34,7 +34,7 @@ from ..projects.registry_codec import (
 )
 from ..effect_program import TurnProviderStepKind
 from ..todos.contract import normalize_todo_claimed_by
-from .activation import goal_activation_state, goal_authority_generation
+from .activation import goal_activation_state, goal_authority_generation, goal_lifetime
 from .source_session_registry_state import (
     exact_goal_ref,
     guard_path,
@@ -332,7 +332,7 @@ def _legacy_goal_authority(registry: Mapping[str, Any], goal_id: str, agent_id: 
         # and the timestamp of the last registry write do not.
         running_authority = {
             "registry": {k: v for k, v in registry.items() if k not in {
-                "goals", "updated_at", "goal_authority_generations",
+                "goals", "updated_at", "goal_authority_generations", "goal_lifetimes",
             }},
             "generation": goal_authority_generation(registry, goal_id),
             "work": _legacy_running_authority(dict(goal), agent_id),
@@ -366,6 +366,24 @@ def _legacy_source_registry(
     if resolved == requested_registry:
         raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
     return resolved
+
+
+def legacy_lifetime_fields(registry_path: Path | None, goal_id: str) -> dict[str, str]:
+    """Identify a legacy projection by the durable source, never a mirror path."""
+    if registry_path is None or not registry_path.is_file():
+        return {}
+    path = registry_path.expanduser().resolve()
+    payload = load_project_registry(path)
+    source = _legacy_source_registry(payload, goal_id, path)
+    if source is not None:
+        path = source
+        payload = load_project_registry(path)
+    lifetime = goal_lifetime(payload, goal_id)
+    if not lifetime:
+        return {}
+    return {"goal_lifetime_id": configuration_payload_revision({
+        "source": str(path), "goal_id": goal_id, "lifetime": lifetime,
+    })}
 
 
 @dataclass(frozen=True, slots=True)

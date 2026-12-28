@@ -102,6 +102,7 @@ export { projectSemanticReplanGuard, SEMANTIC_REPLAN_GUARD_SCHEMA };
 import {
   parseQuotaAccountingOwner,
   quotaGoalRef,
+  quotaInferenceRuns,
   quotaOwnerOwnsProjection,
   withBorrowedQuotaAccountingOwner,
   withQuotaAccountingOwner,
@@ -129,6 +130,7 @@ const TURN_INSTANCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const AGENT_ID_PATTERN = /^[a-z][a-z0-9_.:@-]{0,79}$/;
 
 interface ReadbackRequest {
+  goal_lifetime_id?: string | null;
   runtime_root: string;
   goal_id: string;
   agent_id: string | null;
@@ -343,6 +345,7 @@ function decodeRequest(
       request.replan_obligation_id,
       "replan_obligation_id",
     ),
+    goal_lifetime_id: optionalRequestString(request.goal_lifetime_id, "goal_lifetime_id"),
     infer_turn_instance_id: request.infer_turn_instance_id,
     allow_unbound_binding: request.allow_unbound_binding,
     resolve_original_binding: request.resolve_original_binding === true,
@@ -1570,22 +1573,14 @@ function readQuotaSettlementFromRequest(
   // must use the existing Turn indexes before applying the Goal owner fence;
   // otherwise a batch over N Turns repeatedly scans all N receipts.
   const ownerRuns = request.infer_turn_instance_id
-    ? snapshot.runs.filter((run) => quotaOwnerOwnsProjection(request.owner, run.goal_ref))
-    : [];
-  const explicitEvents = !request.infer_turn_instance_id &&
+    ? quotaInferenceRuns(request.owner, snapshot.runs, request.goal_lifetime_id) : [];
+  const eventCandidates = !request.infer_turn_instance_id &&
       explicitAgentId !== null && request.turn_instance_id !== null
-    ? indexedEvents(
-      snapshot,
-      request.goal_id,
-      explicitAgentId,
-      request.turn_instance_id,
-    ).filter((event) =>
-      quotaOwnerOwnsProjection(request.owner, event.goal_ref)
-    )
-    : snapshot.events.filter((event) => quotaOwnerOwnsProjection(request.owner, event.goal_ref));
+    ? indexedEvents(snapshot, request.goal_id, explicitAgentId, request.turn_instance_id)
+    : snapshot.events;
   const identityResult = resolveIdentity(
     request,
-    explicitEvents,
+    eventCandidates.filter(event => quotaOwnerOwnsProjection(request.owner, event.goal_ref)),
     ownerRuns,
     nameOwedPriorTurn
       ? (agentId, turnInstanceId) =>
@@ -1622,6 +1617,9 @@ function readQuotaSettlementFromRequest(
   const runs = indexedRuns(snapshot, identity).filter((run) =>
     quotaOwnerOwnsProjection(request.owner, run.goal_ref)
   );
+  if (request.infer_turn_instance_id && runs.some(run => !ownerRuns.includes(run))) {
+    return failedReadback(failedIdentity("inferred Turn spans Goal lifetimes", "identity_mismatch"));
+  }
   const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
   const admissionReceipt = admissionHeartbeatReceipt(events, identity);
   if (heartbeatReceipt === null) {

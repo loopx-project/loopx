@@ -39,4 +39,15 @@ theorem lostReceipt (changed workspace : Bool) :
       changed = false ∧ workspace = false := by
   cases changed <;> cases workspace <;> decide
 
+-- Zero represents an untagged legacy history. Without a current tag,
+-- any evidence of recreation prevents fallback to the original prefix.
+def visibleRuns (current : Nat) (history : List Nat) : List Nat :=
+  if current = 0 ∧ (history.any (· != 0)) then []
+  else history.filter (· == current)
+
+theorem inferredLifetime (current row : Nat) (history : List Nat)
+    (h : row ∈ visibleRuns current history) : row = current := by
+  unfold visibleRuns at h
+  split at h <;> simp_all
+
 end RecoveryParity

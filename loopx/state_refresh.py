@@ -701,6 +701,12 @@ def refresh_state_run(
         if goal_ref is not None:
             for projection in (record, index_record, payload):
                 projection["goal_ref"] = dict(goal_ref)
+        elif not dry_run:
+            from .control_plane.goals.first_party_host_admission import legacy_lifetime_fields
+
+            lifetime = legacy_lifetime_fields(registry_path, safe_goal_id)
+            record.update(lifetime)
+            index_record.update(lifetime)
         with ExitStack() as usage_booking_guard:
             current_goal: dict[str, object] | None = None
             if normalized_next_action:

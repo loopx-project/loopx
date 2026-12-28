@@ -617,6 +617,10 @@ def _read_heartbeat_settlement_payload(
     source_admission: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any] | None:
     def read(admission: Mapping[str, Any] | None) -> Any:
+        from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+        lifetime = (legacy_lifetime_fields(registry_path, goal_id)
+                    if fields.get("infer_turn_instance_id") and goal_ref is None else {})
         try:
             return effect_runtime_result(
                 "quota.settlement.read",
@@ -625,6 +629,7 @@ def _read_heartbeat_settlement_payload(
                     "runtime_root": str(runtime_root.expanduser()),
                     "goal_id": goal_id,
                     **fields,
+                    **lifetime,
                     **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
                     **(
                         {"source_admission": dict(admission)}

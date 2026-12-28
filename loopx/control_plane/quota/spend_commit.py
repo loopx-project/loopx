@@ -93,6 +93,7 @@ def _quota_spend_commit_result(
     execute: bool,
     runtime_root: Path | None,
     expected_index_digest: str | None,
+    registry_path: Path | None = None,
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
@@ -107,6 +108,10 @@ def _quota_spend_commit_result(
         goal_ref=goal_ref,
         source_admission=source_admission,
     )
+    if goal_ref is None and execute:
+        from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+        params.update(legacy_lifetime_fields(registry_path, params["goal_id"]))
     try:
         # The complete preview participates in the durable request digest. Keep
         # it intact when wide decision context exceeds the inline wire budget.
@@ -262,6 +267,7 @@ def record_quota_slot_spend_from_preview(
                 preview,
                 source=source,
                 generated_at=None,
+                registry_path=registry_path,
                 execute=True,
                 runtime_root=runtime_root,
                 expected_index_digest=expected_index_digest,

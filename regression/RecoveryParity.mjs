@@ -1,5 +1,6 @@
 // Run from the repository root with Node 24 and Lean 4.22. The comparison
 // covers these finite input partitions, not the storage or clock decoders.
+import {quotaInferenceRuns} from "../loopx/control_plane/quota/source_admission.ts";
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {readFileSync} from "node:fs";
@@ -58,9 +59,23 @@ function check(cases) {
   assert.doesNotMatch(output, /declaration uses 'sorry'/);
 }
 assert.equal(rows.length, 592);
+// Enumerate all histories through three records over the original lifetime
+// and two recreations. An exact-source row must never enter an alias view.
+for (let current = 0; current < 3; current++) {
+  const tag = n => n ? "lifetime-" + n : undefined;
+  function observe(history) {
+    const records = history.map(n => ({goal_lifetime_id: tag(n), lifetime: n}));
+    records.push({goal_ref: {}, lifetime: 99});
+    const visible = quotaInferenceRuns({kind: "alias"}, records, tag(current));
+    rows.push(`example : visibleRuns ${current} [${history}] = [${visible.map(r => r.lifetime)}] := by decide`);
+    if (history.length < 3) for (let n = 0; n < 3; n++) observe([...history, n]);
+  }
+  observe([]);
+}
+assert.equal(rows.length, 712);
 check(rows);
-for (const fault of ["eligible 2 = true", "admits 256 = true", "recovery true false false false = .append"]) {
+for (const fault of ["visibleRuns 0 [0, 1] = [0]", "visibleRuns 2 [1, 2] = [1, 2]", "eligible 2 = true", "admits 256 = true", "recovery true false false false = .append"]) {
   assert.throws(() => check([`example : ${fault} := by decide`]),
     e => e.status === 1 && e.stdout.includes("is false"));
 }
-console.log(`Lean checked ${rows.length} observations and rejected three negative controls.`);
+console.log(`Lean checked ${rows.length} observations and rejected five negative controls.`);

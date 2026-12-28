@@ -89,6 +89,7 @@ interface CompactQuotaDecision extends JsonObject {
 }
 
 interface QuotaSpendCommitRequest {
+  goal_lifetime_id?: string | null;
   schema_version: typeof QUOTA_SPEND_COMMIT_REQUEST_SCHEMA;
   effect_id: string;
   runtime_root: string | null;
@@ -289,6 +290,7 @@ function requestObject(value: unknown): QuotaSpendCommitRequest {
   });
   return {
     schema_version: QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
+    goal_lifetime_id: optionalString(request.goal_lifetime_id, "goal_lifetime_id"),
     effect_id: requestedEffectId || derivedEffectId(
       preview,
       goalId,
@@ -362,6 +364,7 @@ function requestDigest(request: QuotaSpendCommitRequest, locale = "en-US"): stri
     before: request.before,
     after: request.after,
     resolved_agent_id: request.resolved_agent_id,
+    ...(request.goal_lifetime_id ? {goal_lifetime_id: request.goal_lifetime_id} : {}),
     ...(goalRef === null ? {} : { goal_ref: goalRef }),
   }, locale));
 }
@@ -674,6 +677,7 @@ function buildSpendRecord(
     record.goal_ref = goalRef;
     quotaEvent.goal_ref = goalRef;
   }
+  if (request.goal_lifetime_id) record.goal_lifetime_id = request.goal_lifetime_id;
   if (request.resolved_agent_id) {
     record.agent_id = request.resolved_agent_id;
     quotaEvent.agent_id = request.resolved_agent_id;
@@ -889,6 +893,7 @@ function indexRecordFor(
   };
   const goalRef = quotaGoalRef(request.owner);
   if (goalRef !== null) indexRecord.goal_ref = goalRef;
+  if (request.goal_lifetime_id) indexRecord.goal_lifetime_id = request.goal_lifetime_id;
   for (const field of [
     "agent_id",
     "effect_ref",

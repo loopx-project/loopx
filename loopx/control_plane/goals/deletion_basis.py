@@ -21,6 +21,7 @@ from ...public_safe_text import OPAQUE_ID_PATTERN
 from ...registry_writability import probe_registry_write_path
 from ..coordination.shadow_management import shadow_maintenance_lock_target
 from ..runtime.time import now_local_iso
+from .activation import goal_lifetime
 from .activation_service import (
     GoalActivationAuthorityRouteMode,
     _goal_activation_source_identity,
@@ -384,6 +385,8 @@ def _remove_goal(
     updated = dict(payload)
     updated["goals"] = retained
     if changed:
+        lifetime = goal_lifetime(payload, goal_id)
+        updated["goal_lifetimes"] = {**payload.get("goal_lifetimes", {}), goal_id: lifetime + 1}
         updated["updated_at"] = (
             now_local_iso_fn() if updated_at is None else updated_at
         )

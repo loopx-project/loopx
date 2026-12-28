@@ -85,6 +85,8 @@ ABA = {
     "revoked_recreate_retry": ("writeback_before_effect", True),
 }
 RESTORE_AT = {
+    "revoked_history": "spend_before_effect",
+    "revoked_history_again": "spend_before_effect",
     **{case: cut for case, (cut, _) in ABA.items()},
     **{case: cut for case, (cut, _, _) in LIVE_REVOKE.items()},
     "revoked_kill_publisher": "spend_before_effect",
@@ -326,6 +328,8 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
         f, runtime, workspace, registry, base = setup_export(
             tmp_path, provider, fifo
         )
+        if boundary == "revoked_history_again":
+            cycle_authority(registry, runtime, f.GOAL_ID, recreate=True)
         driver = Path(__file__).with_name("turn_interruption_driver.py")
         if boundary != "intent":
             export_host.health()
@@ -434,6 +438,10 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             return settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID)
 
         at_cut = observe()
+        if boundary in {"revoked_history", "revoked_history_again"}:
+            check_lifetime_inference(runtime, registry, at_cut, boundary)
+            assert observe() == at_cut
+            return
         step = "spend" if boundary.startswith("spend") else "writeback"
         writebacks, debits, wb_receipts, debit_receipts = CUTS[environment["FAULT_BOUNDARY"]]
         assert_turn_observations(at_cut, plan, host=int(boundary != "intent"),
@@ -686,6 +694,9 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
                                  instrumented=False)
         assert_export(workspace, downstream, 1)
         assert_host_stopped(workspace)
+        writeback, spend = final_observation["runs"]
+        assert bool(writeback.get("goal_lifetime_id")) == (cycle == "recreate")
+        assert spend.get("goal_lifetime_id") == writeback.get("goal_lifetime_id")
         with sqlite3.connect(downstream) as database:
             operations = database.execute(
                 "SELECT sequence,body FROM operations ORDER BY sequence"
@@ -712,3 +723,21 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
     finally:
         service.terminate()
         service.wait(timeout=10)
+
+
+def check_lifetime_inference(runtime, registry, observation, cycle):
+    from loopx.control_plane.quota.settlement import read_heartbeat_settlement, read_quota_spend_precheck
+
+    writeback, = observation["runs"]
+    goal = writeback["goal_id"]
+    assert bool(writeback.get("goal_lifetime_id")) == (cycle == "revoked_history_again")
+    args = dict(registry_path=registry, goal_id=goal, agent_id=writeback["agent_id"],
+                todo_id=writeback["todo_id"], turn_instance_id=None, infer_turn_instance_id=True)
+    for reader in (read_heartbeat_settlement, read_quota_spend_precheck):
+        current = reader(runtime, **args)
+        assert current and current.identity.value.turn_instance_id == writeback["turn_instance_id"], reader.__name__
+    cycle_authority(registry, runtime, goal, recreate=False)
+    assert read_heartbeat_settlement(runtime, **args).writeback_run
+    cycle_authority(registry, runtime, goal, recreate=True)
+    assert read_heartbeat_settlement(runtime, **args) is None
+    assert read_quota_spend_precheck(runtime, **args) is None

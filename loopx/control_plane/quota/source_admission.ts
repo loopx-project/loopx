@@ -120,6 +120,17 @@ export function quotaOwnerOwnsProjection(
     && sameGoalRef(projected.value, owner.goalRef);
 }
 
+/** Scope active inference without rewriting old ledger rows. An unscoped
+ * caller must not fall back to the untagged prefix of a mixed history. */
+export function quotaInferenceRuns(
+  owner: QuotaProjectionScope, runs: readonly JsonObject[], lifetime?: string | null,
+): JsonObject[] {
+  const owned = runs.filter(run => quotaOwnerOwnsProjection(owner, run.goal_ref));
+  if (owner.kind === "exact_source") return owned;
+  if (lifetime == null) return owned.some(run => run.goal_lifetime_id != null) ? [] : owned;
+  return owned.filter(run => run.goal_lifetime_id === lifetime);
+}
+
 function quotaSourceLock(
   value: unknown,
   role: LockRole,
