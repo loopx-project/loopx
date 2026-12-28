@@ -24,6 +24,25 @@ import {
 } from "./todo_agents.ts";
 import {canonicalTodoRecord, materializeTodoRecordForSchema} from "./todo_presentation.ts";
 
+/** Only explicit links in this authority snapshot can close a new cycle.
+ * A visited set also bounds traversal through unrelated historical cycles. */
+export function successorPathReturnsTo(
+  source: string, linked: readonly string[], todos: ReadonlyMap<string, JsonObject>,
+): boolean {
+  const reachable = new Set(linked);
+  for (const id of reachable) {
+    if (id === source) return true;
+    const row = todos.get(id);
+    if (Array.isArray(row?.successor_todo_ids)) {
+      for (const next of row.successor_todo_ids) {
+        if (typeof next === "string") reachable.add(next);
+      }
+    }
+    if (typeof row?.superseded_by === "string") reachable.add(row.superseded_by);
+  }
+  return false;
+}
+
 export const TODO_SUCCESSOR_DERIVATION_REQUEST_SCHEMA =
   "loopx_todo_successor_derivation_request_v0";
 export const TODO_SUCCESSOR_DERIVATION_RESULT_SCHEMA =

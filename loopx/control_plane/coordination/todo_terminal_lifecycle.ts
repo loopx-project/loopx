@@ -68,7 +68,7 @@ import {
   normalizeAgent,
   normalizeWriteScopes,
 } from "../work_items/task_lease_acquire.ts";
-import {prepareCoordinationTodoTerminalSuccessors} from "./todo_successor_derivation.ts";
+import {prepareCoordinationTodoTerminalSuccessors, successorPathReturnsTo} from "./todo_successor_derivation.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {todoExecutionDependencyRejection} from "./todo_execution_dependency.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
@@ -1227,16 +1227,21 @@ export async function executeCoordinationTodoTerminalLifecycle(
       );
     }
   }
+  if (input.command === "complete" && terminalUpgradeReceipt === null) {
+    terminalUpgradeReceipt = await readSameTurnCompletionReceipt(store, input, normalized, todo);
+    if (terminalUpgradeReceipt !== null && terminalUpgradeReceipt.status !== "replayed") {
+      return terminalUpgradeReceipt;
+    }
+  }
+  // An unchanged terminal record cannot add links. Preserve its late-intent rejection.
+  const unchangedTerminal = authority.outcome === "no_change" && (edit === null || !edit.changed) && terminalUpgradeReceipt === null;
+  if (!unchangedTerminal && successorPathReturnsTo(input.todo_id, input.linked_successor_todo_ids, projection.todos)) {
+    return terminalFailure("todo_successor_cycle", "Todo successor path returns to its source");
+  }
   let completion: ReturnType<typeof reduceTodoCompletionTransaction> | null = null;
   if (input.command === "complete") {
     const validationRequired = todo.completion_validation_required === true;
     const validationSha256 = todo.completion_validation_sha256;
-    if (terminalUpgradeReceipt === null) {
-      terminalUpgradeReceipt = await readSameTurnCompletionReceipt(store, input, normalized, todo);
-      if (terminalUpgradeReceipt !== null && terminalUpgradeReceipt.status !== "replayed") {
-        return terminalUpgradeReceipt;
-      }
-    }
     if (validationRequired && !implicitMonitorNoChange &&
         (update === undefined || authorityTodo.status !== "done")) {
       if (typeof validationSha256 !== "string" || !BARE_SHA256_PATTERN.test(validationSha256)) {
@@ -1368,7 +1373,7 @@ export async function executeCoordinationTodoTerminalLifecycle(
     authority.authority_mode === "owner_confirmed_unclaimed_override"
   ) ? {...authority, authority_reason: input.authority_reason} : authority;
 
-  if (authority.outcome === "no_change" && (edit === null || !edit.changed) && terminalUpgradeReceipt === null) {
+  if (unchangedTerminal) {
     const existingSuccessorIds = Array.isArray(todo.successor_todo_ids)
       ? todo.successor_todo_ids.map((value, index) =>
         requireAuthorityStoreId(value, `todo.successor_todo_ids[${index}]`))
