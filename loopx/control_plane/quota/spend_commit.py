@@ -36,6 +36,32 @@ def quota_spend_index_digest(index_path: Path) -> str | None:
         return None
 
 
+def spend_preview_basis(
+    status_payload: Mapping[str, object], goal_id: str, registry_path: Path | None,
+    goal_ref: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Capture the lifetime before planning. An unchanged index alone cannot rule out ABA."""
+    from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+    basis: dict[str, object] = {}
+    if goal_ref is None:
+        basis.update(legacy_lifetime_fields(registry_path, goal_id))
+    run_history = status_payload.get("run_history")
+    if not isinstance(run_history, Mapping) or not isinstance((goals := run_history.get("goals")), list):
+        return basis
+    for goal in goals:
+        if not isinstance(goal, Mapping) or str(goal.get("id") or "") != goal_id:
+            continue
+        if "index_digest" not in goal:
+            return basis
+        digest = goal.get("index_digest")
+        if digest is not None and not isinstance(digest, str):
+            raise ValueError("quota status index digest must be a string or null")
+        basis["expected_index_digest"] = digest
+        break
+    return basis
+
+
 def _quota_spend_commit_request(
     preview: Mapping[str, Any],
     *,
@@ -46,6 +72,7 @@ def _quota_spend_commit_request(
     expected_index_digest: str | None,
     goal_ref: Mapping[str, Any] | None = None,
     source_admission: Mapping[str, Any] | None = None,
+    registry_path: Path | None = None,
 ) -> dict[str, Any]:
     # Import lazily because runtime loads history, whose quota compatibility
     # surface re-exports this module during package initialization.
@@ -64,6 +91,7 @@ def _quota_spend_commit_request(
     )
     request_preview = dict(preview)
     request_preview.pop("expected_index_digest", None)
+    lifetime = request_preview.pop("goal_lifetime_id", None)
     request_preview["after_recommended_action"] = after.get("recommended_action")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
@@ -80,6 +108,13 @@ def _quota_spend_commit_request(
     }
     if goal_ref is not None:
         request["goal_ref"] = dict(goal_ref)
+    elif execute:
+        from ..goals.first_party_host_admission import legacy_lifetime_fields
+
+        current = legacy_lifetime_fields(registry_path, goal_id)
+        if lifetime != current.get("goal_lifetime_id"):
+            raise ValueError("quota spend preview belongs to a different Goal lifetime")
+        request.update(current)
     if source_admission is not None:
         request["source_admission"] = dict(source_admission)
     return request
@@ -107,11 +142,8 @@ def _quota_spend_commit_result(
         expected_index_digest=expected_index_digest,
         goal_ref=goal_ref,
         source_admission=source_admission,
+        registry_path=registry_path,
     )
-    if goal_ref is None and execute:
-        from ..goals.first_party_host_admission import legacy_lifetime_fields
-
-        params.update(legacy_lifetime_fields(registry_path, params["goal_id"]))
     try:
         # The complete preview participates in the durable request digest. Keep
         # it intact when wide decision context exceeds the inline wire budget.
@@ -364,11 +396,8 @@ def verify_committed_quota_spend_from_preview(
             expected_index_digest=None,
             goal_ref=goal_ref,
             source_admission=source_admission,
+            registry_path=registry_path,
         )
-        if goal_ref is None:
-            from ..goals.first_party_host_admission import legacy_lifetime_fields
-
-            params.update(legacy_lifetime_fields(registry_path, safe_goal_id))
         params["operation"] = "verify_committed"
         try:
             result = effect_runtime_result(

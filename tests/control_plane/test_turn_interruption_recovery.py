@@ -758,3 +758,32 @@ def check_lifetime_inference(runtime, registry, observation, cycle):
     stale = read_quota_spend_precheck(runtime, **args)
     assert stale and stale.identity.failure and stale.identity.value is None
     assert read_heartbeat_settlement(runtime, **args).writeback_run
+
+
+def test_spend_preview_rejects_recreation_even_with_unchanged_empty_index(tmp_path):
+    from loopx.control_plane.quota.spend_commit import (
+        record_quota_slot_spend_from_preview, verify_committed_quota_spend_from_preview,
+    )
+    from loopx.control_plane.testing.quota_fixtures import quota_status_payload, quota_todo_item
+    from loopx.quota import build_quota_slot_preview
+
+    f = fixture_module()
+    _, runtime, _, registry = f._write_fixture(tmp_path, turn_count=2)
+    todo = quota_todo_item(todo_id="todo_quota_basis", title="Advance the bounded quota slice.")
+    status = quota_status_payload(goal_id=f.GOAL_ID, status="active", agent_todo_items=[todo],
+                                  recommended_action=todo["text"], next_action=todo["text"])
+    status["runtime_root"] = str(runtime)
+    status["run_history"]["goals"][0]["index_digest"] = None
+    args = dict(goal_id=f.GOAL_ID, registry_path=registry, source="heartbeat")
+    preview = build_quota_slot_preview(status, **args)
+    assert preview["ok"] and preview["expected_index_digest"] is None
+    cycle_authority(registry, runtime, f.GOAL_ID, recreate=True)
+    with pytest.raises(ValueError, match="different Goal lifetime"):
+        record_quota_slot_spend_from_preview(preview, status, execute=True, **args)
+    with pytest.raises(ValueError, match="different Goal lifetime"):
+        verify_committed_quota_spend_from_preview(preview, status, **args)
+    assert not spend_records(runtime, f.GOAL_ID)
+    fresh = build_quota_slot_preview(status, **args)
+    cycle_authority(registry, runtime, f.GOAL_ID, recreate=False)
+    assert record_quota_slot_spend_from_preview(fresh, status, execute=True, **args)["appended"]
+    assert len(spend_records(runtime, f.GOAL_ID)) == 1
