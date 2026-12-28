@@ -134,42 +134,55 @@ def test_native_task_consumes_owner_goal_checks(steward, tmp_path, monkeypatch, 
     assert capture.read_bytes() == current
 
 
+def _measure_managed_attempt(monkeypatch):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    start = CodexAppServerAdapter.start_native_task_turn
+    measured = {"input_tokens": 73, "cache_tokens": 12, "output_tokens": 7, "model": "fixture"}
+
+    def fixture_usage(adapter, message, sink, policy, *, on_usage_observed=None, **options):
+        result = start(adapter, message, sink, policy, **options)
+        if on_usage_observed is not None:
+            on_usage_observed(measured)
+        return result
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", fixture_usage)
+    return measured
+
+
+def _assert_attempt_usage(runtime, actor, turn_key, measured):
+    observed = cli(runtime, "turn", "inspect-journal", "--goal-id", actor["goal_id"],
+                   "--agent-id", actor["agent_id"], "--turn-key", turn_key)["host_attempt_usage"]
+
+    if measured is None:
+        assert observed == {"recorded_attempts": 1, "unobserved_attempts": 1, "measurements": []}
+        return
+    expected = {"recorded_attempts": 1, "unobserved_attempts": 0, "measurements": [{
+        "attempt": 1, "usage": {**measured, "schema_version": "run_usage_v0", "measurement_kind": "absolute",
+            "provider": "codex", "source_snapshot_id": f"{turn_key}:host-attempt:1"},
+    }]}
+    assert observed == expected
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("approved", [True, False], ids=["accepted", "rejected"])
 def test_managed_app_attempt_usage_survives_independent_validation(steward, tmp_path, monkeypatch, provider, approved):
-    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-
     service, session, actor, todo_id, observation, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
     if not approved:
         observation.write_text("The independent readiness check must fail.")
-    start = CodexAppServerAdapter.start_native_task_turn
-    measured = {"input_tokens": 73, "cache_tokens": 12, "output_tokens": 7, "model": "fixture"}
-
-    def fixture_usage(adapter, message, sink, policy, *, on_usage_observed):
-        result = start(adapter, message, sink, policy)
-        on_usage_observed(measured)
-        return result
-
-    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", fixture_usage)
+    measured = _measure_managed_attempt(monkeypatch)
     accepted, _ = service.submit(session["session_id"], agent_id=actor["agent_id"], operation_id="usage", todo_id=todo_id)
     result = finish(runtime, accepted)["response"]["native_loopx"]
     assert result["status"] == ("committed" if approved else "failed")
     assert result["effects"]["quota_spent"] is approved
     turn_key = result["resume_turn_key"]
 
-    def inspect_usage():
-        return cli(runtime, "turn", "inspect-journal", "--goal-id", actor["goal_id"],
-                   "--agent-id", actor["agent_id"], "--turn-key", turn_key)["host_attempt_usage"]
-
-    expected = {"recorded_attempts": 1, "unobserved_attempts": 0, "measurements": [{
-        "attempt": 1, "usage": {**measured, "schema_version": "run_usage_v0", "measurement_kind": "absolute",
-            "provider": "codex", "source_snapshot_id": f"{turn_key}:host-attempt:1"},
-    }]}
-    assert inspect_usage() == expected
+    _assert_attempt_usage(runtime, actor, turn_key, measured)
     original_calls = capture.read_bytes()
     assert not service.submit(session["session_id"], agent_id=actor["agent_id"], operation_id="usage", todo_id=todo_id)[1]
-    assert inspect_usage() == expected and capture.read_bytes() == original_calls
+    assert capture.read_bytes() == original_calls
+    _assert_attempt_usage(runtime, actor, turn_key, measured)
 
 
 @pytest.mark.parametrize("observation", [True, False], ids=["observation", "refuse-completion"])
@@ -719,6 +732,7 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
 
     # The model tries to complete work while only a replan is admitted.
     # Its completion must be rejected after a read-only invocation.
+    measured = _measure_managed_attempt(monkeypatch)
     before = capture.stat().st_size
     turn, _ = service.submit(sid, agent_id=actor["agent_id"], operation_id="pending-review",
                              todo_id=next_todo if explicit else None)
@@ -734,6 +748,7 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert len(invocations) == 1
     assert invocations[0]["sandboxPolicy"]["type"] == "readOnly"
     text = invocations[0]["input"][0]["text"]
+    _assert_attempt_usage(runtime, actor, result["receipt"]["turn_key"], measured)
     assert "Steward governance replan context" in text
     assert text.count("original launch context") == 1
     assert store.load_unconsumed_initial_input(sid) is None
@@ -815,6 +830,7 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
     done = finish(runtime, pending)
     receipt = done["response"]["native_loopx"]
     assert receipt["result_kind"] == "wait" and not receipt["effects"]["quota_spent"]
+    _assert_attempt_usage(runtime, actor, receipt["receipt"]["turn_key"], None)
     count = capture.stat().st_size
     # Rechecking immediately before the deadline cannot duplicate the attempt.
     end_ms = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)

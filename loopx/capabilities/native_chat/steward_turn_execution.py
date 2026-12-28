@@ -923,7 +923,7 @@ def execute_steward_turn(
                 assert policy is not None
                 # Only an admitted native invocation may claim the launch input.
                 initial = host.store.load_unconsumed_initial_input(session_id) if managed_native else None
-                options: dict[str, Any] = {} if dispatch_governance else dict(usage_callback)
+                options: dict[str, Any] = dict(usage_callback)
                 if initial:
                     if initial.get("text"):
                         prompt += (
