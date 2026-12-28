@@ -16,6 +16,7 @@ from ...file_lock import exclusive_file_lock
 from ..effect_runtime import EffectRuntimeConflict
 from ..quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
 from ..todos.quota_selection import StaleCanonicalQuotaSourceError
+from ..runtime.startup_timing import turn_stage
 from ..effect_program import (
     SettlementStepKind,
     interpret_turn_result_packet,
@@ -673,6 +674,7 @@ def _host_failure(
     }
 
 
+@turn_stage("host")
 def _run_host_runner(
     request: Mapping[str, Any],
     *,
@@ -1095,6 +1097,7 @@ def _host_result_stage(
     return normalized, completed_phases, None
 
 
+@turn_stage("validation")
 def _task_validation_stage(
     plan: Mapping[str, Any],
     result: Mapping[str, Any],
@@ -1232,6 +1235,7 @@ def _ensure_turn_settlement_plan(
     return lineage
 
 
+@turn_stage("settlement")
 def _typed_settlement_stage(
     plan: Mapping[str, Any],
     result: dict[str, Any],
