@@ -1,3 +1,4 @@
+import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import {
   type DomainPackManifest,
   type DomainPackQualificationInput,
@@ -69,6 +70,8 @@ export interface DomainPackOperatorHost<Input, Output> {
   readonly operator: {
     readonly manifestDigest: string;
     readonly capabilityId: string;
+    /** Binds this handler to one CLI declaration in the pinned manifest. */
+    readonly cliToolId?: string;
     readonly run: (input: Input, workspace: LocalVerifyTreeWorkspace) => Promise<Output>;
   };
 }
@@ -136,13 +139,19 @@ function qualifyExternalMount(
  * qualification facts for the same execution environment. A local worktree
  * inherits that environment, including its network and privilege boundary.
  * Declaration entrypoints are descriptive here.
- * Operator and workspace errors propagate after cleanup.
+ * Projected operators return only a primitive digest or opaque reference.
+ * Their error details stay with the host. Workspace errors still propagate.
  */
 export async function runDomainPackOperator<Input, Output>(
   request: {
     readonly manifest: unknown;
     readonly tree: DomainVerifyTreePack;
     readonly capabilityId: string;
+    readonly cli?: {
+      readonly command: string;
+      readonly inputSchemaVersion: string;
+      readonly execute?: boolean;
+    };
     readonly input: Input;
   },
   host: DomainPackOperatorHost<Input, Output>,
@@ -156,29 +165,28 @@ export async function runDomainPackOperator<Input, Output>(
     return { ok: false, violations: binding.violations, findings: binding.findings };
   }
 
+  const refuse = (code: string, field: string, message: string): OperatorRefusal => ({
+    ok: false, findings: [], violations: [{ code, field, message }],
+  });
   const operator = host.operator;
   if (operator.manifestDigest !== manifest.manifest_digest || operator.capabilityId !== request.capabilityId) {
-    return {
-      ok: false,
-      findings: [],
-      violations: [{
-        code: "domain_pack_operator_not_registered",
-        field: "capability_id",
-        message: "Register the requested operator for this exact manifest before execution.",
-      }],
-    };
+    return refuse("domain_pack_operator_not_registered", "capability_id",
+      "Register the requested operator for this exact manifest before execution.");
   }
   const capability = manifest.capabilities.find((entry) => entry.capability_id === request.capabilityId);
   if (capability?.kind !== "operator" || capability.side_effect !== "read_only" || capability.requires_network) {
-    return {
-      ok: false,
-      findings: [],
-      violations: [{
-        code: "domain_pack_operator_not_local_read_only",
-        field: "capability_id",
-        message: "This workspace runner accepts read-only operators without network requirements.",
-      }],
-    };
+    return refuse("domain_pack_operator_not_local_read_only", "capability_id",
+      "This workspace runner accepts read-only operators without network requirements.");
+  }
+  const cli = request.cli;
+  if (operator.cliToolId !== undefined || cli !== undefined) {
+    const tool = manifest.cli_tools?.find((entry) => entry.tool_id === operator.cliToolId);
+    if (!tool || !cli || tool.capability_id !== capability.capability_id ||
+        tool.command !== cli.command || tool.input_schema_version !== cli.inputSchemaVersion ||
+        (tool.requires_execute_flag && cli.execute !== true)) {
+      return refuse("domain_pack_cli_binding_mismatch", "cli_tools",
+        "Match the registered tool, capability, command, input schema and required execution flag.");
+    }
   }
   const external = host.externalVerifyTree === undefined
     ? undefined
@@ -194,11 +202,34 @@ export async function runDomainPackOperator<Input, Output>(
   if (!qualification.qualified) {
     return { ok: false, findings: [], violations: qualification.violations };
   }
-  return withLocalVerifyTreeWorkspace(host.workspace, async (workspace) => ({
-    ok: true,
-    qualification,
-    ...(external === undefined ? {} : { observedExternalVerifyTree: external.observation }),
-    commit: workspace.commit,
-    output: await operator.run(request.input, workspace),
-  }));
+  const projection = manifest.domain_state_projection;
+  return withLocalVerifyTreeWorkspace(host.workspace, async (workspace) => {
+    let output: Output;
+    try {
+      output = await operator.run(request.input, workspace);
+    } catch (error) {
+      if (!projection) throw error;
+      return refuse("domain_pack_projected_operator_failed", "output",
+        "The projected operator failed. Inspect the private host diagnostics.");
+    }
+    if (projection) {
+      // Never stringify provider objects or echo their contents on failure.
+      const valid = typeof output === "string" && (
+        projection.projection_mode === "digest_only"
+          ? BARE_SHA256_PATTERN.test(output)
+          : projection.projection_mode === "opaque_summary_ref" && /^ref:[0-9a-f]{32}$/.test(output)
+      );
+      if (!valid) {
+        return refuse("domain_pack_invalid_state_projection", "output",
+          "Return only the digest or opaque reference declared by the pack.");
+      }
+    }
+    return {
+      ok: true,
+      qualification,
+      ...(external === undefined ? {} : { observedExternalVerifyTree: external.observation }),
+      commit: workspace.commit,
+      output,
+    };
+  });
 }

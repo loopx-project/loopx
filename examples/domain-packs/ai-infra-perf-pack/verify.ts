@@ -193,17 +193,35 @@ function verify(cwd: string, entry: string) {
   };
 }
 
-const [commit, ...extra] = process.argv.slice(2);
+const [commit, command, ...extra] = process.argv.slice(2);
 assert(commit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) && extra.length === 0,
-  "Pass one full Git commit ID.");
+  "Pass a full Git commit ID and optionally trace-digest.");
 const verifier = readFileSync(fileURLToPath(import.meta.url));
 const pinned = execFileSync("git", [
   "-C", repository, "show", commit + ":" + folder + "/verify.ts",
 ]);
 assert(verifier.equals(pinned), "The verifier source must match the pinned revision.");
-const binding = validateDomainPackManifest(manifest);
+// The host owns the handler. Never evaluate a command or path from CLI input.
+const toolId = "ai-infra-perf.trace";
+const inputSchemaVersion = "prefix_replay_v0";
+const projected = command !== undefined;
+const declaration = projected ? {
+  ...manifest,
+  cli_tools: [{
+    tool_id: toolId, command: "trace-digest", capability_id: capabilityId,
+    input_schema_version: inputSchemaVersion, side_effect: "read_only", requires_execute_flag: false,
+  }],
+  domain_state_projection: {
+    storage_backend: "external_out_of_tree", namespace: "sample.prefix",
+    projection_mode: "digest_only", core_schema_coupling: false, zero_egress_required: false,
+  },
+} : manifest;
+const binding = validateDomainPackManifest(declaration);
 assert(binding.ok && binding.manifest_digest, JSON.stringify(binding.violations));
-const result = await runDomainPackOperator({ manifest, tree, capabilityId, input: null }, {
+const result = await runDomainPackOperator({
+  manifest: declaration, tree, capabilityId, input: null,
+  cli: projected ? { command, inputSchemaVersion } : undefined,
+}, {
   workspace: { repository, commit },
   qualification: {
     env: { LOOPX_BYOC_ZERO_EGRESS: process.env.LOOPX_BYOC_ZERO_EGRESS },
@@ -211,16 +229,19 @@ const result = await runDomainPackOperator({ manifest, tree, capabilityId, input
   },
   operator: {
     capabilityId, manifestDigest: binding.manifest_digest,
+    cliToolId: projected ? toolId : undefined,
     run: async (_input, { cwd }) => {
       const entry = resolve(cwd, manifest.capabilities[0]!.entrypoint);
-      return verify(cwd, entry);
+      const report = verify(cwd, entry);
+      return projected ? report.tier0.traceSha256 : report;
     },
   },
 });
 if (result.ok) {
   console.log(JSON.stringify({
     ok: true, commit: result.commit, manifestSha256: result.qualification.manifest_digest,
-    zeroEgressEnforced: result.qualification.zero_egress_enforced, ...result.output,
+    zeroEgressEnforced: result.qualification.zero_egress_enforced,
+    ...(typeof result.output === "string" ? { traceSha256: result.output } : result.output),
   }));
 } else {
   console.log(JSON.stringify(result));
