@@ -123,7 +123,8 @@ def _assert_original_writeback_due(service, req, facts):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("legacy_acquire", [False, True])
+def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_path, monkeypatch, provider, legacy_acquire):
     service, turn, failure, capture = _expired_turn(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     saved = capture.read_bytes()
@@ -168,6 +169,15 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     with monkeypatch.context() as patch:
         def interrupted(*args, **kwargs):
             raise OSError("settlement interrupted")
+        if legacy_acquire:
+            # Run the real acquisition using the pre-upgrade key derivation.
+            original = progress._settlement_facts
+
+            def prior_generation(*args, **kwargs):
+                current = original(*args, **kwargs)
+                return {**current, "progress_source": current["writeback_source"]}
+
+            patch.setattr(progress, "_settlement_facts", prior_generation)
         patch.setattr(native_turn, "handle_turn_command", interrupted)
         with pytest.raises(OSError, match="settlement interrupted"):
             progress.settle_idle_progress(service, actor)
@@ -188,7 +198,14 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     retry = progress._settlement_facts(service, turn, failure, root)
     assert retry["lease"]["version"] > facts["lease"]["version"]
     assert retry["writeback_source"] != facts["writeback_source"]
+    assert (retry["lease"]["idempotency_key"] == legacy) is legacy_acquire
+    if legacy_acquire:
+        assert retry["acquisition_source"]["writeback_source"] == facts["writeback_source"]
+        wrong = deepcopy(retry)
+        wrong["acquisition_source"]["writeback_source"] = retry["writeback_source"]
+        assert not service.admit(req, progress_settlement=wrong)["resume_progress"]
     previous = deepcopy(retry)
+    previous.pop("acquisition_source", None)
     previous["lease"]["idempotency_key"] = legacy
     assert not service.admit(req, progress_settlement=previous)["resume_progress"]
     previous["writeback_source"] = facts["writeback_source"]
@@ -994,9 +1011,9 @@ def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatc
     assert original["error_code"] == StaleCanonicalQuotaSourceError.code
     assert not progress.recovered_progress(store, turn, controller=runtime)
     saved = capture.read_bytes()
+    facts = progress._settlement_facts(service, turn, original, root)
+    assert service.admit(req, progress_settlement=facts)["resume_progress"]
     if monitor:
-        facts = progress._settlement_facts(service, turn, original, root)
-        assert service.admit(req, progress_settlement=facts)["resume_progress"]
         for field, key, value in (
             ("prior", "_automatic_continuation", False), ("inspection", "journal_consistent", False),
             ("failure", "error_code", None), ("journal", "host_result_kind", "validated_completion"),
@@ -1016,7 +1033,7 @@ def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatc
     else:
         # Another receiver can finish the same journal before the monitor sees it.
         host = StewardTurnHost(service.controller)
-        _, _, source = execution_preparation.progress_writeback_source(root, actor["goal_id"], tid)
+        source = facts["writeback_source"]
         with host._task_execution_lease(req, turn["turn_id"], recovery=True) as lease:
             _repair_failed_turn(registry, root, req, original, resolver=lambda: {
                 **host._task_lease_proof(req, lease), "expected_writeback_source": source,
