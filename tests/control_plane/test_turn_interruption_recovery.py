@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import platform
@@ -58,9 +59,14 @@ CUTS = {
     "spend": (1, 1, 1, 1),
     "receipt": (1, 1, 1, 1),
 }
-RESTORE_AT = {
+RETIRED = {
     "revoked": "result",
+    "retired_writeback": "writeback",
+    "retired_spend": "spend_run_only",
     "retired_receipt": "receipt",
+}
+RESTORE_AT = {
+    **RETIRED,
     "writeback_receipt_only": "writeback",
     "spend_receipt_only": "spend",
     "writeback_wrong_turn": "writeback",
@@ -325,7 +331,7 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
         writebacks, debits, wb_receipts, debit_receipts = CUTS[environment["FAULT_BOUNDARY"]]
         assert_turn_observations(at_cut, plan, host=int(boundary != "intent"),
             writebacks=writebacks, debits=debits, writeback_receipts=wb_receipts, debit_receipts=debit_receipts)
-        if boundary in {"revoked", "retired_receipt"}:
+        if boundary in RETIRED:
             current = json.loads(registry.read_text())
             current["goals"][0]["status"] = "retired"
             registry.write_text(json.dumps(current))
@@ -374,14 +380,35 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 assert refusal.returncode != 0, held
                 assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown", held
                 assert observe() == partial
-        restarted = subprocess.run(
-            [sys.executable, str(driver), *resume],
-            cwd=ROOT,
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+
+        def recover() -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(driver), *resume], cwd=ROOT,
+                env=clean_env, capture_output=True, text=True, timeout=60)
+
+        if boundary in {"writeback_before_effect", "spend_before_effect", "spend_run_only"}:
+            # Two fresh CLI processes race to recover the same journal. The
+            # downstream service records every call, including duplicates.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                left, right = pool.submit(recover), pool.submit(recover)
+                results = [left.result(), right.result()]
+            winners = []
+            for result in results:
+                reply = json.loads(result.stdout)
+                if result.returncode == 1:
+                    assert reply["reason"] == "turn_lane_in_flight", reply
+                    assert reply["resume_turn_key"] == before["turn_key"]
+                    assert not any(reply["effects"].values())
+                    continue
+                assert result.returncode == 0 and reply["status"] == "committed", reply
+                if reply["replayed"]:
+                    assert not any(reply["effects"].values())
+                else:
+                    winners.append(result)
+                assert reply["receipt"]["turn_key"] == before["turn_key"]
+                assert not reply["effects"]["host_invoked"]
+            restarted, = winners
+        else:
+            restarted = recover()
         payload = json.loads(restarted.stdout)
         if boundary in {"intent", "tool"}:
             assert restarted.returncode == 1, payload
@@ -392,15 +419,13 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             assert payload["recovery_decision"]["reinvoke_host"] is False
             assert len(spend_records(runtime, f.GOAL_ID)) == 0
             assert json.loads(journals[0].read_text()) == before
-        elif boundary in {"revoked", "retired_receipt"}:
+        elif boundary in RETIRED:
             assert restarted.returncode == 1, payload
             assert payload.get("ok") is False, payload
             assert "goal_not_registered" in json.dumps(payload), payload
             # Retirement has no terminal replay exception. Preserve the original
             # receipt/debit while refusing every new recovery invocation.
-            assert len(spend_records(runtime, f.GOAL_ID)) == (
-                1 if boundary == "retired_receipt" else 0
-            )
+            assert observe() == at_cut
             assert json.loads(journals[0].read_text()) == before
         else:
             assert restarted.returncode == 0 and payload["status"] == "committed", (
@@ -413,21 +438,15 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 assert payload["receipt"]["turn_key"] == before["turn_key"]
                 effect_id = plan["transaction"]["settlement_plan"]["identity"]["effect_id"]
                 assert rows[0]["effect_ref"] == f"{effect_id}#quota_spend"
-            repeated = subprocess.run(
-                [sys.executable, str(driver), *resume],
-                cwd=ROOT,
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
+            repeated = recover()
             assert repeated.returncode == 0, repeated.stdout + repeated.stderr
             assert not any(json.loads(repeated.stdout)["effects"].values())
             assert len(spend_records(runtime, f.GOAL_ID)) == 1
         final_observation = observe()
-        settled = int(boundary not in {"intent", "tool", "revoked"})
-        assert_turn_observations(final_observation, plan, host=int(boundary != "intent"),
-            writebacks=settled, debits=settled, writeback_receipts=settled, debit_receipts=settled)
+        if boundary not in RETIRED:
+            settled = int(boundary not in {"intent", "tool"})
+            assert_turn_observations(final_observation, plan, host=int(boundary != "intent"),
+                writebacks=settled, debits=settled, writeback_receipts=settled, debit_receipts=settled)
         if boundary.endswith("_run_only"):
             event_kind = "refresh_state" if step == "writeback" else "quota_spend"
             repaired, = [r for r in final_observation["receipts"] if r["event_kind"] == event_kind]

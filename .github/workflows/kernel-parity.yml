@@ -10,6 +10,7 @@ on:
       - "loopx/control_plane/work_items/**"
       - "loopx/control_plane/turn_driver/**"
       - "tests/control_plane/test_verify_tree_release_invariants.py"
+      - "tests/control_plane/test_turn_interruption_recovery.py"
       - "package-lock.json"
   workflow_dispatch:
 permissions:
@@ -22,7 +23,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 2
       - uses: actions/setup-node@v6
         with:
           node-version: "24"
@@ -37,17 +37,14 @@ jobs:
       - name: Check extracted guards and executable observations
         run: |
           node regression/RecoveryParity.mjs
-          # Activate the debit proof with its owner (#12737). A partial
-          # introduction or removal must fail, including deletion of both.
-          if test -e regression/SettlementReplay.lean ||
-             grep -q 'spend_request' loopx/control_plane/quota/spend_commit.ts ||
-             git cat-file -e HEAD^:regression/SettlementReplay.lean 2>/dev/null; then
-            node regression/SettlementParity.mjs
-          else
-            echo "Verified-debit replay is absent. Only the recovery model applies."
-          fi
+          node regression/SettlementParity.mjs
+          lean -DwarningAsError=true regression/CrashRecovery.lean
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install -e '.[test]'
       - run: python -m pytest -q tests/control_plane/test_verify_tree_release_invariants.py -k turn_settlement_and_quota_spend_idempotent_replay
+      - name: Race CLI recovery and refuse retired Goals on File and SQLite
+        run: >-
+          python -m pytest -q tests/control_plane/test_turn_interruption_recovery.py
+          -k 'before_effect or spend_run_only or retired or revoked'
