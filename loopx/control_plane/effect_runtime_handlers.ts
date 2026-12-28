@@ -540,6 +540,7 @@ export function createEffectRuntimeHandlers(
     ["quota.monitor_poll.commit", lazyHandler(() => import("./quota/monitor_poll_commit.ts"), ({evaluateQuotaMonitorPollCommit}) => evaluateQuotaMonitorPollCommit)],
     ["quota.selected_todo.project", lazyHandler(() => import("./quota/selected_todo_projection_policy.ts"), ({evaluateSelectedTodoProjectionPolicy}) => evaluateSelectedTodoProjectionPolicy)],
     ["quota.stall_repair.evaluate", lazyHandler(() => import("./quota/stall_repair_policy.ts"), ({evaluateQuotaStallRepairPolicy}) => evaluateQuotaStallRepairPolicy)],
+    ["quota.recent_runs.project", lazyHandler(() => import("./quota/recent_runs_policy.ts"), ({evaluateQuotaRecentRunsPolicy}) => evaluateQuotaRecentRunsPolicy)],
     ["presentation.global_risks.project", lazyHandler(() => import("./presentation/global_risk_read.ts"), ({projectGlobalRisks}) => projectGlobalRisks)],
     ["presentation.decision_notice.project", lazyHandler(() => import("./presentation/decision_notice.ts"), ({projectDecisionNotice}) => projectDecisionNotice)],
     ["presentation.decision_notice.validate_references", lazyHandler(() => import("./presentation/decision_notice.ts"), ({validateDecisionNoticeReferences}) => validateDecisionNoticeReferences)],

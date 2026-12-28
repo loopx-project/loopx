@@ -36,6 +36,7 @@
   "quota.turn_envelope.evaluate",
   "quota.selected_todo.project",
   "quota.stall_repair.evaluate",
+  "quota.recent_runs.project",
   "turn.controller",
   "goal.checkpoint_read_context.resolve",
   "goal.checkpoint_read_context.commit",
