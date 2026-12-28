@@ -22,6 +22,10 @@ def _new_file_diff(path: str, body: str) -> str:
     )
 
 
+def _modified_file_diff(path: str, header: str, lines: list[str]) -> str:
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{header}\n" + "\n".join(lines) + "\n"
+
+
 _REPARSE_HELPER = """\
 def _is_reparse_point(path: Path) -> bool:
     info = path.lstat()
@@ -169,3 +173,27 @@ def test_paths_cannot_escape_repository_or_leak_absolute_paths() -> None:
     found = detect_duplicate_kernels(_new_file_diff("loopx/b.py", _REPARSE_HELPER_RENAMED), peer_fingerprints=(leaked,))
     payload = json.dumps([f.to_dict() for f in found])
     assert "/Users/" not in payload and "private/leak" not in payload
+
+
+_REPARSE_ADDED = [f"+{line}" for line in _REPARSE_HELPER.splitlines()]
+
+
+def test_mixed_indentation_block_keeps_added_helper() -> None:
+    diff = _modified_file_diff("loopx/control_plane/turn_driver/mixed.py", "@@ -10,2 +10,11 @@", [
+        "     existing = 1", "-    old_value = 2", "+    new_value = 3", *_REPARSE_ADDED,
+    ])
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 12)]
+
+
+def test_blank_context_line_preserves_new_line_numbers() -> None:
+    diff = _modified_file_diff("loopx/control_plane/turn_driver/spaced.py", "@@ -6,2 +6,11 @@", [
+        "     first = 1", " ", *_REPARSE_ADDED,
+    ])
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 8)]
+
+
+def test_deleted_line_starting_with_dashes_does_not_split_file() -> None:
+    diff = _modified_file_diff("loopx/control_plane/turn_driver/note.py", "@@ -3,1 +3,9 @@", [
+        "--- old note", *_REPARSE_ADDED,
+    ])
+    assert [(fp.symbol, fp.line) for fp in extract_added_helper_fingerprints(diff)] == [("_is_reparse_point", 3)]

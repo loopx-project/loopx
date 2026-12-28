@@ -28,9 +28,8 @@ _SHINGLE_SIZE = 5
 DEFAULT_SIMILARITY_THRESHOLD = 0.35
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_FILE_DIFF_SPLIT_RE = re.compile(r"(?=^diff --git |^--- )", re.MULTILINE)
-_HUNK_SPLIT_RE = re.compile(r"(?=^@@ -\d+)", re.MULTILINE)
-_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DEF_LINE_RE = re.compile(r"^\s*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
 
 KernelSpec = tuple[str, str, tuple[tuple[str, ...], ...]]  # id, canonical owner, signatures
 CANONICAL_KERNELS: tuple[KernelSpec, ...] = (
@@ -90,43 +89,70 @@ def _sanitize_repo_path(raw: str) -> str:
     return "" if not parts or ".." in parts else "/".join(parts)
 
 
-def _diff_file_path(section: str) -> str:
-    first_line = section.splitlines()[0] if section.startswith("diff --git ") else ""
-    header_paths = parse_diff_git_header(first_line) if first_line else None
-    if header_paths:
-        raw = decode_git_diff_path(header_paths[1], is_source=False)
-    else:
-        match = re.search(r"^\+\+\+\s+(.+?)(?:\n|$)", section, re.MULTILINE)
-        raw = decode_git_diff_path(match.group(1).strip(), is_source=False) if match else ""
-    return _sanitize_repo_path(raw)
-
-
-def _iter_added_python_blocks(diff_text: str) -> Iterator[tuple[str, int, str]]:
-    """Yield (relative_path, first_new_line, added_block_text) for Python blocks."""
-    for section in _FILE_DIFF_SPLIT_RE.split(textwrap.dedent(diff_text)):
-        file_path = _diff_file_path(section)
-        if not file_path or _is_doc_file(file_path) or not file_path.lower().endswith(_PYTHON_EXTENSIONS):
+def _helper_sources_from_hunk(
+    file_path: str, reconstructed: list[tuple[int, str, bool]]
+) -> Iterator[tuple[str, int, str]]:
+    for position, (lineno, text, is_added) in enumerate(reconstructed):
+        if not is_added or not _DEF_LINE_RE.match(text):
             continue
-        for hunk in _HUNK_SPLIT_RE.split(section):
-            header = _HUNK_HEADER_RE.match(hunk.splitlines()[0]) if hunk.startswith("@@ -") else None
-            if not header:
+        indent = len(text) - len(text.lstrip())
+        end = position + 1
+        while end < len(reconstructed):
+            next_text = reconstructed[end][1]
+            if next_text.strip() and len(next_text) - len(next_text.lstrip()) <= indent:
+                break
+            end += 1
+        source = textwrap.dedent("\n".join(item[1] for item in reconstructed[position:end]))
+        yield file_path, lineno, source
+
+
+def _iter_added_helper_sources(diff_text: str) -> Iterator[tuple[str, int, str]]:
+    """Yield (relative_path, def_line, source) for added Python helper definitions."""
+    lines = diff_text.splitlines()
+    file_path = ""
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("diff --git "):
+            paths = parse_diff_git_header(line)
+            file_path = _sanitize_repo_path(decode_git_diff_path(paths[1], is_source=False)) if paths else ""
+            index += 1
+            continue
+        if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+            file_path = _sanitize_repo_path(decode_git_diff_path(lines[index + 1][4:].strip(), is_source=False))
+            index += 2
+            continue
+        header = _HUNK_HEADER_RE.match(line)
+        if not header or not file_path:
+            index += 1
+            continue
+        old_rem = int(header.group(2)) if header.group(2) is not None else 1
+        new_rem = int(header.group(4)) if header.group(4) is not None else 1
+        new_lineno = int(header.group(3))
+        reconstructed: list[tuple[int, str, bool]] = []
+        index += 1
+        while index < len(lines) and (old_rem > 0 or new_rem > 0):
+            hline = lines[index]
+            if hline.startswith("\\"):
+                index += 1
                 continue
-            new_lineno, block_start = int(header.group(1)), 0
-            block_lines: list[str] = []
-            for line in hunk.splitlines()[1:]:
-                if line.startswith("+") and not line.startswith("+++"):
-                    if not block_lines:
-                        block_start = new_lineno
-                    block_lines.append(line[1:])
-                    new_lineno += 1
-                else:
-                    if block_lines:
-                        yield file_path, block_start, "\n".join(block_lines)
-                        block_lines = []
-                    if line.startswith(" "):
-                        new_lineno += 1
-            if block_lines:
-                yield file_path, block_start, "\n".join(block_lines)
+            tag = hline[:1]
+            if tag == "+":
+                reconstructed.append((new_lineno, hline[1:], True))
+                new_lineno += 1
+                new_rem -= 1
+            elif tag == "-":
+                old_rem -= 1
+            elif tag == " " or hline == "":
+                reconstructed.append((new_lineno, hline[1:] if tag == " " else "", False))
+                new_lineno += 1
+                old_rem -= 1
+                new_rem -= 1
+            else:
+                break
+            index += 1
+        if not _is_doc_file(file_path) and file_path.lower().endswith(_PYTHON_EXTENSIONS):
+            yield from _helper_sources_from_hunk(file_path, reconstructed)
 
 
 def _bound_local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
@@ -179,24 +205,22 @@ def _shingles(tokens: tuple[str, ...]) -> frozenset[str]:
 def extract_added_helper_fingerprints(diff_text: str) -> tuple[HelperFingerprint, ...]:
     """Extract fingerprints of added Python helpers; short functions and docs are exempt."""
     fingerprints: list[HelperFingerprint] = []
-    for file_path, block_start, block_text in _iter_added_python_blocks(diff_text):
-        dedented = textwrap.dedent(block_text)
+    for file_path, line, source in _iter_added_helper_sources(diff_text):
         try:
-            tree = ast.parse(dedented)
+            tree = ast.parse(source)
         except SyntaxError:
             continue
-        lines = dedented.splitlines()
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.end_lineno is None:
-                continue
-            line_count = node.end_lineno - node.lineno + 1
-            if line_count < _MIN_FUNCTION_LINES:
-                continue
-            tokens = _normalize_tokens("\n".join(lines[node.lineno - 1 : node.end_lineno]), node)
-            if tokens:
-                fingerprints.append(HelperFingerprint(
-                    file_path, node.name, block_start + node.lineno - 1, _shingles(tokens), frozenset(tokens)
-                ))
+        node = next((child for child in tree.body if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+        if node is None or node.end_lineno is None:
+            continue
+        line_count = node.end_lineno - node.lineno + 1
+        if line_count < _MIN_FUNCTION_LINES:
+            continue
+        tokens = _normalize_tokens(source, node)
+        if tokens:
+            fingerprints.append(HelperFingerprint(
+                file_path, node.name, line + node.lineno - 1, _shingles(tokens), frozenset(tokens)
+            ))
     return tuple(fingerprints)
 
 
