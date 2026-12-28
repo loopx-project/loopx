@@ -765,10 +765,29 @@ def test_ckpt_ablation_lossless_resume_min_active_hours_and_plan_guard(tmp_path:
     saved.write_bytes(original)
     binding = slot2 / "clone-binding.json"
     payload = binding.read_bytes()
-    binding.write_text(json.dumps({**json.loads(payload), "clone_id": "other"}))
+    for change in (
+        {"clone_id": "other"}, {"clone_session_id": "other"}, {"visible_history_sha256": "0" * 64},
+        {"source_seq": float(json.loads(payload)["source_seq"])}, {"isolated_runtime_dir": "workspace"},
+    ):
+        binding.write_text(json.dumps({**json.loads(payload), **change}))
+        with pytest.raises(ValueError, match="different restored clone"):
+            run_ckpt_ablation(**args)
+        assert not invoked
+    binding.write_bytes(payload)
+    barrier = slot2 / "historical-effect-barrier.json"
+    original_barrier = barrier.read_bytes()
+    barrier.write_text(json.dumps({**json.loads(original_barrier), "settled_effect_ids": []}))
     with pytest.raises(ValueError, match="different restored clone"):
         run_ckpt_ablation(**args)
-    binding.write_bytes(payload)
+    barrier.write_bytes(original_barrier)
+    workspace = slot2 / "workspace"
+    parked = workspace.rename(tmp_path / "parked")
+    workspace.symlink_to(parked, target_is_directory=True)
+    with pytest.raises(ValueError, match="isolated workspace"):
+        run_ckpt_ablation(**args)
+    workspace.unlink()
+    parked.rename(workspace)
+    assert not invoked
     with clone_exclusive_lock(slot2), pytest.raises(RuntimeError, match="contention"):
         run_ckpt_ablation(**args)
     with clone_exclusive_lock(out_dir), pytest.raises(RuntimeError, match="contention"):
@@ -832,3 +851,55 @@ def test_quarantine_shared_tmp_paths_fail_closed_and_concurrent_quarantine(tmp_p
     # Subsequent check is clean no-op.
     clean = quarantine_shared_tmp_paths([watched_dir, watched_file], quarantine_dir=qdir, audit_log_path=audit)
     assert clean == {"clean": True, "quarantined_count": 0, "quarantined_entries": []}
+
+
+@pytest.mark.parametrize("other_arm", ["arm1_auto_fold", "arm3a_stride_only"])
+def test_resume_binds_baseline_to_its_own_run(tmp_path: Path, other_arm: str) -> None:
+    checkpoint = (tmp_path / "bundle").resolve()
+    packed = _pack_fixture(checkpoint, _build_fixture_run(tmp_path / "src"))
+    args = dict(checkpoint_root=checkpoint, expected_sha256=packed["checkpoint_sha256"], env={})
+    stride = dict(args, arm_ids=["arm3a_stride_only"], output_dir=tmp_path / "stride")
+    other = dict(args, arm_ids=[other_arm], output_dir=tmp_path / "other")
+    original_plan = run_ckpt_ablation(**stride)["plan_sha256"]
+    other_plan = run_ckpt_ablation(**other)["plan_sha256"]
+    assert (original_plan == other_plan) is (other_arm == "arm3a_stride_only")
+    name = "slot-01-arm0_baseline-A1"
+    first = tmp_path / "stride" / name
+    second = tmp_path / "other" / name
+    binding = first / "clone-binding.json"
+    assert json.loads(binding.read_bytes())["clone_session_id"] != json.loads(
+        (second / binding.name).read_bytes()
+    )["clone_session_id"]
+    alias = tmp_path / "alias"
+    alias.symlink_to(first.parent, target_is_directory=True)
+    with pytest.raises(ValueError, match="output directory symlink"):
+        run_ckpt_ablation(**{**stride, "output_dir": alias}, resume=True)
+    for receipt in (binding, first / "historical-effect-barrier.json"):
+        original = receipt.read_bytes()
+        swapped = (second / receipt.name).read_bytes()
+        receipt.write_bytes(swapped)
+        with pytest.raises(ValueError, match="different restored clone"):
+            run_ckpt_ablation(**stride, resume=True)
+        assert receipt.read_bytes() == swapped
+        receipt.write_bytes(original)
+    assert run_ckpt_ablation(**stride, resume=True)["resumed_slot_count"] == 4
+
+
+def test_driver_cannot_settle_after_losing_replay_barrier(tmp_path: Path) -> None:
+    checkpoint = (tmp_path / "bundle").resolve()
+    packed = _pack_fixture(checkpoint, _build_fixture_run(tmp_path / "src"))
+    out = tmp_path / "schedule"
+
+    def lose_barrier(slot, clone, verified):
+        result = deterministic_smoke_arm_driver(slot, clone, verified)
+        (Path(clone["destination"]) / "historical-effect-barrier.json").unlink()
+        return result
+
+    with pytest.raises(ValueError, match="historical-effect-barrier"):
+        run_ckpt_ablation(
+            checkpoint_root=checkpoint, expected_sha256=packed["checkpoint_sha256"],
+            output_dir=out, arm_ids=["arm3a_stride_only"], arm_driver=lose_barrier, env={},
+        )
+    assert len(list(out.glob("slot-*"))) == 1
+    assert not list(out.glob("slot-*/slot-summary.json"))
+    assert not (out / "ablation-summary.json").exists()

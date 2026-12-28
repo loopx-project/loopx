@@ -744,6 +744,58 @@ def assert_not_historical_effect_replay(clone_root: Path, effect_id: str) -> Non
         )
 
 
+def _clone_receipts(
+    verified: dict[str, Any], clone_id: str, mode: str,
+) -> dict[str, dict[str, Any]]:
+    barrier_payload = {
+        "schema_version": "bench_ckpt_effect_barrier_v0",
+        "clone_id": clone_id,
+        "mode": mode,
+        "source_checkpoint_sha256": verified["checkpoint_sha256"],
+        "visible_history_sha256": verified["visible_history_sha256"],
+        "settled_effect_ids": verified["settled_effect_ids"],
+    }
+    binding_payload = {
+        "schema_version": "bench_ckpt_clone_binding_v0",
+        "clone_id": clone_id,
+        "mode": mode,
+        "clone_session_id": f"sess-{clone_id}",
+        "source_checkpoint_sha256": verified["checkpoint_sha256"],
+        "source_turn_id": verified["turn_id"],
+        "source_seq": verified["seq"],
+        "visible_history_sha256": verified["visible_history_sha256"],
+        "isolated_lock_file": "clone.lock",
+        "isolated_runtime_dir": "loopx_state",
+        "isolated_workspace_dir": "workspace",
+        "dead_end_fingerprints": verified["dead_end_fingerprints"],
+    }
+    return {
+        "historical-effect-barrier.json": barrier_payload,
+        "clone-binding.json": binding_payload,
+    }
+
+
+def verify_clone_receipts(
+    directory: Path, verified: dict[str, Any], clone_id: str, mode: str,
+) -> None:
+    """Under the clone lock, compare immutable restoration evidence before reuse."""
+    for component in ("workspace", "external_state", "native_session", "loopx_state"):
+        path = directory / component
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(f"Cannot resume without an isolated {component} directory")
+    for name, expected in _clone_receipts(verified, clone_id, mode).items():
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Cannot resume without the original {name}")
+        try:
+            observed = json.loads(path.read_bytes())
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Cannot resume with malformed {name}") from exc
+        # JSON distinguishes true from 1 and integer sequence numbers from floats.
+        if json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise ValueError(f"Cannot resume a different restored clone: {name}")
+
+
 def restore_bench_ckpt(
     *,
     checkpoint_root: Path,
@@ -800,35 +852,10 @@ def restore_bench_ckpt(
         for name in ("workspace", "external_state", "native_session", "loopx_state"):
             (components / name).rename(destination / name)
 
-    barrier_payload = {
-        "schema_version": "bench_ckpt_effect_barrier_v0",
-        "clone_id": effective_clone_id,
-        "mode": mode,
-        "source_checkpoint_sha256": expected_sha256,
-        "visible_history_sha256": verified["visible_history_sha256"],
-        "settled_effect_ids": verified["settled_effect_ids"],
-    }
-    barrier_path = destination / "historical-effect-barrier.json"
-    barrier_path.write_text(json.dumps(barrier_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    barrier_path.chmod(0o600)
-
-    binding_payload = {
-        "schema_version": "bench_ckpt_clone_binding_v0",
-        "clone_id": effective_clone_id,
-        "mode": mode,
-        "clone_session_id": f"sess-{effective_clone_id}",
-        "source_checkpoint_sha256": expected_sha256,
-        "source_turn_id": verified["turn_id"],
-        "source_seq": verified["seq"],
-        "visible_history_sha256": verified["visible_history_sha256"],
-        "isolated_lock_file": "clone.lock",
-        "isolated_runtime_dir": "loopx_state",
-        "isolated_workspace_dir": "workspace",
-        "dead_end_fingerprints": verified["dead_end_fingerprints"],
-    }
-    binding_path = destination / "clone-binding.json"
-    binding_path.write_text(json.dumps(binding_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    binding_path.chmod(0o600)
+        for name, payload in _clone_receipts(verified, effective_clone_id, mode).items():
+            path = destination / name
+            path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            path.chmod(0o600)
 
     return {
         "ok": True,

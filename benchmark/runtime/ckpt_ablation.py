@@ -25,6 +25,7 @@ from benchmark.runtime.bench_ckpt import (
     clone_exclusive_lock,
     restore_bench_ckpt,
     verify_bench_ckpt,
+    verify_clone_receipts,
 )
 from benchmark.runtime.bench_ckpt_configs import DEFAULT_FAULT_ONLY_STOP_POLICY
 from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES
@@ -1083,21 +1084,14 @@ def _slot_meets_active_target(row: dict[str, Any], target: int | None) -> bool:
 
 
 def _read_finished_slot(
-    directory: Path, identity: dict[str, Any], target: int | None,
+    directory: Path, identity: dict[str, Any], target: int | None, verified: dict[str, Any],
 ) -> dict[str, Any]:
     path = directory / "slot-summary.json"
     if directory.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError("Cannot resume an incomplete clone; preserve it for driver recovery")
     with clone_exclusive_lock(directory):
         saved = json.loads(path.read_text(encoding="utf-8"))
-        binding = directory / "clone-binding.json"
-        if binding.is_symlink() or not binding.is_file():
-            raise ValueError("Cannot resume without the original clone binding")
-        bound = json.loads(binding.read_text(encoding="utf-8"))
-        if not isinstance(bound, dict) or (
-            bound.get("clone_id"), bound.get("source_checkpoint_sha256"), bound.get("mode")
-        ) != (identity["clone_id"], identity["checkpoint_sha256"], identity["restore_mode"]):
-            raise ValueError("Cannot resume a different restored clone")
+        verify_clone_receipts(directory, verified, identity["clone_id"], identity["restore_mode"])
     if not isinstance(saved, dict) or any(
         type(saved.get(key)) is not type(value) or saved[key] != value
         for key, value in identity.items()
@@ -1171,7 +1165,12 @@ def run_ckpt_ablation(
         slot_budget=slot_budget,
         score_direction=score_direction,
     )
+    if Path(output_dir).is_symlink():
+        raise ValueError("Cannot resume or start through an output directory symlink")
     output_dir = Path(output_dir).resolve()
+    # Independent repetitions can share the same plan. Keep the local output
+    # path out of the portable plan and bind only the clone to this location.
+    run_digest = hashlib.sha256(plan["plan_sha256"].encode("ascii") + os.fsencode(output_dir)).hexdigest()
     target = slot_budget.active_compute_seconds if slot_budget is not None else None
     plan_path = output_dir / "ablation-plan.json"
     existing = output_dir.exists()
@@ -1211,14 +1210,14 @@ def run_ckpt_ablation(
                 "abba_position": position,
                 "arm_id": arm,
                 "restore_mode": slot["restore_mode"],
-                "clone_id": f"s{index:02d}-{position.lower()}-{arm}",
+                "clone_id": f"s{index:02d}-{run_digest}",
                 "restored_score_verified": True,
                 "driver_kind": driver_kind,
                 "driver_name": driver_name,
             }
             cached = None
             if clone_dir.exists() or clone_dir.is_symlink():
-                cached = _read_finished_slot(clone_dir, identity, target)
+                cached = _read_finished_slot(clone_dir, identity, target, verified)
                 resumed += 1
             prepared.append((slot, clone_dir, identity, cached))
 
@@ -1246,10 +1245,12 @@ def run_ckpt_ablation(
             if clone_info["score_exact_match"] is not True or clone_info["clone_id"] != identity["clone_id"]:
                 raise ValueError("Restoration did not match the scheduled clone")
             with clone_exclusive_lock(clone_dir):
+                verify_clone_receipts(clone_dir, verified, identity["clone_id"], identity["restore_mode"])
                 driver_slot = dict(slot, score_direction=score_direction)
                 if slot_budget is not None:
                     driver_slot["slot_budget_policy"] = slot_budget.to_dict()
                 run_result = driver(driver_slot, clone_info, verified)
+                verify_clone_receipts(clone_dir, verified, identity["clone_id"], identity["restore_mode"])
                 if run_result.get("status") == "completed":
                     run_result = dict(run_result, status="finished")
                 if any(
