@@ -127,6 +127,9 @@ def _ready_settlement_guard(tmp_path, monkeypatch, project, runtime, registry, p
 @pytest.mark.parametrize(
     ("provider", "case", "complete"),
     [
+        ("file", "index_busy", False),
+        ("sqlite", "index_busy", False),
+        ("sqlite", "index_stop", False),
         ("file", "maintenance_busy", False),
         ("sqlite", "maintenance_busy", True),
         ("file", "maintenance_stop", False),
@@ -197,7 +200,52 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
                        "<outcome>": "outcome_progress", "<file>": shlex.quote(str(vision))}.items():
         command = command.replace(key, value)
     command += " --no-global-sync --suppress-external-sinks"
-    if case in {"registry_busy", "registry_stop", "maintenance_busy", "maintenance_stop"}:
+    if case in {"index_busy", "index_stop"}:
+        from types import SimpleNamespace
+
+        from loopx import file_lock
+
+        index = runtime / "goals" / GOAL_ID / "runs" / "index.jsonl"
+        writer = """
+import sys
+from pathlib import Path
+from loopx.file_lock import exclusive_run_index_lock
+with exclusive_run_index_lock(Path(sys.argv[1]), operation="peer"):
+    print("ready", flush=True)
+    sys.stdin.readline()
+"""
+        # Only advance the poller's clock. The competing process owns both
+        # real fences through two slow intervals. A late stop must still win.
+        elapsed = 0
+        with subprocess.Popen(
+            [sys.executable, "-c", writer, str(index)], cwd=REPO_ROOT,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as peer, monkeypatch.context() as clock:
+            assert peer.stdout and peer.stdout.readline().strip() == "ready"
+
+            def poll(_interval):
+                nonlocal elapsed
+                elapsed += 1
+                if elapsed == 12:
+                    if case == "index_stop":
+                        data = json.loads(registry.read_text())
+                        data["goals"][0]["activation"] = {"state": "stopped"}
+                        registry.write_text(json.dumps(data))
+                    assert peer.stdin
+                    peer.stdin.close()
+                    assert peer.wait(timeout=10) == 0
+                assert elapsed < 30
+
+            clock.setattr(file_lock, "time", SimpleNamespace(
+                time=file_lock.time.time, monotonic=lambda: elapsed, sleep=poll,
+            ))
+            rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
+        assert elapsed >= 12
+        if case == "index_stop":
+            assert rc != 0 and not result["appended"] and _spend_run_count(runtime) == 0
+            assert "stopped" in result["error"].lower()
+            return
+    elif case in {"registry_busy", "registry_stop", "maintenance_busy", "maintenance_stop"}:
         from contextlib import ExitStack, contextmanager
         from types import SimpleNamespace
 
@@ -736,6 +784,27 @@ def test_complete_turn_soft_claim_reuses_the_original_default_receipt(tmp_path, 
     assert len(cli["next_cli_actions"]) == 1
     assert _heartbeat_receipt_count(runtime, TURN_ID) == 1 and _spend_run_count(runtime) == 0
     assert original_cli["settlement_plan"]["schema_version"] == "quota_settlement_plan_v2"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_stopped_goal_refuses_first_soft_claim_write_even_on_retry(tmp_path, provider):
+    project, runtime, registry = _write_fixture(tmp_path)
+    _initialize_fixture_authority(project, runtime, provider=provider, handoff_mode="soft_claim")
+    binding = ["--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID]
+    rc, decision = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *binding, cwd=project)
+    assert rc == 0 and decision["normal_delivery_allowed"]
+    data = json.loads(registry.read_text())
+    data["goals"][0]["activation"] = {"state": "stopped"}
+    registry.write_text(json.dumps(data))
+    for _ in range(2):
+        rc, result = _run_cli(
+            registry, runtime, "refresh-state", *binding, "--classification", "verified_delivery",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--delivery-boundary", "in_flight_continuation", "--settle-turn", "--settlement-receipt",
+            "--no-global-sync", "--suppress-external-sinks", cwd=project,
+        )
+        assert rc != 0 and not result["appended"] and "stopped" in result["error"].lower()
+        assert _spend_run_count(runtime) == 0
 
 
 def _read_selected_result(command):

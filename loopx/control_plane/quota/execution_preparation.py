@@ -838,22 +838,22 @@ def guard_first_writeback_execution(
                         and not _todo_superseded_for_turn(settlement, todo_id=todo_id, agent_id=agent_id)
                     ):
                         raise RefreshTaskLeaseUnavailable("The completed Todo is missing this Turn's completion receipt.")
-            if planning_only or (snapshot is not None and snapshot.get("handoff_mode") == "hard_lease"):
-                goal = locked_goal
-                if goal is None:
-                    from ..work_items.recommendation_source_io import load_recommendation_source_goal
+            # Stop governs the Goal, independently of the Todo claim mode.
+            goal = locked_goal
+            if goal is None:
+                from ..work_items.recommendation_source_io import load_recommendation_source_goal
 
-                    source, _ = load_recommendation_source_goal(registry_path, goal_id)
-                    invoked = registry_path.resolve()
-                    for registry in dict.fromkeys((source, invoked)):
-                        _enter_writeback_lock(
-                            locks, settlement, exclusive_cross_runtime_file_lock, registry, "refresh-state-registry",
-                        )
-                    current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
-                    if current_source != source or goal is None:
-                        raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
-                if goal_is_stopped(goal):
-                    raise RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
+                source, _ = load_recommendation_source_goal(registry_path, goal_id)
+                invoked = registry_path.resolve()
+                for registry in dict.fromkeys((source, invoked)):
+                    _enter_writeback_lock(
+                        locks, settlement, exclusive_cross_runtime_file_lock, registry, "refresh-state-registry",
+                    )
+                current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
+                if current_source != source or goal is None:
+                    raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")
+            if goal_is_stopped(goal):
+                raise RefreshTaskLeaseUnavailable("The Goal was stopped before this writeback committed.")
             yield
 
 

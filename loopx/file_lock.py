@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -10,6 +10,7 @@ import errno
 from functools import lru_cache
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -748,8 +749,9 @@ def exclusive_file_lock(
     poll_interval_seconds: float | None = None,
     agent_id: str | None = None,
     operation: str | None = None,
+    continue_wait: Callable[[], bool] | None = None,
 ) -> Iterator[Path]:
-    """Hold a sibling lock file with a finite cross-platform deadline."""
+    """Wait in finite intervals. Only a first-lock caller can opt into continued waiting."""
 
     selected_policy = _policy(policy)
     defaults = LOCK_POLICIES[selected_policy]
@@ -773,6 +775,11 @@ def exclusive_file_lock(
         while not _try_acquire_kernel_lock(lock_file):
             now = time.monotonic()
             if now >= deadline:
+                if timeout_seconds is None and timeout > 0 and continue_wait and continue_wait():
+                    if deadline == started + timeout:
+                        logging.getLogger(__name__).info("Lock still busy for %s after %.1fs", operation, now - started)
+                    deadline = time.monotonic() + timeout
+                    continue
                 raise _timeout_error(
                     path,
                     kernel_fence=True,
@@ -1452,7 +1459,9 @@ def exclusive_cross_runtime_file_lock(
 
 
 @contextmanager
-def exclusive_run_index_lock(path: Path, *, operation: str) -> Iterator[Path]:
+def exclusive_run_index_lock(
+    path: Path, *, operation: str, pending_write: Callable[[], bool] | None = None,
+) -> Iterator[Path]:
     """Goal indexes use kernel then marker, matching existing quota adapters.
 
     Native writers take only the marker, never the kernel lock. Python callers
@@ -1460,6 +1469,19 @@ def exclusive_run_index_lock(path: Path, *, operation: str) -> Iterator[Path]:
     order from exclusive_cross_runtime_file_lock. A native checkpoint effect
     claims the marker until append completes, including after caller exit.
     """
-    with exclusive_file_lock(path, operation=operation) as lock_path:
+    def waiting_for_peer() -> bool:
+        # Diagnostics can justify more waiting, never admission or takeover.
+        # A parent may be synchronously waiting for this caller.
+        state, record = lock_holder_liveness(path)
+        pid = record.get("pid")
+        if (state != LOCK_HOLDER_LIVE or record.get("lock_id") != _lock_id(path)
+                or pid in (os.getpid(), os.getppid())):
+            return False
+        marker = _read_effect_mutation_owner(_effect_mutation_lock_path(path))
+        return bool(marker and marker["pid"] == pid and pending_write and pending_write())
+
+    with exclusive_file_lock(
+        path, operation=operation, continue_wait=waiting_for_peer if pending_write else None,
+    ) as lock_path:
         with exclusive_mutation_file_lock(path, operation=operation):
             yield lock_path

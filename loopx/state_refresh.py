@@ -512,6 +512,10 @@ def refresh_state_run(
         runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
         goal_ref=goal_ref, operation="refresh-state",
         lock_legacy_index=not dry_run, handoff_legacy_index=not dry_run,
+        wait_for_writeback=bool(
+            not dry_run and normalized_agent_id and turn_instance_id
+            and (todo_id or normalized_replan_obligation_id or request_work_id)
+        ),
     ) as source_admission, ExitStack() as research_write_guard:
         admission = admit_or_recover_turn_settlement(
             runtime_root=runtime_root, registry_path=registry_path, goal_id=safe_goal_id,
