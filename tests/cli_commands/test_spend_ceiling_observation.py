@@ -131,15 +131,18 @@ def test_invalid_row_and_missing_usage_are_not_zero(tmp_path: Path) -> None:
     assert _observed_spend(broken_usage, GOAL_ID, "tokens", "24h")["coverage"] == "partial"
 
 
-@pytest.mark.parametrize(("cost", "bound", "expected"), [
-    (0.5000004, "0.5", "deny"),
-    (0.4999996, "0.5000002", "admit"),
+@pytest.mark.parametrize(("ceiling", "cost", "bound", "expected"), [
+    (1, 0.5000004, "0.5", "deny"),
+    (1, 0.4999996, "0.5000002", "admit"),
+    (0.3, 0.0100004, "0.2899995", "admit"),
+    (0.3, 0.0100004, "0.2899996", "admit"),
+    (0.3, 0.0100004, "0.2899997", "deny"),
 ])
 def test_usd_admission_uses_measured_cost_before_display_rounding(
-    tmp_path: Path, cost: float, bound: str, expected: str,
+    tmp_path: Path, ceiling: float, cost: float, bound: str, expected: str,
 ) -> None:
     root = _runtime(tmp_path, [_run("prior", ago=timedelta(hours=1), usage=_usage(cost_usd=cost))])
-    _configure(tmp_path, root, [{"unit": "usd", "amount": 1}])
+    _configure(tmp_path, root, [{"unit": "usd", "amount": ceiling}])
     for operation in ("--preview", "--admit"):
         rc, result = _cli(tmp_path, root, [
             "spend-ceiling", "--goal-id", GOAL_ID, operation, "--request-id", "next",
