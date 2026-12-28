@@ -393,8 +393,8 @@ def test_codex_image_and_file_prompt_path_never_enters_history(tmp_path: Path) -
         assert status == 202 and first["created"] is True
         status, retry = post(turns, queued)
         assert status == 202 and retry["created"] is False and retry["turn_id"] == first["turn_id"]
-        # History includes the user row before promotion. It cannot determine queue membership.
-        assert any(row.get("turn_id") == first["turn_id"] for row in store.messages(sid))
+        # Queue acceptance reserves input. Promotion publishes the user row exactly once.
+        assert not any(row.get("turn_id") == first["turn_id"] for row in store.messages(sid))
         assert [row["turn_id"] for row in store.queued_turns(sid, strict=True)] == [first["turn_id"]]
         steer = {"message": "finish", "client_ingress_id": "once"}
         for created in (True, False):
@@ -490,7 +490,7 @@ def test_files_take_part_in_message_replay_and_are_never_silently_steered(tmp_pa
         store.append_message(sid, message_id="same", role="user", text="read")
 
 
-def test_prepared_and_replayed_turns_bind_the_same_uploads(tmp_path, monkeypatch):
+def test_prepared_and_replayed_turns_bind_the_same_uploads(tmp_path):
     from loopx.control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError
 
     store = make_store(tmp_path)
@@ -500,13 +500,17 @@ def test_prepared_and_replayed_turns_bind_the_same_uploads(tmp_path, monkeypatch
     def submit(files):
         return store.accept_managed_turn(sid, client_turn_id="replay", message="read", uploads=files)
 
-    def fail_append(*args, **kwargs):
-        raise OSError("journal unavailable")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "append_message", fail_append)
-        with pytest.raises(OSError, match="journal unavailable"):
+    # The native writer rejects a multiply linked transcript before appending.
+    transcript = store._session_dir(sid) / "messages.jsonl"
+    transcript.touch()
+    link = tmp_path / "linked-transcript"
+    link.hardlink_to(transcript)
+    try:
+        with pytest.raises(OSError):
             submit([upload])
+        assert transcript.read_bytes() == b""
+    finally:
+        link.unlink()
     with pytest.raises(ManagedTurnReplayConflictError):
         submit(None)
     submit([upload])
