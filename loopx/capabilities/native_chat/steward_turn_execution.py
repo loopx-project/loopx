@@ -135,31 +135,35 @@ def _request_language_hint(
             auth = {}
     model_input = as_mapping(auth.get("_model_input"))
     req_map = as_mapping(native_request)
-    task_ctx = (
-        as_mapping(model_input.get("task_context"))
-        or as_mapping(auth.get("task_context"))
-        or as_mapping(req_map.get("task_context"))
+    contexts = (
+        auth,
+        as_mapping(req_map.get("work_contract")),
+        as_mapping(model_input.get("task_context")),
+        as_mapping(auth.get("task_context")),
+        as_mapping(req_map.get("task_context")),
+        as_mapping(as_mapping(req_map.get("turn_envelope")).get("action")),
     )
-    replan_ctx = as_mapping(as_mapping(task_ctx.get("autonomous_replan_obligation")).get("replan_context"))
     objectives: list[str] = []
-    for goal_node in (
-        as_mapping(as_mapping(task_ctx.get("planning_horizon")).get("core_goal")),
-        as_mapping(task_ctx.get("core_goal")),
-        as_mapping(replan_ctx.get("core_goal")),
-    ):
-        obj_text = goal_node.get("objective")
-        if isinstance(obj_text, str) and obj_text.strip() and obj_text.strip() not in objectives:
-            objectives.append(obj_text.strip())
+    for ctx in contexts:
+        if not ctx:
+            continue
+        replan_ctx = as_mapping(as_mapping(ctx.get("autonomous_replan_obligation")).get("replan_context"))
+        for goal_node in (
+            as_mapping(as_mapping(ctx.get("planning_horizon")).get("core_goal")),
+            as_mapping(ctx.get("core_goal")),
+            as_mapping(replan_ctx.get("core_goal")),
+        ):
+            obj_text = goal_node.get("objective")
+            if isinstance(obj_text, str) and obj_text.strip() and obj_text.strip() not in objectives:
+                objectives.append(obj_text.strip())
     if objectives:
         return "\n".join(objectives)
-    selected = as_mapping(task_ctx.get("selected_todo"))
-    todo_text = selected.get("text")
-    if isinstance(todo_text, str) and todo_text.strip():
-        return todo_text.strip()
-    envelope_action = as_mapping(as_mapping(req_map.get("turn_envelope")).get("action"))
-    env_todo = as_mapping(envelope_action.get("selected_todo")).get("text") or envelope_action.get("selected_todo_text")
-    if isinstance(env_todo, str) and env_todo.strip():
-        return env_todo.strip()
+    for ctx in contexts:
+        if not ctx:
+            continue
+        todo_text = as_mapping(ctx.get("selected_todo")).get("text") or ctx.get("selected_todo_text")
+        if isinstance(todo_text, str) and todo_text.strip():
+            return todo_text.strip()
     return ""
 
 

@@ -314,7 +314,8 @@ STRUCTURED_RESULT_RULE = (
 
 HUMAN_READABLE_RESULT_LANGUAGE_RULE = (
     "Write human-facing prose fields (summary, next_action, work_evidence, validation_evidence) "
-    "in the Goal objective's language (concise Chinese when the Goal is Chinese or unspecified); "
+    "in the Goal objective's language (or selected_todo's language when the Goal objective is offloaded; "
+    "concise Chinese when neither specifies another language); "
     "state what changed and what decision or check is needed plainly without dumping raw internal IDs "
     "(such as todo_<hex> or goal-<uuid>). Keep machine enum/ID fields (result_kind, delivery_batch_scale, "
     "delivery_outcome, evidence_ids) in exact ASCII contract tokens."

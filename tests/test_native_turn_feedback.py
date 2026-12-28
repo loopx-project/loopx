@@ -426,6 +426,113 @@ def test_request_language_hint_reads_real_authority_model_input_and_ignores_engl
     v0_request = {"turn_envelope": {"action": {"selected_todo": {"text": "目標の状態を確認する"}}}}
     assert _request_language_hint(v0_request) == "目標の状態を確認する"
 
+    # Real POSIX thin-captured v1 Turn: projectThinCapturedModelContext offloads planning_horizon
+    # out of _model_input["task_context"], leaving planning_horizon on top-level authority / work_contract.
+    thin_offloaded_authority = {
+        "planning_horizon": {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}},
+        "_model_input": {
+            "detail_ref": {"offloaded_pointers": ["/planning_horizon"]},
+            "task_context": {
+                "selected_todo": {"text": "补齐 i18n 日文 カタカナ 词条校验"},
+                "interaction_contract": {
+                    "agent_channel": {"primary_action": "Execute bounded delivery on the selected Todo and verify."}
+                },
+            },
+        },
+    }
+    thin_hint = _request_language_hint(v1_native_request, authority=thin_offloaded_authority)
+    assert thin_hint == "持续打磨 Loop Workbench 移动端首屏体验"
+    kana_rendered = _managed_answer(
+        {
+            "result_kind": "validated_progress",
+            "summary": "已完成词条校验。",
+            "work_evidence": ["三语键数量一致"],
+            "next_action": "等待复审。",
+        },
+        context_text=thin_hint,
+    )
+    assert kana_rendered.startswith("**已推进**\n\n已完成词条校验。")
+    assert "**关键产出**" in kana_rendered
+    assert "**下一步**" in kana_rendered
+
+    # End-to-end real CLI `turn plan` -> build_loopx_turn_host_request -> complete_host_input -> extract_turn_authority.
+    from copy import deepcopy
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.control_plane.todos.active_state_todo_parser import parse_active_state_todos
+    from loopx.control_plane.turn_driver.decision_capture import prepare_turn_decision_capture
+    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+    from loopx.control_plane.turn_driver.host_candidate import complete_host_input, extract_turn_authority
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
+    from tests.control_plane.test_turn_host_decision_capture import _fixture_module
+
+    with TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        tmp_path.chmod(0o700)
+        fixture = _fixture_module()
+        project, runtime, _workspace, registry = fixture._write_fixture(tmp_path, turn_count=2)
+        state = project / ".codex/goals" / fixture.GOAL_ID / "ACTIVE_GOAL_STATE.md"
+        zh_state = state.read_text(encoding="utf-8").replace(
+            "status: active\n",
+            'status: active\nobjective: "持续打磨 Loop Workbench 移动端首屏体验"\n',
+            1,
+        )
+        state.write_text(zh_state, encoding="utf-8")
+        summary = parse_active_state_todos(state.read_text(encoding="utf-8"), state_path=state, item_limit=None)
+        initialize_canonical_authority(
+            runtime,
+            fixture.GOAL_ID,
+            build_todo_runtime_shadow_projection(
+                goal_id=fixture.GOAL_ID,
+                handoff_mode="soft_claim",
+                todos=summary["agent_todos"]["items"],
+            ),
+            state_path=state,
+            provider="sqlite",
+        )
+        code, plan = fixture._run_cli([
+            "--registry", str(registry),
+            "--runtime-root", str(runtime),
+            "--format", "json",
+            "turn", "plan",
+            "--goal-id", fixture.GOAL_ID,
+            "--agent-id", fixture.AGENT_ID,
+            "--turn-instance-id", "thin-offload-lang-check",
+            "--host", "generic-cli",
+            "--iteration-context", "fresh",
+            "--execution-mode", "isolated-headless",
+            "--include-transaction-detail",
+        ])
+        assert code == 0, plan
+        captured = prepare_turn_decision_capture(
+            deepcopy(plan),
+            journal_path=tmp_path / "turn" / "journal.json",
+            decision=plan["work_contract"],
+            existing_journal=False,
+        )
+        host_req = complete_host_input(build_loopx_turn_host_request(captured))
+        real_auth = extract_turn_authority(host_req)
+        assert "planning_horizon" not in real_auth.get("_model_input", {}).get("task_context", {})
+        assert "/planning_horizon" in real_auth.get("_model_input", {}).get("detail_ref", {}).get("offloaded_pointers", [])
+        real_hint = _request_language_hint(host_req, authority=real_auth)
+        assert "持续打磨 Loop Workbench 移动端首屏体验" in real_hint
+        assert _managed_answer(
+            {"result_kind": "validated_progress", "summary": "Finished validation.", "next_action": "Await merge."},
+            context_text=real_hint,
+        ).startswith("**已推进**\n\nFinished validation.")
+
+    # Legacy v0 authority (top-level core_goal without _model_input) and staged-replan offloaded replan_context.
+    v0_auth = {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}, "selected_todo": {"text": "Run check"}}
+    assert _request_language_hint({}, authority=v0_auth) == "持续打磨 Loop Workbench 移动端首屏体验"
+    replan_auth = {
+        "autonomous_replan_obligation": {
+            "replan_context": {"core_goal": {"objective": "持续打磨 Loop Workbench 移动端首屏体验"}}
+        },
+        "_model_input": {"task_context": {"selected_todo": {"text": "Replan English Todo"}}},
+    }
+    assert _request_language_hint(v1_native_request, authority=replan_auth) == "持续打磨 Loop Workbench 移动端首屏体验"
+
 
 def test_original_progress_summary_is_a_bounded_typed_host_field():
     from loopx.capabilities.native_chat.managed_progress import _original_summary
