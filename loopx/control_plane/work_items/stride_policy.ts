@@ -481,7 +481,7 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
       (retainedTodoIds.size === 0 || (replanned && linked.has(ref)) ||
         [...(followthroughTodoIds.get(ref) ?? [])].some(todo => retainedTodoIds.has(todo))));
     if (cited.length > 0 && retainedTodoIds.size > 0 && !citesRelevantSubsequent) {
-      return "Previous-decision review evidence must resolve to subsequent work on the bound Todo; omit evidence_refs when no such history exists, or cite its canonical decision_followthrough evidence_ref.";
+      return "Previous-decision review needs subsequent work on the bound Todo or a retained Todo. If none exists, use evidence_refs=[] and set adoption, information_gain and goal_gain to unknown.";
     }
     const allUnknown = [review.adoption, review.information_gain, review.goal_gain]
       .every(value => value === "unknown");

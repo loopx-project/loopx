@@ -2395,6 +2395,11 @@ def test_render_prompt_preserves_retry_remediation_with_model_input_and_stride_h
     assert remediation is not None
     assert "stride_review_basis_mismatch" in remediation
     assert "previous_review.adoption='unknown'" in remediation
+    for instruction in (_GOVERNANCE_CONTRACT_REMINDER, remediation):
+        assert "bound or retained Todo" in instruction
+        assert "evidence_refs=[]" in instruction
+        assert "information_gain='unknown'" in instruction
+        assert "goal_gain='unknown'" in instruction
 
     rendered = render_prompt(
         {

@@ -1307,7 +1307,12 @@ function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullI
   }
   const displayed = new Set(preview);
   const visibleOrdinary = boundedWorkEvidence(ordinaryEvidence, displayed);
-  const visible = boundedWorkEvidence(observations, displayed);
+  // Todo-less progress still counts toward coverage and recent evidence.
+  // Don't offer it as followthrough on a bound or retained Todo.
+  const reviewable = typeof bound === "string" || retention
+    ? observations.filter(row => row.todo_id != null || plannedObservationTodo(row, targets) !== null)
+    : observations;
+  const visible = boundedWorkEvidence(reviewable, displayed);
   const resultUse = workResultUse(scoped);
   const todos = todoItems == null ? [] : objects(todoItems, "Todo source");
   const plannedWork = preview.map(todoId => {
@@ -1341,7 +1346,7 @@ function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullI
       result_class: (row.progress_observation as JsonObject).result_class,
       delivery_outcome: row.delivery_outcome ?? null,
     })),
-    omitted_observation_count: Math.max(0, observations.length - 6),
+    omitted_observation_count: observations.length - visible.length,
     // Ordinary writebacks are source evidence, never fabricated typed progress.
     // Keep existing progress counts and historical reference identities intact.
     ...(ordinaryEvidence.length ? {ordinary_work: {recorded_count: ordinaryEvidence.length,
