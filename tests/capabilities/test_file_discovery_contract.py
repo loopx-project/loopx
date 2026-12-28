@@ -311,7 +311,9 @@ def test_reply_image_validation_and_malformed_inputs(tmp_path: Path) -> None:
 
     assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, []) == []
     assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, ["https://x.test/a.png"]) == []
-    assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, [str(ok_img)] * 5) == [None]
+    at_limit = fd.capture_reply_image_plan(tmp_path, _TURN_HEX, [str(ok_img)] * 20)
+    assert len(at_limit) == 20 and all(isinstance(item, dict) for item in at_limit)
+    assert fd.capture_reply_image_plan(tmp_path, _TURN_HEX, [str(ok_img)] * 21) == [None]
 
     plan = fd.capture_reply_image_plan(
         tmp_path,

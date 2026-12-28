@@ -289,6 +289,11 @@ def test_local_reads_separate_response_wait_from_dispatch(monkeypatch, method, t
     # Spy at the last common boundary, after both automatic and explicit transport selection.
     seen = []
     monkeypatch.setenv("LOOPX_EFFECT_RUNTIME_TRANSPORT", transport)
+    if transport == "stdio" and os.name != "posix":
+        with pytest.raises(effect_runtime.EffectRuntimeStartupError) as failure:
+            effect_runtime.effect_runtime_result(method, {})
+        assert failure.value.diagnostic_code == "unsupported_runtime_transport"
+        return
     fixture_id = "fixture"
     monkeypatch.setattr(effect_runtime, "_runtime_fingerprint_for_request", lambda: fixture_id)
     monkeypatch.setattr(effect_runtime, "_runtime_info_for_request", lambda *_a, **_kw: {"token": fixture_id})
