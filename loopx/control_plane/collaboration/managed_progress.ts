@@ -315,8 +315,12 @@ export function recoverableProgress(
   } else {
     // A retained pre-upgrade lease is valid only with its exact original fence.
     // Reuse an active key verbatim. New generations always bind to the task.
-    if (lease.idempotency_key !== leaseKey(facts.progress_source, version - 1)
-        && lease.idempotency_key !== leaseKey(facts.writeback_source, version - 1)) return null;
+    const acquisition = jsonObject(facts.acquisition_source);
+    const matches = (source: unknown) => typeof source === "string" && BARE_SHA256_PATTERN.test(source)
+      && lease.idempotency_key === leaseKey(source, version - 1);
+    if (typeof lease.idempotency_key !== "string" ||
+        !(matches(facts.progress_source) || matches(facts.writeback_source) ||
+          acquisition?.progress_source === facts.progress_source && matches(acquisition.writeback_source))) return null;
     if (lease.status === "active" && facts.lease_active) return {lease_key: lease.idempotency_key};
     if (facts.lease_active || (lease.status !== "active" && lease.status !== "released")) return null;
   }

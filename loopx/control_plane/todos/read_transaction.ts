@@ -3,6 +3,7 @@ import type {JsonObject} from "../effect_program.ts";
 import {requireBoolean, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {readCanonicalSnapshotInProcess} from "../coordination/canonical_snapshot_page.ts";
+import {leaseIsActive} from "../work_items/task_lease_record.ts";
 import {readLocalCoordinationTodoSource} from "../coordination/local_authority_read.ts";
 import {LOCAL_COORDINATION_TODO_SNAPSHOT_PAGE_REQUEST_SCHEMA,
   LOCAL_COORDINATION_TODO_LIST_RESULT_SCHEMA} from "../coordination/coordination_state_contract.generated.ts";
@@ -435,6 +436,11 @@ async function collectCanonicalTodoSource(source: JsonObject, dependencies: Loca
 
 const originalRecords = (value: unknown): JsonObject[] => Array.isArray(value) ? value.map(row => requireJsonObject(row, "Todo source row")) : [];
 
+function progressSource(canonical: JsonObject, todo: JsonObject): string {
+  return canonicalAuthoritySha256([todo,
+    requireJsonObject(canonical.goal_acceptance_work_guards ?? {}, "work guards")[String(todo.todo_id)] ?? null]);
+}
+
 /** Read the selected Todo and lease facts at one checked provider revision.
  * Reuse full collection validation; only the fields used by preparation cross
  * the caller boundary. This read acquires no lease and grants no readiness. */
@@ -454,8 +460,25 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
   if (!todo) return unavailable;
   const workspace = source.workspace_path;
   const observe = typeof workspace === "string" ? () => observeLeaseWorktree(workspace) : undefined;
-  const leases = await Promise.all(originalRecords(canonical.leases).filter(row => row.todo_id === todoId)
-    .map(async ({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
+  const selected = originalRecords(canonical.leases).filter(row => row.todo_id === todoId);
+  const lease = selected.length === 1 ? selected[0]! : null;
+  const progress = takeover && typeof input.progress_after_version === "number";
+  const digest = takeover ? progressSource(canonical, todo) : null;
+  let acquisition = null;
+  // A retired lease may have been issued against the entire Goal. Only its own
+  // acquisition can identify that fence. Never use it to authorize a new write.
+  if (progress && lease && typeof lease.version === "number" && lease.version > Number(input.progress_after_version)) {
+    const prior = await readLocalCoordinationTodoSource({
+      schema_version: "loopx_local_coordination_todo_source_request_v0",
+      runtime_root: source.runtime_root, goal_id: goalId,
+      source: {source_authority: canonical.source_authority, store_identity: canonical.store_identity},
+    }, dependencies, lease);
+    const original = originalRecords(prior.todos).find(row => row.todo_id === todoId);
+    if (prior.status === "loaded" && original && progressSource(prior, original) === digest) {
+      acquisition = canonicalAuthoritySha256(prior.goal_acceptance_contract ?? null);
+    }
+  }
+  const leases = await Promise.all(selected.map(async ({todo_id, schema_version, status, owner, acquired_at, updated_at, expires_at,
       idempotency_key, version, lease_epoch, write_repository, write_workspace}) =>
       ({todo_id, schema_version, status, owner, expires_at, idempotency_key, version, lease_epoch,
         ...(takeover ? {acquired_at, updated_at, write_repository} : {}),
@@ -470,8 +493,8 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
     ...(takeover ? {
       // A recovery lease spans attempts. Only the exact task and its bound checks
       // identify that work. Keep the complete acceptance fence for each write.
-      progress_source_sha256: canonicalAuthoritySha256([todo,
-        requireJsonObject(canonical.goal_acceptance_work_guards ?? {}, "work guards")[todoId] ?? null]),
+      progress_source_sha256: digest,
+      ...(progress ? {lease, lease_active: leaseIsActive(lease, new Date()), acquisition} : {}),
       takeover_basis: {todo, acceptance_sha256: canonicalAuthoritySha256(canonical.goal_acceptance_contract ?? null)},
     } : {}),
   }};
