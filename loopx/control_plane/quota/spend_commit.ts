@@ -586,6 +586,16 @@ function uniquifySpendGeneratedAt(
   );
 }
 
+function spendPublicationTime(request: QuotaSpendCommitRequest, records: readonly JsonObject[]): string {
+  return uniquifySpendGeneratedAt(
+    request.generated_at,
+    records,
+    request.goal_id,
+    request.effect_id,
+    request.goal_lifetime_id,
+  );
+}
+
 async function stampUniqueSpendRequest(
   request: QuotaSpendCommitRequest,
   indexPath: string,
@@ -605,13 +615,7 @@ async function stampUniqueSpendRequest(
     }
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
-  const generatedAt = uniquifySpendGeneratedAt(
-    request.generated_at,
-    records,
-    request.goal_id,
-    request.effect_id,
-    request.goal_lifetime_id,
-  );
+  const generatedAt = spendPublicationTime(request, records);
   if (generatedAt === request.generated_at) {
     return { request, record: buildSpendRecord(request, fingerprint) };
   }
@@ -1128,10 +1132,10 @@ export async function evaluateQuotaSpendCommit(
         runsDir,
         generatedAt: stamped.request.generated_at,
         effectId: stamped.request.effect_id,
-        lifetimeId: stamped.request.goal_lifetime_id,
         requestDigest: fingerprint,
         expectedIndexDigest: stamped.request.expected_index_digest,
         ...(goalRef === null ? {} : { goalRef }),
+        lifetimeId: request.goal_lifetime_id,
         indexLockHeld,
         matchesRetainedRequest: retainedSpendMatcher(stamped.request, stamped.record),
         digestAtRuntimeRoot: (runtimeRoot) =>
