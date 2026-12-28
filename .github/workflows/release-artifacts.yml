@@ -92,6 +92,12 @@ jobs:
           echo "SOURCE_DATE_EPOCH=${source_date_epoch}" >> "${GITHUB_ENV}"
           echo "PYTHONHASHSEED=0" >> "${GITHUB_ENV}"
 
+      - name: Check frozen release branch and main synchronization
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_artifacts.py verify-branch --repo "$GITHUB_REPOSITORY" --tagged
+
       - name: Build exact release frontend with previous delivery assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -747,7 +753,13 @@ jobs:
       - name: Check out release source
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           ref: ${{ needs.build.outputs.release-tag || inputs.tag }}
+
+      - name: Recheck the tagged candidate before upload or recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_artifacts.py verify-branch --repo "$GITHUB_REPOSITORY" --tagged
 
       - name: Check out reviewed publication tooling
         uses: actions/checkout@v7

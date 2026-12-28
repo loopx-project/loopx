@@ -437,6 +437,55 @@ def gh(*args: str) -> bytes:
     return subprocess.check_output(["gh", *args])
 
 
+def release_branch(root: Path, identity: ReleaseIdentity, repo: str, *,
+                   freeze: str | None = None, tagged: bool = False) -> dict[str, object]:
+    """Pin once, then check the selected source without advancing any existing ref."""
+    branch = f"heads/codex/release-{identity.tag}"
+    ref = f"refs/{branch}"
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+    def tip() -> str | None:
+        rows = json.loads(gh("api", f"repos/{repo}/git/matching-refs/{branch}"))
+        return next((row["object"]["sha"] for row in rows if row["ref"] == ref), None)
+
+    head = git("rev-parse", "HEAD")
+    if freeze is not None and freeze != head:
+        raise ReleaseArtifactError("freeze requires the full checked-out commit")
+    main = gh("api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha").decode().strip()
+    if not re.fullmatch("[0-9a-f]{40}", main):
+        raise ReleaseArtifactError("missing main commit")
+    # Main can advance after checkout. Fetch only its observed object, never pull it.
+    if subprocess.run(["git", "cat-file", "-e", main + "^{commit}"], cwd=root,
+                      stderr=subprocess.DEVNULL).returncode:
+        git("fetch", "--no-tags", "--no-write-fetch-head", "origin", main)
+    selected = tip()
+    if selected is None and freeze is not None:
+        if git("merge-base", head, main) != head or git("status", "--porcelain"):
+            raise ReleaseArtifactError("freeze requires a clean commit already on main")
+        # Create only. A concurrent creator wins. Read back before retrying a failed push.
+        gh("api", "--method", "POST", f"repos/{repo}/git/refs", "-f", f"ref={ref}", "-f", f"sha={head}")
+        selected = tip()
+    if selected != head:
+        raise ReleaseArtifactError(f"{ref} must point to {head}, observed {selected}")
+    if tagged:
+        commit = gh("api", f"repos/{repo}/commits/refs/tags/{identity.tag}", "--jq", ".sha").decode().strip()
+        if commit != head:
+            raise ReleaseArtifactError("release tag and frozen branch differ")
+    # Ancestors are already integrated. Check each remaining fix, including merge
+    # resolutions, against the observed main tree without modifying either branch.
+    git("merge-base", head, main)
+    tree = git("rev-parse", main + "^{tree}")
+    equivalents = git("rev-list", "--reverse", f"{main}..{head}").splitlines()
+    for fix in equivalents:
+        result = subprocess.run(["git", "merge-tree", "--write-tree", main, fix],
+                                cwd=root, capture_output=True, text=True)
+        if result.returncode or result.stdout.strip() != tree:
+            raise ReleaseArtifactError(f"missing or conflicting release fix {fix} on main {main}")
+    return {"ref": ref, "candidate": head, "main": main, "equivalent_fixes": equivalents}
+
+
 def verify_publication_run(repo: str, run_id: str, tag: str, commit: str) -> None:
     """Only reuse a successful tagged build from this repository's release workflow."""
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
@@ -619,6 +668,12 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("expected-tag", help="print the tag required by package metadata")
+    freeze = subparsers.add_parser("freeze-branch", help="create the version branch once at an approved main commit")
+    freeze.add_argument("--repo", required=True)
+    freeze.add_argument("--commit", required=True)
+    verify = subparsers.add_parser("verify-branch", help="verify candidate and main synchronization without a push")
+    verify.add_argument("--repo", required=True)
+    verify.add_argument("--tagged", action="store_true")
     validate = subparsers.add_parser("validate-tag", help="validate a release tag")
     validate.add_argument("tag")
 
@@ -677,6 +732,10 @@ def main(argv: list[str] | None = None) -> int:
         identity = load_identity(args.project_root.resolve())
         if args.command == "expected-tag":
             print(identity.tag)
+        elif args.command in ("freeze-branch", "verify-branch"):
+            print(json.dumps(release_branch(args.project_root, identity, args.repo,
+                                            freeze=getattr(args, "commit", None),
+                                            tagged=getattr(args, "tagged", False))))
         elif args.command == "validate-tag":
             if args.tag != identity.tag:
                 raise ReleaseArtifactError(
@@ -701,12 +760,14 @@ def main(argv: list[str] | None = None) -> int:
             upload_immutable(args.dist_dir, identity, args.repo,
                              recover=args.recover, dry_run=args.dry_run)
         elif args.command == "create-named-release":
+            release_branch(args.project_root, identity, args.repo, tagged=True)
             create_named_release(identity, args.repo, args.notes_file, args.title)
         elif args.command == "promote-latest":
+            release_branch(args.project_root, identity, args.repo, tagged=True)
             promote_latest(args.dist_dir, identity, args.repo, execute=args.execute)
         else:
             parser.error(f"unsupported command: {args.command}")
-    except ReleaseArtifactError as exc:
+    except (ReleaseArtifactError, subprocess.CalledProcessError) as exc:
         print(f"release artifact error: {exc}", file=sys.stderr)
         return 2
     return 0
