@@ -2,7 +2,7 @@ import { EffectiveAction, type EffectiveActionValue } from "./effective_action.g
 import { createHash } from "node:crypto";
 import { basename, isAbsolute, join } from "node:path";
 
-import type { JsonObject } from "../effect_program.ts";
+import { settlementIdentityPayload, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   commitQuotaAccountingArtifactTransaction,
@@ -140,19 +140,19 @@ export interface QuotaSpendCommitResult extends JsonObject {
   reason_code?: string;
 }
 
-function stableValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableValue);
+function stableValue(value: unknown, locale: string): unknown {
+  if (Array.isArray(value)) return value.map((child) => stableValue(child, locale));
   const object = jsonObject(value);
   if (!object) return value;
   return Object.fromEntries(
     Object.entries(object)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, child]) => [key, stableValue(child)]),
+      .sort(([left], [right]) => left.localeCompare(right, locale))
+      .map(([key, child]) => [key, stableValue(child, locale)]),
   );
 }
 
-function canonicalJson(value: unknown): string {
-  return JSON.stringify(stableValue(value));
+function canonicalJson(value: unknown, locale = "en-US"): string {
+  return JSON.stringify(stableValue(value, locale));
 }
 
 function sha256(value: string): string {
@@ -347,7 +347,7 @@ function derivedEffectId(
   return `quota-spend:${digest.slice("sha256:".length)}`;
 }
 
-function requestDigest(request: QuotaSpendCommitRequest): string {
+function requestDigest(request: QuotaSpendCommitRequest, locale = "en-US"): string {
   const goalRef = quotaGoalRef(request.owner);
   return sha256(canonicalJson({
     schema_version: request.schema_version,
@@ -363,7 +363,19 @@ function requestDigest(request: QuotaSpendCommitRequest): string {
     after: request.after,
     resolved_agent_id: request.resolved_agent_id,
     ...(goalRef === null ? {} : { goal_ref: goalRef }),
-  }));
+  }, locale));
+}
+
+// Older receipts used the writer's ambient collation. Only on a digest miss,
+// compare the complete original request on that host, without rewriting it.
+function retainedSpendMatcher(request: QuotaSpendCommitRequest, record: JsonObject) {
+  return (retained: JsonObject, digest: string, sourceRoot: string | null) => {
+    if (matchesRetainedSettlementSpend(request, record, retained)) return true;
+    const locale = Intl.Collator().resolvedOptions().locale;
+    return locale !== "en-US" && digest === requestDigest(
+      sourceRoot ? { ...request, runtime_root: sourceRoot } : request, locale,
+    );
+  };
 }
 
 function matchesRetainedSettlementSpend(
@@ -681,14 +693,17 @@ function buildSpendRecord(
     );
     if (todoId) record.todo_id = todoId;
     const identity = jsonObject(request.preview.settlement_identity);
-    if (replanId) {
-      record.replan_obligation_id = replanId;
-      // The native settlement command has no explicit provider ref. Retain
-      // the same derived debit locator as the Turn driver for confirmation.
-      if (!effectRef && identity?.binding_kind === "autonomous_replan" &&
-          identity.goal_id === request.goal_id && identity.agent_id === request.resolved_agent_id &&
-          identity.replan_obligation_id === replanId && identity.turn_instance_id === turnInstanceId &&
-          typeof identity.effect_id === "string" && request.effect_id === `${identity.effect_id}#quota_spend`) {
+    if (replanId) record.replan_obligation_id = replanId;
+    // Native settlement has no provider ref. Delayed confirmation needs the
+    // debit locator, but only for the exact settlement that owns this Turn.
+    if (!effectRef && identity && request.resolved_agent_id && (todoId || replanId) &&
+        !(todoId && replanId) && !request.preview.work_lane_obligation_id) {
+      const expected = settlementIdentityPayload({
+        goal_id: request.goal_id, agent_id: request.resolved_agent_id,
+        turn_instance_id: turnInstanceId, todo_id: todoId, replan_obligation_id: replanId,
+      });
+      if (canonicalJson(identity) === canonicalJson(expected) &&
+          request.effect_id === `${expected.effect_id}#quota_spend`) {
         record.effect_ref = request.effect_id;
         quotaEvent.effect_ref = request.effect_id;
       }
@@ -982,7 +997,7 @@ async function evaluateQuotaSpendVerifyCommitted(
       requestDigest: fingerprint,
       ...(goalRef === null ? {} : { goalRef }),
       indexLockHeld,
-      matchesRetainedRequest: (retained) => matchesRetainedSettlementSpend(request, record, retained),
+      matchesRetainedRequest: retainedSpendMatcher(request, record),
       digestAtRuntimeRoot: (runtimeRoot) => requestDigest({ ...request, runtime_root: runtimeRoot }),
     }),
   );
@@ -1102,8 +1117,7 @@ export async function evaluateQuotaSpendCommit(
         expectedIndexDigest: stamped.request.expected_index_digest,
         ...(goalRef === null ? {} : { goalRef }),
         indexLockHeld,
-        matchesRetainedRequest: (retained) =>
-          matchesRetainedSettlementSpend(stamped.request, stamped.record, retained),
+        matchesRetainedRequest: retainedSpendMatcher(stamped.request, stamped.record),
         digestAtRuntimeRoot: (runtimeRoot) =>
           requestDigest({ ...stamped.request, runtime_root: runtimeRoot }),
         prepare: ({ jsonPath, markdownPath, indexPath: lockedIndexPath }) => {

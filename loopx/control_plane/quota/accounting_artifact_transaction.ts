@@ -109,7 +109,7 @@ export interface QuotaAccountingArtifactCommitRequest {
   expectedIndexDigest: string | null;
   goalRef?: JsonObject;
   indexLockHeld?: boolean;
-  matchesRetainedRequest?: (record: JsonObject) => boolean;
+  matchesRetainedRequest?: (record: JsonObject, digest: string, sourceRoot: string | null) => boolean;
   digestAtRuntimeRoot?: (runtimeRoot: string) => string;
   prepare: (
     context: QuotaAccountingArtifactPrepareContext,
@@ -1395,7 +1395,7 @@ export interface QuotaAccountingArtifactVerifyRequest {
   requestDigest: string;
   goalRef?: JsonObject;
   indexLockHeld?: boolean;
-  matchesRetainedRequest?: (record: JsonObject) => boolean;
+  matchesRetainedRequest?: (record: JsonObject, digest: string, sourceRoot: string | null) => boolean;
   digestAtRuntimeRoot?: (runtimeRoot: string) => string;
 }
 
@@ -1456,7 +1456,7 @@ export async function verifyCommittedQuotaAccountingArtifactTransaction(
     if (
       existingReceipt.effect_id !== request.effectId ||
       (existingReceipt.request_digest !== request.requestDigest &&
-        request.matchesRetainedRequest?.(existingReceipt.record) !== true &&
+        request.matchesRetainedRequest?.(existingReceipt.record, existingReceipt.request_digest, sourceRoot) !== true &&
         !relocatedDigestMatches)
     ) {
       return {
@@ -1589,7 +1589,7 @@ export async function commitQuotaAccountingArtifactTransaction(
       if (
         existingReceipt.effect_id !== request.effectId ||
         (existingReceipt.request_digest !== request.requestDigest &&
-          request.matchesRetainedRequest?.(existingReceipt.record) !== true &&
+          request.matchesRetainedRequest?.(existingReceipt.record, existingReceipt.request_digest, sourceRoot) !== true &&
           !relocatedDigestMatches)
       ) {
         return {
