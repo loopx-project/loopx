@@ -604,6 +604,20 @@ def _document_factory(
 
 
 @contextmanager
+def host_registry_snapshot(path: Path, *, operation: str) -> Iterator[tuple[dict[str, Any], dict[str, str]]]:
+    """Read profile, authority and witness once under the existing transaction lock."""
+    def check(document: _ProjectRegistryDocument) -> None:
+        if document.payload.get("profile_id") == SOURCE_SESSION_PROFILE_ID:
+            _require_source_session_writer(document)
+        else:
+            _require_supported_writer(document)
+
+    with _registry_transaction(path, operation=operation, create_document=None, require_writer=check) as tx:
+        # No commit handle escapes. This document is private to the read.
+        yield tx._document.payload, tx.source_read_witness()
+
+
+@contextmanager
 def project_registry_transaction(
     path: Path,
     *,
