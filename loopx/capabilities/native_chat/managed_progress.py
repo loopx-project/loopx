@@ -251,7 +251,7 @@ def _committed_no_spend_accounted(
 
 def _committed_progress(
     controller: ChatRuntimeController, turn: Mapping[str, object], failure: Mapping[str, object] | None,
-    *, held: Mapping[str, object] | None = None,
+    *, held: Mapping[str, object] | None = None, saved: Mapping[str, Any] | None = None,
 ) -> ProgressReadback | None:
     """An independent repair needs both original effects in addition to the journal."""
     from ...cli_commands.turn_settlement_probes import read_original_settlement
@@ -264,9 +264,20 @@ def _committed_progress(
     registry, root, identity, journal = matched
     plan = journal["plan"]
     result = execution_payload(plan, journal, execute=True, replayed=True, effects=empty_turn_effects())
+    original = _original_task(turn, failure if failure is not None else (saved or result))
+    if failure is None and "advancement_choices" in original["request"]:
+        # The journal predates the Chat reply. Forward only its selected-work
+        # binding, never the work context or a synthetic model invocation.
+        choice = plan["work_contract"]["action_selection_qualification"]
+        original["journal_selection"] = {
+            **_fields(choice, "schema_version", "state", "requested_todo_id"),
+            "selected_todo": _fields(choice["selected_todo"], "todo_id"),
+        }
+        if saved is not None:
+            original.setdefault("agent_selection", None)  # A saved result must include the choice.
     receipt = ValidatedTurnReceipt.from_execution(
         result, interrupted=failure if failure is not None and failure.get("ok") is not True else None,
-        original_task=_original_task(turn, failure if failure is not None else result),
+        original_task=original,
         retirement={"preparation": plan["work_contract"].get("execution_preparation"), "lease": held,
                     "turn_instance_id": identity.turn_instance_id} if held is not None else None,
     )
@@ -287,17 +298,25 @@ def _lost_reply(
     controller: ChatRuntimeController, store: ChatSessionStore, turn: Mapping[str, Any],
 ) -> ProgressReadback | None:
     """The Chat worker exited without returning a native receipt. Never infer a retry."""
-    from .managed_retry import _interruption_trace
+    from .managed_retry import _interruption_trace, advancement_operation, choice_operation, owns_attempt
 
     request = turn.get("loopx_request")
     client = turn.get("client_turn_id")
     if (turn.get("status") != "failed" or turn.get("error_code") not in ("execution_worker_exited", "server_restarted")
             or turn.get("response") is not None or turn.get("_automatic_continuation") is not True
             or not isinstance(client, str) or not client.startswith("managed.advancement.")
-            or not isinstance(request, Mapping) or request.get("work_kind") != "native_turn"
-            or request.get("operation") != "native_turn" or not request.get("todo_id") or "advancement_choices" in request
-            or request.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
-            or not same_managed_session(turn, store, status="failed")):
+            or not isinstance(request, Mapping) or not same_managed_session(turn, store, status="failed")):
+        return None
+    choices = request.get("advancement_choices")
+    if "advancement_choices" in request:
+        if not isinstance(choices, dict) or len(choices) < 2 or not all(isinstance(v, str) for v in choices.values()):
+            return None
+        slot = advancement_operation(client, choice_operation(choices))
+    else:
+        if not request.get("todo_id") or client.startswith("managed.advancement.choice."):
+            return None
+        slot = client.removeprefix("managed.")
+    if not slot or not owns_attempt(request["actor"], turn, slot, choices, todo_id=None if choices else request["todo_id"]):
         return None
     events = store.recovery_events(
         turn["session_id"], turn["turn_id"], compaction_revision=turn.get("event_compaction_revision"),
@@ -306,12 +325,12 @@ def _lost_reply(
         return None
     # The exit may bracket delivery of the Chat event. A present receipt must
     # agree with Core, but cannot replace the journal and both Quota effects.
-    recovered = _committed_progress(controller, turn, None)
     results = [e["payload"] for e in events if e["kind"] == "native_loopx.result"]
+    if len(results) > 1 or (results and (not isinstance(results[0], Mapping) or results[0].get("ok") is not True)):
+        return None
+    recovered = _committed_progress(controller, turn, None, saved=results[0] if results else None)
     if not results or not recovered:
         return recovered
-    if len(results) != 1 or not isinstance(results[0], Mapping) or results[0].get("ok") is not True:
-        return None
     fields = ("schema_version", "status", "result_kind", "resume_turn_key", "receipt")
     return recovered if all(results[0].get(k) == recovered.execution.get(k) for k in fields) else None
 
