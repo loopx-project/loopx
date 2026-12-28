@@ -54,6 +54,47 @@ test('a bound Goal has compact progress and its real lifecycle, while a missing 
   } finally { await act(async () => renderer?.unmount()); }
 });
 
+test('the overview keeps the saved title and drops live Goal data until the same conversation is verified again', async context => {
+  const current = goal('river');
+  const binding = { goalId: current.goalId, goalTitle: 'Willow refuge', goalInstanceId: 'old', basis: 'workbench' };
+  const info = { goalId: current.goalId, goalTitle: 'Willow refuge', basis: 'workbench', source: 'test' };
+  const thread = { id: 'river-thread', status: 'idle', loopx: binding, loopxInfo: info } as Thread;
+  const card = (selected: Thread) => createElement(LoopxGoalGroup, {
+    token: undefined, thread: selected, goal: current, attention: attention('river', 1), onChanged() {},
+  });
+  for (const [name, link, summary, badge] of [
+    ['missing summary', binding, { ...info, missing: true }, 'sidebar.loopxDeleted'],
+    ['missing binding', { ...binding, goalMissing: true }, { ...info, goalTitle: current.title }, 'sidebar.loopxDeleted'],
+    ['unverified instance', binding, { ...info, instanceUnverified: true }, 'loopx.goal.status.unknown'],
+  ] as const) {
+    await context.test(name, async () => {
+      const saved = globalThis.fetch;
+      let reads = 0;
+      globalThis.fetch = async () => { reads++; return Response.json({ binding, state: null, freshness: 'fresh' }); };
+      let renderer: ReactTestRenderer | undefined;
+      try {
+        await act(async () => { renderer = create(card({ ...thread, loopx: link, loopxInfo: summary } as Thread)); await tick(); });
+        const isolated = () => {
+          const view = JSON.stringify(renderer!.toJSON());
+          assert.match(view, /Willow refuge/);
+          assert.doesNotMatch(view, /Goal river|Choose the approach|Prepare the next step|3\/5/);
+          assert.equal(renderer!.root.findByProps({ className: 'loopx-status-text' }).children[0], t(badge));
+          assert.equal(renderer!.root.findAllByType('button').length, 0);
+        };
+        isolated();
+        assert.equal(reads, 0);
+        await act(async () => { renderer!.update(card(thread)); await tick(); });
+        assert.equal(reads, 1);
+        assert.match(JSON.stringify(renderer!.toJSON()), /Goal river/);
+        assert.equal(renderer!.root.findByType(GoalLifecycle).props.goal, current);
+        await act(async () => { renderer!.update(card({ ...thread, loopx: link, loopxInfo: summary } as Thread)); await tick(); });
+        isolated();
+        assert.equal(reads, 1);
+      } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+    });
+  }
+});
+
 test('the steward groups owner work separately, folds stopped Goals, and preserves folding on refresh', async () => {
   const p = { ...props(), goals: [goal('need'), goal('work'), goal('stopped', 'stopped')], attention: [attention('need', 1), attention('work')] };
   let renderer: ReactTestRenderer | undefined;
