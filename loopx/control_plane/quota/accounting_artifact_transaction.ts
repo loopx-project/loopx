@@ -2,7 +2,7 @@ import { createHash, type Hash } from "node:crypto";
 import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import type { JsonObject } from "../effect_program.ts";
+import { settlementIdentity, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   appendJsonLine,
@@ -384,6 +384,7 @@ async function scanQuotaAccountingIndex(
   let byteLength = 0;
   let lastByte = -1;
   let lineNumber = 0;
+  let unlocatedSpend = false;
   let prefixEndsWithNewline = false;
   let prefixDigestAtCheckBytes: string | null =
     checkBytes === 0 ? `sha256:${hasher.copy().digest("hex")}` : null;
@@ -431,7 +432,11 @@ async function scanQuotaAccountingIndex(
       record.classification === contract.classification
     ) {
       const candidate = matchEffectIdentity(contract, record, options.effectId);
-      if (candidate.kind !== "absent") resolution = candidate;
+      if (candidate.kind !== "absent") {
+        resolution = candidate;
+      } else if (options.kind === "spend" && !unlocatedSpend) {
+        unlocatedSpend = claimsUnlocatedSpend(record, options.effectId, options.goalRef ?? null);
+      }
     }
   };
 
@@ -499,10 +504,18 @@ async function scanQuotaAccountingIndex(
     prefixEndsWithNewline,
     hasher,
     records,
-    // Scanning is forward-only. Match the last reference, then validate
-    // its owner after the caller has compared the complete index digest.
-    resolveEffect: () => contract === null ? { kind: "absent" }
-      : checkEffectOwner(contract, resolution, options.goalRef ?? null),
+    // Preserve the caller's digest check and the latest explicit owner's precedence.
+    resolveEffect: () => {
+      if (!contract) return { kind: "absent" };
+      const result = checkEffectOwner(contract, resolution, options.goalRef ?? null);
+      if (!unlocatedSpend || result.kind === "conflict") return result;
+      // Keep historical index-only lookups on the last explicit legacy row.
+      if (result.kind === "matched" && result.record.quota_spend_commit === undefined) return result;
+      return {
+        kind: "conflict", reasonCode: "effect_id_conflict",
+        reason: "a quota debit for this Turn lacks an explicit effect reference",
+      };
+    },
     parseError,
   };
 }
@@ -642,6 +655,29 @@ function effectIdentityValue(
     return { value: null, malformed: true };
   }
   return { value: value.trim(), malformed: false };
+}
+
+// A historical row can still charge the ledger via its JSON artifact. Its
+// Turn binding can rule out an absent debit, but cannot authenticate replay.
+function claimsUnlocatedSpend(record: JsonObject, effectId: string, goalRef: JsonObject | null): boolean {
+  if (!effectId.endsWith("#quota_spend") || effectIdentityValue(record.effect_ref).value ||
+      effectIdentityValue(jsonObject(record.quota_spend_commit)?.effect_id).value) return false;
+  if (goalRef === null ? record.goal_ref !== undefined : !sameGoalRef(jsonObject(record.goal_ref), goalRef)) {
+    return false;
+  }
+  const nested = effectIdentityValue(jsonObject(record.settlement_identity)?.effect_id).value;
+  if (nested && `${nested}#quota_spend` === effectId) return true;
+  const goal = effectIdentityValue(record.goal_id).value;
+  const agent = effectIdentityValue(record.agent_id).value;
+  const turn = effectIdentityValue(record.turn_instance_id).value;
+  const todo = effectIdentityValue(record.todo_id).value;
+  const replan = effectIdentityValue(record.replan_obligation_id).value;
+  if (!goal || !agent || !turn || Boolean(todo) === Boolean(replan) || record.work_lane_obligation_id) return false;
+  const identity = settlementIdentity({
+    goal_id: goal, agent_id: agent.toLowerCase().replace(/\s+/g, "-"), turn_instance_id: turn,
+    todo_id: todo?.toLowerCase(), replan_obligation_id: replan,
+  });
+  return `${identity.effect_id}#quota_spend` === effectId;
 }
 
 function matchEffectIdentity(

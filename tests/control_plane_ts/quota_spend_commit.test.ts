@@ -1350,6 +1350,70 @@ test("concurrent settlement retries share one debit across quota observation cha
   assert.equal(await readFile(indexPath, "utf8"), originalRows);
 });
 
+test("an unlocated Turn debit blocks repair and cannot certify replay", async t => {
+  const root = await tempRuntime(t);
+  const binding = {
+    goal_id: goalId, agent_id: "codex-main-control", todo_id: "todo_original",
+    turn_instance_id: "turn-original",
+  };
+  const identity = settlementIdentityPayload(binding);
+  const effect = `${identity.effect_id}#quota_spend`;
+  const params = request(root, {
+    effect_id: effect, preview: preview({...binding, settlement_identity: identity}),
+  });
+  const written = await evaluateQuotaSpendCommit(params);
+  assert.equal(written.status, "written");
+  const path = String(written.payload.index_path);
+  const one = await readFile(path, "utf8");
+  const row = requireJsonObject(JSON.parse(one), "indexed spend");
+  delete row.effect_ref;
+  delete row.quota_spend_commit;
+  const line = (fields: Record<string, unknown>) => JSON.stringify(fields) + "\n";
+  const replay = () => evaluateQuotaSpendCommit(replayRequest(root, effect));
+  for (const legacy of [
+    line({...row, turn_instance_id: undefined}),
+    line({...row, settlement_identity: undefined}),
+  ]) {
+    for (const content of [legacy, legacy + one, one + legacy]) {
+      await writeFile(path, content);
+      await assert.rejects(evaluateQuotaSpendCommit(params), {code: "effect_id_conflict"});
+      assert.equal((await replay()).reason_code, "effect_id_conflict");
+      assert.equal((await evaluateQuotaSpendCommit({...params, operation: "verify_committed"})).reason_code,
+        "effect_id_conflict");
+      assert.equal(await readFile(path, "utf8"), content);
+    }
+  }
+  const other = line({...row, turn_instance_id: "another", settlement_identity: undefined});
+  const foreign = line({...row, goal_ref: {goal_id: goalId, goal_instance_id: instanceB}});
+  await writeFile(path, other + foreign + one);
+  assert.equal((await replay()).status, "replayed");
+  assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+  assert.equal(await readFile(path, "utf8"), other + foreign + one);
+});
+
+test("a replan claim prevents fresh debit creation after the digest check", async t => {
+  const root = await tempRuntime(t);
+  const row = {
+    classification: "quota_slot_spent", goal_id: goalId, agent_id: "codex-main-control",
+    replan_obligation_id: "replan-0123456789abcdef", turn_instance_id: "turn-replan",
+  };
+  const ref = `${settlementIdentityPayload(row).effect_id}#quota_spend`;
+  const index = join(spendRunsDir(root), "index.jsonl");
+  await mkdir(spendRunsDir(root), { recursive: true });
+  const content = JSON.stringify(row) + "\n";
+  await writeFile(index, content);
+  const params = request(root, {effect_id: ref});
+  const stale = await evaluateQuotaSpendCommit(params);
+  assert.equal(stale.reason_code, "index_digest_conflict");
+  const fresh = await evaluateQuotaSpendCommit({...params, expected_index_digest: stale.index_digest});
+  assert.equal(fresh.reason_code, "effect_id_conflict");
+  assert.equal(await readFile(index, "utf8"), content);
+
+  // A historical explicit lookup without a transaction still uses its last match.
+  await writeFile(index, content + JSON.stringify({...row, effect_ref: ref}) + "\n");
+  assert.equal((await evaluateQuotaSpendCommit(replayRequest(root, ref))).status, "replayed");
+});
+
 test("concurrent exact-effect retries serialize to one spend", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const params = request(runtimeRoot);
