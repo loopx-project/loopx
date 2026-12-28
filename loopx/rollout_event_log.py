@@ -544,6 +544,28 @@ class RolloutAppendPreconditionChanged(RuntimeError):
     """The proposed transition needs to be recomputed before append."""
 
 
+def _sync_rollout_parent(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _sync_existing_rollout_log(path: Path) -> None:
+    # A complete line can survive a writer exit before fsync. Never create
+    # a missing log or complete a torn tail while confirming a replay.
+    with _open_rollout_log(path, "rb") as handle:
+        os.fsync(handle.fileno())
+    _sync_rollout_parent(path)
+
+
+def sync_rollout_replay(path: Path) -> None:
+    with exclusive_cross_runtime_file_lock(path, operation="sync_rollout_replay"):
+        _sync_existing_rollout_log(path)
+
+
 def append_rollout_event_once(
     log_path: Path,
     event: Mapping[str, Any],
@@ -571,6 +593,7 @@ def append_rollout_event_once(
     event_id = str(payload.get("event_id") or "").strip()
     if not event_id:
         raise ValueError("rollout event_id is required")
+    settlement = payload.get("event_kind") == "quota_spend"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_cross_runtime_file_lock(
         log_path, operation="append_rollout_event_once"
@@ -582,19 +605,24 @@ def append_rollout_event_once(
                 continue
             if not isinstance(existing, dict):
                 continue
-            if (
+            same_identity = (
                 all(existing.get(field) == payload.get(field) for field in fields)
                 and ("goal_ref" in existing) == ("goal_ref" in payload)
                 and existing.get("goal_ref") == payload.get("goal_ref")
-            ):
-                return existing, False
-            if existing.get("event_id") == event_id:
-                if _idempotency_body(existing) == _idempotency_body(payload):
-                    return existing, False
-                raise ValueError(f"conflicting rollout event_id: {event_id}")
+            )
+            if not same_identity:
+                if existing.get("event_id") != event_id:
+                    continue
+                if _idempotency_body(existing) != _idempotency_body(payload):
+                    raise ValueError(f"conflicting rollout event_id: {event_id}")
+            if settlement:
+                _sync_existing_rollout_log(log_path)
+            return existing, False
         if precondition is not None:
             precondition()
         _append_rollout_event_line(log_path, payload)
+        if settlement:
+            _sync_rollout_parent(log_path)
     return payload, True
 
 

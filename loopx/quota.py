@@ -1354,6 +1354,17 @@ def spend_quota_slot(
             no_spend = progress.get("no_spend") is True or (
                 progress.get("closeout_kind") == "capability_duty_retired_no_spend"
             )
+            if execute and not no_spend:
+                from .rollout_event_log import rollout_event_log_path, sync_rollout_replay
+
+                try:
+                    sync_rollout_replay(rollout_event_log_path(runtime_root, safe_goal_id))
+                except OSError:
+                    return _spend_slot_reply(
+                        ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
+                        identity=identity, receipt_repair_required=True,
+                        reason="quota receipt sync failed; retry the same Turn settlement",
+                    )
             return _spend_slot_reply(
                 ok=True, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
                 identity=identity, settlement_result=spent_result, idempotent_replay=True,
