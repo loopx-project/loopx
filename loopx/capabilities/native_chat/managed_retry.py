@@ -707,6 +707,24 @@ def recovery_probe(
                 source["inspection"] = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
                 )
+        # Older Turn errors lost the code between selection and claim. A
+        # missing journal alone cannot rule out an already committed claim.
+        if (selection_only and "error_code" not in native and native["agent_selection"].get("todo_id")
+                and journal == "absent" and not interrupted):
+            from .steward_commands import native_claim_operation, native_command
+
+            claim = native_claim_operation(prior["turn_id"])
+            try:
+                receipt = native_command(service.controller, [
+                    "todo", "receipt", "--goal-id", actor["goal_id"], "--operation-id", claim,
+                ])
+            except (ValueError, RuntimeError, OSError):
+                return False
+            observed["claim_missing"] = (
+                receipt.get("status") == "missing" and receipt.get("operation_id") == claim
+                and receipt.get("goal_id") == actor["goal_id"] and receipt.get("decision_read_from_provider") is True
+                and receipt.get("legacy_fallback_used") is False
+            )
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
             **({"selection_source": source} if source else {}),
             **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
