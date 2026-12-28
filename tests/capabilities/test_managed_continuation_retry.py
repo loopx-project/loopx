@@ -781,6 +781,41 @@ def test_unbound_choice_quota_exhausted_with_local_hook_observation_recovers(suf
         assert denied_u["retry_allowed"] is False
 
 
+def test_stale_selection_requires_unbound_offer_and_exact_trace_for_delayed_retry():
+    admit, slot, _, session, goal, request, prior, native = _unbound_choice_fixture(
+        suffix=".precommit-retry", error_code="quota_canonical_source_changed", local_hook_write=False,
+    )
+    native["agent_selection"]["todo_id"] = "todo_alpha"
+    early = int(datetime(2026, 12, 24, 16, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def check(**facts):
+        return admit("collaboration.session.managed_turn.admit", {
+            "session": session, "goal": goal, "goal_active": True, "queued_turn_count": 0, "request": request,
+            "continuation_retry": {
+                "quota_recovery": True, "prior": prior, "journal": "absent", "now_ms": early + 240_000,
+                "selection_event": native, **facts,
+            },
+        })
+
+    assert check(now_ms=early)["next_eligible_at_ms"] > early
+    assert check()["retry_operation"] == slot + ".quota-retry.1"
+    for facts in ({"selection_event": None}, {"selection_event": {**native, "mode": "dry_run"}},
+                  {"journal": "unknown"}, {"journal": "present"}):
+        assert check(**facts)["retry_allowed"] is False
+    for target, updates in (
+        (prior, {"upstream_turn_id": "worker"}), (prior, {"delta_count": 1}),
+        (native["agent_selection"], {"todo_id": "todo_foreign"}),
+        (native["effects"], {"state_written": True}), (native["effects"], {"quota_spent": True}),
+        (native, {"receipt": {}}), (native, {"selection_rejection": {}}),
+        (native, {"error_code": "unknown"}),
+    ):
+        before = target.copy()
+        target.update(updates)
+        assert check()["retry_allowed"] is False
+        target.clear()
+        target.update(before)
+
+
 def test_unbound_choice_selection_rejected_recovers_with_backoff_and_fails_closed():
     admit, base_op, op, session, goal, request, prior, native = _unbound_choice_fixture(
         suffix=".precommit-retry", error_code="turn_todo_selection_rejected",
@@ -913,6 +948,8 @@ def test_pump_backs_off_idle_and_scheduled_sessions_and_resets_on_wake(monkeypat
 
 
 def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monkeypatch):
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
+
     stopped = "2026-01-01T00:00:00Z"
     end_ms = int(datetime.fromisoformat(stopped).timestamp() * 1000)
 
@@ -989,14 +1026,7 @@ def test_consecutive_incomplete_result_waits_recheck_after_bounded_cooldown(monk
             decision_for=dec_for,
             on_wait=observe,
             wake_decision={"selected_todo": {"todo_id": nominated}},
-            index=SimpleNamespace(
-                attempt_count=count,
-                prior_progress=lambda *_a: {},
-                has_later_attempt=lambda *_a: False,
-                missing_attempt_is_gap=lambda *_a: False,
-                unretried_progress=lambda *_a: False,
-                has_later_quota_retry=lambda *_a: False,
-            ),
+            index=ManagedHistory(attempt_count=count),
         )
         return op, rechecked, waits
 

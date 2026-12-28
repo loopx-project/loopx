@@ -13,12 +13,14 @@ import time
 from typing import Any
 
 from ..command_invocation import managed_todo_read
+from ..control_plane.runtime.startup_timing import turn_stage
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.turn_driver import codex_cli
 from ..control_plane.turn_driver.lane_fence import agent_lane_lock
 from ..control_plane.work_items.action_selection_contract import parse_todo_choice
 from ..turn_identity import mint_turn_instance_id, normalize_turn_instance_id
+from .context_machine import OpeningRetention, capture_context_recovery
 from .turn_cadence import choice_start_id, managed_cadence_start
 from .turn_decision import FreshTurnDecisionOwner, TurnChoiceRequired, resolve_turn_read
 
@@ -28,7 +30,7 @@ class NativeTaskSelector:
     observe: Callable[[str, Callable[[], AbstractContextManager[None]], Callable[[Mapping[str, Any]], None]], str]
     automatic_ids: tuple[str, ...] = ()
     still_eligible: Callable[[str, Mapping[str, Any]], bool] | None = None
-    local_reader: bool = False
+    opening: OpeningRetention | None = None
 
     def allows(self, decision: Mapping[str, Any]) -> bool:
         todo_id = (decision.get("selected_todo") or {}).get("todo_id")
@@ -129,7 +131,7 @@ def resolve_fresh_turn(
             prompt = _choice_prompt(
                 args, decision, registry_path, runtime_root, goal_ref,
                 automatic_ids=native_selector.automatic_ids if native_selector else (),
-                local_member=native_selector is not None and native_selector.local_reader,
+                opening=native_selector.opening if native_selector else None,
             )
             codex_choice = None
             if native_selector is not None:
@@ -203,6 +205,7 @@ def resolve_fresh_turn(
             raise
 
 
+@turn_stage("selector")
 def _native_choice(
     selector: NativeTaskSelector, admission: FirstPartyHostGoalAdmission, choice: AgentChoice, prompt: str,
     decision: Mapping[str, Any], turn_instance_id: str,
@@ -248,7 +251,7 @@ def _selection_admission(
 
 
 def _selection_context(
-    facts: dict[str, Any], *, local_reader: bool, runtime_root: Path, admitted: bool,
+    facts: dict[str, Any], *, runtime_root: Path, opening: OpeningRetention | None, enabled: bool,
 ) -> str:
     """Only project the selector's read-only view. Choice admission still reads fresh Quota."""
     from ..control_plane.turn_driver.native_context_profile import (
@@ -256,17 +259,17 @@ def _selection_context(
     )
 
     inline = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
-    if (not admitted or not local_reader
+    if (not enabled
             or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off" or not private_capture_supported()
             or len(inline.encode("utf-8")) <= NATIVE_CONTEXT_LARGE_OUTPUT_BYTES):
         return inline
 
     from ..control_plane.quota.turn_envelope import prepare_progressive_context
-    from .context_machine import capture_context_recovery
 
     # Save the already filtered choices, never the pre-filter authorization packet.
-    source = {"ok": admitted, **facts}
-    capture = capture_context_recovery(source, runtime_root=runtime_root, index_and_select=False)
+    source = {"ok": True, **facts}
+    publish = opening.capture if opening is not None else capture_context_recovery
+    capture = publish(source, runtime_root=runtime_root, index_and_select=False)
     if not capture.get("command"):
         return inline
     try:
@@ -284,7 +287,7 @@ def _selection_context(
 
 def _choice_prompt(
     args: argparse.Namespace, decision: Mapping[str, Any], registry_path: Path, runtime_root: Path,
-    goal_ref: Mapping[str, Any] | None, *, automatic_ids: tuple[str, ...] = (), local_member: bool = False,
+    goal_ref: Mapping[str, Any] | None, *, automatic_ids: tuple[str, ...] = (), opening: OpeningRetention | None = None,
 ) -> str:
     facts = {key: decision[key] for key in (
         "goal_id", "planning_horizon", "action_portfolio", "latest_run_recommended_action", "active_state_next_action",
@@ -308,7 +311,7 @@ def _choice_prompt(
             ]
             facts["action_portfolio"] = {"suggested_actions": suggestions}
         discovery = "Choose only from automatic_todo_ids for this continuation. "
-    if local_member and decision.get("goal_id") == args.goal_id:
+    if opening is not None and decision.get("goal_id") == args.goal_id:
         from ..control_plane.quota.turn_envelope import selection_inbox
 
         incoming = selection_inbox(decision, args.agent_id)
@@ -331,8 +334,7 @@ def _choice_prompt(
     )
     if handoff_header:
         header = f"{header} {handoff_header}"
-    return (
-        header + "\n"
-        + _selection_context(facts, local_reader=local_member or args.host in {"codex-cli", "oar"},
-                             runtime_root=runtime_root, admitted=decision.get("ok") is True)
+    return header + "\n" + _selection_context(
+        facts, runtime_root=runtime_root, opening=opening,
+        enabled=decision.get("ok") is True and (opening is not None or args.host in {"codex-cli", "oar"}),
     )

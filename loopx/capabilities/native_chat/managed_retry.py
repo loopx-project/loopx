@@ -144,36 +144,31 @@ def _retry_across_executors(
                for source, target, _ in _executor_handoffs(session))
 
 
-def _selection_rejected_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
-    if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
-        return False
-    native = completed_native_execution(turn) or {}
-    choice = native.get("agent_selection")
-    refusal = native.get("selection_rejection")
-    effects = native.get("effects")
+def _selector_event(native: Mapping[str, Any]) -> bool:
+    # Preserve the event boundary before projecting away provider prose. Core
+    # decides whether a proposed ID ever became a binding.
+    choice, effects = native.get("agent_selection"), native.get("effects")
     return (
-        native.get("ok") is False
-        and native.get("error_code") == "turn_todo_selection_rejected"
-        and isinstance(choice, Mapping) and choice.get("host_invoked") is True
-        and isinstance(choice.get("todo_id"), str) and bool(choice.get("todo_id"))
-        and isinstance(refusal, Mapping)
-        and refusal.get("state") == "rejected"
-        and refusal.get("recovery_action") == "reenter_guard_without_selection"
-        and refusal.get("requested_todo_id") == choice.get("todo_id")
-        and isinstance(effects, Mapping) and effects.get("quota_spent") is False
+        isinstance(choice, Mapping)
+        and (choice.get("host_invoked") is True
+             or (choice.get("host_invoked") is False and isinstance(effects, Mapping)
+                 and effects.get("state_written") is True))
+        and set(native) <= {
+            "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
+            "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
+            "action_portfolio", "selection_rejection",
+        }
     )
 
 
 def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
     if not operation.startswith("advancement.choice.") or turn.get("_automatic_continuation") is not True:
         return False
-    if _selection_rejected_unbound_choice(operation, turn):
-        return True
     native = completed_native_execution(turn) or {}
+    selection = native.get("agent_selection")
     return (turn.get("status") == "interrupted" or (
-        native.get("ok") is False
-        and isinstance(native.get("agent_selection"), Mapping)
-        and native["agent_selection"].get("todo_id") is None))
+        native.get("ok") is False and isinstance(selection, Mapping)
+        and (selection.get("todo_id") is None or _selector_event(native))))
 
 
 def _quota_exhausted_unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
@@ -269,9 +264,9 @@ def retry_candidate(
             # separately before a later observation window may open.
             return None, existing
         if (suffix in (ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX)
-                and selecting
-                and (_quota_exhausted_unbound_choice(retry, existing)
-                     or _selection_rejected_unbound_choice(retry, existing))):
+                and receiver_choice
+                and (_is_quota_exhausted_native(existing_native)
+                     or existing_native["agent_selection"].get("todo_id") is not None)):
             # Bounded pre-commit/admission retries hit quota or an unbound selection refusal;
             # hand the verified unbound attempt to numbered .quota-retry.<N> recovery.
             return None, existing
@@ -621,22 +616,7 @@ def recovery_probe(
                     or not isinstance(events[-2].get("payload"), Mapping)):
                 return False
             native = events[-2]["payload"]
-        # Pass selection evidence intact to Core. Only Core classifies the refusal.
-        selection = native.get("agent_selection")
-        effects = native.get("effects")
-        # Zero-write preflight failures retain the regular admission path,
-        # including a planned Turn key on lock contention.
-        before_selection = (isinstance(selection, Mapping) and selection.get("host_invoked") is False
-                            and isinstance(effects, Mapping) and effects.get("state_written") is True)
-        selection_only = bool(
-            choices and isinstance(selection, Mapping) and selection.get("todo_id") is None
-            and (selection.get("host_invoked") is True or before_selection)
-            and set(native) <= {
-                "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
-                "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
-                "action_portfolio",
-            }
-        )
+        selection_only = bool(choices and _selector_event(native))
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         oar_input_refused = (
@@ -727,6 +707,24 @@ def recovery_probe(
                 source["inspection"] = inspect_loopx_turn_journal(
                     root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
                 )
+        # Older Turn errors lost the code between selection and claim. A
+        # missing journal alone cannot rule out an already committed claim.
+        if (selection_only and "error_code" not in native and native["agent_selection"].get("todo_id")
+                and journal == "absent" and not interrupted):
+            from .steward_commands import native_claim_operation, native_command
+
+            claim = native_claim_operation(prior["turn_id"])
+            try:
+                receipt = native_command(service.controller, [
+                    "todo", "receipt", "--goal-id", actor["goal_id"], "--operation-id", claim,
+                ])
+            except (ValueError, RuntimeError, OSError):
+                return False
+            observed["claim_missing"] = (
+                receipt.get("status") == "missing" and receipt.get("operation_id") == claim
+                and receipt.get("goal_id") == actor["goal_id"] and receipt.get("decision_read_from_provider") is True
+                and receipt.get("legacy_fallback_used") is False
+            )
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
             **({"selection_source": source} if source else {}),
             **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
@@ -773,7 +771,7 @@ def quota_recovery_probe(
             return None
         source = None
         if (pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
-                and prior.get("error_code") == "resume_failed"):
+                and prior.get("error_code") in ("resume_failed", "model_auth_unavailable")):
             # A subsequent direct reply owns the gap. Never resurrect an older
             # failure or infer a pair from a missing/truncated message tail.
             tail = service.store.previous_reply_turns(sid, errors_only=True, limit=2)
@@ -822,6 +820,13 @@ def quota_recovery_probe(
                 )
             elif journal != "absent":
                 return None
+        selection_trace = False
+        if choices and _selector_event(native) and native["agent_selection"].get("todo_id") is not None:
+            events = service.store.recovery_events(
+                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
+            )
+            selection_trace = (_only_selection_or_preparation(events, native)
+                               and events[-1].get("payload") == {"response": prior.get("response")})
         projected = _retry_result(native, quota_worker=quota and not choices)
         if quota or native.get("error_code") == "turn_todo_selection_rejected":
             reset = _quota_reset_seconds(native)
@@ -844,6 +849,7 @@ def quota_recovery_probe(
             pre_dispatch_recovery=pre_dispatch,
             inspection=inspection,
             **({"preparation_source": source} if source else {}),
+            **({"selection_event": projected} if selection_trace else {}),
         )
         if due is not None:
             record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due, reason=reason)
@@ -1098,9 +1104,17 @@ def _owned_execution(
 ) -> Mapping[str, Any]:
     """Check original Chat ownership before asking the Turn controller about a fresh wake."""
     result = completed_native_execution(turn)
+    return result if result and owns_attempt(actor, turn, operation, choices, todo_id=todo_id) else {}
+
+
+def owns_attempt(
+    actor: Mapping[str, Any], turn: Mapping[str, Any], operation: str, choices: Mapping[str, str] | None,
+    *, todo_id: str | None,
+) -> bool:
+    """Check request ownership independently of whether this attempt produced a reply."""
     request = turn.get("loopx_request")
     client = turn.get("client_turn_id")
-    if (not result or turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
+    return not (turn.get("session_id") != actor.get("session_id") or turn.get("origin") != "native_loopx"
             or turn.get("loopx_execution") is not True or turn.get("_automatic_continuation", True) is not True
             or not isinstance(request, Mapping) or request.get("actor") != actor or request.get("todo_id") != todo_id
             or request.get("operation") != "native_turn" or request.get("work_kind") != "native_turn"
@@ -1109,9 +1123,7 @@ def _owned_execution(
             or not client.startswith("managed." + operation)
             or not is_advancement_attempt_suffix(client[len("managed." + operation):])
             or request.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
-            or has_steward_delivery_output(turn)):
-        return {}
-    return result
+            or has_steward_delivery_output(turn))
 
 
 def owned_choice_execution(
@@ -1160,8 +1172,9 @@ def _open_writeback_lock_timeout_unsettled(
 
 def _choice_needs_progress(execution: Mapping[str, Any]) -> bool:
     """Fetch evidence for the controller, which alone decides whether a stop can clear."""
-    return ("status" not in execution or execution.get("result_kind") in ("repair_required", "validation_failed")
-            or _is_quota_exhausted_native(execution))
+    return "status" not in execution or execution.get("result_kind") in (
+        "repair_required", "validation_failed", "host_failure",
+    )
 
 
 def progress_after_failed_choice(
@@ -1250,7 +1263,7 @@ def task_stop_observation(
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     needs_window = (_choice_needs_progress(execution)
-                    or execution.get("result_kind") in ("wait", "user_action_required", "host_failure")
+                    or execution.get("result_kind") in ("wait", "user_action_required")
                     or needs_settlement_journal(execution))
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
@@ -1295,7 +1308,7 @@ def _journal_observation(
         return None
     try:
         goal = validate_goal_id_path_segment(actor["goal_id"])
-        _, root = native_goal_source(controller, goal)
+        registry, root = native_goal_source(controller, goal)
         journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
         if not journal or journal.get("settlement_result") != execution.get("settlement_result"):
             return None
@@ -1368,6 +1381,21 @@ def _journal_observation(
                     validation=journal["task_validation"], host_kind=journal["host_result"]["result_kind"],
                     cited=stride["reference_context_id"], cited_obligation=stride["reference_obligation_id"],
                 )
+            if "status" not in execution and proof["recovery_decision"].get("resume_from") == "durable_writeback":
+                from ...cli_commands.turn_settlement_probes import read_original_settlement
+                from ...control_plane.effect_program import SettlementIdentity
+                from .managed_progress import writeback_facts
+
+                bound = SettlementIdentity(goal, actor["agent_id"], None, facts["request_instance"],
+                                           replan_obligation_id=facts["obligation"])
+                if (bound.as_dict() != facts["identity"]
+                        or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+                    return None
+                readback = read_original_settlement(runtime_root=root, registry_path=registry,
+                                                    goal_ref=plan.get("goal_ref"), settlement_identity=bound)
+                facts.update(writeback_facts(readback, bound, journal.get("effect_attempts") or {}))
+                facts["journal_result_kind"] = journal["result_kind"]
+                facts["inspection"]["last_recovery"] = proof["last_recovery"]
         return facts
     except (KeyError, OSError, ValueError, TypeError, RuntimeError):
         # Never infer zero task effects from an unavailable or ambiguous journal.

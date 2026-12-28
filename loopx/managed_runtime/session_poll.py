@@ -173,6 +173,7 @@ def _draining_inbox(
 
 def idle_for_poll(
     controller: Any, session: Mapping[str, object], observations: dict[str, Any],
+    *, check_queue: bool = True,
 ) -> bool:
     """Reconcile active work first. Queued or running input owns the next turn."""
     if not session.get("managed_agent_id") or session.get("status") == "closed":
@@ -200,4 +201,4 @@ def idle_for_poll(
             return False
     if session.get("continue_goal") is True:
         reconcile_inbox(controller, session_id)
-    return not controller.store.queued_turns(session_id)
+    return True if not check_queue else not controller.store.queued_turns(session_id)

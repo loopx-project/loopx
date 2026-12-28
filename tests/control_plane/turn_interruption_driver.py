@@ -62,6 +62,15 @@ def run():
             pause()
         return append_event(payload, **kwargs)
 
+    if boundary == "before_prepare":
+        # After the Host-level admission but before the first effect.
+        settle = executor.execute_turn_driver_settlement
+
+        def paused_settlement(*args, **kwargs):
+            pause()
+            return settle(*args, **kwargs)
+
+        executor.execute_turn_driver_settlement = paused_settlement
     executor._write_journal = checkpoint
     turn_run_once.refresh_state_run = observe_provider(turn_run_once.refresh_state_run, "writeback")
     turn_run_once.spend_quota_slot = observe_provider(turn_run_once.spend_quota_slot, "spend")

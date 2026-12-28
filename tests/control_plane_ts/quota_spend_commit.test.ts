@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cp,
@@ -241,6 +242,47 @@ async function previewForUnrelatedEffect(
     replayRequest(runtimeRoot, "requested-effect"),
   );
 }
+
+test("lease and spend replay identities survive a host locale change", () => {
+  const root = new URL("../../loopx/control_plane/", import.meta.url);
+  const spend = new URL("quota/spend_commit.ts", root);
+  const lease = new URL("work_items/task_lease_operation_identity.ts", root);
+  const input = request(null, { preview: preview({ checkpoint_required: true }) });
+  const script = `import {evaluateQuotaSpendCommit} from ${JSON.stringify(spend.href)};
+    import {taskLeaseDigest} from ${JSON.stringify(lease.href)};
+    const result = await evaluateQuotaSpendCommit(${JSON.stringify(input)});
+    console.log(taskLeaseDigest({k_1: [], aa_: -271}), result.request_digest);`;
+  const digest = (locale: string) => execFileSync(process.execPath,
+    ["--input-type=module", "-e", script],
+    { encoding: "utf8", env: { ...process.env, LC_ALL: locale, LANG: locale } });
+  const baseline = digest("en_US.UTF-8");
+  assert.equal(digest("da_DK.UTF-8"), baseline);
+  assert.equal(digest("cs_CZ.UTF-8"), baseline);
+});
+
+test("a pre-upgrade Czech receipt replays only the original spend", async (t) => {
+  const runtime = await tempRuntime(t);
+  const spend = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
+  const input = request(runtime, { preview: preview({ checkpoint_required: true }) });
+  const script = `import {evaluateQuotaSpendCommit} from ${JSON.stringify(spend.href)};
+    const input = ${JSON.stringify(input)};
+    // Recreate the old default collation only inside the disposable writer.
+    const compare = String.prototype.localeCompare;
+    String.prototype.localeCompare = function (other) { return compare.call(this, other); };
+    const original = await evaluateQuotaSpendCommit(input);
+    String.prototype.localeCompare = compare;
+    const retry = await evaluateQuotaSpendCommit(input);
+    input.preview.checkpoint_required = false;
+    const changed = await evaluateQuotaSpendCommit(input);
+    console.log(original.status, retry.status, changed.status,
+      original.request_digest !== retry.request_digest);`;
+  const env = { ...process.env, LANG: "cs_CZ.UTF-8", LC_ALL: "cs_CZ.UTF-8" };
+  const result = execFileSync(process.execPath, ["--input-type=module", "-e", script],
+    { encoding: "utf8", env });
+  assert.equal(result.trim(), "written replayed conflict true");
+  const index = await readFile(join(runtime, "goals", goalId, "runs", "index.jsonl"), "utf8");
+  assert.equal(index.trim().split("\n").length, 1);
+});
 
 test("preview constructs the typed public-safe spend record without writing", async () => {
   const result = await evaluateQuotaSpendCommit(request(null));
@@ -843,6 +885,120 @@ test("native replay ignores malformed metadata unrelated to its effect", async (
   assert.equal(replay.payload.replay_found, false);
 });
 
+// Kill only a disposable child. Intercept the real filesystem rename so the
+// parent must reclaim a dead writer's lock and read actual partial artifacts.
+async function killSpend(
+  params: Record<string, unknown>,
+  boundary: "prepared" | "artifacts" | "indexed" | "opened" | "partial",
+) {
+  const worker = `
+    import fs from "node:fs/promises";
+    import { readFileSync } from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const { params, boundary } = JSON.parse(readFileSync(0, "utf8"));
+    const open = fs.open;
+    fs.open = async (path, ...args) => {
+      const file = await open(path, ...args);
+      if (String(path).endsWith("index.jsonl")) {
+        const write = file.writeFile.bind(file);
+        file.writeFile = async (data, ...options) => {
+          if (String(data).startsWith("{")) {
+            if (boundary === "partial") await write(data.slice(0, 10));
+            if (boundary === "partial" || boundary === "opened") process.kill(process.pid, "SIGKILL");
+          }
+          return write(data, ...options);
+        };
+      }
+      return file;
+    };
+    const rename = fs.rename;
+    fs.rename = async (from, to) => {
+      const receipt = to.includes(".transactions") && to.endsWith(".json");
+      const status = receipt ? JSON.parse(await fs.readFile(from, "utf8")).status : null;
+      if (boundary === "indexed" && status === "committed") process.kill(process.pid, "SIGKILL");
+      await rename(from, to);
+      if ((boundary === "prepared" && status === "prepared") ||
+          (boundary === "artifacts" && to.endsWith(".md"))) process.kill(process.pid, "SIGKILL");
+    };
+    syncBuiltinESMExports();
+    const { evaluateQuotaSpendCommit } = await import(process.argv[1]);
+    await evaluateQuotaSpendCommit(params);
+  `;
+  const module = new URL("../../loopx/control_plane/quota/spend_commit.ts", import.meta.url);
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", worker, module.href], {
+    input: JSON.stringify({ params, boundary }), encoding: "utf8", timeout: 15000,
+  });
+  assert.equal(child.signal, "SIGKILL", child.stderr);
+  const dir = join(String(params.runtime_root), "goals", goalId, "runs", ".transactions", "quota-spend");
+  const [name] = (await readdir(dir)).filter((file) => file.endsWith(".json"));
+  const path = join(dir, name);
+  const receipt = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(receipt.status, "prepared");
+  assert.equal(receipt.effect_id, params.effect_id);
+  return { path, receipt };
+}
+
+for (const boundary of ["prepared", "artifacts", "indexed"] as const) {
+  test(`native spend crash at ${boundary} preserves the index CAS`, async (t) => {
+    const root = await tempRuntime(t);
+    const pending = request(root);
+    const { path, receipt } = await killSpend(pending, boundary);
+    const index = receipt.index_path;
+    const digest = await quotaSpendIndexDigest(index);
+    assert.equal(digest !== null, boundary === "indexed");
+    const winner = await evaluateQuotaSpendCommit(request(root, {
+      effect_id: "quota-spend-other",
+      generated_at: "2026-08-25T12:01:00+08:00",
+      expected_index_digest: digest,
+    }));
+    assert.equal(winner.status, "written");
+    const before = await readFile(index, "utf8");
+    for (let retry = 0; retry < 2; retry++) {
+      const result = await evaluateQuotaSpendCommit(pending);
+      if (boundary === "indexed") {
+        assert.equal(result.status, "replayed");
+      } else {
+        assert.equal(result.status, "conflict");
+        assert.equal(result.reason_code, "index_digest_conflict");
+        assert.equal(result.index_digest, await quotaSpendIndexDigest(index));
+        assert.equal(result.payload.appended, false);
+      }
+      assert.equal(await readFile(index, "utf8"), before);
+      assert.equal(JSON.parse(await readFile(path, "utf8")).status,
+        boundary === "indexed" ? "committed" : "prepared");
+    }
+  });
+}
+
+for (const prefix of ["", "{}"]) {
+  for (const boundary of ["opened", "partial"] as const) {
+    test(`native spend crash at ${boundary} preserves ${prefix ? "unterminated" : "absent"} prefix`, async (t) => {
+      const root = await tempRuntime(t);
+      const runs = join(root, "goals", goalId, "runs");
+      const index = join(runs, "index.jsonl");
+      await mkdir(runs, { recursive: true });
+      if (prefix) await writeFile(index, prefix);
+      const params = request(root, { expected_index_digest: await quotaSpendIndexDigest(index) });
+      await killSpend(params, boundary);
+      const initial = prefix ? prefix + "\n" : "";
+      assert.equal((await readFile(index)).length, initial.length + (boundary === "partial" ? 10 : 0));
+      assert.equal((await evaluateQuotaSpendCommit(params)).status, "repaired");
+      assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+      const rows = (await readFile(index, "utf8")).trim().split("\n");
+      assert.equal(rows.length, prefix ? 2 : 1);
+      if (prefix) assert.equal(rows[0], prefix);
+    });
+  }
+}
+
+test("native spend crash before append can still repair an unchanged index", async (t) => {
+  const params = request(await tempRuntime(t));
+  const { receipt } = await killSpend(params, "artifacts");
+  assert.equal((await evaluateQuotaSpendCommit(params)).status, "repaired");
+  assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
+  assert.equal((await readFile(receipt.index_path, "utf8")).trim().split("\n").length, 1);
+});
+
 test("prepared transaction repairs partial artifacts exactly once", async (t) => {
   const runtimeRoot = await tempRuntime(t);
   const params = request(runtimeRoot);
@@ -984,7 +1140,10 @@ test("prepared transactions keep artifact paths reserved across later spends", a
   assert.notEqual(second.payload.json_path, firstJsonPath);
   assert.notEqual(second.payload.markdown_path, firstMarkdownPath);
 
-  const repaired = await evaluateQuotaSpendCommit(firstParams);
+  const repaired = await evaluateQuotaSpendCommit({
+    ...firstParams,
+    expected_index_digest: await quotaSpendIndexDigest(indexPath),
+  });
   assert.equal(repaired.status, "repaired");
   assert.equal(repaired.payload.transaction_repaired, true);
 });
@@ -1167,6 +1326,13 @@ test("concurrent settlement retries share one debit across quota observation cha
   ]);
   assert.deepEqual(outcomes.map((result) => result.status).sort(), ["replayed", "written"]);
   const committed = outcomes.find((result) => result.written)!;
+  const ref = `${identity.effect_id}#quota_spend`;
+  assert.equal(committed.record?.effect_ref, ref);
+  assert.equal(requireJsonObject(committed.record?.quota_event, "event").effect_ref, ref);
+  const mismatched = await evaluateQuotaSpendCommit(request(null, {
+    effect_id: ref, preview: preview({...stable, todo_id: "todo_other"}),
+  }));
+  assert.equal(mismatched.record?.effect_ref, undefined);
   const indexPath = String(committed.payload.index_path);
   const originalRows = await readFile(indexPath, "utf8");
   assert.equal(originalRows.trim().split("\n").length, 1);

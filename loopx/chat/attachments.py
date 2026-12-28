@@ -13,6 +13,13 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from ..control_plane.chat_turn_acceptance import CHAT_IMAGE_MAX_COUNT as CHAT_IMAGE_MAX_COUNT
+from ..capabilities.native_chat.file_discovery_media import (
+    CHAT_IMAGE_MAX_BYTES,
+    CHAT_IMAGE_MAX_MB,
+    CHAT_IMAGE_MAX_TOTAL_BYTES,
+    CHAT_IMAGE_MAX_TOTAL_MB,
+)
 from .steward_uploads import local_owner_steward, unbound_steward_channel
 
 if TYPE_CHECKING:
@@ -20,11 +27,6 @@ if TYPE_CHECKING:
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
-CHAT_IMAGE_MAX_COUNT = 20
-CHAT_IMAGE_MAX_MB = 5
-CHAT_IMAGE_MAX_TOTAL_MB = 40
-CHAT_IMAGE_MAX_BYTES = CHAT_IMAGE_MAX_MB * 1024 * 1024
-CHAT_IMAGE_MAX_TOTAL_BYTES = CHAT_IMAGE_MAX_TOTAL_MB * 1024 * 1024
 # Images travel as base64 inside the JSON turn request. Keep the existing
 # non-image envelope budget; only this transport receives the image allowance.
 CHAT_JSON_MAX_BYTES = 64_000

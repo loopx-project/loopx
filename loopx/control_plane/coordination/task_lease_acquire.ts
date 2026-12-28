@@ -25,6 +25,11 @@ export interface CanonicalTaskLeaseAcquireInput {
   write_scopes: readonly string[]; registered_agents: readonly string[]; now: Date;
 }
 
+export function leaseAcquireOperationId({goal_id, todo_id, owner, idempotency_key}:
+  Pick<CanonicalTaskLeaseAcquireInput, "goal_id" | "todo_id" | "owner" | "idempotency_key">): string {
+  return `lease-acquire:${canonicalAuthoritySha256({goal_id, todo_id, owner, idempotency_key})}`;
+}
+
 export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, raw: CanonicalTaskLeaseAcquireInput,
   beforeCommit?: (lease: JsonObject) => Promise<void>): Promise<JsonObject> {
   const schema = "loopx_canonical_task_lease_acquire_result_v0";
@@ -47,7 +52,7 @@ export async function executeCanonicalTaskLeaseAcquire(store: AuthorityStore, ra
   }
   const identityFields = {goal_id: input.goal_id, todo_id: input.todo_id, owner: input.owner, idempotency_key: input.idempotency_key};
   const identity = {schema_version: "loopx_canonical_task_lease_acquire_receipt_v0",
-    operation_id: `lease-acquire:${canonicalAuthoritySha256(identityFields)}`, goal_id: input.goal_id,
+    operation_id: leaseAcquireOperationId(input), goal_id: input.goal_id,
     request_sha256: canonicalAuthoritySha256({...identityFields, expected_version: input.expected_version,
       ...(input.write_workspace ? {write_workspace: input.write_workspace} : {}),
       ttl_seconds: input.ttl_seconds, write_scopes: [...input.write_scopes].sort()})};

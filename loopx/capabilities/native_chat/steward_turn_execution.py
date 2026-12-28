@@ -322,6 +322,7 @@ def execute_steward_turn(
     """Run in the original Chat worker, through all native settlement owners."""
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...cli_runtime import _build_selected_parser
+    from ...cli_commands.context_machine import OpeningRetention
     from ...cli_commands.turn import handle_turn_command
     from ...cli_commands.turn_action_selection import NativeTaskSelector
     from .managed_goal_continuation import current_advancement_choice
@@ -408,6 +409,9 @@ def execute_steward_turn(
         "validation_error": None,
     }
     managed_leases = ExitStack()
+    retention = OpeningRetention()
+    # Selection may stop before the work prompt. Flush any unsubmitted captures on exit.
+    managed_leases.callback(retention.submit)
     receivers: dict[str, ManagedInbox] = {}
 
     def apply_receiver_actions(outcome: dict[str, object]) -> None:
@@ -721,9 +725,6 @@ def execute_steward_turn(
                 preferences = {}
             progressive = preferences.get("mode") == "on"
             compare = preferences.get("delta_delivery") == "auto"
-        from ...cli_commands.context_machine import OpeningRetention
-
-        retention = OpeningRetention()
         if file_session:
             from ...control_plane.turn_driver.session_context import (
                 managed_session_inbox_delivery, managed_session_model_delivery,
@@ -1040,6 +1041,8 @@ def execute_steward_turn(
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             if kind == "wait" and not stopped_answer:
+                # Host completion may precede the receipt that qualifies the answer.
+                host.controller.steering_writes.wait(session_id, turn_id)
                 stopped_answer = _resolve_live_steered_wait_answer(
                     host.store,
                     session_id=session_id,
@@ -1333,7 +1336,7 @@ def execute_steward_turn(
                 (lambda tid, fresh: current_advancement_choice(
                     host.store, host.controller, dict(actor), revisions, tid, fresh,
                 )) if revisions is not None else None,
-                local_reader=local_reader,
+                opening=retention if local_reader else None,
             )
 
         def run_primary_turn() -> None:

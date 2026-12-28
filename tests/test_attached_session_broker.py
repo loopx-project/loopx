@@ -556,10 +556,34 @@ def test_attached_completion_uses_canonical_response_and_terminal_events(
     assert events[-1]["payload"]["response"] == response
 
 
-def test_attached_completion_replays_closeout_after_restart(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _interrupt_attached_completion(
+    store: ChatSessionStore, session_id: str, turn_id: str, *,
+    claim_id: str, completion_id: str, message: str,
+) -> dict[str, object]:
+    # The native transaction reserves completion before appending the reply.
+    transcript = store._session_dir(session_id) / "messages.jsonl"
+    before = transcript.read_bytes()
+    link = transcript.with_suffix(".linked")
+    link.hardlink_to(transcript)
+    try:
+        with pytest.raises(OSError):
+            complete_attached_agent_turn(
+                store=store, session_id=session_id, turn_id=turn_id,
+                host_surface=HOST_SURFACE, host_session_id=HOST_SESSION_ID,
+                claim_id=claim_id, completion_id=completion_id, response={"message": message},
+            )
+    finally:
+        link.unlink()
+    assert transcript.read_bytes() == before
+    reserved = store.load_turn(session_id, turn_id)
+    assert reserved and reserved["status"] == "completing"
+    assert reserved["completion_id"] == completion_id
+    response = reserved["response"]
+    assert isinstance(response, dict) and response["message"] == message
+    return response
+
+
+def test_attached_completion_replays_closeout_after_restart(tmp_path: Path) -> None:
     store = ChatSessionStore(tmp_path)
     session_id = str(_bind(store)["session"]["session_id"])
     turn, _created = store.create_queued_turn(
@@ -570,31 +594,19 @@ def test_attached_completion_replays_closeout_after_restart(
     )
     turn_id = str(turn["turn_id"])
     _claim_host_turn(store, session_id, claim_id="attached-recovery-claim")
-    append_message = store.append_message
-    append_events = store.append_completed_response_events
-
-    def append_legacy_message(*args: object, **kwargs: object) -> dict[str, object]:
-        if kwargs.get("role") == "agent":
-            kwargs["message_id"] = "attached.attached-recovery-completion"
-        return append_message(*args, **kwargs)  # type: ignore[arg-type]
-
-    def crash_after_events(*args: object, **kwargs: object) -> None:
-        append_events(*args, **kwargs)  # type: ignore[arg-type]
-        raise RuntimeError("crash after attached completion events")
-
-    monkeypatch.setattr(store, "append_message", append_legacy_message)
-    monkeypatch.setattr(store, "append_completed_response_events", crash_after_events)
-    with pytest.raises(RuntimeError, match="crash after attached completion events"):
-        complete_attached_agent_turn(
-            store=store,
-            session_id=session_id,
-            turn_id=turn_id,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id="attached-recovery-claim",
-            completion_id="attached-recovery-completion",
-            response={"message": "durable attached response"},
-        )
+    message = "durable attached response"
+    completion_id = "attached-recovery-completion"
+    response = _interrupt_attached_completion(
+        store, session_id, turn_id, claim_id="attached-recovery-claim",
+        completion_id=completion_id, message=message,
+    )
+    # Simulate a legacy host that published both artifacts before stopping.
+    store.append_message(session_id, role="agent", text=message, turn_id=turn_id,
+                         origin="attached_host", message_id=f"attached.{completion_id}")
+    store.append_completed_response_events(
+        session_id, turn_id, response=response,
+        terminal_metadata={"delivery_mode": CHAT_SESSION_MODE_ATTACHED, "completion_id": completion_id},
+    )
 
     assert store.load_turn(session_id, turn_id)["status"] == "completing"  # type: ignore[index]
     assert store.load_session(session_id)["status"] == "busy"  # type: ignore[index]
@@ -630,7 +642,6 @@ def test_attached_completion_replays_closeout_after_restart(
 )
 def test_attached_completion_recovery_rejects_ambiguous_agent_messages(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     message_specs: list[tuple[str, str, str]],
 ) -> None:
     store = ChatSessionStore(tmp_path)
@@ -643,24 +654,10 @@ def test_attached_completion_recovery_rejects_ambiguous_agent_messages(
     )
     turn_id = str(turn["turn_id"])
     _claim_host_turn(store, session_id, claim_id="wrong-origin-claim")
-    finalize = store.finalize_attached_turn_completion
-
-    def crash_before_closeout(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("crash before attached completion closeout")
-
-    monkeypatch.setattr(store, "finalize_attached_turn_completion", crash_before_closeout)
-    with pytest.raises(RuntimeError, match="crash before attached completion closeout"):
-        complete_attached_agent_turn(
-            store=store,
-            session_id=session_id,
-            turn_id=turn_id,
-            host_surface=HOST_SURFACE,
-            host_session_id=HOST_SESSION_ID,
-            claim_id="wrong-origin-claim",
-            completion_id="wrong-origin-completion",
-            response={"message": "reserved attached response"},
-        )
-    monkeypatch.setattr(store, "finalize_attached_turn_completion", finalize)
+    _interrupt_attached_completion(
+        store, session_id, turn_id, claim_id="wrong-origin-claim",
+        completion_id="wrong-origin-completion", message="reserved attached response",
+    )
     message_ids = {
         "other": f"other-runtime-{turn_id}",
         "legacy": "attached.wrong-origin-completion",

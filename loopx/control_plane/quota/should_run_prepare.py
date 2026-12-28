@@ -112,12 +112,10 @@ from ..work_items.primary_action import protocol_action_text as _protocol_action
 from ..work_items.project_asset import project_asset_quota_summary
 from ..work_items.work_lane import (
     lark_inbox_reply_due_work_lane_contract,
-    operator_inbox_material_review_due_work_lane_contract,
     preserve_heartbeat_receipt_bound_work_lane,
     receipt_bound_deferred_work_lane,
     scoped_user_gate_due_monitor_contract,
     work_lane_contract_is_lark_inbox_reply_due,
-    work_lane_contract_is_operator_inbox_material_review_due,
 )
 
 
@@ -196,7 +194,7 @@ class _QuotaDecisionPreparation:
 
     @property
     def inbox_priority_due(self) -> bool:
-        return self.inbox_reply_due or self.inbox_material_review_due
+        return self.inbox_reply_due
 
 
 def _preserve_receipt_bound_replan_obligation(
@@ -1017,19 +1015,13 @@ def _prepare_quota_should_run_item(
         )
         or work_lane_contract
     )
-    work_lane_contract = operator_inbox_material_review_due_work_lane_contract(
-        goal_boundary,
-        current_contract=work_lane_contract,
-    )
     work_lane_contract = lark_inbox_reply_due_work_lane_contract(
         goal_boundary,
         current_contract=work_lane_contract,
     )
     inbox_reply_due = work_lane_contract_is_lark_inbox_reply_due(work_lane_contract)
-    inbox_material_review_due = (
-        work_lane_contract_is_operator_inbox_material_review_due(work_lane_contract)
-    )
-    inbox_priority_due = inbox_reply_due or inbox_material_review_due
+    inbox_material_review_due = False
+    inbox_priority_due = inbox_reply_due
     receipt_bound_agent_next_action = None
     receipt_bound_successor_replan = _pending_receipt_resume_is_ready(
         receipt_bound_successor_replan, goal_health_ok, state,

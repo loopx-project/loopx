@@ -63,7 +63,7 @@ class StewardSessionStoreProtocol(Protocol):
     def load_session(self, session_id: str) -> Mapping[str, object] | None: ...
     def turn_for_client(self, session_id: str, client_turn_id: str) -> Mapping[str, object] | None: ...
     def load_turn(self, session_id: str, turn_id: str) -> Mapping[str, object] | None: ...
-    def queued_turns(self, session_id: str) -> Sequence[Mapping[str, object]]: ...
+    def queued_turns(self, session_id: str, *, strict: bool = False) -> Sequence[Mapping[str, object]]: ...
     def list_sessions(self) -> Sequence[Mapping[str, object]]: ...
     def append_event(self, session_id: str, turn_id: str, *, kind: str, payload: dict[str, object]) -> object: ...
 
@@ -410,44 +410,51 @@ def resolve_advancement_attempt_id(
             and nl.get("error_code") == "action_selection_required"
         )
 
-    existing = _cached_turn_lookup(
-        store, actor, base, cache, native_steward_client_id
-    )
-    if existing is None:
-        return base
-    primary_token = base
-    if _is_zero_effect_selection_deferred_advancement_turn(existing, now=now):
-        if not reconciled(base, existing):
-            return None
-        primary_token = base + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
-        existing = _cached_turn_lookup(
-            store, actor, primary_token, cache, native_steward_client_id
-        )
-        if existing is None:
-            return primary_token
-    if recheck is not None and is_selection_required(existing):
-        # The selector may have saved an observation (state_written=True); let
-        # managed admission decide whether primary -> .precommit-retry is legal.
-        if not _past_precommit_cooldown(existing, now) or not recheck(primary_token, existing):
-            return None
-    elif not _is_precommit_retryable_advancement_turn(existing, now=now) or not reconciled(primary_token, existing):
-        return None
-    retry_token = primary_token + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
-    retry_existing = _cached_turn_lookup(
-        store, actor, retry_token, cache, native_steward_client_id
-    )
-    if retry_existing is None:
-        return retry_token
-    deferred = _is_zero_effect_selection_deferred_advancement_turn(retry_existing, now=now)
-    if deferred or is_selection_required(retry_existing):
-        retry_admission_token = retry_token + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
-        found = _cached_turn_lookup(store, actor, retry_admission_token, cache, native_steward_client_id)
+    def lookup(token: str) -> Mapping[str, object] | None:
+        # Monitor diagnostics read the last occupied attempt on a refusal.
+        found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
         if found is None:
-            # The selector may have saved an observation. Only managed
-            # admission can distinguish that from a delivery effect.
-            check = reconciled if deferred else recheck
-            if check and check(retry_token, retry_existing):
-                return retry_admission_token
+            cache.pop(token, None)
+        return found
+
+    primary = base
+    turn = lookup(primary)
+    if turn is None:
+        return primary
+    if _is_zero_effect_selection_deferred_advancement_turn(turn, now=now):
+        if not reconciled(primary, turn):
+            return None
+        primary += ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+        turn = lookup(primary)
+        if turn is None:
+            return primary
+
+    # A selector may have saved an observation. Only managed admission can
+    # distinguish it from a delivery effect.
+    if recheck is not None and is_selection_required(turn):
+        if not _past_precommit_cooldown(turn, now):
+            return None
+        check = recheck
+    elif _is_precommit_retryable_advancement_turn(turn, now=now):
+        check = reconciled
+    else:
+        return None
+
+    # Read an occupied retry without asking if it could be issued again.
+    # A new admission still needs fresh proof for both attempts, in order.
+    retry = primary + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX
+    prior = lookup(retry)
+    if prior is None:
+        return retry if check(primary, turn) else None
+    if _is_zero_effect_selection_deferred_advancement_turn(prior, now=now):
+        admit = reconciled
+    elif recheck is not None and is_selection_required(prior):
+        admit = recheck
+    else:
+        return None
+    admission = retry + ADVANCEMENT_ADMISSION_RETRY_SUFFIX
+    if lookup(admission) is None and check(primary, turn) and admit(retry, prior):
+        return admission
     return None
 
 
@@ -494,6 +501,20 @@ def numbered_retry_operations(operation: str) -> Iterator[str]:
         yield token
 
 
+def confirmed_advancement_attempt(
+    store: StewardSessionStoreProtocol,
+    actor: Mapping[str, object],
+    token: str,
+    cache: dict[str, Mapping[str, object] | None],
+) -> Mapping[str, object] | None:
+    from .steward_turn import native_steward_client_id
+
+    turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+    if turn is None or turn.get("client_turn_id") != native_steward_client_id(actor, token):
+        return None
+    return turn
+
+
 def latest_advancement_attempt(
     store: StewardSessionStoreProtocol,
     actor: Mapping[str, object],
@@ -503,13 +524,10 @@ def latest_advancement_attempt(
     index: object | None = None,
 ) -> tuple[str, Mapping[str, object]] | None:
     """Return the latest persisted attempt (including .precommit-retry and .quota-retry.N) for one slot."""
-    from .steward_turn import native_steward_client_id
-
     latest_quota: tuple[str, Mapping[str, object]] | None = None
     for token in numbered_retry_operations(operation):
-        expected_client = native_steward_client_id(actor, token)
-        turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
-        if turn is None or turn.get("client_turn_id") != expected_client:
+        turn = confirmed_advancement_attempt(store, actor, token, cache)
+        if turn is None:
             break
         latest_quota = (token, turn)
     if latest_quota is not None:
@@ -520,9 +538,7 @@ def latest_advancement_attempt(
         if not suffix or (isinstance(indexed_progress, Mapping) and ("managed." + token) not in indexed_progress):
             turn = cache.get(token)
         else:
-            expected_client = native_steward_client_id(actor, token)
-            found = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
-            turn = found if (found is not None and found.get("client_turn_id") == expected_client) else None
+            turn = confirmed_advancement_attempt(store, actor, token, cache)
         if turn is not None:
             return token, turn
     return None

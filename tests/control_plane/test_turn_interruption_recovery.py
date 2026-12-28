@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import platform
@@ -33,6 +34,10 @@ from tests.control_plane.turn_interruption_oracle import (
     settlement_observations,
     spend_records,
 )
+from loopx.bootstrap import merge_goal
+from loopx.control_plane.goals.activation_service import set_goal_activation_state
+from loopx.control_plane.goals.deletion_service import delete_stopped_goal
+from loopx.control_plane.projects.registry_codec import project_registry_transaction
 from loopx.control_plane.quota.turn_envelope import (
     COMPLETE_TURN_PLAN_SCHEMA_VERSION,
     LOOPX_TURN_PLAN_SCHEMA_VERSION,
@@ -58,9 +63,34 @@ CUTS = {
     "spend": (1, 1, 1, 1),
     "receipt": (1, 1, 1, 1),
 }
-RESTORE_AT = {
+RETIRED = {
     "revoked": "result",
+    "retired_writeback": "writeback",
+    "retired_spend": "spend_run_only",
     "retired_receipt": "receipt",
+}
+# Pause a live process, commit revocation through the registry writer and
+# continue the same attempt. Only the already admitted step may finish.
+LIVE_REVOKE = {
+    "revoked_before_write": ("before_prepare", 0, 0),
+    "revoked_after_write_admission": ("writeback_before_effect", 1, 0),
+    "revoked_publish_first": ("spend_before_effect", 1, 1),
+    "revoked_after_spend_admission": ("spend_before_effect", 1, 1),
+}
+ABA = {
+    "revoked_delete_first": ("writeback_before_effect", True),
+    "revoked_resume": ("before_prepare", False),
+    "revoked_recreate": ("before_prepare", True),
+    "revoked_resume_retry": ("writeback_before_effect", False),
+    "revoked_recreate_retry": ("writeback_before_effect", True),
+}
+RESTORE_AT = {
+    **{case: cut for case, (cut, _) in ABA.items()},
+    **{case: cut for case, (cut, _, _) in LIVE_REVOKE.items()},
+    "revoked_kill_publisher": "spend_before_effect",
+    "revoked_missing_generation": "writeback_before_effect",
+    **RETIRED,
+    "revoked_retry": "writeback_before_effect",
     "writeback_receipt_only": "writeback",
     "spend_receipt_only": "spend",
     "writeback_wrong_turn": "writeback",
@@ -166,6 +196,32 @@ def export_host(tmp_path, monkeypatch):
         yield client
     finally:
         client.terminate_contained_processes()
+
+
+def cycle_authority(registry, runtime, goal_id, *, recreate):
+    original, = json.loads(registry.read_text())["goals"]
+
+    def change(state):
+        result = set_goal_activation_state(
+            registry_path=registry, runtime_root_override=str(runtime),
+            goal_id=goal_id, state=state, actor_kind="owner",
+            reason="Exercise Turn authority generation", execute=True,
+        )
+        assert result["written"] and result["readback"]["verified"]
+
+    change("stopped")
+    if not recreate:
+        change("active")
+        return
+    recreate_stopped(registry, goal_id, original)
+
+
+def recreate_stopped(registry, goal_id, original):
+    assert delete_stopped_goal(registry_path=registry, goal_id=goal_id, execute=True)["ok"]
+    # Reuse even the exact original row through the bootstrap merge and writer.
+    with project_registry_transaction(registry, operation="test_recreate") as tx:
+        restored, action = merge_goal(tx.payload_copy(), original, force=False)
+        assert action == "appended" and tx.commit(restored)
 
 
 def setup_export(tmp_path, provider, fifo):
@@ -280,6 +336,24 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             "FAULT_BOUNDARY": RESTORE_AT.get(boundary, boundary),
             "LOOPX_USAGE_PING": "0",
         }
+
+        def stop_during_attempt(process: subprocess.Popen) -> None:
+            _, status = os.waitpid(process.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(status)
+            stopped = set_goal_activation_state(
+                registry_path=registry, runtime_root_override=str(runtime),
+                goal_id=f.GOAL_ID, state="stopped", actor_kind="owner",
+                reason="Stop a Turn during settlement", execute=True,
+            )
+            assert stopped["written"] and stopped["readback"]["verified"]
+            if boundary in {"revoked_publish_first", "revoked_kill_publisher"}:
+                prior = registry.read_bytes()
+                with pytest.raises(ValueError, match="settlement is in flight"):
+                    delete_stopped_goal(registry_path=registry, goal_id=f.GOAL_ID, execute=True)
+                assert registry.read_bytes() == prior
+            if boundary != "revoked_kill_publisher":
+                process.send_signal(signal.SIGCONT)
+
         output = tmp_path / "first.stdout"
         errors = tmp_path / "first.stderr"
         with output.open("w") as out, errors.open("w") as err:
@@ -314,6 +388,45 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             capture_path = Path(source["detail_ref"]["captured_decision"]["path"])
             capture = capture_path.read_bytes()
             assert REQUIREMENT in capture.decode()
+            if boundary in {"revoked_publish_first", "revoked_kill_publisher"}:
+                original, = json.loads(registry.read_text())["goals"]
+            if boundary == "revoked_kill_publisher":
+                stop_during_attempt(running)
+            if boundary in ABA and not boundary.endswith("_retry"):
+                _, status = os.waitpid(running.pid, os.WUNTRACED)
+                assert os.WIFSTOPPED(status)
+                cycle_authority(registry, runtime, f.GOAL_ID, recreate=ABA[boundary][1])
+                running.send_signal(signal.SIGCONT)
+                running.wait(timeout=30)
+                assert running.returncode == 1
+                assert json.loads(output.read_text())["error_code"] == "stale_goal_authority"
+                assert_turn_observations(
+                    settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID),
+                    plan, host=1, writebacks=0, debits=0,
+                    writeback_receipts=0, debit_receipts=0,
+                )
+                return
+            if boundary in LIVE_REVOKE:
+                _, writes, spends = LIVE_REVOKE[boundary]
+                stop_during_attempt(running)
+                running.wait(timeout=30)
+                reply = json.loads(output.read_text())
+                if spends:
+                    assert running.returncode == 0 and reply["status"] == "committed", reply
+                else:
+                    assert running.returncode == 1, reply
+                    assert reply["error_code"] == "goal_stopped", json.dumps(reply)
+                assert reply["effects"]["state_written"] is bool(writes)
+                assert reply["effects"]["quota_spent"] is bool(spends)
+                if boundary == "revoked_publish_first":
+                    recreate_stopped(registry, f.GOAL_ID, original)
+                assert_export(workspace, downstream, 1)
+                assert_turn_observations(
+                    settlement_observations(tmp_path, runtime, workspace, f.GOAL_ID),
+                    plan, host=1, writebacks=writes, debits=spends,
+                    writeback_receipts=writes, debit_receipts=spends,
+                )
+                return
             running.kill()
             running.wait(timeout=10)
             assert running.returncode == -signal.SIGKILL
@@ -325,7 +438,7 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
         writebacks, debits, wb_receipts, debit_receipts = CUTS[environment["FAULT_BOUNDARY"]]
         assert_turn_observations(at_cut, plan, host=int(boundary != "intent"),
             writebacks=writebacks, debits=debits, writeback_receipts=wb_receipts, debit_receipts=debit_receipts)
-        if boundary in {"revoked", "retired_receipt"}:
+        if boundary in RETIRED:
             current = json.loads(registry.read_text())
             current["goals"][0]["status"] = "retired"
             registry.write_text(json.dumps(current))
@@ -341,6 +454,41 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             "--execute",
         ]
         clean_env = {k: v for k, v in environment.items() if k != "FAULT_BOUNDARY"}
+        if boundary in ABA or boundary in {"revoked_missing_generation", "revoked_kill_publisher"}:
+            if boundary == "revoked_kill_publisher":
+                recreate_stopped(registry, f.GOAL_ID, original)
+            elif boundary == "revoked_missing_generation":
+                before.pop("goal_authority_generation")
+                journals[0].write_text(json.dumps(before))
+            else:
+                cycle_authority(registry, runtime, f.GOAL_ID, recreate=ABA[boundary][1])
+            replay = subprocess.run(
+                [sys.executable, str(driver), *resume], cwd=ROOT, env=clean_env,
+                capture_output=True, text=True, timeout=60,
+            )
+            assert replay.returncode == 1, replay.stderr
+            assert json.loads(replay.stdout)["error_code"] == "stale_goal_authority"
+            assert json.loads(journals[0].read_text()) == before
+            assert observe() == at_cut
+            assert_export(workspace, downstream, 1)
+            return
+        if boundary == "revoked_retry":
+            # The old process left a prepared record but no provider row.
+            # Revoke after restart's Host check, before reissuing the effect.
+            (tmp_path / "paused").unlink()
+            running = subprocess.Popen(
+                [sys.executable, str(driver), *resume], cwd=ROOT,
+                env={**clean_env, "FAULT_BOUNDARY": "before_prepare"},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            wait_for(tmp_path / "paused", running)
+            stop_during_attempt(running)
+            stdout, stderr = running.communicate(timeout=30)
+            assert running.returncode == 1, stderr
+            assert json.loads(stdout)["error_code"] == "goal_stopped"
+            assert observe() == at_cut
+            assert_export(workspace, downstream, 1)
+            return
         if boundary == "writeback":
             # A different Host cannot take over the original Turn, even after
             # the writeback provider has committed and its checkpoint was lost.
@@ -374,14 +522,35 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 assert refusal.returncode != 0, held
                 assert held["settlement_result"]["failure"]["kind"] == "effect_outcome_unknown", held
                 assert observe() == partial
-        restarted = subprocess.run(
-            [sys.executable, str(driver), *resume],
-            cwd=ROOT,
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+
+        def recover() -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, str(driver), *resume], cwd=ROOT,
+                env=clean_env, capture_output=True, text=True, timeout=60)
+
+        if boundary in {"writeback_before_effect", "spend_before_effect", "spend_run_only"}:
+            # Two fresh CLI processes race to recover the same journal. The
+            # downstream service records every call, including duplicates.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                left, right = pool.submit(recover), pool.submit(recover)
+                results = [left.result(), right.result()]
+            winners = []
+            for result in results:
+                reply = json.loads(result.stdout)
+                if result.returncode == 1:
+                    assert reply["reason"] == "turn_lane_in_flight", reply
+                    assert reply["resume_turn_key"] == before["turn_key"]
+                    assert not any(reply["effects"].values())
+                    continue
+                assert result.returncode == 0 and reply["status"] == "committed", reply
+                if reply["replayed"]:
+                    assert not any(reply["effects"].values())
+                else:
+                    winners.append(result)
+                assert reply["receipt"]["turn_key"] == before["turn_key"]
+                assert not reply["effects"]["host_invoked"]
+            restarted, = winners
+        else:
+            restarted = recover()
         payload = json.loads(restarted.stdout)
         if boundary in {"intent", "tool"}:
             assert restarted.returncode == 1, payload
@@ -392,15 +561,13 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
             assert payload["recovery_decision"]["reinvoke_host"] is False
             assert len(spend_records(runtime, f.GOAL_ID)) == 0
             assert json.loads(journals[0].read_text()) == before
-        elif boundary in {"revoked", "retired_receipt"}:
+        elif boundary in RETIRED:
             assert restarted.returncode == 1, payload
             assert payload.get("ok") is False, payload
             assert "goal_not_registered" in json.dumps(payload), payload
             # Retirement has no terminal replay exception. Preserve the original
             # receipt/debit while refusing every new recovery invocation.
-            assert len(spend_records(runtime, f.GOAL_ID)) == (
-                1 if boundary == "retired_receipt" else 0
-            )
+            assert observe() == at_cut
             assert json.loads(journals[0].read_text()) == before
         else:
             assert restarted.returncode == 0 and payload["status"] == "committed", (
@@ -413,21 +580,15 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
                 assert payload["receipt"]["turn_key"] == before["turn_key"]
                 effect_id = plan["transaction"]["settlement_plan"]["identity"]["effect_id"]
                 assert rows[0]["effect_ref"] == f"{effect_id}#quota_spend"
-            repeated = subprocess.run(
-                [sys.executable, str(driver), *resume],
-                cwd=ROOT,
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
+            repeated = recover()
             assert repeated.returncode == 0, repeated.stdout + repeated.stderr
             assert not any(json.loads(repeated.stdout)["effects"].values())
             assert len(spend_records(runtime, f.GOAL_ID)) == 1
         final_observation = observe()
-        settled = int(boundary not in {"intent", "tool", "revoked"})
-        assert_turn_observations(final_observation, plan, host=int(boundary != "intent"),
-            writebacks=settled, debits=settled, writeback_receipts=settled, debit_receipts=settled)
+        if boundary not in RETIRED:
+            settled = int(boundary not in {"intent", "tool"})
+            assert_turn_observations(final_observation, plan, host=int(boundary != "intent"),
+                writebacks=settled, debits=settled, writeback_receipts=settled, debit_receipts=settled)
         if boundary.endswith("_run_only"):
             event_kind = "refresh_state" if step == "writeback" else "quota_spend"
             repaired, = [r for r in final_observation["receipts"] if r["event_kind"] == event_kind]
@@ -487,8 +648,9 @@ def test_export_interruption_preserves_requirements_and_original_settlement(
     os.name != "posix", reason="the independent service uses a POSIX FIFO"
 )
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("cycle", [None, "resume", "recreate"])
 def test_normal_export_control_uses_the_same_requirements_and_result(
-    tmp_path, export_host, provider
+    tmp_path, export_host, provider, cycle
 ):
     service_file = tmp_path / "service.py"
     service_file.write_text(SERVICE)
@@ -503,6 +665,8 @@ def test_normal_export_control_uses_the_same_requirements_and_result(
         f, runtime, workspace, _registry, base = setup_export(
             tmp_path, provider, fifo
         )
+        if cycle:
+            cycle_authority(_registry, runtime, f.GOAL_ID, recreate=cycle == "recreate")
         export_host.health()
         normal = subprocess.run(
             [str(Path(sys.executable).with_name("loopx")), *base, "--execute"],

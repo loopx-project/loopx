@@ -83,6 +83,8 @@ def test_captured_analysis_fixture_serves_real_saved_results_without_source_muta
 
     class InspectingServer(backend.ChatHTTPServer):
         def serve_forever(self, poll_interval=0.5):
+            assert Path(tempfile.gettempdir()) == self.runtime_root.parent
+            assert all(Path(os.environ[key]) == self.runtime_root.parent for key in ("TMPDIR", "TEMP", "TMP"))
             worker = Thread(target=super().serve_forever, daemon=True)
             worker.start()
             base = f"http://127.0.0.1:{self.server_port}"
@@ -213,4 +215,9 @@ def test_captured_analysis_fixture_serves_real_saved_results_without_source_muta
     ))
     monkeypatch.setattr(backend, "signal", SimpleNamespace(SIGTERM=backend.signal.SIGTERM, signal=lambda *_: None))
     monkeypatch.setattr(sys, "argv", [str(SPEC.origin), "--fixture", str(fixture)])
+    def temp_roots():
+        return tempfile.gettempdir(), *(os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP"))
+
+    caller_roots = temp_roots()
     backend.main()
+    assert temp_roots() == caller_roots

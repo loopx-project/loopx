@@ -872,12 +872,12 @@ def test_phase5_user_action_stop_triggers_bypass_replan_and_owner_wake_supersede
             lambda *_a, **_kw: False,
         )
 
-        def fake_resolve(_store, _actor, _row, *, on_wait=None, **_kw):
+        def fake_resolve(_store, _actor, *, on_wait=None, **_kw):
             if on_wait:
                 on_wait(False, {"review_if_idle": True} if stop_kind == "user_action_required" else None)
             return None
 
-        monkeypatch.setattr(continuation, "_resolve_managed_advancement_operation_id", fake_resolve)
+        monkeypatch.setattr(continuation, "_next_advancement", fake_resolve)
 
         def submit(_svc, _act, *, review=None, intake=None, observed=None, cancelled=None):
             if not review:
@@ -979,6 +979,7 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     from types import SimpleNamespace
     from unittest.mock import Mock
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.capabilities.native_chat.managed_history import ManagedHistory
 
     base = "advancement." + "e" * 40
     actor = {"session_id": "s1", "agent_id": "worker-a", "goal_id": "g1"}
@@ -1016,15 +1017,7 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
         lambda **kw: kw["on_stop"](SimpleNamespace(status="stopped", result_kind="user_action_required"),
                                    {"review_if_idle": True}),
     )
-    fake_index = SimpleNamespace(
-        attempt_count=1,
-        prior_progress=lambda *_a: {},
-        has_later_attempt=lambda *_a: False,
-        missing_attempt_is_gap=lambda *_a: False,
-        unretried_progress=lambda *_a: False,
-        has_later_quota_retry=lambda *_a: False,
-        latest_stop_superseder=None,
-    )
+    index = ManagedHistory(attempt_count=1)
     wake = {"should_run": True, "selected_todo": {"todo_id": "todo_coarse"}}
 
     # Idle tick (owner_wake=False): stays retained (None) and marks user_action_stop.
@@ -1033,7 +1026,7 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
         store, actor, base=base, todo_ids={"todo_coarse"},
         controller=SimpleNamespace(), decision_for=lambda *_a: wake,
         on_wait=lambda _, window: ua_stops.append(window["review_if_idle"]),
-        wake_decision=wake, index=fake_index, owner_wake=False,
+        wake_decision=wake, index=index, owner_wake=False,
     ) is None
     assert ua_stops == [True]
 
@@ -1041,7 +1034,7 @@ def test_phase5_next_advancement_owner_wake_supersedes_user_action_required_with
     resumed = continuation._next_advancement(
         store, actor, base=base, todo_ids={"todo_coarse"},
         controller=SimpleNamespace(), decision_for=lambda *_a: wake,
-        wake_decision=wake, index=fake_index, owner_wake=True,
+        wake_decision=wake, index=index, owner_wake=True,
     )
     assert resumed == f"{base}.progress.1"
 

@@ -69,7 +69,9 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         f"loopx-workspace=={__version__}",
         f"loopx-capability-agent-turn-recall=={__version__}",
         f"loopx-capability-benchmark-toolkit=={__version__}",
+        f"loopx-capability-content-ops=={__version__}",
         f"loopx-capability-issue-fix=={__version__}",
+        f"loopx-capability-material-lifecycle=={__version__}",
         f"loopx-capability-pull-request-review=={__version__}",
         f"loopx-capability-research=={__version__}",
         f"loopx-cli-compat=={__version__}",
@@ -89,8 +91,106 @@ def test_meta_staging_pins_the_split_release_without_runtime_files(tmp_path):
         assert (compat / name).read_bytes() == (REPOSITORY / name).read_bytes()
 
 
-def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
-    staged = _prepare_module().prepare_core_source(tmp_path / "source")
+def _assert_companion_ownership(tmp_path, core, distribution, modules, resources, retained):
+    def files(root):
+        return {p.relative_to(root).as_posix() for p in (root / "loopx").rglob("*") if p.is_file()}
+
+    prepare = _prepare_module()
+    expected = {f"{module.replace('.', '/')}.py" for module in modules} | set(resources)
+    selected = prepare._optional_capability_sources(prepare._tracked_loopx_sources(REPOSITORY))
+    assert {p.as_posix() for p in selected[distribution]} == expected
+    companion = files(prepare.prepare_capability_source(tmp_path / distribution, distribution))
+    assert companion == expected
+    core_files = files(core)
+    assert companion.isdisjoint(core_files)
+    assert set(retained) <= core_files
+
+
+def test_core_and_material_lifecycle_bidirectional_staging_ownership(tmp_path, staged_core):
+    from loopx.capabilities.material_lifecycle.catalog_entry import (
+        MATERIAL_LIFECYCLE_MODULES,
+        MATERIAL_LIFECYCLE_RESOURCES,
+    )
+
+    _assert_companion_ownership(
+        tmp_path,
+        staged_core,
+        "loopx-capability-material-lifecycle",
+        MATERIAL_LIFECYCLE_MODULES,
+        MATERIAL_LIFECYCLE_RESOURCES,
+        (
+            "loopx/capabilities/material_lifecycle/__init__.py",
+            "loopx/capabilities/material_lifecycle/catalog_entry.py",
+            "loopx/capabilities/material_lifecycle/README.md",
+            "loopx/capabilities/material_lifecycle/README.zh-CN.md",
+        ),
+    )
+
+
+def test_core_and_content_ops_bidirectional_staging_ownership(tmp_path, staged_core):
+    from loopx.capabilities.content_ops.catalog_entry import (
+        CONTENT_OPS_MODULES,
+        CONTENT_OPS_RESOURCES,
+        VALUE_CONNECTORS_DOCS,
+    )
+
+    _assert_companion_ownership(
+        tmp_path,
+        staged_core,
+        "loopx-capability-content-ops",
+        CONTENT_OPS_MODULES,
+        (*CONTENT_OPS_RESOURCES, *VALUE_CONNECTORS_DOCS),
+        (
+            "loopx/capabilities/content_ops/__init__.py",
+            "loopx/capabilities/content_ops/catalog_entry.py",
+            "loopx/capabilities/content_ops/surface.py",
+            "loopx/capabilities/content_ops/README.md",
+            "loopx/capabilities/value_connectors/__init__.py",
+            "loopx/capabilities/value_connectors/catalog_entry.py",
+            "loopx/capabilities/value_connectors/README.md",
+        ),
+    )
+
+
+def _check_companion_resources(tmp_path, monkeypatch, distribution, modules, resources, inspect):
+    from importlib.machinery import ModuleSpec
+    from importlib.metadata import PathDistribution
+    import loopx.python_install_owner as owner
+
+    def metadata(name, requires=""):
+        directory = tmp_path / f"{name.replace('-', '_')}-2.4.5.dist-info"
+        directory.mkdir()
+        (directory / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: 2.4.5\n{requires}", encoding="utf-8",
+        )
+        return directory
+
+    info = metadata(distribution, "Requires-Dist: loopx-core==2.4.5\n")
+    files = [*(module.replace(".", "/") + ".py" for module in modules), *resources]
+    (info / "RECORD").write_text("".join(f"{path},,\n" for path in files), encoding="utf-8")
+    for path in files:
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+    installed = {"loopx-core": PathDistribution(metadata("loopx-core")), distribution: PathDistribution(info)}
+    monkeypatch.setattr(owner, "_lookup_distribution", lambda name: (installed.get(name), False))
+    monkeypatch.setattr(owner, "__file__", str(tmp_path / "loopx/python_install_owner.py"))
+    monkeypatch.setattr(owner, "find_spec", lambda name: ModuleSpec(
+        name, loader=None, origin=str(tmp_path.joinpath(*name.split(".")).with_suffix(".py")),
+    ))
+    assert inspect(builtin_cli_present=False)["ready"] is True
+    for resource in resources:
+        target = tmp_path / resource
+        target.unlink()
+        state = inspect(builtin_cli_present=False)
+        assert state["installed"] is True and state["ready"] is False, resource
+        assert list(state["missing_resources"]) == [resource]
+        target.touch()
+        assert inspect(builtin_cli_present=False)["ready"] is True, resource
+
+
+def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(staged_core):
+    staged = staged_core
     for name in (
         "chat", "web", "canary", "cli.py", "chat.py", "cli_commands/canary.py",
         "cli_commands/canary_release_qualification.py", "control_plane/testing",
@@ -143,11 +243,9 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     assert not (staged / "loopx/pr_review_merge_readiness.py").exists()
 
 
-def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
-    import ast
-
+def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path, staged_core):
     prepare = _prepare_module()
-    staged = prepare.prepare_core_source(tmp_path / "source")
+    staged = staged_core
     optional_sources = set().union(*prepare._optional_capability_sources(
         prepare._tracked_loopx_sources(REPOSITORY)
     ).values())
@@ -157,6 +255,21 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
         return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
     optional_modules = {_mod_name(p) for p in optional_sources if p.suffix == ".py"}
+
+    _assert_import_isolation(staged, optional_modules)
+    # Check Workspace sources without building the browser bundle.
+    from loopx.capabilities.content_ops.catalog_entry import CONTENT_OPS_MODULES
+
+    workspace = tmp_path / "workspace"
+    for rel in prepare._tracked_loopx_sources(REPOSITORY):
+        if rel.suffix == ".py" and prepare._workspace_source(rel):
+            (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPOSITORY / rel, workspace / rel)
+    _assert_import_isolation(workspace, set(CONTENT_OPS_MODULES))
+
+
+def _assert_import_isolation(staged: Path, optional_modules: set[str]) -> None:
+    import ast
 
     def _imported_targets(node: ast.AST, mod_parts: list[str]) -> list[str]:
         if isinstance(node, ast.Import):
@@ -171,7 +284,7 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
         for stmt in stmts:
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 for target in _imported_targets(stmt, mod_parts):
-                    if target in optional_modules:
+                    if target in optional_modules or target.startswith(prefixes):
                         offenders.append(f"{rel}:{stmt.lineno}->{target}")
             elif isinstance(stmt, ast.ClassDef):
                 _scan(stmt.body, mod_parts, offenders, rel)
@@ -182,19 +295,20 @@ def test_core_staging_has_zero_unconditional_optional_wheel_imports(tmp_path):
                 if not isinstance(stmt, (ast.With, ast.AsyncWith)):
                     _scan(stmt.orelse, mod_parts, offenders, rel)
             elif isinstance(stmt, ast.Try):
-                handlers = [ast.unparse(h.type) if h.type else "" for h in stmt.handlers]
-                if any("ModuleNotFoundError" in h or "ImportError" in h for h in handlers):
-                    continue
-                _scan(stmt.body, mod_parts, offenders, rel)
+                if not any(h.type and ast.unparse(h.type) in {"ModuleNotFoundError", "ImportError"}
+                           for h in stmt.handlers):
+                    _scan(stmt.body, mod_parts, offenders, rel)
+                for handler in stmt.handlers:
+                    _scan(handler.body, mod_parts, offenders, rel)
                 _scan(stmt.orelse, mod_parts, offenders, rel)
                 _scan(stmt.finalbody, mod_parts, offenders, rel)
 
+    prefixes = tuple(name + "." for name in optional_modules)
     offenders: list[str] = []
     for py_file in sorted((staged / "loopx").rglob("*.py")):
         rel = py_file.relative_to(staged)
         parts = list(rel.with_suffix("").parts)
-        mod_parts = parts[:-1] if parts[-1] == "__init__" else parts
-        _scan(ast.parse(py_file.read_text(encoding="utf-8")).body, mod_parts, offenders, rel.as_posix())
+        _scan(ast.parse(py_file.read_text(encoding="utf-8")).body, parts, offenders, rel.as_posix())
     assert offenders == []
 
 
@@ -228,7 +342,7 @@ else:
 for name in (
     "loopx.cli_commands.update_artifact",
     "loopx.capabilities.reward_memory.cli",
-    "loopx.capabilities.content_ops.cli",
+    "loopx.capabilities.content_ops.surface",
     "loopx.extensions.lark.conversation_identity",
     "loopx.extensions.lark.private_topic_lanes",
     "loopx.extensions.lark.reviewer_notification",
@@ -237,6 +351,9 @@ for name in (
     "loopx.control_plane.status.goal_source",
 ):
     importlib.import_module(name)
+from loopx.control_plane.chat_turn_acceptance import CHAT_IMAGE_MAX_COUNT
+from loopx.extensions.lark import private_answer_images
+assert private_answer_images.CHAT_IMAGE_MAX_COUNT == CHAT_IMAGE_MAX_COUNT
 from loopx.cli_commands.update_artifact import standalone_source
 assert "REPOSITORY_PATTERN = " in standalone_source()
 '''
@@ -735,14 +852,22 @@ def test_installed_core_lark_inbox_uses_local_provider_authority(core_python, tm
 def test_installed_core_distinguishes_entry_commands_from_provider_readiness(core_python, tmp_path):
     catalog = json.loads(_run(core_python, ["capability", "list", "--format", "json"], tmp_path).stdout)
     records = {item["id"]: item for item in catalog["capabilities"]}
-    detail = json.loads(_run(core_python, ["capability", "show", "material-lifecycle", "--format", "json"],
+    detail = json.loads(_run(core_python, ["capability", "show", "decision-context", "--format", "json"],
                              tmp_path).stdout)["capability"]
-    for item in (records["material-lifecycle"], detail, records["decision-context"]):
+    for item in (records["decision-context"], detail):
         assert item["provider_state"]["ready"] is True
         assert item["entry_command_unavailable_reason"] == "not_installed"
         assert "ordinary LoopX installation" in item["next_real_step"]
     args = shlex.split(detail["entry_command"])[1:]
     assert "standalone core" in _run(core_python, args, tmp_path, expected=2).stderr
+    material = json.loads(_run(core_python, ["capability", "show", "material-lifecycle", "--format", "json"],
+                               tmp_path).stdout)["capability"]
+    assert material["provider_id"] == "loopx-capability-material-lifecycle"
+    assert material["provider_state"] == {"declared": True, "installed": False, "enabled": False, "ready": False}
+    assert "loopx-capability-material-lifecycle" in material["next_real_step"]
+    assert "loopx-capability-material-lifecycle" in _run(
+        core_python, shlex.split(material["entry_command"])[1:], tmp_path, expected=2,
+    ).stderr
     for name in ("performance-diagnosis", "repository-change-window", "public-safe-outbound"):
         assert "entry_command_unavailable_reason" not in records[name]
     assert not list(tmp_path.iterdir())
@@ -2153,6 +2278,31 @@ command_validation.build_loopx_turn_command_validator = interrupt_validator
     assert "already connected" in denied["error"] and registry.read_bytes() == registry_bytes
     assert len(log.read_text().splitlines()) == 1
     assert (runtime / "goals" / first["goal_id"] / "runs/index.jsonl").read_text().count("quota_slot_spent") == 1
+
+
+def test_installed_core_rejects_incompatible_codex_before_write_registration(core_python, tmp_path):
+    from tests.control_plane.host_process_fixture import write_python_host_fixture
+
+    project = tmp_path / "inventory"
+    project.mkdir()
+    write_python_host_fixture(tmp_path / "codex", """#!/usr/bin/env python3
+import pathlib, sys
+if sys.argv[1:] == ["app-server", "--strict-config", "--ignore-rules", "--help"]:
+    pathlib.Path("probed").touch()
+    print("private host diagnostic", file=sys.stderr)
+    raise SystemExit(2)
+raise SystemExit(0)
+""")
+    runtime = tmp_path / "runtime"
+    arguments = ["--runtime-root", str(runtime), "--format", "json", "start-goal", "--execute",
+        "--host", "codex-cli", "--project", str(project), "--write-dir", "reports",
+        "--goal-text", "Write a report.", "--validation-command-json", json.dumps([core_python])]
+    environment = {"PATH": os.pathsep.join([str(tmp_path), os.environ["PATH"]])}
+    result = _run(core_python, arguments, tmp_path, environment=environment, expected=1)
+    assert (project / "probed").is_file()
+    assert "--ignore-rules" in json.loads(result.stdout)["error"]
+    assert "private host diagnostic" not in result.stdout + result.stderr
+    assert not (project / ".loopx").exists() and not (runtime / "goals").exists()
 
 
 @pytest.mark.parametrize("invalid", ["missing-validator", "invalid-adapter", "owned-goal"])

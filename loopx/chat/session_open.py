@@ -34,7 +34,7 @@ from ..attached_session import (
 from ..capabilities.manager_context.chat_history import StewardPageChanged
 from ..capabilities.manager_runtime import manager_runtime_session_fields
 from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
-from ..capabilities.native_chat.startup_timing import slow_startup
+from ..control_plane.runtime.startup_timing import slow_startup
 from ..capabilities.native_chat.conversation_binding_contracts import ProjectStewardPage
 from ..capabilities.native_chat.codex_adapter import (
     CodexAppServerAdapter,
@@ -1931,9 +1931,15 @@ class ChatSessionLifecycleMixin:
             if active_turn_preserved:
                 return session
             interrupted_turn_id = str(session.get("active_turn_id") or "") or None
-            adapter = self._ensure_adapter_locked(
-                session, work_dir=work_dir, objective=objective,
-                interrupted_turn_id=interrupted_turn_id, goal_commit=goal_commit)
+            try:
+                adapter = self._ensure_adapter_locked(
+                    session, work_dir=work_dir, objective=objective,
+                    interrupted_turn_id=interrupted_turn_id, goal_commit=goal_commit)
+            except KeyError:
+                closed = self.store.load_session(session_id)
+                if closed is not None and closed.get("status") == "closed":
+                    return closed
+                raise
             try:
                 with goal_commit():
                     return self.store.restore_managed_session_if_idle(

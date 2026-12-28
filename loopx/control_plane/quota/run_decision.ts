@@ -28,7 +28,7 @@ interface RunFacts {
   replan_settlement_pending: boolean;
   goal_health_ok: boolean;
   inbox_reply_due: boolean;
-  inbox_material_review_due: boolean;
+  inbox_material_review_due?: boolean;
   terminal_no_followup: boolean;
   task_orchestration_contract: JsonObject | null;
   task_orchestration_lane_count: number;
@@ -88,7 +88,9 @@ function decodeRunFacts(params: JsonObject): RunFacts {
       : requireBoolean(params.replan_settlement_pending, "replan_settlement_pending"),
     goal_health_ok: requireBoolean(params.goal_health_ok, "goal_health_ok"),
     inbox_reply_due: requireBoolean(params.inbox_reply_due, "inbox_reply_due"),
-    inbox_material_review_due: requireBoolean(params.inbox_material_review_due, "inbox_material_review_due"),
+    inbox_material_review_due: params.inbox_material_review_due === undefined
+      ? false
+      : requireBoolean(params.inbox_material_review_due, "inbox_material_review_due"),
     terminal_no_followup: requireBoolean(params.terminal_no_followup, "terminal_no_followup"),
     task_orchestration_lane_count: nonNegativeCount(params.task_orchestration_lane_count,
       "task_orchestration_lane_count"),
@@ -287,7 +289,7 @@ function allowsPeriodicReplanWork(facts: RunFacts, decision: RunDecision): boole
 }
 
 function applyGoalOverrides(facts: RunFacts, decision: RunDecision): void {
-  const inboxPriority = facts.inbox_reply_due || facts.inbox_material_review_due;
+  const inboxPriority = facts.inbox_reply_due;
   const replanSelected = !inboxPriority && facts.replan_required && facts.replan_applies
     && facts.goal_health_ok && !facts.automation_prompt_upgrade_required;
   const quotaExhausted = facts.state === "throttled" || (facts.quota_allowed_slots !== null
@@ -338,17 +340,12 @@ function applyInboxOverrides(facts: RunFacts, decision: RunDecision): void {
   if (facts.automation_prompt_upgrade_required && !facts.terminal_no_followup) {
     decision.should_run = false;
     decision.effective_action = EffectiveAction.AUTOMATION_PROMPT_UPGRADE_REQUIRED;
-  } else if (facts.inbox_reply_due || facts.inbox_material_review_due) {
+  } else if (facts.inbox_reply_due) {
     clearExecutionLanes(decision);
     decision.should_run = true;
     decision.normal_delivery_allowed = true;
-    if (facts.inbox_reply_due) {
-      decision.effective_action = EffectiveAction.LARK_INBOX_REPLY_DUE;
-      decision.reason = "a direct Lark question, bot mention, or verified reply to the bot is pending reply";
-    } else {
-      decision.effective_action = EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE;
-      decision.reason = "captured unaddressed operator-inbox material is pending bounded review";
-    }
+    decision.effective_action = EffectiveAction.LARK_INBOX_REPLY_DUE;
+    decision.reason = "a direct Lark question, bot mention, or verified reply to the bot is pending reply";
   }
 }
 
