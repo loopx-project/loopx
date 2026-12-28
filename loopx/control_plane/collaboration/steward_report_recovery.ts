@@ -6,6 +6,7 @@ import { floorEpochSecondsMicros, parseTodoTimestampMicros } from "../runtime_ti
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { readTurnSelectionRejection } from "../turn_driver/selection_rejection.ts";
+import { repeatableTurnStart } from "../capability_hooks.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import {isQuotaExhaustedHostFailure} from "../quota/run_decision.ts";
 import { turnPlanWorkSource } from "../quota/turn_envelope.ts";
@@ -351,7 +352,9 @@ export function admitReportSelectionRecovery(params: JsonObject, request: JsonOb
       || refusal.status_health_ok !== true || refusal.contract_error_count !== 0
       || !(refusal.delivery_preemptions as unknown[]).includes("autonomous_replan")
       || Object.keys(effects).length !== 4
-      || ["host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"].some(key => effects[key] !== false)
+      || ["host_invoked", "quota_spent", "scheduler_acknowledged"].some(key => effects[key] !== false)
+      || typeof effects.state_written !== "boolean"
+      || !repeatableTurnStart(result, true)
       || proof.generation_present !== false) {
     throw new EffectRuntimeRequestError("report selection recovery requires the original proven pre-execution replan refusal");
   }

@@ -768,11 +768,55 @@ test("only a proven original pre-execution replan refusal admits one correlated 
     report_todo: {todo_id: request.todo_id, target_key: request.report_window_id,
       claimed_by: "steward", action_kind: "generate_periodic_report", status: "open"}};
   assert.equal(admitStewardManagedTurn(input).observation_only, false);
+  const localHookRow = {
+    schema_version: "loopx_turn_start_capability_hook_result_v0",
+    hook_id: "lark.turn_start_inbox_sync",
+    capability_id: "lark-event-inbox",
+    phase: "turn_start",
+    status: "observed",
+    observation_count: 1,
+    agent_read_required: true,
+    external_reads_performed: true,
+    external_writes_performed: false,
+    local_private_state_mutated: true,
+    private_content_returned: false,
+    provider_payload_returned: false,
+    error_code: null,
+    readback: {ok: true, state_written: true, todo_write_performed: false},
+  };
+  const localHookDispatch = {
+    schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+    phase: "turn_start",
+    registered_count: 1,
+    invoked_count: 1,
+    results: [localHookRow],
+    failures: [],
+  };
+  const localHookOriginal = {
+    ...source,
+    response: {
+      native_loopx: {
+        ...result,
+        effects: {...effects, state_written: true},
+        turn_start_capability_hook_dispatch: localHookDispatch,
+      },
+    },
+  };
+  assert.equal(
+    admitStewardManagedTurn({...input, report_selection_recovery: {...proof, original: localHookOriginal}}).observation_only,
+    false,
+  );
   for (const original of [
     {...source, status: "failed"}, {...source, delta_count: 1}, {...source, upstream_turn_id: "actual-model"},
     {...source, session_id: "other"}, {...source, loopx_request: {...request, todo_id: "todo_other"}},
     ...["host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"].flatMap(key => [true, null].map(value =>
       ({...source, response: {native_loopx: {...result, effects: {...effects, [key]: value}}}}))),
+    {...localHookOriginal, response: {native_loopx: {...localHookOriginal.response.native_loopx,
+      turn_start_capability_hook_dispatch: {...localHookDispatch, results: [{...localHookRow, external_writes_performed: true}]}}}},
+    {...localHookOriginal, response: {native_loopx: {...localHookOriginal.response.native_loopx,
+      turn_start_capability_hook_dispatch: {...localHookDispatch, results: [{...localHookRow, readback: {ok: true, state_written: true, todo_write_performed: true}}]}}}},
+    {...localHookOriginal, response: {native_loopx: {...localHookOriginal.response.native_loopx,
+      turn_start_capability_hook_dispatch: {...localHookDispatch, failures: [{hook_id: "other", error_code: "failed"}]}}}},
     ...[{state: "unavailable"}, {reason_code: "control_repair"}, {status_health_ok: false}, {contract_error_count: 1},
       {recovery_action: "inspect_original"}, {requested_todo_id: "todo_other"}].map(changed =>
       ({...source, response: {native_loopx: {...result, selection_rejection: {...refusal, ...changed}}}})),
