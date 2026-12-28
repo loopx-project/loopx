@@ -109,6 +109,31 @@ can close that gap through its existing evaluator. A current failure with a
 correct payload challenges the serializer-only strategy. Inspect the client
 with its owner and reconsider the route. Neither branch repeats the write.
 
+### When feedback changes the agreement
+
+A user correction can arrive between checkpoints. If it changes the work in
+flight, reconcile it **before the next affected action**. Replan can also
+surface a stale agreement. Both use the existing [outcome refinement and
+objective revision rules](goal-outcome-refinement-v0.md). A failed check
+alone can justify a new method or a different eligible task. It cannot
+relax a requirement.
+
+For example, adding time-zone preservation to the export changes the proof
+required. Link the new requirement to the affected work, retain date filtering
+and recheck which results still apply. If the user withdraws a prior condition,
+preserve its history. Where the current owner cannot represent supersession,
+keep the conflict explicit and pause only dependent actions. Appending
+contradictory conditions leaves the conflict unresolved. A lasting new duty
+uses the owner revision and individual adoption path. A peer quoting a
+suggestion cannot authorize it.
+
+Test the correction, its replay, a peer quotation and an unrelated update
+across restart. Inspect the authoritative revision, the receiving Agent's
+actual input and the first dependent action separately. In a pair requiring
+different effects, swap the two traces and verify that the evaluator rejects
+the mismatch. Also test a pair where the correct action remains unchanged.
+Distinguish omitted checks, unsafe ordering and the cost of extra safe checks.
+
 ### Carry the decision across context deltas
 
 Use the existing [action projection](../../../loopx/control_plane/work_items/interaction_contract.ts),
