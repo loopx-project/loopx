@@ -99,16 +99,41 @@ boundary.
 
 ### Run the local reference smoke
 
-Run the two synthetic samples from a Git worktree with Python dependencies and
+Run the three synthetic samples from a Git worktree with Python dependencies and
 Node.js 24 available.
 
 ```sh
 uv run --extra test python examples/control_plane/domain-pack-local-worktree-smoke.py
 ```
 
-The smoke validates each manifest, runs the operators in separate processes,
-and reports counterexamples for reversed pipeline completions and stale
-interaction approvals. The operator and oracle share the worktree's write
+Find `sample.interaction` in `samples` and inspect its `quality` field.
+The interaction sample
+checks the capability registry, replays approval revisions against the external
+event ledger and uses decision-context and bounded reward-memory recall.
+Reliability diagnostics observe repeated actions without deciding the score.
+
+A separate synthetic case freezes seven steps outside the worktree. Each
+operator receives just the events. The verifier checks every commit count,
+including the stale request and a second explicit request after a grant was
+consumed. Each comparison runs in ABBA order. The baseline (A) repeats
+every `apply` automatically. Each candidate (B) receives the same three
+explicit requests. The score counts extra attempts per requested `apply`.
+
+| Policy | Extra attempts per request | Expected benchmark-toolkit result |
+| --- | ---: | --- |
+| Require current approval, skip automatic retries | 0 | `promoted` |
+| Accept stale approval, skip automatic retries | 0 | `diagnostic_only` |
+| Repeat the baseline | 1 | `regressed` (no strict improvement) |
+
+A mismatched gate basis also produces diagnostics only. Modifying the sealed
+case during measurement must invalidate the pair. This local example measures
+retry behavior on a public fixture. It establishes neither elapsed-time gains
+nor protection against a malicious process with the same file permissions.
+
+The engineering sample verifies a local repair and rejects its receipt after
+the verifier changes. The smoke validates each manifest, runs the
+operators in separate processes and reports counterexamples for reversed
+pipeline completions and stale interaction approvals. The operator and oracle share the worktree's write
 permissions, so the VerifyTree guard reports `WRITE_BOUNDARY_VIOLATION` for
 the local leaf. The smoke expects that refusal and checks that broken tree
 references are also rejected. Formal zero-egress qualification refuses the

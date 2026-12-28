@@ -139,7 +139,7 @@ def check_contract(pack: Pack, builtins: tuple[str, ...], *, writes: bool = Fals
 
 def evaluate(pack: Pack) -> dict[str, Any]:
     from domain_pack_compute import COMPUTE_BUILTINS, run_compute
-    from domain_pack_interaction import BUILTINS, evaluate_replay
+    from domain_pack_interaction import BUILTINS, evaluate_replay, score_retries
 
     interaction_sample = pack.name == "interaction"
     builtins = BUILTINS if interaction_sample else COMPUTE_BUILTINS
@@ -156,12 +156,16 @@ def evaluate(pack: Pack) -> dict[str, Any]:
         counterexamples.append({"code": "sample_trace_mismatch", "expected": expected, "observed": defective})
         if interaction_sample:
             replays.append(evaluate_replay(ledgers[index], inputs, expected, observed, defective))
+    report: dict[str, Any]
     if interaction_sample:
         assert [r["diagnostics"]["repetition"] for r in replays] == [False, False, True]
+        report = {"replays": replays, "quality": score_retries(run_json)}
+    else:
+        report = {"compute": run_compute(run_json, pack.cases)}
     return {
         **contract,
         "builtins": builtins,
-        **({"replays": replays} if interaction_sample else {"compute": run_compute(run_json, pack.cases)}),
+        **report,
         "cases_passed": len(pack.cases),
         "counterexamples": counterexamples,
     }
