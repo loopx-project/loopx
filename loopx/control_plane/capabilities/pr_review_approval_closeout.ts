@@ -629,7 +629,8 @@ type ChangeWindowPreflightReason = "file_overlap_with_open_pr" | "pending_base_o
 type ChangeWindowPreflightPeer = {
   number: number | null; title: string | null; peer_state: ChangeWindowPeerState;
   overlapping_modules: string[]; overlapping_files: string[]; overlapping_symbols: string[];
-  pending_base_pr: boolean; same_scope_duplicate: boolean; within_recent_window: boolean;
+  pending_base_pr: boolean; pending_base_overlap: boolean;
+  same_scope_duplicate: boolean; within_recent_window: boolean;
 };
 
 type ParsedChangeWindowPreflight = { peers: ChangeWindowPreflightPeer[]; recentWindowHours: number | null };
@@ -652,13 +653,14 @@ function parseChangeWindowPreflight(value: unknown): ParsedChangeWindowPreflight
         || (row.peer_state !== "OPEN" && row.peer_state !== "CLOSED" && row.peer_state !== "MERGED")
         || !stringList(row.overlapping_modules) || !stringList(row.overlapping_files)
         || !stringList(row.overlapping_symbols) || typeof row.pending_base_pr !== "boolean"
+        || typeof row.pending_base_overlap !== "boolean"
         || typeof row.same_scope_duplicate !== "boolean" || typeof row.within_recent_window !== "boolean") return null;
     peers.push({number: row.number, title: row.title.trim() || null, peer_state: row.peer_state,
       overlapping_modules: (row.overlapping_modules as string[]).map(item => item.trim()),
       overlapping_files: (row.overlapping_files as string[]).map(item => item.trim()),
       overlapping_symbols: (row.overlapping_symbols as string[]).map(item => item.trim()),
-      pending_base_pr: row.pending_base_pr, same_scope_duplicate: row.same_scope_duplicate,
-      within_recent_window: row.within_recent_window});
+      pending_base_pr: row.pending_base_pr, pending_base_overlap: row.pending_base_overlap,
+      same_scope_duplicate: row.same_scope_duplicate, within_recent_window: row.within_recent_window});
   }
   return {peers, recentWindowHours: typeof hours === "number" ? hours : null};
 }
@@ -669,7 +671,7 @@ function changeWindowPreflightReasons(peers: readonly ChangeWindowPreflightPeer[
   const openPeers = peers.filter(peer => peer.peer_state === "OPEN");
   const reasons: ChangeWindowPreflightReason[] = [];
   if (openPeers.some(hasOverlap)) reasons.push("file_overlap_with_open_pr");
-  if (openPeers.some(peer => peer.pending_base_pr && (peer.overlapping_modules.length > 0 || hasOverlap(peer)))) {
+  if (openPeers.some(peer => peer.pending_base_pr && peer.pending_base_overlap)) {
     reasons.push("pending_base_overlap");
   }
   if (openPeers.some(peer => peer.same_scope_duplicate)) reasons.push("same_scope_duplicate_open_pr");

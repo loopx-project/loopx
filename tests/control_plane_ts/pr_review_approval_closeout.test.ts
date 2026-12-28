@@ -1356,11 +1356,13 @@ test("change-window preflight is shadow-only, typed, and backward compatible", (
     number: 301, title: "peer", peer_state: "OPEN",
     overlapping_modules: ["loopx/control_plane/runtime"],
     overlapping_files: [], overlapping_symbols: [], pending_base_pr: false,
+    pending_base_overlap: false,
     same_scope_duplicate: false, within_recent_window: true, ...overrides});
   const out = classifyPrReviewRiskLane({...base, change_window_preflight: {schema_version: schema,
     shadow: true, recent_window_hours: 48, peers: [
       peer({overlapping_files: ["loopx/control_plane/runtime/result_reader.py"]}),
-      peer({number: 302, pending_base_pr: true, overlapping_files: ["loopx/control_plane/runtime/safe_state_io.py"]}),
+      peer({number: 302, pending_base_pr: true, pending_base_overlap: true,
+        overlapping_files: ["loopx/control_plane/runtime/safe_state_io.py"]}),
       peer({number: 303, same_scope_duplicate: true}),
       peer({number: 304, peer_state: "MERGED", overlapping_symbols: ["read_bounded_regular_bytes"]}),
       peer({number: 305, peer_state: "MERGED", within_recent_window: false, overlapping_files: ["x"]})]}});
@@ -1378,12 +1380,17 @@ test("change-window preflight is shadow-only, typed, and backward compatible", (
   const moduleOnly = classifyPrReviewRiskLane({...base,
     change_window_preflight: {schema_version: schema, shadow: true, peers: [peer({})]}});
   assert.deepEqual(moduleOnly.advisory_reasons, ["in_flight_module_collision"]);
+  const unrelatedPendingScope = classifyPrReviewRiskLane({...base,
+    change_window_preflight: {schema_version: schema, shadow: true, peers: [
+      peer({pending_base_pr: true, overlapping_modules: ["loopx/capabilities/pr_review_queue"]})]}});
+  assert.deepEqual(unrelatedPendingScope.advisory_reasons, ["in_flight_module_collision"]);
   for (const malformed of [
     {schema_version: "wrong", shadow: true, peers: []},
     {schema_version: schema, shadow: false, peers: []},
     {schema_version: schema, shadow: true, blocking: true, peers: []},
     {schema_version: schema, shadow: true, peers: "bad"},
     {schema_version: schema, shadow: true, peers: [peer({pending_base_pr: "yes"})]},
+    {schema_version: schema, shadow: true, peers: [peer({pending_base_overlap: "yes"})]},
     {schema_version: schema, shadow: true, recent_window_hours: -1, peers: []}]) {
     const malformedOut = classifyPrReviewRiskLane({...base, change_window_preflight: malformed});
     assert.equal("change_window_preflight" in malformedOut, false);

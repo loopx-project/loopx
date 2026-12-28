@@ -109,7 +109,7 @@ def _valid_change_window_preflight(value: object) -> bool:
     for row in peers:
         if (not isinstance(row, dict) or row.get("peer_state") not in {"OPEN", "CLOSED", "MERGED"}
                 or not all(text_list(row, k) for k in ("overlapping_modules", "overlapping_files", "overlapping_symbols"))
-                or not all(isinstance(row.get(k), bool) for k in ("pending_base_pr", "same_scope_duplicate", "within_recent_window"))
+                or not all(isinstance(row.get(k), bool) for k in ("pending_base_pr", "pending_base_overlap", "same_scope_duplicate", "within_recent_window"))
                 or (row.get("number") is not None and (type(row.get("number")) is not int or row["number"] <= 0))
                 or (row.get("title") is not None and not isinstance(row.get("title"), str))):
             return False

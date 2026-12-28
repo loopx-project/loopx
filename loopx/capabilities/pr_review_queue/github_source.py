@@ -427,8 +427,8 @@ def _fetch_complete_pr_files(
                     return None
                 row: dict[str, Any] = {"path": path, "additions": additions, "deletions": deletions}
                 if isinstance(item.get("patch"), str):
-                    from ...pr_review import _helpers_from_patch_text
-                    if helpers := _helpers_from_patch_text(item["patch"]):
+                    from .change_window_overlap import helpers_from_patch_text
+                    if helpers := helpers_from_patch_text(item["patch"]):
                         row["changed_helpers"] = helpers
                 if item.get("status") == "renamed":
                     row["status"] = "renamed"
@@ -726,6 +726,29 @@ def _with_changed_helpers(
                if isinstance(item, dict) and item.get("changed_helpers")}
     return [dict(item) | {"changed_helpers": helpers[item["path"]]}
             if isinstance(item, dict) and helpers.get(item.get("path")) else item for item in detail_files]
+
+
+def attach_changed_window_helper_files(
+    row: dict[str, Any],
+    *,
+    repository: str | None,
+    cwd: Path | None = None,
+    run_gh_json: GitHubJsonRunner = run_gh_json,
+) -> bool:
+    """Attach helper names only for a caller-selected overlap candidate row."""
+    number = str(row.get("number") or "").strip()
+    files = row.get("files")
+    if not number or not repository or not isinstance(files, list) or not files:
+        return False
+    updated = _with_changed_helpers(
+        files, row=row, repository=repository, number=number, cwd=cwd,
+        run_gh_json=run_gh_json,
+    )
+    if updated is not files:
+        row["files"] = updated
+    return updated is not files or any(
+        isinstance(item, dict) and item.get("changed_helpers") for item in files
+    )
 
 
 def attach_changed_window_peer_files(

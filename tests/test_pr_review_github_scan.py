@@ -76,6 +76,58 @@ def test_live_scan_omitted_state_queries_open_and_bounded_recent_closed(
     assert ordering == "sort:updated-desc"
 
 
+def test_scan_enriches_changed_helpers_only_for_overlapping_code_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = {
+        21: "docs/a.md", 22: "docs/b.md",
+        31: "loopx/control_plane/turn_driver/a.py",
+        32: "loopx/capabilities/pr_review_queue/b.py",
+        41: "loopx/control_plane/runtime/a.py",
+        42: "loopx/control_plane/runtime/b.py",
+    }
+    rows = [
+        {
+            "number": number, "title": f"PR {number}", "state": "OPEN", "isDraft": False,
+            "changedFiles": 1, "headRefOid": "a" * 40, "baseRefOid": "c" * 40,
+            "updatedAt": "2026-08-12T00:00:00Z",
+        }
+        for number in paths
+    ]
+    calls: list[list[str]] = []
+    patch = "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1,1 @@\n+def candidate_helper(path):\n"
+
+    def fake_gh(args: list[str], *, cwd: Path | None = None) -> object:
+        del cwd
+        calls.append(args)
+        if args[:2] == ["pr", "list"]:
+            return rows if args[args.index("--state") + 1] == "open" else []
+        if args[:3] == ["api", "--paginate", "--slurp"]:
+            matched = next(number for number in (41, 42) if f"/pulls/{number}/files" in args[3])
+            return [[{"filename": paths[matched], "additions": 1, "deletions": 0, "patch": patch}]]
+        raise AssertionError(args)
+
+    def fake_attach(row: dict[str, object], **_kwargs: object) -> bool:
+        row["files"] = [{"path": paths[int(row["number"])]}]
+        row["reviews"] = []
+        row["reviews_complete"] = True
+        return True
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", fake_gh)
+    monkeypatch.setattr(pr_review_module, "_attach_pr_review_details", fake_attach)
+    scan = pr_review_module.scan_github_pull_requests(repo="owner/repo", limit=10, wait_for_ci=False)
+    api_targets = sorted(
+        int(call[3].split("/pulls/", 1)[1].split("/files", 1)[0])
+        for call in calls if call[:3] == ["api", "--paginate", "--slurp"]
+    )
+    assert api_targets == [41, 42]
+    by_number = {row["number"]: row for row in scan["pull_requests"]}
+    for number in (21, 22, 31, 32):
+        assert "changed_helpers" not in by_number[number]["files"][0]
+    for number in (41, 42):
+        assert by_number[number]["files"][0]["changed_helpers"] == ["candidate_helper"]
+
+
 def _rows() -> list[dict[str, object]]:
     return [
         {

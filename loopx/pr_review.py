@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any, cast
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,9 +22,31 @@ from .capabilities.pr_review_queue import (
     scheduling_sort_key,
     scheduling_tier,
 )
+from .capabilities.pr_review_queue.change_window_overlap import (  # noqa: F401
+    PENDING_BASE_PATHS as PENDING_BASE_PATHS,
+    PENDING_BASE_PATH_PREFIXES as PENDING_BASE_PATH_PREFIXES,
+    RECENT_CLOSED_PR_WINDOW_HOURS,
+    _RECENT_CLOSED_PEER_LIST_LIMIT,
+    _RECENT_CLOSED_PEER_LIST_MAX_LIMIT,
+    changed_helpers as _changed_helpers,
+    compute_open_pr_module_overlaps as _compute_open_pr_module_overlaps,
+    extract_pr_module_roots as _extract_pr_module_roots,
+    filtered_helper_names as _filtered_helper_names,
+    github_search_date as _github_search_date,
+    helper_enrichment_candidate_keys as _helper_enrichment_candidate_keys,
+    helpers_from_patch_text as _helpers_from_patch_text,
+    include_pr_in_window as _include_pr_in_window,
+    is_pending_base_pr as _is_pending_base_pr,
+    normalized_pr_state as _normalized_pr_state,
+    normalized_repo_path as _normalized_repo_path,
+    pr_paths as _pr_paths,
+    select_helper_enrichment_rows as _select_helper_enrichment_rows,
+    select_recent_closed_peer_rows as _select_recent_closed_peer_rows,
+)
 from .capabilities.pr_review_queue.github_source import (
     PR_LIST_FIELDS,
     compare_rebased_review,
+    attach_changed_window_helper_files as _attach_changed_window_helper_files,
     attach_changed_window_peer_files as _attach_changed_window_peer_files,
     attach_pr_review_details as _attach_pr_review_details,
 )
@@ -181,32 +202,6 @@ def _parse_timestamp(value: object) -> datetime | None:
     return parsed
 
 
-def _github_search_date(value: object) -> str | None:
-    parsed = _parse_timestamp(value)
-    if parsed:
-        return parsed.astimezone(timezone.utc).date().isoformat()
-    text = str(value or "").strip()
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        return text
-    return None
-
-
-def _pr_window_timestamp(pr: dict[str, Any]) -> datetime | None:
-    return (
-        _parse_timestamp(pr.get("mergedAt") or pr.get("merged_at"))
-        or _parse_timestamp(pr.get("closedAt") or pr.get("closed_at"))
-        or _parse_timestamp(pr.get("updatedAt") or pr.get("updated_at"))
-    )
-
-
-def _include_pr_in_window(pr: dict[str, Any], *, since: object | None) -> bool:
-    since_dt = _parse_timestamp(since)
-    if since_dt is None:
-        return True
-    activity_dt = _pr_window_timestamp(pr)
-    return bool(activity_dt and activity_dt >= since_dt)
-
-
 def normalize_pr_state_filter(value: object) -> str:
     state = str(value or "open").strip().lower()
     return state if state in {"open", "merged", "all"} else "open"
@@ -306,7 +301,6 @@ def scan_github_pull_requests(
             attach=_attach_pr_review_details,
             **({"wait_for_ci": False} if not wait_for_ci else {}),
             **({"model_review_coverage": True} if model_review_coverage else {}),
-            collect_changed_helpers=True,
             run_gh_json=_run_gh_json,
         )
         detail_read_failures = sum(not result for result in detail_results)
@@ -353,23 +347,8 @@ def scan_github_pull_requests(
             )
         except Exception:
             closed_rows = []
-        peer_candidates: list[dict[str, Any]] = []
-        peer_seen: set[str] = set()
-        if isinstance(closed_rows, list):
-            for row in closed_rows:
-                if not isinstance(row, dict) or row.get("isDraft") is True:
-                    continue
-                if str(row.get("state") or "").upper() not in {"CLOSED", "MERGED"}:
-                    continue
-                closed_at = _pr_window_timestamp(dict(row))
-                if closed_at is None or closed_at < cutoff:
-                    continue
-                number = str(row.get("number") or row.get("url") or "")
-                if number in seen_numbers or (number and number in peer_seen):
-                    continue
-                if number:
-                    peer_seen.add(number)
-                peer_candidates.append(row)
+        peer_candidates = cast(list[dict[str, Any]], _select_recent_closed_peer_rows(
+            closed_rows, cutoff=cutoff, exclude_numbers=seen_numbers))
         if peer_candidates:
             peer_results = _attach_pr_review_details_concurrently(
                 peer_candidates,
@@ -381,6 +360,21 @@ def scan_github_pull_requests(
             overlap_peers = [
                 row for row, ok in zip(peer_candidates, peer_results, strict=True) if ok
             ]
+    candidate_keys = _helper_enrichment_candidate_keys(
+        [*detailed, *overlap_peers],
+        default_repository=api_repository,
+        code_suffixes=CODE_EXTENSIONS,
+    )
+    helper_rows = _select_helper_enrichment_rows(
+        detailed, candidate_keys=candidate_keys, default_repository=api_repository)
+    if helper_rows:
+        _attach_pr_review_details_concurrently(
+            helper_rows,
+            repository=api_repository,
+            cwd=cwd,
+            attach=_attach_changed_window_helper_files,
+            run_gh_json=_run_gh_json,
+        )
     if load_base_profiles:
         from .capabilities.pr_review_queue.repository_profile import attach_base_review_profiles_from_github
         attach_base_review_profiles_from_github(
@@ -1126,183 +1120,6 @@ def _review_sequence_entry(item: dict[str, Any], *, rank: int) -> dict[str, Any]
         ),
         "why_now": _review_why_now(item),
     }
-
-
-RECENT_CLOSED_PR_WINDOW_HOURS = 48.0
-_RECENT_CLOSED_PEER_LIST_LIMIT = 30
-_RECENT_CLOSED_PEER_LIST_MAX_LIMIT = 100
-PENDING_BASE_PATH_PREFIXES = ("loopx/control_plane/runtime/",)
-PENDING_BASE_PATHS = frozenset({"loopx/file_lock.py"})
-_CHANGE_WINDOW_LIMIT = 10
-_CHANGED_HELPER_LIMIT = 20
-_CHANGED_HELPER_PATTERNS = (
-    re.compile(r"^(?:async\s+)?def\s+([A-Za-z_]\w*)"),
-    re.compile(r"^class\s+([A-Za-z_]\w*)"),
-    re.compile(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)"),
-    re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
-               r"(?:async\s*)?(?:<[^>]*>)?\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+?)?\s*=>"),
-    re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
-               r"(?:async\s*)?function\b"),
-)
-_GENERIC_HELPERS = frozenset({"main", "init", "run", "get", "set", "setup", "teardown"})
-_HELPER_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*\Z")
-
-
-def _normalized_repo_path(value: object) -> str:
-    raw = str(value or "").strip().replace("\\", "/")
-    return "" if not raw or raw.startswith("/") or re.match(r"^(?:[A-Za-z]:|~)", raw) else raw.lstrip("/")
-
-
-def _extract_pr_module_roots(paths: Sequence[str]) -> list[str]:
-    roots: set[str] = set()
-    for raw in paths:
-        norm = _normalized_repo_path(raw)
-        if not norm:
-            continue
-        parts = norm.split("/")
-        if len(parts) >= 2 and parts[0] == "packages" and parts[1] != "README.md":
-            roots.add(f"packages/{parts[1]}")
-        elif len(parts) >= 6 and parts[:3] == ["apps", "workbench", "packages"] and parts[4] == "src":
-            if "." not in parts[5]:
-                roots.add(f"apps/workbench/packages/{parts[3]}/src/{parts[5]}")
-        elif len(parts) >= 3 and parts[0] == "loopx" and parts[1] in {"control_plane", "capabilities", "extensions"}:
-            if "." not in parts[2]:
-                roots.add(f"loopx/{parts[1]}/{parts[2]}")
-            elif len(parts) == 3:
-                roots.add(f"loopx/{parts[1]}")  # top-level owner file maps to its directory
-    return sorted(roots)
-
-
-def _pr_paths(pr: Mapping[str, object]) -> tuple[set[str], set[str]]:
-    entries = _as_list(pr.get("files"))
-    primary = {_normalized_repo_path(value) for entry in entries for value in (
-        (entry.get("path"), entry.get("filename")) if isinstance(entry, Mapping) else (entry,)
-    ) if _normalized_repo_path(value)}
-    previous = {_normalized_repo_path(entry.get(key)) for entry in entries
-                if isinstance(entry, Mapping) for key in ("previous_path", "previous_filename", "old_path")
-                if _normalized_repo_path(entry.get(key))}
-    return primary | previous, primary
-
-
-def _filtered_helper_names(names: set[str]) -> set[str]:
-    return {
-        name for name in names if _HELPER_IDENTIFIER.match(name) and len(name) >= 3
-        and len(name) <= 120 and name.lower() not in _GENERIC_HELPERS
-        and not name.lower().startswith("test_")
-        and not (name.startswith("__") and name.endswith("__"))
-    }
-
-
-def _helpers_from_patch_text(patch: str) -> list[str]:
-    names: set[str] = set()
-    for line in patch.replace("\r", "\n").splitlines():
-        if line.startswith(("+++", "---")) or not line.startswith(("+", "-")):
-            continue
-        body = line[1:].strip()
-        for pattern in _CHANGED_HELPER_PATTERNS:
-            match = pattern.match(body)
-            if match:
-                names.add(match.group(1))
-                break
-    return sorted(_filtered_helper_names(names))[:_CHANGED_HELPER_LIMIT]
-
-
-def _changed_helpers(pr: Mapping[str, object]) -> set[str]:
-    raw: list[object] = [pr.get("changed_helpers")]
-    names: set[str] = set()
-    for entry in _as_list(pr.get("files")):
-        if isinstance(entry, Mapping):
-            raw.append(entry.get("changed_helpers"))
-            for key in ("patch", "diff"):
-                if isinstance(entry.get(key), str):
-                    names.update(_helpers_from_patch_text(entry[key]))
-    for value in raw:
-        if isinstance(value, str):
-            names.update(line.strip() for line in value.replace("\r", "\n").splitlines() if line.strip())
-        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            names.update(item.strip() for item in value if isinstance(item, str) and item.strip())
-    return _filtered_helper_names(names)
-
-
-def _is_pending_base_pr(pr: Mapping[str, object], paths: Sequence[str]) -> bool:
-    declared = pr.get("pending_base_paths")
-    if pr.get("pending_base") is True or pr.get("is_pending_base") is True or (
-        isinstance(declared, str) and bool(declared.strip())
-    ) or (isinstance(declared, Sequence) and not isinstance(declared, (str, bytes))
-          and any(isinstance(item, str) and item.strip() for item in declared)):
-        return True
-    return any(path in PENDING_BASE_PATHS or path.startswith(PENDING_BASE_PATH_PREFIXES) for path in paths)
-
-
-def _normalized_pr_state(pr: Mapping[str, object]) -> str:
-    state = str(pr.get("state") or "").strip().upper()
-    return state or ("MERGED" if pr.get("mergedAt") or pr.get("merged_at") else "OPEN")
-
-
-def _compute_open_pr_module_overlaps(
-    pull_requests: Sequence[Mapping[str, object]],
-    *,
-    default_repository: str | None,
-    recent_closed_window_hours: float | None = RECENT_CLOSED_PR_WINDOW_HOURS,
-    reference_time: datetime | None = None,
-) -> dict[tuple[str, int], list[dict[str, object]]]:
-    """Pairwise change-window overlap facts for OPEN target PRs (shadow evidence)."""
-    now = reference_time or datetime.now(timezone.utc)
-    entries: list[tuple[str, int, str, str, bool, set[str], set[str], set[str], set[str], bool]] = []
-    for pr in pull_requests:
-        state = _normalized_pr_state(pr)
-        if bool(pr.get("isDraft")):
-            continue
-        is_open = state == "OPEN"
-        if not is_open:
-            if state not in {"CLOSED", "MERGED"} or recent_closed_window_hours is None or recent_closed_window_hours < 0:
-                continue
-            closed_at = _pr_window_timestamp(dict(pr))
-            if closed_at is None:
-                continue
-            age_hours = (now - closed_at).total_seconds() / 3600.0
-            if age_hours < 0 or age_hours > recent_closed_window_hours:
-                continue
-        number = pr.get("number")
-        if not isinstance(number, int):
-            continue
-        repo = str(pr.get("repository") or default_repository or "").strip().casefold()
-        matchable, primary = _pr_paths(pr)
-        modules = set(_extract_pr_module_roots(sorted(matchable)))
-        helpers = _changed_helpers(pr)
-        if not (modules or matchable or helpers):
-            continue
-        entries.append((
-            repo, number, _redact_text(pr.get("title"), limit=120), state, is_open, modules,
-            matchable, primary, helpers, _is_pending_base_pr(pr, sorted(matchable)),
-        ))
-    overlaps: dict[tuple[str, int], list[dict[str, object]]] = {}
-    for repo_a, num_a, _title_a, _state_a, open_a, mods_a, paths_a, primary_a, helpers_a, pending_a in entries:
-        if not open_a:
-            continue
-        peers: list[dict[str, object]] = []
-        for repo_b, num_b, title_b, state_b, open_b, mods_b, paths_b, primary_b, helpers_b, pending_b in entries:
-            if repo_a != repo_b or num_a == num_b:
-                continue
-            shared_modules, shared_files = sorted(mods_a & mods_b), sorted(paths_a & paths_b)
-            shared_helpers = sorted(helpers_a & helpers_b)
-            if not (shared_modules or shared_files or shared_helpers):
-                continue
-            # Recent closed/merged peers need exact file/helper overlap, not module roots alone.
-            if not open_b and not (shared_files or shared_helpers):
-                continue
-            peers.append({
-                "number": num_b, "title": title_b, "peer_state": state_b, "within_recent_window": True,
-                "overlapping_modules": [_redact_text(i, limit=180) for i in shared_modules[:_CHANGE_WINDOW_LIMIT]],
-                "overlapping_files": [_redact_text(i, limit=180) for i in shared_files[:_CHANGE_WINDOW_LIMIT]],
-                "overlapping_symbols": [_redact_text(i, limit=180) for i in shared_helpers[:_CHANGE_WINDOW_LIMIT]],
-                "pending_base_pr": bool(pending_a or pending_b),
-                "same_scope_duplicate": bool(open_b and primary_a and primary_a == primary_b),
-            })
-        if peers:
-            peers.sort(key=lambda row: int(cast(int, row["number"])))
-            overlaps[(repo_a, num_a)] = peers
-    return overlaps
 
 
 _TRUSTED_ESCALATION_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"})

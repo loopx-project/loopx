@@ -288,7 +288,8 @@ def test_build_packet_change_window_preflight_is_shadow_non_blocking() -> None:
 def test_classify_risk_lane_rejects_malformed_change_window_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
     peer = {"number": 9, "title": "peer", "peer_state": "OPEN", "overlapping_modules": ["loopx/control_plane"],
             "overlapping_files": ["loopx/control_plane/operator_provider.py"], "overlapping_symbols": [],
-            "pending_base_pr": False, "same_scope_duplicate": False, "within_recent_window": True}
+            "pending_base_pr": False, "pending_base_overlap": False,
+            "same_scope_duplicate": False, "within_recent_window": True}
     valid = {"schema_version": "pr_review_change_window_preflight_v0", "shadow": True, "blocking": False, "reasons": ["file_overlap_with_open_pr"], "peer_count": 1, "peers": [peer], "recent_window_hours": 48.0}
 
     def stub(payload: dict[str, object]) -> Callable[..., dict[str, object]]:
@@ -306,6 +307,8 @@ def test_classify_risk_lane_rejects_malformed_change_window_preflight(monkeypatc
         valid | {"blocking": True}, valid | {"shadow": False}, valid | {"reasons": ["unknown"]},
         valid | {"peer_count": -1}, valid | {"peers": [peer | {"peer_state": "UNKNOWN"}]},
         valid | {"peers": [peer | {"pending_base_pr": "yes"}]},
+        valid | {"peers": [peer | {"pending_base_overlap": "yes"}]},
+        valid | {"peers": [{key: value for key, value in peer.items() if key != "pending_base_overlap"}]},
         valid | {"recent_window_hours": "bad"}, valid | {"recent_window_hours": -1},
         valid | {"recent_window_hours": float("nan")}):
         with pytest.raises(TypeError, match="change-window preflight mismatch"):
@@ -314,3 +317,36 @@ def test_classify_risk_lane_rejects_malformed_change_window_preflight(monkeypatc
         approval_closeout_module, "effect_runtime_result",
         stub({"schema_version": "pr_review_risk_lane_v0", "risk_lane": "fast_lane"}))
     assert classify_risk_lane({}) == {"schema_version": "pr_review_risk_lane_v0", "risk_lane": "fast_lane"}
+
+
+def test_pending_base_attribution_is_per_peer_and_requires_actual_pending_scope_overlap() -> None:
+    runtime_a = "loopx/control_plane/runtime/a.py"
+    runtime_b = "loopx/control_plane/runtime/b.py"
+    capability_a = "loopx/capabilities/pr_review_queue/a.py"
+    capability_b = "loopx/capabilities/pr_review_queue/b.py"
+    pending_then_unrelated = _compute_open_pr_module_overlaps(
+        [_pr(1, [{"path": runtime_a}, {"path": capability_a}]), _pr(2, [{"path": capability_b}])],
+        default_repository=REPO,
+    )
+    peer_for_unrelated = _by_number(pending_then_unrelated[(REPO, 2)])[1]
+    assert peer_for_unrelated["overlapping_modules"] == ["loopx/capabilities/pr_review_queue"]
+    assert peer_for_unrelated["pending_base_pr"] is True
+    assert peer_for_unrelated["pending_base_overlap"] is False
+    peer_for_pending_target = _by_number(pending_then_unrelated[(REPO, 1)])[2]
+    assert peer_for_pending_target["pending_base_pr"] is False
+    assert peer_for_pending_target["pending_base_overlap"] is False
+    actual_overlap = _by_number(_compute_open_pr_module_overlaps(
+        [_pr(1, [{"path": runtime_a}, {"path": capability_a}]), _pr(3, [{"path": runtime_b}])],
+        default_repository=REPO,
+    )[(REPO, 3)])[1]
+    assert actual_overlap["pending_base_pr"] is True
+    assert actual_overlap["pending_base_overlap"] is True
+    declared_overlap = _by_number(_compute_open_pr_module_overlaps(
+        [
+            _pr(4, [{"path": capability_a}], pending_base_paths=["loopx/capabilities/pr_review_queue/"]),
+            _pr(5, [{"path": capability_b}]),
+        ],
+        default_repository=REPO,
+    )[(REPO, 5)])[4]
+    assert declared_overlap["pending_base_pr"] is True
+    assert declared_overlap["pending_base_overlap"] is True
