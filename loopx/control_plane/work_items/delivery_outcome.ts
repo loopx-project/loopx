@@ -65,7 +65,7 @@ function jsonObject(value: unknown): Record<string, unknown> | null {
 }
 
 function stableIdentifier(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
+  if (typeof value === "object" || value === undefined) return null;
   const candidate = String(value).trim();
   return candidate && STABLE_ID_PATTERN.test(candidate) ? candidate : null;
 }
@@ -75,7 +75,8 @@ export function isTurnScopedSettlementOutcome(
   progressObservation: unknown,
   expectedSettlementBindingId: string | null,
 ): boolean {
-  const normalizedOutcome = String(deliveryOutcome ?? "").trim() as DeliveryOutcome;
+  if (typeof deliveryOutcome !== "string") return false;
+  const normalizedOutcome = deliveryOutcome.trim();
   if (isProgressDeliveryOutcome(normalizedOutcome)) return true;
   if (
     normalizedOutcome !== "outcome_gap" ||
