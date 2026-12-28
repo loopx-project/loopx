@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...file_lock import try_exclusive_file_lock, try_shared_file_lock
-from ..projects.registry_codec import load_project_registry
+from ..projects.registry_codec import load_project_registry, require_runtime_compatible_project_registry
 from .activation import GoalActivationState, goal_activation_state, goal_authority_generation
 from .source_session_registry_state import turn_settlement_directory
 
@@ -72,6 +72,7 @@ def turn_publication_scope(
                 pinned = True
             # Read after taking the barrier, never from a cached provider preview.
             current = load_project_registry(registry)
+            require_runtime_compatible_project_registry(current, operation="legacy Turn publication")
             rows = [row for row in current["goals"] if row.get("id") == goal_id]
             if len(rows) != 1:
                 raise FirstPartyHostRuntimeRejected("goal_not_registered")
