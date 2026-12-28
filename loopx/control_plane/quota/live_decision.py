@@ -394,6 +394,7 @@ def build_live_quota_should_run_decision(
     decision_status_payload, authoritative_fallback_todo_items = (
         prepare_live_decision_status_payload(
             decision_status_payload, goal_id=goal_id, agent_id=agent_id, goal_ref=goal_ref,
+            reuse_fresh_canonical_snapshot=reuse_fresh_canonical_snapshot,
             registered_goal=registered_goal, registry_path=registry_path,
             runtime_root=runtime_root, guard_kwargs=guard_kwargs,
             admission_event_id=admission_event_id,
