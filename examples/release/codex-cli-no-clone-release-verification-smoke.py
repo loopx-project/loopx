@@ -63,18 +63,20 @@ def run(
 
 
 def add_tree(tar: tarfile.TarFile, root: Path, name: str) -> None:
-    path = root / name
-    if path.is_dir():
-        for child in sorted(path.rglob("*")):
-            if any(part in {".git", "__pycache__", "node_modules", "dist"} for part in child.parts):
+    # Prune before descent. A parent of the checkout may itself be named dist.
+    def add_children(directory: Path) -> None:
+        for child in sorted(directory.iterdir()):
+            if child.name in {".git", "__pycache__", "node_modules", "dist"}:
                 continue
-            tar.add(
-                child,
-                arcname=str(Path("loopx-main") / child.relative_to(root)),
-                recursive=False,
-            )
+            tar.add(child, arcname=f"loopx-main/{child.relative_to(root).as_posix()}", recursive=False)
+            if not child.is_symlink() and child.is_dir():
+                add_children(child)
+
+    path = root / name
+    if not path.is_symlink() and path.is_dir():
+        add_children(path)
     else:
-        tar.add(path, arcname=str(Path("loopx-main") / name))
+        tar.add(path, arcname=f"loopx-main/{name}", recursive=False)
 
 
 def assert_docs() -> None:
@@ -124,7 +126,8 @@ def assert_installed_release(
             cwd=fresh_repo,
         ).stdout
     )
-    expected_version = package_version(release_dir)
+    expected_version = package_version(REPO_ROOT)
+    assert package_version(release_dir) == expected_version
     manifest_package = doctor_payload["release_manifest"]["manifest"]["package"]
     assert manifest_package["version"] == expected_version, manifest_package
     assert manifest_package["version_tag"] == f"v{expected_version}", manifest_package
@@ -196,7 +199,10 @@ def main() -> None:
         fake_bin.mkdir()
         fresh_repo.mkdir()
         (fresh_repo / "README.md").write_text("# Public fresh project\n", encoding="utf-8")
-        shutil.copytree(REPO_ROOT / "loopx", stale_checkout / "loopx")
+        shutil.copytree(
+            REPO_ROOT / "loopx", stale_checkout / "loopx",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
         stale_init = stale_checkout / "loopx" / "__init__.py"
         stale_init.write_text(
             re.sub(
@@ -208,6 +214,7 @@ def main() -> None:
             encoding="utf-8",
         )
 
+        assert package_version(stale_checkout) != package_version(REPO_ROOT)
         fake_codex = fake_bin / "codex"
         fake_codex.write_text(
             "#!/usr/bin/env bash\n"
@@ -217,7 +224,7 @@ def main() -> None:
         )
         fake_codex.chmod(0o755)
 
-        with tarfile.open(archive, "w:gz") as tar:
+        with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
             for name in (
                 "loopx",
                 "packages/loopx-lark/src",

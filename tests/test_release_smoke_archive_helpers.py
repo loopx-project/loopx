@@ -20,7 +20,7 @@ def test_add_tree_excludes_nested_python_cache(
     tmp_path: Path,
 ) -> None:
     add_tree = runpy.run_path(str(REPOSITORY_ROOT / script_path))["add_tree"]
-    source_root = tmp_path / "source"
+    source_root = tmp_path / "dist" / "source"
     nested = source_root / "package" / "nested"
     cache = nested / "__pycache__"
     cache.mkdir(parents=True)
