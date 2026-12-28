@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -598,7 +599,7 @@ def test_deferred_inbox_read_retries_transient_goal_lock_timeout_and_distinguish
     _deliver(runtime, actor, allow_workspace=True)
     waits: list[float] = []
     monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
-    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    monkeypatch.setattr(execution, "time", SimpleNamespace(sleep=waits.append))
 
     real_read = inbox.managed_inbox_read
     attempts = 0
@@ -633,7 +634,7 @@ def test_deferred_inbox_read_exhausted_lock_timeout_reports_goal_lock_wait(
     _deliver(runtime, actor, allow_workspace=True)
     waits: list[float] = []
     monkeypatch.setattr(execution, "_INBOX_LOCK_RETRY_DELAYS", (0.01, 0.02))
-    monkeypatch.setattr(execution.time, "sleep", waits.append)
+    monkeypatch.setattr(execution, "time", SimpleNamespace(sleep=waits.append))
     attempts = 0
 
     def always_timeout(*args, **kwargs):

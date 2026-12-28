@@ -13,6 +13,7 @@ from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
 from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.quota.effective_action import EffectiveAction
+from ..control_plane.runtime.run_index_source import TurnHistorySource, turn_history_scope
 from ..control_plane.quota.execution_preparation import (
     active_task_lease_matches_prepared_receipt,
     prepared_lease_receipt_fields,
@@ -122,6 +123,7 @@ def execute_turn_run_once(
     turn_execution_config: Mapping[str, Any] | None = None,
     terminal_role_replay: bool = False,
     host_recovery: GenericHostRecoveryDescriptor | None = None,
+    launch_history: TurnHistorySource | None = None,
 ) -> dict[str, Any]:
     """Adapt one prepared CLI Turn plan to the bounded Turn driver."""
     execution_started = False
@@ -826,6 +828,7 @@ def execute_turn_run_once(
 
         dispatch_operation: str | None = None
 
+        @turn_history_scope(launch_history)
         def current_launch_decision(current_registry: Path) -> Mapping[str, Any]:
             nonlocal prior_launch_decision
             # Native and stdio transports recheck the original work at launch.

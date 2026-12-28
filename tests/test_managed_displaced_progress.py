@@ -1090,3 +1090,47 @@ def test_idle_choice_refreshes_all_offers_before_dispatch(steward, tmp_path, mon
     assert calls == ["readOnly", "workspaceWrite"]
     assert result["receipt"]["lineage"]["todo_id"] == sibling
     assert result["quota_slot_spend_count"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_choice_reuses_only_unchanged_history_until_work_launch(steward, tmp_path, monkeypatch, provider, changed):
+    import loopx.history as history
+    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.runtime.run_index_source import turn_history_source
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, actor, task, _ = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    runtime = steward[1]
+    actor = service._request(sid, actor["agent_id"], "preview")["actor"]
+    _add_sibling(runtime, actor, priority="P0")
+    calls = _select_task(monkeypatch, task)
+    index = runtime.coordination_runtime_root / "goals" / actor["goal_id"] / "runs/index.jsonl"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.touch()
+    decode, guard = history.read_run_index_snapshot, turn_run_once.current_turn_host_launch_decision
+    reads, launches = [], []
+
+    def observe(path, **kwargs):
+        if path == index and not launches:
+            reads.append(tuple(calls))
+        return decode(path, **kwargs)
+
+    def recheck(*args, **kwargs):
+        if changed:
+            with index.open("ab") as stream:
+                stream.write(b"\n")
+        decision = guard(*args, **kwargs)
+        launches.append(turn_history_source.get())
+        return decision
+
+    monkeypatch.setattr(history, "read_run_index_snapshot", observe)
+    monkeypatch.setattr(turn_run_once, "current_turn_host_launch_decision", recheck)
+    result = finish(runtime, continuation.advance_idle_session(service, actor))["response"]["native_loopx"]
+    assert calls == ["readOnly", "workspaceWrite"]
+    assert result["receipt"]["lineage"]["todo_id"] == task
+    assert result["ok"] and result["quota_slot_spend_count"] == 1
+    # Independent preview, then one strict Turn decode across choice, lease and launch.
+    assert reads == [(), ()] + ([tuple(calls)] if changed else [])
+    assert len(launches) == 1 and launches[0].entry is None
