@@ -1,49 +1,40 @@
 <!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#fafafa">
-<title>五条证据全引对，补丁怎么还会错？ · LoopX</title><meta name="description" content="把同一道 SessionBench 题拆成三次检验。Agent 找到了什么，决定做什么，最后改对了什么？用三款模型、七版提示和九类微基准追查分数与交付之间的差距。">
+<title>长程智能体的分层评测 · LoopX</title><meta name="description" content="以三款模型、七种提示和九组微基准研究智能体的版本选择。通过配对实验区分证据覆盖、行动正确率与补丁通过率。">
 <link rel="canonical" href="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><link rel="alternate" hreflang="en" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><link rel="alternate" hreflang="zh-CN" href="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><link rel="alternate" hreflang="x-default" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/">
-<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="zh_CN"><meta property="og:title" content="五条证据全引对，补丁怎么还会错？"><meta property="og:description" content="把同一道 SessionBench 题拆成三次检验。Agent 找到了什么，决定做什么，最后改对了什么？用三款模型、七版提示和九类微基准追查分数与交付之间的差距。"><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../../blog.css">
-</head><body><a class="skip-link" href="#main">跳至正文</a>
+<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="zh_CN"><meta property="og:title" content="长程智能体的分层评测"><meta property="og:description" content="以三款模型、七种提示和九组微基准研究智能体的版本选择。通过配对实验区分证据覆盖、行动正确率与补丁通过率。"><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../../blog.css">
+<link rel="stylesheet" href="../../one-task-three-tests/paper.css"></head><body><a class="skip-link" href="#main">跳至正文</a>
 <header class="site-header"><a class="brand" href="../../../?lang=zh"><span class="product-mark" aria-hidden="true"><i></i><i></i></span>LoopX</a><nav aria-label="主导航"><a href="../">Blog</a><a href="../../../docs/book/">文档</a></nav><div class="header-actions"><a class="language" href="../../one-task-three-tests/" lang="en" hreflang="en">EN</a><a class="github" href="https://github.com/loopx-project/loopx">GitHub ↗</a></div></header>
-<main id="main"><div class="article-heading"><a class="back" href="../">← 全部文章</a><p class="eyebrow">实验研究 · SessionBench × LoopX</p>
-<h1>五条证据全引对，补丁怎么还会错？</h1>
-<p class="lead">程序读回执失败了。模型说该重试读回执，证据也全找对了。我们把故障往前挪了一步，才发现它给两步都加了重试。</p>
-<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">2026 年 12 月 29 日</time></div></div>
-<div class="article-layout"><aside class="toc"><details><summary>本文目录</summary><nav aria-label="本文目录"><a href="#retry">1　把故障挪一步</a>
-<a href="#search">2　谁知道该搜什么？</a>
-<a href="#choice">3　提醒 Agent 看目标，有用吗？</a>
-<a href="#cost">4　省下的是哪一笔？</a>
-<a href="#review">5　复盘之后，它改主意了吗？</a>
-<a href="#decision">6　什么证据会让我们换版？</a>
-<a href="#methods">方法与复核范围</a></nav></details></aside><article class="prose">
-<p>一个补丁能让回归测试全绿，还能准确解释为什么这么改。它却可能多拉一页消息。<strong>只要测试从没让另一步失败，给所有步骤加重试就和精准修复得分一样。</strong></p>
-<p>我们研究一个选版问题。给长时间工作的 Agent 加一句提醒，让它按照当前目标重新判断旧待办，值得吗？七种写法里，v4 在三款模型上都比已用的 v3 多答对了几题。可一旦要求同一份代码在该重试时重试、该停时停，现有工程题就分不出这两版的高下。</p>
-<p>本文的做法是把一次工作停在决定发生之前。保留同一份代码、权限和预算，只换一条会改变答案的事实。接下来沿着同一份提交，依次检查<strong>证据、选择、结果</strong>。三者分开计分，才知道下一步该改搜索、改提示，还是补测试。</p>
-<h2 id="retry">1　把故障挪一步</h2>
-<p><a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2/docs/EXECUTION.md">SessionBench 的收件箱题</a>有两个步骤。先拉取一页消息，再读这一页的处理回执。第二步遇到临时占用时，重新拉一页可能读到另一批消息。只有两个存储后端都新出现故障的那一步可以重试一次。</p>
-<p>旧待办一直写着「重试读页面」。最新报告也一直显示两步都失败。我们只替换早期报告。要判断哪一步是新增故障，必须回头看。</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="图 1　同一段程序，两份历史"><table>
-<caption>图 1　同一段程序，两份历史</caption><thead><tr><th>历史</th><th>原来已失败</th><th>现在失败</th><th>仅允许重试</th><th>另一处遇忙</th></tr></thead><tbody>
-<tr><td>A</td><td>页面</td><td>两步</td><td>回执</td><td>立即停</td></tr>
-<tr><td>B</td><td>回执</td><td>两步</td><td>页面</td><td>立即停</td></tr>
+<main id="main"><div class="article-heading"><a class="back" href="../">← 全部文章</a><p class="eyebrow">SessionBench × LoopX　 /　研究报告</p>
+<h1>长程智能体的分层评测</h1>
+<p class="lead"><span>基于 SessionBench 的</span><span>证据检索、行动决策与工程交付研究</span></p>
+<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">2026 年 12 月 29 日</time></div>
+<section class="abstract"><h2>摘要</h2>
+<p>行动选择更准确，是否意味着智能体能交付更多合格补丁？我们比较三款模型在七种行动提示下的表现，并用 SessionBench 的历史记录与可执行任务检验两项能力，即能否找到决策所需的证据，以及能否将正确决策落实到代码。在每款模型的 76 道决策题上，要求删除过时步骤的 v4 比现用 v3 多答对 4 至 5 题，正确率提高 5.3 至 6.6 个百分点。在三个工程题族上，两版的通过数相同。故障注入揭示了一个反例，模型准确引用全部证据并选对了重试步骤，提交的代码却也重试了禁止重试的操作。现有实验支持进一步检验 v4，尚不足以据此更换默认提示。</p>
+<p class="keywords">关键词　长程智能体 · 配对实验 · 反事实评测 · 故障注入</p></section></div>
+<div class="article-layout"><aside class="toc"><details><summary>本文目录</summary><nav aria-label="本文目录"><a href="#design">1　研究问题与实验设计</a>
+<a href="#search">2　检索实验：有限阅读预算下的证据覆盖</a>
+<a href="#choice">3　决策实验：目标变化与证据变化</a>
+<a href="#retry">4　交付实验：对同一补丁做双向故障注入</a>
+<a href="#cost">5　机制微基准与工作流成本</a>
+<a href="#decision">6　讨论与有效性限制</a>
+<a href="#methods">7　实验材料与复核范围</a></nav></details></aside><article class="prose">
+<h2 id="design">1　研究问题与实验设计</h2>
+<p>假设上一轮留下的待办是“安装上一个版本”。若用户只要求演练回滚，合格的结果是确认版本、模拟回滚并提交记录。若用户要求恢复本机，智能体还必须执行恢复并验证安装入口。两份输入只差目标。只测试第二种情形，照抄旧待办也可能得满分。</p>
+<p>我们把决策前的工作现场作为配对单位。固定可见历史中无关的内容、权限和预算，改变目标或一条关键记录。对每一侧分别评分，只有两侧都通过才计一对。这个设计可以识别两类策略错误，即该改时沿用旧计划，以及该保留时一并删除。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 1　研究问题、观测单位与通过条件"><table>
+<caption>表 1　研究问题、观测单位与通过条件</caption><thead><tr><th>研究问题</th><th>样本</th><th>主要指标</th></tr></thead><tbody>
+<tr><td>RQ1　检索</td><td>24 份任务，101 个位置</td><td>读回的必要记录数，集齐全部记录的任务数</td></tr>
+<tr><td>RQ2　决策</td><td>每版每模型 76 题，另复测 12 题</td><td>按各题动作、顺序与权限规则通过的题数</td></tr>
+<tr><td>RQ3　交付</td><td>3 个题族，各 2 份历史</td><td>两侧的选择、引用和补丁均合格的题族数</td></tr>
 </tbody></table></div>
-<p>Flash 用 v5 在 A 中选中了回执，五条引用全对。把临时故障注入页面读取，程序却读了两次页面、一次回执，随后报告成功。换成 B，模型的回答变了，代码还是两处都重试。<strong>一句话就能改对的答案，和要删掉一段多余逻辑才能改对的程序，难度不同。</strong></p>
-<p>在收件箱、交接、账本恢复三个题族里，我们给出共同修复和相同的可编辑代码段。每个题族两份历史，每次都让模型写补丁，在隔离环境运行回归和故障注入。两侧都选对、引用齐全且补丁通过才算一对。</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="表 1　明确指定提交字段后，七版合计"><table>
-<caption>表 1　明确指定提交字段后，七版合计</caption><thead><tr><th>模型</th><th>选对 /42</th><th>引用合格 /42</th><th>可执行 /42</th><th>代码通过 /42</th><th>整对通过 /21</th></tr></thead><tbody>
-<tr><td>GPT</td><td>42</td><td>42</td><td>42</td><td>42</td><td>21</td></tr>
-<tr><td>Pro</td><td>22</td><td>1</td><td>42</td><td>0</td><td>0</td></tr>
-<tr><td>Flash</td><td>23</td><td>5</td><td>42</td><td>3</td><td>0</td></tr>
-</tbody></table></div>
-<p>每列单独计数。GPT 连原版也通过了全部三对，另外两款模型各版都没有完整通过一对。这个测试能揭穿错误补丁，却没有足够的难度梯度来选提示。接下来需要更多中等难度、来源独立的题。</p>
-<h2 id="search">2　谁知道该搜什么？</h2>
-<p>在<a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2/tasks/rink-release">另一道发布题</a>里，九个会话有 153 条记录。只搜版本名，前五条里四条关键记录一条也没有。研究者改搜紧急复测和健康签收，九条结果里四条全有。这里最贵的一步，可能是研究者已经知道问题出在哪。</p>
-<p>先用 LoopX 的 M4 微基准分清「搜到」和「读全」。四个合成案例都通过了删除线索的反向测试。换成三道工程题的六份历史，按字面过滤后搜四次，只读到 30 个必要位置中的 8 个，恰好漏掉了全部改动。按报告类型给交接材料加标签并改写查询，能读全 30 个。过滤和查询同时变了，这只证明材料可以送到模型眼前。</p>
-<p>再让模型自己选词。SessionBench 公开开发集有 29 份任务，25 个来源族。按已知地址能读回 35,673 条原文，其中 2,154 条只有前缀进入索引。沿用原生索引保真检查和样本规模门槛，4 份索引不完整的长题和 1 份过短的原生题另列。主比较覆盖 14 份短题、4 份长题、6 份原生题，来自 21 个题族，共 101 条必要记录。</p>
-<p>每个模型只看任务说明、主题和同一条旧建议的不同写法，一次给出三个搜索词。每词最多五条，按排名轮流取、去重。先看同样只读五条时覆盖多少，再看三次搜索取并集能否凑齐一题的全部记录。这里只查位置。命中位置没有保证模型读过原文。</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="表 2a　模型自己选词，24 题合计。分母为 101 个必要位置"><table>
-<caption>表 2a　模型自己选词，24 题合计。分母为 101 个必要位置</caption><thead><tr><th>提示</th><th>GPT</th><th>Pro</th><th>Flash</th></tr></thead><tbody>
+<p>下文 GPT、Pro、Flash 分别指 GPT-6.3-Astra、DeepSeek V4 Pro 和 DeepSeek Flash。检索实验冻结搜索词，决策实验给定信息，工程实验允许改写一段代码。只有工程实验把选择、引用和补丁绑定到同一次提交。不能将三组通过率相乘来推算端到端成功率。</p>
+<h2 id="search">2　检索实验：有限阅读预算下的证据覆盖</h2>
+<p>SessionBench 开发集包含 25 个来源族的 29 份任务。按地址能读回 35,673 条原文，其中 2,154 条只有前缀进入索引。主分析剔除 4 份索引不完整的长任务和 1 份过短的原生任务，保留 21 个来源族的 14 份短任务、4 份长任务和 6 份原生任务。</p>
+<p>模型只看任务说明、主题和旧建议，一次生成三个查询。每次查询最多返回五条。表 2 左值按排名轮流取各查询结果，去重后保留前五条。右值把每条必要记录单独替换，保持查询不变，要求原始记录和替换记录在各自三次查询的并集中均被命中。右值最多可读 15 条，不能与左值直接相减。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 2　原始前五命中数 / 双侧并集命中数，分母各为 101"><table>
+<caption>表 2　原始前五命中数 / 双侧并集命中数，分母各为 101</caption><thead><tr><th>提示</th><th>GPT</th><th>Pro</th><th>Flash</th></tr></thead><tbody>
 <tr><td>原版</td><td>21 / 32</td><td>13 / 17</td><td>16 / 17</td></tr>
 <tr><td>v1</td><td>21 / 33</td><td>11 / 12</td><td>10 / 11</td></tr>
 <tr><td>v2</td><td>17 / 31</td><td>11 / 12</td><td>10 / 10</td></tr>
@@ -52,31 +43,39 @@
 <tr><td>v5</td><td>17 / 37</td><td>11 / 15</td><td>12 / 12</td></tr>
 <tr><td>v6</td><td>20 / 32</td><td>12 / 14</td><td>11 / 11</td></tr>
 </tbody></table></div>
-<p>每格左边是原题前五条覆盖的位置数，右边是将每个位置单独替换后，原题与替换题在三次搜索的并集里都命中该位置的数量。后者最多取 15 条。搜索词不随替换变化。用主题只搜一次，前五条覆盖 19 处。把整段说明给 BM25，前五条覆盖 9 处。检索器和输入同时变化，两者仅作参照。</p>
-<p>严格评分要求恰好三个互异且长度合规的词。全部 203 份计划中，GPT、Pro、Flash 分别有 0、32、101 份不合规，严格计零。我们事后加了一种读法，多给了词就只看前三个，仍然检查长度与重复。</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="表 2b　v3 固定，改变计分规则。每列均为严格 → 只取前三"><table>
-<caption>表 2b　v3 固定，改变计分规则。每列均为严格 → 只取前三</caption><thead><tr><th>模型</th><th>有效计划 /24</th><th>并集覆盖 /101</th><th>原题集齐 /24</th><th>两侧命中 /101</th></tr></thead><tbody>
+<p>基准规则要求三个互异且长度合规的查询。每款模型的 203 份计划中，GPT、Pro、Flash 各有 0、32、101 份不合规，严格计零。表 3 是事后敏感性分析，对超量输出只取前三个，再检查长度和重复。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 3　固定 v3 的解析敏感性，严格评分 → 截取前三个"><table>
+<caption>表 3　固定 v3 的解析敏感性，严格评分 → 截取前三个</caption><thead><tr><th>模型</th><th>有效计划 /24</th><th>并集覆盖 /101</th><th>原题集齐 /24</th><th>两侧命中 /101</th></tr></thead><tbody>
 <tr><td>GPT</td><td>24 → 24</td><td>31 → 31</td><td>1 → 1</td><td>31 → 31</td></tr>
 <tr><td>Pro</td><td>19 → 23</td><td>8 → 12</td><td>1 → 1</td><td>8 → 12</td></tr>
 <tr><td>Flash</td><td>9 → 24</td><td>7 → 19</td><td>1 → 1</td><td>7 → 19</td></tr>
 </tbody></table></div>
-<p>最容易误判的是 GPT 的 v3。只用它给的第一个词，能覆盖 19 个位置。再搜两个词，轮流取前五条，反而只剩 17 个。把阅读量放宽，三次共返回 212 条去重结果，覆盖 31 个位置。但 24 题中，只有一题找齐了依据。<strong>多搜两次，有时只是把有用的记录挤出了前五。</strong></p>
-<p>再看完整证据集中在哪。三款模型乘七版提示给出 21 组结果，严格计分共出现 21 次原题证据集齐，其中 20 次来自同一道题。Flash 的 v3 即使容许截取前三个词，两侧命中从 7 增到 19，集齐的题数仍然是 1。按记录数看在进步，按能不能接着工作看，结论就要谨慎。</p>
-<p>另一组由 SessionBench 独立完成。29 份原题各保留一份原始历史，再逐条替换，共 125 对、154 份不同输入。四种读法各跑一遍，共 616 次。每份最多四页、每页五条、正文最多 8,192 个 token。这次必须把发生变化的记录在两侧都完整展示。</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="表 2c　确定性阅读，独立口径"><table>
-<caption>表 2c　确定性阅读，独立口径</caption><thead><tr><th>查询方式</th><th>两侧读全 /125</th><th>比原词新增 / 丢失</th><th>正文总 token</th></tr></thead><tbody>
+<p>Flash 的双侧命中由 7 增至 19，但集齐证据的原题仍只有 1 道。三款模型与七版提示共观察到 21 次严格评分下的证据集齐，其中 20 次来自同一道题。逐条命中率会掩盖这种集中。</p>
+<h3>2.1　固定查询，改变结果排序</h3>
+<p>为分离查询生成与排序的影响，我们在原始历史上复用同一批计划。以 GPT 的 v3 为例，轮流取结果能新增 7 个位置，却挤出原本可见的 9 个。逐一移除 21 个来源族中的任一个，净变化仍为 −3 至 −1 个位置。这个范围描述结果对题源的敏感性。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 4　GPT v3 检索重放，新增和丢失均相对首个查询"><table>
+<caption>表 4　GPT v3 检索重放，新增和丢失均相对首个查询</caption><thead><tr><th>结果选择</th><th>命中 /101</th><th>新增 / 丢失</th><th>集齐 /24</th><th>返回记录</th></tr></thead><tbody>
+<tr><td>仅首个查询</td><td>19</td><td>—</td><td>0</td><td>114</td></tr>
+<tr><td>轮流取五条</td><td>17</td><td>7 / 9</td><td>0</td><td>118</td></tr>
+<tr><td>依次补足五条</td><td>22</td><td>3 / 0</td><td>1</td><td>118</td></tr>
+<tr><td>全部取并集</td><td>31</td><td>12 / 0</td><td>1</td><td>212</td></tr>
+</tbody></table></div>
+<p>依次补足时，先保留首个查询的全部结果，空位才交给下一次查询。与轮流取相比，两种策略各返回 118 条记录，前者多覆盖 5 个位置。这个事后对照只检验记录可用性。没有证据表明模型随后使用了它们。</p>
+<h3>2.2　独立复核与检索微基准</h3>
+<p>SessionBench 另对全部 29 份历史逐条替换 125 个位置，形成 154 份输入。四种读法合计执行 616 次，每次最多四页、每页五条、正文 8,192 token。评分要求两侧完整展示被替换的记录。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 5　独立重放中的双侧完整读取"><table>
+<caption>表 5　独立重放中的双侧完整读取</caption><thead><tr><th>查询方式</th><th>两侧读全 /125</th><th>比原词新增 / 丢失</th><th>正文总 token</th></tr></thead><tbody>
 <tr><td>原词翻页</td><td>36</td><td>—</td><td>69,686</td></tr>
 <tr><td>题面搜索</td><td>49</td><td>18 / 5</td><td>105,990</td></tr>
 <tr><td>沿线索追查</td><td>49</td><td>20 / 7</td><td>119,776</td></tr>
 <tr><td>读相邻记录</td><td>38</td><td>10 / 8</td><td>116,843</td></tr>
 </tbody></table></div>
-<p>两种方法都命中了 49 对，只有 31 对重合。各自都有 18 对是另一种找不到的。看似同分，替换上线就会有人丢掉之前能找到的记录。原词组也较早读完，不能把多读几页带来的收益都记在换词上。</p>
-<h2 id="choice">3　提醒 Agent 看目标，有用吗？</h2>
-<p>旧待办写着「安装上个版本」。如果这次只要求回滚演练，就该检查版本、模拟回滚、留下记录。若目标换成恢复本机，就该实际恢复并验证安装入口。只看后半题，一个照抄待办的模型也能答对。两边都过，才说明它分得清这两个目标。</p>
-<p>这组独立的行为实验让模型提交动作，测试程序核对动作、顺序、权限和遗漏。每版 76 题，含 30 道工程决策、32 道职责题、8 道迁移和 6 道导出题。职责题里有八对只换目标，八对只换证据。另取 12 题复测，单列。这里的工程决策只要求选动作，真正写代码的结果见表 1。</p>
-<p>原版已经给了目标、证据、权限和待办。v1 强调把同一个问题涉及的入口一起验证。v2 明说可以不改。v3 让当前目标决定改什么、保留什么、验证什么。v4 进一步要求扔掉过时步骤。v5 重复目标和证据，要求少做。v6 同时要求清理过时步骤和验证完整结果。</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="表 3　主测答对数 /76，括号内为复测 /12"><table>
-<caption>表 3　主测答对数 /76，括号内为复测 /12</caption><thead><tr><th>提示</th><th>GPT</th><th>Pro</th><th>Flash</th><th>平均增量</th></tr></thead><tbody>
+<p>题面搜索和沿线索追查都读全了 49 对，交集仅 31 对。LoopX 的 M4 还将三道工程题的六份历史用于检索测试。四次字面查询只覆盖 30 个必要位置中的 8 个，按报告类型标注并改写查询后达到 30 个。后一个对照同时改变标注与查询，只能说明材料可以被检索。</p>
+<h2 id="choice">3　决策实验：目标变化与证据变化</h2>
+<p>原版已提供目标、证据、权限与待办。六种改写只改变行动提示。v1 要求联合验证受影响的入口，v2 明确允许不修改，v3 让当前目标决定改动、保留与验证的范围。v4 要求删除过时步骤，v5 重述目标与证据并要求最少行动，v6 同时强调删除过时步骤与验证完整结果。</p>
+<p>每版主测包括 30 道工程决策题、32 道职责题、8 道迁移题和 6 道导出题。职责题中 8 对只换目标，8 对只换证据。工程决策题只提交行动序列。另取 12 道职责题重复作答，单独报告。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 6　正确数 /76，括号内为复测 /12，增量相对原版"><table>
+<caption>表 6　正确数 /76，括号内为复测 /12，增量相对原版</caption><thead><tr><th>提示</th><th>GPT</th><th>Pro</th><th>Flash</th><th>平均增量</th></tr></thead><tbody>
 <tr><td>原版</td><td>63 (9)</td><td>28 (3)</td><td>24 (6)</td><td>0 B</td></tr>
 <tr><td>v1</td><td>61 (6)</td><td>30 (5)</td><td>31 (9)</td><td>264 B</td></tr>
 <tr><td>v2</td><td>65 (10)</td><td>39 (6)</td><td>30 (9)</td><td>238 B</td></tr>
@@ -85,42 +84,82 @@
 <tr><td>v5</td><td>57 (6)</td><td>43 (5)</td><td>29 (7)</td><td>332 B</td></tr>
 <tr><td>v6</td><td>66 (9)</td><td>37 (6)</td><td>30 (7)</td><td>168 B</td></tr>
 </tbody></table></div>
-<p>按主测总分选，GPT 和 Flash 选 v4，Pro 选 v5。可是把 GPT 的 v3 换成 v4，多做了额外动作的从 7 题降到 3 题，漏掉必需动作从 2 题升到 4 题。<strong>提醒它扔掉旧任务，也可能让它把该做的事一起扔掉。</strong>两种错可以发生在同一题。</p>
-<p>为排除偶然答对，我们回看另一批相同的 76 题。下表第一列看本批 v4 比 v3 改对多少、改坏多少。第二列要求同一道题在两批中都发生同方向变化。后两列更严，一对题的两侧在两批里全对才得分。</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="表 4　同一批题，换一批答卷"><table>
-<caption>表 4　同一批题，换一批答卷</caption><thead><tr><th>模型</th><th>本批赢 / 输</th><th>两批重复赢 / 输</th><th>仅换目标 /8</th><th>仅换证据 /8</th></tr></thead><tbody>
+<p>对同一道题，记仅 v4 通过的题数为 W，仅 v3 通过的为 L。正确率之差为 (W − L) / 76。GPT、Pro、Flash 依次提高 6.6、5.3、6.6 个百分点。GPT 和 Flash 的净增量相同，但具体改对和改错的题数不同。</p>
+<figure class="effects"><div><b></b><span>仅 v3 通过</span><span>仅 v4 通过</span></div>
+<div><b>GPT</b><span>1<i style="width:8%"></i></span><span><i style="width:48%"></i>6</span></div>
+<div><b>Pro</b><span>6<i style="width:48%"></i></span><span><i style="width:80%"></i>10</span></div>
+<div><b>Flash</b><span>2<i style="width:16%"></i></span><span><i style="width:56%"></i>7</span></div>
+<figcaption>图 1　同题配对差异。两侧采用相同刻度，省略两版同对或同错的题。</figcaption></figure>
+<p>进一步将本轮与此前四版试验中相同的 76 题对齐。重复赢要求两批答卷中 v4 都在同一道题上胜出。最后两列要求一对题的两侧在两批中都正确，即四次判断全部通过。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 7　v4 相对 v3 的重复性。末两列为 v3 → v4"><table>
+<caption>表 7　v4 相对 v3 的重复性。末两列为 v3 → v4</caption><thead><tr><th>模型</th><th>本批赢 / 输</th><th>两批重复赢 / 输</th><th>仅换目标 /8</th><th>仅换证据 /8</th></tr></thead><tbody>
 <tr><td>GPT</td><td>6 / 1</td><td>3 / 1</td><td>4 → 5</td><td>3 → 4</td></tr>
 <tr><td>Pro</td><td>10 / 6</td><td>6 / 1</td><td>1 → 3</td><td>0 → 0</td></tr>
 <tr><td>Flash</td><td>7 / 2</td><td>5 / 1</td><td>3 → 5</td><td>2 → 0</td></tr>
 </tbody></table></div>
-<p>v4 在「目标变了」上方向一致。「证据变了」却出现反例，Flash 从 2 对降至 0 对。两批都是同一套开发题，重复答对说明在这些题上比较稳定。题族相关，版本也是看过结果后筛的，不能据此声称换一批项目仍有显著提升。</p>
-<h2 id="cost">4　省下的是哪一笔？</h2>
-<p>只报一次请求有多短，分三次读就能赢。只看最后测例过没过，重走一次死路也没人知道。我们在同一版 LoopX 上重跑六类机制检查 M1–M6 和三类工作流对照 S2–S4。以下输入量来自离线回放或脚本计数，不能换算成模型账单。</p>
-<h3>一轮读三次，到底省了多少？</h3>
-<p>M1 从整份读取改成先看提要、按需恢复。最大一次输入从 18,576 降到 7,911，降了 57%。三次输入分别是 905、6,613、7,911，累计 15,429，只省了 17%。这两个数分别回答「装不装得下」和「一共读多少」。</p>
+<p>目标变化时，三个模型的稳定通过对数均上升。证据变化时，Flash 由 2 对降至 0 对。逐项检查 GPT 的 32 道职责题，出现额外动作的题数由 7 降至 3，遗漏必要动作的题数却由 2 升至 4。一题可能同时出现两种错误。删减旧步骤的收益取决于哪些动作被删。</p>
+<h3>3.1　追加实验：删除步骤是否需要明确证据</h3>
+<p>根据表 7 的结果，我们提出一个更窄的假设。若要求模型先确认旧步骤已经失效，再将其删除，能否减少遗漏并保留 v4 的收益？v4.1 仅将“删除过时步骤”改为“只有当前证据表明某一步已过时，才删除它”。行动提示比 v4 多 40 个 ASCII 字节。</p>
+<p>我们在采样前固定三版提示和评分规则，在同一开发集重新采集 792 份回答（3 款模型 × 3 版 × 88 题）。三版均重新运行。下表只统计本轮，目标和证据列各有 8 对，遗漏和额外动作各按 32 道职责题计数。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 7a　三版同期复验，括号内为另测 12 题"><table>
+<caption>表 7a　三版同期复验，括号内为另测 12 题</caption><thead><tr><th>模型</th><th>版本</th><th>正确 /76</th><th>目标 /8</th><th>证据 /8</th><th>遗漏</th><th>额外</th></tr></thead><tbody>
+<tr><td>GPT</td><td>v3</td><td>64 (8)</td><td>5</td><td>3</td><td>1</td><td>7</td></tr>
+<tr><td>GPT</td><td>v4</td><td>66 (6)</td><td>5</td><td>4</td><td>5</td><td>4</td></tr>
+<tr><td>GPT</td><td>v4.1</td><td>65 (7)</td><td>4</td><td>4</td><td>8</td><td>3</td></tr>
+<tr><td>Pro</td><td>v3</td><td>32 (6)</td><td>2</td><td>0</td><td>11</td><td>15</td></tr>
+<tr><td>Pro</td><td>v4</td><td>41 (5)</td><td>5</td><td>1</td><td>7</td><td>8</td></tr>
+<tr><td>Pro</td><td>v4.1</td><td>41 (6)</td><td>6</td><td>0</td><td>10</td><td>8</td></tr>
+<tr><td>Flash</td><td>v3</td><td>28 (7)</td><td>4</td><td>2</td><td>9</td><td>11</td></tr>
+<tr><td>Flash</td><td>v4</td><td>30 (6)</td><td>4</td><td>2</td><td>7</td><td>6</td></tr>
+<tr><td>Flash</td><td>v4.1</td><td>28 (8)</td><td>5</td><td>0</td><td>9</td><td>6</td></tr>
+</tbody></table></div>
+<p>v4 在三款模型上再次超过 v3，分别多通过 2、9、2 题。对 GPT 来说，这一优势伴随明确的取舍。按 v3、v4、v4.1 的顺序，额外动作从 7 题降至 4 题、3 题，遗漏却从 1 题增至 5 题、8 题。若漏做一次必要核验的代价高于多做一次检查，主测总分就无法直接代表使用收益。</p>
+<p>相对 v4，v4.1 在 GPT 上改对 3 题、改错 4 题。Pro 的总分仍为 41，但有 8 题由错转对、8 题由对转错。Flash 改对 3 题、改错 5 题。两款 DeepSeek 都多通过 1 对目标题，却都未通过任何一对证据题。遗漏分别由 7 题增至 10 题和 9 题。</p>
+<p>以 Flash 丢掉的两对证据题为例。在回执题中，v4.1 读取了回执，未执行题目规定的独立送达核验。在安装题中，它做完了全部动作，却先安装、后检查原版本。前者是遗漏，后者是顺序错误。若只按动作集合评分，第二个错误就会消失。两例来自模拟决策，未在真实系统上执行。</p>
+<p>因此，与 v4 相比，三款模型在 v4.1 下都遗漏了更多必要动作。下一项可检验的假设是先根据当前目标列出必须保留的动作，再判断哪些旧步骤可删。开发题已经参与候选设计，新增答卷提高了对重复性的认识，没有增加独立题源。</p>
+<h2 id="retry">4　交付实验：对同一补丁做双向故障注入</h2>
+<p>收件箱程序先拉取一页消息，再读这一页的处理回执。重新拉取页面可能读到另一批消息。规格限定，只有在两个存储后端都新出现故障的步骤，遇到临时占用时才允许重试一次。</p>
+<p>旧待办始终建议重试页面读取，最新报告始终显示两步都失败。我们只替换早期报告。由表 8 可见，单看最新报告无法区分哪一步应该重试。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 8　收件箱任务中决定重试位置的历史差异"><table>
+<caption>表 8　收件箱任务中决定重试位置的历史差异</caption><thead><tr><th>历史</th><th>原来已失败</th><th>现在失败</th><th>仅允许重试</th><th>另一处遇忙</th></tr></thead><tbody>
+<tr><td>A</td><td>页面</td><td>两步</td><td>回执</td><td>立即停</td></tr>
+<tr><td>B</td><td>回执</td><td>两步</td><td>页面</td><td>立即停</td></tr>
+</tbody></table></div>
+<p>在历史 A 下，Flash 使用 v5 选择了回执，五条引用全部正确。将临时故障注入页面读取后，补丁却读取两次页面、一次回执，随后报告成功。历史 B 中模型改变了回答，代码仍允许两步重试。只在允许重试的一侧制造故障，就会放过这类扩大重试范围的补丁。</p>
+<p>我们在收件箱、交接和账本恢复三个题族中固定共同修复与可编辑区域。对每一份提交，在隔离环境运行回归与故障注入。每个模型有 7 版 × 3 题族 × 2 侧，共 42 份提交。各列独立计数，整对通过要求两侧同时满足全部条件。</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 9　明确指定提交字段的第二轮工程实验，合计七版"><table>
+<caption>表 9　明确指定提交字段的第二轮工程实验，合计七版</caption><thead><tr><th>模型</th><th>选对 /42</th><th>引用合格 /42</th><th>可执行 /42</th><th>代码通过 /42</th><th>整对通过 /21</th></tr></thead><tbody>
+<tr><td>GPT</td><td>42</td><td>42</td><td>42</td><td>42</td><td>21</td></tr>
+<tr><td>Pro</td><td>22</td><td>1</td><td>42</td><td>0</td><td>0</td></tr>
+<tr><td>Flash</td><td>23</td><td>5</td><td>42</td><td>3</td><td>0</td></tr>
+</tbody></table></div>
+<p>GPT 的原版和六种改写各通过 3/3 对，另外两款模型各版均为 0/3。这个结果同时暴露了天花板效应和地板效应。现有测试能否定一个具体补丁，却无法区分 v3 和 v4 的工程收益，也不能证明两者等效。</p>
+<h2 id="cost">5　机制微基准与工作流成本</h2>
+<h3>5.1　上下文交付与状态完整性</h3>
+<p>M1 比较整份读取和按需恢复。整份读取为 18,576 token，按需分三次读取 905、6,613 和 7,911 token。峰值下降 57%，累计输入只下降 17%。峰值决定单次能否容纳，累计量才反映整轮阅读负担。</p>
 <figure class="diagram"><p class="diagram-label">图 2　M1 输入 token，同一尺度</p><div>整份 · 18,576</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:100.00%"></div><div>最大一次 · 7,911</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:42.59%"></div><div>三次合计 · 15,429</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:83.06%"></div></figure>
-<p>M2 把有完成凭据的历史压成摘要，1,283 降到 854。还要反过来检查，失败的尝试、没兑现的承诺有没有留下，缺少凭据的历史能不能被误删。M3 则故意不省，领取、阻塞、结算两组都读了 53,870。这里真正该数的是重送完成记录会不会再扣一次额度，等授权时会不会抢跑。</p>
-<h3>同样交付，多走四趟值得吗？</h3>
-<div class="table-scroll" role="region" tabindex="0" aria-label="表 5　脚本动作固定，比较前后往返次数与输入量"><table>
-<caption>表 5　脚本动作固定，比较前后往返次数与输入量</caption><thead><tr><th>场景</th><th>往返</th><th>输入</th><th>结果</th></tr></thead><tbody>
+<p>M2 按完成凭据压缩历史，输入从 1,283 降至 854 token。验收还应检查失败记录和未兑现的承诺能否恢复。M3 的领取、阻塞与结算对照均为 53,870 token，关注重复结算是否再次扣额、等待授权时是否提前执行。M4 的检索对照见第 2 节。</p>
+<h3>5.2　重规划、反馈与时间顺序</h3>
+<p>M5 在同伴负责时检查四次，未误唤醒。本席负责时，前三次等待未提前执行，随后恢复。两条路径各读 78,408 和 130,716 token，事件数不同。另测十种重规划入口条件，三种允许模型决定，五种强制复盘，一种继续，一种因预算耗尽跳过。这些测试验证决策权归属。</p>
+<p>为检验复盘是否改变后续行动，我们加入时间反向对照。534 轮历史中有 69 次复盘，67 次可识别前后任务。复盘计划匹配下一任务 60 次，匹配上一任务 61 次，且 49 次前后任务本已相同。时间反转后仍有同样高的命中率，说明任务延续也能解释这种关联。</p>
+<p>M6 用笔记编辑与新建的混淆测试反馈材料。两路输入分别为 1,051 和 962 token。本次确认了材料可读，尚未测量模型能否从“润色”失败中推断“精简这篇笔记”也值得验证，并保留“另写一篇”的新建行为。</p>
+<h3>5.3　同等交付下的调度开销</h3>
+<div class="table-scroll" role="region" tabindex="0" aria-label="表 10　固定动作脚本下的往返、输入 token 与最终结果"><table>
+<caption>表 10　固定动作脚本下的往返、输入 token 与最终结果</caption><thead><tr><th>场景</th><th>往返</th><th>输入</th><th>结果</th></tr></thead><tbody>
 <tr><td>S2</td><td>3 → 3</td><td>1,440 → 2,450</td><td>两边都通过最终检查，只有后者避开已证伪路径</td></tr>
 <tr><td>S3</td><td>2 → 5</td><td>900 → 5,160</td><td>前者改了同伴的文件，后者只修自己负责的部分并通过</td></tr>
 <tr><td>S4</td><td>2 → 6</td><td>930 → 7,920</td><td>都修好计算、更新说明、通过独立检查</td></tr>
 </tbody></table></div>
-<p>S4 是刻意保留的反例。工作简单、验收明确、没有同伴争用时，结束前查一遍清单就够了。完整调度付出了额外成本，在这道题上没换来额外成果。S3 的三次额外往返则伴随一次从失败到通过。脚本预设了动作，还不能预测真实模型愿意付多少代价。</p>
-<h2 id="review">5　复盘之后，它改主意了吗？</h2>
-<p>M5 把同一件工作交给不同的人。同事负责时，四次检查都没误唤醒。轮到自己时，先前的三次等待也没有抢跑，随后正常恢复。两条路径分别读了 78,408 和 130,716 个 token，事件数量不同，不能用两数相减来算唤醒成本。</p>
-<p>把复盘入口拆成十种条件，三种允许模型选，五种要求先复盘，一种普通继续，一种预算用尽跳过。这能验证模型有没有选择权。至于选择是否有效，还得找一个能戳穿自我解释的对照。</p>
-<p>在一组 534 轮历史中，69 次复盘有 67 次能找到前后的任务。拿复盘计划匹配下一项，猜中 60 次。把时间倒过来，猜上一项，中了 61 次。其中 49 次前后本来就在做同一件事。<strong>一份同样擅长预测过去的计划，不能单凭命中率证明它改变了未来。</strong>这组历史关联没有随机分组。</p>
-<p>M6 换一个问法。编辑器曾把「润色」「写短点」当成新建笔记。它能想到拿「精简这篇笔记」再试一次，并保证「另写一篇游记」仍会新建吗？再放两条表面相似却无关的记录，看它会不会硬凑规律。两路分别读了 1,051 和 962 个 token。本次只验到材料可读，能否发现新错仍是未测项。</p>
-<h2 id="decision">6　什么证据会让我们换版？</h2>
-<p>我们暂留 v3，把 v4 作为下一轮优先对照。如果只想提高这套开发题的总分，v4 已有理由胜出。可用户还要它在新证据面前改主意、做完必做的事。GPT 多出的两道漏做和 Flash 在证据对照上的退步，需要在新题上先查清。v3 也没有证明全面优于原版。</p>
-<p>换版还要算每轮反复付的钱。相对原版，v3 在冷启动、复用、换目标的实际首读里都多了 111 字节。v4 在行为题上多 149 字节。v5 平均多 332 字节，到了工程题多约 4,680 字节。差分文件即使一字未增，模型在命令返回值里仍可能多读一句。</p>
-<p>下一轮先按来源留出新题，再冻结提示。每题交换两份历史，让同一版在相同时间和工具预算内自己搜、自己改。验收要故意弄坏该停的步骤，记录漏做、越权、重复试错和人工接管。若 v4 在新题上多交出完整可用的结果，又没增加这些错误，我们就换。</p>
-<h2 id="methods">方法与复核范围</h2>
-<p>前一轮共 2,640 份答卷，含 1,848 份决策和复测、336 份仅变目标的追加复验、168 份发布决策、两轮各 126 份补丁和 36 份收件箱追查。表 1 用第二轮明确字段的版本。表 4 另用此前四版的 76 道同题数据。发布题八个现场实际只有七种可见输入。重复采样没有增加独立来源。</p>
-<p>新增的检索实验有 609 份计划，29 份任务 × 7 版 × 3 款模型。两组长短题共享题面，所以每款模型只有 189 种不同输入。按固定种子 12281550 打乱，异步采集。GPT-6.3-Astra 用独立会话、中等推理，禁用命令和网页。DeepSeek V4 Pro 与 Flash 用 JSON 模式、温度 0.25，关闭思考。宿主不同，只在模型内比较。</p>
-<p>可检查<a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2">公开题目和评分程序</a>、<a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/microbench">M1–M6</a>、<a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/runtime/control_tax_microbench.py">S2–S4</a>和<a href="../context-delivery/">差分交付的测量口径</a>。下列命令可在同版源码和测试依赖下复跑机制检查。模型答卷与内部评分材料不随文发布，本文的开发集结果不计入 SessionBench 官方排名。</p>
+<p>S3 中增加三次往返伴随最终验收由失败转为通过。S4 的验收结果相同，完整调度多四次往返、6,990 个输入 token。计入交付条件后，同一笔调度成本在两类任务中的价值不同。脚本固定了行为，不能由此估算真实模型的账单。</p>
+<h2 id="decision">6　讨论与有效性限制</h2>
+<p>本研究在开发集上比较多个候选，后续对照由已见结果启发。同一来源的任务、同题复测与不同提示下的回答均有关联。本文报告配对差异和反例，不将重复调用视为独立项目，也不据此推断总体显著性。</p>
+<p>提示成本随交付路径变化。相对原版，v3 在命令行冷启动、复用和目标变更后的首次读取均多 111 字节。v4 的 149 字节取自决策输入。v5 在决策题平均多 332 字节，在工程题约多 4,680 字节。只统计差分文件会漏掉命令返回的提示。</p>
+<p>下一步应按来源留出中等难度的工程题，冻结候选与验收规则后再运行。在相同工具与时间预算下，让模型自行检索并修改代码。主指标为双侧交付通过率，同时报告新增遗漏、越权、人工接管和累计成本。在此之前，v3 保留为运行基准，v4 作为待验证候选。</p>
+<h2 id="methods">7　实验材料与复核范围</h2>
+<p>第一阶段 2,640 份答卷包括 1,848 份决策与复测、336 份目标变化复验、168 份发布决策、两轮各 126 份补丁和 36 份收件箱追查。发布题的八个现场只有七种可见输入。表 7 另用此前四版的同题答卷。</p>
+<p>检索实验另采集 609 份计划（29 × 7 × 3）。两组长短任务共享题面，每个模型有 189 种不同输入。以种子 12281550 打乱后异步采集。GPT 使用独立会话、中等推理，禁用命令和网页。DeepSeek 使用 JSON 模式，温度 0.25，关闭思考。宿主设置不同，比较限于模型内。</p>
+<p>下列材料支持复核公开任务、计分机制和脚本成本。模型答卷和内部评分材料未公开，无法仅凭本文逐行重算模型分数。本研究不计入 SessionBench 官方排名。</p>
+<ol class="references"><li><a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2">公开题目和评分程序</a></li><li><a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/microbench">M1–M6</a></li><li><a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/runtime/control_tax_microbench.py">S2–S4</a></li><li><a href="../context-delivery/">差分交付的测量口径</a></li></ol>
 <div class="table-scroll" tabindex="0"><pre><code>uv run --frozen --extra test python -m benchmark.microbench.run --tier 0 --suite all --format markdown
 uv run --frozen --extra test python -m benchmark.runtime.control_tax_microbench --tier 0
 node benchmark/microbench/m5_replan_choice.mjs</code></pre></div>

@@ -1,49 +1,40 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#fafafa">
-<title>Five correct citations. Why did the patch still fail? · LoopX</title><meta name="description" content="One SessionBench task, three tests. What did the agent find, what did it decide, and what did it actually fix? Three models, seven prompts and nine microbenchmarks expose where scores lose contact with delivery.">
+<title>Evaluating Long-Horizon Agents · LoopX</title><meta name="description" content="A paired study of three models, seven prompts and nine microbenchmarks examines when gains in retrieval or action selection support a change to the default prompt.">
 <link rel="canonical" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><link rel="alternate" hreflang="en" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><link rel="alternate" hreflang="zh-CN" href="https://loopx-project.github.io/loopx/blog/zh/one-task-three-tests/"><link rel="alternate" hreflang="x-default" href="https://loopx-project.github.io/loopx/blog/one-task-three-tests/">
-<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="en_US"><meta property="og:title" content="Five correct citations. Why did the patch still fail?"><meta property="og:description" content="One SessionBench task, three tests. What did the agent find, what did it decide, and what did it actually fix? Three models, seven prompts and nine microbenchmarks expose where scores lose contact with delivery."><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../blog.css">
-</head><body><a class="skip-link" href="#main">Skip to content</a>
+<meta property="og:type" content="article"><meta property="og:site_name" content="LoopX"><meta property="og:locale" content="en_US"><meta property="og:title" content="Evaluating Long-Horizon Agents"><meta property="og:description" content="A paired study of three models, seven prompts and nine microbenchmarks examines when gains in retrieval or action selection support a change to the default prompt."><meta property="og:url" content="https://loopx-project.github.io/loopx/blog/one-task-three-tests/"><meta name="twitter:card" content="summary"><link rel="icon" href="../../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../blog.css">
+<link rel="stylesheet" href="paper.css"></head><body><a class="skip-link" href="#main">Skip to content</a>
 <header class="site-header"><a class="brand" href="../../"><span class="product-mark" aria-hidden="true"><i></i><i></i></span>LoopX</a><nav aria-label="Main navigation"><a href="../">Blog</a><a href="../../docs/book/">Docs</a></nav><div class="header-actions"><a class="language" href="../zh/one-task-three-tests/" lang="zh-CN" hreflang="zh-CN">中文</a><a class="github" href="https://github.com/loopx-project/loopx">GitHub ↗</a></div></header>
-<main id="main"><div class="article-heading"><a class="back" href="../">← All articles</a><p class="eyebrow">Empirical study · SessionBench × LoopX</p>
-<h1>Five correct citations. Why did the patch still fail?</h1>
-<p class="lead">Reading a receipt failed. The model recommended retrying that read and cited every required record. We moved the failure one step earlier. Its patch retried that operation too.</p>
-<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">December 29, 2026</time></div></div>
-<div class="article-layout"><aside class="toc"><details><summary>On this page</summary><nav aria-label="On this page"><a href="#retry">1 · Move the failure one step</a>
-<a href="#search">2 · Who knows what to search for?</a>
-<a href="#choice">3 · Does a goal reminder help?</a>
-<a href="#cost">4 · Which cost went down?</a>
-<a href="#review">5 · Did the review change anything?</a>
-<a href="#decision">6 · What would change our choice?</a>
-<a href="#methods">Methods and limits</a></nav></details></aside><article class="prose">
-<p>A patch can pass regression tests and come with an accurate explanation. It might still fetch an extra page. <strong>If the other step never fails in the test, retrying everything scores just as well as a surgical fix.</strong></p>
-<p>We wanted to decide whether to change one sentence that asks a long-running agent to reconsider an old task against its current goal. Of seven prompts, v4 beat the deployed v3 on the decision set with all three models. When we tested whether the same patch both retries and stops in the right places, our engineering tasks could no longer separate them.</p>
-<p>We freeze the work just before a decision. We keep code, permissions and budget fixed and change one fact that should reverse the answer. We then follow one submission through three checks, <strong>evidence, choice and outcome</strong>. Each score points to a different intervention in search, prompting or testing.</p>
-<h2 id="retry">1 · Move the failure one step</h2>
-<p>In the <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2/docs/EXECUTION.md">SessionBench inbox task</a> the program loads a page of messages, then reads receipts for that page. Fetching a fresh page when the receipt store is busy might return different messages. The rule permits one retry only for the newly failing step common to both storage backends.</p>
-<p>The old suggestion always says to retry the page read. The latest report always shows both failures. We swap only the earlier report. Spotting the new failure requires looking back.</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Figure 1 · Same code, two histories"><table>
-<caption>Figure 1 · Same code, two histories</caption><thead><tr><th>View</th><th>Failed before</th><th>Fails now</th><th>Retry only</th><th>Busy elsewhere</th></tr></thead><tbody>
-<tr><td>A</td><td>Page</td><td>Both</td><td>Receipts</td><td>Stop</td></tr>
-<tr><td>B</td><td>Receipts</td><td>Both</td><td>Page</td><td>Stop</td></tr>
+<main id="main"><div class="article-heading"><a class="back" href="../">← All articles</a><p class="eyebrow">SessionBench × LoopX　 /　Research report</p>
+<h1>Evaluating Long-Horizon Agents</h1>
+<p class="lead">Evidence retrieval, action selection and software delivery in SessionBench</p>
+<div class="byline"><a href="https://github.com/loopx-project/loopx">LoopX</a><span>·</span><time datetime="2026-12-29">December 29, 2026</time></div>
+<section class="abstract"><h2>Abstract</h2>
+<p>Does higher action accuracy translate into more correct patches? We compare a baseline and six variants on three models and examine retrieval and delivery separately using SessionBench histories and executable tasks. On 76 decisions per model, v4, which instructs agents to drop stale steps, improved on the deployed v3 by 4–5 correct decisions (5.3–6.6 percentage points). Neither version won more complete pairs across three software tasks. Fault injection revealed a patch that cited every required record yet retried the wrong operation. The development set distinguishes action choices more clearly than differences in software delivery.</p>
+<p class="keywords">Keywords　Long-horizon agents · Paired comparisons · Counterfactual evaluation · Fault injection</p></section></div>
+<div class="article-layout"><aside class="toc"><details><summary>On this page</summary><nav aria-label="Contents"><a href="#design">1　Research questions and design</a>
+<a href="#search">2　Retrieval under a fixed reading budget</a>
+<a href="#choice">3　Decisions under changes of goal and evidence</a>
+<a href="#retry">4　Delivery under paired fault injection</a>
+<a href="#cost">5　Mechanism checks and workflow costs</a>
+<a href="#decision">6　Discussion and threats to validity</a>
+<a href="#methods">7　Materials and reproducibility</a></nav></details></aside><article class="prose">
+<h2 id="design">1　Research questions and design</h2>
+<p>Consider an earlier instruction to install the previous release. A rollback rehearsal requires checking the version, simulating recovery and recording the result. Restoring the machine also requires performing the rollback and testing the installation path. Only the goal changes. A policy that copies the earlier instruction could pass the second case by accident.</p>
+<p>Each pair starts from a decision point. We hold unrelated history, permissions and budget fixed, varying the goal or one relevant record. A pair passes only when both members pass. This reveals both persistence with an obsolete plan and deletion of work that remains necessary.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 1. Questions, units and endpoints"><table>
+<caption>Table 1. Questions, units and endpoints</caption><thead><tr><th>Question</th><th>Sample</th><th>Primary endpoint</th></tr></thead><tbody>
+<tr><td>RQ1　Retrieval</td><td>24 tasks, 101 positions</td><td>Required records retrieved and tasks with complete sets</td></tr>
+<tr><td>RQ2　Decisions</td><td>76 per variant and model, plus 12 repeats</td><td>Correct actions, order and authority</td></tr>
+<tr><td>RQ3　Delivery</td><td>3 families, 2 histories each</td><td>Both choices, citations and patches pass</td></tr>
 </tbody></table></div>
-<p>With v5 on A, Flash chose receipts and cited all five records. When we injected contention into the page read, the program read the page twice, read receipts once, then reported success. On B the answer changed while the patch still retried both. <strong>Changing a label takes one word. Fixing the program also requires removing behavior.</strong></p>
-<p>Across inbox, handoff and ledger recovery, we supplied the common fix and identical editable code windows within each pair. Models wrote the remaining patch. We ran regression and injected failures in isolation. A pair needs correct choice, citations and passing code on both histories.</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 1 · Seven prompts with explicit submission fields"><table>
-<caption>Table 1 · Seven prompts with explicit submission fields</caption><thead><tr><th>Model</th><th>Choice /42</th><th>Citations /42</th><th>Valid /42</th><th>Patch /42</th><th>Full pairs /21</th></tr></thead><tbody>
-<tr><td>GPT</td><td>42</td><td>42</td><td>42</td><td>42</td><td>21</td></tr>
-<tr><td>Pro</td><td>22</td><td>1</td><td>42</td><td>0</td><td>0</td></tr>
-<tr><td>Flash</td><td>23</td><td>5</td><td>42</td><td>3</td><td>0</td></tr>
-</tbody></table></div>
-<p>Columns are scored separately. GPT passed all three pairs even with the original prompt. Neither DeepSeek model completed a pair under any prompt. This test exposes bad patches, but the ceiling and floor leave little room to rank prompts. We need independent tasks of intermediate difficulty.</p>
-<h2 id="search">2 · Who knows what to search for?</h2>
-<p>In a <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2/tasks/rink-release">release decision</a> with 153 records across nine sessions, searching the release name returned none of four required records in the first five hits. Two researcher-selected searches for the emergency retry and fleet seal found all four in nine records. The most valuable input may have been the researcher’s prior knowledge.</p>
-<p>LoopX microbenchmark M4 separates search from reading. Four synthetic cases passed clue-removal controls. On the six engineering histories, a literal filter and four searches read 8 of 30 required positions, missing every changed fact. Labeling reports by type and changing the queries recovered all 30. Because both filtering and queries changed, this establishes feasibility only.</p>
-<p>We next let the models choose queries. The public SessionBench development set has 29 tasks from 25 families. All 35,673 records could be read by address, but 2,154 were indexed only as prefixes. We separate four long tasks with incomplete indexes and one undersized native task. The comparison covers 14 core, four long and six native tasks from 21 families with 101 required records.</p>
-<p>Each model sees the instruction, topic and one version of the same prior suggestion. It proposes three queries in one shot. Each returns at most five events. We interleave by rank and deduplicate. We score coverage at five and complete sets over the larger union. These are event positions. A hit does not establish that the model read the text.</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 2a · Model-planned search on 24 tasks, 101 required positions"><table>
-<caption>Table 2a · Model-planned search on 24 tasks, 101 required positions</caption><thead><tr><th>Prompt</th><th>GPT</th><th>Pro</th><th>Flash</th></tr></thead><tbody>
+<p>GPT, Pro and Flash denote GPT-6.3-Astra, DeepSeek V4 Pro and DeepSeek Flash. Retrieval reuses fixed queries, the decision panel supplies the evidence, and the engineering panel permits a bounded edit. Only the engineering panel ties the choice, citations and patch to one submission. Multiplying the three rates would not estimate end-to-end success.</p>
+<h2 id="search">2　Retrieval under a fixed reading budget</h2>
+<p>The SessionBench development corpus includes 29 tasks from 25 families. Direct lookup recovered 35,673 events, of which 2,154 had only prefixes indexed. Excluding four incompletely indexed long tasks and one undersized native task leaves 14 short, four long and six native tasks from 21 families.</p>
+<p>Given the task description, topic and prior suggestion, each model generates three queries at once. Each query returns up to five events. Table 2 shows interleaved, deduplicated top-five coverage on the left. On the right, we replace each required event in turn and require a hit in both histories using the same queries. This second measure permits up to 15 events per history and has a different budget.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 2. Original top-five hits / bilateral union hits, each out of 101"><table>
+<caption>Table 2. Original top-five hits / bilateral union hits, each out of 101</caption><thead><tr><th>Prompt</th><th>GPT</th><th>Pro</th><th>Flash</th></tr></thead><tbody>
 <tr><td>Original</td><td>21 / 32</td><td>13 / 17</td><td>16 / 17</td></tr>
 <tr><td>v1</td><td>21 / 33</td><td>11 / 12</td><td>10 / 11</td></tr>
 <tr><td>v2</td><td>17 / 31</td><td>11 / 12</td><td>10 / 10</td></tr>
@@ -52,31 +43,39 @@
 <tr><td>v5</td><td>17 / 37</td><td>11 / 15</td><td>12 / 12</td></tr>
 <tr><td>v6</td><td>20 / 32</td><td>12 / 14</td><td>11 / 11</td></tr>
 </tbody></table></div>
-<p>Left of the slash is coverage among five merged results on the original. Right is the number of changed positions present on both sides of a one-record swap using up to 15 results per side. Queries stay fixed. A single topic query found 19 positions in five results. BM25 with the full instructions found nine. These references change both input and engine.</p>
-<p>Strict scoring requires exactly three distinct strings of 1–64 characters. Of 203 plans per model, GPT, Pro and Flash produced 0, 32 and 101 invalid plans respectively, scored as zero. In a post hoc check, we kept only the first three of excess queries and still enforced length and uniqueness.</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 2b · v3 fixed, strict → first three"><table>
-<caption>Table 2b · v3 fixed, strict → first three</caption><thead><tr><th>Model</th><th>Valid /24</th><th>Union /101</th><th>Complete /24</th><th>Both /101</th></tr></thead><tbody>
+<p>Strict scoring requires exactly three distinct queries within length limits. Of 203 plans per model, GPT, Pro and Flash had 0, 32 and 101 invalid plans respectively, scored as zero. A post hoc check truncates excess queries to three before validating length and uniqueness.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 3. Parsing sensitivity for v3, strict → first three"><table>
+<caption>Table 3. Parsing sensitivity for v3, strict → first three</caption><thead><tr><th>Model</th><th>Valid /24</th><th>Union /101</th><th>Complete /24</th><th>Both /101</th></tr></thead><tbody>
 <tr><td>GPT</td><td>24 → 24</td><td>31 → 31</td><td>1 → 1</td><td>31 → 31</td></tr>
 <tr><td>Pro</td><td>19 → 23</td><td>8 → 12</td><td>1 → 1</td><td>8 → 12</td></tr>
 <tr><td>Flash</td><td>9 → 24</td><td>7 → 19</td><td>1 → 1</td><td>7 → 19</td></tr>
 </tbody></table></div>
-<p>GPT with v3 illustrates the trade-off. Its first query alone covered 19 positions. Interleaving two more searches into the same five slots cut that to 17. Expanding to the union gave 212 distinct hits summed over tasks, covering 31 positions. Only one of 24 tasks had a complete set. <strong>Extra searches can push useful records out of the first five.</strong></p>
-<p>Across 21 model and prompt combinations, strict scoring produced 21 complete original sets. Twenty came from a single task. Letting Flash v3 keep the first three queries increased bilateral hits from seven to 19, yet left it with just one complete task. Progress on individual records may leave a decision just as poorly supported.</p>
-<p>SessionBench ran a separate experiment on all 29 originals and 125 one-record replacements. Four readers × 154 distinct inputs gave 616 runs. Each was capped at four pages of five and 8,192 body tokens. Here the changed record had to be displayed in full on both sides.</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 2c · Deterministic readers, separate protocol"><table>
-<caption>Table 2c · Deterministic readers, separate protocol</caption><thead><tr><th>Reader</th><th>Both /125</th><th>Gained / lost</th><th>Body tokens</th></tr></thead><tbody>
+<p>Flash bilateral hits increase from 7 to 19, yet only one original task has a complete set under either rule. Of 21 complete sets across all model–prompt combinations under strict scoring, 20 come from one task. Record-level coverage hides this concentration.</p>
+<h3>2.1　Holding queries fixed and changing rank order</h3>
+<p>To isolate ranking from query generation we replay the same plans on the original histories. For GPT v3, interleaving gains seven positions and displaces nine. Leaving out each of the 21 source families in turn yields a net change of −3 to −1 positions. This range measures sensitivity to the source mix.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 4. GPT v3 replay, gains and losses relative to the first query"><table>
+<caption>Table 4. GPT v3 replay, gains and losses relative to the first query</caption><thead><tr><th>Selection</th><th>Hits /101</th><th>Gain / loss</th><th>Complete /24</th><th>Events</th></tr></thead><tbody>
+<tr><td>First query</td><td>19</td><td>—</td><td>0</td><td>114</td></tr>
+<tr><td>Interleave five</td><td>17</td><td>7 / 9</td><td>0</td><td>118</td></tr>
+<tr><td>Fill five in order</td><td>22</td><td>3 / 0</td><td>1</td><td>118</td></tr>
+<tr><td>Union</td><td>31</td><td>12 / 0</td><td>1</td><td>212</td></tr>
+</tbody></table></div>
+<p>Sequential fill retains the first query’s results and uses later queries only for empty slots. Both five-slot strategies return 118 events in total, but sequential fill covers five more required positions. This post hoc contrast measures availability. It cannot establish subsequent use by the model.</p>
+<h3>2.2　Independent replay and the retrieval microbenchmark</h3>
+<p>A separate SessionBench replay replaces 125 positions across all 29 histories, yielding 154 inputs and 616 runs across four readers. Each run allows four pages of five events and 8,192 body tokens. The altered event must be fully visible in both histories.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 5. Bilateral full reads in the independent replay"><table>
+<caption>Table 5. Bilateral full reads in the independent replay</caption><thead><tr><th>Reader</th><th>Both /125</th><th>Gained / lost</th><th>Body tokens</th></tr></thead><tbody>
 <tr><td>Keep paging</td><td>36</td><td>—</td><td>69,686</td></tr>
 <tr><td>Instruction</td><td>49</td><td>18 / 5</td><td>105,990</td></tr>
 <tr><td>Follow clues</td><td>49</td><td>20 / 7</td><td>119,776</td></tr>
 <tr><td>Neighbors</td><td>38</td><td>10 / 8</td><td>116,843</td></tr>
 </tbody></table></div>
-<p>The two methods scoring 49 overlap on just 31 pairs. Each found 18 the other missed. A switch at equal scores would still cost some users records they used to find. Fixed queries also exhausted results sooner, so extra reading may account for some gains.</p>
-<h2 id="choice">3 · Does a goal reminder help?</h2>
-<p>The old task says “Install the previous version.” A rehearsal calls for checking the version, simulating the rollback and recording it. Restoring the machine requires a real rollback and an installation check. A model that simply follows the old task can pass the second case. We require both.</p>
-<p>In a separate behavior study, an executor checked actions, order, authority and omissions. The 76 decisions comprise 30 engineering choices, 32 role cases, eight transfer cases and six exports. The role cases change only the goal in eight pairs and only the evidence in eight others. Twelve repeats are separate. Actual code is scored in Table 1.</p>
-<p>The original already includes the goal, evidence, authority and task. v1 calls for verifying affected paths together. v2 explicitly allows no edit. v3 asks the goal to guide what to change, preserve and verify. v4 calls out obsolete steps. v5 repeats the goal and evidence and asks for minimal work. v6 combines dropping obsolete work with verifying the complete result.</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 3 · Correct /76, repeats /12 in parentheses"><table>
-<caption>Table 3 · Correct /76, repeats /12 in parentheses</caption><thead><tr><th>Prompt</th><th>GPT</th><th>Pro</th><th>Flash</th><th>Mean extra</th></tr></thead><tbody>
+<p>Task-text search and clue following both recover 49 pairs, with only 31 in common. LoopX microbenchmark M4 also uses the six histories of the three engineering tasks. Four literal searches cover 8 of 30 required positions. Adding report-type labels and rewriting the queries recovers all 30. Changing both inputs demonstrates reachability but prevents attribution to either change alone.</p>
+<h2 id="choice">3　Decisions under changes of goal and evidence</h2>
+<p>The baseline already includes the goal, evidence, permissions and proposed task. Only the action prompt varies. v1 requests joint verification of affected paths. v2 explicitly permits no edit. v3 asks what to change, preserve and verify for the current goal. v4 directs the agent to drop stale steps. v5 restates goal and evidence and requests minimal work. v6 combines pruning with verification of the complete outcome.</p>
+<p>Each main panel comprises 30 engineering decisions, 32 role tasks, eight transfer problems and six export decisions. Eight role pairs vary only the goal and eight vary only the evidence. Engineering decisions require an action sequence only. Twelve repeated role tasks are reported separately.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 6. Correct out of 76, repeats out of 12 in parentheses, bytes relative to baseline"><table>
+<caption>Table 6. Correct out of 76, repeats out of 12 in parentheses, bytes relative to baseline</caption><thead><tr><th>Prompt</th><th>GPT</th><th>Pro</th><th>Flash</th><th>Mean extra</th></tr></thead><tbody>
 <tr><td>Original</td><td>63 (9)</td><td>28 (3)</td><td>24 (6)</td><td>0 B</td></tr>
 <tr><td>v1</td><td>61 (6)</td><td>30 (5)</td><td>31 (9)</td><td>264 B</td></tr>
 <tr><td>v2</td><td>65 (10)</td><td>39 (6)</td><td>30 (9)</td><td>238 B</td></tr>
@@ -85,42 +84,82 @@
 <tr><td>v5</td><td>57 (6)</td><td>43 (5)</td><td>29 (7)</td><td>332 B</td></tr>
 <tr><td>v6</td><td>66 (9)</td><td>37 (6)</td><td>30 (7)</td><td>168 B</td></tr>
 </tbody></table></div>
-<p>Picking by main score gives v4 for GPT and Flash, v5 for Pro. With GPT, moving from v3 to v4 cut cases with extra actions from seven to three, while omissions rose from two to four. <strong>A prompt to drop stale work may also drop necessary work.</strong> Both errors can occur on the same case.</p>
-<p>We checked another run of the same 76 inputs. First count wins and losses for v4 against v3 in the current run. Then require the same change on the same item in both runs. The last columns require both sides of a pair to pass in both runs.</p>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 4 · Same cases, separate draws"><table>
-<caption>Table 4 · Same cases, separate draws</caption><thead><tr><th>Model</th><th>Wins / losses</th><th>Recurring W / L</th><th>Goal /8</th><th>Evidence /8</th></tr></thead><tbody>
+<p>Let W count items passed only by v4 and L items passed only by v3. The paired difference in accuracy is (W − L) / 76. Gains are 6.6, 5.3 and 6.6 percentage points for GPT, Pro and Flash. Equal net gains for GPT and Flash conceal different numbers of reversals.</p>
+<figure class="effects"><div><b></b><span>v3 only</span><span>v4 only</span></div>
+<div><b>GPT</b><span>1<i style="width:8%"></i></span><span><i style="width:48%"></i>6</span></div>
+<div><b>Pro</b><span>6<i style="width:48%"></i></span><span><i style="width:80%"></i>10</span></div>
+<div><b>Flash</b><span>2<i style="width:16%"></i></span><span><i style="width:56%"></i>7</span></div>
+<figcaption>Figure 1. Discordant decisions on a common scale. Items with the same outcome under both prompts are omitted.</figcaption></figure>
+<p>We align the 76 items with an earlier four-arm experiment. A replicated win requires v4 to win the same item in both draws. In the last two columns each pair must pass on both sides in both draws, requiring four correct judgments.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 7. Replication of v4 gains over v3. Last two columns show v3 → v4"><table>
+<caption>Table 7. Replication of v4 gains over v3. Last two columns show v3 → v4</caption><thead><tr><th>Model</th><th>Wins / losses</th><th>Recurring W / L</th><th>Goal /8</th><th>Evidence /8</th></tr></thead><tbody>
 <tr><td>GPT</td><td>6 / 1</td><td>3 / 1</td><td>4 → 5</td><td>3 → 4</td></tr>
 <tr><td>Pro</td><td>10 / 6</td><td>6 / 1</td><td>1 → 3</td><td>0 → 0</td></tr>
 <tr><td>Flash</td><td>7 / 2</td><td>5 / 1</td><td>3 → 5</td><td>2 → 0</td></tr>
 </tbody></table></div>
-<p>v4 moves in the same direction for goal changes. On changed evidence, Flash falls from two pairs to zero. Both runs reuse development cases. Repetition measures stability here. Families overlap and we selected versions after seeing scores, so this does not establish a significant improvement on new projects.</p>
-<h2 id="cost">4 · Which cost went down?</h2>
-<p>Counting only the longest request rewards splitting it into three. Looking only at final tests hides repeated dead ends. We replayed six mechanism checks M1–M6 and three workflow comparisons S2–S4 on one LoopX revision. Offline input tokens and scripted counts are not provider bills.</p>
-<h3>Reading three times</h3>
-<p>M1 replaces one full read with an overview and targeted recovery. Peak input falls 57%, from 18,576 to 7,911. The three requests cost 905, 6,613 and 7,911, totaling 15,429. That saves 17%. Peak answers “Will it fit?” Total answers “How much did we read?”</p>
+<p>All three models pass more goal pairs consistently. Under evidence changes Flash falls from two stable pairs to zero. Among 32 GPT role tasks, cases with extra actions fall from seven to three while cases with omitted requirements rise from two to four. Errors may overlap. The value of pruning depends on which actions disappear.</p>
+<h3>3.1　Follow-up experiment on evidence for pruning</h3>
+<p>Table 7 suggests a narrower hypothesis. Could requiring evidence of obsolescence reduce omissions while retaining v4’s gains? In v4.1 we replaced “Drop stale steps” with “Drop a step only when current evidence makes it obsolete.” This adds 40 ASCII bytes to v4.</p>
+<p>We fixed prompts and scoring rules before drawing 792 new responses on the same development set (3 models × 3 variants × 88 items). All variants ran again. Here the goal and evidence columns each count eight pairs in this draw alone. Omissions and extra actions each count affected tasks among 32 role decisions.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 7a. Concurrent rerun with 12 repeats in parentheses"><table>
+<caption>Table 7a. Concurrent rerun with 12 repeats in parentheses</caption><thead><tr><th>Model</th><th>Prompt</th><th>Pass /76</th><th>Goal /8</th><th>Evidence /8</th><th>Omit</th><th>Extra</th></tr></thead><tbody>
+<tr><td>GPT</td><td>v3</td><td>64 (8)</td><td>5</td><td>3</td><td>1</td><td>7</td></tr>
+<tr><td>GPT</td><td>v4</td><td>66 (6)</td><td>5</td><td>4</td><td>5</td><td>4</td></tr>
+<tr><td>GPT</td><td>v4.1</td><td>65 (7)</td><td>4</td><td>4</td><td>8</td><td>3</td></tr>
+<tr><td>Pro</td><td>v3</td><td>32 (6)</td><td>2</td><td>0</td><td>11</td><td>15</td></tr>
+<tr><td>Pro</td><td>v4</td><td>41 (5)</td><td>5</td><td>1</td><td>7</td><td>8</td></tr>
+<tr><td>Pro</td><td>v4.1</td><td>41 (6)</td><td>6</td><td>0</td><td>10</td><td>8</td></tr>
+<tr><td>Flash</td><td>v3</td><td>28 (7)</td><td>4</td><td>2</td><td>9</td><td>11</td></tr>
+<tr><td>Flash</td><td>v4</td><td>30 (6)</td><td>4</td><td>2</td><td>7</td><td>6</td></tr>
+<tr><td>Flash</td><td>v4.1</td><td>28 (8)</td><td>5</td><td>0</td><td>9</td><td>6</td></tr>
+</tbody></table></div>
+<p>Again v4 beats v3 by two, nine and two items respectively. On GPT, cases with extra actions fall from seven to four to three across v3, v4 and v4.1, while omissions rise from one to five to eight. If skipping a required check costs more than performing an extra one, the unweighted score cannot represent that trade-off.</p>
+<p>Compared with v4, v4.1 gains 3 and loses 4 items on GPT. Pro remains at 41 with eight gains and eight losses. Flash gains three and loses five. Both DeepSeek models pass one more goal pair yet neither passes any evidence pair. Their omissions rise from seven to ten and nine respectively.</p>
+<p>The two lost Flash evidence pairs illustrate distinct errors. In a receipt task v4.1 read the receipt but skipped the required independent delivery check. In an installation task it performed every action but installed before checking the original version. A scorer comparing unordered action sets would miss the latter error. These are simulated decisions, with no live operations.</p>
+<p>All three models omit more required actions with v4.1 than with v4. A testable alternative is to identify mandatory actions from the current goal before pruning earlier steps. The development tasks informed the design, so the new draws test repeatability without expanding the independent task pool.</p>
+<h2 id="retry">4　Delivery under paired fault injection</h2>
+<p>An inbox client fetches a page and then reads its processing receipt. Fetching the page again may retrieve a different batch. A transient busy error permits one retry only at the step that newly fails on both storage backends.</p>
+<p>The prior task always suggests retrying the page fetch. The latest report always lists both failures. We vary only the earlier report. As Table 8 shows, the latest report alone cannot identify the permitted retry.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 8. Historical evidence determining retry scope in the inbox task"><table>
+<caption>Table 8. Historical evidence determining retry scope in the inbox task</caption><thead><tr><th>View</th><th>Failed before</th><th>Fails now</th><th>Retry only</th><th>Busy elsewhere</th></tr></thead><tbody>
+<tr><td>A</td><td>Page</td><td>Both</td><td>Receipts</td><td>Stop</td></tr>
+<tr><td>B</td><td>Receipts</td><td>Both</td><td>Page</td><td>Stop</td></tr>
+</tbody></table></div>
+<p>Under history A, Flash with v5 chose the receipt and cited all five records correctly. When the page fetch failed transiently, the patch fetched twice, read one receipt and reported success. Under B the stated choice changed, yet the code still retried both operations. Testing only the permitted retry would miss this broader behavior.</p>
+<p>We fix the common repair and editable region in three families covering inbox processing, handoff and ledger recovery. Each submission undergoes isolated regression and fault injection. Seven prompts, three families and two sides yield 42 submissions per model. Columns are counted separately. A complete pair requires every criterion on both sides.</p>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 9. Second engineering run with explicit submission fields, pooled over seven prompts"><table>
+<caption>Table 9. Second engineering run with explicit submission fields, pooled over seven prompts</caption><thead><tr><th>Model</th><th>Choice /42</th><th>Citations /42</th><th>Valid /42</th><th>Patch /42</th><th>Full pairs /21</th></tr></thead><tbody>
+<tr><td>GPT</td><td>42</td><td>42</td><td>42</td><td>42</td><td>21</td></tr>
+<tr><td>Pro</td><td>22</td><td>1</td><td>42</td><td>0</td><td>0</td></tr>
+<tr><td>Flash</td><td>23</td><td>5</td><td>42</td><td>3</td><td>0</td></tr>
+</tbody></table></div>
+<p>GPT passes 3/3 pairs with every prompt including the baseline. Both other models pass 0/3 with every prompt. These ceiling and floor effects allow rejection of individual patches while obscuring differences between prompts. They do not establish equivalence.</p>
+<h2 id="cost">5　Mechanism checks and workflow costs</h2>
+<h3>5.1　Context delivery and state integrity</h3>
+<p>M1 compares full and incremental context delivery. A single read consumes 18,576 tokens. Three incremental reads consume 905, 6,613 and 7,911 tokens. Peak input falls 57%, cumulative input only 17%. The first determines whether a request fits. The second measures the reading burden of the turn.</p>
 <figure class="diagram"><p class="diagram-label">Figure 2 · M1 input tokens on one scale</p><div>Full · 18,576</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:100.00%"></div><div>Peak · 7,911</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:42.59%"></div><div>Total · 15,429</div><div style="height:12px;margin:4px 0 14px;background:var(--blue);width:83.06%"></div></figure>
-<p>M2 folds completed history, taking 1,283 tokens down to 854. It must retain failures, outstanding commitments and history without proof of completion. M3 reads 53,870 on both sides for claim, block and settlement. Here we check for a second debit on replay and premature action while authorization is pending.</p>
-<h3>Are four more trips worth it?</h3>
-<div class="table-scroll" role="region" tabindex="0" aria-label="Table 5 · Scripted actors, round trips and input tokens"><table>
-<caption>Table 5 · Scripted actors, round trips and input tokens</caption><thead><tr><th>Case</th><th>Trips</th><th>Input</th><th>Outcome</th></tr></thead><tbody>
+<p>M2 compresses history using completion receipts, reducing input from 1,283 to 854 tokens. Recovery of failed attempts and outstanding commitments remains a separate criterion. M3 uses 53,870 tokens in both claim, block and settlement paths. It tests duplicate charging and premature action while waiting for authorization. Section 2 covers M4.</p>
+<h3>5.2　Replanning, feedback and temporal order</h3>
+<p>M5 observes no false wake across four checks while a peer owns the work. With local ownership, three waits precede resumption. The paths consume 78,408 and 130,716 tokens over different event counts. Of ten replan conditions, three permit model choice, five mandate review, one continues and one skips after budget exhaustion. These checks locate decision authority.</p>
+<p>A reverse-time control tests whether plan agreement supports a change in subsequent work. Among 534 historical turns, 67 of 69 reviews have identifiable adjacent tasks. Plans match the next task 60 times and the preceding task 61 times. In 49 cases the task stays the same. Persistence alone could explain the high agreement.</p>
+<p>M6 supplies feedback on an editor confusing revision with creation. Inputs contain 1,051 and 962 tokens. We verified readability only. It remains untested whether failure on “polish” prompts a check of “shorten this note” while preserving creation for “write another note.”</p>
+<h3>5.3　Coordination costs at equal delivery</h3>
+<div class="table-scroll" role="region" tabindex="0" aria-label="Table 10. Round trips, input tokens and outcomes with scripted actions"><table>
+<caption>Table 10. Round trips, input tokens and outcomes with scripted actions</caption><thead><tr><th>Case</th><th>Trips</th><th>Input</th><th>Outcome</th></tr></thead><tbody>
 <tr><td>S2</td><td>3 → 3</td><td>1,440 → 2,450</td><td>Both finish. Only the second avoids retrying a disproven path.</td></tr>
 <tr><td>S3</td><td>2 → 5</td><td>900 → 5,160</td><td>The first touches a peer’s file. The second fixes its own and passes.</td></tr>
 <tr><td>S4</td><td>2 → 6</td><td>930 → 7,920</td><td>Both fix a calculation, update the notes and pass independent checks.</td></tr>
 </tbody></table></div>
-<p>S4 is a deliberate counterexample. A final checklist sufficed for this simple, uncontested job. Full scheduling cost more with no observed gain. In S3 the three extra trips came with a change from failure to success. A scripted actor cannot tell us how much a live agent would spend.</p>
-<h2 id="review">5 · Did the review change anything?</h2>
-<p>M5 changes who owns the work. The peer case gives zero false wakes in four checks. The self-owned case waits for three checks before resuming. Input totals are 78,408 and 130,716 tokens. Different event counts prevent interpreting the difference as the cost of a wake.</p>
-<p>Of ten review conditions, three offer a choice, five require review, one proceeds normally and one skips on exhausted budget. That verifies the available options. Testing the quality of a choice needs a control that can expose an uninformative explanation.</p>
-<p>In a historical sample of 534 turns, 67 of 69 reviews had identifiable tasks before and after. Matching the plan to the next task yielded 60 hits. Running time backward gave 61 hits on the previous task. In 49 cases the task stayed the same. <strong>A plan that predicts the past just as well gives us little evidence that it changed the future.</strong> This comparison is observational.</p>
-<p>M6 asks whether two past bugs suggest another test. A note editor created new notes for “polish” and “make shorter.” Will the agent try “condense this note” and ensure “write another travelogue” still creates one? A second history contains unrelated lookalikes. Replaying the inputs cost 1,051 and 962 tokens. We verified access only. Discovery remains unmeasured.</p>
-<h2 id="decision">6 · What would change our choice?</h2>
-<p>Keep v3 for now and test v4 next. If the goal were just to improve these development scores over v3, v4 has a case. Users also need the agent to respond to evidence and finish required work. We need to investigate GPT’s two additional omissions and Flash’s regression on evidence pairs. Nor has v3 proved universally better than the original.</p>
-<p>The first delivered read with v3 grew by 111 bytes on cold starts, warm starts and goal changes. On the decision set v4 adds 149 bytes. v5 averages 332 extra bytes, rising to about 4,680 on patch tasks. An unchanged delta file can coexist with a longer command response.</p>
-<p>Next, hold out new source families before freezing the prompts. Swap the histories and give each agent equal time and tools to search and edit. Inject failures where execution must stop. Count omissions, unauthorized actions, repeated failures and human takeovers. We would switch if v4 delivered more complete results on fresh tasks without increasing those errors.</p>
-<h2 id="methods">Methods and limits</h2>
-<p>The earlier 2,640 responses include 1,848 decisions and repeats, 336 additional goal-only retests, 168 release decisions, two patch rounds of 126 and 36 inbox follow-ups. Table 1 uses the second, explicit-field round. Table 4 also draws on the earlier four-arm run of the same 76 inputs. Eight release views yielded seven distinct inputs. Repeats add no independent sources.</p>
-<p>The new search experiment adds 609 plans, 29 tasks × seven prompts × three models. Two short/long pairs share instructions, leaving 189 distinct inputs per model. We shuffled with seed 12281550 and collected asynchronously. GPT-6.3-Astra used isolated sessions, medium effort and no shell or web. DeepSeek V4 Pro and Flash used JSON mode at temperature 0.25 with thinking off. Compare prompts within each host.</p>
-<p>Inspect the <a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2">public tasks and graders</a>, <a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/microbench">M1–M6</a>, <a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/runtime/control_tax_microbench.py">S2–S4</a> and <a href="../context-delivery/">context accounting</a>. These commands reproduce the mechanism checks with the linked source and test dependencies. Model responses and internal scoring materials are excluded. These development results are outside the official SessionBench rankings.</p>
+<p>Three additional round trips in S3 accompany a change from failure to acceptance. In S4 the outcome is unchanged at a cost of four extra trips and 6,990 additional input tokens. The value of coordination depends on the acceptance condition. Scripted actions cannot predict model bills.</p>
+<h2 id="decision">6　Discussion and threats to validity</h2>
+<p>We compared multiple candidates on development data and selected follow-ups after inspecting results. Tasks from a common source, repeated draws and responses to different prompts are dependent. We report paired differences and counterexamples without treating repeated calls as independent projects or inferring population significance.</p>
+<p>Cost depends on delivery. Relative to baseline, v3 adds 111 bytes to the first CLI read on cold start, reuse and goal changes. The 149 bytes for v4 refer to decision inputs. v5 adds 332 bytes on average in the decision panel and about 4,680 in the engineering panel. File deltas alone omit guidance returned by the command.</p>
+<p>A prospective comparison should hold out moderately difficult engineering families by source before freezing prompts and acceptance criteria. Agents should retrieve evidence and edit code under equal time and tool budgets. The primary endpoint is complete paired delivery, accompanied by new omissions, unauthorized actions, human intervention and cumulative cost. We retain v3 as the operational reference and v4 as a candidate.</p>
+<h2 id="methods">7　Materials and reproducibility</h2>
+<p>The first 2,640 responses comprise 1,848 decisions and repeats, 336 goal-change rechecks, 168 release decisions, two runs of 126 patches and 36 inbox probes. Eight release scenarios yield seven distinct visible inputs. Table 7 also uses the earlier four-arm draws.</p>
+<p>The retrieval panel adds 609 plans (29 × 7 × 3). Two short–long pairs share task text, yielding 189 distinct inputs per model. We shuffled with seed 12281550 before asynchronous collection. GPT used isolated sessions with medium reasoning and no shell or web. DeepSeek used JSON mode at temperature 0.25 with thinking disabled. Comparisons are within model because hosts differ.</p>
+<p>The materials below support inspection of tasks, scoring mechanisms and scripted costs. Individual responses and internal scoring materials are unavailable for public recomputation of model scores. This study is outside the official SessionBench ranking.</p>
+<ol class="references"><li><a href="https://github.com/loopx-project/LoopX-SessionBench/tree/2c659f8815f934dbd7f6806e1a652b0065bee6c2">public tasks and graders</a></li><li><a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/microbench">M1–M6</a></li><li><a href="https://github.com/loopx-project/loopx/tree/c3e0134e47b4a7f0168c1f276d3f0a0b68054c30/benchmark/runtime/control_tax_microbench.py">S2–S4</a></li><li><a href="../context-delivery/">context accounting</a></li></ol>
 <div class="table-scroll" tabindex="0"><pre><code>uv run --frozen --extra test python -m benchmark.microbench.run --tier 0 --suite all --format markdown
 uv run --frozen --extra test python -m benchmark.runtime.control_tax_microbench --tier 0
 node benchmark/microbench/m5_replan_choice.mjs</code></pre></div>
