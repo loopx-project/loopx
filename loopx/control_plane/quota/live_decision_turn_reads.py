@@ -17,37 +17,25 @@ from .live_decision_contracts import (
 
 # A host may retain every otherwise runnable attempt. This observation is
 # local to the current check, never authority to acknowledge or resume work.
-_idle_request: ContextVar[tuple[Path, str, str, str, str] | None] = ContextVar("idle_request", default=None)
-_held_bypass_request: ContextVar[tuple[Path, str, str, str] | None] = ContextVar("held_bypass_request", default=None)
+_held_review: ContextVar[tuple[Path, str, str, Mapping[str, str], Mapping[str, str] | None] | None] = ContextVar(
+    "held_review", default=None,
+)
 
 
 @contextmanager
-def idle_delegation_review(root: Path, goal: str, agent: str, evidence: Mapping[str, str]) -> Iterator[None]:
-    token = _idle_request.set((root.resolve(), goal, agent, evidence["frontier_revision"],
-                               evidence["held_advancement_digest"]))
+def held_review_scope(root: Path | None, actor: Mapping[str, str], proof: Mapping[str, str] | None,
+                      intake: Mapping[str, str] | None = None) -> Iterator[None]:
+    """Use the same ephemeral witness at selection and Turn admission."""
+    scope = None
+    if proof:
+        if root is None:
+            raise ValueError("held review requires a runtime root")
+        scope = (root.resolve(), actor["goal_id"], actor["agent_id"], dict(proof), dict(intake) if intake else None)
+    token = _held_review.set(scope)
     try:
         yield
     finally:
-        _idle_request.reset(token)
-
-
-@contextmanager
-def held_frontier_bypass_review(root: Path, goal: str, agent: str, held_advancement_digest: str) -> Iterator[None]:
-    token = _held_bypass_request.set((root.resolve(), goal, agent, held_advancement_digest))
-    try:
-        yield
-    finally:
-        _held_bypass_request.reset(token)
-
-
-def held_frontier_bypass_request(
-    root: Path, *, goal_id: str, agent_id: str | None, unbound: bool,
-) -> dict[str, str] | None:
-    """Transport a scoped held-frontier bypass witness only on unbound checks."""
-    bypass = _held_bypass_request.get()
-    if unbound and agent_id and bypass and bypass[:3] == (root.resolve(), goal_id, agent_id):
-        return {"agent_id": agent_id, "frontier_revision": bypass[3]}
-    return None
+        _held_review.reset(token)
 
 
 def _new_revision(request: Mapping[str, object]) -> str | None:
@@ -93,12 +81,22 @@ def review_delegations(guard: Mapping[str, object], agent_id: str) -> str | list
     return [lead, *extra] if isinstance(extra, list) else []
 
 
-def manager_planning_request(
+def review_requests(
     dispatch: Mapping[str, object] | None, agent_id: str | None, *, root: Path, goal_id: str, unbound: bool,
-) -> dict[str, object] | None:
-    """Transport only a witness from the scoped manager hook's own read."""
-    if not dispatch or not agent_id:
-        return None
+) -> dict[str, object]:
+    """Only the scoped manager hook can supply a delegation revision."""
+    requests: dict[str, object] = {}
+    if not agent_id:
+        return requests
+    scope = _held_review.get() if unbound else None
+    proof, intake = scope[3:] if scope and scope[:3] == (root.resolve(), goal_id, agent_id) else (None, None)
+    if proof and "frontier_revision" not in proof:
+        requests["held_frontier_bypass_request"] = {
+            "agent_id": agent_id, "frontier_revision": proof["held_advancement_digest"],
+            **({"intake": intake} if intake else {}),
+        }
+    if not dispatch:
+        return requests
     commands = {read["command"] for read in _turn_start_required_reads(dispatch)
                 if read.get("hook_id") == "manager.context_inbox"}
     contexts = dispatch.get("contexts")
@@ -108,11 +106,11 @@ def manager_planning_request(
             continue
         if request := _planning_item(mapping_or_empty(row.get("content")), agent_id):
             projected = {k: request.get(k) for k in ("agent_id", "request_id", "request_revision")}
-            idle = _idle_request.get()
-            if unbound and idle and idle[:4] == (root.resolve(), goal_id, agent_id, _new_revision(request)):
-                projected["held_advancement_digest"] = idle[4]
-            return projected
-    return None
+            if proof and "frontier_revision" in proof and proof["frontier_revision"] == _new_revision(request):
+                projected["held_advancement_digest"] = proof["held_advancement_digest"]
+            requests["delegation_planning_request"] = projected
+            break
+    return requests
 
 
 def _fresh_operator_inbox_observation_count(
@@ -253,15 +251,16 @@ def merge_turn_start_required_reads(
 
 
 _Snapshot = TypeVar("_Snapshot")
+_Decision = TypeVar("_Decision")
 
 
 def read_live_quota_snapshot(
     status: _Snapshot,
-    decide: Callable[[_Snapshot], dict[str, object]],
+    decide: Callable[[_Snapshot], _Decision],
     reload_status: Callable[[], _Snapshot] | None,
     *,
     repair: Callable[[Exception], bool] | None = None,
-) -> tuple[_Snapshot, dict[str, object]]:
+) -> tuple[_Snapshot, _Decision]:
     """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
     try:
         return status, decide(status)

@@ -9,38 +9,29 @@ import {
   requireStringArray,
 } from "../runtime_decode.ts";
 import {
-  isReusablePeerDigest,
-  PEER_COORDINATION_DIGEST_COMPACT_KIND,
-  PEER_COORDINATION_DIGEST_FIELD_OVERHEAD_BYTES,
-  PEER_COORDINATION_DIGEST_MAX_BYTES,
-  PEER_COORDINATION_DIGEST_MIN_BYTES,
-  PEER_COORDINATION_DIGEST_SCHEMA_VERSION,
-  serializedPeerDigestDeltaBytes,
-} from "./peer_coordination_digest_schema.ts";
-import {
   decodeCallerLanes,
   decodePeerFrontiers,
   projectPeerCoordination,
   type CollaborationOpportunity,
-  type CollaborationOpportunityKind,
 } from "./peer_coordination.ts";
 import { sharedGoalWorkFacts } from "./shared_goal_work.ts";
 
-export const PEER_COORDINATION_DIGEST_REQUEST_SCHEMA_VERSION = "peer_coordination_digest_request_v0";
-export const PEER_COORDINATION_DIGEST_PROJECTION_SCHEMA_VERSION = "peer_coordination_digest_projection_v0";
-export {
-  isReusablePeerDigest,
-  PEER_COORDINATION_DIGEST_FIELD_OVERHEAD_BYTES,
+import {
+  COMPACT_KIND,
+  serializedDeltaBytes,
+  PEER_COORDINATION_DIGEST_SCHEMA_VERSION,
   PEER_COORDINATION_DIGEST_MAX_BYTES,
   PEER_COORDINATION_DIGEST_MIN_BYTES,
+} from "./peer_digest_contract.ts";
+export {
   PEER_COORDINATION_DIGEST_SCHEMA_VERSION,
-};
-
-const COMPACT_KIND: Partial<Record<CollaborationOpportunityKind, string>> = PEER_COORDINATION_DIGEST_COMPACT_KIND;
-
+  PEER_COORDINATION_DIGEST_MAX_BYTES,
+  PEER_COORDINATION_DIGEST_MIN_BYTES,
+  PEER_COORDINATION_DIGEST_FIELD_OVERHEAD_BYTES,
+} from "./peer_digest_contract.ts";
+export const PEER_COORDINATION_DIGEST_REQUEST_SCHEMA_VERSION = "peer_coordination_digest_request_v0";
+export const PEER_COORDINATION_DIGEST_PROJECTION_SCHEMA_VERSION = "peer_coordination_digest_projection_v0";
 const GOAL_ID_SAFE_PATTERN = /^[^\\/\s]+$/;
-
-const serializedDeltaBytes = serializedPeerDigestDeltaBytes;
 
 function makeDigestEnvelope(items: readonly JsonObject[], omittedCount: number): JsonObject {
   const digest: JsonObject = {

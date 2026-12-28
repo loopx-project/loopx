@@ -1445,6 +1445,15 @@ local-private; the workflow adds no profiler service or receipt gate.
   history layout. Keep backend-specific algorithms in their providers; do not
   duplicate authority in Python or invent a common cache to conceal those costs.
   Run the applicable real-backend validation above for every affected backend.
+- **Keep one cross-language transport and one parser/authority boundary.** When
+  optimizing Python↔TS or read-path hot spots, pick one of three paths:
+  (1) move the loop or aggregation cleanly to one canonical owner side;
+  (2) reuse the existing single `effect_runtime` or snapshot-bound transport
+  without adding parallel `*_batch` wire protocols or hand-written wire
+  allowlist/field-pruning shims; or (3) upgrade the existing crossing and delete
+  the superseded path in the same slice. Never add ad-hoc `stat`/full-file-hash
+  caches with read-path privilege bypasses or hand-rolled `.git`/language
+  parsers to avoid a canonical call.
 - **Treat migration as a hypothesis, not a cause.** Compare the same operation,
   revision, data/history size, runtime configuration and concurrency where
   possible. Separate cold/warm reads, alternating stores, writes and recovery
@@ -1472,6 +1481,11 @@ TS RFC 管语义 owner 与跨语言成本，shared-authority RFC 管后端容量
 - **共用合同，分别验证实现。** 选择、有界读取和观测复用归现有调用方或 typed owner；
   保留完整性、当前权限、回执重放及 lease/CAS。缓存失效、索引和历史布局可以因后端
   而异，不能在 Python 复制权威，也不强造统一缓存。受影响后端遵循上文真实路径验证。
+- **坚持单一跨语言通道与权威边界。** 优化 Python↔TS 或热点读路径时仅允许三选一：
+  （1）把循环/聚合收敛到单一权威侧消除跨界；（2）复用既有单一 `effect_runtime`
+  或 snapshot 分页通道，禁止另起 `*_batch` 双协议或手写 wire 白名单裁剪；
+  （3）若需升级既有协议本身，必须在同一 PR 切净并删除旧通道。禁止以性能名义添加
+  未归档大日志 `stat`/全文件哈希旁路缓存、读路径绕过特权开关，或手写 `.git`/词法解析器替代既有权威组件。
 - **迁移是待验证的原因。** 尽量控制操作、版本、数据与历史规模、配置、并发；按影响
   区分冷／热读、多存储交替、写入与恢复。没有受控前后对照就披露不确定性；晋升成功
   不证明长程延迟、容量和恢复等价。

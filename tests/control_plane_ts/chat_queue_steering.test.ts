@@ -36,10 +36,10 @@ test("native readback requires the saved client ID and its original thread, Turn
   ]) assert.equal(planChatSteeringReadback({...input, items, inventory_complete: true}).action, "unresolved");
 });
 
-test("OAR persisted steering confirmation requires exact host, session, turn, ingress, and landing binding", () => {
+for (const kind of ["oar_runtime", "antigravity_ls"]) test(`${kind} confirmation binds host, session, turn, ingress and landing`, () => {
   for (const [landed, deliveryMode] of [["steered", "mid_turn_steer"], ["queued", "queued_next_turn"]] as const) {
     const native = {
-      adapter_kind: "oar_runtime",
+      adapter_kind: kind,
       session_id: "sess-oar-1",
       client_ingress_id: "ingress-oar-1",
       local_turn_id: "active",
@@ -61,12 +61,16 @@ test("OAR persisted steering confirmation requires exact host, session, turn, in
     const input = {
       receipt: pendingReceipt,
       session_id: "sess-oar-1",
-      session_adapter_kind: "oar_runtime",
+      session_adapter_kind: kind,
       expected_client_message_id: "loopx-steer-expected",
       session_thread_id: "native-agy-1",
       adapter_thread_id: "native-agy-1",
       turn: {turn_id: "active", upstream_turn_id: "oar-turn-1"},
     };
+    if (kind === "antigravity_ls" && landed === "queued") {
+      assert.equal(planChatSteeringReadback(input).action, "unresolved");
+      continue;
+    }
     assert.deepEqual(planChatSteeringReadback(input), {
       action: "confirmed",
       landed,

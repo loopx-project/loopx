@@ -613,6 +613,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_events_turn_lifecycle ON events(thread_id, seq) WHERE type IN ('turn.started', 'turn.done', 'turn.error');
       CREATE INDEX IF NOT EXISTS idx_events_tool_starts ON events(ts) WHERE type = 'tool.start';
       CREATE INDEX IF NOT EXISTS idx_events_tool_updates ON events(thread_id, turn_id, seq) WHERE type = 'tool.update';
+      CREATE INDEX IF NOT EXISTS idx_events_answer_chunks ON events(thread_id, turn_id, seq) WHERE type IN ('message.delta', 'message.replace');
       DROP INDEX IF EXISTS idx_events_tool_ids;
     `);
     // Migration: add pinned column if it doesn't exist
@@ -1342,10 +1343,13 @@ export class Store {
   }
 
   /** Active threads by default; pass `archived: true` for the archive instead. */
-  listThreads(opts: { archived?: boolean } = {}): ThreadRecord[] {
+  listThreads(opts: { archived?: boolean; ids?: readonly string[] } = {}): ThreadRecord[] {
     const where = opts.archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
     const order = opts.archived ? 'archived_at DESC' : 'pinned DESC, updated_at DESC';
-    const rows = this.db.prepare(`SELECT * FROM threads WHERE ${where} ORDER BY ${order}`).all() as unknown as ThreadRow[];
+    if (opts.ids?.length === 0) return [];
+    const scope = opts.ids ? ' AND id IN (SELECT value FROM json_each(?))' : '';
+    const rows = this.db.prepare(`SELECT * FROM threads WHERE ${where}${scope} ORDER BY ${order}`)
+      .all(...(opts.ids ? [JSON.stringify(opts.ids)] : [])) as unknown as ThreadRow[];
     return rows.map(toThread);
   }
 
@@ -2076,6 +2080,14 @@ export class Store {
     const rows = this.db
       .prepare('SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?')
       .all(threadId, turnId, startSeq, endSeq, limit) as unknown as EventRow[];
+    return rows.map(toEvent);
+  }
+
+  /** Settled reports need text edits and terminal evidence, never tool or reasoning payloads. */
+  turnReportEvents(threadId: string, turnId: string, startSeq = -Infinity): StoredEvent[] {
+    const rows = this.db.prepare(`SELECT * FROM events WHERE thread_id = ? AND turn_id = ? AND seq >= ?
+      AND type IN ('message.delta', 'message.replace', 'turn.done', 'turn.error') ORDER BY seq`)
+      .all(threadId, turnId, startSeq) as unknown as EventRow[];
     return rows.map(toEvent);
   }
 

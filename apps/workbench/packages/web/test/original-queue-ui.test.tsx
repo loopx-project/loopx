@@ -39,6 +39,7 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   messages?: Record<string, unknown>[];
   queue?: QueueRow[];
   steering?: boolean;
+  admit?: (body: Record<string, unknown>) => Promise<Response>;
   queueInputGate?: Promise<Response>;
   queueInputHandler?: (url: string, body: Record<string, unknown>) => Response;
   queueReorderHandler?: (url: string, body: Record<string, unknown>) => Response;
@@ -122,6 +123,7 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
           input_revision: Number(body.expected_revision) + 1, status: 'applied' });
       }
       if (url.endsWith('/native-turn') && typeof body.message === 'string') {
+        if (options.admit) return options.admit(body);
         const turnId = 'q-live';
         queue = [...queue, queueRow(turnId, String(body.message))];
         return Response.json({ ok: true, session_id: 'second', turn_id: turnId,
@@ -701,7 +703,7 @@ test('single queued item hides the drag handle to stay quiet', async ctx => {
   assert.equal(env.ui.root.findAllByProps({ className: 'queue-grip' }).length, 0);
 });
 
-async function mountSteerTimelineConversation(ctx: import('node:test').TestContext) {
+async function mountSteerTimelineConversation(ctx: import('node:test').TestContext, onSteer?: (id: string) => Promise<Response>) {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { OriginalConversations } = await import('../src/components/OriginalConversations');
@@ -742,6 +744,7 @@ async function mountSteerTimelineConversation(ctx: import('node:test').TestConte
     const url = String(input);
     if ((init?.method ?? 'GET') === 'POST' && url.includes(`/turns/${activeTurnId}/steer`)) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (onSteer) return onSteer(String(body.client_ingress_id));
       return Response.json({ ok: true, session_id: 'second', turn_id: activeTurnId,
         client_ingress_id: body.client_ingress_id, message_id: 'steer-opt-1', status: 'delivered', created: true });
     }
@@ -804,7 +807,7 @@ async function mountSteerTimelineConversation(ctx: import('node:test').TestConte
     if (Array.isArray(el.children)) for (const child of el.children) walkTree(child, out);
     return out;
   };
-  return { ui, act, flush, emit, walkTree };
+  return { ui, act, flush, emit, walkTree, storage };
 }
 
 test('live turn.steered places pre-steer segment above steer bubble and post-steer work/reply below (single & consecutive double steer)', async ctx => {
@@ -856,6 +859,55 @@ test('live turn.steered places pre-steer segment above steer bubble and post-ste
   assert.match(nodes[steer2]!.text, /Second steer instruction/);
   assert.match(nodes[active]!.text, /After second steer\./);
 });
+
+for (const failureFirst of [false, true]) test(
+  'direct steer settles from its own event ' + (failureFirst ? 'after a lost receipt' : 'before a late response'), async ctx => {
+    let finish!: (response: Response) => void;
+    const gate = new Promise<Response>(resolve => { finish = resolve; });
+    const ids: string[] = [];
+    const env = await mountSteerTimelineConversation(ctx, id => { ids.push(id); return gate; });
+    const { ui, act, flush } = env;
+    const input = () => ui.root.findByType('textarea');
+    const message = 'Check the mobile layout';
+    const type = (value: string) => act(async () => { input().props.onChange({ target: { value } }); });
+    await type(message);
+    await act(async () => {
+      void input().props.onKeyDown({ key: 'Enter', metaKey: true, nativeEvent: {}, preventDefault() {} });
+      await flush();
+    });
+    assert.equal(ids.length, 1);
+    const retry = () => ui.root.findAllByProps({ 'aria-label': t('common.retry') });
+    const pending = () => ui.root.findAllByProps({ 'data-steer-id': ids[0] });
+    assert.equal(input().props.value, '');
+    assert.equal(retry().length, 0);
+    assert.ok(textOf(pending()[0]).includes(message));
+    assert.equal(pending()[0].findAllByProps({ 'data-original-steered-badge': 'true' }).length, 0);
+    assert.equal(input().props.disabled || input().props.readOnly, false);
+    await type('Next draft');
+    const fail = () => act(async () => { finish(Response.json({ ok: false }, { status: 503 })); await flush(); });
+    if (failureFirst) {
+      await fail();
+      assert.equal(input().props.value, 'Next draft');
+      assert.equal(retry().length, 1);
+    }
+    await env.emit('1', 'turn.steered', { client_ingress_id: 'other', message_id: 'steer-other', message });
+    assert.equal(input().props.disabled || input().props.readOnly, false);
+    assert.equal(env.storage.size, 1);
+    await env.emit('2', 'turn.steered', { client_ingress_id: ids[0], message_id: 'steer-mine' });
+    assert.equal(pending().length, 1);
+    assert.equal(input().props.disabled || input().props.readOnly, false);
+    assert.equal(input().props.value, 'Next draft');
+    assert.equal(env.storage.size, 0);
+    assert.equal(retry().length, 0);
+    const mine = ui.root.findAllByProps({ 'data-steer-id': ids[0] });
+    assert.equal(mine.length, 1);
+    assert.ok(textOf(mine[0]).includes(message), 'a marker without text must retain the submitted words');
+    if (!failureFirst) await fail();
+    assert.equal(input().props.value, 'Next draft');
+    assert.equal(ui.root.findAllByProps({ role: 'alert', className: 'goal-failure' }).length, 0);
+    assert.equal(ids.length, 1);
+  },
+);
 
 test('optimistic steer sits below active segment until SSE turn.steered claims it without duplication', async ctx => {
   const env = await mountSteerTimelineConversation(ctx);
@@ -1261,4 +1313,193 @@ test('a claim racing a mutation retires only that row despite a stale reload', a
   assert.match(textOf(tray), /Second queued text/);
   assert.match(textOf(env.ui.root.findByType('ol')), /Full first queued text/);
   assert.ok(!textOf(env.ui.root).includes(t('loopx.original.queueErrorAlreadyStarted')));
+});
+
+for (const action of ['edit', 'cancel', 'now', 'retry']) test(
+  'live queue supports ' + action + ' without blocking the next draft', async ctx => {
+    const pending: Array<(r: Response) => void> = [];
+    const ids: unknown[] = [];
+    const env = await mountConversation(ctx, { queue: [], admit: body => {
+      ids.push(body.operation_id);
+      return new Promise(resolve => pending.push(resolve));
+    } });
+    const { ui, act, flush } = env;
+    const input = () => ui.root.findByType('textarea');
+    const type = (value: string) => act(() => input().props.onChange({ target: { value } }));
+    const send = () => ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    const click = (name: string) => act(async () => {
+      ui.root.findByProps({ ['data-queue-' + name]: 'true' }).props.onClick();
+      await flush();
+    });
+    type('First');
+    act(() => { void send(); void send(); });
+    assert.equal(env.queueRows().length, 1);
+    assert.equal(input().props.value, '');
+    assert.ok(!input().props.disabled && !input().props.readOnly);
+    type('Second');
+    await act(async () => { await flush(); });
+    assert.equal(ids.length, 1);
+    if (action === 'retry') {
+      await act(async () => { pending[0](Response.json({}, { status: 503 })); await flush(); });
+      assert.equal(input().props.value, 'Second');
+      await act(async () => { ui.root.findByProps({ 'aria-label': t('common.retry') }).props.onClick(); await flush(); });
+      assert.deepEqual(ids, [ids[0], ids[0]]);
+    } else {
+      await click(action);
+      if (action === 'edit') {
+        const editor = ui.root.findByProps({ 'data-queue-edit-input': 'true' });
+        assert.equal(editor.props.value, 'First');
+        act(() => editor.props.onChange({ target: { value: 'Updated' } }));
+        await click('save');
+        assert.match(env.queueText(), /Updated/);
+      } else {
+        assert.equal(env.queueRows().length, 0);
+        if (action === 'now') assert.match(textOf(ui.root.findByProps({ 'data-original-steered': 'true' })), /First/);
+      }
+      assert.ok(!env.posts.some(p => p.url.includes('/queue/')));
+    }
+    act(() => { void send(); });
+    assert.equal(input().props.value, '');
+    type('Third');
+    await act(async () => {
+      pending[action === 'retry' ? 1 : 0](Response.json({ ok: true, session_id: 'second', turn_id: 'q-1',
+        client_turn_id: 'managed.input.' + ids[0], status: 'queued' }));
+      await flush(); await flush();
+    });
+    assert.equal(input().props.value, 'Third');
+    if (action !== 'retry') {
+      const post = env.posts.find(p => p.url.includes('/queue/q-1/'))!;
+      if (action === 'now') assert.equal(post.body.target_turn_id, activeTurnId);
+      else {
+        assert.equal(post.body.action, action);
+        assert.equal(post.body.expected_revision, 0);
+        if (action === 'edit') assert.equal(post.body.message, 'Updated');
+      }
+    }
+    assert.equal(ids.length, action === 'retry' ? 3 : 2);
+  },
+);
+
+for (const failed of [true, false]) test('a queue editor preserves unsaved edits on ' +
+  (failed ? 'admission failure' : 'ID assignment'), async ctx => {
+  let reply!: (value: Response) => void;
+  let operation: unknown;
+  const queue: QueueRow[] = [];
+  const env = await mountConversation(ctx, { queue, admit: body => {
+    operation = body.operation_id;
+    return new Promise(resolve => { reply = resolve; });
+  } });
+  const { ui, act, flush } = env;
+  act(() => ui.root.findByType('textarea').props.onChange({ target: { value: 'Initial' } }));
+  await act(async () => { void ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await flush(); });
+  await act(async () => { ui.root.findByProps({ 'data-queue-edit': 'true' }).props.onClick(); await flush(); });
+  const field = () => ui.root.findByProps({ 'data-queue-edit-input': 'true' });
+  act(() => field().props.onChange({ target: { value: 'Still editing' } }));
+  await act(async () => {
+    if (failed) {
+      reply(Response.json({}, { status: 503 }));
+      await flush();
+      return;
+    }
+    queue.push(queueRow('q-1', 'Initial'));
+    reply(Response.json({ ok: true, session_id: 'second', turn_id: 'q-1',
+      client_turn_id: 'managed.input.' + operation, status: 'queued' }));
+    await flush();
+  });
+  if (failed) {
+    const copy = () => ui.root.findByProps({ 'data-recover-edit': 'true' }).props.value;
+    assert.equal(copy(), 'Still editing');
+    await act(async () => { ui.root.findByProps({ 'aria-label': t('common.retry') }).props.onClick(); await flush(); });
+    await act(async () => {
+      queue.push(queueRow('q-1', 'Initial'));
+      reply(Response.json({ ok: true, session_id: 'second', turn_id: 'q-1',
+        client_turn_id: 'managed.input.' + operation, status: 'queued' }));
+      await flush();
+    });
+    assert.equal(copy(), 'Still editing');
+    assert.equal(env.posts.some(p => p.url.endsWith('/queue/q-1/input')), false);
+    assert.equal(ui.root.findAllByProps({ 'aria-label': t('common.retry') }).length, 0);
+    return;
+  }
+  assert.equal(field().props.value, 'Still editing');
+  await act(async () => { ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick(); await flush(); });
+  assert.equal(env.posts.find(p => p.url.endsWith('/queue/q-1/input'))?.body.message, 'Still editing');
+});
+
+test('two insertions settle independently in reverse order without affecting a new draft', async ctx => {
+  const pending: Array<{ id: string; reply: (response: Response) => void }> = [];
+  const env = await mountSteerTimelineConversation(ctx, id => new Promise<Response>(reply => pending.push({ id, reply })));
+  const { ui, act, flush } = env;
+  const input = () => ui.root.findByType('textarea');
+  for (const message of ['One', 'Two']) {
+    act(() => input().props.onChange({ target: { value: message } }));
+    await act(async () => {
+      void input().props.onKeyDown({ key: 'Enter', metaKey: true, nativeEvent: {}, preventDefault() {} });
+      await flush();
+    });
+  }
+  act(() => input().props.onChange({ target: { value: 'Three' } }));
+  assert.equal(pending.length, 2);
+  const rows = () => ui.root.findAllByProps({ 'data-original-steered': 'true' });
+  assert.equal(rows().length, 2);
+  for (const i of [1, 0]) {
+    await env.emit(String(2 - i), 'turn.steered', { client_ingress_id: pending[i].id, message_id: 'insert-' + i });
+    await act(async () => { pending[i].reply(Response.json({}, { status: 503 })); await flush(); });
+    assert.equal(rows().length, 2);
+    assert.equal(input().props.value, 'Three');
+  }
+  assert.equal(env.storage.size, 0);
+});
+
+test('a failed deferred edit keeps the revised words and retries only the edit', async ctx => {
+  let reply!: (value: Response) => void;
+  let operation: unknown;
+  let edits = 0;
+  const env = await mountConversation(ctx, { queue: [], admit: body => {
+    operation = body.operation_id;
+    return new Promise(resolve => { reply = resolve; });
+  }, queueInputHandler: (_, body) => ++edits === 1 ? Response.json({}, { status: 503 }) :
+    Response.json({ ok: true, session_id: 'second', queued_turn_id: 'q-1', operation_id: body.operation_id,
+      action: 'edit', input_revision: 1, status: 'applied' }) });
+  const { ui, act, flush } = env;
+  act(() => ui.root.findByType('textarea').props.onChange({ target: { value: 'Initial' } }));
+  await act(async () => { void ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await flush(); });
+  await act(async () => { ui.root.findByProps({ 'data-queue-edit': 'true' }).props.onClick(); await flush(); });
+  act(() => ui.root.findByProps({ 'data-queue-edit-input': 'true' }).props.onChange({ target: { value: 'Edited' } }));
+  await act(async () => { ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick(); await flush(); });
+  await act(async () => {
+    reply(Response.json({ ok: true, session_id: 'second', turn_id: 'q-1',
+      client_turn_id: 'managed.input.' + operation, status: 'queued' }));
+    await flush(); await flush();
+  });
+  assert.equal(ui.root.findByProps({ 'data-recover-edit': 'true' }).props.value, 'Edited');
+  await act(async () => { ui.root.findByProps({ 'aria-label': t('common.retry') }).props.onClick(); await flush(); });
+  assert.equal(env.posts.filter(p => p.url.endsWith('/native-turn')).length, 1);
+  const writes = env.posts.filter(p => p.url.endsWith('/queue/q-1/input'));
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].body.message, 'Edited');
+  assert.deepEqual(writes[0].body, writes[1].body);
+  assert.equal(ui.root.findAllByProps({ 'data-recover-edit': 'true' }).length, 0);
+});
+
+test('a newer queue receipt cannot publish the pending first input twice', async ctx => {
+  const queue: QueueRow[] = [];
+  const pending: Array<() => void> = [];
+  const env = await mountConversation(ctx, { queue, admit: body => new Promise(resolve => {
+    const id = 'new-' + (pending.length + 1);
+    queue.push(queueRow(id, String(body.message)));
+    pending.push(() => resolve(Response.json({ ok: true, session_id: 'second', turn_id: id,
+      client_turn_id: 'managed.input.' + body.operation_id, status: 'queued' })));
+  }) });
+  const { ui, act, flush } = env;
+  for (const value of ['First', 'Second']) {
+    act(() => ui.root.findByType('textarea').props.onChange({ target: { value } }));
+    await act(async () => { void ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await flush(); });
+  }
+  for (const index of [1, 0]) {
+    await act(async () => { pending[index](); await flush(); await flush(); });
+    await env.expandQueue();
+    assert.equal(env.queueRows().length, 2);
+    assert.equal(env.queueText().split('First').length, 2);
+  }
 });

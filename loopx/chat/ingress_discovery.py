@@ -266,22 +266,6 @@ def read_strict_turn_state(path: Path, *, session_id: str) -> dict[str, object]:
     return payload
 
 
-def admission_turn_rows(
-    host: IngressStoreHostProtocol,
-    session_id: str,
-    turns_dir: Path,
-) -> Iterator[tuple[Path, dict[str, object], dict[str, object] | None]]:
-    def read(path: Path) -> dict[str, object]:
-        return read_strict_turn_state(path, session_id=session_id)
-
-    try:
-        yield from host._turn_discovery_rows(session_id, turns_dir, read)
-    except OSError as exc:
-        raise ChatTurnAcceptanceReadError(
-            "Existing Chat Turn state could not be verified; retry the same client_turn_id."
-        ) from exc
-
-
 def matched_discovered_turn(
     session_id: str,
     client_id: str,

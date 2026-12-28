@@ -15,6 +15,7 @@ import type { Store } from './store.js';
 import { StewardEscalationService } from './steward-escalation.js';
 import {
   StewardDispatchService,
+  type CoreDelegation,
   type StewardOwnerStep,
   type StewardReturnRoute,
   type StewardTaskPermissionMode,
@@ -275,7 +276,7 @@ export interface StewardLedgerDeps {
   coreUrl?: URL | null;
   dataDir: string;
   feishuBridge?: StewardReplyRecoveryDeps['feishuBridge'];
-  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'autoReviewOnIdle' | 'noProgressThreshold' | 'now'>>;
+  supervision?: Partial<Pick<StewardSupervisionOptions, 'intervalMs' | 'enabled' | 'startTimer' | 'noProgressThreshold' | 'now'>>;
 }
 
 export interface StewardLedgerReadOptions {
@@ -1867,7 +1868,7 @@ export function stewardServer(service: StewardLedgerService): Server {
         throw new HttpError(400, 'payload_must_be_object');
       }
 
-      const method = String(payload.method ?? '');
+      let method = String(payload.method ?? '');
       const params = (payload.params && typeof payload.params === 'object' ? payload.params : {}) as Record<string, unknown>;
       let mainBinding: LoopxBinding | null = null;
       if (caller.role === 'main_conversation') {
@@ -1880,6 +1881,22 @@ export function stewardServer(service: StewardLedgerService): Server {
         }
       }
 
+      // A separate wire method makes older daemons reject the call instead of
+      // silently starting an unlinked worker or returning the entire task list.
+      let delegation: CoreDelegation | undefined;
+      if (method === 'steward_delegation') {
+        const link = params.delegation as CoreDelegation | undefined;
+        if (!link || typeof link.requestId !== 'string' || !/^[a-f0-9]{64}$/.test(link.requestId) ||
+            !Number.isSafeInteger(link.revision) || link.revision < 1 ||
+            typeof link.goalId !== 'string' || !link.goalId.trim() ||
+            typeof link.agentId !== 'string' || !link.agentId.trim() ||
+            (params.operation !== 'steward_session_handoff' && params.operation !== 'steward_task_list')) {
+          throw new HttpError(400, 'invalid_delegation');
+        }
+        const { requestId, revision, goalId, agentId } = link;
+        delegation = { requestId, revision, goalId, agentId };
+        method = params.operation;
+      }
       let result: unknown;
       if (method === 'steward_ledger_read') {
         const rawSince = params.includeDoneSince ?? params.include_done_since;
@@ -1968,7 +1985,7 @@ export function stewardServer(service: StewardLedgerService): Server {
           queue: params.queue === true,
           returnRoute: (params.returnRoute ?? params.return_route) as StewardReturnRoute | null | undefined,
           clientRequestId: typeof rawClientRequestId === 'string' ? rawClientRequestId : undefined,
-        });
+        }, undefined, delegation);
       } else if (method === 'steward_agent_send') {
         const targetThreadId = String(params.threadId ?? params.thread_id ?? '');
         const rawExpected = params.expectedLastTurnId !== undefined ? params.expectedLastTurnId : params.expected_last_turn_id;
@@ -1984,7 +2001,8 @@ export function stewardServer(service: StewardLedgerService): Server {
       } else if (method === 'steward_task_list') {
         const rawStatus = params.status;
         result = {
-          tasks: service.dispatch.listTasks({
+          tasks: (delegation ? service.dispatch.delegationTasks(delegation) : service.dispatch.listTasks({
+            excludeDelegations: true,
             status: typeof rawStatus === 'string' && rawStatus ? (rawStatus as StewardTaskStatus) : null,
             planId: typeof (params.planId ?? params.plan_id) === 'string' ? String(params.planId ?? params.plan_id) : null,
             ...(caller.role === 'main_conversation'
@@ -1997,14 +2015,14 @@ export function stewardServer(service: StewardLedgerService): Server {
                       : null,
                 }),
             limit: typeof params.limit === 'number' ? params.limit : undefined,
-          }).map(task => {
-            const evidence = service.supervision.currentTaskEvidence(task);
+          })).map(task => {
+            const evidence = service.supervision.currentTaskEvidence(task, true);
             if (!evidence) return task;
             const { closeout, review, nextRetryAt } = evidence;
             // Only transport typed, turn-bound facts. A worker report is never acceptance.
             return {
               ...task,
-              ...(closeout ? { workerReport: { status: closeout.status, verification: closeout.verification } } : {}),
+              ...(closeout ? { workerReport: closeout } : {}),
               ...(review ? { reviewStatus: review.reviewStatus } : {}),
               ...(nextRetryAt ? { nextRetryAt } : {}),
             };

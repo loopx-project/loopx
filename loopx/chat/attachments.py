@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from ..control_plane.chat_turn_acceptance import CHAT_IMAGE_MAX_COUNT as CHAT_IMAGE_MAX_COUNT
 from .steward_uploads import local_owner_steward, unbound_steward_channel
 
 if TYPE_CHECKING:
@@ -20,7 +21,6 @@ if TYPE_CHECKING:
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
-CHAT_IMAGE_MAX_COUNT = 20
 CHAT_IMAGE_MAX_MB = 5
 CHAT_IMAGE_MAX_TOTAL_MB = 40
 CHAT_IMAGE_MAX_BYTES = CHAT_IMAGE_MAX_MB * 1024 * 1024
@@ -446,36 +446,3 @@ def persist_session_initial_input(
             "created_at": now_iso,
         },
     )
-
-
-def read_unconsumed_session_initial_input(session_dir: Path, *, read_json: Any) -> dict[str, Any] | None:
-    path = session_dir / "initial_input.json"
-    if not path.is_file() or path.is_symlink():
-        return None
-    payload = read_json(path)
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != MANAGED_INITIAL_INPUT_SCHEMA
-        or payload.get("consumed_turn_id") is not None
-    ):
-        return None
-    text = str(payload.get("text") or "").strip()
-    raw_attachments = payload.get("attachments")
-    normalized = [row for row in raw_attachments if isinstance(row, dict)] if isinstance(raw_attachments, list) else []
-    return {"text": text, "attachments": normalized} if (text or normalized) else None
-
-
-def consume_session_initial_input(
-    session_dir: Path, turn_id: str, *, read_json: Any, atomic_write: Any, now_iso: str,
-) -> None:
-    path = session_dir / "initial_input.json"
-    if not path.is_file() or path.is_symlink():
-        return
-    payload = read_json(path)
-    if not isinstance(payload, dict) or payload.get("consumed_turn_id") is not None:
-        return
-    payload.pop("text", None)
-    payload.pop("attachments", None)
-    payload["consumed_turn_id"] = turn_id
-    payload["consumed_at"] = now_iso
-    atomic_write(path, payload, preserve_mode=True)

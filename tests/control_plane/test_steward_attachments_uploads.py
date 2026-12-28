@@ -397,14 +397,39 @@ def test_codex_image_and_file_prompt_path_never_enters_history(tmp_path: Path) -
         assert not any(row.get("turn_id") == first["turn_id"] for row in store.messages(sid))
         assert [row["turn_id"] for row in store.queued_turns(sid, strict=True)] == [first["turn_id"]]
         steer = {"message": "finish", "client_ingress_id": "once"}
-        for created in (True, False):
-            status, ack = post(f"{turns}/{held['turn_id']}/steer", steer)
-            assert status == 200 and ack["created"] is created and ack["status"] == "delivered"
-            assert ack["session_id"] == sid and ack["turn_id"] == held["turn_id"]
+        from loopx.capabilities.native_chat import queued_admission
+
+        joining, joined = threading.Event(), threading.Event()
+        join = runtime._wait_in_flight_steering
+        record = queued_admission.record_steering_delivery
+
+        def observe_join(session_id, turn_id):
+            joining.set()
+            join(session_id, turn_id)
+            joined.set()
+
+        def slow_record(*args, **kwargs):
+            assert joining.wait(8)
+            # Cross the former five-second deadline with the write still pending.
+            assert not joined.wait(5.25)
+            assert store.load_turn(sid, held["turn_id"])["status"] != "completed"
+            record(*args, **kwargs)
+
+        with patch.object(runtime, "_wait_in_flight_steering", observe_join), patch.object(
+            queued_admission, "record_steering_delivery", slow_record
+        ):
+            for created in (True, False):
+                status, ack = post(f"{turns}/{held['turn_id']}/steer", steer)
+                assert status == 200 and ack["created"] is created and ack["status"] == "delivered"
+                assert ack["session_id"] == sid and ack["turn_id"] == held["turn_id"]
+        assert joined.wait(8)
         completed = runtime.wait_for_turn(session_id=sid, turn_id=first["turn_id"], timeout_sec=15)
         assert completed["status"] == "completed" and str(prompt_path) in capture.read_text()
         rows = [row for row in store.messages(sid) if row.get("turn_id") == first["turn_id"] and row["role"] == "user"]
         assert [row["uploads"] for row in rows] == [[uploaded]]
+        history = [row for row in store.messages(sid) if row.get("turn_id") == held["turn_id"]]
+        assert [row["role"] for row in history] == ["user", "user", "agent"]
+        assert history[1]["text"] == "finish"
     finally:
         server.shutdown()
         server.server_close()

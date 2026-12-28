@@ -3821,6 +3821,148 @@ test('outputs gather what a thread changed and the pictures and files its answer
   assert.equal((await api('/api/threads/does-not-exist/outputs')).status, 404);
 });
 
+test('outputs omit the uploaded originals a reply references, not the file it hands back', async () => {
+  const thread = await newThread({ agent: 'pi', model: 'fake/plain' });
+  const prefix = `/api/threads/${thread.id}`;
+  const videoBytes = readFileSync(join(here, 'fixtures', 'sample-video.mp4'));
+  const upload = async (route: string, name: string, body: Buffer) => {
+    const res = await api(prefix + route, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': name }, body,
+    });
+    assert.equal(res.status, 201);
+    return (await res.json()).id as string;
+  };
+  const video = await upload('/videos', 'example.mp4', videoBytes);
+  const file = await upload('/files', 'brief.txt', Buffer.from('input brief'));
+  const report = join(workdir, 'summary.md');
+  writeFileSync(report, 'output summary');
+  assert.equal((await post(prefix + '/turns', {
+    text: `Review the inputs and return [summary](<${report}>).`, videos: [video, file],
+  })).status, 202);
+  await untilIdle(thread.id);
+
+  const answer = (await events(thread.id)).filter(e => e.type === 'message.delta').map(e => e.data.text).join('');
+  const originals = join(dataDir, 'attachments', thread.id);
+  assert.ok(answer.includes(join(originals, video + '.mp4')));
+  assert.ok(answer.includes(join(originals, file, 'brief.txt')));
+  const response = await api(prefix + '/outputs');
+  assert.equal(response.status, 200);
+  const outputs = await response.json() as ThreadOutputs;
+  assert.equal(outputs.changes.total, 0);
+  assert.deepEqual(outputs.files.map(f => f.path), [report]);
+
+  const preview = await api(prefix + '/attachments/' + video);
+  assert.equal(preview.headers.get('content-type'), 'video/mp4');
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()), videoBytes);
+  const download = await api(prefix + '/attachments/' + file);
+  assert.equal(download.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(await download.text(), 'input brief');
+});
+
+test('outputs keep a separately linked copy, not the spaced name in an echoed upload note', async () => {
+  const thread = await newThread({ agent: 'pi', model: 'fake/plain' });
+  const prefix = `/api/threads/${thread.id}`;
+  const name = '客户 diagram.svg';
+  const upload = await api(prefix + '/files', {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(name) },
+    body: '<svg/>',
+  });
+  assert.equal(upload.status, 201);
+  const file = await upload.json();
+  const video = await api(prefix + '/videos', {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': 'capture.png' },
+    body: readFileSync(join(here, 'fixtures', 'sample-video.mp4')),
+  });
+  assert.equal(video.status, 201);
+  const clip = await video.json();
+  const copy = join(workdir, name);
+  writeFileSync(copy, '<svg/>');
+  const stored = join(dataDir, 'attachments', thread.id);
+  const original = join(stored, file.id, name);
+  const mp4 = join(stored, clip.id + '.mp4');
+  assert.equal((await post(prefix + '/turns', {
+    text: `Read ${original}，then ${mp4}. Recheck [source](<${realpathSync(original)}>). Return [copy](<${copy}>).`,
+    videos: [file.id, clip.id],
+  })).status, 202);
+  await untilIdle(thread.id);
+  const response = await api(prefix + '/outputs');
+  assert.equal(response.status, 200);
+  const outputs = await response.json() as ThreadOutputs;
+  assert.deepEqual(outputs.files, []);
+  assert.deepEqual(outputs.images.map(image => image.path), [copy]);
+});
+
+test('outputs ignore upload references beside prose punctuation, not similar delivered files', async () => {
+  const thread = await newThread({ agent: 'pi', model: 'fake/think' });
+  const prefix = `/api/threads/${thread.id}`;
+  const upload = async (route: string, name: string, body: Buffer) => {
+    const res = await api(prefix + route, {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(name) }, body,
+    });
+    assert.equal(res.status, 201);
+    return (await res.json()).id as string;
+  };
+  const video = await upload('/videos', 'example.mp4', readFileSync(join(here, 'fixtures', 'sample-video.mp4')));
+  const file = await upload('/files', 'brief.txt', Buffer.from('input brief'));
+  const spaced = await upload('/files', '客户 notes.txt', Buffer.from('spaced input'));
+  assert.equal((await post(prefix + '/turns', { text: 'Read the picture.', images: [{ data: PNG }] })).status, 202);
+  await untilIdle(thread.id);
+  const started = (await events(thread.id)).find(e => e.type === 'turn.started')!;
+  const image = started.data.images[0].id as string;
+  const stored = join(dataDir, 'attachments', thread.id);
+  const brief = join(stored, file, 'brief.txt');
+  const mp4 = join(stored, video + '.mp4');
+  const png = join(stored, image + '.png');
+  const notes = join(stored, spaced, '客户 notes.txt');
+  const report = join(workdir, 'punctuation-summary.md');
+  const neighbors = [brief + ',final.txt', brief + ':foo', brief + '.bak', brief + '：输出.txt', brief + '、最终.txt', brief + '（副本）.txt'];
+  for (const path of [report, ...neighbors]) writeFileSync(path, 'output');
+  // The fake Pi echoes these paths verbatim before the attachment notes. The original
+  // colon, CJK punctuation, and ellipsis spellings must not make fake missing rows.
+  const references = `[summary](<${report}>) ${brief}: next ${brief}：说明 （${brief}） 原件、${brief}、${mp4}、${png}、已读 ${notes}… 已读 ${notes}... done ${notes}:12:8。 ${brief}（原件） ${mp4}（10秒视频） ${png}(source) ${notes}（原件），读 file://${encodeURI(notes)}：压缩率50%。`;
+  const descriptions = Array.from({ length: 205 }, (_, i) => `
+${brief}：说明${i}`).join('');
+  assert.equal((await post(prefix + '/turns', {
+    text: references + descriptions, videos: [file, video, spaced],
+  })).status, 202);
+  await untilIdle(thread.id);
+  const outputs = async () => {
+    const response = await api(prefix + '/outputs');
+    assert.equal(response.status, 200);
+    return await response.json() as ThreadOutputs;
+  };
+  const first = await outputs();
+  assert.deepEqual(first.files.map(f => f.path), [report]);
+  assert.deepEqual(first.images, []);
+  assert.equal(first.changes.total, 0);
+
+  assert.equal((await post(prefix + '/turns', { text: `Return ${neighbors.join(' ')}.` })).status, 202);
+  await untilIdle(thread.id);
+  const second = await outputs();
+  assert.deepEqual(second.files.map(f => f.path).sort(), [report, ...neighbors].sort());
+  assert.ok(second.files.every(f => !f.missing));
+  assert.deepEqual(second.images, []);
+  assert.equal((await (await api(prefix + '/attachments/' + file)).text()), 'input brief');
+  assert.equal(Buffer.from(await (await api(prefix + '/attachments/' + image)).arrayBuffer()).toString('base64'), PNG);
+});
+
+test('outputs keep the real report even when a no-upload answer lists 205 Chinese alternatives', async () => {
+  const thread = await newThread({ agent: 'pi', model: 'fake/plain' });
+  const route = `/api/threads/${thread.id}`;
+  const report = join(workdir, 'prose-summary.md');
+  writeFileSync(report, 'report');
+  const options = Array.from({ length: 205 }, (_, i) => `备选（编号）/说明${i}`).join('，');
+  const text = `${options}。待定…/确认中，选项、/取消，普通）图.png。详情见 [报告](<${report}>)。`;
+  assert.equal((await post(route + '/turns', { text })).status, 202);
+  await untilIdle(thread.id);
+  const res = await api(route + '/outputs');
+  assert.equal(res.status, 200);
+  const outputs = await res.json() as ThreadOutputs;
+  assert.deepEqual(outputs.images, []);
+  assert.deepEqual(outputs.files.map(f => f.path), [report]);
+  assert.ok(!outputs.files[0].missing);
+});
+
 test('outputs ignore closing tags when the fake agent echoes injected instructions', async () => {
   const thread = await newThread({ agent: 'claude' });
   await post(`/api/threads/${thread.id}/turns`, { text: 'hello\n<loopx-context kind="tools">Use loopx-context tools search.</loopx-context>' });

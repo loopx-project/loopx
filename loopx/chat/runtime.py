@@ -324,7 +324,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.turn_release_wakeup = TurnReleaseWakeup()
         self.lock = threading.RLock()
         self._in_flight_steering: dict[tuple[str, str], int] = {}
-        self._steering_cond = threading.Condition(self.lock)
+        self._steering_cond = threading.Condition()
         self.session_open_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self.session_adapter_locks: dict[str, threading.Lock] = {}
         self.queue_claims = QueueClaimGate() if queue_rollover else None
@@ -714,15 +714,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     self._in_flight_steering.pop(key, None)
                 self._steering_cond.notify_all()
 
-    def _wait_in_flight_steering(self, session_id: str, turn_id: str, *, timeout_sec: float = 5.0) -> None:
-        key = (session_id, turn_id)
-        deadline = time.monotonic() + timeout_sec
+    def _wait_in_flight_steering(self, session_id: str, turn_id: str) -> None:
+        # A caller timeout cannot settle a native write. The sender releases
+        # its slot in finally on both delivery and rejection.
         with self._steering_cond:
-            while self._in_flight_steering.get(key, 0) > 0:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._steering_cond.wait(timeout=remaining)
+            self._steering_cond.wait_for(lambda: (session_id, turn_id) not in self._in_flight_steering)
 
     def _steer_active_turn(
         self, *, session: Mapping[str, object], session_id: str, client_ingress_id: str,
@@ -775,11 +771,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         # Snapshot one adapter without taking the controller lock while a
         # binding or queue fence is held. The native call still checks health
         # and binds to the current upstream Turn.
+        from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
         from .oar_chat_adapter import OarChatAdapter
 
         adapter = self.adapters.get(session_id)
         if (
-            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter))
+            not isinstance(adapter, (CodexAppServerAdapter, OarChatAdapter, AntigravityAdapter))
             or (
                 images
                 and not (
