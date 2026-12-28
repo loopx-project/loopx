@@ -267,7 +267,7 @@ function transactionPath(
   contract: QuotaAccountingArtifactContract,
   runsDir: string,
   effectId: string,
-  lifetimeId?: string | null,
+  lifetimeId: string | null | undefined,
 ): string {
   const digest = storageKey(effectId, lifetimeId);
   return join(runsDir, ".transactions", contract.transactionDirectory, `${digest}.json`);
@@ -1202,7 +1202,7 @@ async function readReceipt(
   contract: QuotaAccountingArtifactContract,
   path: string,
   runsDir: string,
-  lifetimeId?: string | null,
+  lifetimeId: string | null | undefined,
 ): Promise<QuotaAccountingArtifactReceipt | null> {
   const content = await readOptionalText(path);
   if (content === null) return null;
