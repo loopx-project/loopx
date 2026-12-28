@@ -177,4 +177,61 @@ example : ([Action.prepareWrite 0 true, .publish, .prepareSpend true true, .stop
 example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
     .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
 
+-- Legacy Goal authority is independent of the lease epoch above. The registry
+-- survives removal of the row. Both initial dispatch and a journal retry use
+-- the ticket from the original Turn. Publication of an already admitted step
+-- follows admittedFirst above and is not a new admission.
+namespace GoalLifetime
+
+inductive Status where
+  | active | stopped | absent
+  deriving DecidableEq
+
+structure Registry where
+  status : Status := .active
+  generation : Nat := 0
+  deriving DecidableEq
+
+inductive Change where
+  | stop | resume | delete | create
+
+def applyChange (r : Registry) : Change → Registry
+  | .stop => if r.status == .active then ⟨.stopped, r.generation + 1⟩ else r
+  | .resume => if r.status == .stopped then {r with status := .active} else r
+  | .delete => if r.status == .stopped then {r with status := .absent} else r
+  | .create => if r.status == .absent then {r with status := .active} else r
+
+def admits (r : Registry) (original : Nat) : Bool :=
+  r.status == .active && original == r.generation
+
+theorem monotone (r : Registry) (changes : List Change) :
+    r.generation ≤ (changes.foldl applyChange r).generation := by
+  induction changes generalizing r with
+  | nil => exact Nat.le_refl _
+  | cons c cs ih =>
+    have h : r.generation ≤ (applyChange r c).generation := by
+      cases c <;> simp [applyChange] <;> split <;> simp
+    exact Nat.le_trans h (ih _)
+
+-- The suffix is arbitrary, including any number of subsequent lifetimes.
+theorem noResurrection (r : Registry) (ticket : Nat) (h : admits r ticket = true)
+    (suffix : List Change) :
+    admits ((Change.stop :: suffix).foldl applyChange r) ticket = false := by
+  simp [admits] at h
+  have bound := monotone (applyChange r .stop) suffix
+  have strict : ticket < (applyChange r .stop).generation := by
+    simp [applyChange, h.1, h.2]
+  have neq := Nat.ne_of_lt (Nat.lt_of_lt_of_le strict bound)
+  simp [admits, neq]
+
+theorem fresh (r : Registry) (h : r.status = .active) :
+    admits r r.generation = true := by simp [admits, h]
+
+-- Replacing a journal ticket with the current generation wrongly accepts ABA.
+example : let r := [Change.stop, .delete, .create].foldl applyChange {}
+          admits r 0 = false ∧ admits r r.generation = true := by decide
+example : let r := [Change.stop, .resume].foldl applyChange {}
+          admits r 0 = false ∧ admits r 1 = true := by decide
+
+end GoalLifetime
 end CrashRecovery
