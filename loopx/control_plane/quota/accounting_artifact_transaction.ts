@@ -1322,27 +1322,25 @@ function assertReceiptIndexPrefix(
   }
 }
 
-async function ensureReceiptArtifacts(
-  kind: QuotaAccountingArtifactKind,
+function indexConflict(
+  request: QuotaAccountingArtifactCommitRequest,
+  currentDigest: string | null,
+): Extract<QuotaAccountingArtifactCommitOutcome, { status: "conflict" }> | null {
+  if (request.expectedIndexDigest === currentDigest) return null;
+  return {
+    status: "conflict",
+    reason: "quota run index compare-and-swap precondition failed",
+    reasonCode: "index_digest_conflict",
+    indexDigest: currentDigest,
+  };
+}
+
+async function recoverReceiptArtifacts(
+  request: QuotaAccountingArtifactCommitRequest,
   contract: QuotaAccountingArtifactContract,
   receipt: QuotaAccountingArtifactReceipt,
-  runsDir: string,
-  freshAppend?: FreshAppendIndexState,
-): Promise<{ repaired: boolean; indexDigest: string | null }> {
-  if (freshAppend !== undefined) {
-    await ensureJsonArtifact(contract, receipt.json_path, receipt.record);
-    await ensureMarkdownArtifact(
-      contract,
-      receipt.markdown_path,
-      receipt.markdown,
-    );
-    await appendJsonLine(receipt.index_path, receipt.index_record);
-    return {
-      repaired: true,
-      indexDigest: appendedIndexDigest(freshAppend, receipt.index_record),
-    };
-  }
-  const { scan, repaired: indexRepaired } = await scanReceiptIndex(kind, receipt);
+) {
+  const { scan, repaired: indexRepaired } = await scanReceiptIndex(request.kind, receipt);
   let repaired = indexRepaired;
   const matchResolution = scan.resolveEffect();
   if (matchResolution.kind === "conflict") {
@@ -1362,7 +1360,7 @@ async function ensureReceiptArtifacts(
         "effect_id_conflict",
       );
     }
-    const alignedMatch = await withRelocatedRunArtifactPaths(runsDir, match);
+    const alignedMatch = await withRelocatedRunArtifactPaths(request.runsDir, match);
     if (canonicalJson(alignedMatch) !== canonicalJson(receipt.index_record)) {
       throw new EffectRuntimeRequestError(
         `${contract.label} index record conflicts with its transaction receipt`,
@@ -1371,6 +1369,12 @@ async function ensureReceiptArtifacts(
     }
   } else {
     assertReceiptIndexPrefix(contract, receipt, scan);
+    // Preparation reserves paths, not an index slot. Publishing an absent
+    // row needs the retry's current basis. An indexed effect only replays.
+    if (receipt.status === "prepared") {
+      const conflict = indexConflict(request, scan.indexDigest);
+      if (conflict) return conflict;
+    }
   }
   repaired = await ensureJsonArtifact(contract, receipt.json_path, receipt.record) ||
     repaired;
@@ -1599,12 +1603,8 @@ export async function commitQuotaAccountingArtifactTransaction(
           indexDigest: await quotaAccountingIndexDigest(indexPath),
         };
       }
-      const ensured = await ensureReceiptArtifacts(
-        request.kind,
-        contract,
-        existingReceipt,
-        request.runsDir,
-      );
+      const ensured = await recoverReceiptArtifacts(request, contract, existingReceipt);
+      if ("status" in ensured) return ensured;
       // Repair may rewrite the receipt, but the stored paths remain the
       // digest's source runtime. This read returns the selected runtime paths.
       const persistedReceipt = {
@@ -1633,14 +1633,8 @@ export async function commitQuotaAccountingArtifactTransaction(
       deferParseError: true,
     });
     const currentDigest = scan.indexDigest;
-    if (request.expectedIndexDigest !== currentDigest) {
-      return {
-        status: "conflict",
-        reason: "quota run index compare-and-swap precondition failed",
-        reasonCode: "index_digest_conflict",
-        indexDigest: currentDigest,
-      };
-    }
+    const conflict = indexConflict(request, currentDigest);
+    if (conflict) return conflict;
     if (scan.parseError !== null) {
       throw scan.parseError;
     }
@@ -1701,13 +1695,9 @@ export async function commitQuotaAccountingArtifactTransaction(
     } satisfies QuotaAccountingArtifactReceipt;
     validateReceiptPaths(contract, request.runsDir, prepared);
     await atomicWriteJson(receiptPath, prepared);
-    const ensured = await ensureReceiptArtifacts(
-      request.kind,
-      contract,
-      prepared,
-      request.runsDir,
-      scan,
-    );
+    await ensureJsonArtifact(contract, prepared.json_path, prepared.record);
+    await ensureMarkdownArtifact(contract, prepared.markdown_path, prepared.markdown);
+    await appendJsonLine(indexPath, prepared.index_record);
     const committedReceipt = {
       ...prepared,
       status: "committed",
@@ -1716,7 +1706,7 @@ export async function commitQuotaAccountingArtifactTransaction(
     return {
       status: "written",
       receipt: committedReceipt,
-      indexDigest: ensured.indexDigest,
+      indexDigest: appendedIndexDigest(scan, prepared.index_record),
     };
   };
   return request.indexLockHeld
