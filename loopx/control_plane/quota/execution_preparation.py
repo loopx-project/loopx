@@ -140,15 +140,18 @@ def _writeback_source_digest(source: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(source, sort_keys=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
-def progress_writeback_source(runtime_root: Path, goal_id: str, todo_id: str) -> tuple[dict[str, Any], str]:
-    """Capture a comparison witness only. Authority is checked again under the write lock."""
+def progress_writeback_source(runtime_root: Path, goal_id: str, todo_id: str) -> tuple[dict[str, Any], str, str]:
+    """Return the task, its retry identity and the full per-attempt write fence."""
     from ..todos.summary_item import todo_text_content_revision
 
     snapshot = _read_execution_snapshot(runtime_root, goal_id, todo_id, include_takeover_basis=True)
-    source = (snapshot or {}).get("takeover_basis") or {}
+    if not snapshot or not snapshot.get("progress_source_sha256"):
+        raise RefreshTaskLeaseUnavailable("The selected Todo has no recovery identity.")
+    source = snapshot.get("takeover_basis") or {}
     digest = _writeback_source_digest(source)
     todo = source["todo"]
-    return {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}, digest
+    row = {**todo, "content_revision": todo_text_content_revision(todo.get("text"))}
+    return row, snapshot["progress_source_sha256"], digest
 
 
 def _execution_facts(

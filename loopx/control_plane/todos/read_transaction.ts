@@ -467,8 +467,13 @@ export async function readExecutionPreparationSource(input: JsonObject, dependen
     decision_read_from_provider: canonical.decision_read_from_provider,
     legacy_fallback_used: canonical.legacy_fallback_used,
     todo: {todo_id: todoId, status: todo.status, claimed_by: todo.claimed_by}, leases,
-    ...(takeover ? {takeover_basis: {todo,
-      acceptance_sha256: canonicalAuthoritySha256(canonical.goal_acceptance_contract ?? null)}} : {}),
+    ...(takeover ? {
+      // A recovery lease spans attempts. Only the exact task and its bound checks
+      // identify that work. Keep the complete acceptance fence for each write.
+      progress_source_sha256: canonicalAuthoritySha256([todo,
+        requireJsonObject(canonical.goal_acceptance_work_guards ?? {}, "work guards")[todoId] ?? null]),
+      takeover_basis: {todo, acceptance_sha256: canonicalAuthoritySha256(canonical.goal_acceptance_contract ?? null)},
+    } : {}),
   }};
 }
 

@@ -148,6 +148,9 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
         changed[group][key] = invalid
         assert not service.admit(req, progress_settlement=changed)["resume_progress"], (group, key)
 
+    # Make the old full-fence lease using the same operation and generation.
+    old = {**facts, "progress_source": facts["writeback_source"]}
+    legacy = service.admit(req, progress_settlement=old)["lease_key"]
     # Another writer can race admission. Never adopt an unexpected retired generation.
     stale = {**deepcopy(facts), **service.admit(req, progress_settlement=facts)}
     stale["lease"]["version"] -= 1
@@ -168,8 +171,35 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
         patch.setattr(native_turn, "handle_turn_command", interrupted)
         with pytest.raises(OSError, match="settlement interrupted"):
             progress.settle_idle_progress(service, actor)
+    # A different outcome changes the full write fence, not the interrupted
+    # task. Retrying must still use the original host result and debit once.
+    goal = ("--goal-id", actor["goal_id"])
+    before = cli(runtime, "goal-acceptance", "inspect", *goal)
+    document = tmp_path / "independent.json"
+    document.write_text(json.dumps({
+        "outcome_id": "independent", "owner_agent_id": actor["agent_id"],
+        "objective": "Validate a separate export",
+        "requirements": [{"id": "export", "description": "Preserve the exported content"}],
+        "source": {"ref": "fixture:export", "summary": "Check the independent export"},
+    }))
+    cli(runtime, "goal-acceptance", "refine", *goal, "--agent-id", actor["agent_id"],
+        "--document", str(document), "--expected-provider-revision", before["provider_revision"],
+        "--operation-id", "independent-export", "--execute")
     retry = progress._settlement_facts(service, turn, failure, root)
     assert retry["lease"]["version"] > facts["lease"]["version"]
+    assert retry["writeback_source"] != facts["writeback_source"]
+    previous = deepcopy(retry)
+    previous["lease"]["idempotency_key"] = legacy
+    assert not service.admit(req, progress_settlement=previous)["resume_progress"]
+    previous["writeback_source"] = facts["writeback_source"]
+    assert service.admit(req, progress_settlement=previous)["lease_key"] == service.admit(
+        req, progress_settlement=retry)["lease_key"]
+    previous["lease"].update(status="active")
+    previous["lease_active"] = True
+    assert service.admit(req, progress_settlement=previous)["lease_key"] == legacy
+    assert retry["progress_source"] == facts["progress_source"]
+    changed = {**retry, "progress_source": "a" * 64}
+    assert not service.admit(req, progress_settlement=changed)["resume_progress"]
     assert service.admit(req, progress_settlement=retry)["resume_progress"]
     retry["lease"]["idempotency_key"] = "another-operation"
     assert not service.admit(req, progress_settlement=retry)["resume_progress"]
@@ -986,7 +1016,7 @@ def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatc
     else:
         # Another receiver can finish the same journal before the monitor sees it.
         host = StewardTurnHost(service.controller)
-        _, source = execution_preparation.progress_writeback_source(root, actor["goal_id"], tid)
+        _, _, source = execution_preparation.progress_writeback_source(root, actor["goal_id"], tid)
         with host._task_execution_lease(req, turn["turn_id"], recovery=True) as lease:
             _repair_failed_turn(registry, root, req, original, resolver=lambda: {
                 **host._task_lease_proof(req, lease), "expected_writeback_source": source,
