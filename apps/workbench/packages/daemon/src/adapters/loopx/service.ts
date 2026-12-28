@@ -371,6 +371,13 @@ export class LoopxService implements LoopxHooks {
     };
   }
 
+  // Losing directory access invalidates earlier proof without retiring the binding.
+  private suspendInstance(threadId: string, binding: LoopxBinding) {
+    if (this.bindings.get(threadId) !== binding || this.pendingInstances.has(threadId)) return;
+    this.pendingInstances.add(threadId);
+    this.manager?.announceLoopx(threadId);
+  }
+
   private instanceKey(binding: LoopxBinding) {
     return JSON.stringify([binding.goalId, binding.managedAgentId ?? binding.goalAgentId]);
   }
@@ -454,14 +461,20 @@ export class LoopxService implements LoopxHooks {
       // Once this scan has identified a replacement, skip its status for other old threads.
       const pinned = !binding.goalMissing && binding.goalInstanceId;
       const known = pinned ? instances.get(this.instanceKey(binding)) : undefined;
-      if (known !== undefined && !known) continue; // No directory proof for this member in this scan.
+      if (known !== undefined && !known) {
+        this.suspendInstance(threadId, binding);
+        continue;
+      }
       const key = pinned ? JSON.stringify([binding.goalId, pinned]) : undefined;
       let found = known && known !== pinned ? 'missing' as const
         : key && unavailable.has(key) ? null : await this.lookupGoal(binding.goalId, binding);
       if (key && found !== 'missing') {
         if (!found) unavailable.add(key);
         const matches = await this.sameInstance(binding, instances);
-        if (matches === undefined) continue;
+        if (matches === undefined) {
+          this.suspendInstance(threadId, binding);
+          continue;
+        }
         if (!matches) found = 'missing';
         else if (found === null) {
           // An older CLI cannot prove status ownership. The directory can still
@@ -604,6 +617,7 @@ export class LoopxService implements LoopxHooks {
       return { binding: { ...binding, goalMissing: true }, state: null, error: 'goal_not_found' };
     }
     if (binding.goalInstanceId && matches === undefined) {
+      this.suspendInstance(threadId, binding);
       return { binding: current, state: null, error: error ?? 'goal_status_unavailable' };
     }
     if (matches && current === binding && this.pendingInstances.delete(threadId)) this.manager?.announceLoopx(threadId);

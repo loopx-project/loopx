@@ -1415,3 +1415,43 @@ test('a complete binding file cannot vouch for an instance after restarting offl
     }
   } finally { recoveryInstance = undefined; rmSync(dataDir, { recursive: true, force: true }); }
 });
+
+test('losing directory proof suspends live threads until their pinned instance is checked again', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'loopx-outage-'));
+  const file = join(dataDir, 'loopx-threads.json');
+  const { service, original, publish } = replacementWorld(dataDir);
+  const updates: string[] = [];
+  service.attach({ announceLoopx(id: string) { updates.push(id); }, observeActivity() {}, threadOfSession: () => null } as never);
+  try {
+    const ids = ['direct', 'scanned', 'sibling'];
+    for (const id of ids) service.bindings.set(id, original);
+    recoveryInstance = 'old';
+    publish('Original', 'old');
+    await service.syncSessions([]);
+    for (const id of ids) assert.equal(service.info(id)?.instanceUnverified, undefined);
+    const bytes = readFileSync(file, 'utf8');
+    updates.length = 0;
+
+    recoveryInstance = undefined;
+    publish('Replacement', 'new');
+    assert.equal((await service.goal('direct', true)).state, null);
+    assert.equal(service.info('direct')?.instanceUnverified, true);
+    await service.syncSessions([]);
+    await service.syncSessions([]);
+    for (const id of ids) {
+      assert.equal(service.info(id)?.instanceUnverified, true);
+      assert.equal(service.info(id)?.missing, undefined);
+      assert.equal(service.info(id)?.goalTitle, 'Original');
+    }
+    assert.deepEqual(updates.sort(), ids, 'one update per thread, including siblings sharing a failed lookup');
+    assert.equal(readFileSync(file, 'utf8'), bytes);
+
+    recoveryInstance = 'old';
+    publish('Original', 'old');
+    assert.equal((await service.goal('direct', true)).state?.title, 'Original');
+    assert.equal(service.info('direct')?.instanceUnverified, undefined);
+    assert.equal(service.info('scanned')?.instanceUnverified, true);
+    await service.syncSessions([]);
+    for (const id of ids) assert.equal(service.info(id)?.instanceUnverified, undefined);
+  } finally { recoveryInstance = undefined; rmSync(dataDir, { recursive: true, force: true }); }
+});
