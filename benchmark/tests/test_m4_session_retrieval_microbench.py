@@ -58,6 +58,28 @@ def test_m4_panels_and_solver_view_anti_leakage() -> None:
     assert any("leaked_oracle_module" in v for v in failed_audit["violations"])
 
 
+def test_bound_handover_reads_distinguish_hits_from_complete_tool_output() -> None:
+    base = next(t for t in build_m4a_task_panel() if t.scope_kind == "handover")
+
+    def report(i: int, output: str) -> m4.M4ToolEventSpec:
+        return m4.M4ToolEventSpec(f"entry_{i}", "exec_command", "read report", "log", 0, output)
+
+    tools = (report(0, "unrelated"), report(1, "visible\ncomplete"), report(2, "x" * 2400))
+    tasks = (replace(base, prior_tools=tools, search_query="report"),)
+    normal = run_workbench_retrieval_batch(tasks)["task_results"][0]
+    replay = run_workbench_retrieval_batch(tasks, read_handover_hits=True)["task_results"][0]
+    sizes = replay.pop("hit_read_chars")
+    positions = replay.pop("read_tool_indices")
+    assert len(sizes) == len(positions) == 3
+    assert all(0 < n <= 1400 for n in sizes)
+    assert positions.count(None) == 1
+    assert sorted(i for i in positions if i is not None) == [0, 1]
+    assert replay == normal
+    assert "visible" not in json.dumps(replay)
+    with pytest.raises(ValueError, match="Only handover"):
+        run_workbench_retrieval_batch((replace(base, scope_kind="workers"),), read_handover_hits=True)
+
+
 def test_m4_live_prompt_declares_fresh_per_session_probe_budget() -> None:
     from benchmark.microbench.m4_live_replay import _adapt_task_for_live_workspace, build_m4_live_prompt
 
