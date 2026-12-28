@@ -881,18 +881,19 @@ export async function relocateTransactionReceipt<T extends RelocatableTransactio
   return located;
 }
 
-export async function readQuotaSpendEventFromRun(
+export async function readQuotaAccountingEventFromRun(
+  kind: QuotaAccountingArtifactKind,
   runsDir: string,
   run: JsonObject,
   goalId: string,
 ): Promise<JsonObject | null> {
-  const contract = contractFor("spend");
+  const contract = contractFor(kind);
   const indexCommit = run[contract.metadataField];
   const inline = jsonObject(run.quota_event);
   if (inline && indexCommit === undefined) {
     if (spendIdentityMismatch(run, inline)) {
       throw new EffectRuntimeRequestError(
-        "quota spend JSON artifact identity does not match its index row",
+        `${contract.label} JSON artifact identity does not match its index row`,
       );
     }
     return inline;
@@ -932,7 +933,7 @@ export async function readQuotaSpendEventFromRun(
     isAbsolute(relativePath)
   ) {
     throw new EffectRuntimeRequestError(
-      "quota spend json_path must stay inside the goal runs directory",
+      `${contract.label} json_path must stay inside the goal runs directory`,
     );
   }
   if (!isExclusiveRegularFile(candidateStat)) return null;
@@ -947,9 +948,9 @@ export async function readQuotaSpendEventFromRun(
   try {
     value = JSON.parse(content);
   } catch {
-    throw new EffectRuntimeRequestError("quota spend JSON artifact is malformed");
+    throw new EffectRuntimeRequestError(`${contract.label} JSON artifact is malformed`);
   }
-  const record = requiredObject(value, "quota spend JSON artifact");
+  const record = requiredObject(value, `${contract.label} JSON artifact`);
   const artifactCommit = jsonObject(record[contract.metadataField]);
   // The writer repeats its commit identity in the index and artifact. An
   // in-directory file can still describe a different debit for the same Goal.
@@ -970,7 +971,7 @@ export async function readQuotaSpendEventFromRun(
     (event !== null && spendIdentityMismatch(run, event))
   ) {
     throw new EffectRuntimeRequestError(
-      "quota spend JSON artifact identity does not match its index row",
+      `${contract.label} JSON artifact identity does not match its index row`,
     );
   }
   return event;

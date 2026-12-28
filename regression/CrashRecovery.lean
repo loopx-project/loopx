@@ -177,6 +177,41 @@ example : ([Action.prepareWrite 0 true, .publish, .prepareSpend true true, .stop
 example : ([Action.prepareWrite 0 true, .crashBeforeCommit, .stop,
     .prepareWrite 0 true, .publish].foldl run {}).durable.writes = 0 := by decide
 
+-- One resolved debit in one rolling window. The input total must reflect
+-- that same window. Matching prior corrections may be partial or repeated.
+namespace VoidBalance
+
+def remaining (slots : Nat) (prior : List Nat) : Nat :=
+  prior.foldl Nat.sub slots
+
+theorem ledgerAgreement (slots : Nat) (prior : List Nat) :
+    remaining slots prior = slots - prior.sum := by
+  induction prior generalizing slots with
+  | nil => simp [remaining]
+  | cons a rest ih =>
+    change remaining (slots - a) rest = slots - (a :: rest).sum
+    rw [ih, List.sum_cons]
+    omega
+
+def afterVoid (total slots : Nat) (prior : List Nat) (inWindow : Bool) : Nat :=
+  total - if inWindow then remaining slots prior else 0
+
+theorem unrelatedUnchanged (other slots : Nat) (prior : List Nat) (inside : Bool) :
+    afterVoid (other + if inside then slots - prior.sum else 0) slots prior inside = other := by
+  simp [afterVoid, ledgerAgreement]
+
+theorem repeatIsNeutral (total slots : Nat) (prior : List Nat) :
+    afterVoid total slots (prior ++ [slots]) true = total := by
+  have exhausted : ∀ n : Nat, remaining n (prior ++ [slots]) = remaining n prior - slots := by
+    simp [remaining, List.foldl_append]
+  simp [afterVoid, exhausted, ledgerAgreement slots prior]
+  <;> omega
+
+-- Subtracting face value twice would consume the other debit.
+example : afterVoid 1 2 [2] true = 1 ∧ (1 : Nat) - 2 = 0 := by decide
+
+end VoidBalance
+
 -- Legacy Goal authority is independent of the lease epoch above. The registry
 -- survives removal of the row. Both initial dispatch and a journal retry use
 -- the ticket from the original Turn. Publication of an already admitted step

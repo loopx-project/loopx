@@ -32,7 +32,7 @@ import {
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { hasMonitorPollTransaction } from "./monitor_poll_commit.ts";
 import {
-  readQuotaSpendEventFromRun,
+  readQuotaAccountingEventFromRun,
   verifyCommittedQuotaAccountingArtifactTransaction,
 } from "./accounting_artifact_transaction.ts";
 import {
@@ -2110,7 +2110,7 @@ export async function readQuotaSettlement(value: unknown): Promise<JsonObject> {
       // identity even when the receipt is missing or omits billing terms.
       // Snapshot readers for history and guard discovery use the bounded index.
       const retained = matchedSpend.run !== null
-        ? await readQuotaSpendEventFromRun(join(request.runtime_root, "goals", request.goal_id, "runs"),
+        ? await readQuotaAccountingEventFromRun("spend", join(request.runtime_root, "goals", request.goal_id, "runs"),
           matchedSpend.run, request.goal_id)
         : null;
       const ledger = {slots: retained?.slots ?? undefined, source: retained?.source ?? undefined};

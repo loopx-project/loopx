@@ -162,6 +162,25 @@ def test_same_second_spends_keep_distinct_generated_at_and_void_one_debit(
     assert _ledger(runtime_root)["spent_slots"] == 1
 
 
+def test_distinct_void_receipts_report_the_rolling_ledger_balance(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    target = _spend(runtime, agent_id=AGENT_A, slots=2, spent_before=0)
+    _spend(runtime, agent_id=AGENT_B, slots=1, spent_before=2)
+    for effect in ("correction-a", "correction-b"):
+        before = _ledger(runtime)["spent_slots"]
+        args = dict(
+            goal_id=GOAL_ID, voided_run_generated_at=target["generated_at"],
+            before=_decision(AGENT_A, before),
+        )
+        status = {"runtime_root": str(runtime)}
+        preview = build_quota_slot_void_preview_for_decision(status, **args)
+        result = commit_quota_slot_void(status, execute=True, effect_id=effect, source="heartbeat", **args)
+        assert result["ok"] and result["appended"]
+        assert preview["after"]["quota"]["spent_slots"] == result["after"]["spent_slots"] == 1
+        assert _ledger(runtime)["spent_slots"] == 1
+
+
 def test_void_fails_closed_when_historical_spends_share_generated_at(
     tmp_path: Path,
 ) -> None:
