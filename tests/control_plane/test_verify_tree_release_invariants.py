@@ -1875,6 +1875,56 @@ def test_domain_pack_tree_checks_manifest_binding_without_running_leaves(
       }});
       assert.equal(calls, 1);
       assert.ok(!existsSync(workspacePath));
+      // Use real disposable checkouts for both acquisition routes. The
+      // fixture checks selection and ownership, not snapshot fidelity.
+      const events = [];
+      const acquire = (method) => async (source) => {{
+        events.push(method);
+        const cwd = join(scratch, "host-checkout");
+        git(source.repository, "worktree", "add", "--detach", cwd, source.commit);
+        return {{
+          cwd, commit: git(cwd, "rev-parse", "HEAD"),
+          teardown: async () => {{
+            events.push("teardown");
+            git(source.repository, "worktree", "remove", "--force", cwd);
+          }},
+        }};
+      }};
+      const prepare = acquire("prepare");
+      const snapshotOrFork = acquire("fork");
+      const runHosted = (workspaceProvider, preferSnapshotOrFork, qualification = externalHost.qualification) =>
+        runDomainPackOperator({{ ...privateInput, preferSnapshotOrFork: true }}, {{
+          ...externalHost, qualification, workspaceProvider,
+          workspace: {{ ...externalHost.workspace, preferSnapshotOrFork }},
+          operator: {{ ...externalHost.operator, run: async (_, workspace) => {{
+            events.push("exec");
+            assert.deepEqual(Object.keys(workspace).sort(), ["commit", "cwd"]);
+            return git(workspace.cwd, "rev-parse", "HEAD");
+          }} }},
+        }});
+      const refused = await runHosted({{ prepare, snapshotOrFork }}, true, {{
+        ...externalHost.qualification, byoc_guard: null,
+      }});
+      assert.equal(refused.ok, false);
+      assert.deepEqual(events, []);
+      for (const [provider, prefer, method] of [
+        [{{ prepare }}, true, "prepare"],
+        [{{ prepare, snapshotOrFork }}, undefined, "prepare"],
+        [{{ prepare, snapshotOrFork }}, true, "fork"],
+      ]) {{
+        const result = await runHosted(provider, prefer);
+        assert.deepEqual(events.splice(0), [method, "exec", "teardown"]);
+        assert.equal(result.output, candidate);
+        assert.equal(result.commit, candidate);
+        assert.deepEqual(result.qualification, verified.qualification);
+        assert.ok(!existsSync(join(scratch, "host-checkout")));
+      }}
+      const unavailableFork = new Error("fork unavailable");
+      await assert.rejects(runHosted({{ prepare, snapshotOrFork: async () => {{
+        events.push("failed fork");
+        throw unavailableFork;
+      }} }}, true), error => error === unavailableFork);
+      assert.deepEqual(events, ["failed fork"]);
       const detachedDomain = await runDomainPackOperator({{
         ...privateInput, tree: {{ ...tree, rootOutcome: {{ ...tree.rootOutcome, domainIds: ["other"] }} }},
       }}, externalHost);

@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -12,18 +12,36 @@ export interface LocalVerifyTreeWorkspace {
   readonly commit: string;
 }
 
-/**
- * The caller owns execution and must await its child processes. A Git worktree
- * isolates checkout files. It shares the repository and the host's permissions.
- */
-export async function withLocalVerifyTreeWorkspace<T>(
-  input: { repository: string; commit: string },
-  exec: (workspace: LocalVerifyTreeWorkspace) => Promise<T>,
-): Promise<T> {
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(input.commit)) {
-    throw new Error("A full Git commit ID is required");
-  }
+export interface VerifyTreeWorkspaceSource {
+  readonly repository: string;
+  readonly commit: string;
+}
 
+export interface VerifyTreeWorkspaceRequest extends VerifyTreeWorkspaceSource {
+  readonly preferSnapshotOrFork?: boolean;
+}
+
+export interface PreparedVerifyTreeWorkspace extends LocalVerifyTreeWorkspace {
+  teardown(): Promise<void>;
+}
+
+/** Trusted host operations. Either acquisition returns one owned disposable
+ * checkout in the qualified environment, or cleans up before rejecting. */
+export interface VerifyTreeWorkspaceProvider {
+  prepare(source: VerifyTreeWorkspaceSource): Promise<PreparedVerifyTreeWorkspace>;
+  snapshotOrFork?(source: VerifyTreeWorkspaceSource): Promise<PreparedVerifyTreeWorkspace>;
+}
+
+async function releaseAndRethrow(teardown: () => Promise<void>, error: unknown): Promise<never> {
+  try {
+    await teardown();
+  } catch (teardownError) {
+    throw new AggregateError([error, teardownError], "Verification and worktree cleanup failed");
+  }
+  throw error;
+}
+
+async function prepareGitWorktree(input: VerifyTreeWorkspaceSource): Promise<PreparedVerifyTreeWorkspace> {
   const repository = await realpath(input.repository);
   // Ignore repository selectors and command-scoped config inherited from Git hooks.
   const { stdout: localGitVariables } = await run("git", ["rev-parse", "--local-env-vars"]);
@@ -44,31 +62,59 @@ export async function withLocalVerifyTreeWorkspace<T>(
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "loopx-verify-worktree-"));
   const cwd = join(scratch, "checkout");
   let created = false;
-  let failure: { error: unknown } | undefined;
+  const teardown = async () => {
+    // Checkout can fail after Git has registered the linked worktree.
+    if (!created) {
+      const { stdout } = await git("worktree", "list", "--porcelain", "-z");
+      created = stdout.split("\0").some((entry) =>
+        entry.startsWith("worktree ") && resolve(entry.slice("worktree ".length)) === cwd);
+    }
+    if (created) {
+      await git("worktree", "remove", "--force", "--", cwd);
+    }
+    await rm(scratch, { recursive: true, force: true });
+  };
   try {
     await git("worktree", "add", "--detach", "--", cwd, input.commit);
     created = true;
-    return await exec({ cwd, commit: input.commit });
+    return { cwd, commit: input.commit, teardown };
   } catch (error) {
-    failure = { error };
-    throw error;
-  } finally {
-    try {
-      // Checkout can fail after Git has registered the linked worktree.
-      if (!created) {
-        const { stdout } = await git("worktree", "list", "--porcelain", "-z");
-        created = stdout.split("\0").some((entry) =>
-          entry.startsWith("worktree ") && resolve(entry.slice("worktree ".length)) === cwd);
-      }
-      if (created) {
-        await git("worktree", "remove", "--force", "--", cwd);
-      }
-      await rm(scratch, { recursive: true, force: true });
-    } catch (teardownError) {
-      if (failure) {
-        throw new AggregateError([failure.error, teardownError], "Verification and worktree cleanup failed");
-      }
-      throw teardownError;
-    }
+    return releaseAndRethrow(teardown, error);
   }
+}
+
+const localGit: VerifyTreeWorkspaceProvider = { prepare: prepareGitWorktree };
+
+/**
+ * The caller must await its child processes. A Git worktree shares the
+ * repository and host permissions. Only absence of the optional method
+ * selects ordinary preparation when a snapshot is preferred.
+ */
+export async function withLocalVerifyTreeWorkspace<T>(
+  input: VerifyTreeWorkspaceRequest,
+  exec: (workspace: LocalVerifyTreeWorkspace) => Promise<T>,
+  provider: VerifyTreeWorkspaceProvider = localGit,
+): Promise<T> {
+  const source = Object.freeze({ repository: input.repository, commit: input.commit });
+  if (typeof source.commit !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(source.commit)) {
+    throw new Error("A full Git commit ID is required");
+  }
+  const prepared = input.preferSnapshotOrFork === true && provider.snapshotOrFork !== undefined
+    ? await provider.snapshotOrFork(source)
+    : await provider.prepare(source);
+  if (typeof prepared?.teardown !== "function") {
+    throw new Error("A disposable workspace requires teardown");
+  }
+  let output: T;
+  try {
+    const { cwd, commit } = prepared;
+    if (commit !== source.commit || typeof cwd !== "string" || !isAbsolute(cwd)) {
+      throw new Error("Workspace must provide a checkout of the requested commit");
+    }
+    output = await exec({ cwd, commit });
+  } catch (error) {
+    return releaseAndRethrow(() => prepared.teardown(), error);
+  }
+  await prepared.teardown();
+  return output;
 }
