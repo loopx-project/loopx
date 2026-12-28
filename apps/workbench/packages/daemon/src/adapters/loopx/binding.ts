@@ -21,6 +21,11 @@ export const corePermission = (p: LoopxPermission): string => CORE_PERMISSION[p]
 export const fromCorePermission = (p: unknown): LoopxPermission | null =>
   p === CORE_PERMISSION.workspace_auto ? 'workspace_auto' : p === CORE_PERMISSION.read_only ? 'read_only' : null;
 
+export interface GoalTitle {
+  title: string;
+  instance?: string;
+}
+
 /**
  * The part of a thread that makes it a LoopX Goal conversation. A thread without a binding is an
  * ordinary conversation and runs exactly as it does in Calli: nothing else in the daemon knows what
@@ -128,14 +133,16 @@ export class LoopxBindings {
   }
 
   /** A directory refresh changes only titles. Persist once before readers see any changes. */
-  syncTitles(titles: ReadonlyMap<string, string>): string[] {
+  syncTitles(titles: ReadonlyMap<string, GoalTitle>): string[] {
     const changed: string[] = [];
     let next: Map<string, LoopxBinding> | undefined;
     for (const [id, binding] of this.map) {
-      const title = titles.get(binding.goalId);
-      if (binding.goalMissing || title === undefined || title === binding.goalTitle) continue;
+      // A directory or rename receipt can arrive before a scan detects ID reuse.
+      const update = titles.get(binding.goalId);
+      if (!update || binding.goalMissing || binding.goalTitle === update.title) continue;
+      if (binding.goalInstanceId && binding.goalInstanceId !== update.instance) continue;
       next ??= new Map(this.map);
-      next.set(id, { ...binding, goalTitle: title });
+      next.set(id, { ...binding, goalTitle: update.title });
       changed.push(id);
     }
     if (next) this.save(next);

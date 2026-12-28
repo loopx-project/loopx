@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { isAbsolute, join } from 'node:path';
+import type { GoalTitle } from './binding.js';
 import { isWithinWorkdirs } from '../../workdirs.js';
 
 /**
@@ -104,7 +105,7 @@ export interface ProxyToCoreOptions {
   allowedWorkdirs?: readonly string[];
   onDirectory?: (payload: unknown) => void;
   onGoalTitle?: (goalId: string, title: string) => void;
-  observeGoalTitles?: (res: ServerResponse) => (titles: Map<string, string>) => void;
+  observeGoalTitles?: (res: ServerResponse) => (titles: Map<string, GoalTitle>) => void;
 }
 
 interface ProxyRejection {
@@ -185,7 +186,7 @@ function validateProxiedActionPreview(payload: Buffer, allowedWorkdirs?: readonl
 
 /** Observe successful JSON responses only. Never buffer event streams or delay forwarding. */
 function observeResponse(answer: IncomingMessage, { onGoalTitle, onDirectory }: ProxyToCoreOptions,
-  notify?: (titles: Map<string, string>) => void) {
+  notify?: (titles: Map<string, GoalTitle>) => void) {
   const limit = 8 * 1024 * 1024;
   const encoding = answer.headers['content-encoding'];
   // A paired ledger has its own deadline. Release it as soon as we know
@@ -225,12 +226,15 @@ function observeResponse(answer: IncomingMessage, { onGoalTitle, onDirectory }: 
         }
         return;
       }
-      const titles = new Map<string, string>();
+      const titles = new Map<string, GoalTitle>();
       const goals = body.run_history?.goals ?? body.goals;
       for (const goal of Array.isArray(goals) ? goals : []) {
         const id = goal?.id ?? goal?.goal_id;
         const title = goal?.display_name ?? goal?.title;
-        if (goal?.registry_member !== false && typeof id === 'string' && typeof title === 'string' && title.trim()) titles.set(id, title);
+        if (goal?.registry_member !== false && typeof id === 'string' && typeof title === 'string' && title.trim()) {
+          const instance = goal.goal_instance_id;
+          titles.set(id, { title, instance: typeof instance === 'string' ? instance : undefined });
+        }
       }
       if (titles.size) notify(titles);
     } catch { /* Cache refresh cannot change the Core response. */ }

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -318,11 +318,16 @@ test('a missing binding recovers only with its original instance, even with a li
   service.bindings.set('live', { ...old, goalInstanceId: 'new', goalMissing: false });
   service.bindings.set('unknown', { ...old, goalInstanceId: null });
   try {
+    recoveryInstance = 'new';
+    await service.goal('live', true);
     service.syncGoalTitle('g-core', 'Renamed');
+    await service.goal('live', false);
     assert.equal(service.info('live')?.goalTitle, 'Renamed');
     assert.equal(service.info('archived')?.goalTitle, 'Archived');
     assert.equal((await service.goal('archived', true)).state, null);
     assert.doesNotMatch(await service.context('archived'), /Review the integration|Verify the plugin/);
+    // Refresh the renamed instance from the CLI before testing directory failures.
+    assert.equal((await service.goal('live', true)).state?.title, 'Review the integration');
     for (recoveryInstance of ['new', null, undefined]) {
       await service.syncSessions([]);
       assert.equal(service.info('archived')?.missing, true);
@@ -339,6 +344,7 @@ test('a missing binding recovers only with its original instance, even with a li
 
     // The live sibling's title is still cached under the shared ID at recovery.
     service.syncGoalTitle('g-core', 'Replacement');
+    await service.goal('live', false);
     assert.equal(service.info('live')?.goalTitle, 'Replacement');
     assert.equal(service.info('archived')?.goalTitle, 'Archived');
     recoveryInstance = 'old';
@@ -349,6 +355,38 @@ test('a missing binding recovers only with its original instance, even with a li
     assert.match(await service.context('archived'), /Verify the plugin/);
     assert.equal((await service.goal('archived', true)).state?.title, 'Review the integration');
     assert.equal(service.info('unknown')?.missing, true);
+  } finally { recoveryInstance = undefined; }
+});
+
+test('a title arriving before the scan cannot rename the previous instance', async () => {
+  const original = {
+    goalId: 'g-core', goalInstanceId: 'old', managedAgentId: 'writer', goalAgentId: 'codex',
+    workspace: goalRoot, permission: 'read_only' as const, goalTitle: 'Original',
+  };
+  try {
+    for (const source of ['directory', 'rename', 'detail']) {
+      const { service } = world([]);
+      service.bindings.set('previous', original);
+      service.bindings.set('current', { ...original, goalInstanceId: 'new' });
+      recoveryInstance = 'new';
+      const title = 'Review the integration';
+      if (source === 'directory') {
+        service.observeGoalTitles({ once() {} } as ServerResponse)(new Map([[original.goalId, { title }]]));
+      } else if (source === 'rename') service.syncGoalTitle(original.goalId, title);
+      else assert.equal((await service.goal('current', true)).state?.title, title);
+      assert.equal(service.info('previous')?.goalTitle, 'Original', source);
+      if (source === 'detail') assert.equal(service.info('current')?.goalTitle, title);
+      recoveryInstance = undefined;
+      await service.syncSessions([]);
+      assert.equal(service.info('previous')?.missing, undefined);
+      assert.equal(service.info('previous')?.goalTitle, 'Original');
+      recoveryInstance = 'new';
+      await service.syncSessions([]);
+      assert.equal(service.info('previous')?.missing, true);
+      assert.equal(service.info('previous')?.goalTitle, 'Original');
+      assert.equal(service.info('current')?.goalTitle, title);
+      assert.equal(service.info('current')?.missing, undefined);
+    }
   } finally { recoveryInstance = undefined; }
 });
 
