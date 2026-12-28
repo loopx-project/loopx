@@ -34,6 +34,7 @@ export interface OriginalConversation {
   requestedModelId?: string;
   requestedEffort?: string;
   modelSettingsSupported?: boolean;
+  modelSettingsRevision?: string;
   subscriptionSlot?: string;
   unrestricted?: { confirmed: boolean };
   requiredMode?: PermissionMode | null;
@@ -201,6 +202,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
     ...(modelValue(row.requested_agent_model_id) ? { requestedModelId: row.requested_agent_model_id } : {}),
     ...(modelValue(row.requested_agent_reasoning_effort) ? { requestedEffort: row.requested_agent_reasoning_effort } : {}),
+    ...(modelValue(row.model_settings_revision) ? { modelSettingsRevision: row.model_settings_revision } : {}),
     ...(row.model_settings_supported === true
       ? { modelSettingsSupported: true }
       : row.model_settings_supported === false
@@ -886,7 +888,8 @@ export async function saveManagedModelSettings(
       agent_model_id: choice.model,
       agent_reasoning_effort: choice.effort ?? null,
       expected_agent_id: row.executorId,
-      if_session_updated_at: row.updatedAt,
+      ...(row.modelSettingsRevision ? { if_model_settings_revision: row.modelSettingsRevision }
+        : { if_session_updated_at: row.updatedAt }),
     }),
   });
   if (!response.ok) throw new OriginalConversationReadError(response.status);

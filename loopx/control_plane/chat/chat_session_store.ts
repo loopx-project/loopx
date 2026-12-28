@@ -530,6 +530,16 @@ function compareRecency(a: JsonObject, b: JsonObject): number {
   return ta < tb ? -1 : ta > tb ? 1 : 0;
 }
 
+// Bind the edit to the executor and desired settings. Progress and observed
+// settings belong to the running turn, not to the owner's next-turn choice.
+function modelSettingsRevision(session: JsonObject): string {
+  return createHash("sha256").update(JSON.stringify([
+    session.session_id, session.goal_id, session.goal_instance_id, session.managed_agent_id,
+    session.agent_id, session.executor_endpoint_id, session.adapter_kind, session.upstream_thread_id,
+    session.requested_agent_model_id, session.requested_agent_reasoning_effort,
+  ])).digest("hex");
+}
+
 function buildPublicSessionSync(
   payload: JsonObject,
   revision: readonly [bigint, bigint, bigint] | null,
@@ -602,6 +612,9 @@ function buildPublicSessionSync(
   }
   out.session_mode = mode;
   out.model_settings_supported = sessionModelSettingsSupported(payload);
+  if (out.model_settings_supported && payload.managed_agent_id) {
+    out.model_settings_revision = modelSettingsRevision(payload);
+  }
   out.executor_endpoint_id = String(payload.executor_endpoint_id || payload.agent_id || "");
   out.host_surface = Object.hasOwn(payload, "host_surface") ? payload.host_surface : null;
   out.attached_capabilities =
@@ -1000,6 +1013,12 @@ export async function updateSession(params: JsonObject, timeoutMs = STREAM_WRITE
     const parsed = await loadSessionParsed(sPath, paths);
     if (parsed === null) throwChatKeyError("chat session was not found");
     const payload = parsed.value;
+    if (params.expected_model_settings_revision != null && (
+      !sessionModelSettingsSupported(payload) || !payload.managed_agent_id ||
+      modelSettingsRevision(payload) !== params.expected_model_settings_revision
+    )) {
+      throwChatConflictError("chat session model settings changed before update");
+    }
     if (expectedUpdatedAt !== null && payload.updated_at !== expectedUpdatedAt) {
       throwChatConflictError("chat session changed before update");
     }

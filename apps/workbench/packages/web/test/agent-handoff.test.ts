@@ -24,7 +24,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.equal(isLoopxRow({ loopx: { goalId: source.goalId, handoff } } as Thread), true);
   const reads: string[] = [];
   let current = true;
-  const rechecks: object[] = [];
+  const rechecks: Array<Record<string, unknown>> = [];
   let enabled = false;
   let pendingAccount = false;
   let readOnlyWait = false;
@@ -32,7 +32,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('/native-turn') && init.method === 'POST') {
       rechecks.push(JSON.parse(String(init.body)));
-      return Response.json({ ok: true, session_id: 'received', managed_agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
+      return Response.json({ ok: false, error: 'Recheck deferred' }, { status: 409 });
     }
     assert.equal(init.method ?? 'GET', 'GET');
     reads.push(path);
@@ -84,7 +84,12 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   const retry = ui.root.findByProps({ className: 'original-continuation-note' });
   assert.ok(retry.findByType('span').children.includes(tr('loopx.handoff.workspaceError')));
   await act(async () => retry.findByType('button').props.onClick());
-  assert.deepEqual(rechecks, [{ agent_id: 'editor', continue_goal: true, reply_routes: ['group_a', 'group_b'] }]);
+  // A recheck wakes the owner once. It must never rewrite continuation settings or routes.
+  assert.equal(rechecks.length, 1);
+  const { operation_id, ...wake } = rechecks[0]!;
+  assert.equal(typeof operation_id, 'string');
+  assert.ok(operation_id);
+  assert.deepEqual(wake, { agent_id: 'editor', owner_wake: true });
   pendingAccount = true;
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));

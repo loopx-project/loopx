@@ -4123,7 +4123,7 @@ export const en: Messages = {
   'loopx.original.stopRunning': 'Stop running',
   'loopx.original.handoffWhileRunning': 'Executor handoff is available after this turn.',
   'loopx.original.modelDial': 'Model & effort',
-  'loopx.original.dialRunning': 'A turn is running. Adjust once it finishes.',
+  'loopx.original.dialRunning': 'Changes apply next turn. This turn keeps its settings.',
   'loopx.original.dialPendingNextTurn': 'Applies next turn',
   'loopx.original.dialReadOnlyHint': 'Model changes are unavailable for this session. Start a new session to choose another.',
   'loopx.original.dialLoadFailed': 'Could not load models.',

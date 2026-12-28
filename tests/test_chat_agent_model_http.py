@@ -439,25 +439,16 @@ def test_managed_oar_same_executor_model_settings_and_negative_cases(tmp_path, m
         assert bad_effort_status == 424 and bad_effort["error_code"] == "unsupported_configuration"
         assert store.load_session(sid) == before
 
-        # Reject updates while a managed turn is busy.
+        # Even a snapshot from before the running turn remains valid for this dial.
+        revision = store.public_session(before)["model_settings_revision"]
         store.update_session(sid, status="busy", active_turn_id="active-turn")
-        busy_snapshot = store.load_session(sid)
-        busy_status, busy_body = post(f"/api/chat/sessions/{sid}/model-settings", {
-            "agent_model_id": "second-model", "agent_reasoning_effort": "high",
-            "expected_agent_id": agent_id, "if_session_updated_at": busy_snapshot["updated_at"],
-        })
-        assert busy_status == 409 and busy_body["error_code"] == "session_busy"
-        assert store.load_session(sid) == busy_snapshot
-        store.update_session(sid, status="ready", active_turn_id=None)
-
-        # Save same-executor model & effort without replacing the thread or executor.
-        ready_snapshot = store.load_session(sid)
         status, body = post(f"/api/chat/sessions/{sid}/model-settings", {
             "agent_model_id": "second-model", "agent_reasoning_effort": "high",
-            "expected_agent_id": agent_id, "if_session_updated_at": ready_snapshot["updated_at"],
+            "expected_agent_id": agent_id, "if_model_settings_revision": revision,
         })
         assert status == 200, body
         after = store.load_session(sid)
+        assert after["status"] == "busy" and after["active_turn_id"] == "active-turn"
         assert after["session_id"] == sid
         assert after["upstream_thread_id"] == f"{agent_id}-thread"
         assert after["agent_id"] == agent_id and after["executor_endpoint_id"] == agent_id
@@ -466,6 +457,53 @@ def test_managed_oar_same_executor_model_settings_and_negative_cases(tmp_path, m
         assert body["session"]["requested_agent_reasoning_effort"] == "high"
         assert body["session"]["managed_permission"]["required_mode"] == "unrestricted_explicit"
         assert session_model_settings_pending(after) is True
+    finally:
+        cleanup()
+
+
+@pytest.mark.parametrize("race", ["progress", "selection", "binding"])
+def test_running_model_settings_compare_intent_under_store_lock(tmp_path, monkeypatch, race):
+    from loopx.capabilities.native_chat.model_settings import session_model_settings_pending
+
+    store, _, session, post, cleanup = _managed_session_server(
+        tmp_path, monkeypatch, agent_id="codex", adapter_kind="codex_app_server",
+        upstream_mode="chat", model="first", effort="low",
+    )
+    sid = session["session_id"]
+    revision = store.public_session(session)["model_settings_revision"]
+    edit = {"agent_model_id": "second", "agent_reasoning_effort": "high",
+            "expected_agent_id": "codex", "if_model_settings_revision": revision}
+    url = f"/api/chat/sessions/{sid}/model-settings"
+
+    def catalog(*args, **kwargs):
+        # Interleave a write *after* validation of the incoming session.
+        store.update_session(sid, **{
+            "progress": {"last_activity_at": "2026-03-01T00:01:00Z", "agent_reasoning_effort": "medium"},
+            "selection": {"requested_agent_reasoning_effort": "medium"},
+            "binding": {"upstream_thread_id": "different-thread"},
+        }[race])
+        return {"options": [{"value": "second", "reasoning_efforts": ["low", "high"]}]}
+
+    monkeypatch.setattr("loopx.chat.providers.codex_model_options", catalog)
+    try:
+        store.update_session(sid, status="resuming", active_turn_id="in-flight")
+        status, body = post(url, edit)
+        if race != "progress":
+            assert status == 409 and body["error_code"] == "session_conflict"
+            assert store.load_session(sid).get("requested_agent_model_id") != "second"
+            return
+        assert status == 200, body
+        saved = body["session"]
+        assert saved["active_turn_id"] == "in-flight" and saved["agent_reasoning_effort"] == "medium"
+        assert saved["model_settings_revision"] != revision
+        assert post(url, edit)[0] == 409
+        edit.update(if_model_settings_revision=saved["model_settings_revision"], agent_reasoning_effort="low")
+        assert post(url, edit)[0] == 200
+        # Late observations from the original turn must not consume the pending edit.
+        done = store.update_session(sid, status="ready", active_turn_id=None, agent_model_id="first")
+        assert done["requested_agent_reasoning_effort"] == "low" and session_model_settings_pending(done)
+        observed = store.update_session(sid, agent_model_id="second", agent_reasoning_effort="low")
+        assert not session_model_settings_pending(observed)
     finally:
         cleanup()
 

@@ -70,7 +70,7 @@ interface ConflictRevision {
 export interface ManagedModelPickerProps {
   target: OriginalConversation;
   token?: string;
-  /** A turn is running: model and effort changes stay locked until it finishes. */
+  /** Running turns keep their current model and effort. */
   running?: boolean;
   /** Parent control busy / refresh failure blocks saving. */
   blocked?: boolean;
@@ -176,7 +176,7 @@ export function ManagedModelPicker({
     : baseSelection;
 
   const saveSelection = useCallback((nextModel: string, nextEffort: string | null) => {
-    if (!supported || running || blocked || saveRequestRef.current) return;
+    if (!supported || blocked || saveRequestRef.current) return;
     const capturedTargetKey = targetKey;
     const capturedOwnerKey = catalogOwnerKey;
     const capturedRevision = currentRevision;
@@ -240,7 +240,7 @@ export function ManagedModelPicker({
           }
         }
       });
-  }, [supported, running, blocked, target, targetKey, catalogOwnerKey, currentRevision, authToken, executor, releaseLease]);
+  }, [supported, blocked, target, targetKey, catalogOwnerKey, currentRevision, authToken, executor, releaseLease]);
 
   // Read cached catalog synchronously when available without triggering discovery on mount.
   const loadedCatalog = loadedCatalogState?.ownerKey === catalogOwnerKey
@@ -416,12 +416,6 @@ function ManagedModelPanel({
       setCatalogFailed(false);
       return;
     }
-    if (running) {
-      catalogRequest.current?.abort();
-      catalogRequest.current = null;
-      setLoadingCatalog(false);
-      return;
-    }
     const cached = peekExecutorModelCatalog(target.goalId, executor, token, target.sessionId);
     if (cached !== undefined) {
       catalogRequest.current?.abort();
@@ -438,7 +432,7 @@ function ManagedModelPanel({
       catalogRequest.current?.abort();
       catalogRequest.current = null;
     };
-  }, [saveConflict, supported, running, catalogOwnerKey, target.goalId, target.sessionId, executor, token, loadCatalog]);
+  }, [saveConflict, supported, catalogOwnerKey, target.goalId, target.sessionId, executor, token, loadCatalog]);
 
   useEffect(() => {
     mounted.current = true;
@@ -464,7 +458,7 @@ function ManagedModelPanel({
     ? selection.effort
     : null;
   const shownEffort = preview === undefined ? confirmedEffort : preview;
-  const locked = !supported || running || blocked || saving;
+  const locked = !supported || blocked || saving;
   const submitLocked = locked || !hasOwnedCatalog || loadingCatalog;
 
   function handleEffortChange(next: string | null) {
@@ -484,8 +478,8 @@ function ManagedModelPanel({
     onSave(row.id, nextEffort);
   }
 
-  const refreshDisabled = !supported || running || saving || loadingCatalog;
-  const chooseDisabled = !supported || running || (!models.length && !loadingCatalog);
+  const refreshDisabled = !supported || saving || loadingCatalog;
+  const chooseDisabled = !supported || (!models.length && !loadingCatalog);
 
   if (showModels) {
     return <div data-managed-model-panel="true" data-executor-id={executor} className="managed-model-view">
@@ -592,7 +586,7 @@ function ManagedModelPanel({
       {t('loopx.original.dialReadOnlyHint')}
     </p>}
 
-    {supported && running && <p className="managed-dial-hint" role="status" data-managed-dial-running="true">
+    {supported && running && !selection.pending && !saving && !saveError && <p className="managed-dial-hint" role="status" data-managed-dial-running="true">
       {t('loopx.original.dialRunning')}
     </p>}
 
@@ -608,11 +602,11 @@ function ManagedModelPanel({
       />
     )}
 
-    {supported && !running && loadingCatalog && levels.length === 0 && (
+    {supported && loadingCatalog && levels.length === 0 && (
       <div className="pop-note" role="status">{t('common.loading')}</div>
     )}
 
-    {supported && !running && !loadingCatalog && catalogFailed && (
+    {supported && !loadingCatalog && catalogFailed && (
       <div className="managed-dial-catalog-error" role="alert">
         <span>{t('loopx.original.dialLoadFailed')}</span>
         <button
@@ -627,7 +621,7 @@ function ManagedModelPanel({
       </div>
     )}
 
-    {supported && !running && !loadingCatalog && !catalogFailed && !saveConflict && ownedCatalog && ownedCatalog.length === 0 && (
+    {supported && !loadingCatalog && !catalogFailed && !saveConflict && ownedCatalog && ownedCatalog.length === 0 && (
       <div className="pop-note">{t('pickers.noModels')}</div>
     )}
 

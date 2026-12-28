@@ -296,6 +296,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
         self, session_id: str, *, expected_statuses: set[str] | None = None,
         expected_upstream_thread_id: str | None = None, metadata_review: bool = False,
         expected_updated_at: str | None = None, expected_agent_id: str | None = None,
+        expected_model_settings_revision: str | None = None,
         quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
         answer_review_admission: bool = False, **changes: Any,
     ) -> dict[str, Any]:
@@ -304,6 +305,7 @@ class ChatSessionStore(ChatTurnCompletionMixin, ChatEventStreamMixin, ChatIngres
             "session_id": session_id, "expected_statuses": sorted(expected_statuses) if expected_statuses is not None else None,
             "expected_upstream_thread_id": expected_upstream_thread_id, "metadata_review": metadata_review,
             "expected_updated_at": expected_updated_at, "expected_agent_id": expected_agent_id,
+            "expected_model_settings_revision": expected_model_settings_revision,
             "quota_recovery": quota_recovery, "preparation_recovery_attempt": preparation_recovery_attempt,
             "answer_review_admission": answer_review_admission, "changes": change_dict,
         }

@@ -4119,7 +4119,7 @@ export const ja: Messages = {
   'loopx.original.stopRunning': '実行を停止',
   'loopx.original.handoffWhileRunning': 'このターン終了後に切り替えられます。',
   'loopx.original.modelDial': 'モデルと推論強度',
-  'loopx.original.dialRunning': '実行中です。完了後に調整できます。',
+  'loopx.original.dialRunning': '現在のターンはそのまま続き、変更は次のターンから適用されます。',
   'loopx.original.dialPendingNextTurn': '次のターンで適用',
   'loopx.original.dialReadOnlyHint': 'このセッションではモデル変更できません。別モデルを使うには新しいセッションを開始してください。',
   'loopx.original.dialLoadFailed': 'モデル一覧を読み込めません。',
