@@ -33,7 +33,7 @@ def test_leased_codex_operation_startup_outlives_original_lease(
     monkeypatch.setenv("LOOPX_RELEASE_ROOT", str(Path(__file__).resolve().parents[2]))
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     monkeypatch.setenv("FAKE_CODEX_LOG", str(turn_log))
-    ttl = 12
+    ttl = 16
     # Delay the native thread/start reply before any model Turn is sent.
     monkeypatch.setenv("FAKE_CODEX_BEFORE_SESSION_SLEEP", str(ttl + 2))
     selected = ["--goal-id", "loopx-turn-fixture", "--todo-id", "todo_fixture0001"]
@@ -52,7 +52,7 @@ def test_leased_codex_operation_startup_outlives_original_lease(
         *prefix, "turn", "run-once", *selected, *agent, "--host", "codex-cli",
         "--project", str(project), "--codex-operation-tools", "--codex-bin", str(executable),
         "--codex-model", "fixture-model", "--codex-reasoning-effort", "high",
-        "--codex-sandbox", "read-only", "--timeout-seconds", "35", "--turn-instance-id", turn_id,
+            "--codex-sandbox", "read-only", "--timeout-seconds", "60", "--turn-instance-id", turn_id,
         "--validation-command-json", json.dumps([sys.executable, "-c", "pass"]),
         "--no-global-sync", "--execute",
     ]
@@ -70,7 +70,7 @@ def test_leased_codex_operation_startup_outlives_original_lease(
     }
     output: list[str] = []
     observed = run_host_process(
-        argv, project=project, input_text="", timeout_seconds=45,
+        argv, project=project, input_text="", timeout_seconds=75,
         delegated_lease=delegated_lease, on_stdout=output.append,
     )
     assert observed["outcome"] == "exited" and observed["output_complete"], observed

@@ -161,7 +161,10 @@ def test_busy_status_reads_durable_queue_and_duplicate_retains_original_snapshot
         first = transport.core.pending()[0]
         sid = first["session_id"]
         deadline = time.monotonic() + 10
-        while store.load_session(sid).get("active_turn_id") != first["turn_id"]:
+        while (
+            store.load_session(sid).get("active_turn_id") != first["turn_id"]
+            or (store.load_turn(sid, first["turn_id"]) or {}).get("status") not in {"starting", "running"}
+        ):
             assert time.monotonic() < deadline
             time.sleep(.01)
         transport.admit("notes-app", provider.event("notes-app", "queued", "follow-up"))

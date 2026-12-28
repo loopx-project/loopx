@@ -573,6 +573,8 @@ def build_goal_frontier_projection_from_summaries(
     projection = result.get("projection")
     if not isinstance(projection, dict) or not isinstance(projection.get("normalized_progress"), dict):
         raise RuntimeError("Invalid TypeScript frontier projection")
+    if isinstance(projection.get("remaining_advancement_frontier"), dict):
+        projection["remaining_advancement_frontier"] = dict(frontier_counts)
     source_completeness, terminal_state = derive_goal_terminal_state(
         user_todo_summary=user_todo_summary, agent_todo_summary=agent_todo_summary, projection=projection,
     )

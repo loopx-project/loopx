@@ -164,17 +164,16 @@ def test_close_does_not_wait_for_real_queue_file_read(
     turn, _ = store.create_queued_turn(
         session_id, client_turn_id="queued", message="synthetic fixture"
     )
-    target = store._turn_path(session_id, turn["turn_id"])
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
-    original_read = Path.read_text
+    original_queued = store.queued_turns
 
-    def slow_read(path: Path, *args: Any, **kwargs: Any) -> str:
-        if path == target:
+    def slow_queued(sid: str, *args: Any, **kwargs: Any) -> Any:
+        if sid == session_id:
             entered.set()
             assert release.wait(5)
-        return original_read(path, *args, **kwargs)
+        return original_queued(sid, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", slow_read)
+    monkeypatch.setattr(store, "queued_turns", slow_queued)
     controller = ChatRuntimeController(store=store, codex_bin="unavailable-fixture")
     effects: list[Any] = []
     monkeypatch.setattr(

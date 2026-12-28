@@ -850,7 +850,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Record job start time
         run: echo "LOOPX_SHARD_JOB_START_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
@@ -975,7 +975,7 @@ jobs:
           -p scripts.ci.pytest_timing
           --ci-stall-after 120
           --ci-diagnostics-file ci-shard-diagnostics.json
-          --splits 6 --group ${{ matrix.shard }}
+          --splits 8 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
           --durations-path .test_durations --ci-durations-out .test_durations.shard
           --durations=25 --durations-min=1
@@ -1086,7 +1086,7 @@ jobs:
       - name: Combine complete coverage and enforce the existing floor
         run: |
           shards=()
-          for shard in 1 2 3 4 5 6; do
+          for shard in 1 2 3 4 5 6 7 8; do
             path="coverage-shards/python-coverage-${shard}/.coverage"
             test -s "$path"
             shards+=("$path")

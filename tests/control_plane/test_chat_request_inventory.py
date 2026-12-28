@@ -197,9 +197,10 @@ def test_original_history_pins_code_revision_per_http_read_but_rereads_receipts(
     turn = server.chat_store.load_turn(route["session_id"], route["turn_id"])
     server.chat_store.update_turn(route["session_id"], route["turn_id"], response={"context_handoff_receipt": {
         **turn["response"]["context_handoff_receipt"], "request_id": "b" * 64}})
+    scans.clear()
     code, changed = call(path=path)
     assert code == 200 and not any(message.get("collaboration") for message in changed["messages"])
-    assert len(scans) == 2, "A new HTTP read must independently qualify code and current source receipts"
+    assert len(scans) == 1, "A new HTTP read must independently qualify code and current source receipts"
 
 
 def test_read_and_adoption_still_owe_conclusion_and_queued_return_stays_visible(api):
