@@ -54,7 +54,7 @@ const tasks = config.tasks ?? [{ guid: 'task_fixture', summary: '准备季度评
 let data;
 if (key === 'task +get-my-tasks') {
   if (!args.includes('--complete=false')) throw new Error('Only incomplete tasks');
-  data = { tasks: args.includes('--page-token') ? config.taskPage2 ?? [] : tasks, has_more: !args.includes('--page-token') && Boolean(config.taskPage2), page_token: 'tasks-page-2' };
+  data = Object.hasOwn(config, 'taskData') ? config.taskData : { tasks: args.includes('--page-token') ? config.taskPage2 ?? [] : tasks, has_more: !args.includes('--page-token') && Boolean(config.taskPage2), page_token: 'tasks-page-2' };
 } else if (key === 'im +messages-search') {
   if (!args.includes('--sender') && !args.includes('--chat-id') && !args.includes('--is-at-me')) throw new Error('Unscoped message search');
   if (!args.includes('--start') || !args.includes('--end')) throw new Error('Missing message cursor');

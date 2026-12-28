@@ -909,7 +909,10 @@ export class LarkChannel {
           return data;
         };
         const tasks = await page('tasks', ['task', '+get-my-tasks', '--complete=false']);
-        for (const row of rows(tasks, ['tasks', 'items'])) {
+        const taskData = object(tasks);
+        // The task shortcut serializes an empty result slice as items: null.
+        const taskRows = taskData.items === null && !Object.hasOwn(taskData, 'tasks') ? [] : rows(tasks, ['tasks', 'items']);
+        for (const row of taskRows) {
           if (row.completed_at && row.completed_at !== '0' || row.completed === true) continue;
           const s = source('lark-task', row, row.guid ?? row.task_id ?? row.id);
           if (s) fresh.push(withSender({ summary: summary(row.summary ?? row.title), source: s, ...(typeof row.guid === 'string' && row.guid ? { thread: { kind: 'lark-task' as const, ref: row.guid } } : {}), ...(timestamp(row.due ?? row.due_time) ? { dueAt: timestamp(row.due ?? row.due_time) } : {}) }, row, settings));
