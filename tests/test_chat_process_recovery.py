@@ -540,6 +540,54 @@ def _create_managed_running_orphan(
     return str(session["session_id"]), tid
 
 
+@pytest.mark.parametrize("full_disk", [False, True])
+def test_poll_recovers_ended_worker_while_chat_process_survives(tmp_path, monkeypatch, full_disk):
+    import errno
+    import os
+
+    from loopx.chat.runtime import WORKER_EXITED_CODE, _try_execution_file_lock
+    from loopx.managed_runtime import session_poll
+
+    store = ChatSessionStore(tmp_path / "chat")
+    runtime = ChatRuntimeController(store=store, codex_bin="must-not-execute")
+    monkeypatch.setattr(session_poll, "reconcile_inbox", lambda *_a, **_kw: None)
+    sid, tid = _create_managed_running_orphan(
+        store, workspace=tmp_path, agent_id="worker", client_turn_id="lost-write",
+    )
+    path = store.turn_execution_lock_path(sid, tid)
+    original_open = os.open
+
+    def no_space(name, flags, *args, **kwargs):
+        if flags & os.O_CREAT and str(name).startswith(f"{path}.ts-effect.lock."):
+            raise OSError(errno.ENOSPC, "disk full")
+        return original_open(name, flags, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as fault:
+            with _try_execution_file_lock(path, agent_id="loopx-chat", operation="execute_chat_turn") as held:
+                assert held is not None
+                assert not session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+                assert store.load_turn(sid, tid)["status"] == "running"
+                if full_disk:
+                    # Neither holder metadata nor the release claim can be written.
+                    fault.setattr(os, "open", no_space)
+                    fault.setattr("loopx.file_lock._mark_released", lambda *a, **kw: None)
+        assert Path(f"{path}.ts-effect.lock").exists() == full_disk
+        runtime.turn_done_events[(sid, tid)] = threading.Event()
+        try:
+            assert not session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+            assert store.load_turn(sid, tid)["status"] == "running"
+        finally:
+            runtime.turn_done_events.pop((sid, tid))
+        assert session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+        assert store.load_turn(sid, tid)["error_code"] == WORKER_EXITED_CODE
+        assert store.load_session(sid)["active_turn_id"] is None
+        assert session_poll.idle_for_poll(runtime, store.load_session(sid), {})
+        assert sum(e["kind"] == "turn.failed" for e in store.events_after(sid, tid, None)) == 1
+    finally:
+        runtime.close()
+
+
 def test_managed_orphan_dead_pid_recovered_on_startup_and_idle_poll_without_touching_live_pid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

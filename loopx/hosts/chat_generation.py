@@ -1,12 +1,14 @@
 """Local POSIX Chat worker. The supervisor passes connected sockets, never HTTP payloads."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import queue
 import select
 import socket
+import sys
 import threading
 import time
 from typing import Any, Callable, TYPE_CHECKING
@@ -102,6 +104,21 @@ def _recover_queues(server: ChatHTTPServer) -> None:
                 continue
 
 
+@contextmanager
+def _interactive_scheduling():
+    # A history page makes several short socket and file reads. Under a busy
+    # Python background scan, each return to Python can cost a full GIL slice.
+    # Only the dedicated worker owns this interpreter, never the supervisor.
+    previous = sys.getswitchinterval()
+    try:
+        if previous > 0.0005:
+            sys.setswitchinterval(0.0005)
+        yield
+    finally:
+        if previous > 0.0005:
+            sys.setswitchinterval(previous)
+
+
 def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None]) -> None:
     """Prepare with no admissions, then follow the sole listener's ordered commands."""
     controller = server.runtime_controller
@@ -113,7 +130,7 @@ def serve_generation(server: ChatHTTPServer, fd: int, start: Callable[[], None])
     # A handler can enqueue after the last adapter exits. Census and dispatch
     # share this single ordered command stream, including accepted SSE streams.
     handlers: set[threading.Thread] = set()
-    with socket.socket(fileno=fd) as channel:
+    with socket.socket(fileno=fd) as channel, _interactive_scheduling():
         send(channel, {"protocol": 1, "identity": server.runtime_identity})
         while True:
             if not select.select([channel], [], [], 0.5)[0]:

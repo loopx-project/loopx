@@ -54,11 +54,6 @@ UNSETTLED_HOST_TURN_RECOVERY_SCHEMA_VERSION = "unsettled_host_turn_recovery_v0"
 PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD = (
     "quota.prior_host_turn_closeout.preflight"
 )
-# The typed owner reads and indexes the Goal history once, then validates each
-# candidate from that immutable snapshot. Keep this on the ordinary Effect
-# request budget: raising the timeout would hide a return to repeated full-log
-# scans and strand the quota entry again on long-lived Goals.
-PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS = 5.0
 PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA = (
     "loopx_prior_host_turn_closeout_preflight_request_v0"
 )
@@ -237,13 +232,12 @@ def _read_prior_closeout_preflight(
                 **({"source_admission": dict(source_admission)} if source_admission is not None else {}),
                 **({"borrow_source_admission": True} if borrow_source_admission else {}),
             },
-            timeout=PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS,
         )
     except EffectRuntimeResponseAmbiguous as exc:
         # Read-only query: never infer a verdict or retry/restart shared runtime on timeout.
         raise CloseoutQueryUnavailableError(
             f"Read-only {PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD} returned no "
-            f"verifiable response within {PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS:g}s; "
+            "verifiable response; "
             "closeout state is unknown. Retry the query after checking runtime health; "
             "the preflight itself performs no durable writes",
         ) from exc

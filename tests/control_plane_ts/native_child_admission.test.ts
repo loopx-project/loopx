@@ -371,6 +371,23 @@ test("fenced takeover preserves admission and rejects competing or stale source 
     assert.equal(details.lease_takeover_source, undefined);
     const resumed = {...original, event_id: "takeover-event", recorded_at: source.observed_at, details};
     validateHeartbeatTakeoverParent(resumed, original, identity);
+    const obligation = "replan-0000000000000001";
+    const bound = {...original, details: {...original.details, semantic_replan_obligation_id: obligation}};
+    const next = {...current, semantic_replan_obligation_id: obligation};
+    const qualified = heartbeatWorkRequalification(bound, next, identity, "open", false);
+    assert.equal(qualified.append, true);
+    assert.deepEqual(qualified.details, {...details, semantic_replan_obligation_id: obligation});
+    validateHeartbeatTakeoverParent({...resumed, details: qualified.details}, bound, identity);
+    assert.throws(() => validateHeartbeatTakeoverParent(resumed, bound, identity), /lease takeover/);
+    for (const changed of ["", "invalid", "replan-0000000000000002"]) {
+      assert.throws(() => heartbeatWorkRequalification(bound, {...next, semantic_replan_obligation_id: changed},
+        identity, "open", false), /original task lease generation/);
+    }
+    assert.throws(() => heartbeatWorkRequalification(original, next, identity, "open", false), /original task lease generation/);
+    assert.throws(() => heartbeatWorkRequalification({...bound, details: {...bound.details,
+      delivery_allowed: false, interaction_mode: "autonomous_replan"}}, next, identity, "open", false),
+      /original task lease generation/);
+    assert.equal(heartbeatWorkRequalification(bound, next, identity, "open", true).append, false);
     for (const mutate of [
       (s: typeof source) => {s.leases[0]!.owner = "competing-holder";},
       (s: typeof source) => {s.leases[0]!.status = "released";},

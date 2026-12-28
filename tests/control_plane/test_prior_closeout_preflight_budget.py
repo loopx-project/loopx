@@ -22,7 +22,6 @@ from loopx.control_plane.quota.unsettled_host_turn import (
     PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_METHOD,
     PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
     PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_RESULT_SCHEMA,
-    PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS,
     _prior_closeout_preflight,
 )
 
@@ -120,8 +119,7 @@ def test_the_closeout_preflight_stays_on_the_default_runtime_budget():
         PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA
     )
     assert seen["params"]["runtime_root"] == str(DEVICE_ROOT)
-    assert seen["timeout"] == PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS
-    assert PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_TIMEOUT_SECONDS == 5.0
+    assert "timeout" not in seen  # Share the client policy for local reads.
 
 
 def test_the_identity_conflict_diagnostic_keeps_its_typed_error():

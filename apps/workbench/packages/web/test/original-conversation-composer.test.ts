@@ -322,3 +322,167 @@ test('retrying resends the exact frozen attempt.message under the same operation
     'the exact frozen attempt.message is resent, not a recomputed/empty draft');
   assert.equal(onTurnStarted.mock.calls.length, 1);
 });
+
+test('pending permission keeps the draft editable but prevents sending under the old mode', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const composer = (handoffPending: boolean) => React.createElement(OriginalConversationComposer, {
+    target, handoffPending, onHistory() {},
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(composer(true)); });
+  ctx.after(() => act(() => ui.unmount()));
+  const input = () => ui.root.findByType('textarea');
+  const send = () => ui.root.findByProps({ 'data-original-composer-submit': 'true' });
+  assert.equal(input().props.disabled, false);
+  await act(async () => { input().props.onChange({ target: { value: 'Keep this draft' } }); });
+  assert.equal(send().props.disabled, true);
+  await act(async () => { ui.update(composer(false)); });
+  assert.equal(input().props.value, 'Keep this draft');
+  assert.equal(send().props.disabled, false);
+});
+
+test('lost acceptance receipt releases the composer and retries one frozen operation', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  let loseReceipt!: () => void;
+  const posts: Record<string, string>[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({ ok: true, adapters: [] });
+    const body = JSON.parse(String(init.body));
+    posts.push(body);
+    if (posts.length === 1) return new Promise<Response>((_, reject) => {
+      loseReceipt = () => reject(new TypeError('connection closed'));
+    });
+    return Response.json({ ok: true, session_id: retryTarget.sessionId, created: false,
+      client_turn_id: 'managed.input.' + body.operation_id, turn_id: 'original', status: 'running' });
+  });
+  const onTurnStarted = ctx.mock.fn();
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: retryTarget, onHistory() {}, onTurnStarted,
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  const send = () => act(async () => {
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await flushTicks(5);
+  });
+  await act(async () => { ui.root.findByType('textarea').props.onChange({ target: { value: 'Hello' } }); });
+  await send();
+  assert.equal(posts.length, 1);
+  await act(async () => { loseReceipt(); await flushTicks(5); });
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.original.receiptTimeout')));
+  assert.equal(ui.root.findByProps({ 'data-original-composer-submit': 'true' }).props.disabled, false);
+  assert.equal(onTurnStarted.mock.calls.length, 0);
+  await send();
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.ok(posts[0]!.operation_id);
+  assert.equal(onTurnStarted.mock.calls.length, 1);
+  assert.equal(sessionStorage.getItem(retryStorageKey), null);
+});
+
+test('a binding change releases the old pending request without reissuing its draft', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const locks: boolean[] = [];
+  const onSendLocked = (locked: boolean) => locks.push(locked);
+  let signal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/native-turn')) return Response.json({ ok: true, adapters: [] });
+    signal = init.signal!;
+    return new Promise<Response>((_, reject) => {
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+  });
+  const render = (requiredMode: 'workspace_write' | 'unrestricted_explicit') =>
+    React.createElement(OriginalConversationComposer, {
+      target: { ...retryTarget, requiredMode }, onHistory() {}, onSendLocked,
+    });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render('workspace_write')); });
+  ctx.after(() => act(() => ui.unmount()));
+  await act(async () => { ui.root.findByType('textarea').props.onChange({ target: { value: 'Pending' } }); });
+  await act(async () => { ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await flushTicks(); });
+  assert.equal(locks.at(-1), true);
+  await act(async () => { ui.update(render('unrestricted_explicit')); await flushTicks(); });
+  assert.equal(signal?.aborted, true);
+  assert.equal(locks.at(-1), false);
+  assert.equal(ui.root.findByType('textarea').props.value, '');
+  assert.equal(ui.root.findByType('textarea').props.disabled, false);
+  assert.equal(JSON.parse(sessionStorage.getItem(retryStorageKey)!).message, 'Pending');
+});
+
+test('a single submit transfers the draft to the active queue and immediately releases the editor', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  const submitActive = ctx.mock.fn((_input: unknown) => true);
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, {
+      target: retryTarget, onHistory() {}, submitActive,
+      activeTurn: { turnId: 'current', status: 'running', eventsPath: '/events', startedAt: null },
+    }));
+  });
+  ctx.after(() => act(() => ui.unmount()));
+  const input = () => ui.root.findByType('textarea');
+  const submit = () => ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+  act(() => { input().props.onChange({ target: { value: 'Review the layout' } }); });
+  act(() => { void submit(); void submit(); });
+  assert.equal(submitActive.mock.calls.length, 1);
+  assert.deepEqual(submitActive.mock.calls[0].arguments[0], { message: 'Review the layout', images: [], steerTarget: undefined });
+  assert.equal(input().props.value, '');
+  assert.equal(input().props.disabled || input().props.readOnly, false);
+  assert.equal(ui.root.findAllByProps({ 'data-queue-pending': 'true' }).length, 0);
+});
+
+for (const storedId of [false, true]) test('restored insertion requires exact user history via ' + (storedId ? 'Core message ID' : 'ingress ID'), async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderComposer(ctx);
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: false }, { status: 404 }));
+  sessionStorage.setItem(retryStorageKey, JSON.stringify({ message: 'note', id: 'direct', steerTarget: 'run' }));
+  const { createHash } = await import('node:crypto');
+  const identity = (id: string) => storedId
+    ? { id: 'steer-' + createHash('sha256').update(id).digest('hex') }
+    : { id: 'stored', clientIngressId: id };
+  const row = { ...identity('direct'), turnId: 'run', text: 'note', createdAt: null };
+  const editor = (match: boolean) => React.createElement(OriginalConversationComposer, {
+    target: retryTarget, onHistory() {},
+    steerEvents: [{ id: 'direct', message: 'note', turnId: 'run', queuedTurnId: 'queued' }],
+    history: [{ ...row, role: 'user', turnId: 'other' }, { ...row, role: 'user', queueInputCancelled: true },
+      { ...row, role: 'user', ...identity(match ? 'direct' : 'other') }],
+  });
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(editor(false)); });
+  const input = () => ui.root.findByType('textarea').props;
+  assert.equal(input().value, 'note');
+  assert.equal(input().readOnly, true);
+  await act(async () => { ui.update(editor(true)); });
+  assert.equal(input().value, '');
+  assert.equal(input().readOnly, false);
+  assert.equal(sessionStorage.getItem(retryStorageKey), null);
+  await act(async () => ui.unmount());
+});
+
+test('switching sessions before image hashing retains the text and never retries without the image', async ctx => {
+  const { React, act, create } = await renderComposer(ctx);
+  const { useOriginalOutbox } = await import('../src/components/original-outbox');
+  const post = ctx.mock.method(globalThis, 'fetch', async () => Response.json({}));
+  let box!: ReturnType<typeof useOriginalOutbox>;
+  function Surface({ sessionId }: { sessionId: string }) {
+    box = useOriginalOutbox({ ...retryTarget, sessionId }, 'tab', undefined, [], [], () => {}, async () => {});
+    return null;
+  }
+  let ui!: ReturnType<typeof create>;
+  const surface = (sessionId: string) => React.createElement(Surface, { sessionId });
+  act(() => { ui = create(surface('first')); });
+  const message = 'Keep this caption';
+  act(() => { box.submit({ message, images: [{ name: 'icon.png', data_url: 'data:image/png;base64,AA==' }] }); });
+  act(() => ui.update(surface('second')));
+  assert.equal(box.requests.size, 0);
+  act(() => ui.update(surface('first')));
+  const [row] = [...box.requests.values()];
+  assert.equal(row.message, message);
+  assert.equal(row.imageCount, 1);
+  assert.equal(row.images.length, 0);
+  await act(async () => { box.retry(row); await flushTicks(); });
+  assert.equal(post.mock.calls.length, 0);
+  assert.equal(row.failure, t('loopx.original.reselectImages'));
+  act(() => ui.unmount());
+});

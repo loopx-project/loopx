@@ -15,6 +15,8 @@ from test_goal_acceptance_cli import _configure
 from test_external_scheduler_worker import _args, worker
 from legacy_acceptance_checkpoint_fixture import legacy_acceptance_checkpoint_cli
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 acceptance_goal = acceptance_fixture.acceptance_goal
 
 

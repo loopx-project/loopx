@@ -1,6 +1,7 @@
 /** Python transport only; native callers consume readTodo in process. */
 import {createHash} from "node:crypto";
-import {gzipSync} from "node:zlib";
+import {promisify} from "node:util";
+import {gzip, gzipSync} from "node:zlib";
 import {readTodo, TODO_READ_REQUEST, TODO_READ_RESULT} from "./read_projection.ts";
 import {object} from "./read_codec.ts";
 import type {JsonObject} from "../effect_program.ts";
@@ -9,6 +10,7 @@ import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 
+const compress = promisify(gzip);
 const completeBytes = MAX_LOCAL_SNAPSHOT_BYTES - 2 * 1024 * 1024;
 const pieceBytes = Math.floor(completeBytes / 4) * 3;
 const inlineBytes = MAX_INLINE_RESPONSE_BYTES - 4096;
@@ -60,13 +62,17 @@ export async function readTodoRuntime(value: unknown): Promise<JsonObject> {
   if (input.kind === "quota_projection" && decoded.length > inlineBytes && decoded.length <= completeBytes) {
     bytes = gzipSync(decoded);
   } else if (input.kind === "canonical_fields" && decoded.length >= 16 * 1024 && decoded.length <= completeBytes) {
-    // Configured Goals expose the same acceptance document in both views.
-    // Bound synchronous work and keep dense replies inline after base64 overhead.
+    // Status returns the same population as both contract facts and summary
+    // fields even without configured acceptance. Keep compression off the
+    // shared event loop and only use it when the complete reply shrinks.
     const acceptance = object(result.canonical).goal_acceptance_contract;
     const summary = object(object(result.fields).agent_todos);
-    if (acceptance != null && summary.goal_acceptance_contract === acceptance) {
-      const candidate = gzipSync(decoded, {level: 1});
-      if (4 * Math.ceil(candidate.length / 3) < decoded.length / 3) bytes = candidate;
+    const status = Array.isArray(input.canonical_contract_fields);
+    if (status ||
+        (acceptance != null && summary.goal_acceptance_contract === acceptance)) {
+      const candidate = await compress(decoded, {level: 1});
+      const encodedSize = 4 * Math.ceil(candidate.length / 3);
+      if (encodedSize < decoded.length * (status ? 0.75 : 1 / 3)) bytes = candidate;
     }
   }
   const compressed = bytes !== decoded;

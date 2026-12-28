@@ -88,7 +88,7 @@ For every actionable PR:
    then `evidence_commands` and repository-native validation.
 2. Use a private directory per repository and exact head. Copy the actionable `review_plan.result_template` to `review-draft.json` and fill evidence as you verify it. Leave missing evidence `unverified`. Never infer `verified` from metadata or CI.
    Execute repository-reuse, default-off, authority and real-path counterfactuals, not prose declarations.
-   Fill `result.reviewer` per `review_execution_contract.reviewer_declaration`; open with its `body_marker` line.
+   Fill `result.reviewer` per `review_execution_contract.reviewer_declaration`; preserve the packet’s prefilled reviewer header in order, filling self-report placeholders truthfully. Otherwise open with its `body_marker` line.
    Read `problem_context.spec_basis`'s specification before the diff, plus any `repository_experience` advice.
    In `problem_context`, state adoption, rejection or irrelevance with current-head evidence; do not inherit a case verdict or treat context delivery as semantic application or demonstrated utility.
 3. Apply `completion_gate` literally, including body floors and scope counterfactuals. Prose cannot replace missing execution.

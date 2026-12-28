@@ -10,7 +10,7 @@ const arg = name => args[args.indexOf(name) + 1];
 const optional = name => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 await new Promise(r => setTimeout(r, (config.delays ?? {})[key] ?? config.delay ?? 0));
 if (args[0] === '--help') { console.log('Readonly Lark fixture'); process.exit(0); }
-if (key === 'auth status') { console.log(JSON.stringify({ identities: { user: { available: config.loggedIn !== false, status: 'needs_refresh', openId: config.identity ?? 'ou_self' } } })); process.exit(0); }
+if (key === 'auth status') { console.log(JSON.stringify({ appId: config.appId ?? 'cli_channel_fixture', identities: { user: { available: config.loggedIn !== false, status: 'needs_refresh', openId: config.identity ?? 'ou_self' } } })); process.exit(0); }
 if (key === 'event consume') {
   const mode = config.realtime ?? {};
   if (arg('--as') !== (args[2].startsWith('im.') ? 'bot' : 'user')) throw new Error('Wrong event identity');

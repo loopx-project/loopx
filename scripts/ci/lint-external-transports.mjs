@@ -5,6 +5,7 @@ import {pathToFileURL} from "node:url";
 import ts from "typescript";
 
 const owners = new Map([
+  ["loopx/control_plane/chat/http_gateway.ts", "http"],
   ["packages/dsh-loopx-plugin/src/client/dashboard.tsx", "fetch"],
   ["loopx/control_plane/coordination/remote_authority_http.ts", "https"],
   ["loopx/control_plane/oar/loopback_http.ts", "fetch"],

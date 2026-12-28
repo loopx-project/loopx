@@ -152,6 +152,20 @@ def node_probe_diagnostic_fields(error: BaseException) -> dict[str, str]:
     return diagnostic
 
 
+# Only operations whose TypeScript handlers compute a value or read local
+# facts. Neither snapshot support nor retry_safe proves absence of writes.
+LOCAL_CONTROL_READS = frozenset({
+    "quota.prior_host_turn_closeout.preflight",
+    "runtime.run_context_retention.project",
+    "todo.read",
+    "quota.turn_envelope.evaluate",
+    "goal.vision_checkpoint.evaluate",
+    # The same read-only journal scan backs recovery, settlement and capability evidence.
+    "turn_journal.find_instance", "turn_journal.find_instances",
+    "turn_journal.find_settlement", "turn_journal.observed_capabilities",
+})
+
+
 class EffectRuntimeResponseAmbiguous(EffectRuntimeStartupError):
     """The request may have executed even though its response was lost."""
 
@@ -164,6 +178,11 @@ class EffectRuntimeResponseAmbiguous(EffectRuntimeStartupError):
                 "this configuration calculation writes no durable receipt. "
                 "Repeat the calculation with current inputs. Check any enclosing "
                 "operation's effects separately before repeating it"
+            )
+        elif method in LOCAL_CONTROL_READS:
+            recovery = (
+                "this read has no commit to recover. Its result is unknown. "
+                "Check the enclosing operation's effects before repeating it"
             )
         super().__init__(
             f"TypeScript Effect runtime returned no verifiable response for {method} "

@@ -710,12 +710,14 @@ export function AcceptanceTreeAdaptiveCard({
 
 function PackSuiteTreeBranch({
   pack,
+  isPublic = false,
   defaultOpen = false,
   writable = false,
   busy = false,
   onRunPack,
 }: {
   pack: MountedPackView;
+  isPublic?: boolean;
   defaultOpen?: boolean;
   writable?: boolean;
   busy?: boolean;
@@ -730,21 +732,24 @@ function PackSuiteTreeBranch({
   const domains = [...byDomain.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   const gateChipState: AcceptanceStatus | null =
     pack.boundGateVerdict === 'passed' ? 'accepted' : pack.boundGateVerdict === 'failed' ? 'failed' : pack.boundGateVerdict ? 'unverified' : null;
+  const heading = pack.description || (isPublic ? t('loopx.accept.tree.publicPackTitle') : pack.packId);
+  const showNotRunHint = !gateChipState || gateChipState === 'unverified';
 
   return (
     <details className="verify-tree-pack-node" open={defaultOpen} data-testid={`verify-tree-pack-${pack.packId}`}>
       <summary className="verify-tree-pack-summary">
         <div className="verify-tree-pack-head">
-          <strong>{pack.description || pack.packId}</strong>
-          {pack.description && <code className="verify-tree-pack-id">{pack.packId}</code>}
+          <strong>{heading}</strong>
           {pack.suiteCount > 0 && <span className="verify-tree-pack-count">{t('loopx.accept.tree.suiteCount', pack.suiteCount)}</span>}
           {gateChipState ? (
             <span className={`goal-accept-chip is-${gateChipState}`}>
               {t(`loopx.accept.status.${gateChipState}`)}
             </span>
-          ) : pack.repository ? (
-            <span className="goal-accept-chip">{t('loopx.accept.tree.notBound')}</span>
-          ) : null}
+          ) : (
+            <span className="verify-tree-status-pill" data-testid={`verify-tree-pack-status-${pack.packId}`}>
+              {pack.repository ? t('loopx.accept.tree.notBound') : t('loopx.accept.tree.notRun')}
+            </span>
+          )}
           {writable && pack.boundGateId && onRunPack && (
             <button
               type="button"
@@ -760,8 +765,14 @@ function PackSuiteTreeBranch({
               {t('loopx.accept.tree.runPack')}
             </button>
           )}
+          <span className="vt-chevron" aria-hidden="true" />
         </div>
       </summary>
+      {showNotRunHint && (
+        <p className="verify-tree-pack-hint" data-testid={`verify-tree-pack-hint-${pack.packId}`}>
+          {t('loopx.accept.tree.packNotRunHint')}
+        </p>
+      )}
       <details className="acceptance-tree-tech verify-tree-pack-tech">
         <summary>{t('loopx.accept.tree.technicalDetails')}</summary>
         <div className="acceptance-tree-tech-body">
@@ -771,6 +782,16 @@ function PackSuiteTreeBranch({
           {pack.suiteCount > 0 && <span>
             {t('loopx.accept.tree.shaVerified', pack.verifiedSuiteCount, pack.suiteCount)}
           </span>}
+          {pack.suites.some(s => s.sha256Short) && (
+            <ul className="verify-tree-tech-hashes">
+              {pack.suites.map(suite => (
+                <li key={`hash:${pack.packId}:${suite.path}`}>
+                  <code>{suite.sha256Short ?? 'sha256'}</code>
+                  <span>{suite.id}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </details>
       {domains.length > 0 && (
@@ -800,10 +821,10 @@ function PackSuiteTreeBranch({
                           : suite.path;
                     return (
                       <li key={`${pack.packId}:${suite.path}`}>
-                        <span className={`goal-accept-chip is-${suite.sha256Verified ? 'accepted' : 'unverified'}`}>
-                          {suite.sha256Short ?? 'sha256'}
-                        </span>
                         <code>{displayLabel}</code>
+                        {!suite.sha256Verified && (
+                          <span className="verify-tree-status-pill">{t('loopx.accept.tree.unverifiedHash')}</span>
+                        )}
                         {suite.lines !== null && <span className="verify-tree-suite-lines">{suite.lines}L</span>}
                       </li>
                     );
@@ -843,7 +864,11 @@ export function UnifiedVerifyTreeExplorer({
     <div className="acceptance-tree-card verify-tree-explorer" data-testid="unified-verify-tree-explorer">
       <div className="acceptance-tree-bar">
         <strong>{t('loopx.accept.tree.mountedTitle')}</strong>
-        <span className="verify-tree-total">{t('loopx.accept.tree.mountedSummary', packCount, suiteCount)}</span>
+        <span className="verify-tree-total">
+          {packCount === 1
+            ? t('loopx.accept.tree.suiteCount', suiteCount)
+            : t('loopx.accept.tree.mountedSummary', packCount, suiteCount)}
+        </span>
         <div className="acceptance-tree-escalations">
           {canBind && (
             <button
@@ -860,7 +885,7 @@ export function UnifiedVerifyTreeExplorer({
       </div>
 
       <div className="verify-tree-packs">
-        {mounted.publicPack && <PackSuiteTreeBranch pack={mounted.publicPack} />}
+        {mounted.publicPack && <PackSuiteTreeBranch pack={mounted.publicPack} isPublic />}
         {mounted.externalPacks.map(pack => (
           <PackSuiteTreeBranch
             key={pack.packId}

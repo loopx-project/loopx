@@ -43,6 +43,10 @@ def prepare_peer_repository(runtime, goal_id, original):
     git(repo, "remote", "add", "origin", "https://example.invalid/team/project.git")
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     original.write_text("local edit")
+    register_peer(runtime, goal_id, repo)
+
+
+def register_peer(runtime, goal_id, repo):
     registry = json.loads(runtime.registry_path.read_text())
     goal = next(g for g in registry["goals"] if g["id"] == goal_id)
     goal["coordination"]["registered_agents"].append("peer")
@@ -51,6 +55,37 @@ def prepare_peer_repository(runtime, goal_id, original):
     goal["coordination"]["write_scope"] = [repo.resolve().as_posix() + "/**"]
     goal["coordination"].pop("checkpointed_boundary_authority", None)
     runtime.registry_path.write_text(json.dumps(registry))
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_without_git(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    service, session, actor, _, original, _ = managed_fixture(
+        steward, tmp_path, monkeypatch, provider, candidate=_progress_candidate(),
+    )
+    sid, agent = session["session_id"], actor["agent_id"]
+    register_peer(runtime, actor["goal_id"], original.parent)
+    todo = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--action-kind", "validate",
+        "--text", "Check the readiness signal and record progress.", "--execute")["todo_id"]
+    calls = []
+    run = subprocess.run
+
+    def without_git(argv, *args, **kwargs):
+        if argv[0] == "git":
+            calls.append(argv)
+            raise FileNotFoundError("git")
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", without_git)
+    service.prepare_continuation(sid, agent_id=agent)
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    for index in range(2):
+        turn, created = service.submit(sid, agent_id=agent, operation_id=f"local-{index}", todo_id=todo, _automatic=True)
+        assert created and turn["loopx_request"]["actor"]["workspace_path"] == str(original.parent)
+        result = finish(runtime, turn)["response"]["native_loopx"]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert not calls and not store.load_session(sid).get("managed_worktree")
 
 
 def _progress_candidate():
@@ -579,7 +614,10 @@ def test_nominated_wait_uses_one_fresh_window_without_chat_replay(steward, tmp_p
     assert renewed["loopx_request"]["todo_id"] == todo
     second = finish(runtime, renewed)["response"]["native_loopx"]
     assert second["result_kind"] == "wait" and second["quota_slot_spend_count"] == 0
-    # The original stop remains an unspent historical window on the next tick.
+    # A second consecutive wait now holds even a fresh nomination for five minutes.
+    assert continuation.advance_idle_session(service, actor) is None
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 301_000_000_000))
+    # The original stop remains an unspent historical window after the hold.
     third = continuation.advance_idle_session(service, actor)
     assert third["client_turn_id"] == first["client_turn_id"] + ".progress.2"
     finish(runtime, third)
@@ -642,7 +680,7 @@ def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("obstruction", ["missing", "empty", "occupied"])
+@pytest.mark.parametrize("obstruction", ["missing", "empty", "occupied", "advanced"])
 def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
     steward, tmp_path, monkeypatch, provider, obstruction,
 ):
@@ -701,6 +739,17 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
         assert _legacy_branch_matches(service, request, repo, ref, head)
         assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
+    if obstruction == "advanced":
+        # Only a default-branch fast-forward may move the retained ref.
+        git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture", "-c", "commit.gpgSign=false",
+            "commit", "--allow-empty", "-m", "upstream")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "update-ref", ref, head)
+        with pytest.raises(ValueError, match="branch"):
+            restore_missing_worktree(service, enrolled)
+        assert not checkout.exists()
+        git(repo, "update-ref", "refs/remotes/origin/main", head)
+
     if obstruction != "missing":
         checkout.mkdir()
     if obstruction == "occupied":
@@ -746,9 +795,30 @@ def test_restore_only_the_original_branch_without_adopting_an_occupied_path(
     assert not current.get("active_turn_id")
     assert before == capture.read_bytes()
 
+    if obstruction == "advanced":
+        git(repo, "worktree", "remove", str(checkout))
+        restore_missing_worktree(service, current)
+        current = store.load_session(sid)
+        assert observed_worktree(store, current) == checkout
+        git(repo, "worktree", "remove", str(checkout))
+        git(repo, "update-ref", ref, head + "^")
+        with pytest.raises(ValueError, match="branch"):
+            restore_missing_worktree(service, current)
+        assert not checkout.exists()
+        return
+
     # A replacement at the original path, even on the original branch, is not ours.
     git(repo, "worktree", "remove", str(checkout))
-    git(repo, "worktree", "add", str(checkout), branch)
+    inode_hold = checkout.with_name(checkout.name + ".inode-hold")
+    inode_hold.mkdir()
+    admin_hold = repo / ".git" / "worktrees" / (checkout.name + ".inode-hold")
+    admin_hold.parent.mkdir(parents=True, exist_ok=True)
+    admin_hold.mkdir()
+    try:
+        git(repo, "worktree", "add", str(checkout), branch)
+    finally:
+        inode_hold.rmdir()
+        admin_hold.rmdir()
     restore_missing_worktree(service, current)
     with pytest.raises(ValueError, match="worktree"):
         observed_worktree(store, current)

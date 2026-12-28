@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -143,10 +144,11 @@ def _prepare_windows_lock(lock_file: TextIO) -> None:
     lock_file.seek(0)
 
 
-def _try_acquire_kernel_lock(lock_file: TextIO) -> bool:
+def _try_acquire_kernel_lock(lock_file: TextIO, *, shared: bool = False) -> bool:
     if fcntl is not None:
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(lock_file.fileno(), mode | fcntl.LOCK_NB)
         except OSError as exc:
             if not _lock_is_busy(exc):
                 raise
@@ -807,6 +809,22 @@ def exclusive_file_lock(
 
 
 @contextmanager
+def try_shared_file_lock(path: Path) -> Iterator[Path | None]:
+    """Shared POSIX reader or conservative exclusive Windows fallback."""
+    target = _lock_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = _open_lock_descriptor(target, flags=os.O_CREAT | os.O_RDWR)
+    with os.fdopen(descriptor, "r+", encoding="utf-8") as stream:
+        if not _try_acquire_kernel_lock(stream, shared=True):
+            yield None
+            return
+        try:
+            yield target
+        finally:
+            _release_kernel_lock(stream)
+
+
+@contextmanager
 def try_exclusive_file_lock(
     path: Path,
     *,
@@ -907,20 +925,27 @@ def _effect_mutation_abandonment_path(path: Path, token: str) -> Path:
     return path.with_name(f"{path.name}.abandoned.{token_digest}")
 
 
+# A full volume can prevent both release and its abandonment notice. Retain
+# only exact failed notices in the issuing process. Eviction fails closed.
+_unpublished_abandonments: deque[tuple[Path, str, tuple[int, int, int, int]]] = deque(maxlen=128)
+
+
 def _publish_effect_mutation_abandonment(
     path: Path, token: str, identity: tuple[int, int, int, int] | None,
 ) -> None:
     # The Python scope has ended, but a native writer can still have the
     # claim. Leave that claim authoritative and let a future acquirer try it.
-    if not _same_effect_file_identity(identity, _effect_file_identity(path)):
+    current = _effect_file_identity(path)
+    if current is None or not _same_effect_file_identity(identity, current):
         return
     abandonment = _effect_mutation_abandonment_path(path, token)
     try:
         abandonment.touch(mode=0o600, exist_ok=False)
         if not _same_effect_file_identity(identity, _effect_file_identity(path)):
             abandonment.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+            _unpublished_abandonments.append((path, token, current))
 
 
 def process_is_alive(pid: object) -> bool:
@@ -1165,6 +1190,10 @@ def _reclaim_stale_effect_mutation_lock(path: Path) -> bool:
         abandoned = abandonment is not None and abandonment.is_file()
     except OSError:
         abandoned = False
+    if not abandoned and owner is not None and owner["pid"] == os.getpid() and _unpublished_abandonments:
+        # This only permits trying the normal token claim. An in-flight
+        # native writer still owns its claim until it releases or exits.
+        abandoned = (path, str(owner["token"]), identity) in tuple(_unpublished_abandonments)
     if owner is not None and not abandoned and _effect_mutation_process_is_alive(owner.get("pid")):
         return False
     if owner is None:

@@ -57,6 +57,12 @@ function settlementEffect(execution: JsonObject, expectedEffect: string | null, 
   return effect;
 }
 
+/** Replays retain the original slot count even when they perform no new debit. */
+export function isUnspentAttempt(execution: JsonObject): boolean {
+  return (execution.result_kind === "replan_required" || execution.result_kind === "validated_progress")
+    && execution.quota_slot_spend_count === 0;
+}
+
 /** A blocked writeback closes the attempt without qualifying it as paid work. */
 function blockedEffect(execution: JsonObject, expected: string | null, text: Text): string | null {
   const receipt = object(execution.receipt);
@@ -64,11 +70,11 @@ function blockedEffect(execution: JsonObject, expected: string | null, text: Tex
   const eligibility = object(receipt.commit_eligibility), effects = object(execution.effects);
   const replay = execution.replayed === true && effects.host_invoked === false && effects.state_written === false;
   const original = execution.replayed === false && effects.state_written === true;
-  requireThat((execution.result_kind === "replan_required" || execution.result_kind === "validated_progress")
+  requireThat(isUnspentAttempt(execution)
     && execution.status === "committed" && execution.dry_run === false && (original || replay)
     && expected === wireText(receipt.settlement_effect_id)
     && eligibility.writeback === true && eligibility.quota_spend === false && eligibility.scheduler_ack === true
-    && effects.quota_spent === false && execution.quota_slot_spend_count === 0 && !Object.hasOwn(execution, "host_failure"),
+    && effects.quota_spent === false && !Object.hasOwn(execution, "host_failure"),
   "material Turn execution requires ordered validation/writeback/spend receipts consistent with zero spend");
   return settlementEffect(execution, expected, text, false);
 }
@@ -128,7 +134,7 @@ export function historyTurnResult(execution: JsonObject, goal: string, agent?: s
     if (!isValidatedWork(kind)) return kind;
     const todo = wireText(identity.todo_id);
     if (execution.ok !== true || execution.dry_run === true || object(execution.validation).ok !== true
-      || !todo || Object.hasOwn(execution, "host_failure")) return null;
+      || !todo || isUnspentAttempt(execution) || Object.hasOwn(execution, "host_failure")) return null;
     materialEffect(execution, wireText(receipt.settlement_effect_id));
     if (kind === "validated_completion") completionOutcome(execution.todo_completion, todo);
     return kind;

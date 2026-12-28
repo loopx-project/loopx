@@ -16,7 +16,6 @@ import {
 } from "../../loopx/control_plane/effect_runtime_io.ts";
 import {
   ACCEPTED_CLOSEOUTS,
-  RECOVERY_ADMISSION_LIMIT,
   PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
   UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
   preflightPriorHostTurnCloseout,
@@ -296,7 +295,7 @@ const ADVANCEMENT_OPEN = {
   cadence: null,
 };
 
-test("the admission bound keeps debt identity, deduplicates replays, and accepts owner resume and legal closeout", async () => {
+test("repeated recovery keeps debt identity, deduplicates replays, and accepts owner resume and legal closeout", async () => {
   const original = receipt("owed", closeoutRequired("owed", "todo_alpha"));
   const runtime = await runtimeWith([original]);
   try {
@@ -313,27 +312,29 @@ test("the admission bound keeps debt identity, deduplicates replays, and accepts
     await writeFile(log, history.map(event => JSON.stringify(event)).join("\n") + "\n");
     const observed = await preflight(runtime.root);
     assert.deepEqual(observed.recovery_admissions,
-      {count: RECOVERY_ADMISSION_LIMIT, owner_action_id: null, checkpoint});
+      {count: 3, owner_action_id: null, checkpoint});
     const observedNull = await preflight(runtime.root, null);
     assert.deepEqual(observedNull.recovery_admissions,
-      {count: RECOVERY_ADMISSION_LIMIT, owner_action_id: null, checkpoint});
+      {count: 3, owner_action_id: null, checkpoint});
     const decide = (facts: JsonObject, missing = observed.missing_receipts) => reduceUnsettledHostTurnRecovery({
       schema_version: UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
       goal_id: GOAL, agent_id: AGENT, candidate, missing_receipts: missing,
       recovery_admissions: observed.recovery_admissions, binding_facts: facts,
     });
-    const attention = decide(READ_TODO(ADVANCEMENT_OPEN));
-    assert.equal(attention.status, "attention_required");
-    assert.equal((attention.obligation as JsonObject).must_attempt_work, false);
-    const attentionNull = reduceUnsettledHostTurnRecovery({
-      schema_version: UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
-      goal_id: GOAL, agent_id: AGENT, candidate: candidateFrom(observedNull),
-      missing_receipts: observedNull.missing_receipts,
-      recovery_admissions: observedNull.recovery_admissions, binding_facts: READ_TODO(ADVANCEMENT_OPEN),
-    });
-    assert.equal(attentionNull.status, "attention_required");
-    assert.equal((attentionNull.obligation as JsonObject).must_attempt_work, false);
-    assert.equal((attention.recovery as JsonObject).settlement_effect_id, candidate.settlement_effect_id);
+    for (const count of [3, 4, 1000, Number.MAX_SAFE_INTEGER]) {
+      const result = reduceUnsettledHostTurnRecovery({
+        schema_version: UNSETTLED_HOST_TURN_RECOVERY_REQUEST_SCHEMA,
+        goal_id: GOAL, agent_id: AGENT, candidate: candidateFrom(observedNull),
+        missing_receipts: observedNull.missing_receipts,
+        recovery_admissions: {count}, binding_facts: READ_TODO(ADVANCEMENT_OPEN),
+      });
+      assert.equal(result.status, "recovery_required");
+      assert.equal((result.obligation as JsonObject).must_attempt_work, true);
+      const debt = result.recovery as JsonObject;
+      assert.equal(debt.settlement_effect_id, candidate.settlement_effect_id);
+      assert.equal(debt.admissions_without_progress, count);
+      assert.equal(Object.hasOwn(debt, "admission_limit"), false);
+    }
     assert.equal(decide(READ_TODO({...ADVANCEMENT_OPEN, status: "blocked"})).status, "none");
     const owner = await preflightPriorHostTurnCloseout({
       schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
@@ -351,7 +352,7 @@ test("the admission bound keeps debt identity, deduplicates replays, and accepts
   }
 });
 
-test("losing an owner activation projection cannot renew its exhausted allowance", async () => {
+test("losing an owner activation projection keeps the observed admission count", async () => {
   const original = receipt("owed", closeoutRequired("owed", "todo_alpha"));
   const runtime = await runtimeWith([original]);
   try {
@@ -1084,7 +1085,6 @@ test("an unsettled Turn keeps the exact public recovery payload", async () => {
       binding_cadence: "1h",
       repair: "resume_prior_turn",
       admissions_without_progress: 0,
-      admission_limit: 3,
       admission_checkpoint: {
         recovery_checkpoint_schema: "unsettled_recovery_admission_v0",
         recovery_owed_turn_id: "turn-a",

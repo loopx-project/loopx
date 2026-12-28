@@ -19,6 +19,8 @@ from loopx.control_plane.turn_driver.decision_capture import (
 from loopx.control_plane.turn_driver.native_selection_layout import selection_prefix_has_pointers
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
+
 
 def test_probe_advice_requires_complete_top_level_evidence_rows():
     decision = {"pointer": "/normal_delivery_allowed", "value": True}

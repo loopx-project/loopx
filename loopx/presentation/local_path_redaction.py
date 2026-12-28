@@ -6,7 +6,7 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import re
-from typing import Iterable
+from typing import Callable, Iterable
 from urllib.parse import unquote
 
 
@@ -133,7 +133,13 @@ def redact_local_paths(
     Additional protected roots always hide their descendants, even when nested
     inside the project. This is text presentation, not filesystem admission.
     """
-    redacted = str(text or "")
+    return local_path_redactor(protected_paths, project_relative=project_relative)(text)
+
+
+def local_path_redactor(
+    protected_paths: Iterable[Path | str], *, project_relative: bool = False
+) -> Callable[[str], str]:
+    """Prepare one redactor for strings sharing the same protection scope."""
     replacements = _protected_path_replacements(protected_paths)
 
     def _normalize_path_parts(
@@ -218,4 +224,5 @@ def redact_local_paths(
             return f"[local-path]{suffix}"
         return matched
 
-    return _local_path_pattern(replacements).sub(replace_absolute_path, redacted)
+    pattern = _local_path_pattern(replacements)
+    return lambda text: pattern.sub(replace_absolute_path, str(text or ""))

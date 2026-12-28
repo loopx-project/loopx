@@ -230,3 +230,23 @@ test("goal.lifecycle_board.project handler is registered and fails closed on inv
     /goals must be an array/,
   );
 });
+
+test("one lifecycle batch keeps evidence, decision and acceptance guards separate", () => {
+  const request = {
+    schema_version: GOAL_LIFECYCLE_BOARD_POLICY_REQUEST_SCHEMA,
+    artifact_inputs: [
+      {goal_id: "one", agent_open_count: 0, observation: {missing_sources: ["history"]},
+        milestone_runs: [{delivery_outcome: "surface_only"}, {delivery_outcome: "outcome_progress"}]},
+      {goal_id: "two", observation: {guards: [{kind: "user_gate"}]}},
+      {goal_id: "three", observation: {}, agent_open_count: 0,
+        milestone_runs: [{delivery_outcome: "outcome_gap"}]},
+    ],
+  };
+  const rows = evaluateGoalLifecycleBoardPolicy(request).projections as Record<string, unknown>[];
+  assert.deepEqual(rows.map(row => row.lifecycle_phase), ["closing", "waiting_owner", "qualifying"]);
+  assert.equal((rows[0].milestones as unknown[]).length, 1);
+  assert.match(JSON.stringify(rows[0].next_transitions), /history/);
+  assert.deepEqual(rows.map(row => row.goal_id), ["one", "two", "three"]);
+  assert.throws(() => evaluateGoalLifecycleBoardPolicy({...request, goals: []}));
+  assert.throws(() => evaluateGoalLifecycleBoardPolicy({...request, artifact_inputs: [{}]}));
+});

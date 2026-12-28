@@ -101,13 +101,27 @@ const SENSITIVE_MATERIAL_RE = /^([A-Za-z0-9_.\[\]-]+)\s+contains sensitive mater
  * into localized user-facing copy without exposing internal field names, while keeping readable messages intact.
  */
 export function formatLoopxErrorMessage(raw: string, code?: string): string {
-  if (code === 'managed_launch_unconfirmed') return t('loopx.goal.checkManagedLaunch');
-  if (code === 'managed_executor' || code === 'managed_launch_unavailable' || code === 'launch_owner_mismatch' || code === 'managed_local_only') return t('loopx.goal.noManagedLaunch');
+  if (code === 'managed_launch_unconfirmed' || code === 'join_unconfirmed' || code === 'managed_incomplete') {
+    return t('loopx.goal.checkManagedLaunch');
+  }
+  if (code === 'managed_executor' || code === 'managed_launch_unavailable' || code === 'launch_owner_mismatch' || code === 'managed_local_only') {
+    return t('loopx.goal.noManagedLaunch');
+  }
   if (code === 'handoff_busy') return t('loopx.handoff.busy');
   if (code === 'managed_receiver') return t('loopx.handoff.conflict');
   if (code === 'agent_not_registered') return t('loopx.goal.activateNotRegistered');
+  if (code === 'agent_not_goal_capable') return t('loopx.newChat.noAgent');
+  if (code === 'managed_member_limit') return t('loopx.newChat.error.managedMemberLimit');
+  if (code === 'join_binding_changed') return t('loopx.newChat.error.joinBindingChanged');
+  if (code === 'workspace_mismatch') return t('loopx.newChat.error.workspaceMismatch');
+  if (code === 'goal_not_found') return t('loopx.goal.stateUnavailable');
+  if (code === 'goal_not_active') return t('loopx.newChat.error.goalNotActive');
+  if (code === 'goal_root_unknown') return t('loopx.goal.error.workspaceMissing');
+  if (code === 'workspace_not_allowed') return t('loopx.goal.error.workspaceOutside');
+  if (code === 'permission_mismatch') return t('loopx.newChat.error.permissionMismatch');
+  if (code === 'loopx_core_unavailable') return t('loopx.goal.coreDown');
   const text = raw.trim();
-  if (!text) return code === 'loopx_core_unavailable' ? t('loopx.goal.coreDown') : raw;
+  if (!text) return raw;
   const boundedMatch = BOUNDED_VISIBLE_TEXT_RE.exec(text);
   if (boundedMatch) {
     switch (boundedMatch[1]!.toLowerCase()) {

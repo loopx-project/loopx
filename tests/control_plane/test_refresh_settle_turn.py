@@ -14,7 +14,6 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, REPO_ROOT, TODO_ID, TURN_ID, _heartbeat_receipt_count, _initialize_fixture_authority,
@@ -22,11 +21,7 @@ from test_quota_settlement_cli import (
     _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="refresh-settle-turn-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _invoke_loopx_entrypoint(argv: list[str], *, cwd: Path) -> tuple[int, str]:
@@ -203,7 +198,10 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
         command = command.replace(key, value)
     command += " --no-global-sync --suppress-external-sinks"
     if case in {"registry_busy", "registry_stop", "maintenance_busy", "maintenance_stop"}:
-        from contextlib import contextmanager
+        from contextlib import ExitStack, contextmanager
+        from types import SimpleNamespace
+
+        from loopx import file_lock
 
         from loopx.control_plane.quota import execution_preparation as preparation
         from loopx.file_lock import exclusive_mutation_file_lock, exclusive_run_index_lock
@@ -240,6 +238,24 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
                     runtime / "goals" / GOAL_ID / "runs" / "index.jsonl", operation="peer",
                 ):
                     attempts.append("released")
+                # Keep a real competing writer through the generic five-second
+                # mutation deadline. Advance only the lock poller's clock.
+                with ExitStack() as writer, monkeypatch.context() as clock:
+                    writer.enter_context(acquire(path, operation="native_conversation_turn_launch"))
+                    elapsed = 0
+
+                    def poll(_interval):
+                        nonlocal elapsed
+                        elapsed += 1
+                        if elapsed == 8:
+                            writer.close()
+
+                    clock.setattr(file_lock, "time", SimpleNamespace(
+                        time=file_lock.time.time, monotonic=lambda: elapsed, sleep=poll,
+                    ))
+                    with acquire(path, **kwargs) as lock:
+                        yield lock
+                    return
             with acquire(path, **kwargs) as lock:
                 yield lock
 

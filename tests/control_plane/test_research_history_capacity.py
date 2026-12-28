@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.capabilities.explore.research_evidence import (
@@ -29,11 +28,7 @@ HARNESS = {"enabled": True, "composition_mode": "explicit_only", "composition_sc
 # Large enough that the unbounded Todo facts alone exceed the 2 MiB request.
 HISTORY = 20_000
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="research-history-capacity-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def observation(node: str) -> dict:

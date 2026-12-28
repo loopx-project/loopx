@@ -11,6 +11,7 @@ from typing import Any, Literal
 import threading
 
 from ...chat.store import CHAT_SESSION_MODE_ATTACHED, TERMINAL_TURN_STATES, scheduled_task_completion_request
+from ...control_plane.runtime.effect_client_errors import EffectRuntimeResponseAmbiguous
 
 STEWARD_MAX_CONCURRENT_LANES_DEFAULT = 12
 STEWARD_FAST_LANE_RESERVED_DEFAULT = 4
@@ -421,6 +422,7 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
     from .codex_context import cold_writer_busy
 
     claims = controller.queue_claims
+    read_backoff = 0.0
     with controller.turn_release_wakeup(wakeup):
         while not controller.closed.is_set():
             # Register and clear before reading durable state. A signal
@@ -496,39 +498,36 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                             return
                         turn = active
                 else:
-                    if (
-                        active
-                        and active.get("status") == "interrupting"
-                        and active.get("started_at") is None
-                        and active.get("upstream_turn_id") is None
-                        and _turn_cancelled(controller, session_id, active_turn_id)
-                    ):
-                        controller.closed.wait(0.02)
-                        continue
                     with controller.lock:
                         attached = controller.adapters.get(session_id)
                         live_worker = controller._has_live_turn_worker(session, active)
-                    unconfirmed_stop_held = bool(
-                        active
-                        and active.get("status") == "interrupting"
-                        and attached is not None
+                    # A terminal claim or a stop before dispatch has no native
+                    # work to recover. Never open another executor to release it.
+                    stopping = active and active.get("status") == "interrupting"
+                    pre_dispatch_stop = bool(
+                        stopping and attached is None and not live_worker
+                        and active.get("started_at") is None and active.get("upstream_turn_id") is None
+                        and not _turn_cancelled(controller, session_id, active_turn_id)
                     )
+                    if pre_dispatch_stop:
+                        controller._fail_turn(
+                            session_id, active_turn_id,
+                            "server_restarted", "The LoopX server restarted while this Turn was running.",
+                            status="failed", expected_statuses={"interrupting"},
+                        )
                     if (
-                        not live_worker
-                        and not unconfirmed_stop_held
-                        and not _is_observation_only_monitor_turn(active)
+                        active and active.get("status") not in TERMINAL_TURN_STATES
+                        and not pre_dispatch_stop and not live_worker and not _is_observation_only_monitor_turn(active)
+                        and not (stopping and (attached is not None or (
+                            active.get("started_at") is None and active.get("upstream_turn_id") is None)))
+                        and (attached is None or not attached.healthcheck())
                     ):
-                        if attached is None or not attached.healthcheck():
-                            try:
-                                controller._ensure_adapter(
-                                    session,
-                                    work_dir=work_dir,
-                                    objective=objective,
-                                )
-                            except Exception as exc:
-                                controller._fail_queue_preparation(session_id, active_turn_id, exc)
-                            else:
-                                continue
+                        try:
+                            controller._ensure_adapter(session, work_dir=work_dir, objective=objective)
+                        except Exception as exc:
+                            controller._fail_queue_preparation(session_id, active_turn_id, exc)
+                        else:
+                            continue
                     active = controller.store.load_turn(session_id, active_turn_id)
                     if active and active.get("status") not in TERMINAL_TURN_STATES:
                         wakeup.wait(timeout=0.05)
@@ -543,12 +542,20 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
             # opening the original steward needs its nonblocking read fence.
             # A concurrent enqueue is covered by the wakeup check below.
             claim_work = getattr(controller.store, "has_queued_claim_work", None)
-            has_queued = (
-                bool(claim_work(session_id))
-                if callable(claim_work)
-                else bool(controller.store.queued_turns(session_id))
-            )
-            if turn is not None or has_queued:
+            try:
+                has_work = turn is not None or (
+                    claim_work(session_id) if callable(claim_work) else controller.store.queued_turns(session_id)
+                )
+            except EffectRuntimeResponseAmbiguous:
+                # Only queue.list is observational. Keep the wake and recheck
+                # ownership from the top, never replay a claim or dispatch.
+                if not read_backoff:
+                    logging.getLogger(__name__).warning("Queue read unconfirmed, rechecking the original Session")
+                read_backoff = min(4.0, read_backoff * 2) if read_backoff else 0.25
+                wakeup.wait(timeout=read_backoff)
+                continue
+            read_backoff = 0.0
+            if has_work:
                 # Even a recovered reservation must wait for the old writer.
                 if claims and cold_writer_busy(controller, refreshed):
                     wakeup.wait(timeout=0.25)

@@ -14,7 +14,7 @@ from typing import Protocol
 import uuid
 
 from ...control_plane.runtime.time import chronology_key
-from ...file_lock import exclusive_file_lock, write_bytes_atomic, write_json_atomic
+from ...file_lock import write_bytes_atomic, write_json_atomic
 
 
 CHAT_SESSION_ARCHIVE_MANIFEST_SCHEMA_VERSION = "loopx_chat_session_archive_manifest_v1"

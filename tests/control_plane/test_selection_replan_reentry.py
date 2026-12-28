@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 import pytest
-from canonical_authority_fixture import advance_canonical_fixture_authority, managed_module_sqlite_runtime, read_fixture_todos
+from canonical_authority_fixture import advance_canonical_fixture_authority, read_fixture_todos
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
 from test_quota_settlement_cli import (
@@ -19,11 +19,7 @@ from test_quota_settlement_cli import (
     _run_cli, _run_generated_cli, _spend_run_count, _write_fixture,
 )
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="selection-replan-reentry-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _advance_frontier(project, runtime, operation_id):

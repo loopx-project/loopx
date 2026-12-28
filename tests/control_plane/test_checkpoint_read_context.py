@@ -15,18 +15,13 @@ from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.entrypoint import main as entrypoint_main
 from tests.control_plane.canonical_authority_fixture import (
     advance_canonical_fixture_authority,
-    managed_module_sqlite_runtime,
 )
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, REPO_ROOT, _run_cli as _orig_run_cli,
     _write_fixture, _spend_run_count,
 )
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="checkpoint-read-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(scope="module", autouse=True)

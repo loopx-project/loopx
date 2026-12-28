@@ -115,9 +115,13 @@ class OarChatTurn:
             with self._lock:
                 if self._stopped:
                     raise CodexChatAgentError("The Chat turn was interrupted.", error_code="interrupted", gate=None)
-                payload = params()
+                payload = {**params(), "turn_id": self.id}
                 self._dispatch = (client, key, done)
-                return {**payload, "turn_id": self.id}
+                # The archive retains the prompt input UUID, not the live
+                # cancellation handle. Keep one identity in both wire formats.
+                if "input_id" not in payload and "inputId" not in payload:
+                    payload["input_id"] = str(uuid.UUID(self.id))
+                return payload
 
         unconfirmed = False
         try:

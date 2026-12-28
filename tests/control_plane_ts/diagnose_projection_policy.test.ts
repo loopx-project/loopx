@@ -17,13 +17,12 @@ import {
   firstAgentTodoText,
   firstText,
   firstUserQuestion,
-  goalIdsForPacket,
+  diagnosisTargets,
   goalListView,
   isSyntheticContractItem,
   machineSignal,
   openCount,
   scopedContractFailedGoalIds,
-  selectAttentionItem,
   unregisteredGoalIds,
 } from "../../loopx/control_plane/status/diagnose_projection_policy.ts";
 
@@ -52,7 +51,7 @@ test("signal compaction, open count bool exclusion, and goal-id extraction match
     "Claim next",
   );
   assert.deepEqual(
-    goalIdsForPacket(
+    diagnosisTargets(
       {
         attention_queue: {
           items: [
@@ -65,7 +64,7 @@ test("signal compaction, open count bool exclusion, and goal-id extraction match
       },
       null,
       2,
-    ),
+    ).map(t => t.goal_id),
     ["g1", "g2"],
   );
   assert.deepEqual(
@@ -119,7 +118,7 @@ test("machineSignal precedence, scheduler hint compaction, and non-mutating over
     [true, "loopx-contract"],
   );
   assert.deepEqual(
-    selectAttentionItem(
+    diagnosisTargets(
       {
         attention_queue: {
           items: [
@@ -129,8 +128,8 @@ test("machineSignal precedence, scheduler hint compaction, and non-mutating over
           ],
         },
       },
-      "loopx-contract",
-    ),
+      "loopx-contract", 1,
+    )[0].item,
     { goal_id: "loopx-contract", source: "run_history", status: "second" },
   );
 
@@ -243,14 +242,12 @@ test("status.diagnose_projection.project handler dispatches and fails closed", a
     "status.diagnose_projection.project",
     {
       schema_version: DIAGNOSE_PROJECTION_POLICY_REQUEST_SCHEMA,
-      operation: "machine_signal",
-      status_payload: { ok: true },
-      item: { goal_id: "g1" },
-      quota: { ok: true, should_run: true },
+      operation: "project_goals", status_ok: true, failed_goals: null,
+      rows: [{ item: { goal_id: "g1" }, quota: { ok: true, should_run: true } }],
     },
-  )) as Record<string, unknown>;
+  )) as { schema_version: string; packets: { machine_signal: string }[] };
   assert.equal(response.schema_version, DIAGNOSE_PROJECTION_POLICY_RESULT_SCHEMA);
-  assert.equal(response.signal, "agent_work_attention");
+  assert.equal(response.packets[0].machine_signal, "agent_work_attention");
 
   assert.throws(
     () =>
@@ -265,7 +262,7 @@ test("status.diagnose_projection.project handler dispatches and fails closed", a
     () =>
       evaluateDiagnoseProjectionPolicy({
         schema_version: DIAGNOSE_PROJECTION_POLICY_REQUEST_SCHEMA,
-        operation: "unknown_op",
+        operation: "machine_signal",
       }),
     /unsupported diagnose projection operation/,
   );

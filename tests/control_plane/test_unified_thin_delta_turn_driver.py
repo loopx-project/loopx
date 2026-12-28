@@ -22,7 +22,6 @@ from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_reque
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority, render_prompt
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 from tests.control_plane.host_process_fixture import (
     assert_host_capture_readback,
@@ -30,11 +29,7 @@ from tests.control_plane.host_process_fixture import (
 )
 from tests.test_native_steward_private import finish, steward as steward  # noqa: F401
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="thin-delta-driver-rt-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _fixture_module():
@@ -879,15 +874,15 @@ def test_advance_idle_session_wakes_for_pending_delegation_when_multi_choice_exh
     monkeypatch.setattr(mr, "persisted_revisions", lambda _s, _c, _a, revs, **_kw: dict(revs))
     monkeypatch.setattr(mgc, "held_choice_ids", lambda *_a, **_kw: {todo_ids[2]})
     monkeypatch.setattr(mgc, "action_portfolio_requires_explicit_selection", lambda _g: True)
-    monkeypatch.setattr(mgc, "_resolve_managed_advancement_operation_id", lambda *_a, **_kw: "advancement.ok")
-    monkeypatch.setattr(mgc, "_next_advancement", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mgc, "_next_advancement",
+                        lambda *_a, choices=None, **_kw: None if choices else "advancement.ok")
 
     submitted: list[dict[str, object]] = []
     monkeypatch.setattr(
         mgc,
         "_submit_idle_replan",
-        lambda _svc, _act, *, observed=None, evidence=None: submitted.append(
-            {"observed": observed, "evidence": evidence}
+        lambda _svc, _act, *, observed, review, intake, cancelled: submitted.append(
+            {"observed": observed, "evidence": review}
         )
         or {"turn_id": "t_replan"},
     )

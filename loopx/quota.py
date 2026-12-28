@@ -408,7 +408,7 @@ def goal_quota_with_spend_ledger(
             continue
         generated_at = _parse_timestamp(run.get("generated_at"))
         unreadable_event_count += _note_unparseable_quota_stamp(run, generated_at, unreadable_reasons, runs_dir=runs_dir, goal_id=goal_id)
-        if generated_at is None or generated_at < window_start or generated_at > current_time:
+        if generated_at is None or generated_at < window_start:
             continue
         contribution, unreadable_reason = quota_slot_observation(
             run,
@@ -472,19 +472,19 @@ def quota_status(
     status: object = None,
 ) -> dict[str, object]:
     payload = goal_quota_config(goal)
+    raw_quota = _as_dict(goal.get("quota")) if goal else {}
     compute = _number(payload.get("compute"), default=DEFAULT_COMPUTE_QUOTA)
     spent_slots = _int_number(payload.get("spent_slots"), default=0)
     allowed_slots = _int_number(payload.get("allowed_slots"), default=0)
     unreadable_count = _int_number(payload.get("unreadable_event_count"), default=0)
-
     if goal_is_stopped(goal):
         state = "paused"
         reason = "goal is stopped by owner; automatic agent turns are paused"
-        # Stopping is an owner lifecycle decision.
-        # Project zero *effective* allocation while retaining the configured
-        # values so an explicit Goal resume restores the prior quota policy.
+        # Retain configured values even when re-projecting an already-stopped Goal row.
+        cfg_compute = _clamp_compute(_number(raw_quota.get("configured_compute"), default=compute)) if "configured_compute" in raw_quota else compute
+        cfg_slots = max(0, _int_number(raw_quota.get("configured_allowed_slots"), default=allowed_slots)) if "configured_allowed_slots" in raw_quota else allowed_slots
         payload.update(
-            configured_compute=compute, configured_allowed_slots=allowed_slots,
+            configured_compute=cfg_compute, configured_allowed_slots=cfg_slots,
             compute=0.0, allowed_slots=0, blocked_action_scope="automatic_agent_turns",
             goal_activation_state="stopped", pause_cause=AutomaticTurnPauseCause.GOAL_STOPPED.value,
         )
@@ -1248,7 +1248,7 @@ def spend_quota_slot(
     goal_id: str,
     slots: int = 1,
     execute: bool = False,
-    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    source: str | None = None,
     agent_id: str | None = None,
     workspace_path: Path | None = None,
     available_capabilities: object = None,
@@ -1270,10 +1270,8 @@ def spend_quota_slot(
     raw_runtime_root = status_payload.get("runtime_root")
     runtime_root = Path(str(raw_runtime_root)).expanduser() if raw_runtime_root else None
     if effect_ref is not None and not normalized_effect_ref:
-        return _spend_slot_reply(
-            ok=False, execute=execute, goal_id=safe_goal_id,
-            reason="effect_ref must be a non-empty string when provided",
-        )
+        return _spend_slot_reply(ok=False, execute=execute, goal_id=safe_goal_id,
+                                 reason="effect_ref must be a non-empty string when provided")
     if normalized_effect_ref and not turn_instance_id:
         if runtime_root is None:
             return _spend_slot_reply(
@@ -1283,18 +1281,17 @@ def spend_quota_slot(
         replay = replay_quota_spend_by_effect_ref(
             runtime_root, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
             agent_id=agent_id, read_only=not execute, registry_path=registry_path, goal_ref=goal_ref,
+            spend_request={"slots": slots, "source": source, "todo_id": todo_id,
+                           "replan_obligation_id": replan_obligation_id},
         )
         if replay.get("replay_found"):
-            if not replay.get("ok"):
-                return _spend_slot_reply(
-                    ok=False, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
-                    reason="effect_ref replay requires the same valid agent identity",
-                )
+            accepted = replay.get("ok") is True
             return _spend_slot_reply(
-                ok=True, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref,
-                idempotent_replay=True, agent_id=replay.get("agent_id"),
-                effect_ref=normalized_effect_ref, reason="quota spend replayed for the same provider effect",
+                ok=accepted, execute=execute, goal_id=safe_goal_id, effect_ref=normalized_effect_ref,
+                reason=str(replay["reason"]), goal_ref=goal_ref if accepted else None,
+                **({"idempotent_replay": True, "agent_id": replay.get("agent_id")} if accepted else {}),
             )
+    source = DEFAULT_SLOT_SPEND_SOURCE if source is None else source
     if turn_instance_id and source not in TURN_SCOPED_SLOT_SPEND_SOURCES:
         return _spend_slot_reply(
             ok=False, execute=execute, goal_id=safe_goal_id,

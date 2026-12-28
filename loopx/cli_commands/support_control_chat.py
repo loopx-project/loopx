@@ -56,7 +56,7 @@ def chat_server_options(
     """Compose native Chat options for the CLI and trusted local launchers.
 
     Keep parser-to-server conversion here. In particular, an omitted startup
-    timeout must reach the runtime as None so each adapter owns its default.
+    timeout must reach the runtime as None so slow startup can complete.
     This function does not start, replace, or authorize a server or transport.
     """
     if args.command != "chat":
@@ -67,6 +67,9 @@ def chat_server_options(
         explicit_global_registry(args.runtime_root, registry_path=registry_path)
         if args.global_registry else registry_path
     )
+    startup_timeout = float(args.startup_timeout_seconds or 0)
+    if not math.isfinite(startup_timeout) or startup_timeout < 0:
+        raise ValueError("startup timeout must be a nonnegative finite number (0 disables it)")
     idle_timeout = float(args.idle_timeout_seconds)
     if not math.isfinite(idle_timeout) or idle_timeout < 0:
         raise ValueError("idle timeout must be a nonnegative finite number (0 disables it)")
@@ -93,10 +96,7 @@ def chat_server_options(
         "claude_bin": args.claude_bin,
         "kiro_cli_bin": getattr(args, "kiro_cli_bin", _resolve("KIRO_CLI_BIN")),
         "lark_cli_bin": args.lark_cli_bin,
-        "startup_timeout_sec": (
-            max(0.1, float(args.startup_timeout_seconds))
-            if args.startup_timeout_seconds is not None else None
-        ),
+        "startup_timeout_sec": startup_timeout or None,
         "idle_timeout_sec": idle_timeout if idle_timeout else None,
         "hard_timeout_sec": hard_timeout if hard_timeout else None,
         "assets_dir": Path(args.assets_dir).expanduser() if args.assets_dir else None,
@@ -146,8 +146,8 @@ def register_chat_and_dashboard_commands(
         "--startup-timeout-seconds",
         type=float,
         help=(
-            "Maximum seconds allowed for Agent startup and session creation. "
-            "Defaults to 30 seconds for Codex startup and 45 seconds for ACP session creation."
+            "Optional timeout for executor startup and native responses. "
+            "Omit or use 0 to wait without a time limit."
         ),
     )
     chat_parser.add_argument(

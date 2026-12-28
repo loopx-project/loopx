@@ -237,3 +237,58 @@ def test_history_shares_only_equivalent_lifecycle_reads(monkeypatch: Any) -> Non
     assert status.run_lifecycle_phase(runs[-3]) == "mapped"
     assert "latest_runs" not in str(requests)
     assert "detail_blob" not in str(requests)
+
+
+def test_bounded_history_batches_preserve_order_sparse_runs_and_recorded_nulls(monkeypatch: Any) -> None:
+    from loopx import status
+    from loopx.control_plane.runtime import run_compaction
+
+    context = status.build_status_runtime_summary_context()
+    rows: list[dict[str, Any]] = [
+        {"run_id": str(i), "human_reward": {"decision": "approve"}} for i in range(9)
+    ]
+    rows.insert(1, {"run_id": "local", "classification": "ok"})
+    rows.extend([
+        rows[0],
+        {"classification": "quota_monitor_poll", "lifecycle_flags": None, "lifecycle_phase": None},
+        {"run_id": "large", "human_reward": {}, "detail": "例" * 22000},
+        rows[0], rows[1], rows[0],
+    ])
+    expected = [status.compact_run(row) for row in rows]
+    calls = []
+    real = run_compaction.effect_runtime_projection_result
+
+    def record(method: str, params: dict[str, Any]) -> Any:
+        calls.append(len(params["runs"]) if "runs" in params else 1)
+        return real(method, params)
+
+    monkeypatch.setattr(run_compaction, "effect_runtime_projection_result", record)
+    result = build_run_history(
+        {"goals": [{"id": "one", "latest_runs": rows[:2]}], "runs": [*rows, rows[0]]},
+        latest_run=lambda _: rows[2],
+        goal_lifecycle_fields=lambda *_: {"lifecycle_phase": "registered", "lifecycle_flags": []},
+        subagent_activity_for_goal=lambda _: None,
+        compact_run=context.compact_run,
+        compact_runs=context.compact_runs,
+        quota_status=lambda _: {},
+        recent_run_limit=len(rows),
+    )
+    assert calls == [2, 8, 3, 1, 2]
+    assert result["goals"][0]["latest_runs"] == expected[:2]
+    assert result["goals"][0]["latest_status_run"] == expected[2]
+    assert result["recent_runs"] == expected
+    assert result["recent_runs"][11]["lifecycle_flags"] is None
+    assert result["recent_runs"][0]["lifecycle_flags"] is not result["recent_runs"][10]["lifecycle_flags"]
+
+
+def test_invalid_run_batch_never_returns_a_partial_projection(monkeypatch: Any) -> None:
+    import pytest
+
+    from loopx.control_plane.runtime import run_compaction
+
+    item = {"lifecycle_phase": "run_recorded", "lifecycle_flags": []}
+    rows = [{"human_reward": {}}, {"operator_gate": {}}]
+    for items in (None, [item], [item, item, item], [item, {}], [item, None]):
+        monkeypatch.setattr(run_compaction, "_call_policy", lambda *_: {"items": items})
+        with pytest.raises(RuntimeError, match="compact run"):
+            run_compaction.project_run_fields(rows, ("run_recorded",))

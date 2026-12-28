@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from ..agent_registry import agent_registration_tokens, normalize_registered_agents
@@ -236,6 +236,33 @@ def _agent_registration_readback(
     }
 
 
+def _goal_is_synced_projection(goal: Mapping[str, object] | None) -> bool:
+    if not isinstance(goal, Mapping):
+        return False
+    return "synced_at" in goal or "authority_source_count" in goal
+
+
+def _repo_project_registry_has_goal(
+    goal: Mapping[str, object] | None,
+    *,
+    goal_id: str,
+    invoked_registry_path: Path,
+) -> bool:
+    if not isinstance(goal, Mapping):
+        return False
+    raw_repo = str(goal.get("repo") or "").strip()
+    if not raw_repo:
+        return False
+    project_registry = (Path(raw_repo).expanduser() / ".loopx" / "registry.json").resolve()
+    if project_registry == invoked_registry_path.expanduser().resolve() or not project_registry.exists():
+        return False
+    try:
+        payload = load_registry(project_registry)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return True
+    return any(str(item.get("id") or "") == goal_id for item in registry_goals(payload))
+
+
 def register_agent_via_source_registry(
     *,
     runtime_root_arg: str | None,
@@ -256,19 +283,56 @@ def register_agent_via_source_registry(
         goal_id=goal_id,
         undeclared_runtime_root=global_path.parent,
     )
-    if route["status"] == "source_registry":
-        # Chat may keep its sessions under a different runtime. Refresh the
-        # projection that supplied the Goal, never a sibling Chat registry.
-        global_path = Path(route["invoked_registry"])
-        if global_path != global_registry_path(global_path.parent):
-            raise ValueError("agent registration requires the canonical shared registry")
-    source_registry_path = Path(route["source_registry"])
-    if route["status"] == "global_runtime" or source_registry_path == global_path.resolve():
+    invoked_path = Path(str(route["invoked_registry"])).expanduser().resolve()
+    candidate_source_path = Path(str(route["source_registry"])).expanduser().resolve()
+    global_resolved = global_path.expanduser().resolve()
+    route_status = str(route["status"])
+    needs_global_ownership_probe = (
+        route_status == "global_runtime"
+        or candidate_source_path == invoked_path
+        or candidate_source_path == global_resolved
+    )
+    inspected_global_path = invoked_path if route_status == "global_runtime" else global_resolved
+    inspected_goal = (
+        _registry_goal(inspected_global_path, goal_id)
+        if needs_global_ownership_probe and inspected_global_path.exists()
+        else None
+    )
+    route_decision = effect_runtime_result(
+        "goal.agent_registration.route.decide",
+        {
+            "goal_id": goal_id,
+            "route_status": route_status,
+            "invoked_registry_path": str(invoked_path),
+            "source_registry_path": str(candidate_source_path),
+            "global_registry_path": str(global_resolved),
+            "canonical_invoked_global_registry_path": str(
+                global_registry_path(invoked_path.parent).expanduser().resolve()
+            ),
+            "canonical_global_registry_path": str(
+                global_registry_path(global_resolved.parent).expanduser().resolve()
+            ),
+            "invoked_registry_exists": invoked_path.exists(),
+            "global_registry_exists": global_resolved.exists(),
+            "global_goal_is_projection": _goal_is_synced_projection(inspected_goal),
+            "repo_project_registry_has_goal": _repo_project_registry_has_goal(
+                inspected_goal,
+                goal_id=goal_id,
+                invoked_registry_path=inspected_global_path,
+            ),
+        },
+    )
+    if route_decision.get("kind") != "route":
         raise ValueError(
-            f"{goal_id}: global registry entry has no source_registry; "
-            "use configure-goal with an explicit --registry instead of connect"
+            str(
+                route_decision.get("error")
+                or f"{goal_id}: unable to resolve agent registration registry"
+            )
         )
-    sync_global = global_path.exists()
+    source_registry_path = Path(str(route_decision["target_registry"]))
+    global_path = Path(str(route_decision["global_registry"]))
+    sync_global = bool(route_decision.get("sync_to_global"))
+    direct_global_owner = source_registry_path.resolve() == global_path.resolve()
     source_goal = _registry_goal(source_registry_path, goal_id)
     existing_agents = _goal_registered_agents(source_goal)
     requested_agents, rejected_agents = agent_registration_tokens(agent_ids)
@@ -363,6 +427,25 @@ def register_agent_via_source_registry(
                     f"{goal_id}: registry does not contain the goal: "
                     f"{source_registry_path}"
                 )
+            if direct_global_owner:
+                locked_source = str(source_goal.get("source_registry") or "").strip()
+                if (
+                    (
+                        locked_source
+                        and Path(locked_source).expanduser().resolve()
+                        != global_path.resolve()
+                    )
+                    or _goal_is_synced_projection(source_goal)
+                    or _repo_project_registry_has_goal(
+                        source_goal,
+                        goal_id=goal_id,
+                        invoked_registry_path=global_path,
+                    )
+                ):
+                    raise ValueError(
+                        f"{goal_id}: global registry entry has no source_registry; "
+                        "use configure-goal with an explicit --registry instead of connect"
+                    )
             existing_agents = _goal_registered_agents(source_goal)
             # Interactive enrollment must still be allowed at the source write,
             # even when a global projection or an open form predates a stop.
@@ -413,7 +496,7 @@ def register_agent_via_source_registry(
                     )
                 readback_payload = _agent_registration_readback(
                     source_registry_path=source_registry_path,
-                    global_path=global_path if sync_global else None,
+                    global_path=global_path if (sync_global or direct_global_owner) else None,
                     goal_id=goal_id,
                     requested_agents=requested_agents,
                 )

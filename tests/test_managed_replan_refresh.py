@@ -1,4 +1,4 @@
-"""Re-evaluate an interrupted automatic review only after a real change in Quota evidence."""
+"""Re-evaluate automatic reviews on fresh evidence or a proven retryable host failure."""
 from __future__ import annotations
 
 import json
@@ -340,10 +340,43 @@ def _read_only_review_prompt(capture):
     return starts[-1]["input"][0]["text"]
 
 
-@pytest.mark.parametrize("provider,reject_again", [("file", False), ("sqlite", False), ("file", True), ("sqlite", True)])
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unchanged_review_exhausts_host_retry_without_new_input(steward, tmp_path, monkeypatch, provider):
+    from loopx.chat.agent_protocol import CodexChatTimeoutError
+
+    store, runtime, *_ = steward
+    service, sid, owner, _ = _due_review(steward, tmp_path, monkeypatch, provider)
+    service.configure_continuation(sid, agent_id=owner["agent_id"], continue_goal=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    calls = 0
+
+    def timeout(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise CodexChatTimeoutError("Lost the review response", error_code="response_timeout", gate=None)
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", timeout)
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    due = int(parse_timestamp(first["completed_at"]).timestamp() * 1000) + 60_000
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: due * 1_000_000))
+    retry = continuation.advance_idle_session(service, actor)
+    assert retry and retry["client_turn_id"] == first["client_turn_id"] + ".review.1"
+    second = finish(runtime, retry)
+    for turn in (first, second):
+        result = turn["response"]["native_loopx"]
+        assert result["host_failure"]["kind"] == "executor_timeout" and result["quota_slot_spend_count"] == 0
+    assert store.load_turn(sid, first["turn_id"])["response"] == first["response"]
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: (due + 7_200_000) * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    assert calls == 2
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("reject_again,timeout", [(False, False), (True, False), (False, True)])
 def test_new_inbox_revision_reopens_rejected_periodic_review_once(
-    steward, tmp_path, monkeypatch, provider, reject_again,
+    steward, tmp_path, monkeypatch, provider, reject_again, timeout,
 ):
+    from loopx.chat.agent_protocol import CodexChatTimeoutError
     from tests.capabilities.test_managed_turn_operator_inbox import _deliver
     from loopx.control_plane.quota.live_decision_turn_reads import pending_delegation_revision, review_delegations
 
@@ -367,6 +400,8 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
         context, _ = json.JSONDecoder().raw_decode(prompt)
         reply = _decision(context)
         calls.append(context["review"]["context_id"])
+        if timeout and len(calls) == 1:
+            raise CodexChatTimeoutError("Lost the first review response", error_code="response_timeout", gate=None)
         if len(calls) == 1 or reject_again:
             vision = json.loads(reply["agent_vision_json"])
             vision["path_delta"]["outcome"] = "continue"
@@ -377,7 +412,11 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
     before = current()
     failed = finish(runtime, continuation.advance_idle_session(service, actor))
     original = failed["response"]["native_loopx"]
-    assert original["validation_stage"] == "host_result_contract" and original["quota_slot_spend_count"] == 0
+    assert original["quota_slot_spend_count"] == 0
+    if timeout:
+        assert original["host_failure"]["kind"] == "executor_timeout"
+    else:
+        assert original["validation_stage"] == "host_result_contract"
     assert continuation.advance_idle_session(service, actor) is None
     incoming = _deliver(runtime, actor)
     fresh = current()
@@ -392,7 +431,8 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
         return scheduled_turn_followups(fresh, [candidate], actor=actor, obligation=packet["obligation_id"], wait_count=1)
 
     assert follow(check) == [{"recheck_after_seconds": 0}]
-    assert follow(check._replace(review_observation={**proof, "pending_delegation": incoming["request_id"] + ":1"})) == [{}]
+    unchanged = check._replace(review_observation={**proof, "pending_delegation": incoming["request_id"] + ":1"})
+    assert follow(unchanged) == ([{"recheck_after_seconds": 60}] if timeout else [{}])
     uncertain = {**original, "effects": {**original["effects"], "quota_spent": None}}
     assert follow(check._replace(execution=uncertain)) == [{}]
     assert next_replan_attempt(service, {**actor, "agent_id": "other"}, fresh,

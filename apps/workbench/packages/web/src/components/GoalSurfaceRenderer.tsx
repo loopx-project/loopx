@@ -12,7 +12,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { GoalReaderMenu } from './GoalReaderMenu';
 import { GoalDispatchOverview } from './GoalDispatchedAgentsStrip';
-import { CoreSummary, GoalSurfaceOverview, SinceLastViewStrip, type GoalSurfaceReader } from './GoalSurfaceOverview';
+import { CoreSummary, GoalPendingUserTodos, GoalSurfaceOverview, SinceLastViewStrip, type GoalSurfaceReader } from './GoalSurfaceOverview';
 import { GoalConversationsList } from './GoalConversationsList';
 import { GoalSource } from './GoalHome';
 import { Popover } from './Popover';
@@ -655,6 +655,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       </GoalSurfaceOverview>;
     }
     return <>
+      {overview && <GoalPendingUserTodos detail={ready?.detail} fallbackOpenCount={overview.openUserTodoCount} onOpen={overview.onOpen} />}
       {sinceChanges && <SinceLastViewStrip {...sinceChanges} />}
       {canvas}
     </>;
@@ -725,7 +726,9 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     {monitoring && <div className="goal-home-monitoring" hidden={!more}>{content}</div>}
     {canExplore && exploring
       ? renderExploration(exploration, ready.unobserved ? { goal: ready.document.dataModel.goal } : ready.document.dataModel, ready.previous)
-      : isAgentSurface ? <div className="gs-agent-surface">{content}
+      : isAgentSurface ? <div className="gs-agent-surface">
+        {overview && <GoalPendingUserTodos detail={ready?.detail} fallbackOpenCount={overview.openUserTodoCount} onOpen={overview.onOpen} />}
+        {content}
         {overview && <GoalConversationsList goalId={goalId} goalTitle={goalTitle} {...overview} />}
       </div>
       : monitoring ? wrapOverview(<GoalSurfaceCanvas surface={monitoring.surface} ctx={{

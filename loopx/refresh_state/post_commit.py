@@ -8,10 +8,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ..control_plane.goals.checkpoint_context_io import commit_checkpoint_run
-from ..control_plane.goals.goal_frontier.outcome_continuity import (
-    acceptance_gaps_from_outcome_checkpoint,
-    outcome_vision_checkpoint_from_run,
-)
+from ..control_plane.goals.goal_frontier.replan_rules import project_outcome_continuity
 from ..control_plane.quota.codex_session_usage import (
     book_codex_session_usage,
     usage_booking_lock_target,
@@ -80,16 +77,10 @@ def attach_post_record_qualification_metadata(
     sync_global: bool,
 ) -> dict[str, object]:
     """Attach diagnostic continuity, ACK metadata, and compact projection route."""
-    outcome_checkpoint = outcome_vision_checkpoint_from_run(
-        record,
-        goal_id=goal_id,
-        agent_id=normalized_agent_id or None,
-    )
-    vision_source = agent_vision or existing_agent_vision
-    outcome_gaps = acceptance_gaps_from_outcome_checkpoint(
-        dict(vision_source) if vision_source is not None else None,
-        outcome_checkpoint,
-    )
+    outcome_gaps = project_outcome_continuity(
+        run=record, goal_id=goal_id, agent_id=normalized_agent_id or None,
+        agent_vision=agent_vision or existing_agent_vision,
+    )["outcome_gaps"]
     if outcome_gaps:
         record["vision_checkpoint"] = {
             **dict(vision_checkpoint),

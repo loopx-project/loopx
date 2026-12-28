@@ -4,7 +4,8 @@ import { HttpError } from '../../errors.js';
 import { CoreError, coreJson } from './core.js';
 import type { StewardDispatchService } from '../../steward-dispatch.js';
 import type { ThreadManager } from '../../threads.js';
-import type { LoopxBinding, LoopxBindings } from './binding.js';
+import { managedReceiver, type LoopxBinding, type LoopxBindings } from './binding.js';
+import { managedDirectoryPath } from './managed-sessions.js';
 import { mergeTurns, workbenchGate, workbenchTurn, actionGate, coreTurns, rows,
   type GoalInlineTurnsCoverage, type Row } from './inline-turns.js';
 import type { LoopxCli } from './status.js';
@@ -85,38 +86,12 @@ export class ManagedGoals {
     finally { if (this.quotaFlights.get(goalId) === flight) this.quotaFlights.delete(goalId); }
   }
 
-  async sessions(goalId: string, agent: string): Promise<Row[]> {
-    const q = new URLSearchParams({ goal_id: goalId, managed_agent_id: agent });
-    const result = await coreJson(base + '?' + q, {}, this.core);
+  async sessions(goalId: string, agent: string, sessionId?: string): Promise<Row[]> {
+    const result = await coreJson(managedDirectoryPath(goalId, agent, sessionId), {}, this.core);
     if (result?.ok !== true || result.goal_id !== goalId || result.managed_agent_id !== agent
       || !Array.isArray(result.sessions) || result.sessions.some((s: Row) =>
         !valid(s, goalId, agent) || s.goal_instance_id !== result.goal_instance_id)) throw invalid();
     return result.sessions;
-  }
-
-  private readonly receipts = new Map<string, Row>();
-
-  // A transcript says what was said. Only the terminal event carries the native verification receipt.
-  private async terminal(session: Row, id: string): Promise<Row | undefined> {
-    if (!/^[\w-][\w.-]*$/.test(id)) return;
-    const endpoint = path(session) + '/turns/' + encodeURIComponent(id) + '/events';
-    const key = JSON.stringify([session.goal_id, session.goal_instance_id, session.managed_agent_id, endpoint]);
-    if (this.receipts.has(key)) return this.receipts.get(key);
-    try {
-      const response = await fetch(new URL(endpoint + '?after=2147483647&recover=terminal', this.core),
-        { signal: AbortSignal.timeout(2500), redirect: 'error' });
-      if (!response.ok) return;
-      const data = (await response.text()).split('\n').find(line => line.startsWith('data:'));
-      if (!data) return;
-      const event = JSON.parse(data.slice(5));
-      if ((event.turn_id && event.turn_id !== id) || (event.session_id && event.session_id !== session.session_id)
-        || !['turn.completed', 'turn.interrupted', 'turn.failed', 'turn.timed_out'].includes(event.kind)) return;
-      const turn = { turn_id: id, origin: 'native_loopx', response: event.payload?.response,
-        status: event.kind.slice(5), updated_at: event.created_at };
-      if (this.receipts.size >= 256) this.receipts.delete(this.receipts.keys().next().value!);
-      this.receipts.set(key, turn);
-      return turn;
-    } catch { return undefined; }
   }
 
   private parent(goalId: string, threadId: string, manager: ThreadManager) {
@@ -129,25 +104,28 @@ export class ManagedGoals {
 
   private async inline(goalId: string, parent?: LoopxBinding) {
     const { goal, attention, agents } = await this.status(goalId);
-    const receiver = parent?.managedLaunch?.sessionId ?? parent?.handoff?.sessionId;
+    const receiver = parent && managedReceiver(parent);
+    if (!receiver && (parent?.handoff?.phase === 'completed' || parent?.managedLaunch?.sessionId)) throw invalid();
     const projectedQuota = [goal.quota, attention.quota].find(value => value && typeof value === 'object'
       && !Array.isArray(value)
       && ['tokens_used', 'token_budget', 'allowed_slots'].some(key => (value as Row)[key] !== undefined));
     const quotaRow = projectedQuota ? undefined : await this.quota(goalId);
     // An attached conversation has no managed transcript or Core approvals.
-    if (parent && !receiver) return { goal, attention, quotaRow, auto: [], sessionsInspected: 0,
+    if (parent && !receiver) return { goal, attention, quotaRow, receiver, auto: [], sessionsInspected: 0,
       sessionsTotal: 0, truncated: false };
-    const agent = parent?.managedAgentId ?? parent?.goalAgentId;
-    const preferred = this.bindings.only(goalId)?.binding;
-    const fallback = preferred?.managedAgentId ?? preferred?.goalAgentId;
-    const registered = agent ? [agent] : agents.length ? agents : fallback ? [fallback] : [];
+    const registered = receiver ? [receiver.source.agentId] : [...agents];
+    if (!registered.length) {
+      const binding = this.bindings.only(goalId)?.binding;
+      const member = binding && (managedReceiver(binding)?.source.agentId ?? binding.managedAgentId);
+      if (member) registered.push(member);
+    }
     const [actions, lists] = await Promise.all([
       coreJson('/api/actions?goal_id=' + encodeURIComponent(goalId), {}, this.core).catch(() => null),
-      Promise.all(registered.map(a => this.sessions(goalId, a))),
+      Promise.all(registered.map(a => this.sessions(goalId, a, receiver?.sessionId))),
     ]);
-    const proposals = rows(actions?.proposals).filter(p => !parent || p.context?.session_id === receiver);
-    const allSessions = lists.flat().filter(s => !parent || (s.session_id === receiver
-      && (s.goal_instance_id ?? null) === parent.goalInstanceId));
+    const proposals = rows(actions?.proposals).filter(p => !parent || p.context?.session_id === receiver?.sessionId);
+    const allSessions = lists.flat().filter(s => !parent || (s.session_id === receiver?.sessionId
+      && (s.goal_instance_id ?? null) === receiver?.source.goalInstanceId));
     if (parent && allSessions.length !== 1) throw invalid();
     const sessionsTotal = allSessions.length;
     const sessions = allSessions.map((session, index) => ({ session, index })).sort((a, b) => {
@@ -158,10 +136,12 @@ export class ManagedGoals {
     let receiptsTruncated = false;
     for (const session of sessions) {
       const page = async (query: URLSearchParams) => {
+        query.set('turn_receipts', '1');
         const data = await coreJson(path(session) + '?' + query, {}, this.core);
         if (data?.ok !== true || !valid(data.session, goalId, session.managed_agent_id)
           || data.session.session_id !== session.session_id || data.session.goal_instance_id !== session.goal_instance_id
           || !Array.isArray(data.messages)) throw invalid();
+        if (!Array.isArray(data.terminal_turns)) throw new CoreError(503, 'Turn history unavailable');
         return data;
       };
       const snapshot = await page(new URLSearchParams({ message_order: 'tail',
@@ -179,21 +159,33 @@ export class ManagedGoals {
         }
         for (const turn of [...missing].slice(0, this.maxTurns)) {
           const detail = await page(new URLSearchParams({ turn_id: turn, message_limit: '24' }));
+          snapshot.terminal_turns.push(...rows(detail.terminal_turns).filter(t => t.turn_id === turn));
           snapshot.messages.unshift(...rows(detail.messages).filter(m => m.turn_id === turn));
         }
       }
       const completed = rows(snapshot.messages).filter(m => m.origin === 'native_loopx' && m.role === 'user'
         && m.turn_id && m.turn_id !== snapshot.session.active_turn_id);
-      const boundedCompleted = completed.slice(-this.maxTurns);
-      if (boundedCompleted.length < completed.length) receiptsTruncated = true;
-      snapshot.turns = [];
-      for (let i = 0; i < boundedCompleted.length; i += 4) {
-        snapshot.turns.push(...await Promise.all(boundedCompleted.slice(i, i + 4).map(m => this.terminal(session, m.turn_id))));
+      const selected = new Set(completed.slice(-this.maxTurns).map(m => m.turn_id));
+      const seen = new Set<string>();
+      snapshot.turns = rows(snapshot.terminal_turns).filter(t => {
+        if (!selected.has(t.turn_id)) return false;
+        if (t.session_id !== session.session_id || t.origin !== 'native_loopx' || seen.has(t.turn_id)
+          || !['completed', 'failed', 'timed_out', 'interrupted'].includes(t.status)) throw invalid();
+        seen.add(t.turn_id);
+        return true;
+      });
+      // Missing archived receipts reduce coverage. Keep the original question
+      // for a live decision, but never synthesize an idle result from silence.
+      if (seen.size < completed.length) {
+        receiptsTruncated = true;
+        const pending = new Set(proposals.filter(p => p.context?.session_id === session.session_id && actionGate(p, goalId))
+          .map(p => p.context.turn_id ?? p.turn_id));
+        snapshot.messages = rows(snapshot.messages).filter(m => !completed.includes(m) || seen.has(m.turn_id) || pending.has(m.turn_id));
       }
       snapshots.push(snapshot);
     }
     const auto = coreTurns(parent ? { ...goal, latest_runs: [] } : goal, attention, snapshots, proposals);
-    return { goal, attention, quotaRow, auto, sessionsInspected: sessions.length, sessionsTotal,
+    return { goal, attention, quotaRow, receiver, auto, sessionsInspected: sessions.length, sessionsTotal,
       truncated: sessionsTotal > sessions.length || receiptsTruncated };
   }
 
@@ -231,7 +223,7 @@ export class ManagedGoals {
     opts: { parentThreadId: string | null; effectiveLimit: number }) {
     const parentId = opts.parentThreadId;
     const parent = parentId ? this.parent(goalId, parentId, manager) : undefined;
-    const { goal, attention, quotaRow, auto, sessionsInspected, sessionsTotal, truncated } = await this.inline(goalId, parent);
+    const { goal, attention, quotaRow, receiver, auto, sessionsInspected, sessionsTotal, truncated } = await this.inline(goalId, parent);
     if (parentId && this.parent(goalId, parentId, manager) !== parent) throw invalid();
     const dispatch = this.dispatch;
     const only = parentId ? undefined : this.bindings.only(goalId);
@@ -241,7 +233,7 @@ export class ManagedGoals {
     const co = dispatch ? tasks.map(task => workbenchTurn(task, manager, dispatch.taskTokens(task))) : [];
     const permissions = binding && !binding.goalMissing && threadId ? {
       threadId,
-      goalInstanceId: binding.goalInstanceId ?? null,
+      goalInstanceId: receiver?.source.goalInstanceId ?? binding.goalInstanceId ?? null,
       permission: binding.permission,
       availablePermissions: binding.managedLaunch || binding.handoff ? [] : manager.availableGoalPermissions(threadId),
     } : undefined;
@@ -274,13 +266,12 @@ export class ManagedGoals {
     try {
       let outcome: 'approved' | 'rejected' | 'answered' | 'cancelled' | 'deferred' | 'applied';
       if (gateId.startsWith('action:')) {
-        const { auto } = await this.inline(id, parent);
+        const { auto, receiver } = await this.inline(id, parent);
         const gate = auto.find(t => t.gate?.gateId === gateId)?.gate;
         if (!gate) throw stale();
         if ((decision !== 'approve' && decision !== 'defer') || !gate.supportedActions.includes(decision)) throw invalid();
-        const sessionId = parent?.managedLaunch?.sessionId ?? parent?.handoff?.sessionId;
         outcome = await this.decideProposal(id, key, decision, proposal => !parentThreadId
-          || (this.parent(id, parentThreadId, manager) === parent && proposal.context?.session_id === sessionId));
+          || (this.parent(id, parentThreadId, manager) === parent && !!receiver && proposal.context?.session_id === receiver.sessionId));
       } else {
         const candidates = this.dispatch?.goalTasks(id, parentThreadId ? { parentThreadId } : undefined) ?? [];
         const task = candidates.find(t => workbenchGate(t, manager)?.gateId === gateId);

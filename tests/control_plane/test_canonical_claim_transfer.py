@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 from canonical_authority_fixture import (
     initialize_canonical_authority,
-    managed_module_sqlite_runtime,
 )
 
 from loopx.cli import main as cli_main
@@ -21,11 +20,7 @@ from loopx.control_plane.work_items.task_lease import transfer_task_lease
 
 REPO = Path(__file__).resolve().parents[2]
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="canonical-claim-transfer-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def _invoke_in_process(cli_args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:

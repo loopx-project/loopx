@@ -45,6 +45,14 @@ def _baseline_runtime() -> types.ModuleType:
     if hasattr(os, "register_at_fork"):
         guard_patch.setattr(os, "register_at_fork", lambda **_kw: None)
     try:
+        # Compare a coherent baseline. Mixing its caller with HEAD's pool
+        # tests a cross-version private function signature that never ships.
+        name = "loopx.control_plane.runtime.tcp_pool"
+        pool = types.ModuleType(name)
+        pool.__package__ = "loopx.control_plane.runtime"
+        source = "origin/main:loopx/control_plane/runtime/tcp_pool.py"
+        guard_patch.setitem(sys.modules, name, pool)
+        exec(compile(subprocess.check_output(["git", "show", source], cwd=_REPO_ROOT), source, "exec"), vars(pool))
         exec(
             compile(completed.stdout, "origin/main:loopx/control_plane/effect_runtime.py", "exec"),
             module.__dict__,
@@ -197,7 +205,7 @@ def test_request_framing_local_snapshot_and_negative_envelope_equivalence(
                 + b"\n"
             )
 
-        ctx.setattr(mod, "_tcp_response_frame", fake_tcp)
+        ctx.setattr(mod, "_tcp_response_frame" if hasattr(mod, "_tcp_response_frame") else "exchange_tcp_frame", fake_tcp)
         resp = mod._request_with_info(
             info, request_id="r4", method=snapshot_method, params={"blob": "x" * 800},
             timeout=1.0, large_local_snapshot=True,

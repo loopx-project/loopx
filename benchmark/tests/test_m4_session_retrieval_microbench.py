@@ -310,6 +310,9 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
             )
             if stop_after == "timeline":
                 return {"status": "ok"}
+            if stop_after == "probe":
+                subprocess.run([sys.executable, "run_probe.py", "gamma"], cwd=project_root, check=False)
+                return {"status": "ok"}
             used_retrieval = True
 
         if used_retrieval or "[Verified Prior Evidence Excerpt]" in prompt or "[Full Prior Session History]" in prompt:
@@ -346,15 +349,22 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
     gated = pilot["arms"]["A1_T_gated"]
     assert gated["queried_without_repeat_rate_itt"] == 1.0
     assert gated["adoption_rate_itt"] is None
-    for stop_after, calls in (("locate", 1), ("timeline", 2)):
+    metric = "history_probe_pass_without_repeat_rate_itt"
+    assert gated[metric] == 1.0
+    assert gated["no_probe_count"] == 0
+    assert pilot["arms"]["A3"][metric] == 0.0
+    for stop_after, calls in (("locate", 1), ("timeline", 2), ("probe", 2)):
         partial = run_m4_live_pilot(pair_limit=2, arms=("A1_T_gated",), executor=_scripted_executor)
         row = partial["arms"]["A1_T_gated"]
+        assert row["no_probe_count"] == (0 if stop_after == "probe" else 2)
+        assert row[metric] == 0.0
         assert row["mean_execute_calls"] == calls
         assert row["pass_rate"] == 0.0
         assert row["queried_without_repeat_rate_itt"] == 1.0
         assert row["adoption_rate_itt"] is row["adoption_rate_queried"] is None
     md = render_microbench_markdown({"tier1": {"skipped": True, "passed": True}, "m4_tier1_live": pilot})
     assert "M4 Stage 1B Live Replay" in md
+    assert "History + probe + pass (ITT)" in md
 
 
 @pytest.mark.parametrize(("selection", "limit", "expected", "status"), [

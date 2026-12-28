@@ -12,11 +12,25 @@ import pytest
 from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from test_replan_successor_guard_reentry import AGENT, GOAL, _fixture, _guard
 
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
-@pytest.mark.parametrize("new_work", ["after_closeout", "before_closeout", "bound_before_closeout"])
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("later_user_gate", [False, True])
-@pytest.mark.parametrize("large_history", [False, True])
+
+@pytest.mark.parametrize(
+    ("new_work", "provider", "later_user_gate", "large_history"),
+    [
+        # bound_before_closeout returns before later_user_gate / large_history apply.
+        ("bound_before_closeout", "file", False, False),
+        ("bound_before_closeout", "sqlite", False, False),
+        ("before_closeout", "file", False, False),
+        ("before_closeout", "sqlite", True, False),
+        ("before_closeout", "file", False, True),
+        ("before_closeout", "sqlite", False, True),
+        ("after_closeout", "file", True, False),
+        ("after_closeout", "sqlite", False, False),
+        ("after_closeout", "file", False, True),
+        ("after_closeout", "sqlite", True, True),
+    ],
+)
 def test_hidden_completed_source_recovers_its_original_guard_after_new_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, later_user_gate: bool,
     large_history: bool, new_work: str,

@@ -83,9 +83,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void
   throw new Error('timed out waiting for condition');
 }
 
-function createHarness(opts: {
-  autoReviewOnIdle?: boolean;
-} = {}) {
+function createHarness() {
   const dir = mkdtempSync(join(tmpdir(), 'steward-supervised-turn-'));
   const workdir = join(dir, 'repo-main');
   mkdirSync(workdir, { recursive: true });
@@ -105,7 +103,6 @@ function createHarness(opts: {
     supervision: {
       enabled: true,
       startTimer: false,
-      autoReviewOnIdle: opts.autoReviewOnIdle ?? true,
       now: () => clockMs,
     },
   });
@@ -481,7 +478,7 @@ test('due transient retry preserved across cleanup window fires once thread stop
 });
 
 test('cancelled error during cleanup window does not fall through into settled 2d reset', async () => {
-  const h = createHarness({ autoReviewOnIdle: false });
+  const h = createHarness();
   try {
     h.adapter.enqueue(async () => {
       throw new Error('HTTP 503 Service Unavailable');

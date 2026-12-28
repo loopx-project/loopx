@@ -11,10 +11,7 @@ from ..todos.contract import normalize_todo_decision_scope
 from ..runtime.public_safety import public_safe_compact_text, validate_public_safe_value
 from .goal_vision_read_model import acceptance_gaps_from_agent_vision
 from .goal_frontier.semantic_history import latest_agent_vision_from_status_payload
-from .goal_frontier.outcome_continuity import (
-    acceptance_gaps_from_outcome_checkpoint,
-    latest_outcome_vision_checkpoint_from_status_payload,
-)
+from .goal_frontier.replan_rules import project_goal_outcomes
 
 GOAL_ACCEPTANCE_OBSERVATION_SCHEMA_VERSION = "goal_acceptance_observation_projection_v0"
 OBSERVATION_LIMIT = 12
@@ -260,6 +257,7 @@ def build_goal_acceptance_observation(
         )
     )
     gaps: list[dict[str, Any]] = []
+    lanes = []
     for agent in agents:
         # Unknown agent identity is kept unknown, never assigned to another lane.
         agent_runs = [
@@ -276,13 +274,16 @@ def build_goal_acceptance_observation(
             {"run_history": {"goals": [{**goal, "latest_runs": agent_runs}]}},
             goal_id=goal_id, agent_id=agent or None,
         )
+        lanes.append({"agent_id": agent or None, "agent_vision": vision})
+    projections = project_goal_outcomes(
+        goal_id=goal_id, lanes=lanes, status_payload={"run_history": {"goals": [goal]}},
+    )
+    for lane, continuity in zip(lanes, projections, strict=True):
+        vision = lane["agent_vision"]
         patch = _dict(_dict(vision).get("vision_patch"))
-        checkpoint = latest_outcome_vision_checkpoint_from_status_payload(
-            {"run_history": {"goals": [goal]}}, goal_id=goal_id, agent_id=agent or None,
-        )
         agent_gaps = acceptance_gaps_from_agent_vision(
             vision, goal_status=goal.get("status")
-        ) + acceptance_gaps_from_outcome_checkpoint(vision, checkpoint)
+        ) + continuity["outcome_gaps"]
         for gap in agent_gaps:
             gaps.append(
                 {

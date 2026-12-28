@@ -6,20 +6,17 @@ receipts are records here; there is no replay into Goal state or Markdown.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
-from ..runtime.time import now_utc_iso
 from ..runtime.document_io import atomic_write_state_text, verify_state_text_durable
 
-SUPERVISOR_EVENT_SCHEMA = "supervisor_log_event_v0"
-LOCAL_PRIVATE_PRIVACY = "local_private"
-SUPERVISOR_PROPOSED = "supervisor_proposed"
-SUPERVISOR_RECEIPT_RECORDED = "supervisor_receipt_recorded"
+EVENT_CONTRACT = json.loads(
+    (Path(__file__).parent.parent / "supervisor_event_contract.json").read_text(encoding="utf-8")
+)
+SUPERVISOR_PROPOSED = EVENT_CONTRACT["proposal"]
 
 
 class SupervisorEventError(ValueError):
@@ -34,27 +31,12 @@ class SupervisorEventCommitUnknownError(SupervisorEventError):
     """Publication may have landed; inspect before repeating business work."""
 
 
-def event_identity(event: dict[str, Any]) -> dict[str, str]:
-    semantic = {key: value for key, value in event.items()
-        if key not in {"recorded_at", "append_sequence"}}
-    encoded = json.dumps(semantic, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return {"event_id": event["event_id"], "fingerprint": hashlib.sha256(encoded.encode()).hexdigest()}
-
-
-def make_supervisor_event(*, event_id: str, goal_id: str, event_type: str,
-    refs: dict[str, Any], payload: dict[str, Any], recorded_at: str | None = None,
-) -> dict[str, Any]:
-    return {"schema_version": SUPERVISOR_EVENT_SCHEMA, "event_id": event_id,
-        "goal_id": goal_id, "event_type": event_type, "recorded_at": recorded_at or now_utc_iso(),
-        "privacy": LOCAL_PRIVATE_PRIVACY, "refs": refs, "payload": payload}
-
-
 def _validate_event(event: Any, *, stored: bool) -> dict[str, Any]:
-    if not isinstance(event, dict) or event.get("schema_version") != SUPERVISOR_EVENT_SCHEMA:
+    if not isinstance(event, dict) or event.get("schema_version") != EVENT_CONTRACT["schema"]:
         raise SupervisorEventError("unsupported experimental supervisor log schema")
-    if event.get("event_type") not in {SUPERVISOR_PROPOSED, SUPERVISOR_RECEIPT_RECORDED}:
+    if event.get("event_type") not in {SUPERVISOR_PROPOSED, EVENT_CONTRACT["receipt"]}:
         raise SupervisorEventError("supervisor log accepts only proposals and receipts")
-    if event.get("privacy") != LOCAL_PRIVATE_PRIVACY:
+    if event.get("privacy") != EVENT_CONTRACT["privacy"]:
         raise SupervisorEventError("supervisor log must remain local_private")
     for field in ("event_id", "goal_id", "recorded_at"):
         if not isinstance(event.get(field), str) or not event[field].strip():
@@ -93,29 +75,17 @@ class SupervisorEventStore:
             events.append(event)
         return events
 
-    def record_locked(self, event: dict[str, Any], *, execute: bool,
+    def publish_locked(self, event: dict[str, Any], *, replay: bool,
         events: list[dict[str, Any]],
-    ) -> tuple[dict[str, Any], bool]:
-        """Caller holds the log lock across read, decision checks and this write."""
-        requested = _validate_event(event, stored=False)
-        if events and requested["goal_id"] != events[0]["goal_id"]:
-            raise SupervisorEventConflictError("supervisor log belongs to another Goal")
-        prior = next((item for item in events if item["event_id"] == requested["event_id"]), None)
-        plan = effect_runtime_result("agent.supervisor.plan_append", {
-            "schema_version": "loopx_supervisor_event_append_plan_v0",
-            "last_sequence": len(events),
-            "existing": {**event_identity(prior), "append_sequence": prior["append_sequence"]} if prior else None,
-            "event": event_identity(requested),
-        })
-        if plan.get("status") != "planned":
-            raise SupervisorEventConflictError(str(plan.get("reason_code") or "invalid supervisor append plan"))
-        requested["append_sequence"] = plan["append_sequence"]
-        if not execute:
-            return prior or requested, False
+    ) -> None:
+        """Publish the admitted event or verify durability after a lost reply."""
+        requested = _validate_event(event, stored=True)
+        if not replay and requested["append_sequence"] != len(events) + 1:
+            raise SupervisorEventError("supervisor append sequence mismatch")
         try:
-            if prior is not None:
+            if replay:
                 verify_state_text_durable(self.path, self.path.read_bytes().decode("utf-8"))
-                return prior, False
+                return
             text = "".join(json.dumps(item, sort_keys=True, ensure_ascii=False) + "\n"
                 for item in [*events, requested])
             atomic_write_state_text(self.path, text)
@@ -123,4 +93,3 @@ class SupervisorEventStore:
             raise SupervisorEventCommitUnknownError(
                 "supervisor publication uncertain; inspect the original decision/receipt before retrying"
             ) from error
-        return requested, True

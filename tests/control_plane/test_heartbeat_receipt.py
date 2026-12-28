@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from loopx.control_plane.quota.effect_program import SettlementIdentity
 from loopx.control_plane.quota.heartbeat_receipt import (
     bind_replan_successor_heartbeat_receipt,
+    ensure_turn_heartbeat_settlement_receipt,
     find_heartbeat_receipt,
     heartbeat_receipt_view,
     requalify_bound_heartbeat_receipt,
@@ -39,6 +41,43 @@ def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
         tmp_path_factory, "heartbeat-receipt-sqlite-runtime",
     ) as runtime_tmp:
         yield runtime_tmp
+
+
+@pytest.mark.parametrize("same_todo", [True, False])
+def test_binding_replaces_an_uncommitted_tail_once(tmp_path: Path, same_todo: bool) -> None:
+    def bind(todo: str) -> dict[str, object]:
+        return ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, SettlementIdentity(GOAL_ID, AGENT_ID, todo, TURN_ID),
+            semantic_replan_guard_scoped=True, semantic_replan_obligation_id=None,
+        )
+
+    def read() -> dict[str, object] | None:
+        return find_heartbeat_receipt(tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID)
+
+    bind(TODO_ID)
+    log = rollout_event_log_path(tmp_path, GOAL_ID)
+    log.write_bytes(log.read_bytes().removesuffix(b"\n"))
+    assert read() is None
+    chosen, other = (TODO_ID, "todo_sibling") if same_todo else ("todo_sibling", TODO_ID)
+    receipt = bind(chosen)
+    assert read() == receipt == bind(chosen)
+    with pytest.raises(HeartbeatReceiptIdentityConflictError):
+        bind(other)
+    assert load_rollout_events(log) == [receipt]
+
+
+def test_escaped_run_id_is_not_hidden_by_a_literal_in_another_record(tmp_path: Path) -> None:
+    receipt = ensure_turn_heartbeat_settlement_receipt(
+        tmp_path, SettlementIdentity(GOAL_ID, AGENT_ID, TODO_ID, TURN_ID),
+        semantic_replan_guard_scoped=True, semantic_replan_obligation_id=None,
+    )
+    log = rollout_event_log_path(tmp_path, GOAL_ID)
+    escaped = json.dumps(receipt).replace(TURN_ID, r"\u0074" + TURN_ID[1:])
+    unrelated = {**receipt, "run_id": TURN_ID + "-other", "event_id": "other"}
+    log.write_text(escaped + "\n" + json.dumps(unrelated) + "\n", encoding="utf-8")
+    assert find_heartbeat_receipt(
+        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=TURN_ID,
+    ) == receipt
 
 
 def test_receipt_reader_rejects_the_same_illegal_binding_as_settlement(
@@ -2050,3 +2089,28 @@ def test_progress_locator_is_idempotent_and_cannot_narrow_a_full_dispatch(tmp_pa
     full = bind(False)
     assert not full["details"]["progress_writeback_only"]
     assert bind(True)["event_id"] == full["event_id"]
+
+
+def test_repair_rejects_ambiguous_parent_identity(tmp_path: Path) -> None:
+    from loopx.control_plane.quota.heartbeat_receipt import (
+        repair_orphaned_identity_upgrade_heartbeat_receipt,
+    )
+
+    turn = "conflicting-parent"
+    _append_legacy_main_orphaned_identity_upgrade_receipt(
+        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID,
+        turn_instance_id=turn,
+        companion_details=_digest_review_details("replan-1111111111111111"),
+    )
+    log = rollout_event_log_path(tmp_path, GOAL_ID)
+    # Corrupt synthetic history: same id, different stop evidence.
+    parent, child = log.read_bytes().splitlines(keepends=True)
+    other = parent.replace(b"replan-1111111111111111", b"replan-2222222222222222")
+    assert parent != other
+    before = other + parent + child
+    log.write_bytes(before)
+    _, repaired = repair_orphaned_identity_upgrade_heartbeat_receipt(
+        tmp_path, goal_id=GOAL_ID, agent_id=AGENT_ID, turn_instance_id=turn,
+    )
+    assert repaired is False
+    assert log.read_bytes() == before

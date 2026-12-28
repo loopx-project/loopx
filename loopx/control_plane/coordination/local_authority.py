@@ -506,6 +506,15 @@ class CanonicalTodoSnapshot:
             )
         return result
 
+    def prefetch(self, runtime_root: Path, goal_ids: list[str]) -> None:
+        """Populate this request only. Diagnostics must see the same first failure."""
+        for goal_id in goal_ids:
+            try:
+                self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
+            except LocalCoordinationAuthorityUnavailable:
+                # The original error is retained in _routes or _reads.
+                continue
+
     def read(self, *, runtime_root: Path, goal_id: str) -> dict[str, Any]:
         result = self._read_cached(runtime_root=runtime_root, goal_id=goal_id)
         # Summary enrichment mutates nested records. Never share those mutations

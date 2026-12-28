@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, renameSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, renameSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { PiRpcAdapter } from '../src/adapters/pi.js';
 import { CodexAppServerAdapter } from '../src/adapters/codex.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { TraexAcpAdapter } from '../src/adapters/traex.js';
+import { clearSessionFileCache, findSessionFileWithStatus } from '../src/adapters/session-location.js';
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-session-store.mjs');
 const record = (kind: string, root: string, id: string, cwd: string) => execFileSync(process.execPath, [fixture, kind, id, cwd], {
@@ -66,4 +67,50 @@ test('session locations belong to the configured instance and only report files 
       }
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('findSessionFileWithStatus traverses newest date dirs first, prefers .jsonl over .jsonl.zst, flags symlinks, and reports budget truncation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loochat-find-session-status-'));
+  clearSessionFileCache();
+  try {
+    const oldDay = join(root, '2026', '07', '08');
+    const newDay = join(root, '2026', '12', '26');
+    mkdirSync(oldDay, { recursive: true });
+    mkdirSync(newDay, { recursive: true });
+    for (let i = 0; i < 40; i++) {
+      writeFileSync(join(oldDay, `rollout-2026-07-08-old-${String(i).padStart(3, '0')}.jsonl.zst`), 'old\n');
+    }
+    const targetId = 'recent-session-001';
+    const zstPath = join(newDay, `rollout-2026-12-26-${targetId}.jsonl.zst`);
+    const jsonlPath = join(newDay, `rollout-2026-12-26-${targetId}.jsonl`);
+    writeFileSync(zstPath, 'compressed\n');
+    writeFileSync(jsonlPath, 'plain\n');
+
+    const matches = (name: string, id: string) =>
+      name.startsWith('rollout-') && (name.endsWith(`-${id}.jsonl`) || name.endsWith(`-${id}.jsonl.zst`));
+
+    // Tight entry budget (< 40 old files) still finds the newest directory entry and prefers .jsonl over .jsonl.zst.
+    const hit = await findSessionFileWithStatus(root, targetId, 3, matches, 20);
+    assert.deepEqual(hit, { path: jsonlPath, truncated: false, rejectedSymlink: false });
+
+    // Deleting the cached .jsonl immediately invalidates the stat-verified cache and falls back to .jsonl.zst.
+    rmSync(jsonlPath);
+    const fallback = await findSessionFileWithStatus(root, targetId, 3, matches, 20);
+    assert.deepEqual(fallback, { path: zstPath, truncated: false, rejectedSymlink: false });
+
+    // Missing ID under tight budget reports truncated=true; under sufficient budget reports clean absence.
+    const truncated = await findSessionFileWithStatus(root, 'absent-session-001', 3, matches, 20);
+    assert.deepEqual(truncated, { path: null, truncated: true, rejectedSymlink: false });
+    const cleanMiss = await findSessionFileWithStatus(root, 'absent-session-001', 3, matches, 200);
+    assert.deepEqual(cleanMiss, { path: null, truncated: false, rejectedSymlink: false });
+
+    // Matching symlink is never followed and is flagged fail-closed.
+    const symId = 'symlink-session-001';
+    symlinkSync(zstPath, join(newDay, `rollout-2026-12-26-${symId}.jsonl`));
+    const sym = await findSessionFileWithStatus(root, symId, 3, matches, 200);
+    assert.deepEqual(sym, { path: null, truncated: false, rejectedSymlink: true });
+  } finally {
+    clearSessionFileCache();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

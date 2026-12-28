@@ -18,6 +18,9 @@ from ..effect_runtime import effect_runtime_projection_result
 from ..runtime.public_safety import public_safe_compact_text, validate_public_safe_value
 from .artifact_lifecycle import (
     GOAL_ARTIFACT_LIFECYCLE_PROJECTION_SCHEMA_VERSION,
+    GOAL_LIFECYCLE_BOARD_POLICY_RESULT_SCHEMA,
+    GOAL_LIFECYCLE_BOARD_POLICY_REQUEST_SCHEMA,
+    GOAL_LIFECYCLE_BOARD_POLICY_METHOD,
     PHASE_CLOSED,
     PHASE_CLOSING,
     PHASE_QUALIFYING,
@@ -27,9 +30,6 @@ from .artifact_lifecycle import (
 
 GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION = "global_goal_lifecycle_board_v0"
 GLOBAL_GOAL_LIFECYCLE_GAP_SCHEMA_VERSION = "global_goal_lifecycle_gap_v0"
-GOAL_LIFECYCLE_BOARD_POLICY_METHOD = "goal.lifecycle_board.project"
-GOAL_LIFECYCLE_BOARD_POLICY_REQUEST_SCHEMA = "goal_lifecycle_board_policy_request_v0"
-GOAL_LIFECYCLE_BOARD_POLICY_RESULT_SCHEMA = "goal_lifecycle_board_policy_result_v0"
 
 # Display order only; a Goal moves between phases without a durable transition.
 PHASE_ORDER = (

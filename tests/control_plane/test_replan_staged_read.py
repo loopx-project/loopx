@@ -13,7 +13,6 @@ import pytest
 
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
-from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.effect_runtime import EffectRuntimeRejected, restart_effect_runtime
 from loopx.control_plane.quota.turn_envelope import (
     _turn_envelope_result, build_turn_envelope, quota_action_signature_document,
@@ -29,11 +28,7 @@ from test_replan_progress_native_cli import (
 def json_bytes(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
-
-@pytest.fixture(autouse=True, scope="module")
-def _module_sqlite_runtime(tmp_path_factory):
-    with managed_module_sqlite_runtime(tmp_path_factory, prefix="replan-staged-read-"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 def without_example(contract, source=None):

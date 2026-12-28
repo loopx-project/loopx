@@ -311,7 +311,7 @@ loopx-context session search --scope peers --session-ref "$SESSION_REF" --query 
 | --- | --- | --- | --- | --- |
 | M1 · 默认关闭的 Workbench 检索引擎与 CLI | TypeScript `worker-session-retrieval.ts`、`worker-session-bindings.ts`、`loopx-context session`（`workers`、`handover`、`peers`）及默认关闭零侵入对等性 | **已在 `main` 落地（`#10814`，`925eb95a1f`）** | Workbench 全工作区 typecheck + `worker-session-retrieval.test.ts` 一致性、并发、分页与越界拒绝测试全绿 | 设 `LOOPX_WORKBENCH_SESSION_RETRIEVAL=0` 或关闭 Hub 开关 |
 | M2 · 提示词触发解耦与选择器对齐（实现） | 在 `worker-session-retrieval.ts`、`adapters/loopx/context.ts` 与 `service.ts` 中将提示词注入模式（`off \| gated \| passive`，默认 `off`）与后端 `enabled` 开关拆开；补齐目标绑定中的 Todo ID（`--todo-id`）与多值 `--event-kind` CLI 解析 | **已在 `main` 落地（`#11513`，`f9c9c022b1`）** | `worker-session-retrieval.test.ts` 全绿，覆盖提示词模式解耦、零提示词抖动对等性、`--todo-id` 与多值 `--event-kind` | 设 `promptMode` / `LOOPX_WORKBENCH_SESSION_RETRIEVAL_PROMPT=off`；后端保持纯手动可用 |
-| M2 · 提示词触发晋升门禁 | 将 `promptMode` 从 `off` 提升为默认或推荐模式（例如 `gated`） | **开放 / 维持 `promptMode=off`** — 受 [`session-retrieval-benchmark-study-v0.zh-CN.md`](session-retrieval-benchmark-study-v0.zh-CN.md) Stage 1 双模型家族 Go/No-Go 门控 | 在两个独立模型家族上完成 `A0` vs `A1`（`T_gated` / `T_passive`）配对报告，哨兵开销 `<= 5%` 且遥测完整 | 将提示词模式回退为 `off`；后端保持纯手动可用 |
+| M2 · 提示词触发晋升门禁 | 将 `promptMode` 从 `off` 提升为默认或推荐模式（例如 `gated`） | **暂不晋升（2026-12-26） / 维持 `promptMode=off`** — 受 [`session-retrieval-benchmark-study-v0.zh-CN.md`](session-retrieval-benchmark-study-v0.zh-CN.md) Stage 1 双模型家族 Go/No-Go 门控 | 在两个独立模型家族上完成 `A0` vs `A1`（`T_gated` / `T_passive`）配对报告，哨兵开销 `<= 5%` 且遥测完整 | 将提示词模式回退为 `off`；后端保持纯手动可用 |
 | `v0` 之后（延后） | 免 UI 手动引用的同 Goal Peer/Verifier 策略授权定位，以及 `packages/` 下的独立进程跨宿主原生 CLI 会话 Provider | 延后至 `M2` 配对评测证明净收益之后 | 独立扩展包契约 + 跨 Harness 交接配对评测通过 | 卸载可选包或关闭策略授权 |
 
 ## 12. 待决事项（已收敛）

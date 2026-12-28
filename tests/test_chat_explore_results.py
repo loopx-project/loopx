@@ -20,14 +20,7 @@ from loopx.control_plane.todos.contract import (
     encode_metadata_value,
     format_todo_metadata_line,
 )
-from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "chat-explore-results-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -537,9 +530,8 @@ def test_recent_evidence_revokes_refuted_finding_without_new_measurements(
     import subprocess
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.semantics.production import _require_node_executable
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     state = tmp_path / "active.md"

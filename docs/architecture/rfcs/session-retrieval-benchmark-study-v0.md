@@ -153,6 +153,8 @@ Every study run emits a versioned manifest and public-safe summary recording dat
 | M1 · Stage 1 paired decision-point study | **Open** — requires isolated Workbench Unix-socket live replay across two independent model families with complete provider-reported telemetry and clean zero-recall sentinels | Paired report across core arms (`A0`, `A1` `T_gated`/`T_passive`, `D_oracle`, `A3`) + zero-recall sentinels and explicit Go/No-Go verdict (`promptMode` stays `off` until cleared) |
 | Post-`v0` (Deferred) | M1 passes Go gate and follow-up RFC requests C4 default-on or cross-host expansion | Optional `A2a`/`A2b` cross-host panel and/or Stage 2 `EdgeBench` checkpoint-fork & golden-case full-budget report |
 
+**2026-12-26 decision: No-Go for promotion.** The [live replay runner](../../../benchmark/microbench/m4_live_replay.py) shipped in #12364. Real Workbench socket and CLI tests verify the invocation path. The single-family pilot used estimated tokens, leaving independent replication and the §9 sentinel cost bound unverified. Keep retrieval manual (`promptMode=off`). Before confirmation, freeze the non-inferiority margin, sample size and stopping rule by independent task family. Reassess with paired five-arm results, provider-reported usage and zero-recall sentinel overhead for each model family separately.
+
 ## 12. Open decisions (narrowed)
 
 1. **Shared trajectory extraction format across contributors — Resolved / Converged:** Public long-history task schemas, removal-control rules, and independent contributor review now live in [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench) and [`benchmark/microbench/m4_cases/OPEN_EVALUATION.md`](../../../benchmark/microbench/m4_cases/OPEN_EVALUATION.md), while `loopx` owns Workbench-specific Tier-0 checks and Stage 1B Unix-socket replay fixtures.
@@ -164,7 +166,29 @@ Every study run emits a versioned manifest and public-safe summary recording dat
 
 - **2026-12-16 (`#10853`):** Accepted initial bounded session retrieval study contract.
 - **2026-12-17 (`#11512`):** Synced baseline to `main@300f8eef60` (recognizing merged `#10814` Workbench retrieval and `#10828` `turn-memory`); narrowed mandatory `v0` matrix to self-contained `A0` / `A1` / `D_oracle` / `A3` over trajectory-derived frozen decision points; noted Workbench prompt-decoupling and daemon-socket runner requirements; demoted external Obelisk CLI arms (`A2a`/`A2b`) and Linux `EdgeBench` campaigns to optional/post-`v0` gates.
-- **2026-12-24 (Current revision):** Synced baseline to `main@fe528b4beb`: marked M0 implemented (`#11513` prompt-mode decoupling, `#11515` Tier-0 M4 harness), linked standalone [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench) (`6a1a018d14`, `1ee79a88dd`) to resolve Open Decision #1, locked `repeated_dead_end_rate` as the single preregistered primary efficiency endpoint in §9 (with complete/cache-stratified tokens and wall clock as secondary guardrails alongside `<= 5%` sentinel overhead), and kept `promptMode=off` pending two-model-family Stage 1B qualification.
+- **2026-12-24:** Synced baseline to `main@fe528b4beb`: marked M0 implemented (`#11513` prompt-mode decoupling, `#11515` Tier-0 M4 harness), linked standalone [`LoopX-SessionBench`](https://github.com/loopx-project/LoopX-SessionBench) (`6a1a018d14`, `1ee79a88dd`) to resolve Open Decision #1, locked `repeated_dead_end_rate` as the single preregistered primary efficiency endpoint in §9 (with complete/cache-stratified tokens and wall clock as secondary guardrails alongside `<= 5%` sentinel overhead), and kept `promptMode=off` pending two-model-family Stage 1B qualification.
+
+### 2026-12-27 Two-family exploration, keep `promptMode=off`
+
+At main `e80530e636`, #12585 separates no-probe exits from history followed by a probe and verified success without repeats. With fixed labels the original gate moved Astra from 18/24 to 23/24 and left 30B at 0/24. Structured arguments yielded 19/24 and 0/24 respectively. Early exits can lower the repeat rate.
+
+Cells show passes out of 24 and tokens per success (input including cache once plus generation, including failures). The asterisk marks a lower bound due to missing failed-call usage.
+
+|Permuted candidates|Qwen3-Coder-30B-A3B 4-bit|GPT-6.3 Astra|
+|---|---:|---:|
+|No history|6 / 6,023|10 / 205,329*|
+|Automatic snippets|16 / 2,507|24 / 37,991|
+|Automatic full search receipt|17 / 5,720|23 / 41,786|
+|Prompted snippet lookup|19 / 2,610|24 / 53,340|
+|Prompted full receipt lookup|15 / 6,900|24 / 55,198|
+
+Automatic snippets minimized tokens per success on this template for both families. Full receipts also changed metadata. Pass differences versus snippets were inconclusive. Independent single-turn repairs (six opposing policy pairs sharing one baseline generation each) moved Astra from 6/12 to 11/12 and 30B from 1/12 to 0/12. Scoring required regression and target behavior without citation credit. Cross-task transfer and §9 qualification remain unproven.
+
+The command below selects only A0 and auto_short, serially. The full panel shuffles all 24 permutations with seed 530, sharing each mapping across arms with fixed display order. Request-scoped locate precedes one probe search, capped at 420 characters per snippet and 3400 overall. Sentinels skip prefetch. Harness queries do not establish model adoption. The historical experiment constrained model actions. The live executor reproduces the comparison design and requires fresh timing and token measurements.
+
+```sh
+uv run --extra test python -m benchmark.microbench.run --suite m4 --tier 1 --live --m4-pair-limit 24 --m4-permuted-comparison
+```
 
 ## Appendix B. Rejected alternatives
 

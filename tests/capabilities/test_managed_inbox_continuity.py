@@ -463,7 +463,8 @@ def test_managed_reader_uses_retained_output_budget_only_for_followup_pages(tmp_
     check(True, 64000)
 
 
-def test_managed_opening_does_not_wait_for_retention(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("selection", [False, True])
+def test_managed_opening_does_not_wait_for_retention(steward, tmp_path, monkeypatch, selection):
     import threading
     from loopx.cli_commands import context_delivery_retention as retention
 
@@ -473,11 +474,19 @@ def test_managed_opening_does_not_wait_for_retention(steward, tmp_path, monkeypa
                    "summary": "Recorded one observation.", "next_action": "Continue observing."})
     runtime = steward[1]
     _deliver(runtime, actor)
+    if selection:
+        from loopx.control_plane.turn_driver import native_context_profile
+        from test_managed_displaced_progress import _add_sibling, _select_task
+
+        _add_sibling(runtime, actor)
+        _select_task(monkeypatch, todo)
+        monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+        monkeypatch.setattr(native_context_profile, "NATIVE_CONTEXT_LARGE_OUTPUT_BYTES", 1)
     entered, release, expired = threading.Event(), threading.Event(), threading.Event()
     calls = []
 
     def slow(root, **kwargs):
-        calls.append(root)
+        calls.append((root, kwargs["protected_names"]()))
         entered.set()
         if not release.wait(30):
             expired.set()
@@ -486,11 +495,18 @@ def test_managed_opening_does_not_wait_for_retention(steward, tmp_path, monkeypa
     offset = capture.stat().st_size
     try:
         turn, created = service.submit(session["session_id"], agent_id=actor["agent_id"],
-                                       operation_id="slow-sweep", todo_id=todo)
+                                       operation_id="slow-sweep", todo_id=None if selection else todo)
         assert created and entered.wait(30)
-        assert finish(runtime, turn)["response"]["native_loopx"]["effects"]["host_invoked"]
+        result = finish(runtime, turn)["response"]["native_loopx"]
+        assert result["effects"]["host_invoked"]
+        if selection:
+            assert result["agent_selection"]["todo_id"] == todo
+            root, protected = calls[0]
+            choices = [p for p in root.glob("recovery-*/required-context.json")
+                       if "action_portfolio" in json.loads(p.read_bytes())]
+            assert len(choices) == 1 and choices[0].parent.name in protected
         assert not expired.is_set()
-        assert calls == [runtime.coordination_runtime_root / "context-delivery"]
+        assert [root for root, _ in calls] == [runtime.coordination_runtime_root / "context-delivery"]
         assert b"turn/start" in capture.read_bytes()[offset:]
     finally:
         release.set()

@@ -13,19 +13,14 @@ import pytest
 
 import test_chat_ordinary_project as ordinary_fixtures
 from test_collaboration_goal_instance import _create_source_registry, _brief, INSTANCE_A
-from canonical_authority_fixture import initialize_canonical_source_fixture, managed_module_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_source_fixture
 from loopx.capabilities.native_chat.conversation_bindings import ChatConversationBindings, OriginalConversationRequests
 from loopx.capabilities.native_chat.external_conversations import ChatExternalConversations
 from loopx.control_plane.collaboration.peers import request as peer_request, read_inbox, consume_return
 
 ordinary = ordinary_fixtures.ordinary
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
-    """Share one disposable SQLite-enabled Effect runtime across this module."""
-    with managed_module_sqlite_runtime(tmp_path_factory, "original-conversation-peer-runtime"):
-        yield
+pytestmark = pytest.mark.usefixtures("shared_module_sqlite_runtime")
 
 
 @pytest.fixture(params=["file", "sqlite"])

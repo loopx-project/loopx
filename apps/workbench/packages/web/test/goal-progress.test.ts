@@ -332,6 +332,86 @@ test('GoalDetails mounts GoalProgressHero in directReader Overview and blocker c
   }
 });
 
+test('deriveGoalDistance rejects cross-Goal observations/goals and monotonically selects the highest AcceptanceTree revision', () => {
+  const otherGoalTree = sampleTree({
+    revision: 9,
+    objective: 'Goal A private objective',
+    gates: [
+      { id: 'g1', title: 'Other gate', tier: 'default_on', verdict: 'passed', thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'owner' },
+    ],
+  });
+  const otherGoalObs: Observation = {
+    goalId: 'g-other',
+    coverage: 'partial',
+    missingSources: [],
+    truncated: false,
+    historicalCount: 0,
+    contract: {
+      lifecycleState: 'active',
+      checks: null,
+      outcomes: [],
+      acceptanceTree: otherGoalTree,
+    },
+    gaps: [{ reason: 'Goal A gap', resolutionHint: null, evidenceRequired: null, owner: null, failedChecks: 1 }],
+    guards: [],
+    nextAction: null,
+  };
+
+  // Cross-Goal observation and goal must never bleed into detail.goalId ('g-sample').
+  const isolated = deriveGoalDistance({
+    detail: sampleDetail(),
+    goal: sampleGoal({ goalId: 'g-other', objective: 'Goal A private objective', acceptance: otherGoalObs }),
+    observation: otherGoalObs,
+  });
+  assert.equal(isolated.basis, 'unmeasured');
+  assert.equal(isolated.reached, false);
+  assert.equal(isolated.targetText, null);
+  assert.deepEqual(isolated.blockers, []);
+
+  // Same-Goal monotonic AcceptanceTree selection: newer contract tree (rev 5) wins over stale input.tree (rev 2).
+  const staleTree = sampleTree({ revision: 2 });
+  const freshTree = sampleTree({
+    revision: 5,
+    gates: [
+      { id: 'g1', title: 'Unit suite', tier: 'default_on', verdict: 'passed', thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'owner' },
+      { id: 'g2', title: 'Mobile viewport', tier: 'default_on', verdict: 'passed', thresholdLabel: null, counterexampleRef: null, sealedHoldout: false, externalPackId: null, addedBy: 'owner' },
+    ],
+  });
+  const sameGoalObs: Observation = {
+    goalId: 'g-sample',
+    coverage: 'partial',
+    missingSources: [],
+    truncated: false,
+    historicalCount: 0,
+    contract: { lifecycleState: 'active', checks: null, outcomes: [], acceptanceTree: freshTree },
+    gaps: [],
+    guards: [],
+    nextAction: null,
+  };
+  const promoted = deriveGoalDistance({
+    detail: sampleDetail(),
+    goal: sampleGoal(),
+    tree: staleTree,
+    observation: sameGoalObs,
+  });
+  assert.equal(promoted.basis, 'acceptance_gates');
+  assert.equal(promoted.completed, 2);
+  assert.equal(promoted.total, 2);
+  assert.equal(promoted.percent, 100);
+  assert.equal(promoted.reached, true);
+
+  // Newer explicit input.tree (rev 6) still wins over older contract tree (rev 5).
+  const newerExplicit = deriveGoalDistance({
+    detail: sampleDetail(),
+    goal: sampleGoal(),
+    tree: sampleTree({ revision: 6 }),
+    observation: sameGoalObs,
+  });
+  assert.equal(newerExplicit.total, 4);
+  assert.equal(newerExplicit.completed, 2);
+  assert.equal(newerExplicit.reached, false);
+});
+
 test('GoalDetails in accordion mode expands the Tasks section when clicking a task blocker chip', async () => {
   const savedFetch = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;

@@ -218,3 +218,20 @@ def test_real_cli_frontier_preserves_canonical_counts_after_display_loss(tmp_pat
         assert not state.exists()
     finally:
         restart_effect_runtime()
+
+
+def test_held_review_cannot_skip_an_unknown_or_unclaimed_alternative():
+    from loopx.control_plane.goals.goal_frontier.projection import held_review_alternative
+
+    def observed(agent, user_count=0):
+        return held_review_alternative({"open_count": user_count}, agent, agent_id="agent-a")
+
+    empty = {"current_agent_deferred_resume_count": 0, "unclaimed_deferred_resume_count": 0}
+    assert observed(empty) is False
+    assert observed({"deferred_count": 0}) is False
+    assert observed(empty, 1) is True
+    assert observed({**empty, "unclaimed_deferred_resume_count": 1}) is True
+    assert observed({**empty, "deferred_resume_candidates": [_row(1, claimed_by="agent-a")]}) is True
+    assert observed({"deferred_resume_candidates": []}) is None
+    assert observed({"current_agent_deferred_resume_count": 0}) is None
+    assert observed(empty, False) is None

@@ -138,13 +138,18 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
             [
                 f"- **M4 Stage 1B Live Replay (`model={m4_live['model_id']}`, `pairs={m4_live['pair_count']}`, `wall={m4_live['wall_seconds']}s`):**",
                 "",
-                "| Arm | Pass Rate | Uptake Rate | Dead-End Rate | Harmful Adoption | Uncached Tok | Total Tok | Sentinel OK |",
-                "|---|---:|---:|---:|---:|---:|---:|---|",
+                "No probe counts main trials without an accepted probe. History + probe + pass requires a nonempty "
+                "history read, an accepted probe, no repeated dead end and a verified pass across all main trials. "
+                "Co-occurrence does not establish adoption.",
+                "",
+                "| Arm | Pass Rate | Uptake Rate | No probe | History + probe + pass (ITT) | Dead-End Rate | Harmful Adoption | Uncached Tok | Total Tok | Sentinel OK |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
             ]
         )
         for arm_id, row in m4_live.get("arms", {}).items():
             lines.append(
                 f"| `{arm_id}` | `{row['pass_rate']}` | `{row['uptake_rate']}` | "
+                f"`{row.get('no_probe_count', 'n/a')}` | `{row.get('history_probe_pass_without_repeat_rate_itt', 'n/a')}` | "
                 f"`{row['repeated_dead_end_rate']}` | `{row['harmful_adoption_rate']}` | "
                 f"`{row['uncached_input_tokens_sum']}` | `{row['total_tokens_sum']}` | `{row['sentinel_passed']}` |"
             )
@@ -218,6 +223,7 @@ def _parser() -> argparse.ArgumentParser:
         default="auto",
         help="M1 context-delivery mode: auto = Base off vs Head on; off/on = pin both arms to same setting.",
     )
+    parser.add_argument("--m4-permuted-comparison", action="store_true", help="Live M4 only: pair A0 with bounded automatic history on seed-530 candidate permutations")
     parser.add_argument(
         "--m4-pair-limit",
         type=int,
@@ -297,6 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 m4_model = DEFAULT_M4_LIVE_CODEX_MODEL if args.codex_model == DEFAULT_CODEX_MODEL else args.codex_model
                 report["m4_tier1_live"] = run_m4_live_pilot(
                     pair_limit=args.m4_pair_limit,
+                    **({"permuted_comparison": True, "max_parallel": 1} if args.m4_permuted_comparison else {}),
                     scenarios=m4_selected,
                     model_id=m4_model,
                     per_trial_timeout_seconds=args.per_call_timeout_seconds,
