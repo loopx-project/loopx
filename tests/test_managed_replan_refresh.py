@@ -18,7 +18,7 @@ from loopx.configure_goal import configure_goal
 from loopx.hosts.errors import CodexChatAgentError
 from loopx.control_plane.runtime.time import parse_timestamp
 from test_native_steward_private import finish, steward as steward_fixture
-from test_native_steward_turn_host import cli, managed_fixture
+from test_native_steward_turn_host import _assert_attempt_usage, cli, managed_fixture
 
 steward = steward_fixture
 
@@ -299,6 +299,9 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
     def answer(adapter, message, sink, policy, **kwargs):
         reply = send(adapter, message, sink, policy, **kwargs)
         calls.append(policy["type"])
+        if len(calls) == 1 or case != "switch":
+            kwargs["on_usage_observed"]({"input_tokens": 10 * len(calls), "cache_tokens": 3,
+                                         "output_tokens": 2, "model": "fixture"})
         if len(calls) == 1:
             prompt = message.split("Steward governance replan context (data):\n", 1)[1]
             context, _ = json.JSONDecoder().raw_decode(prompt)
@@ -323,6 +326,11 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
     native = done["response"]["native_loopx"]
     assert not confirmations and "receiver_followthrough" not in native
     assert calls == ["readOnly"] * (1 if case in private_fields else 2)
+    # The correction uses a second model call within the original host attempt.
+    # A missing second measurement must not turn the first into a complete total.
+    expected = {"input_tokens": 30 if case == "repair" else 10, "cache_tokens": 3 * len(calls),
+                "output_tokens": 2 * len(calls), "model": "fixture"}
+    _assert_attempt_usage(runtime, actor, native["receipt"]["turn_key"], None if case == "switch" else expected)
     if case != "repair":
         assert native["validation_stage"] == "host_result_contract"
         assert native["quota_slot_spend_count"] == 0

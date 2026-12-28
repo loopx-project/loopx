@@ -8,13 +8,38 @@ import sqlite3
 import pytest
 
 from loopx.control_plane.turn_driver.codex_resume_usage import (
-    CodexResumeUsageCapture, codex_app_thread_usage,
+    CodexAttemptUsage, CodexResumeUsageCapture, codex_app_thread_usage,
 )
 
 
 SESSION = "fixture-thread"
 TURN = "fixture-native-turn"
 PROMPT = "The original work packet.\nPreserve its validated result."
+
+
+@pytest.mark.parametrize("gap", ["none", "cache", "first", "middle", "last", "model", "invalid", "overflow"])
+def test_attempt_usage_requires_every_reply_from_one_model(gap):
+    attempt = CodexAttemptUsage()
+    assert attempt.measurement() is None
+    for index, name in enumerate(("first", "middle", "third", "last")):
+        observe = attempt.begin_reply()
+        if name == gap:
+            continue
+        sample = {"model": "fixture", "input_tokens": 10 + index, "output_tokens": 1, "cache_tokens": 4}
+        if index == 2:
+            if gap == "cache":
+                del sample["cache_tokens"]
+            elif gap == "model":
+                sample["model"] = "other"
+            elif gap == "invalid":
+                sample["cache_tokens"] = 13
+            elif gap == "overflow":
+                sample["input_tokens"] = 2**53 - 1
+        observe(sample)
+    expected = {"model": "fixture", "input_tokens": 46, "output_tokens": 4}
+    if gap == "none":
+        expected["cache_tokens"] = 16
+    assert attempt.measurement() == (expected if gap in ("none", "cache") else None)
 
 
 def _row(kind, payload):
