@@ -522,8 +522,10 @@ export function createStitchLoopRouter(deps: StitchLoopRouterDeps) {
         if (!isValidSuggestionGoalId(goalId)) throw new HttpError(400, 'goalId must be a safe Core identifier');
         const body = await deps.readJson(req);
         if (!isObject(body)) throw new HttpError(400, 'request body must be an object');
-        const bodyGoal = body.goal_id ?? body.goalId;
-        if (bodyGoal !== undefined && bodyGoal !== goalId) {
+        if (
+          (body.goal_id !== undefined && body.goal_id !== goalId)
+          || (body.goalId !== undefined && body.goalId !== goalId)
+        ) {
           throw new HttpError(403, 'Cross-Goal suggestion normalization denied');
         }
         if (!Array.isArray(body.items) || body.items.length > MAX_EXTERNAL_BATCH_INPUT_ITEMS) {

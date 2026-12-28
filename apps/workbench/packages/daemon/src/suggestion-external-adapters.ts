@@ -79,14 +79,14 @@ const NAMED_SVG_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>',
 const EVIDENCE_RANK: Record<SuggestionEvidenceLevel, number> = { verified: 4, teardown: 3, observed: 2, community: 1 };
 const INJECTION_QUALIFIERS = new Set(['previous', 'prior', 'above', 'system', 'earlier']);
 const NON_WORD_NORM_RE = /[^\p{L}\p{M}\p{N}]+/gu;
-const HTTP_URL_RE = /\bhttps?:\/\/[^\s`'"<>]+/giu;
+const HTTP_URL_RE = /\bhttps?:\/\/[^\s`'"<>。，；：！？、（【《「『）】》」』]+/giu;
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi;
 const URL_CRED_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@`'"<>]+:[^/\s@`'"<>]+@[^\s`'"<>]*/gi;
 const AUTH_HEADER_RE = /(?:"|')?\bauthorization["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|[^\s,;)}\]<>。，；：！？）】》」』]*)/gi;
-const LABELED_SECRET_RE = /(?:"|')?\b[a-z0-9_]*(?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|token|password|passphrase|secret)[a-z0-9_]*["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|[^\s,;)}\]<>。，；：！？）】》」』]*)/gi;
+const LABELED_SECRET_RE = /(?:"|')?\b[a-z0-9_]*(?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|bearer|token|password|passphrase|secret)[a-z0-9_]*["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|[^\s,;)}\]<>。，；：！？）】》」』]*)/gi;
 const SHORT_CRED_KV_RE = /(?:"|')?\b(?:ak|sk)["']?\s*[:=]\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|[^\s,;)}\]<>。，；：！？）】》」』]+)/gi;
 const SHORT_CRED_SEP_RE = /(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}/gi;
-const BEARER_VAL_RE = /\bbearer\s+(?![1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))(?:"[^"\n]*"|'[^'\n]*'|[A-Za-z0-9._~+/=-]{8,})/gi;
+const BEARER_VAL_RE = /\bbearer\s+(?![1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))(?:"[^"\n]*"|'[^'\n]*'|[A-Za-z0-9._~+/=-]{16,})/gi;
 const BASIC_VAL_RE = /\b[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g;
 const CONNECTED_CRED_RE = /\b(?!(?:Bearer|token)\s+[1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))(?:Bearer|token|password|secret)(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*(?:["'][^"'\n]+["']|(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/=-]+|[A-Za-z]{16,})/gi;
 const SECRET_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|sk-(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{12,}|(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g;
@@ -95,7 +95,8 @@ const LOCAL_PATH_FILE_RE = /file:\/\/[^\s`'"<>),;。，；：！？）】》」�
 const LOCAL_PATH_WIN_RE = /(?<![A-Za-z0-9])[A-Za-z]:[\\/](?![\\/])[^\s`'"<>),;。，；：！？）】》」』]*/g;
 const LOCAL_PATH_UNC_RE = /\\\\[A-Za-z0-9_.-]+\\[^\s`'"<>),;。，；：！？）】》」』]+/g;
 const LOCAL_PATH_HOME_RE = /(?<![A-Za-z0-9_./-])~(?:[A-Za-z_][A-Za-z0-9._-]*)?\/[^\s`'"<>),;。，；：！？）】》」』]*/g;
-const LOCAL_PATH_UNIX_RE = /(?<![A-Za-z0-9_./-])\/{1,}(?:Users|home|Volumes|private|tmp|var|etc|opt|srv|mnt|root|data[0-9]*|workspace|workspaces)\/(?:[^\s`'"<>),;。，；：！？）】》」』]+)?/gi;
+const LOCAL_PATH_UNIX_RE = /(?<![A-Za-z0-9_./-])\/{1,}(?:Users|home|Volumes|private|tmp|var|etc|opt|srv|mnt|root|data[0-9]*|ext_data|workspace|workspaces)\/(?:[^\s`'"<>),;。，；：！？）】》」』]+)?/gi;
+const INTERNAL_STATE_MARKER_RE = /\b(?:[A-Za-z0-9.-]*lark[o]ffice[A-Za-z0-9.-]*|docs\.internal(?:\/[^\s`'"<>),;。，；：！？）】》」』]*)?|t-20\d{12}-[a-z0-9]+)\b/gi;
 
 const isAsciiLetter = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 const isAsciiDigit = (c: number) => c >= 48 && c <= 57;
@@ -295,16 +296,17 @@ function scrubSensitiveText(raw: string): string {
     .replace(BEARER_VAL_RE, '[redacted-secret]')
     .replace(BASIC_VAL_RE, '[redacted-secret]')
     .replace(CONNECTED_CRED_RE, '[redacted-secret]')
-    .replace(SECRET_TOKEN_RE, '[redacted-secret]');
+    .replace(SECRET_TOKEN_RE, '[redacted-secret]')
+    .replace(INTERNAL_STATE_MARKER_RE, '[redacted-internal]')
+    .replace(LOCAL_PATH_FILE_RE, '[redacted-path]')
+    .replace(LOCAL_PATH_WIN_RE, '[redacted-path]')
+    .replace(LOCAL_PATH_UNC_RE, '[redacted-path]')
+    .replace(LOCAL_PATH_HOME_RE, '[redacted-path]');
   const httpRanges: Array<[number, number]> = [];
   for (const match of out.matchAll(HTTP_URL_RE)) {
     if (match.index !== undefined) httpRanges.push([match.index, match.index + match[0].length]);
   }
   out = out
-    .replace(LOCAL_PATH_FILE_RE, '[redacted-path]')
-    .replace(LOCAL_PATH_WIN_RE, '[redacted-path]')
-    .replace(LOCAL_PATH_UNC_RE, '[redacted-path]')
-    .replace(LOCAL_PATH_HOME_RE, '[redacted-path]')
     .replace(LOCAL_PATH_UNIX_RE, (m, offset: number) => (inRanges(offset, httpRanges) ? m : '[redacted-path]'))
     .replace(EMAIL_RE, '[redacted-email]');
   return scrubExternalTokens(out);
@@ -326,6 +328,7 @@ function scrubExternalTokens(raw: string): string {
     while (start < end && LEADING_WRAPPERS.has(word[start]!)) start += 1;
     while (end > start && TRAILING_WRAPPERS.has(word[end - 1]!)) end -= 1;
     const core = word.slice(start, end);
+    if (/^https?:\/\//i.test(core)) return word;
     const prefix = word.slice(0, start);
     const suffix = word.slice(end);
     const direct = scrubCoreValue(core);

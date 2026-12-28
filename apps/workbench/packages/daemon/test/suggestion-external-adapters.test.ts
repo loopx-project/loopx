@@ -334,7 +334,7 @@ test('deduplicates identical fingerprints, caps candidates at five, and serves s
   }
 });
 
-test('scrubs Core-incompatible secrets/paths and rejects unsafe SVG content, oversized SVGs, directives, and proposal_id collisions', () => {
+test('scrubs Core-incompatible secrets/paths and rejects unsafe SVG content, oversized SVGs, directives, and proposal_id collisions', async () => {
   const goalId = 'goal-i18n-hardening';
   const authBasic = `${'Authorization'}: ${'Basic'} dXNlcjpwYXNzMTIzNDU2`;
   const envSecret = `${'SECRET'}=${'abc1234567890'}`;
@@ -430,4 +430,88 @@ test('scrubs Core-incompatible secrets/paths and rejects unsafe SVG content, ove
     batch.rejected.map(item => item.reason_code),
     [...badSvgs.map(() => 'unsafe_visual_preview'), 'untrusted_instruction_rejected', 'untrusted_instruction_rejected', 'invalid_schema'],
   );
+
+  // Offset alignment after earlier length-changing path replacements + labeled Bearer assignments + corpus parity.
+  const longHome = `~/${'very_long_segment_'.repeat(4)}notes.txt`;
+  const sysPath = ['', 'etc', 'loopx', 'daemon.conf'].join('/');
+  const shortenedBeforeUrl = sanitizeExternalEvidenceText(
+    `local ${longHome} see https://docs.example.com/guide/setup/overview/reference：${sysPath}`,
+  );
+  assert.match(shortenedBeforeUrl, /https:\/\/docs\.example\.com\/guide\/setup\/overview\/reference：\[redacted-path\]/);
+  assert.doesNotMatch(shortenedBeforeUrl, /daemon\.conf|\/etc\//);
+
+  const shortDrive = ['C:', 'a'].join('\\');
+  const urlWithPathQuery = `https://docs.example.com/api/v1?redirect=/var/reports/summary&view=${['', 'Users', 'demo'].join('/')}`;
+  const lengthenedBeforeUrl = sanitizeExternalEvidenceText(
+    `win ${shortDrive} link ${urlWithPathQuery} tail ${['', 'var', 'log', 'app.log'].join('/')}`,
+  );
+  assert.ok(lengthenedBeforeUrl.includes(urlWithPathQuery), `public URL must remain intact: ${lengthenedBeforeUrl}`);
+  assert.match(lengthenedBeforeUrl, /tail \[redacted-path\]/);
+  assert.doesNotMatch(lengthenedBeforeUrl, /app\.log/);
+
+  const bearerColon = `${'Bearer'}: env`;
+  const bearerEq = `${'bearer'}=short`;
+  const bearerJson = `{"${'bearer'}": "x"}`;
+  const bearerSingle = `{'${'Bearer'}': 'y'}`;
+  const scrubbedBearer = sanitizeExternalEvidenceText(`${bearerColon} | ${bearerEq} | ${bearerJson} | ${bearerSingle}`);
+  assert.doesNotMatch(scrubbedBearer, /Bearer:\s*env|bearer=short|"bearer":\s*"x"|'Bearer':\s*'y'/i);
+
+  const bearerSvgBatch = normalizeExternalSuggestionBatch({
+    goal_id: goalId,
+    items: [bearerColon, bearerEq, bearerJson].map((snippet, idx) => ({
+      source_kind: 'oss_teardown',
+      reference_id: `svg-bearer-${idx}`,
+      title: `SVG bearer assignment #${idx}`,
+      mechanism_summary: 'Visual card bearer assignment probe.',
+      root_cause: 'Concrete mechanism description exceeding minimum length and distinct from title.',
+      proposed_solution: 'Reject labeled bearer assignments inside inline_svg_safe text nodes.',
+      visual_preview: {
+        format: 'inline_svg_safe',
+        title: 'Probe',
+        payload: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>${snippet}</text></svg>`,
+      },
+      affected_artifacts: ['docs/svg.md'],
+      verification_plan: 'Assert rejected.',
+      falsification_criterion: 'Fail if accepted.',
+    })),
+  });
+  assert.equal(bearerSvgBatch.candidates.length, 0);
+  assert.deepEqual(bearerSvgBatch.rejected.map(r => r.reason_code), [
+    'unsafe_visual_preview', 'unsafe_visual_preview', 'unsafe_visual_preview',
+  ]);
+
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const { INTERNAL_STATE_PRIVATE_TEXT_PATTERNS } = await import('../../../../../loopx/control_plane/goals/vision_checkpoint.ts');
+  const corpusPath = resolve(import.meta.dirname, '../../../../../tests/fixtures/public_safe_text_corpus.json');
+  const corpus = JSON.parse(readFileSync(corpusPath, 'utf8')) as {
+    tokens: Record<string, string[]>;
+    public_safe: Array<{ id: string; template: string }>;
+    internal_state_prose: Array<{ id: string; template: string }>;
+    private_looking: Array<{ id: string; template: string }>;
+    local_path_shapes: Array<{ id: string; value: string }>;
+  };
+  const expandTemplate = (tpl: string) => tpl.replace(/\{([A-Z0-9_]+)\}/g, (_m, key: string) => {
+    const isLower = key.endsWith('_LOWER');
+    const baseKey = isLower ? key.slice(0, -6) : key;
+    const joined = (corpus.tokens[baseKey] ?? []).join('');
+    return isLower ? joined.toLowerCase() : joined;
+  });
+  for (const sample of [...corpus.public_safe, ...corpus.internal_state_prose]) {
+    const text = expandTemplate(sample.template);
+    assert.equal(sanitizeExternalEvidenceText(text), text, `safe prose sample ${sample.id} must stay intact`);
+  }
+  for (const sample of corpus.private_looking) {
+    const text = expandTemplate(sample.template);
+    const out = sanitizeExternalEvidenceText(text);
+    for (const pattern of INTERNAL_STATE_PRIVATE_TEXT_PATTERNS) {
+      assert.equal(pattern.test(out), false, `private_looking sample ${sample.id} leaked Core pattern ${pattern}: ${out}`);
+    }
+  }
+  for (const sample of corpus.local_path_shapes) {
+    const out = sanitizeExternalEvidenceText(sample.value);
+    for (const pattern of INTERNAL_STATE_PRIVATE_TEXT_PATTERNS) {
+      assert.equal(pattern.test(out), false, `local_path_shapes sample ${sample.id} leaked Core pattern ${pattern}: ${out}`);
+    }
+  }
 });
