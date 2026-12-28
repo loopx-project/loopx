@@ -2,7 +2,7 @@ import { createHash, type Hash } from "node:crypto";
 import { access, lstat, open, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { settlementIdentity, type JsonObject } from "../effect_program.ts";
+import { settlementIdentity, WORK_LANE_OBLIGATION_ID_PATTERN, type JsonObject } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import {
   appendJsonLine,
@@ -672,10 +672,13 @@ function claimsUnlocatedSpend(record: JsonObject, effectId: string, goalRef: Jso
   const turn = effectIdentityValue(record.turn_instance_id).value;
   const todo = effectIdentityValue(record.todo_id).value;
   const replan = effectIdentityValue(record.replan_obligation_id).value;
-  if (!goal || !agent || !turn || Boolean(todo) === Boolean(replan) || record.work_lane_obligation_id) return false;
+  const lane = effectIdentityValue(record.work_lane_obligation_id).value;
+  if (!goal || !agent || !turn || [todo, replan, lane].filter(Boolean).length !== 1) return false;
+  // Invalid lane IDs must not make unrelated historical rows throw during the scan.
+  if (record.work_lane_obligation_id && (!lane || !WORK_LANE_OBLIGATION_ID_PATTERN.test(lane))) return false;
   const identity = settlementIdentity({
     goal_id: goal, agent_id: agent.toLowerCase().replace(/\s+/g, "-"), turn_instance_id: turn,
-    todo_id: todo?.toLowerCase(), replan_obligation_id: replan,
+    todo_id: todo?.toLowerCase(), replan_obligation_id: replan, work_lane_obligation_id: lane,
   });
   return `${identity.effect_id}#quota_spend` === effectId;
 }

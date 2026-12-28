@@ -1350,11 +1350,16 @@ test("concurrent settlement retries share one debit across quota observation cha
   assert.equal(await readFile(indexPath, "utf8"), originalRows);
 });
 
-test("an unlocated Turn debit blocks repair and cannot certify replay", async t => {
+test("an unlocated Turn debit blocks repair and cannot certify replay", t =>
+  checkUnlocatedDebit(t, {todo_id: "todo_original"}));
+
+test("an unlocated work lane debit blocks repair and cannot certify replay", t =>
+  checkUnlocatedDebit(t, {work_lane_obligation_id: "work_lane-0123456789abcdef"}));
+
+async function checkUnlocatedDebit(t: test.TestContext, scope: {todo_id: string} | {work_lane_obligation_id: string}) {
   const root = await tempRuntime(t);
   const binding = {
-    goal_id: goalId, agent_id: "codex-main-control", todo_id: "todo_original",
-    turn_instance_id: "turn-original",
+    goal_id: goalId, agent_id: "codex-main-control", turn_instance_id: "turn-original", ...scope,
   };
   const identity = settlementIdentityPayload(binding);
   const effect = `${identity.effect_id}#quota_spend`;
@@ -1385,11 +1390,13 @@ test("an unlocated Turn debit blocks repair and cannot certify replay", async t 
   }
   const other = line({...row, turn_instance_id: "another", settlement_identity: undefined});
   const foreign = line({...row, goal_ref: {goal_id: goalId, goal_instance_id: instanceB}});
-  await writeFile(path, other + foreign + one);
+  const malformed = line({...row, work_lane_obligation_id: "invalid", settlement_identity: undefined});
+  const unrelated = other + foreign + malformed + one;
+  await writeFile(path, unrelated);
   assert.equal((await replay()).status, "replayed");
   assert.equal((await evaluateQuotaSpendCommit(params)).status, "replayed");
-  assert.equal(await readFile(path, "utf8"), other + foreign + one);
-});
+  assert.equal(await readFile(path, "utf8"), unrelated);
+}
 
 test("a replan claim prevents fresh debit creation after the digest check", async t => {
   const root = await tempRuntime(t);
