@@ -189,6 +189,8 @@ class StewardManagedProtocol(Protocol):
 class StewardControllerProtocol(Protocol):
     """Outer Chat controller surface consumed by StewardTurnHost."""
 
+    def wait_for_steering_delivery(self, session_id: str, turn_id: str) -> None: ...
+
     @property
     def registry_path(self) -> Path | None: ...
 

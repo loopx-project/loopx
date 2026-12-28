@@ -323,6 +323,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         self.turn_done_events: dict[tuple[str, str], threading.Event] = {}
         self.turn_release_wakeup = TurnReleaseWakeup()
         self.lock = threading.RLock()
+        self._in_flight_steering: dict[tuple[str, str], int] = {}
+        self._steering_cond = threading.Condition()
         self.session_open_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self.session_adapter_locks: dict[str, threading.Lock] = {}
         self.queue_claims = QueueClaimGate() if queue_rollover else None
@@ -696,6 +698,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 client_ingress_id=client_ingress_id, message=message, expected_turn_id=expected_turn_id,
                 _queued_turn_id=_queued_turn_id, origin=origin, attachments=attachments)
 
+    def wait_for_steering_delivery(self, session_id: str, turn_id: str) -> None:
+        with self._steering_cond:
+            self._steering_cond.wait_for(lambda: (session_id, turn_id) not in self._in_flight_steering, timeout=5.0)
+
     def _steer_active_turn(
         self, *, session: Mapping[str, object], session_id: str, client_ingress_id: str,
         message: str, expected_turn_id: str | None, _queued_turn_id: str | None, origin: str | None,
@@ -781,9 +787,19 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 and adapter.session.current_turn_id != upstream_turn_id):
             fail_ingress("live_steering_turn_mismatch")
         from ..capabilities.native_chat.queued_admission import send_native_steering
-        turn = send_native_steering(self, adapter, session_id=session_id, active_turn_id=active_turn_id,
-            upstream_turn_id=upstream_turn_id, client_ingress_id=client_ingress_id,
-            message=message, queued_turn_id=_queued_turn_id, origin=origin, attachments=images)
+        key = (session_id, active_turn_id)
+        with self._steering_cond:
+            self._in_flight_steering[key] = self._in_flight_steering.get(key, 0) + 1
+        try:
+            turn = send_native_steering(self, adapter, session_id=session_id, active_turn_id=active_turn_id,
+                upstream_turn_id=upstream_turn_id, client_ingress_id=client_ingress_id,
+                message=message, queued_turn_id=_queued_turn_id, origin=origin, attachments=images)
+        finally:
+            with self._steering_cond:
+                self._in_flight_steering[key] -= 1
+                if not self._in_flight_steering[key]:
+                    del self._in_flight_steering[key]
+                    self._steering_cond.notify_all()
         return turn, True
 
     def enqueue_turn(

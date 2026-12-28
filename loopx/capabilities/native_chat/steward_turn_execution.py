@@ -1041,6 +1041,9 @@ def execute_steward_turn(
             if kind == "user_action_required" and isinstance(next_action, str) and next_action != managed_answer:
                 stopped_answer = "\n\n".join(filter(None, (managed_answer, next_action)))
             if kind == "wait" and not stopped_answer:
+                # Only the persisted receipt can qualify the answer. Completion may
+                # arrive before the steering sender has recorded that receipt.
+                host.controller.wait_for_steering_delivery(session_id, turn_id)
                 stopped_answer = _resolve_live_steered_wait_answer(
                     host.store,
                     session_id=session_id,
