@@ -94,6 +94,7 @@ class BuiltInHostError(RuntimeError):
         failure_kind: str = "unknown",
         recovery_kind: str | None = None,
         native_session_id: str | None = None,
+        quota_reset_seconds: int | None = None,
     ) -> None:
         if native_session_id is not None and recovery_kind is None:
             recovery_kind = "resume_session"
@@ -105,6 +106,11 @@ class BuiltInHostError(RuntimeError):
         self.failure_kind = failure_kind
         self.recovery_kind = recovery_kind
         self.native_session_sha256 = native_session_digest(native_session_id) if native_session_id is not None else None
+        self.quota_reset_seconds = (
+            quota_reset_seconds
+            if isinstance(quota_reset_seconds, int) and not isinstance(quota_reset_seconds, bool) and quota_reset_seconds > 0
+            else None
+        )
 
 
 def bind_recovery_native_session(request: Mapping[str, Any], session_id: str | None) -> Mapping[str, Any]:
@@ -306,10 +312,22 @@ def turn_host_error_code(exc: Exception) -> str | None:
 def quota_reset_fields(exc: Exception, code: object) -> dict[str, int]:
     if code != "quota_exhausted":
         return {}
+    direct = getattr(exc, "quota_reset_seconds", None)
+    if isinstance(direct, int) and not isinstance(direct, bool) and direct > 0:
+        return {"quota_reset_seconds": direct}
     seconds = extract_quota_reset_seconds(str(exc))
     if seconds is None and exc.__cause__ is not None:
         seconds = extract_quota_reset_seconds(str(exc.__cause__))
     return {"quota_reset_seconds": seconds} if seconds is not None else {}
+
+
+def failure_quota_reset_seconds(loopx_failure: Mapping[str, Any], *, reason: object = None, failure_kind: object = None) -> int | None:
+    if failure_kind != "quota_exhausted":
+        return None
+    raw = loopx_failure.get("quota_reset_seconds")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return extract_quota_reset_seconds(reason if isinstance(reason, str) else None)
 
 
 def host_runner_exception_observation(exc: Exception) -> dict[str, Any]:

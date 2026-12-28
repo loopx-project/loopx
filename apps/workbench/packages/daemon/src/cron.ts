@@ -249,15 +249,17 @@ function timeList(f: CronFields): string {
 export function describeCron(f: CronFields): string {
   const daily = f.domAny && f.dowAny && f.months.length === 12;
   const sameMinute = f.minutes.length === 1;
-  if (f.minutes.length === 60 && f.hours.length === 24) return '每分钟';
-  if (f.hours.length === 24 && f.minutes.length > 1) {
+  // The minute and hourly wordings say nothing about days, so they only fit
+  // an expression that runs every day of every month.
+  if (daily && f.minutes.length === 60 && f.hours.length === 24) return '每分钟';
+  if (daily && f.hours.length === 24 && f.minutes.length > 1) {
     const step = f.minutes[1] - f.minutes[0];
     if (f.minutes[0] === 0 && f.minutes.every((m, i) => i === 0 || m - f.minutes[i - 1] === step) && 60 % step === 0) {
       return `每 ${step} 分钟`;
     }
     return `每小时 ${f.minutes.map((m) => `${m}`).join('、')} 分`;
   }
-  if (f.hours.length === 24 && sameMinute) return `每小时 ${f.minutes[0]} 分`;
+  if (daily && f.hours.length === 24 && sameMinute) return `每小时 ${f.minutes[0]} 分`;
   if (daily && sameMinute && f.hours.length === 1) return `每天 ${pad(f.hours[0])}:${pad(f.minutes[0])}`;
   if (daily && sameMinute) return `每天 ${timeList(f)}`;
   if (sameMinute && f.hours.length === 1) {
@@ -269,7 +271,9 @@ export function describeCron(f: CronFields): string {
       return `每${f.daysOfWeek.map((d) => WEEK_LABELS[d]).join('、')} ${at}`;
     }
     if (f.dowAny && f.months.length === 12 && f.daysOfMonth.length === 1) return `每月 ${f.daysOfMonth[0]} 日 ${at}`;
-    if (f.domAny && f.dowAny && f.months.length === 1) return `每年 ${f.months[0]} 月 ${at}`;
+    if (f.dowAny && f.months.length === 1 && f.daysOfMonth.length === 1) {
+      return `每年 ${f.months[0]} 月 ${f.daysOfMonth[0]} 日 ${at}`;
+    }
   }
   return '';
 }

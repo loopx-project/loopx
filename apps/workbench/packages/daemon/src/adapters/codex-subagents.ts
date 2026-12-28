@@ -436,8 +436,28 @@ function boundedLineTransform(maxTotalBytes?: number) {
   });
 }
 
+// Task paths are parent-local lifecycle evidence, never thread IDs or display labels.
+type RolloutRow = ObservedHostSubagent & { taskKey?: string };
+
+function taskKey(name: unknown): string | undefined {
+  if (typeof name !== 'string' || name.length > 512 || !/^\/root(?:\/[a-z0-9_-]+)+$/.test(name)) return;
+  return createHash('sha256').update(name).digest('hex');
+}
+
+function uniqueTask(rows: Map<string, RolloutRow>, key?: string) {
+  if (!key) return;
+  let match: RolloutRow | undefined;
+  for (const row of rows.values()) {
+    if (row.taskKey !== key) continue;
+    if (match) return; // A reused path alone cannot disambiguate two calls.
+    match = row;
+  }
+  return match;
+}
+
 interface PendingToolCall {
-  item: Record<string, unknown>;
+  targetKey?: string;
+  item: Record<string, unknown> & { callId: string };
 }
 
 function parseJsonValue(value: unknown): unknown {
@@ -468,7 +488,7 @@ function outputObject(value: unknown): Record<string, any> {
   return out;
 }
 
-function itemFromToolOutput(pending: PendingToolCall, outputValue: unknown, callId: string, payloadStatus?: unknown): Record<string, unknown> {
+function itemFromToolOutput(pending: PendingToolCall, outputValue: unknown, callId: string, payloadStatus?: unknown) {
   const output = outputObject(outputValue);
   const receiverRaw = output.receiverThreadIds ?? output.receiver_thread_ids;
   const oneId = output.agent_id ?? output.agentId ?? output.thread_id ?? output.threadId ?? output.conversation_id ?? output.conversationId;
@@ -485,11 +505,13 @@ function itemFromToolOutput(pending: PendingToolCall, outputValue: unknown, call
   const failed = output.error != null || output.isError === true || output.success === false || outputStatus === 'failed' ||
     ['failed', 'errored', 'error'].includes(String(payloadStatus ?? '').toLowerCase()) ||
     (typeof output.status === 'string' && ['failed', 'errored', 'error'].includes(output.status.toLowerCase())) ||
-    textBlocks.some(text => /^\s*(?:error|failed|spawn failed)\b/i.test(text));
+    textBlocks.some(text => /^\s*(?:error|failed|(?:collab )?spawn failed)\b/i.test(text));
   const rawStates = object(output.agentsStates ?? output.agents_states);
   const states = { ...taggedStates, ...outputStatusMap, ...(rawStates ?? {}) };
   return {
     type: 'collab_tool_call', tool: pending.item.tool, callId,
+    taskKey: taskKey(output.task_name),
+    agents: Array.isArray(output.agents) ? output.agents.slice(0, 256) : [],
     ...(pending.item.sender_thread_id ? { sender_thread_id: pending.item.sender_thread_id } : {}),
     ...(receivers.length ? { receiver_thread_ids: receivers } : {}),
     ...(Object.keys(states).length ? { agents_states: states } : {}),
@@ -504,6 +526,8 @@ function toolCallItem(payload: Record<string, any>): PendingToolCall | null {
   const mapping = toolOf(payload.name);
   const callId = safeCallId(payload.call_id ?? payload.callId ?? payload.tool_call_id ?? payload.toolCallId ?? payload.id);
   if (!mapping || !callId) return null;
+  const sender = payload.sender_thread_id ?? payload.senderThreadId;
+  if (sender != null && !validId(sender)) return null;
   const args = object(parseJsonValue(payload.arguments ?? payload.args)) ?? {};
   const receivers = [...new Set(validReceivers(args.receiver_thread_ids ?? args.receiverThreadIds)
     .concat(validReceivers(args.receiver_thread_id ?? args.receiverThreadId))
@@ -511,12 +535,15 @@ function toolCallItem(payload: Record<string, any>): PendingToolCall | null {
     .concat(validReceivers(args.id ?? args.agent_id ?? args.agentId ?? args.thread_id ?? args.threadId)))].slice(0, 128);
   const item = {
     type: 'collab_tool_call', tool: payload.name, callId,
-    ...(validId(payload.sender_thread_id ?? payload.senderThreadId) ? { sender_thread_id: payload.sender_thread_id ?? payload.senderThreadId } : {}),
+    ...(sender ? { sender_thread_id: sender } : {}),
     ...(receivers.length ? { receiver_thread_ids: receivers } : {}),
     role: sanitizeSubagentLabel(args.role ?? args.nickname ?? args.agent_role ?? args.agentRole, 80),
     agent_type: sanitizeSubagentLabel(args.agent_type ?? args.agentType ?? args.typeName, 40),
   };
-  return { item };
+  const target = args.target;
+  const targetKey = mapping.canonical === 'followup_task' && typeof target === 'string'
+    ? taskKey(target.startsWith('/') ? target : `/root/${target}`) : undefined;
+  return { item, targetKey };
 }
 
 function applyNotificationText(rows: Map<string, ObservedHostSubagent>, text: unknown, timestamp?: string) {
@@ -539,7 +566,7 @@ function timestampOf(record: Record<string, any>, payload: Record<string, any>):
 interface RolloutSnapshot {
   file: Stats;
   boundary: string | null;
-  rows: Map<string, ObservedHostSubagent>;
+  rows: Map<string, RolloutRow>;
   pending: Map<string, PendingToolCall>;
 }
 
@@ -629,10 +656,14 @@ async function parseRollout(
         } else if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
           const call = toolCallItem(payload);
           if (call) {
-            pending.set(safeCallId(payload.call_id ?? payload.callId ?? payload.id)!, call);
-            while (pending.size > MAX_PENDING_CALLS) pending.delete(pending.keys().next().value!);
+            const { callId } = call.item;
             const normalized = normalizeCodexCollabItem(call.item);
-            if (normalized && (!normalized.senderPresent || normalized.senderThreadId === sessionId)) applyCodexCollabItem(rows, normalized, 'started', timestamp);
+            if (!normalized || (normalized.senderPresent && normalized.senderThreadId !== sessionId)) continue;
+            if (pending.has(callId) || rows.has(callId)) continue;
+            if (normalized.action === 'spawn' && [...rows.values()].some(row => row.callId === callId)) continue;
+            pending.set(callId, call);
+            while (pending.size > MAX_PENDING_CALLS) pending.delete(pending.keys().next().value!);
+            applyCodexCollabItem(rows, normalized, 'started', timestamp);
           }
         } else if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
           const callId = safeCallId(payload.call_id ?? payload.callId);
@@ -641,7 +672,34 @@ async function parseRollout(
             pending.delete(callId);
             const item = itemFromToolOutput(call, payload.output ?? payload.content, callId, payload.status);
             const normalized = normalizeCodexCollabItem(item);
-            if (normalized && (!normalized.senderPresent || normalized.senderThreadId === sessionId)) applyCodexCollabItem(rows, normalized, 'completed', timestamp);
+            if (!normalized) continue;
+            applyCodexCollabItem(rows, normalized, 'completed', timestamp);
+            if (normalized.failed) continue;
+            if (normalized.action === 'spawn' && item.taskKey) {
+              const row = rows.get(normalized.receivers[0] ?? callId);
+              if (row) row.taskKey = item.taskKey;
+            } else if (normalized.action === 'list') {
+              for (const agent of item.agents) {
+                const row = uniqueTask(rows, taskKey(agent?.agent_name));
+                const status = mapCodexSubagentStatus(agent?.agent_status);
+                if (row && status) setStatus(row, status, timestamp);
+              }
+            } else if (call.targetKey && !normalized.receivers.length && (payload.output === '' || payload.status === 'completed')) {
+              const row = uniqueTask(rows, call.targetKey);
+              if (row) setStatus(row, 'running', timestamp);
+            }
+          }
+        } else if (payload.type === 'agent_message') {
+          // Only the host envelope on an agent_message can close this named task.
+          // A message, quote or tool result containing the same text cannot.
+          const { author, recipient, content } = payload;
+          const key = taskKey(author);
+          if (!key || recipient !== author.slice(0, author.lastIndexOf('/'))) continue;
+          const first = Array.isArray(content) && content[0];
+          if (first?.type === 'input_text' && typeof first.text === 'string' &&
+            first.text.startsWith(`Message Type: FINAL_ANSWER\nTask name: ${recipient}\nSender: ${author}\nPayload:\n`)) {
+            const row = uniqueTask(rows, key);
+            if (row) setStatus(row, 'completed', timestamp);
           }
         } else if (payload.type === 'message' && Array.isArray(payload.content)) {
           for (const part of payload.content.slice(0, 64)) {

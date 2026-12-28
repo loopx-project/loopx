@@ -8,11 +8,34 @@ import {
 import { IconChevron } from './icons';
 import { Popover } from './Popover';
 
+const RAW_HASH_REF_RE = /^(?:sha(?:256|512|1):)?[0-9a-f]{16,}$/i;
+
+function isRawTechnicalRef(reference: string): boolean {
+  const trimmed = reference.trim();
+  if (!trimmed || safeSourceUrl(trimmed)) return false;
+  return RAW_HASH_REF_RE.test(trimmed) || (!/\s/.test(trimmed) && trimmed.length >= 28);
+}
+
 function EvidenceLink({ reference }: { reference: string }) {
   const url = safeSourceUrl(reference);
   return url
     ? <a href={url} target="_blank" rel="noreferrer">{t('loopx.goalEvidence.openEvidence')}</a>
     : <code>{reference}</code>;
+}
+
+function TechnicalRefDisclosure({ refs }: { refs: Array<{ label?: string; value: string }> }) {
+  if (refs.length === 0) return null;
+  return <details className="goal-evidence-details">
+    <summary>{t('loopx.goalEvidence.technicalRef')}</summary>
+    <div className="goal-evidence-details-body">
+      {refs.map((item, idx) => (
+        <span key={`${item.label ?? 'ref'}-${idx}`} className="goal-evidence-detail-item">
+          {item.label ? <span className="goal-evidence-caption">{item.label}</span> : null}
+          <code title={item.value}>{item.value}</code>
+        </span>
+      ))}
+    </div>
+  </details>;
 }
 
 function seriesLabel(series: MetricSeries) {
@@ -73,44 +96,69 @@ function MetricPlot({ series }: { series: MetricSeries }) {
     return [`M${startX} ${y(point.best)} H${endX}`];
   }).join(' ');
 
+  const singlePoint = points.length <= 1;
+  const technicalRefs: Array<{ label?: string; value: string }> = [];
+  const activeRefFolded = Boolean(active.reference && isRawTechnicalRef(active.reference));
+  if (activeRefFolded) technicalRefs.push({ value: active.reference });
+  if (active.tree) technicalRefs.push({ value: active.tree });
+  const retainedDifferentRef = Boolean(
+    active.retained && active.retained.tree !== active.tree && active.retained.reference !== active.reference,
+  );
+  const retainedRefFolded = Boolean(retainedDifferentRef && active.retained && isRawTechnicalRef(active.retained.reference));
+  if (retainedRefFolded && active.retained) {
+    technicalRefs.push({ label: t('loopx.goalEvidence.retained'), value: active.retained.reference });
+  }
+
   return <>
-    <div className="goal-evidence-legend">
-      <span>{t('loopx.goalEvidence.measured')}</span>
-      {best && <span>{t(series.variant === 'ratchet' ? 'loopx.goalEvidence.retained' : 'loopx.goalEvidence.bestVerified')}</span>}
-    </div>
-    <div className="goal-evidence-plot" role="group" aria-label={profile.metric}>
-      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-        {[12, 50, 88].map(line => <line key={line} className="goal-evidence-grid" x1="0" x2="100" y1={line} y2={line} />)}
-        <path className="goal-evidence-measured" d={observed} />
-        {best && <path className="goal-evidence-best" d={best} />}
-      </svg>
-      {points.map((point, index) => (
-        <button
-          key={point.id}
-          type="button"
-          className="goal-evidence-point"
-          data-refuted={point.rejected}
-          data-fork={point.forkProposed}
-          data-unknown={point.value === null}
-          style={{ left: `${x(index)}%`, top: `${point.value === null ? 96 : y(point.value)}%` }}
-          aria-pressed={point.id === active.id}
-          aria-label={`${point.title} · ${metricValue(point.value)}`}
-          onClick={() => setSelected(point.id)}
-        />
-      ))}
-    </div>
-    <div className="goal-evidence-selection" aria-live="polite">
-      <strong>{metricValue(active.value)}</strong>
+    {!singlePoint && <>
+      <div className="goal-evidence-legend">
+        <span>{t('loopx.goalEvidence.measured')}</span>
+        {best && <span>{t(series.variant === 'ratchet' ? 'loopx.goalEvidence.retained' : 'loopx.goalEvidence.bestVerified')}</span>}
+      </div>
+      <div className="goal-evidence-plot" role="group" aria-label={profile.metric}>
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          {[12, 50, 88].map(line => <line key={line} className="goal-evidence-grid" x1="0" x2="100" y1={line} y2={line} />)}
+          <path className="goal-evidence-measured" d={observed} />
+          {best && <path className="goal-evidence-best" d={best} />}
+        </svg>
+        {points.map((point, index) => (
+          <button
+            key={point.id}
+            type="button"
+            className="goal-evidence-point"
+            data-refuted={point.rejected}
+            data-fork={point.forkProposed}
+            data-unknown={point.value === null}
+            style={{ left: `${x(index)}%`, top: `${point.value === null ? 96 : y(point.value)}%` }}
+            aria-pressed={point.id === active.id}
+            aria-label={`${point.title} · ${metricValue(point.value)}`}
+            onClick={() => setSelected(point.id)}
+          />
+        ))}
+      </div>
+    </>}
+    <div
+      className={singlePoint ? 'goal-evidence-selection goal-evidence-single' : 'goal-evidence-selection'}
+      data-single-point={singlePoint ? 'true' : undefined}
+      aria-live="polite"
+    >
+      <strong className="goal-evidence-value">{metricValue(active.value)}</strong>
       <span>{active.title}</span>
+      {singlePoint && <span className="goal-evidence-caption">{t('loopx.goalEvidence.singlePoint')}</span>}
+      {singlePoint && active.best !== null && active.best !== active.value && (
+        <span className="goal-evidence-caption">
+          {t(series.variant === 'ratchet' ? 'loopx.goalEvidence.retained' : 'loopx.goalEvidence.bestVerified')} · {metricValue(active.best)}
+        </span>
+      )}
       {active.rejected && <span className="goal-evidence-caption">{t(active.restored ? 'loopx.goalEvidence.restored' : series.variant === 'ratchet' ? 'loopx.goalEvidence.rejected' : 'loopx.goalEvidence.refuted')}</span>}
       {active.forkProposed && <span className="goal-evidence-caption">{t('loopx.goalEvidence.forkProposed')}</span>}
-      <EvidenceLink reference={active.reference} />
-      {active.tree && <code title={active.tree}>{active.tree.slice(0, 12)}</code>}
+      {active.reference && !activeRefFolded && <EvidenceLink reference={active.reference} />}
       {active.retained && active.retained.tree !== active.tree && <>
         <span className="goal-evidence-caption">{t('loopx.goalEvidence.retained')} · {active.retained.title}</span>
-        {active.retained.reference !== active.reference && <EvidenceLink reference={active.retained.reference} />}
+        {retainedDifferentRef && !retainedRefFolded && <EvidenceLink reference={active.retained.reference} />}
       </>}
     </div>
+    <TechnicalRefDisclosure refs={technicalRefs} />
   </>;
 }
 
@@ -155,7 +203,12 @@ export function GoalEvidenceCard({ token, goalId, refreshKey }: {
   const active = series.find(item => item.key === selectedSeries) ?? series[0];
   if (!active && milestones.length === 0 && !page.partial) return null;
 
-  return <section className="goal-evidence-card" aria-labelledby={titleId}>
+  const compactSinglePoint = Boolean(active && active.points.length <= 1);
+  return <section
+    className="goal-evidence-card"
+    data-compact={compactSinglePoint ? 'true' : undefined}
+    aria-labelledby={titleId}
+  >
     <div className="goal-evidence-header">
       <h3 id={titleId}>{active ? t('loopx.goalEvidence.metrics') : t('loopx.goalEvidence.milestones')}</h3>
       {active && (series.length === 1 ? <strong>{active.profile.metric}</strong>
@@ -163,13 +216,16 @@ export function GoalEvidenceCard({ token, goalId, refreshKey }: {
     </div>
     {active ? <MetricPlot key={active.key} series={active} /> : milestones.length ? (
       <ul className="goal-evidence-milestones">
-        {milestones.map(item => (
-          <li key={item.event_id}>
+        {milestones.map(item => {
+          const inlineRefs = item.evidence_refs.filter(ref => !isRawTechnicalRef(ref));
+          const foldedRefs = item.evidence_refs.filter(isRawTechnicalRef).map(value => ({ value }));
+          return <li key={item.event_id}>
             <strong>{item.title}</strong>
             <time dateTime={item.recorded_at}>{formatDateTime(item.recorded_at)}</time>
-            {item.evidence_refs.map(reference => <EvidenceLink key={reference} reference={reference} />)}
-          </li>
-        ))}
+            {inlineRefs.map(reference => <EvidenceLink key={reference} reference={reference} />)}
+            <TechnicalRefDisclosure refs={foldedRefs} />
+          </li>;
+        })}
       </ul>
     ) : null}
     {(page.partial || partial || active?.partial) && <span className="goal-evidence-caption">{t('loopx.goalEvidence.recent')}</span>}

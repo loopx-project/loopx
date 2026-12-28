@@ -140,10 +140,10 @@ class LoopXArgumentParser(argparse.ArgumentParser):
         finally:
             self._validating_argument_metavar = previous
 
-    def _get_formatter(self) -> argparse.HelpFormatter:
+    def _get_formatter(self, *args: Any, **kwargs: Any) -> argparse.HelpFormatter:
         if self.__dict__.get("_validating_argument_metavar"):
             return _ARGUMENT_VALIDATOR_FORMATTER
-        return super()._get_formatter()
+        return super()._get_formatter(*args, **kwargs)
 
     def _hint_prog(self) -> str:
         """Keep short PATH launches, but never redirect a hint to another install."""

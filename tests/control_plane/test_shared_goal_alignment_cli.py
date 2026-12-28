@@ -326,9 +326,10 @@ def test_cli_preserves_selected_canonical_basis_without_display(tmp_path, capsys
     assert not state_file.exists()
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("fmt", ["json", "markdown"])
 def test_cli_surfaces_peer_frontiers_and_collaboration_opportunities(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], fmt: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fmt: str, provider: str
 ) -> None:
     from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -349,7 +350,7 @@ def test_cli_surfaces_peer_frontiers_and_collaboration_opportunities(
         ),
         _canonical_record(
             todo_id="todo_slim",
-            text="[P0] Simplify envelope",
+            text="[P0] Simplify /srv/private/work envelope " + "例" * 100,
             status="open",
             task_class="advancement_task",
             action_kind="refactor",
@@ -362,7 +363,7 @@ def test_cli_surfaces_peer_frontiers_and_collaboration_opportunities(
     ]
     projection = build_todo_runtime_shadow_projection(goal_id=GOAL_ID, todos=todos)
     initialize_canonical_authority(
-        paths["runtime"], GOAL_ID, projection, state_path=paths["state_file"], provider="file"
+        paths["runtime"], GOAL_ID, projection, state_path=paths["state_file"], provider=provider
     )
     code, payload, stdout = _run_alignment_cli(
         capsys,
@@ -386,6 +387,21 @@ def test_cli_surfaces_peer_frontiers_and_collaboration_opportunities(
         assert "- collaboration_opportunities:" in stdout
         assert "peer_verification_needed" in stdout
         assert "grants_authority=`False`" in stdout
+
+
+    assert "Simplify" not in stdout
+    code, titled, rendered = _run_alignment_cli(
+        capsys, paths["registry"], "goal-alignment", "--goal-id", GOAL_ID,
+        "--agent-id", "agent-a", "--project", str(paths["project"]), "--include-titles", "--format", fmt,
+    )
+    assert code == 0
+    assert "Simplify" in rendered and "private/work" not in rendered
+    assert "Verify peer PR" not in rendered
+    if fmt == "json":
+        title = titled["peer_frontiers"][0].pop("compact_title")
+        assert 0 < len(title) <= 80
+        assert titled["peer_frontiers"] == payload["peer_frontiers"]
+        assert titled["collaboration_opportunities"] == payload["collaboration_opportunities"]
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

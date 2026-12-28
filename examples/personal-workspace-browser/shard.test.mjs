@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {selectScenarioShard} from "./shard.mjs";
-import {requireBackendReadback} from "../personal-workspace-browser-smoke.mjs";
+import {requireBackendReadback, scenarioCatalog} from "../personal-workspace-browser-smoke.mjs";
 import {fetchWorkspaceBackend} from "./scenario-context.mjs";
 test("shards cover each current and newly appended scenario exactly once", () => {
   for (const length of [49, 50, 51]) {
@@ -20,7 +20,8 @@ test("invalid partitions fail before running a partial acceptance", () => {
 });
 
 test("a required backend journey cannot qualify from an early return", () => {
-  const required = {id: "backend-fixture", requiresBackendReadback: true};
+  const required = scenarioCatalog.find(scenario => scenario.id === "research-display-language");
+  assert.ok(required);
   for (const result of [{coverageEntries: []}, {backendReadbackVerified: false}]) {
     assert.throws(() => requireBackendReadback(required, result), /Required backend readback did not execute/);
   }

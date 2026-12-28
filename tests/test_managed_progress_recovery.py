@@ -421,6 +421,21 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
     assert facts["lease"]["status"] == "released" and not facts["lease_active"]
     _assert_original_writeback_due(service, req, facts)
     assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    # Transport may fail before the acknowledgement. The original prepared
+    # write and the current absence proof, never the error text, authorize repair.
+    if kind == "validated_progress":
+        for code in ("request_too_large", None):
+            lost = deepcopy(turn)
+            payload = lost["response"]["native_loopx"]
+            payload.pop("error_code")
+            if code:
+                payload["error_code"] = code
+            payload["error"] = "reply unavailable"
+            assert progress._failure(lost) == payload
+            evidence = progress._settlement_facts(service, lost, payload, root)
+            assert service.admit(req, progress_settlement=evidence)["resume_progress"]
+            evidence["observed_effects"]["recorded"] = True
+            assert not service.admit(req, progress_settlement=evidence)["resume_progress"]
     for group, field, invalid in (
         ("failure", "error_code", "runtime_error"), ("failure", "status", "failed"),
         ("writeback_attempt", "status", "aborted"), ("writeback_attempt", "effect_ref", "another"),
@@ -486,6 +501,58 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
 
         assert progress.recovered_progress(store, turn, controller=runtime) is None
         _expect_fresh_task(actor, turn, tid, runtime, capture, monkeypatch)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_run_without_refresh_receipt_finishes_original_turn(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
+    from loopx.cli_commands import turn_run_once
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    todo = next(row for row in commands.native_agent_todos(runtime, actor) if row["todo_id"] == tid)
+    append = turn_run_once.append_turn_settlement_event
+
+    def interrupt(*args, **kwargs):
+        if kwargs["event_kind"] == "refresh_state":
+            raise OSError("receipt unavailable")
+        return append(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(turn_run_once, "append_turn_settlement_event", interrupt)
+        accepted, created = service.submit(
+            sid, agent_id=actor["agent_id"], operation_id=advancement_turn_id(todo), todo_id=tid, _automatic=True,
+        )
+        assert created
+        turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
+    saved = capture.read_bytes()
+    facts = progress._settlement_facts(service, turn, failed, root)
+    _assert_original_writeback_due(service, req, facts)
+    assert not facts["pending_writeback"]
+    assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    for change in ({"run": None}, {"run": {"settlement_identity": {**facts["identity"], "todo_id": "another"}}},
+                   {"recorded": True}, {"phase": "settled"}, {"spend": None}):
+        invalid = {**facts, "observed_effects": {**facts["observed_effects"], **change}}
+        assert not service.admit(req, progress_settlement=invalid)["resume_progress"]
+
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+
+    def original_rows():
+        return [row for row in map(json.loads, index.read_text().splitlines())
+                if row.get("turn_instance_id") == req["turn_instance_id"]]
+
+    original, = original_rows()
+    pump_managed_session_monitors(runtime)
+    result = progress.recovered_progress(store, turn)
+    assert result and result["status"] == "committed" and result["resume_turn_key"] == failed["resume_turn_key"]
+    assert result["effects"]["host_invoked"] is False and result["quota_slot_spend_count"] == 1
+    assert not progress.settle_idle_progress(service, req["actor"])
+    write, spend = original_rows()
+    assert write == original and spend["effect_ref"] == facts["identity"]["effect_id"] + "#quota_spend"
+    assert capture.read_bytes() == saved
+    _check_recovered_view(store, runtime, turn)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

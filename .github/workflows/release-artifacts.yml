@@ -696,11 +696,16 @@ jobs:
             assert.equal(receipt.release_sources_sha256, sourceDigest);
             assert.equal(results.release_sources_sha256, sourceDigest);
             assert.deepEqual(receipt.companions, index === 1 ? ["team"] : index === 2 ? ["craft"] : []);
-            const expected = selectScenarioShard(scenarioCatalog, shard).map(scenario => scenario.id);
+            const partition = selectScenarioShard(scenarioCatalog, shard);
+            const expected = partition.map(scenario => scenario.id);
             assert.equal(results.catalog_count, catalogIds.length);
             assert.deepEqual(results.selected, expected);
             assert.deepEqual(Object.keys(results.scenarios).sort(), [...expected].sort());
-            for (const id of expected) assert.equal(results.scenarios[id].status, "PASS", id);
+            for (const {id, requiresBackendReadback} of partition) {
+              const row = results.scenarios[id];
+              assert.equal(row.status, "PASS", id);
+              if (requiresBackendReadback) assert.equal(row.backend_readback_verified, true, id);
+            }
             observed.push(...results.selected);
           }
           assert.equal(new Set(observed).size, observed.length);

@@ -650,6 +650,16 @@ def _validate_review_envelope(latest_response_text: str) -> None:
         ) from exc
 
 
+def _matches_steering_prefix(segments: Sequence[Sequence[IndexedStep]], sent: Sequence[str]) -> bool:
+    """Each observed extra input must match the next accepted send, including repeats."""
+    expected = iter(sent)
+    return all(
+        _native_user_input_text(step) == next(expected, False)
+        for segment in segments for _, step in segment[1:]
+        if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT"
+    )
+
+
 def _process_turn_steps(
     current_steps: list[IndexedStep],
     *,
@@ -661,13 +671,15 @@ def _process_turn_steps(
     emitted_text_by_step: dict[int, str],
     observed_native_errors: set[int],
     on_retire_active_turn: Callable[[], None],
+    steered_inputs: Sequence[str] = (),
+    steered_reset_steps: set[int] | None = None,
 ) -> tuple[str, bool]:
     """Validate observed steps and emit bounded activity/delta events."""
     # Read-only review checks its entire suffix and verifies one input at completion.
     segments = [] if read_only_review else _split_turn_segments(current_steps)
     if segments is None or (
         runtime_profile == "restricted"
-        and any(sum(s.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" for _, s in seg) > 1 for seg in segments)
+        and not _matches_steering_prefix(segments, steered_inputs)
     ):
         on_retire_active_turn()
         raise CodexChatAgentError(
@@ -675,10 +687,22 @@ def _process_turn_steps(
             gate=None, error_code="upstream_transport_failure",
         )
     active_segment_start = segments[-1][0][0] if segments and segments[-1] else 0
+    opening_step_idx = current_steps[0][0] if current_steps else 0
     latest_response_text = ""
     emitted_visible_delta = False
     for step_idx, step in current_steps:
         step_type, step_status = str(step.get("type") or ""), str(step.get("status") or "")
+        if (
+            step_idx > opening_step_idx
+            and step_type == "CORTEX_STEP_TYPE_USER_INPUT"
+            and not _is_transient_continue_input(step)
+            and steered_reset_steps is not None
+            and step_idx not in steered_reset_steps
+        ):
+            steered_reset_steps.add(step_idx)
+            stream_filter.envelope_started = False
+            stream_filter.marker_pending = ""
+            stream_filter._code_ticks = 0
         if read_only_review and step_type not in {
             "CORTEX_STEP_TYPE_USER_INPUT",
             "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
