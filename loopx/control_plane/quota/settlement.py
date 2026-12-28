@@ -629,8 +629,8 @@ def _read_heartbeat_settlement_payload(
                     "runtime_root": str(runtime_root.expanduser()),
                     "goal_id": goal_id,
                     **fields,
-                    **lifetime,
                     **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
+                    **lifetime,
                     **(
                         {"source_admission": dict(admission)}
                         if admission is not None

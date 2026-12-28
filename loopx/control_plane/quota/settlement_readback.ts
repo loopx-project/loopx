@@ -1606,6 +1606,12 @@ function readQuotaSettlementFromRequest(
     request_subject: executionRequestSubject(identityResult.value.request_subject),
     work_lane_obligation_id: normalizeWorkLaneObligationId(identityResult.value.work_lane_obligation_id),
   });
+  const candidates = indexedRuns(snapshot, identity);
+  if ((request.infer_turn_instance_id || request.goal_lifetime_id) &&
+      candidates.some(run => (run.goal_lifetime_id ?? null) !== (request.goal_lifetime_id ?? null) &&
+        quotaOwnerOwnsProjection(request.owner, run.goal_ref))) {
+    return failedReadback(failedIdentity("Turn belongs to a different Goal lifetime", "identity_mismatch"));
+  }
   const events = indexedEvents(
     snapshot,
     identity.goal_id,
@@ -1614,13 +1620,9 @@ function readQuotaSettlementFromRequest(
   ).filter((event) =>
     quotaOwnerOwnsProjection(request.owner, event.goal_ref)
   );
-  const runs = indexedRuns(snapshot, identity).filter((run) =>
+  const runs = candidates.filter((run) =>
     quotaOwnerOwnsProjection(request.owner, run.goal_ref)
   );
-  if ((request.infer_turn_instance_id || request.goal_lifetime_id) &&
-      runs.some(run => (run.goal_lifetime_id ?? null) !== (request.goal_lifetime_id ?? null))) {
-    return failedReadback(failedIdentity("Turn belongs to a different Goal lifetime", "identity_mismatch"));
-  }
   const heartbeatReceipt = effectiveHeartbeatReceipt(events, identity);
   const admissionReceipt = admissionHeartbeatReceipt(events, identity);
   if (heartbeatReceipt === null) {
