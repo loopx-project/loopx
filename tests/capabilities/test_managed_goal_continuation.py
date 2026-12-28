@@ -25,6 +25,7 @@ def test_progress_admission_uses_the_session_executor_not_the_goal_agent(monkeyp
         session = {"agent_id": endpoint, "executor_endpoint_id": endpoint, "adapter_kind": adapter}
         facts = continuation._bound_continuation_decision(Mock(), actor=actor, session=session,
             todo_id="original", turn_instance_id="next", allowed_reply_routes=())
+        assert facts["reuse_fresh_canonical_snapshot"] is True
         assert facts["scheduler_execution_context"] == execution_context.scheduler_execution_context_for_turn(
             host=host, execution_mode="isolated-headless")
 
@@ -2683,7 +2684,7 @@ def test_bound_continuation_decision_reuses_per_call_snapshot_cache_without_muta
     def fake_live_admission_inputs(**_kwargs):
         nonlocal admission_calls
         admission_calls += 1
-        return {"reuse_fresh_canonical_snapshot": False}
+        return {}
 
     def fake_build_decision(status, **kwargs):
         observed_statuses.append(status)

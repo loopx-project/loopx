@@ -468,6 +468,58 @@ def build_summary_with_notes(agent_todos: dict[str, Any]) -> dict[str, Any] | No
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("change", ["claim", "rollout"])
+def test_explicit_turn_selection_refreshes_the_whole_snapshot_once(
+    tmp_path: Path, provider: str, change: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.cli_commands.turn_decision import FreshTurnDecisionOwner, build_fresh_turn_decision_owner
+    from loopx.control_plane.quota.live_decision_turn_reads import read_live_quota_snapshot
+
+    registry, runtime, _ = _write_goal_fixture(
+        tmp_path / "selection", provider=provider, deferred_count=2, capability_granted=True,
+    )
+    args = argparse.Namespace(
+        goal_id=GOAL_ID, agent_id=AGENT_ID, available_capabilities=["shell"], limit=8,
+        host="codex-cli", execution_mode=None, scheduler_owner=None,
+    )
+
+    def read() -> FreshTurnDecisionOwner:
+        return build_fresh_turn_decision_owner(
+            args, registry_path=registry, runtime_root=runtime, runtime_root_arg=str(runtime),
+        )
+
+    def select(owner: FreshTurnDecisionOwner) -> dict[str, Any]:
+        return owner.build_turn_decision(requested_action_todo_id="todo_adv_primary")
+
+    with effect_runtime_request_scope():
+        first = read()
+        calls = _capture_rpc_calls(monkeypatch)
+        before = select(first)
+        assert sum(method == "todo.quota_planning.project" for method, _ in calls) == 1
+        assert not any(method == "todo.read" and params["kind"] == "quota_projection" for method, params in calls)
+        assert before["effective_action"] == "quota_skip" and "delivery_not_allowed" in before["reason"]
+        if change == "claim":
+            claim_canonical_todo_if_promoted(
+                registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID,
+                todo_id="todo_adv_unclaimed", role="agent", claimed_by=AGENT_ID, actor_agent_id=AGENT_ID,
+                dry_run=False, task_lease_idempotency_key="selection-lease", task_lease_expected_version=0,
+            )
+        else:
+            _append_unrelated_rollout_events(runtime, 1)
+        fresh, after = read_live_quota_snapshot(first, select, read)
+        assert fresh is not first
+        assert after["effective_action"] == "quota_skip" and "delivery_not_allowed" in after["reason"]
+
+        def changed_again() -> FreshTurnDecisionOwner:
+            updated = read()
+            _append_unrelated_rollout_events(runtime, 2)
+            return updated
+
+        with pytest.raises(ValueError, match="quota canonical source changed"):
+            read_live_quota_snapshot(first, select, changed_again)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_status_reused_quota_projection_rejects_stale_and_unavailable_authority(
     tmp_path: Path, provider: str
 ) -> None:
@@ -651,41 +703,42 @@ def _install_rollout_toctou_preload(
         f"const flagPath = {json.dumps(str(flag_path))};\n"
         f"const mergeLine = {json.dumps(merge_line)};\n"
         f"const mode = {json.dumps(mode)};\n"
-        "let sawRead = false;\n"
-        "let injected = false;\n"
-        "const isTarget = (arg) => typeof arg === 'string' && resolve(arg) === targetLog;\n"
-        "const origReadFile = fsPromises.readFile.bind(fsPromises);\n"
-        "const origStat = fsPromises.stat.bind(fsPromises);\n"
-        "fsPromises.readFile = async function (pathArg, ...rest) {\n"
-        "  try {\n"
-        "    const data = await origReadFile(pathArg, ...rest);\n"
-        "    if (isTarget(pathArg)) {\n"
-        "      sawRead = true;\n"
-        "      if (mode === 'after_read_before_post_stat' && !injected) {\n"
-        "        injected = true;\n"
-        "        appendFileSync(targetLog, mergeLine, 'utf8');\n"
-        "        writeFileSync(flagPath, '1', 'utf8');\n"
-        "      }\n"
-        "    }\n"
-        "    return data;\n"
-        "  } catch (error) {\n"
-        "    if (mode === 'created_after_enoent' && !injected && isTarget(pathArg) && error?.code === 'ENOENT') {\n"
-        "      injected = true;\n"
-        "      writeFileSync(targetLog, mergeLine, 'utf8');\n"
-        "      writeFileSync(flagPath, '1', 'utf8');\n"
-        "    }\n"
-        "    throw error;\n"
-        "  }\n"
-        "};\n"
-        "fsPromises.stat = async function (pathArg, ...rest) {\n"
-        "  const info = await origStat(pathArg, ...rest);\n"
-        "  if (mode === 'after_snapshot_before_line86' && sawRead && !injected && isTarget(pathArg)) {\n"
-        "    injected = true;\n"
-        "    appendFileSync(targetLog, mergeLine, 'utf8');\n"
-        "    writeFileSync(flagPath, '1', 'utf8');\n"
-        "  }\n"
-        "  return info;\n"
-        "};\n"
+        """
+const handles = new WeakSet();
+const { open, readFile, lstat } = fsPromises;
+let sawRead = false;
+let injected = false;
+const isTarget = path => typeof path === 'string' && resolve(path) === targetLog;
+function inject(window) {
+  if (injected || mode !== window) return;
+  injected = true;
+  appendFileSync(targetLog, mergeLine, 'utf8');
+  writeFileSync(flagPath, '1', 'utf8');
+}
+fsPromises.open = async (path, ...rest) => {
+  const handle = await open(path, ...rest);
+  if (isTarget(path)) handles.add(handle);
+  return handle;
+};
+fsPromises.readFile = async (handle, ...rest) => {
+  const data = await readFile(handle, ...rest);
+  if (handles.has(handle)) {
+    sawRead = true;
+    inject('after_read_before_post_stat');
+  }
+  return data;
+};
+fsPromises.lstat = async (path, ...rest) => {
+  try {
+    const info = await lstat(path, ...rest);
+    if (sawRead && isTarget(path)) inject('after_post_stat');
+    return info;
+  } catch (error) {
+    if (isTarget(path) && error?.code === 'ENOENT') inject('created_after_enoent');
+    throw error;
+  }
+};
+"""
         "syncBuiltinESMExports();\n",
         encoding="utf-8",
     )
@@ -703,7 +756,7 @@ def _install_rollout_toctou_preload(
     ("mode", "seed_rollout_log"),
     [
         ("after_read_before_post_stat", True),
-        ("after_snapshot_before_line86", True),
+        ("after_post_stat", True),
         ("created_after_enoent", False),
     ],
 )
