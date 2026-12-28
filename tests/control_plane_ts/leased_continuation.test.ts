@@ -4,7 +4,7 @@ import {mkdtemp, rm, writeFile, readFile, mkdir} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import test from "node:test";
-import {execFile} from "node:child_process";
+import {execFile, execFileSync} from "node:child_process";
 import {promisify} from "node:util";
 import {openLocalAuthorityStore, selectLocalSqliteAuthority} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
 import {engageLegacyCoordinationWriterFence} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
@@ -1023,5 +1023,73 @@ for (const provider of ["file", "sqlite"] as const) {
     await assert.rejects(move(view.provider_revision));
     assert.equal((await move(next.provider_revision)).result.claimed_by, "agent-b");
     await assert.rejects(handoff("prepare", "agent-a", "source", args));
+  });
+}
+
+for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: revision-bound adoption across receipt replay and another edit`, async t => {
+    const f = await fixture(t, provider);
+    assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
+    const old = await f.adopt();
+    assert.equal((await f.transfer()).status, "applied");
+    const request = await f.adopt();
+    const reviewed = request.expected_provider_revision;
+    assert.notEqual(reviewed, old.expected_provider_revision);
+    const store = await openLocalAuthorityStore(f.root, "goal-a");
+    const checks: string[] = [];
+    // Only ordinal labels and booleans enter Lean. Keep the original
+    // reviewed intent separate from any later request with the same ID.
+    const revisions = [old.expected_provider_revision, reviewed];
+    const intents = new Map<string, string>();
+    async function observe(input: typeof request, expected: "deny" | "commit" | "replay" | "historical") {
+      const before = await loaded(store);
+      const rev = revisions.indexOf(before.provider_revision);
+      assert.equal(rev, revisions.length - 1);
+      const review = revisions.indexOf(input.expected_provider_revision);
+      const receiver = [f.base.agent_id, f.receiver.agent_id].indexOf(input.agent_id);
+      const session = [f.base.session_id, f.receiver.session_id, "other"].indexOf(input.session_id);
+      assert.ok(Math.min(review, receiver, session) >= 0);
+      const intent = `⟨${review}, ${receiver}, ${session}⟩`;
+      const prior = intents.get(input.operation_id) ?? "none";
+      const result = await executeTodoContinuation(store, input);
+      const head = await loaded(store);
+      const receipt = await store.readReceipt(input.operation_id);
+      const adoption = result.adoption as JsonObject | undefined;
+      const ok = expected === "commit" || expected === "replay";
+      assert.equal(result.ok, ok);
+      assert.equal(result.current_authority_verified === true, ok);
+      const wrote = head.provider_revision !== before.provider_revision;
+      assert.equal(wrote, expected === "commit");
+      assert.equal(receipt.status, prior === "none" && !wrote ? "missing" : "found");
+      if (expected !== "deny") {
+        assert.equal(adoption?.status, wrote ? "no_change" : "replayed");
+        assert.equal(adoption?.provider_revision === head.provider_revision, ok);
+      }
+      if (wrote) {
+        revisions.push(head.provider_revision);
+        intents.set(input.operation_id, `(some ${intent})`);
+      }
+      checks.push(`example : observe ${rev} ${prior} ${intent} = (${result.ok}, ${receipt.status === "found"}, ${wrote}) := by decide`);
+    }
+    await observe(old, "deny");
+    await observe({...request, agent_id: "agent-a"}, "deny");
+    await observe({...request, session_id: f.base.session_id}, "deny");
+    await observe(request, "commit");
+    const sealed = await store.readReceipt(request.operation_id);
+    await observe(request, "replay");
+    await observe({...request, session_id: "other"}, "deny");
+    await observe(old, "deny");
+    await patch(f.store, f.scale.supersede_todo_id, {text: "Other task changed"});
+    revisions.push((await loaded(store)).provider_revision);
+    await observe(request, "historical");
+    await observe({...await f.adopt(), operation_id: "fresh"}, "commit");
+    assert.deepEqual(await store.readReceipt(request.operation_id), sealed);
+
+    if (process.env.LOOPX_TEST_NATIVE_LEAN === "1") {
+      const model = await readFile(new URL("../../regression/HandoffParity.lean", import.meta.url), "utf8");
+      execFileSync("lean", ["-DwarningAsError=true", "--stdin"], {
+        input: [model, "open HandoffParity", ...checks].join("\n"), timeout: 60000,
+      });
+    }
   });
 }
